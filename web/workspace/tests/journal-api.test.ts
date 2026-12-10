@@ -357,6 +357,33 @@ Deno.test("latest retained Job preserves accepted result, finalization and appli
   }
 });
 
+Deno.test("domain result handling failure preserves the completed execution observation", () => {
+  const job = {
+    ...notRequiredJob,
+    result_handling: {
+      job_id: notRequiredJob.job_id,
+      attempt_id: notRequiredJob.attempt_id,
+      state: "failed" as const,
+      detail: "Retirement remains owned by the Journal receiver",
+      updated_at: "2026-12-10T00:00:00Z",
+    },
+  };
+  assertEquals(
+    parseJournalResponse(sessionsResponse(null, true, job), "sessions")
+      .items[0].recording_job,
+    job,
+  );
+  assertThrows(() =>
+    parseJournalResponse(
+      sessionsResponse(null, true, {
+        ...job,
+        result_handling: { ...job.result_handling, state: "running" },
+      }),
+      "sessions",
+    )
+  );
+});
+
 Deno.test("Job parser accepts every public state without inferring lifecycle transitions", () => {
   const variants = {
     state: ["pending", "finalizing", "completed", "failed"],

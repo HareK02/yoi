@@ -3702,6 +3702,66 @@ impl Runtime {
         self.send_input_with_scope(worker_ref, input, None)
     }
 
+    /// Observe canonical Stopped without retaining lifecycle exclusion after return.
+    /// Use [`Self::with_current_stopped_execution`] to act under that exclusion.
+    pub fn current_stopped_execution(
+        &self,
+        worker_ref: &WorkerRef,
+        expected_observation_token: &str,
+    ) -> Result<Option<crate::execution::WorkerExecutionTermination>, RuntimeError> {
+        self.with_current_stopped_execution(worker_ref, expected_observation_token, |receipt| {
+            receipt
+        })
+    }
+
+    /// Run an action under the Worker operation lock after confirming canonical
+    /// normal Stopped and the exact observed lifecycle token. Runtime state is
+    /// unlocked before the action; Restore remains excluded until it returns.
+    /// The action must not reenter an API that waits for this Worker's operation lock.
+    ///
+    /// The optional retained receipt is provenance, not an additional shutdown
+    /// prerequisite. This never stops/restores a Worker or fabricates missing
+    /// submission history. A missing receipt still permits the action.
+    ///
+    /// The token rejects intervening lifecycle changes, not a mismatched Job binding.
+    /// Callers still own that binding and Host drain. Historical stop replay is not
+    /// a current read. No exclusion or persistent seal survives the action's return.
+    pub fn with_current_stopped_execution<T>(
+        &self,
+        worker_ref: &WorkerRef,
+        expected_observation_token: &str,
+        action: impl FnOnce(Option<crate::execution::WorkerExecutionTermination>) -> T,
+    ) -> Result<T, RuntimeError> {
+        let operation_lock = self.worker_operation_lock(worker_ref.worker_id)?;
+        let _guard = operation_lock.try_lock().map_err(|error| match error {
+            std::sync::TryLockError::WouldBlock => RuntimeError::WorkerExecutionUnavailable {
+                worker_id: worker_ref.worker_id,
+                message: "worker lifecycle operation is in progress".into(),
+            },
+            std::sync::TryLockError::Poisoned(_) => RuntimeError::StatePoisoned,
+        })?;
+        let mut state = self.lock()?;
+        state.refresh_uncertain_worker_write(worker_ref)?;
+        let worker = state.worker(worker_ref)?;
+        if worker.restore_guard.observation_token != expected_observation_token {
+            return Err(RuntimeError::WorkerExecutionUnavailable {
+                worker_id: worker_ref.worker_id,
+                message: "worker lifecycle observation changed".into(),
+            });
+        }
+        if !matches!(worker.execution, WorkerExecutionState::Stopped)
+            || worker.restore_guard.active_request_id.is_some()
+        {
+            return Err(RuntimeError::WorkerExecutionUnavailable {
+                worker_id: worker_ref.worker_id,
+                message: "worker is not currently normally Stopped".into(),
+            });
+        }
+        let termination = worker.restore_guard.execution_termination.clone();
+        drop(state);
+        Ok(action(termination))
+    }
+
     /// Read the execution owner's retained termination receipt without stopping,
     /// restoring or inferring shutdown from persisted status or process restart.
     pub fn execution_termination(

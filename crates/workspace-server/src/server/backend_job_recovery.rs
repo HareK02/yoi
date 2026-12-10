@@ -683,10 +683,7 @@ impl WorkspaceApi {
                         }
                         return Err(Error::Store("Cleanup Job disappeared without canonical retirement evidence".into()));
                     };
-                    if matches!(job.state, BackendJobState::Completed | BackendJobState::Failed) {
-                        return Ok(());
-                    }
-                    if job.state != BackendJobState::Finalizing {
+                    if !matches!(job.state, BackendJobState::Finalizing | BackendJobState::Completed | BackendJobState::Failed) && job.current_attempt == owner.attempt {
                         return Err(Error::RepositoryConflict("Job has no accepted outcome to finalize".into()));
                     }
                     // Observe before preflight: a failure may diagnose only this
@@ -1238,9 +1235,8 @@ impl WorkspaceApi {
         }
         if attempt.state.terminal() {
             self.schedule_backend_job_worker_cleanup(&attempt);
-            let done = subjektiv_journal::resume_partial_job(self, &attempt.job_id)?;
             self.drain_reserved_backend_jobs();
-            return Ok(done);
+            return Ok(true);
         }
         if attempt.state == BackendJobAttemptState::Reserved {
             let deadline = chrono::DateTime::parse_from_rfc3339(&attempt.deadline_at)
@@ -1597,63 +1593,29 @@ impl WorkspaceApi {
             .store
             .get_backend_job_attempt(self.workspace_id(), job_id, attempt_id)?
             .ok_or_else(|| Error::Store("Cleaned Job attempt disappeared".into()))?;
-        // Cleanup completion validates the exact fence at its commit boundary.
-        // Resume retirement from that checkpoint, including migrated history whose
-        // already released owners no longer have execution receipts.
-        if !current.state.terminal()
-            || current.worker_cleanup_state != Some(BackendJobWorkerCleanupState::Completed)
-        {
+        if !current.state.terminal() {
             return Err(Error::RepositoryConflict(
-                "Canonical Job cleanup not completed".into(),
+                "Job result remains unresolved".into(),
             ));
         }
-        let job = self
+        let observed = self
             .store
             .get_backend_job(self.workspace_id(), job_id)?
-            .ok_or_else(|| Error::Store("Cleaned Job disappeared".into()))?;
-        // The exact execution and Host effects have ended. Revoke recording
-        // ownership before retiring input or publishing whole-Job completion.
-        subjektiv_journal::close(self, &job.request, &current)?;
-        if job.request.grants.subjektiv_journal.is_some()
-            && job.state == BackendJobState::Finalizing
-            && job.current_attempt == current.attempt
-            && current.state == BackendJobAttemptState::Completed
-            && job.input_disposition != crate::backend_job::JobInputDisposition::Erased
-        {
-            // Input retirement follows every owner's committed cleanup, just as
-            // common Job finalization does. Do not re-fence released history.
-            for prior in self
-                .store
-                .list_backend_job_attempts(self.workspace_id(), job_id)?
-            {
-                if !prior.state.terminal()
-                    || prior.worker_cleanup_state != Some(BackendJobWorkerCleanupState::Completed)
-                {
-                    return Err(Error::RepositoryConflict(
-                        "Historical Job cleanup not completed".into(),
-                    ));
-                }
-            }
-            if job.input_disposition == crate::backend_job::JobInputDisposition::Available {
-                let reason = if backend_job_application::target_not_required(self, &job.request)? {
-                    crate::backend_job::JobInputRetirementReason::ExplicitErasure
-                } else {
-                    crate::backend_job::JobInputRetirementReason::Completed
-                };
-                self.store.reclaim_backend_job_input(
-                    self.workspace_id(),
-                    job_id,
-                    &job.input_digest,
-                    reason,
-                )?;
-            }
-        }
-        let job = self.store.finalize_backend_job(
-            self.workspace_id(),
-            job_id,
-            &Utc::now().to_rfc3339_opts(SecondsFormat::Nanos, true),
-        )?;
-        if job.state == BackendJobState::Completed {
+            .ok_or_else(|| Error::Store("Execution result Job missing".into()))?;
+        let job = if observed.current_attempt == current.attempt {
+            self.store.finalize_backend_job(
+                self.workspace_id(),
+                job_id,
+                &Utc::now().to_rfc3339_opts(SecondsFormat::Nanos, true),
+            )?
+        } else {
+            observed
+        };
+        job_result_consumers::schedule(self, job_id, attempt_id);
+        if matches!(
+            job.state,
+            BackendJobState::Completed | BackendJobState::Failed
+        ) {
             notification_delivery::deliver_job_result(
                 self,
                 &crate::backend_job::BackendJobResultAcceptance {
@@ -1664,7 +1626,7 @@ impl WorkspaceApi {
             );
         }
 
-        // Only after durable fences/retirement may live bookkeeping be forgotten.
+        // Only after durable execution fencing may live bookkeeping be forgotten.
         self.backend_job_recovery
             .hosts
             .lock()
@@ -1733,7 +1695,11 @@ impl WorkspaceApi {
         let submission_matches = termination.submissions.iter().any(|submission| {
             Some(&submission.submission_request_id) == attempt.runtime_run_id.as_ref()
         });
-        if feature_failures != 0 || !controller_scope || !worker_matches || !submission_matches {
+        if !submission_matches {
+            tracing::warn!(event = "backend_job_input_provenance_unconfirmed", job_id=%attempt.job_id, attempt_id=%attempt.attempt_id,
+                "Stopped execution has no matching retained input provenance; original termination evidence is retained");
+        }
+        if feature_failures != 0 || !controller_scope || !worker_matches {
             tracing::warn!(
                 event = "backend_job_termination_evidence_rejected",
                 job_id = %attempt.job_id, attempt_id = %attempt.attempt_id,
@@ -1765,16 +1731,60 @@ impl WorkspaceApi {
         {
             return Ok(());
         }
-        let termination = self.backend_job_scope_termination(attempt)?;
-        self.store.record_backend_job_execution_fence(
-            self.workspace_id(),
-            attempt,
-            &serde_json::to_string(&termination)
-                .map_err(|error| Error::Store(error.to_string()))?,
-            &serde_json::to_string(drain.owner())
-                .map_err(|error| Error::Store(error.to_string()))?,
-            &Utc::now().to_rfc3339_opts(SecondsFormat::Nanos, true),
-        )?;
+        let job = self
+            .store
+            .get_backend_job(self.workspace_id(), &attempt.job_id)?
+            .ok_or_else(|| Error::Store("Job fence intent missing".into()))?;
+        let worker = attempt
+            .worker
+            .as_ref()
+            .ok_or_else(|| Error::Store("Job fence Worker missing".into()))?;
+        let (allocation, runtime_id) = self
+            .config_store
+            .lookup_backend_job_allocation(self.workspace_id(), &job, attempt)?
+            .ok_or_else(|| {
+                Error::RepositoryConflict("Original Job allocation identity missing".into())
+            })?;
+        if runtime_id != worker.runtime_id || allocation.worker_id.to_string() != worker.worker_id {
+            return Err(Error::RepositoryConflict(
+                "Job fence allocation mismatch".into(),
+            ));
+        }
+        let binding = worker_runtime::catalog::BackendJobExecutionBinding {
+            job_id: attempt.job_id.clone(),
+            attempt_id: attempt.attempt_id.clone(),
+            input_digest: Some(attempt.input_digest.clone()),
+            subjektiv_consolidation: job.request.grants.subjektiv_consolidation.is_some(),
+            subjektiv_journal: job.request.grants.subjektiv_journal.is_some(),
+        };
+        let current = self
+            .runtime
+            .lookup_job_worker_creation(worker, &allocation.create_fingerprint, &binding)
+            .map_err(RuntimeRegistryError::into_error)?
+            .ok_or_else(|| {
+                Error::RepositoryConflict("Original Job Worker binding unconfirmed".into())
+            })?;
+        let token = current
+            .restore_observation_token
+            .as_deref()
+            .ok_or_else(|| {
+                Error::RepositoryConflict("Current Job lifecycle generation missing".into())
+            })?;
+        // The Runtime operation lock spans the durable fence/result commit. A
+        // Restore between identity lookup and this call makes the token stale.
+        self.runtime.with_stopped_job_execution(worker, token, &mut |termination| {
+            if !termination.as_ref().is_some_and(|ended| ended.submissions.iter().any(|s| Some(&s.submission_request_id)==attempt.runtime_run_id.as_ref())) {
+                tracing::warn!(event="backend_job_input_provenance_unconfirmed",job_id=%attempt.job_id,attempt_id=%attempt.attempt_id,
+                    "Normal Stopped has incomplete original-input provenance; evidence retained separately");
+            }
+            let evidence = serde_json::json!({"normal_stopped":true,"worker":worker,"observation_token":token,"termination":termination});
+            self.store.record_backend_job_execution_fence(self.workspace_id(), attempt,
+                &evidence.to_string(),
+                &serde_json::to_string(drain.owner()).map_err(|error|Error::Store(error.to_string()))?,
+                &Utc::now().to_rfc3339_opts(SecondsFormat::Nanos,true))?;
+            self.store.finalize_backend_job(self.workspace_id(), &attempt.job_id, &Utc::now().to_rfc3339_opts(SecondsFormat::Nanos,true))?;
+            Ok(())
+        }).map_err(RuntimeRegistryError::into_error)??;
         Ok(())
     }
 }

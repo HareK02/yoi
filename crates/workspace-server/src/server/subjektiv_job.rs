@@ -212,6 +212,7 @@ pub(super) fn dispatch(
         notification_target: None,
         limits: crate::backend_job::BackendJobLimits { timeout_seconds: 600, ..Default::default() },
     };
+    job_result_consumers::recover(api)?;
     let reservation = api.dispatch_backend_job(&request)?;
     Ok(MemoryConsolidationOutput {
         status: if reservation.resource_reused {
@@ -239,6 +240,33 @@ pub(super) fn dispatch(
         candidate_count,
         total_bytes,
     })
+}
+
+/// Receive every terminal execution result, including timeout with partially
+/// saved candidate decisions. There is no consolidation-specific cleanup phase:
+/// later dispatch selects only still-pending candidates and never replays receipts
+/// or treats an ungenerated surface as ready.
+pub(super) fn receive_execution_result(
+    api: &WorkspaceApi,
+    job: &crate::backend_job::BackendJobRecord,
+    attempt: &BackendJobAttemptRecord,
+) -> Result<()> {
+    if job.workspace_id != api.workspace_id()
+        || attempt.workspace_id != job.workspace_id
+        || attempt.job_id != job.request.job_id
+        || attempt.input_digest != job.input_digest
+        || !attempt.state.terminal()
+        || job.request.grants.subjektiv_consolidation.is_none()
+    {
+        return Err(Error::WorkspacePermissionDenied(
+            "Consolidation result receiver mismatch".into(),
+        ));
+    }
+    // Durable candidate/surface receipts remain domain authority. Receiving a
+    // failed execution neither rolls them back nor fabricates missing results.
+    tracing::debug!(job_id=%attempt.job_id,attempt_id=%attempt.attempt_id,state=?attempt.state,
+        "Consolidation received its terminal execution outcome; unresolved candidates remain eligible for a later request");
+    Ok(())
 }
 
 /// Read the existing candidate dispositions and terminal surface outcome for this

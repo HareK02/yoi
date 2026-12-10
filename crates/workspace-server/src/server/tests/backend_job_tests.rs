@@ -2954,3 +2954,161 @@ async fn finalizing_cleanup_commit_survives_terminal_save_failure_and_reopen_wit
         restarted.stop_backend_job_recovery().await;
     }
 }
+
+// The real Runtime retains the original input acceptance while the substituted
+// Controller loses only its provenance list. Common Host drain, fence, outcome,
+// receiver receipt and the next same-key reservation remain production code.
+#[tokio::test]
+async fn normal_stopped_empty_provenance_delivers_timeout_before_failed_management_removal() {
+    let temp = tempfile::tempdir().unwrap();
+    let (api, execution) = test_api_with_recording_backend(temp.path()).await;
+    let mut request = recovery_request("stopped-empty-provenance");
+    request.serialization_key = Some("stopped-empty-key".into());
+    let dispatched = api.dispatch_backend_job(&request).unwrap();
+    let worker = dispatched.attempt.worker.clone().unwrap();
+    assert_eq!(execution.take_inputs().len(), 1);
+    seed_worker_session_for_cleanup(temp.path(), &worker);
+    api.stop_backend_job_recovery().await;
+    let failed = api
+        .store
+        .finish_backend_job_attempt(
+            api.workspace_id(),
+            &request.job_id,
+            &dispatched.attempt.attempt_id,
+            BackendJobAttemptState::Failed,
+            "deadline_exceeded",
+            "Original execution timed out",
+            &Utc::now().to_rfc3339(),
+        )
+        .unwrap();
+    // Backend acknowledgement is already retained by Runtime. Losing only the
+    // Controller-local list must not undo canonical normal Stopped.
+    execution.receipts.lock().unwrap().clear();
+    assert_eq!(
+        api.runtime
+            .stop_worker(&worker, WorkerLifecycleRequest::default())
+            .unwrap()
+            .state,
+        InternalWorkerOperationState::Accepted
+    );
+    let ended = api
+        .runtime
+        .backend_job_termination(&worker)
+        .unwrap()
+        .unwrap();
+    assert!(ended.submissions.is_empty());
+    api.config_store.with_conn(|conn| {
+        conn.execute_batch("CREATE TRIGGER injected_removal_commit_failure BEFORE UPDATE OF state ON worker_removal_operations WHEN NEW.state='succeeded' BEGIN SELECT RAISE(ABORT,'injected administrative receipt failure'); END;")?;
+        Ok(())
+    }).unwrap();
+    api.backend_job_recovery
+        .stopping
+        .store(false, Ordering::Release);
+    // No retry loop in this test: invoke the real cleanup body with its original
+    // Host drain and claimed management owner so the injected failure is visible.
+    let host_owner = crate::backend_job_host_effects::JobHostOwner::try_from(&failed).unwrap();
+    api.backend_job_recovery
+        .effects(&host_owner)
+        .unwrap()
+        .close_admission(&host_owner)
+        .unwrap();
+    let drain = crate::backend_job_host_effects::JobHostEffects::fence_retained(
+        &api.config.database_path,
+        &failed,
+    )
+    .unwrap();
+    let history = api
+        .store
+        .list_backend_job_attempts(api.workspace_id(), &request.job_id)
+        .unwrap();
+    let (claimed, _) = api
+        .store
+        .claim_backend_job_worker_cleanup_owned(
+            api.workspace_id(),
+            &history,
+            &failed,
+            &Utc::now().to_rfc3339(),
+        )
+        .unwrap();
+    let owner = Mutex::new(None);
+    assert!(
+        api.cleanup_backend_job_attempt_worker(claimed, &owner, &drain)
+            .await
+            .is_err()
+    );
+    drop(drain);
+    api.stop_backend_job_recovery().await;
+    let settled = api
+        .store
+        .get_backend_job(api.workspace_id(), &request.job_id)
+        .unwrap()
+        .unwrap();
+    assert_eq!(settled.state, BackendJobState::Failed);
+    assert_eq!(
+        settled.failure_category.as_deref(),
+        Some("deadline_exceeded")
+    );
+    job_result_consumers::consume(&api, &request.job_id, &failed.attempt_id).unwrap();
+    let receipt = api
+        .config_store
+        .job_result_handling(api.workspace_id(), &request.job_id, &failed.attempt_id)
+        .unwrap()
+        .unwrap();
+    assert_eq!(receipt.state, "completed");
+    let removal = api
+        .config_store
+        .recover_worker_removal_plan(api.workspace_id(), &worker)
+        .unwrap()
+        .unwrap();
+    let mut next = request.clone();
+    next.job_id = "next-after-empty-provenance".into();
+    assert!(
+        !api.store
+            .reserve_backend_job(api.workspace_id(), &next, &Utc::now().to_rfc3339())
+            .unwrap()
+            .resource_reused
+    );
+    api.config_store
+        .with_conn(|conn| {
+            conn.execute_batch("DROP TRIGGER injected_removal_commit_failure")?;
+            Ok(())
+        })
+        .unwrap();
+    // Reopen Backend storage and resume only the saved administrative operation.
+    let reopened =
+        Arc::new(SqliteWorkspaceStore::open_for_test(&api.config.database_path).unwrap());
+    let mut api = api.clone();
+    api.store = reopened.clone();
+    api.config_store = reopened;
+    api.backend_job_recovery
+        .stopping
+        .store(false, Ordering::Release);
+    let current = api
+        .store
+        .get_backend_job_attempt(api.workspace_id(), &request.job_id, &failed.attempt_id)
+        .unwrap()
+        .unwrap();
+    api.run_backend_job_cleanup(current).await.unwrap();
+    api.stop_backend_job_recovery().await;
+    let done = api
+        .config_store
+        .recover_worker_removal_plan(api.workspace_id(), &worker)
+        .unwrap()
+        .unwrap();
+    assert_eq!(done.operation_id, removal.operation_id);
+    assert_eq!(
+        done.state,
+        crate::retention::WorkerRemovalPlanState::Succeeded
+    );
+    assert_eq!(
+        api.config_store
+            .job_result_handling(api.workspace_id(), &request.job_id, &failed.attempt_id)
+            .unwrap()
+            .unwrap(),
+        receipt
+    );
+    assert!(
+        execution.take_inputs().is_empty(),
+        "neither outcome delivery nor deletion replayed input"
+    );
+}

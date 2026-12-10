@@ -2109,6 +2109,23 @@ pub trait WorkspaceWorkerRuntime: Send + Sync {
         })
     }
 
+    /// Hold the current canonical Stopped generation through the caller's durable
+    /// fence. The retained termination is diagnostic, not a second stop gate.
+    fn with_stopped_job_execution(
+        &self,
+        _worker_id: &str,
+        _observation_token: &str,
+        _action: &mut dyn FnMut(
+            Option<worker_runtime::execution::WorkerExecutionTermination>,
+        ) -> crate::Result<()>,
+    ) -> Result<crate::Result<()>, RuntimeRegistryError> {
+        Err(RuntimeRegistryError::RuntimeOperationFailed {
+            runtime_id: self.runtime_id().to_owned(),
+            code: "current_stopped_execution_unsupported".into(),
+            message: "Runtime does not support fenced current Stopped execution".into(),
+        })
+    }
+
     /// Read-only exact receipt lookup. Unsupported lookup is not proof of rejection.
     fn reconcile_worker_input(
         &self,
@@ -3022,6 +3039,20 @@ impl RuntimeRegistry {
         validate_backend_identifier("worker_id", worker.worker_id.as_str())?;
         self.runtime(worker.runtime_id.as_str())?
             .backend_job_termination(worker.worker_id.as_str())
+    }
+
+    pub fn with_stopped_job_execution(
+        &self,
+        worker: &RuntimeWorkerRef,
+        observation_token: &str,
+        action: &mut dyn FnMut(
+            Option<worker_runtime::execution::WorkerExecutionTermination>,
+        ) -> crate::Result<()>,
+    ) -> Result<crate::Result<()>, RuntimeRegistryError> {
+        validate_backend_identifier("runtime_id", worker.runtime_id.as_str())?;
+        validate_backend_identifier("worker_id", worker.worker_id.as_str())?;
+        self.runtime(worker.runtime_id.as_str())?
+            .with_stopped_job_execution(worker.worker_id.as_str(), observation_token, action)
     }
 
     pub fn reconcile_worker_input(
@@ -5331,6 +5362,28 @@ impl WorkspaceWorkerRuntime for EmbeddedWorkerRuntime {
             .map_err(|error| RuntimeRegistryError::RuntimeOperationFailed {
                 runtime_id: self.runtime_id.clone(),
                 code: "embedded_worker_termination_lookup_failed".into(),
+                message: error.to_string(),
+            })
+    }
+
+    fn with_stopped_job_execution(
+        &self,
+        worker_id: &str,
+        observation_token: &str,
+        action: &mut dyn FnMut(
+            Option<worker_runtime::execution::WorkerExecutionTermination>,
+        ) -> crate::Result<()>,
+    ) -> Result<crate::Result<()>, RuntimeRegistryError> {
+        let worker_ref =
+            self.worker_ref(worker_id)
+                .ok_or_else(|| RuntimeRegistryError::UnknownWorker {
+                    worker: RuntimeWorkerRef::new(&self.runtime_id, worker_id),
+                })?;
+        self.runtime
+            .with_current_stopped_execution(&worker_ref, observation_token, action)
+            .map_err(|error| RuntimeRegistryError::RuntimeOperationFailed {
+                runtime_id: self.runtime_id.clone(),
+                code: "embedded_current_stopped_execution_failed".into(),
                 message: error.to_string(),
             })
     }

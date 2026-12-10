@@ -394,11 +394,10 @@ fn session_executions_released(api: &WorkspaceApi, session: &str) -> Result<bool
                     "Journal execution is missing its attempt history".into(),
                 ));
             }
-            if attempts.iter().any(|a| {
-                !a.state.terminal()
-                    || a.worker_cleanup_state != Some(BackendJobWorkerCleanupState::Completed)
-            }) {
-                return Ok(false);
+            for attempt in &attempts {
+                if !subjektiv_journal::execution_released(api, attempt)? {
+                    return Ok(false);
+                }
             }
         }
         if jobs.len() < 100 {
@@ -452,6 +451,20 @@ pub(super) fn step(api: &WorkspaceApi, id: &str) -> Result<bool> {
             ))
         };
     };
+    if let Some(child) = &input.current_child_job_id {
+        if let Some(job) = api.store.get_backend_job(api.workspace_id(), child)? {
+            if matches!(
+                job.state,
+                BackendJobState::Completed | BackendJobState::Failed
+            ) {
+                job_result_consumers::consume(
+                    api,
+                    child,
+                    &crate::backend_job::attempt_id(child, job.current_attempt),
+                )?;
+            }
+        }
+    }
     let gate = subjektiv_journal::lifecycle_lock(api, &input.scope.subject_id)?;
     let _guard = gate
         .lock()
@@ -482,11 +495,10 @@ pub(super) fn step(api: &WorkspaceApi, id: &str) -> Result<bool> {
         let attempts = api
             .store
             .list_backend_job_attempts(api.workspace_id(), &child.request.job_id)?;
-        if attempts.iter().any(|a| {
-            !a.state.terminal()
-                || a.worker_cleanup_state != Some(BackendJobWorkerCleanupState::Completed)
-        }) {
-            return Ok(false);
+        for attempt in &attempts {
+            if !subjektiv_journal::execution_released(api, attempt)? {
+                return Ok(false);
+            }
         }
         if child.state == BackendJobState::Failed && !target_erased(api, &input)? {
             if subjektiv_journal::can_resume_partial(&child) {

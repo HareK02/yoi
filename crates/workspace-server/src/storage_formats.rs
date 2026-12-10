@@ -410,11 +410,22 @@ fn reference_for(current: i64) -> Result<Connection> {
     conn.execute_batch("PRAGMA foreign_keys=OFF; PRAGMA legacy_alter_table=ON;")?;
     let tx = conn.unchecked_transaction()?;
     super::create_workspace_schema_for_ticket(&tx, current >= 151)?;
+    tx.execute_batch(super::backend_job_result_handling::SCHEMA)?;
+    super::backend_job_result_handling::install_notification_guard(&tx)?;
     tx.commit()?;
     Ok(conn)
 }
 fn reference_shape(current: i64) -> Result<Shape> {
     let conn = reference_for(current)?;
+    if current < 153 {
+        conn.execute_batch("DROP TRIGGER backend_job_result_handling_completed; DROP TABLE backend_job_result_handling; DROP TRIGGER notification_job_source_guard;
+        CREATE TRIGGER notification_job_source_guard BEFORE INSERT ON notification_sources WHEN NEW.role='backend_job' BEGIN
+        SELECT CASE WHEN NOT EXISTS(SELECT 1 FROM backend_jobs j JOIN backend_job_attempts a USING(workspace_id,job_id)
+        WHERE j.workspace_id=NEW.workspace_id AND j.job_id=json_extract(NEW.facts_json,'$.backend_job.job_id') AND a.attempt_id=json_extract(NEW.facts_json,'$.backend_job.attempt_id')
+        AND j.state='completed' AND a.state='completed' AND a.attempt=j.current_attempt AND j.result_digest=json_extract(NEW.facts_json,'$.result_digest'))
+        THEN RAISE(ABORT,'Job notification requires a committed current result') END;
+        END;")?;
+    }
     if current < 152 {
         conn.execute_batch("DROP TRIGGER external_workdir_retired_grant_identity; DROP TRIGGER external_workdir_retired_registry_identity; DROP TABLE external_workdir_cleanup_receipts;")?;
     }

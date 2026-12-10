@@ -38,6 +38,7 @@ mod external_operation_audit;
 mod external_receive_test;
 mod feature_initialization;
 mod grant_cleanup;
+mod job_result_consumers;
 mod launch_policy_registry;
 mod managed_workdirs;
 mod mr_open;
@@ -6220,7 +6221,14 @@ impl WorkspaceApi {
             .store
             .get_backend_job(self.workspace_id(), &attempt.job_id)
         {
-            Ok(Some(job)) if job.state == BackendJobState::Finalizing => {
+            Ok(Some(job))
+                if matches!(
+                    job.state,
+                    BackendJobState::Finalizing
+                        | BackendJobState::Completed
+                        | BackendJobState::Failed
+                ) || job.current_attempt > attempt.attempt =>
+            {
                 self.own_backend_job_cleanup(attempt)
             }
             // Settled history is never cleanup work, regardless of caller.
@@ -6362,38 +6370,6 @@ impl WorkspaceApi {
         };
         let complete = || -> Result<()> {
             self.require_backend_job_attempt_effects_ended(&attempt)?;
-            let journal_job = self
-                .store
-                .get_backend_job(self.workspace_id(), job_id)?
-                .filter(|job| job.request.grants.subjektiv_journal.is_some());
-            if journal_job.is_some() {
-                let removal = self
-                    .config_store
-                    .recover_worker_removal_plan(self.workspace_id(), &worker)
-                    .map_err(|error| match error {
-                        crate::retention::WorkerRetentionError::Store(error) => error,
-                        error => Error::Store(error.to_string()),
-                    })?;
-                if !removal.is_some_and(|p| {
-                    p.state == crate::retention::WorkerRemovalPlanState::Succeeded
-                        && p.session_disposition
-                            == worker_runtime::retention::SessionDisposition::Purge
-                }) {
-                    return fail(
-                        "journal_job_purge_unconfirmed",
-                        "Journal execution Session requires a committed canonical Purge receipt"
-                            .into(),
-                    );
-                }
-            }
-            if let Some(job) = &journal_job {
-                if !subjektiv_journal::session_erased(self, &job.request)? {
-                    // Close the old generation before publishing cleanup completion.
-                    // A failed close remains owned and recoverable, never hidden by
-                    // an already-Completed cleanup marker.
-                    subjektiv_journal::close(self, &job.request, &attempt)?;
-                }
-            }
             self.store
                 .finish_backend_job_worker_cleanup_owned_with_cause(
                     &self.config.workspace_id,
@@ -6408,38 +6384,48 @@ impl WorkspaceApi {
             self.finish_backend_job_cleanup_retirement(job_id, attempt_id)
         };
 
-        // Stop acceptance and the status projection are not scope termination receipts.
-        // Even a currently Stopped Worker needs retained exact execution-owner proof.
+        // The Runtime owns current stopped-state and Restore exclusion. Host
+        // admission/drain remains an independent execution fence.
         if self
             .require_backend_job_attempt_effects_ended(&attempt)
             .is_err()
         {
-            match self.runtime.stop_worker(
-                &worker,
-                WorkerLifecycleRequest {
-                    stop_intent: None,
-                    reason: Some(format!("Backend Job attempt {attempt_id} cleanup")),
-                    ticket_assignment: None,
-                },
-            ) {
-                Ok(result) if result.state == InternalWorkerOperationState::Accepted => {}
-                Ok(result) => {
-                    return fail(
-                        "backend_job_cleanup_stop_rejected",
-                        runtime_diagnostics_message(&result.diagnostics),
-                    );
-                }
-                Err(error) => {
-                    return fail_with_error(
-                        "backend_job_cleanup_stop_unconfirmed",
-                        error.into_error(),
-                    );
+            let already_stopped = self
+                .runtime
+                .worker(&worker)
+                .is_ok_and(|current| current.state.eq_ignore_ascii_case("stopped"));
+            if !already_stopped {
+                match self.runtime.stop_worker(
+                    &worker,
+                    WorkerLifecycleRequest {
+                        stop_intent: None,
+                        reason: Some(format!("Backend Job attempt {attempt_id} cleanup")),
+                        ticket_assignment: None,
+                    },
+                ) {
+                    Ok(result) if result.state == InternalWorkerOperationState::Accepted => {}
+                    Ok(result) => {
+                        return fail(
+                            "backend_job_cleanup_stop_rejected",
+                            runtime_diagnostics_message(&result.diagnostics),
+                        );
+                    }
+                    Err(error) => {
+                        return fail_with_error(
+                            "backend_job_cleanup_stop_unconfirmed",
+                            error.into_error(),
+                        );
+                    }
                 }
             }
             if let Err(error) = self.fence_backend_job_effects(&attempt, drain).await {
                 return fail_with_error("backend_job_cleanup_effects_unconfirmed", error);
             }
         }
+
+        // Publish the immutable execution result before administrative removal.
+        // Removal retains its own exact operation and cannot undo this result.
+        self.finish_backend_job_cleanup_retirement(job_id, attempt_id)?;
 
         let response = WorkerRemovalService::new(self)
             .execute_target_removal_on_host_checked(
@@ -6494,6 +6480,7 @@ impl WorkspaceApi {
         }
         backend_recording_job::recover(self)?;
         subjektiv_journal::recover_attempts(self)?;
+        job_result_consumers::recover(self)?;
         self.recover_backend_job_worker_cleanups()?;
         self.drain_reserved_backend_jobs();
         Ok(())
