@@ -36,6 +36,9 @@ const full = async (value: TicketEventDetail) => ({
 test("older page, exact reference and edit-response refresh retain order, context and another draft", async () => {
   let oldBody = "Conversation 103";
   const fetcher = vi.fn(async (_path: string, init: RequestInit) => {
+    if (_path.endsWith("/conversation-members")) {
+      return Response.json({ candidates: [], next_cursor: null });
+    }
     const request = JSON.parse(String(init.body));
     return Response.json(
       detail(
@@ -79,7 +82,10 @@ test("older page, exact reference and edit-response refresh retain order, contex
     target: { value: "Unsent draft" },
   });
   await fireEvent.click(view.getByRole("button", { name: "Refresh history" }));
-  await waitFor(() => expect(fetcher).toHaveBeenCalledTimes(4));
+  await waitFor(() =>
+    expect(fetcher.mock.calls.filter(([path]) => path.endsWith("/show")))
+      .toHaveLength(4)
+  );
   expect(view.getByRole("textbox", { name: "Post body" })).toHaveProperty(
     "value",
     "Unsent draft",
@@ -161,10 +167,15 @@ test("partial page permission failure is an error, not empty or discarded histor
 
 test("late old-Ticket history and referenced-post responses cannot alter the next mounted Ticket", async () => {
   let resolvePage!: (response: Response) => void;
-  vi.stubGlobal("fetch", () =>
-    new Promise<Response>((resolve) => {
-      resolvePage = resolve;
-    }));
+  vi.stubGlobal(
+    "fetch",
+    (path: string) =>
+      path.endsWith("/conversation-members")
+        ? Promise.resolve(Response.json({ candidates: [], next_cursor: null }))
+        : new Promise<Response>((resolve) => {
+          resolvePage = resolve;
+        }),
+  );
   const old = render(TicketTimeline, {
     ticket: initial(),
     path: "/api/old",
@@ -216,6 +227,10 @@ test("late old-Ticket history and referenced-post responses cannot alter the nex
 });
 
 test("opening another reference preserves the first referenced editor and never merges post sequences into ranges", async () => {
+  vi.stubGlobal(
+    "fetch",
+    vi.fn(async () => Response.json({ candidates: [], next_cursor: null })),
+  );
   const view = render(TicketTimeline, {
     ticket: initial(),
     path: "/api/ticket",

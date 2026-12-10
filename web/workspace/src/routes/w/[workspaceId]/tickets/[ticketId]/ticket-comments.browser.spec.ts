@@ -37,6 +37,7 @@ function installFetch(handle: (path: string, init?: RequestInit) => Response | P
   const fetcher = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
     const path = String(input);
     if (path.endsWith("/assignment-tracking/assignments?limit=20")) return Response.json({ items: [], next_assignment_id: null });
+    if (path.endsWith("/conversation-members")) return Response.json({ candidates: [], next_cursor: null });
     if (path.endsWith("/tags")) return Response.json([]);
     return await handle(path, init);
   });

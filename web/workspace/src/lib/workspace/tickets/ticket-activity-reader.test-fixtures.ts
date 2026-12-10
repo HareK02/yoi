@@ -5,21 +5,28 @@ export function activityWireFixture() {
   const { ticket, conversation } = activityFixture();
   const members = conversation.members!;
   const directory = {
-    candidates: members.map(member => ({ ...member.principal, display_name: member.label })),
+    candidates: members.map((member) => ({
+      ...member.principal,
+      display_name: member.label,
+    })),
     next_cursor: null,
   };
-  ticket.events = ticket.events.map(post => {
+  ticket.events = ticket.events.map((post) => {
     const context = conversation.posts.get(post.event_ref);
-    const member = members.find(member => JSON.stringify(member.principal) === JSON.stringify(context?.author));
-    return context ? {
-      ...post,
-      author: member?.label ?? "Unavailable author",
-      attributes: {
-        conversation_author: JSON.stringify(context.author),
-        ...(context.replyTo ? { reply_to: context.replyTo } : {}),
-        mentions: JSON.stringify([]),
-      },
-    } : post;
+    const member = members.find((member) =>
+      JSON.stringify(member.principal) === JSON.stringify(context?.author)
+    );
+    return context
+      ? {
+        ...post,
+        author: member?.label ?? "Unavailable author",
+        attributes: {
+          conversation_author: JSON.stringify(context.author),
+          ...(context.replyTo ? { reply_to: context.replyTo } : {}),
+          mentions: JSON.stringify([]),
+        },
+      }
+      : post;
   });
   return { ticket, directory };
 }
