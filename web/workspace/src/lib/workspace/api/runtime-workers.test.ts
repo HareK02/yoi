@@ -3,6 +3,7 @@ declare const Deno: {
 };
 
 import {
+  parseRuntimeCleanupPlan,
   parseRuntimeWorkerLifecycleResult,
   RuntimeWorkerValidationError,
 } from "./runtime-workers.ts";
@@ -15,6 +16,53 @@ function assert(value: unknown, message: string): asserts value {
 function equal(actual: unknown, expected: unknown): void {
   assert(JSON.stringify(actual) === JSON.stringify(expected), "values differ");
 }
+
+function cleanupPlan(removalOperationId: unknown) {
+  return {
+    workspace_id: "workspace-a",
+    runtime_id: "runtime-a",
+    generated_at: "2026-12-09T00:00:00Z",
+    digest: "plan-digest",
+    workers: [{
+      target_id: "worker-target",
+      action: "worker_delete",
+      worker_id: "W-1",
+      runtime_worker_id: "worker-a",
+      runtime_id: "runtime-a",
+      reason: "Saved removal",
+      pinned: false,
+      retention_state: "normal",
+      linked_workdir_ids: [],
+      running_linked: false,
+      removal_operation_id: removalOperationId,
+    }],
+    workdirs: [],
+    diagnostics: [],
+  };
+}
+
+Deno.test("cleanup plan retains the canonical removal operation or explicit null", () => {
+  for (const operationId of [null, "saved-removal-operation"]) {
+    equal(
+      parseRuntimeCleanupPlan(cleanupPlan(operationId)).workers[0].removal_operation_id,
+      operationId,
+    );
+  }
+});
+
+Deno.test("cleanup plan rejects absent, empty, oversized or non-string removal operation identity", () => {
+  for (const operationId of [undefined, "", "x".repeat(4_097), 42, {}, false]) {
+    // JSONを経由し、undefinedでは型付きDTOでなくwire fieldの欠落を検証する。
+    const wire = JSON.parse(JSON.stringify(cleanupPlan(operationId)));
+    try {
+      parseRuntimeCleanupPlan(wire);
+      throw new Error("expected validation error");
+    } catch (error) {
+      assert(error instanceof RuntimeWorkerValidationError, "invalid operation accepted");
+      assert(error.message.includes("removal_operation_id"), "wrong field rejected");
+    }
+  }
+});
 
 function lifecycle() {
   return {

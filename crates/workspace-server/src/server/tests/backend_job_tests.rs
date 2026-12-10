@@ -267,6 +267,7 @@ async fn backend_job_executing_cleanup_restart_fences_original_writers_at_each_c
                         "missing-operation".into(),
                         "missing-fingerprint".into()
                     )))),
+                    None,
                 )
                 .await
                 .is_err()
@@ -525,6 +526,7 @@ async fn job_cleanup_policy_staleness_retains_the_first_child_across_retry_and_n
             &reason,
             None,
             Some(&child),
+            None,
         )
         .await
         .unwrap();
@@ -540,7 +542,8 @@ async fn job_cleanup_policy_staleness_retains_the_first_child_across_retry_and_n
                 &worker,
                 &reason,
                 None,
-                Some(&child)
+                Some(&child),
+                None,
             )
             .await
             .is_err()
@@ -555,6 +558,7 @@ async fn job_cleanup_policy_staleness_retains_the_first_child_across_retry_and_n
             &reason,
             None,
             Some(&cold),
+            None,
         )
         .await
         .unwrap();

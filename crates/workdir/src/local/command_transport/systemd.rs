@@ -54,16 +54,8 @@ fn invalid() -> std::io::Error {
     std::io::Error::from(std::io::ErrorKind::Unsupported)
 }
 
-fn parse_memory_max(text: &str) -> std::io::Result<Option<u64>> {
-    match text.trim() {
-        "max" => Ok(None),
-        value => value.parse().map(Some).map_err(|_| invalid()),
-    }
-}
-
-async fn resolve_memory(root: &Path, common: &str, memory: Option<u64>) -> std::io::Result<u64> {
+async fn validate_ancestor_oom_policy(root: &Path, common: &str) -> std::io::Result<()> {
     let mut path = root.join(common.trim_start_matches('/'));
-    let mut limits = Vec::new();
     while path != root {
         if !path.starts_with(root)
             || tokio::fs::read_to_string(path.join("memory.oom.group"))
@@ -73,35 +65,11 @@ async fn resolve_memory(root: &Path, common: &str, memory: Option<u64>) -> std::
         {
             return Err(invalid());
         }
-        if memory.is_none() {
-            limits.push(parse_memory_max(
-                &tokio::fs::read_to_string(path.join("memory.max")).await?,
-            )?);
-        }
         if !path.pop() {
             return Err(invalid());
         }
     }
-    match memory {
-        Some(memory) => Ok(memory),
-        None => {
-            let memory = crate::command_host::automatic_memory_max(&limits).map_err(|reason| {
-                tracing::warn!("{reason}");
-                std::io::Error::new(std::io::ErrorKind::Unsupported, reason)
-            })?;
-            // Kernel memory.max is page-granular. Round automatic allocation down,
-            // never above the reserved share; this is not a RAM-capacity query.
-            let page = unsafe { libc::sysconf(libc::_SC_PAGESIZE) };
-            if page <= 0 {
-                return Err(invalid());
-            }
-            let memory = memory / page as u64 * page as u64;
-            if memory < crate::command_host::MIN_MEMORY_MAX {
-                return Err(invalid());
-            }
-            Ok(memory)
-        }
-    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -109,60 +77,43 @@ mod policy_tests {
     use super::*;
 
     #[tokio::test]
-    async fn default_budget_uses_common_ancestor_configuration_and_keeps_all_oom_guards() {
+    async fn ancestor_oom_guards_do_not_require_a_finite_memory_budget() {
         let root = tempfile::tempdir().unwrap();
         let common = root.path().join("user.slice/user@fixture.service");
         std::fs::create_dir_all(&common).unwrap();
         for path in [&common, &root.path().join("user.slice")] {
             std::fs::write(path.join("memory.oom.group"), "0\n").unwrap();
-            std::fs::write(path.join("memory.max"), "max\n").unwrap();
         }
         let name = "/user.slice/user@fixture.service";
-        assert!(resolve_memory(root.path(), name, None).await.is_err());
-        std::fs::write(common.join("memory.max"), "268435456\n").unwrap();
-        assert_eq!(
-            resolve_memory(root.path(), name, None).await.unwrap(),
-            64 << 20
-        );
-        std::fs::write(root.path().join("user.slice/memory.max"), "134217728\n").unwrap();
-        assert_eq!(
-            resolve_memory(root.path(), name, None).await.unwrap(),
-            32 << 20
-        );
-        assert_eq!(
-            resolve_memory(root.path(), name, Some(16 << 20))
+        for limit in ["max\n", "268435456\n"] {
+            std::fs::write(common.join("memory.max"), limit).unwrap();
+            validate_ancestor_oom_policy(root.path(), name)
                 .await
-                .unwrap(),
-            16 << 20
-        );
-        std::fs::write(root.path().join("user.slice/memory.oom.group"), "1\n").unwrap();
-        assert!(resolve_memory(root.path(), name, None).await.is_err());
+                .unwrap();
+        }
+        std::fs::remove_file(common.join("memory.max")).unwrap();
+        validate_ancestor_oom_policy(root.path(), name)
+            .await
+            .unwrap();
+        for path in [&common, &root.path().join("user.slice")] {
+            std::fs::write(path.join("memory.oom.group"), "1\n").unwrap();
+            assert!(
+                validate_ancestor_oom_policy(root.path(), name)
+                    .await
+                    .is_err()
+            );
+            std::fs::write(path.join("memory.oom.group"), "0\n").unwrap();
+        }
+        std::fs::remove_file(common.join("memory.oom.group")).unwrap();
         assert!(
-            resolve_memory(root.path(), name, Some(16 << 20))
+            validate_ancestor_oom_policy(root.path(), name)
                 .await
                 .is_err()
         );
-        std::fs::write(root.path().join("user.slice/memory.oom.group"), "0\n").unwrap();
-        std::fs::remove_file(common.join("memory.max")).unwrap();
-        assert!(resolve_memory(root.path(), name, None).await.is_err());
-    }
-
-    #[test]
-    fn kernel_memory_limit_is_finite_or_explicitly_unbounded_never_guessed() {
-        assert_eq!(parse_memory_max("max\n").unwrap(), None);
-        assert_eq!(parse_memory_max("67108864\n").unwrap(), Some(67108864));
-        for value in ["", "infinity", "-1", "18446744073709551616"] {
-            assert!(parse_memory_max(value).is_err());
-        }
     }
 }
 
-pub(super) async fn prepare(
-    memory: impl Into<Option<u64>>,
-    script: &str,
-    timeout_secs: u64,
-) -> std::io::Result<(Command, Scope)> {
-    let memory = memory.into();
+pub(super) async fn validate_host() -> std::io::Result<()> {
     // A sibling scope cannot protect the common user manager if its owning system
     // service propagates descendant OOM. Fail closed rather than editing policy.
     let uid = unsafe { libc::geteuid() };
@@ -186,7 +137,19 @@ pub(super) async fn prepare(
     {
         return Err(invalid());
     }
-    let memory = resolve_memory(Path::new("/sys/fs/cgroup"), common, memory).await?;
+    validate_ancestor_oom_policy(Path::new("/sys/fs/cgroup"), common).await
+}
+
+pub(super) async fn prepare(
+    memory: Option<u64>,
+    script: &str,
+    timeout_secs: u64,
+) -> std::io::Result<(Command, Scope)> {
+    validate_host().await?;
+    let (property_memory, expected_memory) = match memory {
+        Some(memory) => (memory.to_string(), memory.to_string()),
+        None => ("infinity".to_owned(), "max".to_owned()),
+    };
     let unit = format!("yoi-command-{}.scope", uuid::Uuid::now_v7().simple());
     let (parent, child) = std::os::unix::net::UnixStream::pair()?;
     parent.set_nonblocking(true)?;
@@ -202,7 +165,7 @@ pub(super) async fn prepare(
             "--slice=app.slice",
         ])
         .arg(format!("--unit={unit}"))
-        .arg(format!("--property=MemoryMax={memory}"))
+        .arg(format!("--property=MemoryMax={property_memory}"))
         // A host crash/aborted supervisor must not leave an indefinitely running
         // scope. Normal timeout/cancel still uses the provider's existing contract.
         .arg(format!(
@@ -221,7 +184,7 @@ pub(super) async fn prepare(
             WRAPPER,
             "yoi-command",
             &unit,
-            &memory.to_string(),
+            &expected_memory,
             script,
         ]);
     // Only async-signal-safe syscalls run between fork and exec. Capturing the
