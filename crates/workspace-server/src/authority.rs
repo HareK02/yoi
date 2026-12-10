@@ -1069,6 +1069,20 @@ pub(crate) fn ticket_event_detail(sequence: usize, event: &TicketEvent) -> Ticke
             TICKET_EVENT_BODY_LIMIT
         },
     );
+    let mut attributes = event.attributes.clone();
+    // Keep immutable send input out of the ordinary rendered-post projection.
+    // Delivery uses that input, never the mutable current post body.
+    attributes.remove("conversation_comment_input");
+    if ticket::ticket_comment_author(event).is_some() {
+        attributes.insert(
+            "mentions".into(),
+            serde_json::to_string(&ticket::ticket_comment_mentions(event))
+                .unwrap_or_else(|_| "[]".into()),
+        );
+        if let Some(reply_to) = ticket::ticket_comment_reply_to(event) {
+            attributes.insert("reply_to".into(), reply_to.to_owned());
+        }
+    }
     TicketEventDetail {
         is_initial: event.is_initial,
         edited_at: event.edited_at.clone(),
@@ -1090,7 +1104,7 @@ pub(crate) fn ticket_event_detail(sequence: usize, event: &TicketEvent) -> Ticke
         state_field: event.state_field.clone(),
         heading: event.heading.clone(),
         body: Some(body),
-        attributes: event.attributes.clone(),
+        attributes,
         references: event
             .references
             .iter()

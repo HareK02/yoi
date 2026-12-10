@@ -687,6 +687,9 @@ impl_openapi_schema!(
     TicketIntakeSummaryRequest,
     TicketListHttpQuery,
     TicketListResponse,
+    TicketMentionsQuery,
+    TicketMentionEntry,
+    TicketMentionsResponse,
     TicketMarkReadyRequest,
     TicketAssignmentsQuery,
     TicketAssignmentsPage,
@@ -716,6 +719,10 @@ impl_openapi_schema!(
     TicketShowRequest,
     TicketSummarySearchQuery,
     TicketThreadEventRequest,
+    TicketConversationCommentRequest,
+    TicketConversationCommentResponse,
+    TicketConversationDirectoryQuery,
+    TicketConversationDirectory,
     WorkspaceTicketTagListRequest,
     WorkspaceTicketTagMutationRequest,
     TicketTagsSetRequest,
@@ -3956,6 +3963,14 @@ pub trait ServerApi {
         #[path] working_directory_id: String,
         #[body] request: WorkingDirectoryRemovalRequest,
     ) -> Result<WorkingDirectoryRemovalResponse, WorkdirManagementApiError>;
+    #[get("/api/w/{workspace_id}/ticket-mentions", status = 200, error_status = 400, additional_error_statuses = [401, 403, 404, 500], bearer_auth = true, browser_auth = true)]
+    async fn ticket_mentions(
+        &self,
+        #[extension] context: ServerRequestContext,
+        #[path] workspace_id: String,
+        #[query] query: TicketMentionsQuery,
+    ) -> Result<TicketMentionsResponse, RepositoryApiError>;
+
     #[get("/api/tickets", status = 200, error_status = 400, additional_error_statuses = [500], bearer_auth = true, browser_auth = true)]
     async fn ticket_list_alias(
         &self,
@@ -4113,6 +4128,29 @@ pub trait ServerApi {
         #[path] workspace_id: String,
         #[path] id: String,
     ) -> Result<TicketDependencyCheckResponse, RepositoryApiError>;
+    #[post("/api/w/{workspace_id}/tickets/{id}/conversation-comments", status = 200, error_status = 400, additional_error_statuses = [401, 403, 404, 409, 500], bearer_auth = true, browser_auth = true)]
+    async fn ticket_conversation_comment(
+        &self,
+        #[extension] context: ServerRequestContext,
+        #[path] workspace_id: String,
+        #[path] id: String,
+        #[body] request: TicketConversationCommentRequest,
+    ) -> Result<TicketConversationCommentResponse, RepositoryApiError>;
+    #[get("/api/w/{workspace_id}/tickets/{id}/conversation-candidates", status = 200, error_status = 400, additional_error_statuses = [401, 403, 404, 500], bearer_auth = true, browser_auth = true)]
+    async fn ticket_conversation_candidates(
+        &self,
+        #[extension] context: ServerRequestContext,
+        #[path] workspace_id: String,
+        #[path] id: String,
+        #[query] query: TicketConversationDirectoryQuery,
+    ) -> Result<TicketConversationDirectory, RepositoryApiError>;
+    #[get("/api/w/{workspace_id}/tickets/{id}/conversation-members", status = 200, error_status = 400, additional_error_statuses = [401, 403, 404, 500], bearer_auth = true, browser_auth = true)]
+    async fn ticket_conversation_members(
+        &self,
+        #[extension] context: ServerRequestContext,
+        #[path] workspace_id: String,
+        #[path] id: String,
+    ) -> Result<TicketConversationDirectory, RepositoryApiError>;
     #[post("/api/w/{workspace_id}/tickets/{id}/thread-events", status = 204, error_status = 400, additional_error_statuses = [401, 403, 404, 409, 500], bearer_auth = true, browser_auth = true)]
     async fn ticket_thread_event_add(
         &self,
@@ -8587,6 +8625,33 @@ pub struct TicketListItemSummary {
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq, JsonSchema)]
 #[serde(deny_unknown_fields)]
+pub struct TicketMentionsQuery {
+    #[schemars(range(min = 1, max = 100))]
+    pub limit: Option<usize>,
+    pub cursor: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, JsonSchema)]
+#[cfg_attr(feature = "typescript", derive(ts_rs::TS))]
+#[serde(deny_unknown_fields)]
+pub struct TicketMentionEntry {
+    pub ticket_ref: String,
+    pub event_ref: String,
+    pub at: Option<String>,
+}
+
+/// Retained mention sources, not unread state, human-read receipts or work obligations.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, JsonSchema)]
+#[cfg_attr(feature = "typescript", derive(ts_rs::TS))]
+#[serde(deny_unknown_fields)]
+pub struct TicketMentionsResponse {
+    pub workspace_id: String,
+    pub items: Vec<TicketMentionEntry>,
+    pub next_cursor: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq, JsonSchema)]
+#[serde(deny_unknown_fields)]
 pub struct TicketListHttpQuery {
     pub states: Option<String>,
     #[schemars(range(min = 0, max = 1000))]
@@ -9346,6 +9411,62 @@ transparent_ticket_dto!(CreateTicketRecordRequest, ticket::NewTicket);
 transparent_ticket_dto!(EditTicketRecordItemRequest, ticket::TicketItemEdit);
 transparent_ticket_dto!(EditTicketPostRequest, ticket::TicketPostEdit);
 transparent_ticket_dto!(TicketPostSnapshots, (ticket::Ticket, ticket::Ticket));
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct TicketConversationCommentRequest {
+    pub operation_key: String,
+    pub body: String,
+    #[serde(default)]
+    pub mentions: Vec<ticket::TicketConversationPrincipal>,
+    #[serde(default)]
+    pub reply_to: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct TicketConversationDirectoryQuery {
+    pub cursor: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, JsonSchema)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+pub enum TicketConversationCandidate {
+    User {
+        account_id: String,
+        display_name: String,
+    },
+    Subject {
+        subject_id: String,
+        display_name: String,
+    },
+}
+
+impl TicketConversationCandidate {
+    pub fn new(principal: ticket::TicketConversationPrincipal, display_name: String) -> Self {
+        match principal {
+            ticket::TicketConversationPrincipal::User { account_id } => Self::User {
+                account_id,
+                display_name,
+            },
+            ticket::TicketConversationPrincipal::Subject { subject_id } => Self::Subject {
+                subject_id,
+                display_name,
+            },
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct TicketConversationDirectory {
+    pub candidates: Vec<TicketConversationCandidate>,
+    pub next_cursor: Option<String>,
+}
+
+transparent_ticket_dto!(
+    TicketConversationCommentResponse,
+    ticket::TicketConversationCommentReceipt
+);
 transparent_ticket_dto!(TicketThreadEventRequest, ticket::NewTicketEvent);
 transparent_ticket_dto!(TicketIntakeSummaryRequest, ticket::TicketIntakeSummary);
 transparent_ticket_dto!(CreateTicketRelationRequest, ticket::NewTicketRelation);

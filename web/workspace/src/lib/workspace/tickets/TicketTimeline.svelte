@@ -5,13 +5,14 @@
   import { relationLabel } from "./ticket-panel.ts";
   import { historyGaps, historyRefreshCursors, mergeHistory, readHistoryPage, refreshHistory, replacePost } from "./ticket-timeline.ts";
 
-  const { ticket, path, postRef = null, busy, load, save } = $props<{
+  const { ticket, path, postRef = null, busy, load, save, onreply } = $props<{
     ticket: TicketDetail;
     path: string;
     postRef?: string | null;
     busy: boolean;
     load: (post: TicketEventDetail) => Promise<TicketEventDetail>;
     save: (post: TicketEventDetail, body: string) => Promise<void>;
+    onreply?: (post: TicketEventDetail) => void;
   }>();
   const initial = untrack(() => ticket);
   let events = $state(initial.events);
@@ -137,7 +138,7 @@
   <section class="ticket-description" aria-label="Description">
     <h2>Description</h2>
     <div id={anchor(initialPost.event_ref)} tabindex="-1" data-selected={focusRef === initialPost.event_ref}>
-      <TicketPost post={initialPost} {busy} {load} save={saveAndReload} href={link(initialPost.event_ref)} />
+      <TicketPost post={initialPost} {busy} {load} save={saveAndReload} {onreply} openReply={openPost} href={link(initialPost.event_ref)} />
     </div>
   </section>
   <section class="ticket-discussion" aria-label="Conversation and activity">
@@ -154,7 +155,7 @@
         <h3>Referenced post</h3>
         <p class="workspace-empty-copy">Loaded separately. Surrounding history may not be loaded yet.</p>
         <div id={anchor(focused.event_ref)} tabindex="-1" data-selected={focusRef === focused.event_ref}>
-          <TicketPost post={focused} {busy} {load} save={saveAndReload} href={link(focused.event_ref)} />
+          <TicketPost post={focused} {busy} {load} save={saveAndReload} {onreply} openReply={openPost} href={link(focused.event_ref)} />
         </div>
       </section>
     {/each}
@@ -170,13 +171,13 @@
           <p class="ticket-history-reference"><a href={link(post.event_ref)} onclick={event => { event.preventDefault(); void reveal(post.event_ref); }}>Referenced post shown above</a></p>
         {:else if conversation.has(post.kind)}
           <div class="ticket-conversation-post" id={anchor(post.event_ref)} tabindex="-1" data-selected={focusRef === post.event_ref}>
-            <TicketPost {post} {busy} {load} save={saveAndReload} href={link(post.event_ref)} />
+            <TicketPost {post} {busy} {load} save={saveAndReload} {onreply} openReply={openPost} href={link(post.event_ref)} />
           </div>
         {:else}
           <details class="ticket-activity">
             <summary>{post.heading ?? relationLabel(post.kind)} <time datetime={post.at ?? undefined}>{post.at ? new Date(post.at).toLocaleString() : "Unknown time"}</time></summary>
             <div id={anchor(post.event_ref)} tabindex="-1" data-selected={focusRef === post.event_ref}>
-              <TicketPost {post} {busy} {load} save={saveAndReload} href={link(post.event_ref)} />
+              <TicketPost {post} {busy} {load} save={saveAndReload} {onreply} openReply={openPost} href={link(post.event_ref)} />
             </div>
           </details>
         {/if}

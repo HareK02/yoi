@@ -1,12 +1,15 @@
 <script lang="ts">
   import type { TicketEventDetail } from "#lib/generated/ticket-api.ts";
   import RichMarkdown from "#lib/workspace/console/RichMarkdown.svelte";
+  import { conversationPostContext } from "#lib/workspace/api/ticket-conversation.ts";
   import { relationLabel } from "./ticket-panel.ts";
 
-  const { post, busy, load, save, href } = $props<{
+  const { post, busy, load, save, href, onreply, openReply } = $props<{
     post: TicketEventDetail;
     busy: boolean;
     href?: string;
+    onreply?: (post: TicketEventDetail) => void;
+    openReply?: (reference: string) => Promise<void>;
     load: (post: TicketEventDetail) => Promise<TicketEventDetail>;
     save: (post: TicketEventDetail, body: string) => Promise<void>;
   }>();
@@ -116,11 +119,20 @@
     {#if displayed.from || displayed.to}<p>{displayed.from ?? "—"} → {displayed.to ?? "—"}</p>{/if}
     {#if displayed.reason && displayed.reason !== displayed.body}<RichMarkdown text={displayed.reason} />{/if}
     {#if displayed.body}<RichMarkdown text={displayed.body} />{:else if displayed.kind === "comment"}<p class="workspace-empty-copy">Empty post.</p>{/if}
-    {#each displayed.references as reference}<p>{reference}</p>{/each}
+    {#each displayed.references.filter((reference: string) => !/^(mention_user|mention_subject|reply_to):/.test(reference)) as reference}<p>{reference}</p>{/each}
     {#if displayed.body_truncated}
       <p class="workspace-empty-copy">This post is shortened.</p>
       <button class="workspace-secondary-button" type="button" disabled={busy || loading} onclick={() => void readFull(false)}>{loading ? "Loading post…" : "Read full post"}</button>
     {/if}
+  {/if}
+  {#if displayed.kind === "comment"}
+    {@const context = conversationPostContext(displayed.attributes)}
+    {#if context.mentions.length}<p class="workspace-empty-copy">Mentions: {context.mentions.map(mention => mention.display_name ?? (mention.kind === "user" ? "User" : "Subject")).join(", ")}</p>{/if}
+    <div class="ticket-comment-actions">
+      {#if context.replyTo && openReply}<button class="workspace-secondary-button" type="button" disabled={busy} onclick={() => void openReply?.(context.replyTo!)}>Read reply source</button>{/if}
+      {#if onreply}<button class="workspace-secondary-button" type="button" disabled={busy} onclick={() => onreply?.(displayed)}>Reply</button>{/if}
+    </div>
+    {#if context.invalid}<p class="workspace-callout">Conversation references could not be read.</p>{/if}
   {/if}
   {#if error}<p class="workspace-callout is-error" role="alert">{error}</p>{/if}
 </article>

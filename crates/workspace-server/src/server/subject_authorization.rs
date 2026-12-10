@@ -653,6 +653,40 @@ fn policy(api: &WorkspaceApi, subject_id: &str) -> ApiResult<Option<CurrentSubje
     WorkerAuthorityView::from(api).policy(subject_id)
 }
 
+/// Read admission for a conversation recipient does not issue an execution grant.
+pub(super) fn authorize_subject_operation(
+    api: &WorkspaceApi,
+    subject: &str,
+    request: &OperationAuthorizationRequest,
+) -> ApiResult<()> {
+    request.validate().map_err(denied)?;
+    if request.resource.workspace_id() != Some(api.workspace_id()) {
+        return Err(denied(
+            "conversation recipient belongs to another Workspace",
+        ));
+    }
+    let authority = WorkerAuthorityView::from(api);
+    let record = authority
+        .subject_store()?
+        .subject(subject)
+        .map_err(subjektiv_store_error)?
+        .ok_or_else(|| denied("conversation recipient is unavailable"))?;
+    if record.state != subjektiv::SubjectState::Active {
+        return Err(denied("conversation recipient is unavailable"));
+    }
+    let policy = authority
+        .policy(subject)?
+        .ok_or_else(|| denied("Subject permissions are unset"))?;
+    let needed = ScopedPermission {
+        operation: request.operation.clone(),
+        resource: request.resource.clone(),
+    };
+    if !policy.allows(&authority, &needed, false, subject)? {
+        return Err(denied("Subject is not authorized to receive this Ticket"));
+    }
+    Ok(())
+}
+
 pub(super) fn current_body_subject(
     api: &WorkspaceApi,
     worker: &RuntimeWorkerRef,
