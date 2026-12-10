@@ -53,6 +53,8 @@ const page = {
 function browseFixture(): TicketBrowseQueryResponse {
   return {
     record_authority: "sqlite",
+    state_totals: { open: 40, closed: 1000 },
+    pagination: null,
     page: { ...page, has_more: true, next_cursor: "opaque-cursor" },
     items: [{
       id: "ticket-id", resource_key: "T-1", title: "Minimal browse row",
@@ -65,7 +67,7 @@ function browseFixture(): TicketBrowseQueryResponse {
 Deno.test("Ticket browse accepts the generated minimal row and preserves cursor metadata without enriched query fields", () => {
   const fixture = browseFixture();
   const parsed = parseTicketBrowseQueryResponse(fixture);
-  assertEquals(parsed, { page: fixture.page, record_authority: "sqlite", items: fixture.items });
+  assertEquals(parsed, { state_totals: fixture.state_totals, pagination: null, page: fixture.page, record_authority: "sqlite", items: fixture.items });
   for (const field of ["evidence", "merge_requests", "content_digest", "snippet", "blocker_count", "current_worker"]) {
     assertEquals(field in parsed.items[0], false);
     assertThrows(() => parseTicketBrowseQueryResponse({ ...fixture, items: [{ ...fixture.items[0], [field]: null }] }), "unknown field");
@@ -115,7 +117,7 @@ Deno.test("Ticket browse rejects missing required fields, legacy states and malf
 
 Deno.test("Ticket browse validates envelope, pagination and collection bounds", () => {
   const fixture = browseFixture();
-  for (const field of ["items", "page", "record_authority"]) {
+  for (const field of ["items", "page", "record_authority", "state_totals", "pagination"]) {
     const wire: Record<string, unknown> = { ...fixture };
     delete wire[field];
     assertThrows(() => parseTicketBrowseQueryResponse(wire), `response.${field}`);
@@ -1202,4 +1204,16 @@ Deno.test("Ticket query no longer accepts or returns a single current Worker", (
   const response = { items: [item], page, record_authority: "sqlite" };
   assertEquals("current_worker" in parseTicketQueryResponse(response).items[0], false);
   assertThrows(() => parseTicketQueryResponse({ ...response, items: [{ ...item, current_worker: null }] }), "unknown field");
+});
+
+Deno.test("Ticket browse rejects unknown totals and incoherent numbered positions rather than showing false zero", () => {
+  const fixture = browseFixture();
+  const pagination = { page_number: 2, page_size: 30, total_items: 40, total_pages: 2 };
+  assertEquals(parseTicketBrowseQueryResponse({ ...fixture, pagination }).pagination, pagination);
+  for (const state_totals of [null, {}, { open: -1, closed: 0 }, { open: 0, closed: "0" }]) {
+    assertThrows(() => parseTicketBrowseQueryResponse({ ...fixture, state_totals }), "state_totals");
+  }
+  for (const changed of [{ page_number: 0 }, { page_number: 3 }, { page_size: 0 }, { total_items: -1 }, { total_pages: 3 }]) {
+    assertThrows(() => parseTicketBrowseQueryResponse({ ...fixture, pagination: { ...pagination, ...changed } }), "pagination");
+  }
 });

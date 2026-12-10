@@ -1889,8 +1889,30 @@ export function parseMergeRequestDetailResponse(
 export function parseTicketBrowseQueryResponse(value: unknown): TicketBrowseQueryResponse {
   const label = "Ticket browse response";
   const page = object(value, label);
-  exact(page, ["items", "page", "record_authority"], label);
+  exact(page, ["items", "page", "record_authority", "state_totals", "pagination"], label);
+  const totals = object(page.state_totals, `${label}.state_totals`);
+  exact(totals, ["open", "closed"], `${label}.state_totals`);
+  const state_totals = {
+    open: integer(totals.open, `${label}.state_totals.open`),
+    closed: integer(totals.closed, `${label}.state_totals.closed`),
+  };
+  let pagination: TicketBrowseQueryResponse["pagination"] = null;
+  if (page.pagination !== null) {
+    const numbered = object(page.pagination, `${label}.pagination`);
+    exact(numbered, ["page_number", "page_size", "total_items", "total_pages"], `${label}.pagination`);
+    pagination = {
+      page_number: integer(numbered.page_number, `${label}.pagination.page_number`, 1),
+      page_size: integer(numbered.page_size, `${label}.pagination.page_size`, 1, 100),
+      total_items: integer(numbered.total_items, `${label}.pagination.total_items`),
+      total_pages: integer(numbered.total_pages, `${label}.pagination.total_pages`, 1),
+    } as NonNullable<TicketBrowseQueryResponse["pagination"]>;
+    if (pagination.total_pages !== Math.max(1, Math.ceil(pagination.total_items / pagination.page_size)) || pagination.page_number > pagination.total_pages) {
+      throw new TicketBrowserContractError(`${label}.pagination is inconsistent`);
+    }
+  }
   return {
+    state_totals,
+    pagination,
     page: parseQueryPage(page.page, `${label}.page`),
     record_authority: string(page.record_authority, `${label}.record_authority`),
     items: array(page.items, `${label}.items`, (value, label): TicketBrowseQueryItem => {

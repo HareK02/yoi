@@ -505,8 +505,16 @@ async fn ticket_browse_current_closure_not_prior_or_reopened_and_workspace_isola
         conn.execute("INSERT INTO typed_ticket_tags(workspace_id,ticket_id,tag_id) VALUES('foreign',?1,'foreign-tag')",[&id])?;
         Ok(())
     }).unwrap();
-    let local = f.run(Default::default());
+    let local = f.run(TicketBrowseQueryRequest {
+        page_number: Some(1),
+        ..Default::default()
+    });
     assert_eq!(local.items.len(), 1);
+    assert_eq!(
+        local.state_totals,
+        TicketBrowseStateTotals { open: 0, closed: 1 }
+    );
+    assert_eq!(local.pagination.as_ref().unwrap().total_items, 1);
     assert!(local.items[0].tags.is_empty());
     assert!(
         f.run(TicketBrowseQueryRequest {
@@ -587,7 +595,7 @@ async fn ticket_browse_user_worker_principals_are_exact_current_identity_not_han
 async fn ticket_browse_plain_page_sql_uses_recent_index_without_history_or_graph() {
     let f = Fixture::new().await;
     f.ticket("first", Some("1"));
-    let (sql, values) = page_sql("w", &TicketBrowseQueryRequest::default(), None, 30);
+    let (sql, values) = page_sql("w", &TicketBrowseQueryRequest::default(), None, 30, None);
     for forbidden in [
         "typed_ticket_events",
         "typed_ticket_case_history",
@@ -707,4 +715,258 @@ async fn parent_filters_match_browse_and_authoritative_queries_and_bind_cursor_s
     let mut expected_roots = vec![parent, other, a];
     expected_roots.sort();
     assert_eq!(roots, expected_roots);
+}
+
+#[tokio::test]
+async fn ticket_browse_numbered_lookup_is_direct_stable_clamped_and_bounded() {
+    let f = Fixture::new().await;
+    let mut expected = Vec::new();
+    for i in 0..11 {
+        expected.push(f.ticket(&format!("match {i}"), Some("2")));
+    }
+    expected.sort();
+    let older = f.ticket("match older", Some("1"));
+    let null = f.ticket("match null", None);
+    expected.extend([older, null]);
+    f.ticket("not selected", Some("9"));
+    // A malformed off-page projection would fail rich/all-ticket hydration.
+    // Counts must not decode it, and a direct jump must not visit earlier pages.
+    f.assign(&expected[0], "off-page", Some("waiting"), true);
+    f.authority.store.with_conn(|conn| {
+        conn.execute("UPDATE ticket_worker_assignments SET tracking_json=json_object('status','waiting','progress',42) WHERE workspace_id='w' AND assignment_id='off-page'", [])?;
+        Ok(())
+    }).unwrap();
+    let query = TicketBrowseQueryRequest {
+        query: Some("match".into()),
+        page_number: Some(4),
+        limit: Some(3),
+        ..Default::default()
+    };
+    let page = f.run(query.clone());
+    assert_eq!(ids(&page), expected[9..12]);
+    assert_eq!(
+        page.state_totals,
+        TicketBrowseStateTotals {
+            open: 13,
+            closed: 0
+        }
+    );
+    assert_eq!(
+        page.pagination,
+        Some(TicketBrowsePagination {
+            page_number: 4,
+            page_size: 3,
+            total_items: 13,
+            total_pages: 5,
+        })
+    );
+    assert!(page.page.has_more);
+    assert!(page.page.next_cursor.is_none());
+    for requested in [5, 9, 1_000_000] {
+        let last = f.run(TicketBrowseQueryRequest {
+            page_number: Some(requested),
+            ..query.clone()
+        });
+        assert_eq!(ids(&last), expected[12..]);
+        assert_eq!(last.pagination.as_ref().unwrap().page_number, 5);
+        assert!(!last.page.has_more);
+    }
+    let empty = f.run(TicketBrowseQueryRequest {
+        query: Some("absent".into()),
+        page_number: Some(9),
+        ..query
+    });
+    assert!(empty.items.is_empty());
+    assert_eq!(empty.state_totals, TicketBrowseStateTotals::default());
+    assert_eq!(
+        empty.pagination,
+        Some(TicketBrowsePagination {
+            page_number: 1,
+            page_size: 3,
+            total_items: 0,
+            total_pages: 1,
+        })
+    );
+    assert!(!empty.page.has_more);
+    assert!(
+        f.authority
+            .query_ticket_browse(TicketBrowseQueryRequest {
+                query: Some("match".into()),
+                page_number: Some(1),
+                limit: Some(3),
+                ..Default::default()
+            })
+            .is_err(),
+        "the off-page sentinel must fail if actually hydrated"
+    );
+}
+
+#[tokio::test]
+async fn ticket_browse_state_totals_ignore_only_states_and_numbered_total_respects_them() {
+    let f = Fixture::new().await;
+    let parent = f.ticket("Parent", Some("9"));
+    let open = f.ticket("needle open", Some("3"));
+    let closed = f.ticket("needle closed", Some("2"));
+    let noise = f.ticket("not selected", Some("4"));
+    for id in [&open, &closed, &noise] {
+        f.tag(id, "selected");
+        f.assign(id, &format!("assign-{id}"), Some("waiting"), true);
+        f.backend
+            .set_ticket_parent(
+                id.clone().into(),
+                ticket::TicketParentSetRequest {
+                    expected: Default::default(),
+                    parent: Some(parent.clone()),
+                    operation_key: format!("parent-{id}"),
+                },
+            )
+            .unwrap();
+    }
+    f.closure(&closed, "close", TicketClosureReason::Completed, true);
+    let query = TicketBrowseQueryRequest {
+        parent: Some(ticket::TicketParentFilter::Parent { ticket: parent }),
+        query: Some("needle".into()),
+        states: vec![TicketState::Open],
+        tag_ids: vec!["selected".into()],
+        assigned_principal: Some(assigned_subject()),
+        handling_status: Some(ticket::TicketAssignmentTrackingStatus::Waiting),
+        page_number: Some(2),
+        limit: Some(1),
+        ..Default::default()
+    };
+    let both_totals = TicketBrowseStateTotals { open: 1, closed: 1 };
+    for (states, expected, total) in [
+        (vec![TicketState::Open], vec![open.clone()], 1),
+        (vec![TicketState::Closed], vec![closed.clone()], 1),
+        (vec![], vec![closed.clone()], 2),
+    ] {
+        let page = f.run(TicketBrowseQueryRequest {
+            states,
+            ..query.clone()
+        });
+        assert_eq!(ids(&page), expected);
+        assert_eq!(page.state_totals, both_totals);
+        assert_eq!(page.pagination.as_ref().unwrap().total_items, total);
+    }
+    // Closure-reason is not a state facet; it must still constrain the totals.
+    let reason = f.run(TicketBrowseQueryRequest {
+        closure_reason: Some(TicketClosureReason::Completed),
+        ..query.clone()
+    });
+    assert_eq!(
+        reason.state_totals,
+        TicketBrowseStateTotals { open: 0, closed: 1 }
+    );
+    assert_eq!(reason.pagination.as_ref().unwrap().total_items, 0);
+    assert!(reason.items.is_empty());
+    for filtered in [
+        TicketBrowseQueryRequest {
+            tag_ids: vec!["missing".into()],
+            ..query.clone()
+        },
+        TicketBrowseQueryRequest {
+            handling_status: Some(ticket::TicketAssignmentTrackingStatus::Done),
+            ..query.clone()
+        },
+        TicketBrowseQueryRequest {
+            assigned_principal: Some(ticket::TicketAssignmentPrincipalSnapshot::Subject {
+                subject_id: "missing".into(),
+            }),
+            ..query.clone()
+        },
+        TicketBrowseQueryRequest {
+            parent: Some(ticket::TicketParentFilter::None {}),
+            ..query
+        },
+    ] {
+        let result = f.run(filtered);
+        assert_eq!(result.state_totals, TicketBrowseStateTotals::default());
+        assert_eq!(result.pagination.as_ref().unwrap().total_items, 0);
+    }
+}
+
+#[tokio::test]
+async fn ticket_browse_numbered_input_validation_precedes_sql() {
+    let f = Fixture::new().await;
+    for query in [
+        TicketBrowseQueryRequest {
+            page_number: Some(0),
+            ..Default::default()
+        },
+        TicketBrowseQueryRequest {
+            page_number: Some(1_000_001),
+            ..Default::default()
+        },
+        TicketBrowseQueryRequest {
+            page_number: Some(1),
+            cursor: Some("anything".into()),
+            ..Default::default()
+        },
+    ] {
+        assert!(matches!(
+            f.authority.query_ticket_browse(query),
+            Err(Error::InvalidInput(_))
+        ));
+    }
+    let response = f.run(TicketBrowseQueryRequest {
+        page_number: Some(1),
+        limit: Some(1000),
+        ..Default::default()
+    });
+    assert_eq!(response.pagination.as_ref().unwrap().page_size, 100);
+    let cursor_mode = f.run(Default::default());
+    assert!(cursor_mode.pagination.is_none());
+}
+
+// Commit a real competing write between the aggregate read and page statement.
+// WAL must let it commit without changing the already-established read snapshot.
+#[tokio::test]
+async fn ticket_browse_counts_and_numbered_rows_share_one_read_snapshot() {
+    use rusqlite::hooks::{AuthAction, AuthContext, Authorization};
+    use std::sync::{Arc, Mutex};
+    let f = Fixture::new().await;
+    let id = f.ticket("snapshot", Some("1"));
+    let writer = Connection::open(f._dir.path().join("browse.db")).unwrap();
+    let outcome = Arc::new(Mutex::new(None));
+    let observed = outcome.clone();
+    f.authority.store.with_conn(|conn| {
+        conn.authorizer(Some(move |context: AuthContext<'_>| {
+            if matches!(context.action, AuthAction::Read { table_name: "typed_tickets", column_name: "title" }) {
+                let mut outcome = outcome.lock().unwrap();
+                if outcome.is_none() {
+                    *outcome = Some(writer.execute("UPDATE typed_tickets SET workflow_state='closed' WHERE workspace_id='w' AND ticket_id=?1", [&id]));
+                }
+            }
+            Authorization::Allow
+        }));
+        Ok(())
+    }).unwrap();
+    let query = TicketBrowseQueryRequest {
+        page_number: Some(1),
+        states: vec![TicketState::Open],
+        ..Default::default()
+    };
+    let before = f.run(query.clone());
+    f.authority
+        .store
+        .with_conn(|conn| {
+            conn.authorizer(None::<fn(AuthContext<'_>) -> Authorization>);
+            Ok(())
+        })
+        .unwrap();
+    assert_eq!(observed.lock().unwrap().take().unwrap().unwrap(), 1);
+    assert_eq!(
+        before.state_totals,
+        TicketBrowseStateTotals { open: 1, closed: 0 }
+    );
+    assert_eq!(before.pagination.as_ref().unwrap().total_items, 1);
+    assert_eq!(before.items.len(), 1);
+    assert_eq!(before.items[0].state, BrowserTicketState::Open);
+    let after = f.run(query);
+    assert_eq!(
+        after.state_totals,
+        TicketBrowseStateTotals { open: 0, closed: 1 }
+    );
+    assert_eq!(after.pagination.as_ref().unwrap().total_items, 0);
+    assert!(after.items.is_empty());
 }

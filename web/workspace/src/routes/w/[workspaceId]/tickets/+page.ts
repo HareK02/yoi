@@ -8,17 +8,26 @@ import {
   compileTicketSearch,
   DEFAULT_TICKET_SEARCH,
   ticketSearchNeedsTags,
+  ticketPageNumber,
 } from "#lib/workspace/tickets/ticket-search.ts";
 import type {
   TicketBrowseQueryRequest,
   WorkspaceTag,
 } from "#lib/generated/ticket-api.ts";
 import type { PageLoad } from "./$types";
+import { redirect } from "@sveltejs/kit";
 import { deferPage } from "#lib/workspace/navigation/deferred.ts";
 
 export const load = deferPage(async ({ fetch, params, url }: Parameters<PageLoad>[0]) => {
   const workspaceId = params.workspaceId;
   const search = url.searchParams.get("q") ?? DEFAULT_TICKET_SEARCH;
+  const pageNumber = ticketPageNumber(url.searchParams.get("page"));
+  const normalized = new URL(url);
+  normalized.searchParams.delete("page");
+  if (pageNumber > 1) normalized.searchParams.set("page", String(pageNumber));
+  if (normalized.searchParams.toString() !== url.searchParams.toString()) {
+    redirect(307, normalized.pathname + normalized.search);
+  }
   const loadTickets = async () => {
     let queryRequest: TicketBrowseQueryRequest | null = null;
     try {
@@ -49,7 +58,7 @@ export const load = deferPage(async ({ fetch, params, url }: Parameters<PageLoad
           after = next;
         }
       }
-      queryRequest = compileTicketSearch(search, tags);
+      queryRequest = { ...compileTicketSearch(search, tags), page_number: pageNumber };
       const tickets = await loadJson(
         fetch,
         workspaceApiPath(workspaceId, "/tickets/browse"),
@@ -73,5 +82,11 @@ export const load = deferPage(async ({ fetch, params, url }: Parameters<PageLoad
     }
   };
   const result = await loadTickets();
-  return { workspaceId, search, ...result };
+  const effectivePage = result.tickets.data?.pagination?.page_number;
+  if (effectivePage !== undefined && effectivePage !== pageNumber) {
+    normalized.searchParams.delete("page");
+    if (effectivePage > 1) normalized.searchParams.set("page", String(effectivePage));
+    redirect(307, normalized.pathname + normalized.search);
+  }
+  return { workspaceId, search, queryString: url.searchParams.toString(), ...result };
 });
