@@ -424,7 +424,7 @@ async fn workspace_config_apply_inspect_publishes_typed_cases_constraints_and_re
     // verification only: none of this text is parsed into production request arguments.
     let declarations = signature
         .lines()
-        .filter(|line| !line.trim_start().starts_with("///"))
+        .filter(|line| !line.trim_start().starts_with("* "))
         .collect::<Vec<_>>()
         .join(" ");
     let declarations = declarations
@@ -432,13 +432,13 @@ async fn workspace_config_apply_inspect_publishes_typed_cases_constraints_and_re
         .collect::<Vec<_>>()
         .join(" ");
     for expected in [
-        "operation apply_changes\n",
-        "changes: [union {",
-        "create({ path: string, content: string, content_type?: enum { decodal, text, }, }),",
-        "update({ path: string, content: string, }),",
-        "delete({ path: string, }),",
-        "rename({ from: string, to: string, }),",
-        "-> { digest: string, activation: string, }",
+        "operation apply_changes (",
+        "changes: [union (",
+        "create({ path: string content: string content_type?: ( decodal / text ) })",
+        "update({ path: string content: string })",
+        "delete({ path: string })",
+        "rename({ from: string to: string })",
+        "-> { digest: string activation: string }",
     ] {
         assert!(
             declarations.contains(expected),
