@@ -6330,10 +6330,33 @@ impl WorkspaceApi {
             Error::Store("claimed Backend Job Worker cleanup lost its binding".to_string())
         })?;
 
+        // A result receiver may append a successor after execution settlement,
+        // while this exact removal operation is still running. Refresh the CAS
+        // observation without accepting any change to the original history prefix.
+        let removal_history = || -> Result<Vec<BackendJobAttemptRecord>> {
+            let current = self
+                .store
+                .list_backend_job_attempts(self.workspace_id(), job_id)?;
+            if !history.iter().all(|before| {
+                current.iter().any(|after| {
+                    let mut after = after.clone();
+                    after.result_application_disposition = before.result_application_disposition;
+                    after.result_application_recorded_at =
+                        before.result_application_recorded_at.clone();
+                    after == *before
+                })
+            }) {
+                return Err(Error::RepositoryConflict(
+                    "Original cleanup history changed during removal".into(),
+                ));
+            }
+            Ok(current)
+        };
         let record_failure = |category: &str,
                               detail: &str,
                               cause: Option<&crate::backend_job::BackgroundFailure>|
          -> Result<()> {
+            let history = removal_history()?;
             self.store
                 .finish_backend_job_worker_cleanup_owned_with_cause(
                     &self.config.workspace_id,
@@ -6370,6 +6393,7 @@ impl WorkspaceApi {
         };
         let complete = || -> Result<()> {
             self.require_backend_job_attempt_effects_ended(&attempt)?;
+            let history = removal_history()?;
             self.store
                 .finish_backend_job_worker_cleanup_owned_with_cause(
                     &self.config.workspace_id,

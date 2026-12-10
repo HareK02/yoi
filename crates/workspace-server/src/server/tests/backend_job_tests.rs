@@ -1838,12 +1838,13 @@ async fn backend_job_input_response_loss_is_owned_until_deadline_without_resubmi
     );
     let worker = failed.worker.clone().unwrap();
     // The substituted callee returned Errored before saving an acceptance receipt.
-    // Stop can join its fixture execution, but cannot attest this exact run ended.
+    // Missing input provenance remains diagnostic: normal Stopped plus the exact
+    // Worker binding and Host drain still prove execution termination.
     let cleaned = wait_for_backend_job_worker_cleanup(
         &api,
         &request.job_id,
         &failed.attempt_id,
-        BackendJobWorkerCleanupState::Failed,
+        BackendJobWorkerCleanupState::Completed,
     )
     .await;
     assert_eq!(cleaned.state, BackendJobAttemptState::Failed);
@@ -1858,50 +1859,51 @@ async fn backend_job_input_response_loss_is_owned_until_deadline_without_resubmi
     assert_eq!(cleaned.worker, failed.worker);
     assert_eq!(cleaned.runtime_run_id, failed.runtime_run_id);
     assert_eq!(cleaned.deadline_at, failed.deadline_at);
+    assert!(cleaned.worker_cleanup_failure_category.is_none());
+    assert!(cleaned.worker_cleanup_failure_detail.is_none());
+    assert!(cleaned.worker_cleanup_completed_at.is_some());
+    api.require_backend_job_attempt_effects_ended(&cleaned)
+        .unwrap();
+    job_result_consumers::consume(&api, &request.job_id, &failed.attempt_id).unwrap();
     assert_eq!(
-        cleaned.worker_cleanup_failure_category.as_deref(),
-        Some("backend_job_cleanup_effects_unconfirmed")
-    );
-    assert!(
-        cleaned
-            .worker_cleanup_failure_detail
-            .as_deref()
+        api.config_store
+            .job_result_handling(TEST_WORKSPACE_ID, &request.job_id, &failed.attempt_id)
             .unwrap()
-            .contains(
-                "Runtime receipt does not prove exact Controller/Feature/background termination"
-            )
+            .unwrap()
+            .state,
+        "completed"
     );
-    assert!(cleaned.worker_cleanup_completed_at.is_none());
-    assert!(
-        api.require_backend_job_attempt_effects_ended(&cleaned)
-            .is_err()
-    );
-    assert!(api.retry_backend_job(&request.job_id).is_err());
     let retained = api
         .store
         .get_backend_job(TEST_WORKSPACE_ID, &request.job_id)
         .unwrap()
         .unwrap();
-    assert_eq!(retained.state, BackendJobState::Finalizing);
+    assert_eq!(retained.state, BackendJobState::Failed);
+    assert!(retained.completed_at.is_some());
     assert_eq!(retained.failure_category.as_deref(), Some("timeout"));
     assert_eq!(retained.request, request);
     assert_eq!(
         retained.input_disposition,
         crate::backend_job::JobInputDisposition::Available
     );
-    assert!(api.runtime.worker(&worker).is_ok());
+    assert!(matches!(
+        api.runtime.worker(&worker),
+        Err(RuntimeRegistryError::UnknownWorker { .. })
+    ));
     assert!(
         api.store
             .get_worker_registry(TEST_WORKSPACE_ID, &worker)
             .unwrap()
-            .is_some()
+            .is_none()
     );
-    assert!(
+    assert_eq!(
         api.config_store
-            .recover_worker_removal_execution(TEST_WORKSPACE_ID, &worker)
+            .recover_worker_removal_plan(TEST_WORKSPACE_ID, &worker)
             .unwrap()
-            .is_none(),
-        "unconfirmed exact run termination must not authorize canonical removal"
+            .unwrap()
+            .state,
+        crate::retention::WorkerRemovalPlanState::Succeeded,
+        "canonical removal must retain its own administrative completion receipt"
     );
     assert_eq!(
         execution.take_inputs().len(),
@@ -2758,8 +2760,27 @@ async fn finalizing_journal_mixed_history_retires_input_without_refencing_comple
         .run_backend_job_cleanup(cleaned.clone())
         .await
         .unwrap();
+    restarted.stop_backend_job_recovery().await;
+    let outcome = read_job();
+    assert_eq!(outcome.state, BackendJobState::Completed);
+    assert_eq!(outcome.result, before.result);
+    assert_eq!(outcome.input_digest, before.input_digest);
+    assert!(outcome.completed_at.is_some());
+    // Common cleanup only schedules domain delivery. Drain that scheduler and
+    // replay the durable receiver explicitly before asserting Journal retirement.
+    job_result_consumers::consume(&restarted, &request.job_id, &current_id).unwrap();
+    assert_eq!(
+        restarted
+            .config_store
+            .job_result_handling(api.workspace_id(), &request.job_id, &current_id)
+            .unwrap()
+            .unwrap()
+            .state,
+        "completed"
+    );
     let settled = read_job();
-    assert_eq!(settled.state, BackendJobState::Completed);
+    assert_eq!(settled.state, outcome.state);
+    assert_eq!(settled.completed_at, outcome.completed_at);
     assert_eq!(settled.input_disposition, JobInputDisposition::Reclaimed);
     assert_eq!(settled.result, before.result);
     assert_eq!(settled.input_digest, before.input_digest);
@@ -2778,7 +2799,10 @@ async fn finalizing_journal_mixed_history_retires_input_without_refencing_comple
             .unwrap()
             .is_empty()
     );
+    restarted.backend_job_recovery.resume_after_test_pause();
     restarted.run_backend_job_cleanup(cleaned).await.unwrap();
+    restarted.stop_backend_job_recovery().await;
+    job_result_consumers::consume(&restarted, &request.job_id, &current_id).unwrap();
     assert_eq!(read_job(), settled);
     assert!(
         execution.take_inputs().is_empty(),
@@ -2856,18 +2880,33 @@ async fn finalizing_cleanup_commit_survives_terminal_save_failure_and_reopen_wit
         }).unwrap();
         api.backend_job_recovery.resume_after_test_pause();
         assert!(api.schedule_backend_job_worker_cleanup(&attempt));
-        let cleaned = wait_for_backend_job_worker_cleanup(
+        // Terminal persistence now precedes administrative deletion. Its injected
+        // failure retains the execution fence, but must not claim cleanup success.
+        let blocked = wait_for_backend_job_worker_cleanup(
             &api,
             &request.job_id,
             &attempt.attempt_id,
-            BackendJobWorkerCleanupState::Completed,
+            BackendJobWorkerCleanupState::Failed,
         )
         .await;
         api.stop_backend_job_recovery().await;
         assert!(
-            api.require_backend_job_attempt_effects_ended(&cleaned)
+            api.require_backend_job_attempt_effects_ended(&blocked)
                 .is_ok()
         );
+        assert_eq!(
+            blocked.worker_cleanup_failure_category.as_deref(),
+            Some("backend_job_cleanup_effects_unconfirmed")
+        );
+        assert!(
+            blocked
+                .worker_cleanup_failure_detail
+                .as_deref()
+                .unwrap()
+                .contains("injected terminal save failure")
+        );
+        assert!(blocked.worker_cleanup_completed_at.is_none());
+        assert!(api.runtime.worker(&worker).is_ok());
         let unsettled = api
             .store
             .get_backend_job(api.workspace_id(), &request.job_id)
@@ -2888,6 +2927,46 @@ async fn finalizing_cleanup_commit_survives_terminal_save_failure_and_reopen_wit
                 Ok(())
             })
             .unwrap();
+        // Resume the same fenced attempt after the outcome-save fault clears.
+        // Only this successful administrative pass may release the Host resource.
+        api.backend_job_recovery.resume_after_test_pause();
+        api.run_backend_job_cleanup(blocked).await.unwrap();
+        api.stop_backend_job_recovery().await;
+        let cleaned = api
+            .store
+            .get_backend_job_attempt(api.workspace_id(), &request.job_id, &attempt.attempt_id)
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            cleaned.worker_cleanup_state,
+            Some(BackendJobWorkerCleanupState::Completed)
+        );
+        assert!(cleaned.worker_cleanup_completed_at.is_some());
+        api.require_backend_job_attempt_effects_ended(&cleaned)
+            .unwrap();
+        job_result_consumers::consume(&api, &request.job_id, &attempt.attempt_id).unwrap();
+        let receipt = api
+            .config_store
+            .job_result_handling(api.workspace_id(), &request.job_id, &attempt.attempt_id)
+            .unwrap()
+            .unwrap();
+        assert_eq!(receipt.state, "completed");
+        let committed = api
+            .store
+            .get_backend_job(api.workspace_id(), &request.job_id)
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            committed.state,
+            if success {
+                BackendJobState::Completed
+            } else {
+                BackendJobState::Failed
+            }
+        );
+        assert!(committed.completed_at.is_some());
+        assert_eq!(committed.result, accepted.result);
+        assert_eq!(committed.failure_detail, accepted.failure_detail);
         // Private fixture interruption after saved cleanup. Runtime storage and the
         // original admission file may now be absent; saved exact fences remain.
         let mut admission = api.config.database_path.as_os_str().to_owned();
@@ -2905,7 +2984,8 @@ async fn finalizing_cleanup_commit_survives_terminal_save_failure_and_reopen_wit
                 .list_backend_job_worker_cleanups(api.workspace_id(), None, 100)
                 .unwrap()
                 .len(),
-            1
+            0,
+            "execution and administrative cleanup settled before reopen"
         );
         restarted
             .run_backend_job_cleanup(cleaned.clone())
@@ -2925,6 +3005,16 @@ async fn finalizing_cleanup_commit_survives_terminal_save_failure_and_reopen_wit
             }
         );
         assert!(settled.completed_at.is_some());
+        assert_eq!(settled, committed);
+        job_result_consumers::consume(&restarted, &request.job_id, &attempt.attempt_id).unwrap();
+        assert_eq!(
+            restarted
+                .config_store
+                .job_result_handling(api.workspace_id(), &request.job_id, &attempt.attempt_id,)
+                .unwrap()
+                .unwrap(),
+            receipt
+        );
         assert_eq!(settled.result, accepted.result);
         assert_eq!(settled.failure_detail, accepted.failure_detail);
         assert_eq!(settled.request.input, request.input);
