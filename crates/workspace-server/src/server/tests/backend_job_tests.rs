@@ -3050,13 +3050,13 @@ async fn finalizing_cleanup_commit_survives_terminal_save_failure_and_reopen_wit
                 })
         });
         assert!(restarted.schedule_backend_job_worker_cleanup(&cleaned));
-        tokio::time::timeout(Duration::from_secs(10), async {
+        tokio::time::timeout(std::time::Duration::from_secs(10), async {
             while restarted
                 .backend_job_recovery
                 .cleanup_owner_ids()
                 .contains(&cleaned.attempt_id)
             {
-                tokio::time::sleep(Duration::from_millis(10)).await;
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
             }
         })
         .await
