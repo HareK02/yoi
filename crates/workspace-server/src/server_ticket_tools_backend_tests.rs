@@ -435,7 +435,7 @@ async fn ticket_public_roundtrip_observed_answer_replays_without_changing_waitin
                 .await
                 .unwrap();
             let post = if view == "post" {
-                &result
+                &result["post"]
             } else {
                 result["thread"]
                     .as_array()
