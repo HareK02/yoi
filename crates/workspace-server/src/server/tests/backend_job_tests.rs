@@ -3036,8 +3036,70 @@ async fn finalizing_cleanup_commit_survives_terminal_save_failure_and_reopen_wit
                 .unwrap()
                 .is_empty()
         );
-        assert!(!restarted.schedule_backend_job_worker_cleanup(&cleaned));
-        restarted.run_backend_job_cleanup(cleaned).await.unwrap();
+        let removal_before = cleaned.worker.as_ref().map(|worker| {
+            restarted
+                .config_store
+                .recover_worker_removal_execution(api.workspace_id(), worker)
+                .unwrap()
+                .map(|saved| {
+                    (
+                        saved.plan.operation_id,
+                        saved.plan.input_fingerprint,
+                        saved.plan.state,
+                    )
+                })
+        });
+        assert!(restarted.schedule_backend_job_worker_cleanup(&cleaned));
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while restarted
+                .backend_job_recovery
+                .cleanup_owner_ids()
+                .contains(&cleaned.attempt_id)
+            {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect(
+            "admitted completed-history owner actually returns without its removed Host resource",
+        );
+        restarted
+            .run_backend_job_cleanup(cleaned.clone())
+            .await
+            .unwrap();
+        assert_eq!(
+            restarted
+                .store
+                .get_backend_job(api.workspace_id(), &request.job_id)
+                .unwrap()
+                .unwrap(),
+            committed
+        );
+        assert_eq!(
+            restarted
+                .config_store
+                .job_result_handling(api.workspace_id(), &request.job_id, &attempt.attempt_id)
+                .unwrap()
+                .unwrap(),
+            receipt
+        );
+        let removal_after = cleaned.worker.as_ref().map(|worker| {
+            restarted
+                .config_store
+                .recover_worker_removal_execution(api.workspace_id(), worker)
+                .unwrap()
+                .map(|saved| {
+                    (
+                        saved.plan.operation_id,
+                        saved.plan.input_fingerprint,
+                        saved.plan.state,
+                    )
+                })
+        });
+        assert_eq!(
+            removal_after, removal_before,
+            "duplicate admission cannot mint or repeat a removal operation"
+        );
         assert!(
             execution.take_inputs().is_empty(),
             "finalization must not rerun saved input"
