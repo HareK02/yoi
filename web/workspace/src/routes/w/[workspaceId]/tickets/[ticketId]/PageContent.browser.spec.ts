@@ -56,20 +56,12 @@ async function unknownComment() {
     }),
   );
   const view = render(PageContent, { data: first });
-  const picker = view.getByText("Mention people").closest("details")!;
-  picker.open = true;
-  await fireEvent(picker, new Event("toggle"));
-  await waitFor(() =>
-    expect(view.getByRole("checkbox", { name: "Producer · Subject" }))
-      .toBeTruthy()
-  );
-  await fireEvent.click(
-    view.getByRole("checkbox", { name: "Producer · Subject" }),
-  );
   await fireEvent.click(view.getByRole("button", { name: "Reply" }));
-  await fireEvent.input(view.getByRole("textbox", { name: "Comment" }), {
-    target: { value: "Unknown comment draft" },
-  });
+  const input = view.getByRole("textbox", { name: "Comment" }) as HTMLTextAreaElement;
+  await fireEvent.input(input, { target: { value: "Unknown comment draft @Pro", selectionStart: 26, selectionEnd: 26 } });
+  await fireEvent.focus(input);
+  await waitFor(() => expect(view.getByRole("option", { name: "Producer Subject · producer" })).toBeTruthy());
+  await fireEvent.click(view.getByRole("option", { name: "Producer Subject · producer" }));
   await fireEvent.click(view.getByRole("button", { name: "Add comment" }));
   await waitFor(() =>
     expect(view.getByRole("button", { name: "Retry exact comment" }))
@@ -77,7 +69,7 @@ async function unknownComment() {
   );
   expect(writes).toHaveLength(1);
   expect(JSON.parse(writes[0].body)).toMatchObject({
-    body: "Unknown comment draft",
+    body: "Unknown comment draft @Producer ",
     mentions: [{ kind: "subject", subject_id: "producer" }],
     reply_to: first.ticket.data.initial_post.event_ref,
   });
@@ -89,14 +81,13 @@ test("same-Ticket refresh preserves unknown comment draft, mention, reply and ex
   await view.rerender({ data: data("T-1", "Fresh server body") });
   expect(view.getByRole("textbox", { name: "Comment" })).toHaveProperty(
     "value",
-    "Unknown comment draft",
+    "Unknown comment draft @Producer ",
   );
   expect(view.getByRole("textbox", { name: "Comment" })).toHaveProperty(
     "disabled",
     true,
   );
-  expect(view.getByRole("checkbox", { name: "Producer · Subject" }))
-    .toHaveProperty("checked", true);
+  expect(view.getByRole("list", { name: "Mentions" }).textContent).toContain("Subject · producer");
   expect(view.getByRole("button", { name: "Cancel reply" })).toBeTruthy();
   await fireEvent.click(
     view.getByRole("button", { name: "Retry exact comment" }),
@@ -117,19 +108,14 @@ test("different Ticket isolates draft, mention candidates and selection, reply a
     "disabled",
     false,
   );
-  expect(view.queryByRole("checkbox", { name: "Producer · Subject" }))
-    .toBeNull();
-  expect(view.queryByText("Mentioning: Producer")).toBeNull();
+  expect(view.queryByRole("list", { name: "Mentions" })).toBeNull();
   expect(view.queryByRole("button", { name: "Cancel reply" })).toBeNull();
   expect(view.queryByRole("button", { name: "Retry exact comment" }))
     .toBeNull();
-  const picker = view.getByText("Mention people").closest("details")!;
-  picker.open = true;
-  await fireEvent(picker, new Event("toggle"));
-  await waitFor(() =>
-    expect(view.getByRole("checkbox", { name: "Second Producer · Subject" }))
-      .toHaveProperty("checked", false)
-  );
+  const input = view.getByRole("textbox", { name: "Comment" });
+  await fireEvent.input(input, { target: { value: "@", selectionStart: 1, selectionEnd: 1 } });
+  await fireEvent.focus(input);
+  await waitFor(() => expect(view.getByRole("option", { name: "Second Producer Subject · producer" })).toBeTruthy());
   await fireEvent.input(view.getByRole("textbox", { name: "Comment" }), {
     target: { value: "New Ticket comment" },
   });

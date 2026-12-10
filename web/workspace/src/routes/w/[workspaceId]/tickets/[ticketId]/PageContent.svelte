@@ -1,5 +1,7 @@
 <script lang="ts">
   import { untrack } from "svelte";
+  import MentionComposer from "#lib/workspace/tickets/MentionComposer.svelte";
+  import { mentionIdentityLabel } from "#lib/workspace/tickets/mention-draft.ts";
   import TicketTimeline from "#lib/workspace/tickets/TicketTimeline.svelte";
   import TicketTags from "#lib/workspace/tickets/TicketTags.svelte";
   import TicketRelatedWorkers from "#lib/workspace/tickets/TicketRelatedWorkers.svelte";
@@ -81,6 +83,7 @@
   let ticket = $state<TicketDetail>(loadedTicket);
   const mergeRequests = $derived(ticket.merge_requests);
   let editing = $state(false);
+  let editingTargets = $state(false);
   let editTitle = $state(loadedTicket.title);
   let targetDrafts = $state<EditableTicketTarget[]>(
     editableTargets(loadedTicket.targets),
@@ -104,8 +107,7 @@
   let membersLoading = $state(false);
   let candidateCursor = $state<string | null>(null);
   let candidateError = $state<string | null>(null);
-  let recipientKeys = $state<string[]>([]);
-  const recipients = $derived(candidates.filter((candidate) => recipientKeys.includes(conversationIdentityKey(candidate))));
+  let recipients = $state<ConversationCandidate[]>([]);
   let replyTo = $state<TicketEventDetail | null>(null);
   let commentInput: HTMLTextAreaElement | undefined = $state();
   let commentOperation = $state<ObservedOperation | null>(null);
@@ -158,6 +160,7 @@
     editTitle = updatedTicket.title;
     targetDrafts = editableTargets(updatedTicket.targets);
     editing = false;
+    editingTargets = false;
     caseComment = null;
     commentError = null;
     closureReason = "unknown";
@@ -172,7 +175,7 @@
     candidatesLoading = false;
     candidateCursor = null;
     candidateError = null;
-    recipientKeys = [];
+    recipients = [];
     replyTo = null;
     commentOperation = null;
     commentSaved = false;
@@ -291,7 +294,7 @@
 
   async function saveTarget(event: SubmitEvent) {
     event.preventDefault();
-    await mutate("target", "", targetEditBody(), "PATCH");
+    if (await mutate("target", "", targetEditBody(), "PATCH")) editingTargets = false;
   }
 
   function selectedClosureReason(): TicketClosureReason {
@@ -357,6 +360,12 @@
     return typeof reason === "string" ? relationLabel(reason) : reason.other;
   }
 
+  $effect(() => {
+    ticketPath;
+    ticket;
+    untrack(() => void loadMembers());
+  });
+
   async function loadMembers(): Promise<void> {
     if (membersLoading) return;
     const generation = routeGeneration;
@@ -417,7 +426,7 @@
       commentOperation = null;
       commentSaved = true;
       threadBody = "";
-      recipientKeys = [];
+      recipients = [];
       replyTo = null;
       const updated = await workspaceApiJson(path, parseTicketDetail, TICKET_BROWSER_API_MAX_RESPONSE_BYTES);
       if (generation !== routeGeneration) return;
@@ -495,6 +504,15 @@
       </div>
       <h1>{ticket.title}</h1>
       {#if ticket.state === "closed" && ticket.current_closure}<p><strong>Closure reason:</strong> {closureReasonLabel(ticket.current_closure.reason)}</p>{/if}
+      <div class="ticket-participants" aria-label="Conversation participants">
+        <span class="ticket-participants-label">Participants</span>
+        {#if members.length}
+          <ul>{#each members.slice(0, 5) as member (conversationIdentityKey(member))}<li title={mentionIdentityLabel(member)}>{member.display_name} <small>{member.kind === "user" ? "User" : "Subject"}</small></li>{/each}</ul>
+          {#if members.length > 5}<details><summary>{members.length - 5} more</summary><ul>{#each members.slice(5) as member (conversationIdentityKey(member))}<li title={mentionIdentityLabel(member)}>{member.display_name} <small>{member.kind === "user" ? "User" : "Subject"}</small></li>{/each}</ul></details>{/if}
+        {:else if !membersLoading && !membersError}<span class="workspace-empty-copy">None yet</span>{/if}
+        {#if membersLoading}<span role="status">Loading participants…</span>{/if}
+        {#if membersError}<span role="alert">Participants unavailable.</span><button type="button" class="workspace-secondary-button" onclick={() => void loadMembers()}>Retry participants</button>{/if}
+      </div>
     </div>
   </header>
 
@@ -514,13 +532,6 @@
         {/key}
         <form class="ticket-control-form ticket-thread-composer" aria-label="Add a comment" onsubmit={appendThread}>
           <BevelLine decorative />
-          <details class="ticket-conversation-members" ontoggle={(event) => { if (event.currentTarget.open) void loadMembers(); }}>
-            <summary>Conversation members</summary>
-            <p class="workspace-empty-copy">Participation is not an obligation to work or reply, and grants no access.</p>
-            {#if membersLoading}<p role="status">Loading members…</p>{/if}
-            {#if membersError}<p class="workspace-callout is-error" role="alert">{membersError}</p>{/if}
-            {#if members.length}<ul>{#each members as member (conversationIdentityKey(member))}<li>{member.display_name} · {member.kind === "user" ? "User" : "Subject"}</li>{/each}</ul>{:else if !membersLoading && !membersError}<p class="workspace-empty-copy">No conversation members recorded yet.</p>{/if}
-          </details>
           {#if replyTo}
             <div class="ticket-reply-context">
               <p>Replying to <a href={`?post=${encodeURIComponent(replyTo.event_ref)}`}>{replyTo.author ?? "comment"} · {prettyDate(replyTo.at)}</a></p>
@@ -528,30 +539,9 @@
               <button class="workspace-secondary-button" type="button" disabled={busy !== null || commentOperation !== null} onclick={() => { replyTo = null; }}>Cancel reply</button>
             </div>
           {/if}
-          <label>Comment<textarea bind:this={commentInput} bind:value={threadBody} rows="5" required disabled={busy !== null || commentOperation !== null}></textarea></label>
-          {#if threadRole === "comment"}
-            <details class="ticket-mention-picker" ontoggle={(event) => { if (event.currentTarget.open && !candidatesLoaded) void loadCandidates(); }}>
-              <summary>Mention people{recipients.length ? ` (${recipients.length})` : ""}</summary>
-              <p class="workspace-empty-copy">Mentioned people join the conversation. This does not assign work or grant access.</p>
-              {#if candidatesLoading}<p role="status">Loading people…</p>{/if}
-              {#if candidateError}
-                <p class="workspace-callout is-error" role="alert">{candidateError}</p>
-                <button class="workspace-secondary-button" type="button" disabled={candidatesLoading} onclick={() => void loadCandidates(candidatesLoaded)}>Retry loading people</button>
-              {/if}
-              {#if candidates.length}
-                <fieldset disabled={busy !== null || caseOperation !== null || commentOperation !== null}>
-                  <legend>Mention recipients</legend>
-                  {#each candidates as candidate (conversationIdentityKey(candidate))}
-                    <label class="ticket-mention-choice"><input type="checkbox" bind:group={recipientKeys} value={conversationIdentityKey(candidate)} />{candidate.display_name} · {candidate.kind === "user" ? "User" : "Subject"}</label>
-                  {/each}
-                </fieldset>
-              {:else if candidatesLoaded && !candidatesLoading}
-                <p class="workspace-empty-copy">No people available to mention.</p>
-              {/if}
-              {#if candidateCursor}<button class="workspace-secondary-button" type="button" disabled={candidatesLoading} onclick={() => void loadCandidates(true)}>Load more people</button>{/if}
-            </details>
-            {#if recipients.length}<p class="workspace-empty-copy">Mentioning: {recipients.map((candidate) => candidate.display_name).join(", ")}</p>{/if}
-          {/if}
+          <MentionComposer bind:value={threadBody} bind:recipients bind:input={commentInput}
+            disabled={busy !== null || commentOperation !== null || caseOperation !== null} enabled={threadRole === "comment"}
+            {candidates} loading={candidatesLoading} loaded={candidatesLoaded} error={candidateError} hasMore={candidateCursor !== null} load={(more = false) => void loadCandidates(more)} />
           {#if commentOperation}
             <p role="status">Comment outcome unconfirmed. Retry the exact same comment; a refresh alone does not confirm that it was saved.</p>
             <button class="workspace-secondary-button" type="button" disabled={busy !== null} onclick={() => commentOperation && void runComment(commentOperation)}>Retry exact comment</button>
@@ -610,8 +600,8 @@
     <aside class="ticket-control-rail" aria-label="Ticket details">
       <div class="ticket-mobile-sidebar-divider"><BevelLine decorative /></div>
       <section class="ticket-control-card ticket-resources" aria-label="Repository resources">
-        <div class="ticket-section-heading"><h2>Repository resources</h2><span>{ticket.targets.length}</span></div>
-        <ul class="ticket-resource-summary">
+        <div class="ticket-section-heading"><h2>Repository resources</h2>{#if !editingTargets}<button class="workspace-secondary-button" type="button" disabled={busy !== null} onclick={() => { editingTargets = true; }}>Edit resources</button>{/if}</div>
+        {#if !editingTargets}<ul class="ticket-resource-summary">
           {#each ticket.targets as target}
             <li>
               <strong>{target.repository_key}</strong>
@@ -621,12 +611,10 @@
           {:else}
             <li class="workspace-empty-copy">No repository targets.</li>
           {/each}
-        </ul>
+        </ul>{/if}
         {#if data.repositories.error}<p class="workspace-callout is-error">Repository catalog unavailable: {data.repositories.error}</p>{/if}
-        <details class="ticket-resource-editor">
-          <summary>Edit resources</summary>
-          <p class="workspace-empty-copy">Target changes do not reconnect Workers or change live permissions.</p>
-          <form class="ticket-control-form" onsubmit={saveTarget}>
+        {#if editingTargets}
+          <form class="ticket-control-form ticket-resource-editor" aria-label="Edit repository resources" onsubmit={saveTarget}>
             <div class="ticket-target-list">
               {#each targetDrafts as target, index}
                 {@const selectedRepository = repositoryFor(target.repository_key)}
@@ -647,7 +635,7 @@
                       <option value="read_only">Read only</option>
                     </select>
                   </label>
-                    <button class="workspace-secondary-button" type="button" onclick={() => removeTarget(index)}>Remove target</button>
+                    <button class="workspace-secondary-button" type="button" disabled={busy !== null} onclick={() => removeTarget(index)}>Remove target</button>
                 </fieldset>
               {:else}
                 <p class="workspace-empty-copy">No repository targets.</p>
@@ -656,13 +644,14 @@
               <button
                 class="workspace-secondary-button"
                 type="button"
-                onclick={() => addTarget()}
+                disabled={busy !== null} onclick={() => addTarget()}
               >Add target</button>
             <button class="workspace-secondary-button" type="submit" disabled={busy !== null || !targetCandidateValid}>
               {busy === "target" ? "Saving…" : "Save targets"}
             </button>
+            <button class="workspace-secondary-button" type="button" disabled={busy !== null} onclick={() => { targetDrafts = editableTargets(ticket.targets); editingTargets = false; }}>Cancel resource edit</button>
           </form>
-        </details>
+        {/if}
       </section>
       <BevelLine decorative />
       {#each ticket.action_eligibility.blockers as blocker}<p class="workspace-callout">{blocker}</p>{/each}
@@ -676,6 +665,7 @@
       <TicketHierarchy
         workspaceId={data.workspaceId}
         routeTicketId={data.ticketId}
+        refreshToken={data.ticket}
         {ticket}
       />
       <BevelLine decorative />
@@ -841,26 +831,9 @@
 </div>
 
 <style>
-  .ticket-mention-picker fieldset {
-    border: 0;
-    padding: 0;
-    margin: var(--space-2) 0;
-    max-height: 16rem;
-    overflow-y: auto;
-  }
-  .ticket-control-form .ticket-mention-choice {
-    display: flex;
-    align-items: baseline;
-    gap: var(--space-2);
-    padding-block: var(--space-1);
-    overflow-wrap: anywhere;
-  }
-  .ticket-control-form .ticket-mention-choice input {
-    width: auto;
-    flex: none;
-  }
-  .ticket-reply-context {
-    overflow-wrap: anywhere;
-    margin-block: var(--space-3);
-  }
+  .ticket-participants { display: flex; flex-wrap: wrap; align-items: baseline; gap: var(--space-2); margin-top: var(--space-3); font-size: var(--font-size-compact); }
+  .ticket-participants-label, .ticket-participants small { color: var(--text-muted); }
+  .ticket-participants ul { display: flex; flex-wrap: wrap; gap: var(--space-2); list-style: none; padding: 0; margin: 0; }
+  .ticket-participants li { overflow-wrap: anywhere; }
+  .ticket-participants details { min-width: 0; }
 </style>
