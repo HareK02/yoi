@@ -114,6 +114,8 @@ struct ModelTicketTagChange {
 #[derive(Debug, Serialize)]
 struct ModelTicketEvent {
     #[serde(skip_serializing_if = "Option::is_none")]
+    sent_input: Option<server_api::TicketSentInputDetail>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     tag_changes: Option<ModelTicketTagChange>,
     #[serde(skip_serializing_if = "Option::is_none")]
     objective_origin: Option<ModelObjectiveEventOrigin>,
@@ -558,6 +560,8 @@ fn project_ticket_event(value: &Value) -> Result<ModelTicketEvent, String> {
         })
         .transpose()?;
     Ok(ModelTicketEvent {
+        sent_input: serde_json::from_value(event.get("sent_input").cloned().unwrap_or(Value::Null))
+            .map_err(|error| format!("invalid Ticket sent input: {error}"))?,
         tag_changes,
         objective_origin,
         migration_source,

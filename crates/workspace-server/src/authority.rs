@@ -1084,6 +1084,14 @@ pub(crate) fn ticket_event_detail(sequence: usize, event: &TicketEvent) -> Ticke
         }
     }
     TicketEventDetail {
+        sent_input: event.sent_input.as_ref().map(|input| {
+            let (body, body_truncated) = truncate_body(&input.body, TICKET_EVENT_BODY_LIMIT);
+            server_api::TicketSentInputDetail {
+                assignment_id: input.assignment_id.clone(),
+                body,
+                body_truncated,
+            }
+        }),
         is_initial: event.is_initial,
         edited_at: event.edited_at.clone(),
         edited_by: event.edited_by.clone(),
@@ -2100,6 +2108,7 @@ mod tests {
             attributes.insert("changes".to_string(), changes.to_string());
         }
         TicketEvent {
+            sent_input: None,
             event_ref: format!("event:{kind}:{at}"),
             is_initial: false,
             edited_at: None,

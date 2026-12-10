@@ -599,7 +599,6 @@
             <label>Role<select bind:value={threadRole} disabled={busy !== null || caseOperation !== null || commentOperation !== null || replyTo !== null || recipients.length > 0}>
               <option value="comment">Comment</option>
               <option value="plan">Plan</option>
-              <option value="decision">Decision</option>
               <option value="implementation_report">Implementation report</option>
             </select></label>
           </details>

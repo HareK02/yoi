@@ -19719,7 +19719,6 @@ async fn scoped_append_ticket_event(
     let role = match request.role {
         server_api::BrowserTicketThreadRole::Comment => TicketEventKind::Comment,
         server_api::BrowserTicketThreadRole::Plan => TicketEventKind::Plan,
-        server_api::BrowserTicketThreadRole::Decision => TicketEventKind::Decision,
         server_api::BrowserTicketThreadRole::ImplementationReport => {
             TicketEventKind::ImplementationReport
         }
@@ -61565,7 +61564,7 @@ mod tests {
             },
             TicketBackendOperation::AddEvent {
                 id: ticket_id,
-                event: NewTicketEvent::new(TicketEventKind::Decision, "review update"),
+                event: NewTicketEvent::new(TicketEventKind::Plan, "review update"),
             },
         ];
         for operation in operations {
@@ -64088,7 +64087,7 @@ mod tests {
         backend
             .add_event(
                 reference.id.clone().into(),
-                NewTicketEvent::new(TicketEventKind::Decision, "Immutable decision"),
+                NewTicketEvent::new(TicketEventKind::Plan, "Immutable decision"),
             )
             .unwrap();
         let original = backend.show(reference.id.clone().into()).unwrap();

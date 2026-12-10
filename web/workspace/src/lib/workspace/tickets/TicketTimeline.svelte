@@ -30,7 +30,7 @@
   let currentRead: { path: string } | null = null;
   let seenTicket = initial;
   const gaps = $derived(historyGaps(events));
-  const conversationKinds = new Set(["comment", "plan", "decision", "implementation_report", "assignment_answer"]);
+  const conversationKinds = new Set(["comment", "plan", "implementation_report"]);
   const link = (ref: string) => `?post=${encodeURIComponent(ref)}`;
   const anchor = (ref: string) => `ticket-post-${encodeURIComponent(ref)}`;
   onDestroy(() => { active = false; currentRead = null; });
