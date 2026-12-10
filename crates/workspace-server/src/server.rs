@@ -41884,6 +41884,10 @@ impl From<Error> for ApiError {
                     ticket::TicketError::NotFound(_) => "ticket_not_found",
                     ticket::TicketError::Ambiguous { .. } => "ticket_ambiguous",
                     ticket::TicketError::Locked { .. } => "ticket_locked",
+                    ticket::TicketError::AuthorizationDenied(_) => "host_authorization_denied",
+                    ticket::TicketError::AuthorizationUnconfirmed(_) => {
+                        "host_authorization_unconfirmed"
+                    }
                     ticket::TicketError::Conflict(_)
                     | ticket::TicketError::StaleWorkflowState { .. }
                     | ticket::TicketError::StaleClosureOperationKey { .. }
@@ -42319,6 +42323,10 @@ fn api_error_status(error: &Error) -> StatusCode {
         Error::InvalidInput(_) => StatusCode::BAD_REQUEST,
         Error::InvalidRuntimeIdentifier { .. } | Error::ReservedWorkerName(_) => {
             StatusCode::BAD_REQUEST
+        }
+        Error::Ticket(ticket::TicketError::AuthorizationDenied(_)) => StatusCode::FORBIDDEN,
+        Error::Ticket(ticket::TicketError::AuthorizationUnconfirmed(_)) => {
+            StatusCode::SERVICE_UNAVAILABLE
         }
         Error::Ticket(ticket::TicketError::NotFound(_))
         | Error::MergeRequest(merge_request::MergeRequestError::NotFound) => StatusCode::NOT_FOUND,
@@ -48235,6 +48243,29 @@ mod tests {
         WorkspaceApiRef {
             workspace_id: TEST_WORKSPACE_ID.to_string(),
             base_url: "http://127.0.0.1:8787".to_string(),
+        }
+    }
+
+    #[test]
+    fn ticket_authorization_codec_preserves_denied_and_unconfirmed() {
+        for (error, status, code) in [
+            (
+                ticket::TicketError::AuthorizationDenied("typed denial".into()),
+                StatusCode::FORBIDDEN,
+                "host_authorization_denied",
+            ),
+            (
+                ticket::TicketError::AuthorizationUnconfirmed("transport HTTP status 403".into()),
+                StatusCode::SERVICE_UNAVAILABLE,
+                "host_authorization_unconfirmed",
+            ),
+        ] {
+            let error = Error::Ticket(error);
+            assert_eq!(api_error_status(&error), status);
+            let wire = ApiError::from(error).into_repository_api_error();
+            assert_eq!(wire.diagnostics[0].code, code);
+            // Domain variants preserve classification, not a Host transport attestation.
+            assert!(wire.authorization.is_none());
         }
     }
 
