@@ -6,8 +6,9 @@
   import { relationLabel } from "./ticket-panel.ts";
   import { historyGaps, historyRefreshCursors, mergeHistory, readHistoryPage, refreshHistory, replacePost } from "./ticket-timeline.ts";
 
-  const { ticket, path, postRef = null, busy, load, save, onrefresh, onreply } = $props<{
+  const { ticket, refreshToken, path, postRef = null, busy, load, save, onrefresh, onreply } = $props<{
     ticket: TicketDetail;
+    refreshToken?: object;
     path: string;
     postRef?: string | null;
     busy: boolean;
@@ -29,6 +30,7 @@
   let active = true;
   let currentRead: { path: string } | null = null;
   let seenTicket = initial;
+  let seenRefreshToken = untrack(() => refreshToken);
   const gaps = $derived(historyGaps(events));
   const conversationKinds = new Set(["comment", "plan", "implementation_report"]);
   const link = (ref: string) => `?post=${encodeURIComponent(ref)}`;
@@ -37,12 +39,16 @@
 
   $effect(() => {
     const incoming = ticket;
+    const delivery = refreshToken;
     untrack(() => {
-      if (incoming === seenTicket) return;
+      if (incoming === seenTicket && delivery === seenRefreshToken) return;
+      const contentChanged = incoming !== seenTicket;
       seenTicket = incoming;
-      evidenceTicket = incoming;
+      seenRefreshToken = delivery;
       currentRead = null;
       reading = false;
+      if (!contentChanged) return;
+      evidenceTicket = incoming;
       initialPost = incoming.initial_post;
       events = mergeHistory(events, incoming.events);
     });
@@ -110,15 +116,28 @@
     reading = true;
     error = null;
     try {
-      const pages = await refreshHistory(historyRefreshCursors(events), before => readHistoryPage(path, before));
-      const currentReferences: TicketEventDetail[] = [];
-      for (const post of referenced) currentReferences.push(await load(post));
+      const pages = await refreshHistory(historyRefreshCursors(events), before => readHistoryPage(request.path, before));
       if (!active || request !== currentRead) return;
       if (pages.some(page => page.id !== ticket.id)) throw new Error("History belongs to a different Ticket.");
+      const currentReferences: TicketEventDetail[] = [];
+      const referenceErrors: string[] = [];
+      for (const post of referenced) {
+        try {
+          const current = await load(post);
+          if (current.event_ref !== post.event_ref) throw new Error("The requested post reference did not match.");
+          currentReferences.push(current);
+        } catch (cause) {
+          currentReferences.push(post);
+          referenceErrors.push(`${post.event_ref}: ${String(cause)}`);
+        }
+        if (!active || request !== currentRead) return;
+      }
       events = pages.reduce((retained, page) => mergeHistory(retained, page.events), events);
       initialPost = pages.at(-1)!.initial_post;
       evidenceTicket = pages.at(-1)!;
       referenced = currentReferences;
+      // 参照postの再読失敗は明示して旧観測を保持するが、認可済みの最新detailを止めない。
+      if (referenceErrors.length) error = `Referenced post refresh failed; previously loaded references are retained. ${referenceErrors.join("; ")}`;
       // 同じ認可済みreadの最新detailで、会話と申告等のaffected viewを一緒に更新する。
       // T519は将来この更新入口へ接続する。ここで独自の購読やpollを開始しない。
       onrefresh?.(pages.at(-1)!);
@@ -149,7 +168,7 @@
       <TicketPost post={initialPost} {busy} {load} save={saveAndReload} {onreply} openReply={openPost} href={link(initialPost.event_ref)} />
     </div>
   </section>
-  <TicketActivityReader ticket={evidenceTicket} posts={[...events, ...referenced]} {path} busy={busy || reading} openPost={openPost} />
+  <TicketActivityReader ticket={evidenceTicket} {refreshToken} posts={[...events, ...referenced]} {path} busy={busy || reading} openPost={openPost} />
   <section class="ticket-discussion" aria-label="Conversation and activity">
     <header class="ticket-thread-heading"><h2>Conversation and activity</h2>
       <button type="button" class="workspace-secondary-button" disabled={reading || busy} onclick={() => void refresh()}>{reading ? "Loading history…" : "Refresh history"}</button>
