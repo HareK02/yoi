@@ -63,7 +63,7 @@ impl Fixture {
                 WorkdirSessionCapabilities::ALL,
             )
         }
-        .with_command_host(workdir::CommandHost::systemd(32 * 1024 * 1024, 1).unwrap())
+        .with_command_host(workdir::CommandHost::systemd(32 * 1024 * 1024).unwrap())
         .unwrap();
         let provider = Arc::new(local);
         let app = Router::new()

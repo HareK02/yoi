@@ -96,6 +96,9 @@ async fn shutdown_signal() {
 
 fn run() -> Result<(), ProcessError> {
     let args = env::args().skip(1).collect::<Vec<_>>();
+    if matches!(args.first().map(String::as_str), Some("init-config")) {
+        return run_init_config_command(&args[1..]);
+    }
     if matches!(args.first().map(String::as_str), Some("migrate")) {
         return run_migration_command(args);
     }
@@ -116,9 +119,10 @@ fn run() -> Result<(), ProcessError> {
         .enable_all()
         .build()?;
     runtime.block_on(async move {
+        let command_host = prepare_command_host(&config).await?;
         let listener = tokio::net::TcpListener::bind(config.http.bind_addr).await?;
         let local_addr = listener.local_addr()?;
-        let worker_runtime = build_runtime(&config)?;
+        let worker_runtime = build_runtime(&config, command_host)?;
         #[cfg(feature = "restore-checkpoints")]
         if let Some(checkpoint) = &config.test_restore_checkpoint {
             worker_runtime
@@ -226,10 +230,31 @@ fn run_migration_command(mut args: Vec<String>) -> Result<(), ProcessError> {
     Ok(())
 }
 
-fn build_runtime(config: &ProcessConfig) -> Result<Runtime, ProcessError> {
-    let command_host =
-        workdir::CommandHost::from_config_dir(manifest::paths::config_dir().as_deref())
-            .map_err(ProcessError::WorkerAdapter)?;
+async fn prepare_command_host(
+    config: &ProcessConfig,
+) -> Result<Arc<workdir::CommandHost>, ProcessError> {
+    let host_config = RuntimeProcessConfigFile::load(config.host_config_path.as_deref())
+        .map_err(ProcessError::WorkerAdapter)?;
+    let host = workdir::CommandHost::from_config(&host_config.workdir.command)
+        .map_err(ProcessError::WorkerAdapter)?;
+    host.validate_startup().await.map_err(|error| {
+        let path = config
+            .host_config_path
+            .clone()
+            .or_else(RuntimeProcessConfigFile::default_path);
+        ProcessError::WorkerAdapter(format!(
+            "{error}; host config: {}",
+            path.map(|p| p.display().to_string())
+                .unwrap_or_else(|| "<Yoi config directory>/runtime.toml".into())
+        ))
+    })?;
+    Ok(host)
+}
+
+fn build_runtime(
+    config: &ProcessConfig,
+    command_host: Arc<workdir::CommandHost>,
+) -> Result<Runtime, ProcessError> {
     let fs_paths = config.resolved_fs_paths();
     let runtime_store_dir = match &config.http.store {
         RuntimeHttpStoreSelection::Memory => fs_paths.runtime_dir.clone(),
@@ -445,6 +470,15 @@ where
                     .map_err(ProcessError::Runtime)?,
                 );
             }
+            "--config" => {
+                let value = take_value(&flag, inline_value, &mut args)?;
+                if value.is_empty() || config.host_config_path.is_some() {
+                    return Err(ProcessError::usage(
+                        "--config requires one nonempty path".into(),
+                    ));
+                }
+                config.host_config_path = Some(PathBuf::from(value));
+            }
             "--bind" => {
                 let value = take_value(&flag, inline_value, &mut args)?;
                 config.http.bind_addr = value.parse::<SocketAddr>().map_err(|error| {
@@ -571,8 +605,113 @@ fn apply_store_selection(config: &mut ProcessConfig) {
     }
 }
 
+const RUNTIME_CONFIG_TEMPLATE: &str = "\
+[workdir.command]
+isolation = \"systemd\"
+# Optional per-command bytes approved for this Runtime host (at least 16 MiB).
+# Omit memory_max for systemd isolation without an explicit memory cap.
+# No memory budget is inferred from the host.
+# memory_max = <host-approved byte count>
+";
+
+// This is Runtime process input, not a Server, Workspace or Worker setting.
+#[derive(Debug, Default, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+struct RuntimeProcessConfigFile {
+    workdir: manifest::host_config::WorkdirHostConfig,
+}
+
+impl RuntimeProcessConfigFile {
+    fn path_for_config_dir(dir: impl AsRef<Path>) -> PathBuf {
+        dir.as_ref().join("runtime.toml")
+    }
+
+    fn default_path() -> Option<PathBuf> {
+        manifest::paths::config_dir().map(Self::path_for_config_dir)
+    }
+
+    fn load(explicit_path: Option<&Path>) -> Result<Self, String> {
+        let path = explicit_path
+            .map(Path::to_path_buf)
+            .or_else(Self::default_path);
+        let Some(path) = path else {
+            return Ok(Self::default());
+        };
+        let config = match manifest::host_config::read_host_config::<Self>(&path)? {
+            Some(config) => config,
+            None if explicit_path.is_none() => Self::default(),
+            None => {
+                return Err(format!(
+                    "Runtime config `{}` does not exist; create it with `worker-runtime init-config --config <PATH>`",
+                    path.display()
+                ));
+            }
+        };
+        config
+            .workdir
+            .command
+            .validate()
+            .map_err(|error| format!("invalid Runtime config `{}`: {error}", path.display()))?;
+        Ok(config)
+    }
+
+    fn create_template(path: &Path) -> Result<(), String> {
+        use std::io::Write as _;
+        if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
+            std::fs::create_dir_all(parent)
+                .map_err(|_| "cannot create Runtime config directory".to_string())?;
+        }
+        let mut file = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(path)
+            .map_err(|_| {
+                format!(
+                    "cannot create Runtime config `{}`; existing files are never overwritten",
+                    path.display()
+                )
+            })?;
+        file.write_all(RUNTIME_CONFIG_TEMPLATE.as_bytes())
+            .and_then(|()| file.sync_all())
+            .map_err(|_| "cannot write Runtime config template".to_string())
+    }
+}
+
+fn run_init_config_command(args: &[String]) -> Result<(), ProcessError> {
+    if args == ["--help"] || args == ["-h"] {
+        println!(
+            "worker-runtime init-config [--config <PATH>]\nCreates runtime.toml without overwriting existing files. With systemd isolation, [workdir.command] memory_max is optional (unset: no explicit memory cap)."
+        );
+        return Ok(());
+    }
+    let path = match args {
+        [] => RuntimeProcessConfigFile::default_path().ok_or_else(|| {
+            ProcessError::usage("Runtime config directory unavailable; use --config <PATH>".into())
+        })?,
+        [flag, path] if flag == "--config" && !path.is_empty() && !path.starts_with('-') => {
+            PathBuf::from(path)
+        }
+        [flag]
+            if flag
+                .strip_prefix("--config=")
+                .is_some_and(|p| !p.is_empty()) =>
+        {
+            PathBuf::from(&flag[9..])
+        }
+        _ => {
+            return Err(ProcessError::usage(
+                "expected init-config [--config <PATH>]".into(),
+            ));
+        }
+    };
+    RuntimeProcessConfigFile::create_template(&path).map_err(ProcessError::WorkerAdapter)?;
+    println!("Created Runtime config {}", path.display());
+    Ok(())
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct ProcessConfig {
+    host_config_path: Option<PathBuf>,
     http: RuntimeHttpServerConfig,
     fs_root: Option<PathBuf>,
     fs_worker_dir: Option<PathBuf>,
@@ -596,6 +735,7 @@ struct FsPathConfig {
 impl ProcessConfig {
     fn default() -> Result<Self, ProcessError> {
         Ok(Self {
+            host_config_path: None,
             http: RuntimeHttpServerConfig::default(),
             fs_root: None,
             fs_worker_dir: None,
@@ -1259,6 +1399,7 @@ fn run_identity_command(mut args: VecDeque<String>) -> Result<(), ProcessError> 
 
 fn usage() -> &'static str {
     r#"Usage: yoi-runtime [OPTIONS]
+       yoi-runtime init-config [--config <PATH>]
        yoi-runtime migrate --dry-run [--runtime-id <ID>] [OPTIONS]
 
 Starts a worker-backed Runtime REST command API for a trusted backend/proxy.
@@ -1270,6 +1411,7 @@ Options:
   --fs-root <PATH>                      Filesystem-backed storage root (default: user data dir)
   --fs-worker-dir <PATH>                Worker storage directory (default: <fs-root>/worker)
   --fs-runtime-dir <PATH>               Runtime catalog directory (default: <fs-root>/runtime)
+  --config <PATH>                      Runtime process runtime.toml (default: Yoi config directory); [workdir.command] controls execution protection
   --workdir-target <PATH>               Workdir materialization target (default: <fs-root>/workdirs)
   --backend-resource-endpoint <URL>     Internal Backend resource fetch endpoint for resource handles
   --backend-resource-token <TOKEN>      Optional bearer token for the Backend resource fetch endpoint
@@ -1302,6 +1444,59 @@ A running Runtime uses its startup trust snapshot; connect never restarts it."#
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn runtime_host_config_is_loaded_before_provider_construction() {
+        let root = tempfile::tempdir().unwrap();
+        let path = RuntimeProcessConfigFile::path_for_config_dir(root.path());
+        std::fs::write(&path, "[workdir.command]\nisolation='unconfined'").unwrap();
+        let config = parse_args(["--config", path.to_str().unwrap()])
+            .unwrap()
+            .unwrap();
+        prepare_command_host(&config).await.unwrap();
+        std::fs::write(&path, "[workdir.command]\nmemory_max=0").unwrap();
+        let error = prepare_command_host(&config).await.unwrap_err().to_string();
+        assert!(error.contains("workdir.command.memory_max"), "{error}");
+        assert!(error.contains(path.to_str().unwrap()), "{error}");
+        std::fs::remove_file(&path).unwrap();
+        assert!(prepare_command_host(&config).await.is_err());
+    }
+
+    #[test]
+    fn runtime_host_config_template_is_owned_by_runtime_and_never_overwrites() {
+        let root = tempfile::tempdir().unwrap();
+        let server = root.path().join("server.toml");
+        let client = root.path().join("client.toml");
+        std::fs::write(&server, "server-owned").unwrap();
+        std::fs::write(&client, "client-owned").unwrap();
+        let path = RuntimeProcessConfigFile::path_for_config_dir(root.path());
+        let args = ["--config".into(), path.to_str().unwrap().into()];
+        run_init_config_command(&args).unwrap();
+        let original = std::fs::read(&path).unwrap();
+        let config = RuntimeProcessConfigFile::load(Some(&path)).unwrap();
+        assert_eq!(
+            config.workdir.command.isolation,
+            manifest::host_config::CommandIsolation::Systemd
+        );
+        assert!(config.workdir.command.memory_max.is_none());
+        assert!(run_init_config_command(&args).is_err());
+        assert_eq!(std::fs::read(&path).unwrap(), original);
+        assert_eq!(std::fs::read_to_string(server).unwrap(), "server-owned");
+        assert_eq!(std::fs::read_to_string(client).unwrap(), "client-owned");
+        std::fs::write(&path, "[browser]\npublic_urls=['https://example.test']").unwrap();
+        assert!(RuntimeProcessConfigFile::load(Some(&path)).is_err());
+    }
+
+    #[test]
+    fn runtime_host_config_flag_rejects_empty_or_repeated_paths() {
+        for args in [
+            vec!["--config="],
+            vec!["--config"],
+            vec!["--config=a", "--config=b"],
+        ] {
+            assert!(parse_args(args).is_err());
+        }
+    }
 
     #[test]
     fn checkpoint_cli_is_absent_by_default() {
@@ -1943,7 +2138,7 @@ mod tests {
         )
         .unwrap();
 
-        let runtime = build_runtime(&config).unwrap();
+        let runtime = build_runtime(&config, workdir::CommandHost::unconfined()).unwrap();
 
         runtime.bind_runtime_identity("runtime-startup").unwrap();
         assert!(runtime.bind_runtime_identity("other-runtime").is_err());

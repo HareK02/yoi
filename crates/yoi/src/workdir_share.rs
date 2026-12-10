@@ -35,6 +35,7 @@ use workdir::{
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct WorkdirShareOptions {
+    pub client_config_path: Option<PathBuf>,
     pub path: PathBuf,
     pub workspace_name: Option<String>,
     pub backend_url: String,
@@ -925,9 +926,14 @@ async fn resolve_share_options(
     configure_interactively(options, &workspaces, &mut stdin.lock(), &mut stderr.lock())
 }
 
-pub async fn run(options: WorkdirShareOptions) -> Result<(), String> {
+/// The CLI supplies policy resolved by its client configuration loader; this
+/// provider never discovers another process's configuration or a host policy in cwd.
+pub async fn run(
+    options: WorkdirShareOptions,
+    command_config: manifest::host_config::CommandHostConfig,
+) -> Result<(), String> {
     let mut evidence = ShareEvidence::default();
-    let result = run_typed(options, &mut evidence).await;
+    let result = run_typed(options, &command_config, &mut evidence).await;
     let observations = evidence.render();
     match result {
         Ok(()) => {
@@ -947,19 +953,28 @@ pub async fn run(options: WorkdirShareOptions) -> Result<(), String> {
     }
 }
 
+async fn prepare_command_host(
+    permissions: server_api::ExternalWorkdirPermissions,
+    config: &manifest::host_config::CommandHostConfig,
+) -> Result<Arc<workdir::CommandHost>, String> {
+    if !permissions.command {
+        return Ok(Arc::new(workdir::CommandHost::default()));
+    }
+    let host = workdir::CommandHost::from_config(config)?;
+    host.validate_startup().await?;
+    Ok(host)
+}
+
 async fn run_typed(
     options: WorkdirShareOptions,
+    command_config: &manifest::host_config::CommandHostConfig,
     evidence: &mut ShareEvidence,
 ) -> Result<(), ShareError> {
     let Some(options) = resolve_share_options(options).await? else {
         eprintln!("External Workdir share cancelled; no grant was created.");
         return Ok(());
     };
-    let command_host = if options.permissions.command {
-        workdir::CommandHost::from_config_dir(manifest::paths::config_dir().as_deref())?
-    } else {
-        Arc::new(workdir::CommandHost::default())
-    };
+    let command_host = prepare_command_host(options.permissions, command_config).await?;
     // Pin before creating remote authority: the Backend grant can never outlive
     // a failed local approval/open race, and subsequent path replacement cannot
     // redirect the provider.
@@ -1729,6 +1744,7 @@ mod tests {
 
     fn share_options() -> WorkdirShareOptions {
         WorkdirShareOptions {
+            client_config_path: None,
             path: PathBuf::from("."),
             workspace_name: None,
             backend_url: "https://backend.example".to_string(),
@@ -1737,6 +1753,61 @@ mod tests {
             permissions: server_api::ExternalWorkdirPermissions::default(),
             non_interactive: false,
         }
+    }
+
+    #[tokio::test]
+    async fn read_and_write_sharing_do_not_require_command_isolation_or_budget() {
+        for permissions in [
+            server_api::ExternalWorkdirPermissions::READ,
+            server_api::ExternalWorkdirPermissions::WRITE,
+        ] {
+            assert!(
+                prepare_command_host(
+                    permissions,
+                    &manifest::host_config::CommandHostConfig::default()
+                )
+                .await
+                .is_ok()
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn command_sharing_rejects_invalid_explicit_memory_limit_before_startup() {
+        let config = manifest::host_config::CommandHostConfig {
+            memory_max: Some(0),
+            ..Default::default()
+        };
+        let error = prepare_command_host(server_api::ExternalWorkdirPermissions::COMMAND, &config)
+            .await
+            .unwrap_err();
+        assert!(error.contains("workdir.command.memory_max"), "{error}");
+    }
+
+    #[tokio::test]
+    async fn command_sharing_accepts_an_explicit_unconfined_opt_out() {
+        let config = manifest::host_config::CommandHostConfig {
+            isolation: manifest::host_config::CommandIsolation::Unconfined,
+            ..Default::default()
+        };
+        assert!(
+            prepare_command_host(server_api::ExternalWorkdirPermissions::COMMAND, &config)
+                .await
+                .is_ok()
+        );
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    #[tokio::test]
+    async fn command_sharing_without_policy_rejects_unsupported_isolation() {
+        assert!(
+            prepare_command_host(
+                server_api::ExternalWorkdirPermissions::COMMAND,
+                &manifest::host_config::CommandHostConfig::default(),
+            )
+            .await
+            .is_err()
+        );
     }
 
     fn workspace(workspace_id: &str, display_name: &str) -> server_api::WorkspaceSummary {

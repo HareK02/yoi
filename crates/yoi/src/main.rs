@@ -17,6 +17,7 @@ use yoi::{config_cli, workdir_share};
 
 use std::collections::BTreeMap;
 use std::fmt;
+#[cfg(test)]
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
@@ -204,7 +205,7 @@ async fn run(mode: Mode) -> ExitCode {
             print_workdir_help();
             ExitCode::SUCCESS
         }
-        Mode::WorkdirShare(options) => match workdir_share::run(options).await {
+        Mode::WorkdirShare(options) => match run_workdir_share(options).await {
             Ok(()) => ExitCode::SUCCESS,
             Err(error) => {
                 eprintln!("yoi workdir share: {error}");
@@ -816,6 +817,7 @@ fn parse_workdir_args(
         )));
     }
     let mut path = None;
+    let mut client_config_path = None;
     if target_selection.workspace_id.is_some() {
         return Err(ParseError(
             "yoi workdir share uses --workspace-name, not --workspace-id".into(),
@@ -832,6 +834,15 @@ fn parse_workdir_args(
     let mut index = 0;
     while index < args.len() {
         match args[index].as_str() {
+            "--config" => {
+                if client_config_path.is_some() {
+                    return Err(ParseError("--config may only be provided once".into()));
+                }
+                client_config_path = Some(PathBuf::from(required_option_value(
+                    args, index, "--config",
+                )?));
+                index += 2;
+            }
             "--workspace-id" => {
                 return Err(ParseError(
                     "yoi workdir share uses --workspace-name, not --workspace-id".into(),
@@ -967,8 +978,14 @@ fn parse_workdir_args(
     {
         return Err(ParseError("--workspace-name must not be blank".into()));
     }
-    let backend_url = resolve_backend_url(backend_url, None)?;
+    let backend_url = if backend_url.is_none() && client_config_path.is_some() {
+        let config = read_workdir_share_config(client_config_path.as_deref(), None)?;
+        resolve_backend_url_from_config(Some(config), None)?
+    } else {
+        resolve_backend_url(backend_url, None)?
+    };
     Ok(Mode::WorkdirShare(workdir_share::WorkdirShareOptions {
+        client_config_path,
         path: path
             .ok_or_else(|| ParseError("yoi workdir share requires a directory path".to_string()))?,
         workspace_name,
@@ -1582,6 +1599,7 @@ struct ClientConfigFile {
     default_connection: ClientDefaultConnection,
     backends: BTreeMap<String, ClientBackendConfig>,
     workspaces: BTreeMap<String, ClientWorkspaceConfig>,
+    workdir: manifest::host_config::WorkdirHostConfig,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -1592,6 +1610,7 @@ struct ClientConfigOverlay {
     backends: BTreeMap<String, ClientBackendConfigOverlay>,
     #[serde(default)]
     workspaces: BTreeMap<String, ClientWorkspaceConfigOverlay>,
+    workdir: Option<manifest::host_config::WorkdirHostConfig>,
 }
 
 #[derive(Debug, Default, PartialEq, Eq)]
@@ -1622,6 +1641,9 @@ impl ClientConfigFile {
         if let Some(default_connection) = overlay.default_connection {
             self.default_connection = default_connection;
         }
+        if let Some(workdir) = overlay.workdir {
+            self.workdir = workdir;
+        }
         for (name, backend) in overlay.backends {
             let entry = self.backends.entry(name).or_default();
             if let Some(url) = backend.url {
@@ -1644,7 +1666,14 @@ fn resolve_backend_url(
     if let Some(url) = explicit_backend_url {
         return Ok(url);
     }
-    let Some(config) = read_client_config()? else {
+    resolve_backend_url_from_config(read_client_config()?, workspace_id)
+}
+
+fn resolve_backend_url_from_config(
+    config: Option<ClientConfigFile>,
+    workspace_id: Option<&str>,
+) -> Result<String, ParseError> {
+    let Some(config) = config else {
         return Err(ParseError(client_config_missing_message(workspace_id)));
     };
     let backend_name = workspace_id
@@ -1700,14 +1729,40 @@ fn read_client_config_from_global_path(
 }
 
 fn read_client_config_overlay(path: &Path) -> Result<Option<ClientConfigOverlay>, ParseError> {
-    if !path.is_file() {
-        return Ok(None);
+    let overlay: Option<ClientConfigOverlay> =
+        manifest::host_config::read_host_config(path).map_err(ParseError)?;
+    if let Some(workdir) = overlay.as_ref().and_then(|config| config.workdir.as_ref()) {
+        workdir.command.validate().map_err(ParseError)?;
     }
-    let contents = fs::read_to_string(path)
-        .map_err(|e| ParseError(format!("failed to read {}: {e}", path.display())))?;
-    toml::from_str::<ClientConfigOverlay>(&contents)
-        .map(Some)
-        .map_err(|e| ParseError(format!("failed to parse {}: {e}", path.display())))
+    Ok(overlay)
+}
+
+fn read_workdir_share_config(
+    explicit_path: Option<&Path>,
+    global_path: Option<&Path>,
+) -> Result<ClientConfigFile, ParseError> {
+    let config = read_client_config_from_global_path(explicit_path.or(global_path))?;
+    if explicit_path.is_some() && config.is_none() {
+        return Err(ParseError(
+            "explicit client config does not exist; --config must name an existing client.toml"
+                .into(),
+        ));
+    }
+    Ok(config.unwrap_or_default())
+}
+
+async fn run_workdir_share(options: workdir_share::WorkdirShareOptions) -> Result<(), String> {
+    let global_path = if options.client_config_path.is_none() {
+        client_global_config_path()
+    } else {
+        None
+    };
+    let config = read_workdir_share_config(
+        options.client_config_path.as_deref(),
+        global_path.as_deref(),
+    )
+    .map_err(|error| error.to_string())?;
+    workdir_share::run(options, config.workdir.command).await
 }
 
 fn client_global_config_path() -> Option<PathBuf> {
@@ -2208,7 +2263,7 @@ Options:
 
 fn print_workdir_help() {
     println!(
-        "yoi workdir share\n\nUsage:\n  yoi [--backend <URL>] workdir share <PATH> [OPTIONS]\n\nThe foreground CLI provides one local directory over an authenticated outbound Backend connection.\nInteractive mode is the default: choose an accessible Workspace, one READ/WRITE/COMMAND permission level, and TTL, then explicitly confirm before any grant is created.\nREAD enables Read/Glob/Grep and related observation operations. WRITE includes READ and adds Write/Edit. COMMAND includes WRITE and READ, adds command start/status/output/cancel, and runs with the sharing CLI user's host authority; it is not sandboxed.\nUse --permission once to choose the level in automation. Legacy --read-only and --read-write retain the READ and WRITE meanings and conflict with --permission.\nOmitting --ttl means unlimited automatic lifetime, but stop, disconnect, Ctrl-C, and revoke still fail closed. TTL accepts none or unlimited for no automatic expiry, or s, m, or h suffixes from 60s through 24h.\nNo host path is sent to the Backend. Ctrl-C explicitly revokes the grant before exit.\n\nOptions:\n      --workspace-name <NAME>  Select an exact, unique accessible Workspace name; required with --non-interactive\n      --permission <LEVEL>  Grant read, write (includes read), or command (includes write + read)\n      --read-only          Legacy alias for --permission read\n      --read-write         Legacy alias for --permission write\n      --ttl <TTL>          Automatic expiry: 60s..24h, none, or unlimited (default: none)\n      --display-name <NAME>  Backend-visible label (default: External Workdir)\n      --non-interactive    Skip all prompts including confirmation; requires --workspace-name\n                          Uses --permission (default: read) and --ttl (default: none)\n  -h, --help               Print help\n\nNon-interactive example (no TTY required; stays in the foreground):\n  yoi --backend https://backend.example workdir share ./project --workspace-name \"My Workspace\" --permission write --ttl none --display-name project --non-interactive\n"
+        "yoi workdir share\n\nUsage:\n  yoi [--backend <URL>] workdir share <PATH> [OPTIONS]\n\nThe foreground CLI provides one local directory over an authenticated outbound Backend connection.\nInteractive mode is the default: choose an accessible Workspace, one READ/WRITE/COMMAND permission level, and TTL, then explicitly confirm before any grant is created.\nREAD enables Read/Glob/Grep and related observation operations. WRITE includes READ and adds Write/Edit. COMMAND includes WRITE and READ, adds command start/status/output/cancel, and runs with the sharing CLI user's host authority; it is not sandboxed.\nUse --permission once to choose the level in automation. Legacy --read-only and --read-write retain the READ and WRITE meanings and conflict with --permission.\nOmitting --ttl means unlimited automatic lifetime, but stop, disconnect, Ctrl-C, and revoke still fail closed. TTL accepts none or unlimited for no automatic expiry, or s, m, or h suffixes from 60s through 24h.\nNo host path is sent to the Backend. Ctrl-C explicitly revokes the grant before exit.\n\nOptions:\n      --config <PATH>     Sharing CLI client.toml (default: Yoi client config path); [workdir.command] controls command protection; memory_max is optional for systemd isolation (unset: no explicit memory cap)\n      --workspace-name <NAME>  Select an exact, unique accessible Workspace name; required with --non-interactive\n      --permission <LEVEL>  Grant read, write (includes read), or command (includes write + read)\n      --read-only          Legacy alias for --permission read\n      --read-write         Legacy alias for --permission write\n      --ttl <TTL>          Automatic expiry: 60s..24h, none, or unlimited (default: none)\n      --display-name <NAME>  Backend-visible label (default: External Workdir)\n      --non-interactive    Skip all prompts including confirmation; requires --workspace-name\n                          Uses --permission (default: read) and --ttl (default: none)\n  -h, --help               Print help\n\nNon-interactive example (no TTY required; stays in the foreground):\n  yoi --backend https://backend.example workdir share ./project --workspace-name \"My Workspace\" --permission write --ttl none --display-name project --non-interactive\n"
     );
 }
 
@@ -2305,6 +2360,8 @@ mod tests {
         let args = vec![
             "share".to_string(),
             ".".to_string(),
+            "--config".to_string(),
+            "host/client.toml".to_string(),
             "--permission".to_string(),
             "command".to_string(),
             "--workspace-name".to_string(),
@@ -2319,8 +2376,46 @@ mod tests {
             panic!("expected Workdir share mode");
         };
         assert_eq!(
+            options.client_config_path,
+            Some(PathBuf::from("host/client.toml"))
+        );
+        assert_eq!(
             options.permissions,
             server_api::ExternalWorkdirPermissions::COMMAND
+        );
+    }
+
+    #[test]
+    fn workdir_share_explicit_client_config_resolves_its_backend() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("client.toml");
+        fs::write(
+            &path,
+            "default_backend = 'sharing'\n[backends.sharing]\nurl = 'https://sharing.example'\n[workdir.command]\nisolation = 'unconfined'\n",
+        )
+        .unwrap();
+        let args = vec![
+            "share".to_string(),
+            ".".to_string(),
+            "--config".to_string(),
+            path.to_str().unwrap().to_string(),
+            "--permission".to_string(),
+            "command".to_string(),
+        ];
+        let Mode::WorkdirShare(options) =
+            parse_workdir_args(&args, &TargetSelection::default()).unwrap()
+        else {
+            panic!("expected Workdir share mode");
+        };
+        assert_eq!(options.backend_url, "https://sharing.example");
+        assert_eq!(options.client_config_path.as_deref(), Some(path.as_path()));
+
+        fs::remove_file(&path).unwrap();
+        let error = parse_workdir_args(&args, &TargetSelection::default()).unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("explicit client config does not exist")
         );
     }
 
@@ -2468,6 +2563,19 @@ mod tests {
             backend_url: Some("https://backend.example".to_string()),
             ..TargetSelection::default()
         };
+        for args in [
+            vec!["share", ".", "--config"],
+            vec!["share", ".", "--config", ""],
+            vec!["share", ".", "--config", "a", "--config", "b"],
+        ] {
+            let args = args.into_iter().map(str::to_owned).collect::<Vec<_>>();
+            assert!(
+                parse_workdir_args(&args, &target)
+                    .unwrap_err()
+                    .0
+                    .contains("--config")
+            );
+        }
         let invalid_ttl = vec![
             "share".to_string(),
             ".".to_string(),
@@ -2685,6 +2793,9 @@ url = "http://shared-global.example"
 
 [workspaces.workspace-a]
 backend = "global"
+
+[workdir.command]
+memory_max = 33554432
 "#,
             )
             .unwrap(),
@@ -2734,6 +2845,15 @@ backend = "shared"
                 .and_then(|workspace| workspace.backend.as_deref()),
             Some("shared")
         );
+        assert_eq!(config.workdir.command.memory_max, Some(33554432));
+        config.apply_overlay(
+            toml::from_str("[workdir.command]\nisolation = 'unconfined'\n").unwrap(),
+        );
+        assert_eq!(
+            config.workdir.command.isolation,
+            manifest::host_config::CommandIsolation::Unconfined
+        );
+        assert_eq!(config.workdir.command.memory_max, None);
     }
 
     #[test]
@@ -3504,7 +3624,7 @@ backend = "shared"
         std::fs::create_dir_all(global.parent().unwrap()).unwrap();
         std::fs::write(
             &global,
-            "default_connection = \"local\"\n[backends.main]\nurl = \"http://backend.example\"\n",
+            "default_backend = \"main\"\ndefault_connection = \"local\"\n[backends.main]\nurl = \"http://backend.example\"\n[workspaces.workspace-a]\nbackend = \"main\"\n[workdir.command]\nmemory_max = 33554432\n",
         )
         .unwrap();
         std::fs::create_dir_all(root.path().join("repository/.yoi")).unwrap();
@@ -3526,6 +3646,118 @@ backend = "shared"
             config.backends["main"].url.as_deref(),
             Some("http://backend.example")
         );
+        assert_eq!(config.default_backend.as_deref(), Some("main"));
+        assert_eq!(
+            config.workspaces["workspace-a"].backend.as_deref(),
+            Some("main")
+        );
+        assert_eq!(
+            config.workdir.command.isolation,
+            manifest::host_config::CommandIsolation::Systemd
+        );
+        assert_eq!(config.workdir.command.memory_max, Some(33554432));
+    }
+
+    #[test]
+    fn workdir_share_explicit_client_config_overrides_global_without_fallback() {
+        let root = tempfile::tempdir().unwrap();
+        let global = root.path().join("client.toml");
+        let explicit = root.path().join("share-client.toml");
+        fs::write(&global, "[workdir.command]\nmemory_max = 33554432\n").unwrap();
+        fs::write(&explicit, "[workdir.command]\nisolation = 'unconfined'\n").unwrap();
+
+        let config = read_workdir_share_config(Some(&explicit), Some(&global)).unwrap();
+        assert_eq!(
+            config.workdir.command.isolation,
+            manifest::host_config::CommandIsolation::Unconfined
+        );
+        assert_eq!(config.workdir.command.memory_max, None);
+        let config = read_workdir_share_config(None, Some(&global)).unwrap();
+        assert_eq!(config.workdir.command.memory_max, Some(33554432));
+
+        fs::remove_file(&explicit).unwrap();
+        let error = read_workdir_share_config(Some(&explicit), Some(&global)).unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("explicit client config does not exist")
+        );
+        fs::write(
+            &explicit,
+            "[workdir.command]\nisolation = 'private-value'\n",
+        )
+        .unwrap();
+        assert!(read_workdir_share_config(Some(&explicit), Some(&global)).is_err());
+
+        fs::write(&global, "this is invalid TOML = [").unwrap();
+        fs::write(&explicit, "[workdir.command]\nisolation = 'unconfined'\n").unwrap();
+        assert!(read_workdir_share_config(Some(&explicit), Some(&global)).is_ok());
+    }
+
+    #[test]
+    fn absent_client_command_policy_stays_protected_and_ignores_server_settings() {
+        let root = tempfile::tempdir().unwrap();
+        let global = root.path().join("client.toml");
+        fs::write(
+            root.path().join("server.toml"),
+            "[workdir.command]\nisolation = 'unconfined'\n",
+        )
+        .unwrap();
+
+        for raw in [
+            None,
+            Some("default_connection = 'backend'\n"),
+            Some("[workdir]\n"),
+        ] {
+            if let Some(raw) = raw {
+                fs::write(&global, raw).unwrap();
+            }
+            for global_path in [None, Some(global.as_path())] {
+                let config = read_workdir_share_config(None, global_path).unwrap();
+                assert_eq!(
+                    config.workdir.command.isolation,
+                    manifest::host_config::CommandIsolation::Systemd
+                );
+                assert_eq!(config.workdir.command.memory_max, None);
+            }
+        }
+    }
+
+    #[test]
+    fn client_command_policy_rejects_invalid_explicit_limits_and_typed_input() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("client.toml");
+        for fields in [
+            "memory_max = 0",
+            "parallel = 1",
+            "isolation = 'private-value'",
+            "private_key = 'private-value'",
+        ] {
+            fs::write(&path, format!("[workdir.command]\n{fields}\n")).unwrap();
+            let error = read_client_config_from_global_path(Some(&path)).unwrap_err();
+            assert!(!error.to_string().contains("private-value"));
+        }
+    }
+
+    #[test]
+    fn client_config_read_errors_are_not_absence_or_value_disclosure() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("client.toml");
+        assert!(
+            read_client_config_from_global_path(Some(&path))
+                .unwrap()
+                .is_none()
+        );
+        assert!(read_client_config_from_global_path(Some(root.path())).is_err());
+        for bytes in [
+            b"default_backend = 'private-value'\ninvalid = [".to_vec(),
+            vec![0xff],
+            vec![b' '; 64 * 1024 + 1],
+        ] {
+            fs::write(&path, bytes).unwrap();
+            let error = read_client_config_from_global_path(Some(&path)).unwrap_err();
+            assert!(!error.to_string().contains("private-value"));
+        }
     }
 
     #[test]

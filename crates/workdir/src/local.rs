@@ -57,7 +57,7 @@ fn command_observed_at_ms() -> u64 {
         .unwrap_or(u64::MAX)
 }
 
-mod command_transport;
+pub(crate) mod command_transport;
 use command_transport::LocalCommand;
 
 #[derive(Debug, Clone)]
@@ -740,7 +740,7 @@ impl Drop for LocalWorkdirSessionInner {
             for (_, command) in commands.drain() {
                 // Keep the supervisor alive to kill/reap its exact process group
                 // and finish its owned unit. Aborting here would discard cleanup
-                // confirmation and strand the host's fail-closed reservation.
+                // confirmation and strand execution resources behind a fail-closed fence.
                 let _ = command.cancel.send(true);
                 if let Ok(mut transport) = command.transport.try_lock() {
                     transport.close();
@@ -1210,7 +1210,7 @@ impl LocalWorkdirSession {
         }
     }
 
-    /// Install the owning host's shared budget before the session is cloned.
+    /// Install the owning host's isolation policy before the session is cloned.
     /// Returns an error instead of mutating policy on an already-shared session.
     pub fn with_command_host(
         mut self,
@@ -2274,7 +2274,6 @@ impl WorkdirSession for LocalWorkdirSession {
         if let Some(directory) = pinned_cwd {
             resources.push(directory);
         }
-        let permit = self.inner.command_host.admit()?;
         let retained_request = request.clone();
         let command = command_transport::start(
             cwd,
@@ -2284,7 +2283,6 @@ impl WorkdirSession for LocalWorkdirSession {
             self.inner.command_environment.clone(),
             resources,
             self.inner.command_host.clone(),
-            permit,
         );
         commands.insert(handle.0.clone(), command);
         self.inner.command_starts.lock().unwrap().insert(

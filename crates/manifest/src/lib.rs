@@ -4,6 +4,7 @@ mod builtin_profile;
 mod config;
 mod config_schema;
 pub mod defaults;
+pub mod host_config;
 mod model;
 pub mod model_catalog;
 pub mod paths;

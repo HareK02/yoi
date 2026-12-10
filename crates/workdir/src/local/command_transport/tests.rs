@@ -895,9 +895,58 @@ async fn drain_failure_and_byte_budget_keep_independent_loss_diagnostics() {
 #[cfg(target_os = "linux")]
 #[tokio::test]
 #[ignore = "requires a user systemd manager, cgroup v2 memory controller and user@.service OOMPolicy=continue"]
+async fn systemd_scope_default_memory_is_unbounded_without_disabling_isolation() {
+    let root = TempDir::new().unwrap();
+    let host = Arc::new(crate::CommandHost::default());
+    host.validate_startup().await.unwrap();
+    let session = LocalWorkdirSession::new(
+        Scope::writable(root.path()).unwrap(),
+        root.path().to_path_buf(),
+    )
+    .with_command_host(host)
+    .unwrap();
+    let harness = Harness {
+        session,
+        _root: root,
+    };
+    let handle = harness.start(
+        r#"read -r membership </proc/self/cgroup
+base=/sys/fs/cgroup${membership#0::}
+printf '%s\n' "$membership"
+cat "$base/memory.max" "$base/memory.swap.max" "$base/memory.oom.group" "${base%/*}/memory.oom.group""#,
+        10,
+    ).await;
+    let (chunks, terminal) = harness.collect(&handle, 0).await;
+    assert_eq!(terminal.status, CommandStatus::Completed, "{terminal:?}");
+    let stdout = stream_bytes(&chunks, CommandStream::Stdout);
+    let text = std::str::from_utf8(&stdout).unwrap();
+    let mut lines = text.lines();
+    let cgroup = lines.next().unwrap().strip_prefix("0::/").unwrap();
+    assert!(cgroup.contains("/app.slice/yoi-command-"), "{text}");
+    assert_eq!(lines.collect::<Vec<_>>(), ["max", "0", "1", "0"]);
+    assert!(
+        matches!(
+            terminal.resource_outcome,
+            Some(crate::CommandResourceOutcome::Systemd {
+                cleanup_confirmed: true,
+                ..
+            })
+        ),
+        "{terminal:?}"
+    );
+    assert!(terminal.metadata_valid(), "{terminal:?}");
+    assert!(
+        !Path::new("/sys/fs/cgroup").join(cgroup).exists(),
+        "scope cgroup survived cleanup"
+    );
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+#[ignore = "requires a user systemd manager, cgroup v2 memory controller and user@.service OOMPolicy=continue"]
 async fn systemd_scope_oom_is_attributed_without_stopping_sibling_or_provider() {
     let root = TempDir::new().unwrap();
-    let host = crate::CommandHost::systemd(32 * 1024 * 1024, 2).unwrap();
+    let host = crate::CommandHost::systemd(32 * 1024 * 1024).unwrap();
     let session = LocalWorkdirSession::new(
         Scope::writable(root.path()).unwrap(),
         root.path().to_path_buf(),
@@ -960,7 +1009,7 @@ async fn systemd_scope_collects_detached_grandchildren_and_distinguishes_kill_fr
         Scope::writable(root.path()).unwrap(),
         root.path().to_path_buf(),
     )
-    .with_command_host(crate::CommandHost::systemd(32 * 1024 * 1024, 1).unwrap())
+    .with_command_host(crate::CommandHost::systemd(32 * 1024 * 1024).unwrap())
     .unwrap();
     let harness = Harness {
         session,
@@ -1015,24 +1064,43 @@ async fn systemd_scope_collects_detached_grandchildren_and_distinguishes_kill_fr
 
 #[cfg(target_os = "linux")]
 #[tokio::test]
-async fn shared_host_budget_refuses_commands_before_launch_across_workdirs() {
-    let host = crate::CommandHost::systemd(32 * 1024 * 1024, 1).unwrap();
-    let reservation = host.admit().unwrap();
+#[ignore = "requires a user systemd manager, cgroup v2 memory controller and user@.service OOMPolicy=continue"]
+async fn systemd_scope_shared_host_allows_concurrent_commands_across_workdirs() {
+    let host = Arc::new(crate::CommandHost::default());
+    let mut harnesses = Vec::new();
     for _ in 0..2 {
         let root = TempDir::new().unwrap();
         let session =
             LocalWorkdirSession::new(Scope::writable(root.path()).unwrap(), root.path().into())
                 .with_command_host(host.clone())
                 .unwrap();
-        let error = session
-            .start_command(Harness::request("touch must-not-start", 1, 10))
-            .await
-            .unwrap_err();
-        assert!(matches!(error, WorkdirError::Unavailable(_)));
-        assert!(!root.path().join("must-not-start").exists());
+        harnesses.push(Harness {
+            session,
+            _root: root,
+        });
     }
-    drop(reservation);
-    assert!(host.admit().is_ok());
+    let first = harnesses[0].start("printf ready; exec sleep 100", 15).await;
+    let page = harnesses[0].page(&first, 0, 5).await;
+    assert_eq!(stream_bytes(&page.chunks, CommandStream::Stdout), b"ready");
+    let second = harnesses[1].start("printf concurrent", 10).await;
+    let (chunks, terminal) = harnesses[1].collect(&second, 0).await;
+    assert_eq!(stream_bytes(&chunks, CommandStream::Stdout), b"concurrent");
+    assert_eq!(terminal.status, CommandStatus::Completed, "{terminal:?}");
+    assert_eq!(
+        harnesses[0]
+            .session
+            .command_status(first.clone())
+            .await
+            .unwrap(),
+        CommandStatus::Running,
+    );
+    harnesses[0]
+        .session
+        .cancel_command(first.clone())
+        .await
+        .unwrap();
+    let (_, terminal) = harnesses[0].collect(&first, 0).await;
+    assert_eq!(terminal.status, CommandStatus::Cancelled);
 }
 
 #[cfg(target_os = "linux")]
@@ -1049,7 +1117,7 @@ async fn systemd_scope_missing_launcher_never_falls_back_to_unconfined_execution
         BTreeMap::from([("PATH".into(), "/nonexistent-yoi-command-path".into())]),
         vec![],
     )
-    .with_command_host(crate::CommandHost::systemd(32 * 1024 * 1024, 1).unwrap())
+    .with_command_host(crate::CommandHost::systemd(32 * 1024 * 1024).unwrap())
     .unwrap();
     let harness = Harness {
         session,
@@ -1368,16 +1436,27 @@ exec "$YOI_R2_REAL_CTL" "$@"
         .expect("exact unit and detached processes must be gone");
     }
 
-    fn harness(host: Arc<crate::CommandHost>) -> Harness {
+    fn harness(host: Arc<crate::CommandHost>) -> (Harness, Arc<()>) {
         let root = TempDir::new().unwrap();
-        let session =
-            LocalWorkdirSession::new(Scope::writable(root.path()).unwrap(), root.path().into())
-                .with_command_host(host)
-                .unwrap();
-        Harness {
-            session,
-            _root: root,
-        }
+        let resource = Arc::new(());
+        let session = LocalWorkdirSession::materialized_bound_with_environment(
+            Workdir::new("systemd-resource-fixture"),
+            root.path().into(),
+            root.path().into(),
+            SharedScope::new(Scope::writable(root.path()).unwrap()),
+            WorkdirSessionCapabilities::ALL,
+            BTreeMap::new(),
+            vec![resource.clone()],
+        )
+        .with_command_host(host)
+        .unwrap();
+        (
+            Harness {
+                session,
+                _root: root,
+            },
+            resource,
+        )
     }
 
     fn detached_script() -> String {
@@ -1435,8 +1514,8 @@ exec "$YOI_R2_REAL_CTL" "$@"
         {
             return;
         }
-        let host = crate::CommandHost::systemd(MEMORY, 1).unwrap();
-        let harness = harness(host.clone());
+        let host = crate::CommandHost::systemd(MEMORY).unwrap();
+        let (harness, resource) = harness(host);
         let handle = harness.start(": > must-not-start", 15).await;
         let (chunks, terminal) = harness.collect(&handle, 0).await;
         assert_eq!(terminal.status, CommandStatus::Failed);
@@ -1469,19 +1548,21 @@ exec "$YOI_R2_REAL_CTL" "$@"
         assert!(terminal.metadata_valid());
         assert!(!harness._root.path().join("must-not-start").exists());
         gone(&unit(), None).await;
-        assert!(
-            host.admit().is_ok(),
-            "confirmed cleanup releases the permit"
+        harness.session.close().await.unwrap();
+        assert_eq!(
+            Arc::strong_count(&resource),
+            1,
+            "confirmed cleanup releases execution resources"
         );
     }
 
     #[tokio::test]
     #[ignore = "real user manager/cgroup v2; reexecs exact test with child-only PATH shims"]
-    async fn manager_failures_retain_cleanup_uncertainty_and_host_reservation() {
+    async fn manager_failures_retain_cleanup_uncertainty_and_execution_resources() {
         if isolated(
             concat!(
                 module_path!(),
-                "::manager_failures_retain_cleanup_uncertainty_and_host_reservation"
+                "::manager_failures_retain_cleanup_uncertainty_and_execution_resources"
             ),
             "uncertain",
         )
@@ -1489,8 +1570,8 @@ exec "$YOI_R2_REAL_CTL" "$@"
         {
             return;
         }
-        let host = crate::CommandHost::systemd(MEMORY, 1).unwrap();
-        let harness = harness(host.clone());
+        let host = crate::CommandHost::systemd(MEMORY).unwrap();
+        let (harness, resource) = harness(host);
         let handle = harness.start(&detached_script(), 15).await;
         let first = harness.page(&handle, 0, 5).await;
         assert_eq!(stream_bytes(&first.chunks, CommandStream::Stdout), b"ready");
@@ -1535,21 +1616,11 @@ exec "$YOI_R2_REAL_CTL" "$@"
         }
         // Bypass the shim to prove this is a live unit, not just fake metadata.
         assert_eq!(active_scope().await, cgroup);
-        assert!(
-            host.admit().is_err(),
-            "uncertain cleanup must retain the host permit"
-        );
-        let error = harness
-            .session
-            .start_command(Harness::request(": > refused", 15, 100))
-            .await
-            .unwrap_err();
-        assert!(matches!(error, WorkdirError::Unavailable(_)));
-        assert!(!harness._root.path().join("refused").exists());
         harness.session.close().await.unwrap();
-        assert!(
-            host.admit().is_err(),
-            "closing a session cannot forgive uncertainty"
+        assert_eq!(
+            Arc::strong_count(&resource),
+            2,
+            "closing a session must not release resources for an unconfirmed live unit"
         );
         // Only now bypass the failures for fixture cleanup. Parent RAII remains
         // the panic/deadline fallback, so a failed assertion cannot leak the unit.
@@ -1573,8 +1644,9 @@ exec "$YOI_R2_REAL_CTL" "$@"
             eprintln!("R2 real cleanup request: {status}");
         }
         gone(&unit, Some(&cgroup)).await;
-        assert!(
-            host.admit().is_err(),
+        assert_eq!(
+            Arc::strong_count(&resource),
+            2,
             "external cleanup is not provider confirmation"
         );
     }
@@ -1594,8 +1666,8 @@ exec "$YOI_R2_REAL_CTL" "$@"
             return;
         }
         for loss in ["sender", "receiver", "session", "abort"] {
-            let host = crate::CommandHost::systemd(MEMORY, 1).unwrap();
-            let harness = harness(host.clone());
+            let host = crate::CommandHost::systemd(MEMORY).unwrap();
+            let (harness, resource) = harness(host);
             let handle = harness.start(&detached_script(), 15).await;
             let first = harness.page(&handle, 0, 5).await;
             assert_eq!(stream_bytes(&first.chunks, CommandStream::Stdout), b"ready");
@@ -1621,16 +1693,17 @@ exec "$YOI_R2_REAL_CTL" "$@"
                     ),
                     "{terminal:?}"
                 );
-                assert!(
-                    host.admit().is_ok(),
-                    "graceful owner must release confirmed reservation"
+                assert_eq!(
+                    Arc::strong_count(&resource),
+                    1,
+                    "graceful owner must release resources after confirmed cleanup"
                 );
                 gone(&unit, Some(&cgroup)).await;
                 continue;
             }
             if loss == "abort" {
                 // Explicit task abort still cannot invent a terminal fence or
-                // release a reservation without confirmed cleanup.
+                // release execution resources without confirmed cleanup.
                 harness.session.inner.commands.lock().await[&handle.0]
                     .task
                     .abort();
@@ -1640,9 +1713,10 @@ exec "$YOI_R2_REAL_CTL" "$@"
                     .unwrap()
                     .unwrap_err();
                 assert!(status.borrow().is_none());
-                assert!(
-                    host.admit().is_err(),
-                    "aborted cleanup has no confirmation to release its permit"
+                assert_eq!(
+                    Arc::strong_count(&resource),
+                    2,
+                    "aborted cleanup must retain execution resources"
                 );
                 let mut transport = transport.lock().await;
                 let replay = transport
@@ -1746,7 +1820,7 @@ exec "$YOI_R2_REAL_CTL" "$@"
                     task.await.unwrap();
                 }
                 harness.session.close().await.unwrap();
-                assert!(host.admit().is_ok());
+                assert_eq!(Arc::strong_count(&resource), 1);
             }
             gone(&unit, Some(&cgroup)).await;
         }

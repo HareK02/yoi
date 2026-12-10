@@ -2,12 +2,12 @@
 //! Pipe backpressure bounds unread process output without temporary-file growth.
 //! A replay page survives a lost HTTP response until its next cursor is sent.
 //!
-//! Unconfirmed cleanup or interrupted supervision deliberately retains execution resources and
-//! memory reservations for the provider process lifetime, even after transport/session closure.
-//! This is a fail-closed fence, not a cleanup owner that can retry or reclaim those resources.
-//! There is no in-process recovery: operators must stop/verify potentially live execution units
-//! before restarting the provider to reclaim reservations. Provider process death discards these
-//! in-memory fences and does not itself prove that execution units stopped.
+//! Unconfirmed cleanup or interrupted supervision deliberately retains execution resources
+//! for the provider process lifetime, even after transport/session closure.
+//! This is a fail-closed resource fence, not a provider-wide command quota or a cleanup owner
+//! that can retry or reclaim those resources. Operators must stop/verify potentially live
+//! execution units before restarting the provider to release retained resources.
+//! Provider process death does not itself prove that execution units stopped.
 
 use super::*;
 use crate::{CommandFailure, CommandFailureStage, CommandIoErrorKind, CommandOutputCollection};
@@ -34,6 +34,17 @@ mod systemd {
                 cleanup_confirmed: true,
             }
         }
+    }
+}
+
+pub(crate) async fn validate_host() -> std::io::Result<()> {
+    #[cfg(target_os = "linux")]
+    {
+        systemd::validate_host().await
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        Err(std::io::ErrorKind::Unsupported.into())
     }
 }
 
@@ -205,16 +216,6 @@ fn cleanup_unconfirmed(terminal: &crate::CommandTerminal) -> bool {
     )
 }
 
-struct MemoryReservation(Option<tokio::sync::OwnedSemaphorePermit>);
-
-impl Drop for MemoryReservation {
-    fn drop(&mut self) {
-        if let Some(permit) = self.0.take() {
-            permit.forget();
-        }
-    }
-}
-
 pub(super) fn start(
     cwd: PathBuf,
     request: CommandRequest,
@@ -223,17 +224,15 @@ pub(super) fn start(
     environment: BTreeMap<String, String>,
     resources: Vec<Arc<dyn WorkdirSessionResource>>,
     host: Arc<crate::CommandHost>,
-    permit: tokio::sync::OwnedSemaphorePermit,
 ) -> LocalCommand {
     let execution_id = command_id.clone();
     let execution_telemetry = telemetry.clone();
-    let mut reservation = MemoryReservation(Some(permit));
     start_with(
         command_id,
         telemetry,
         resources,
         move |cancel, sender| async move {
-            let terminal = execute(
+            execute(
                 cwd,
                 request,
                 &execution_id,
@@ -243,13 +242,7 @@ pub(super) fn start(
                 cancel,
                 &sender,
             )
-            .await;
-            // Unknown cleanup must not release memory reservations for a unit
-            // that may still execute. Fail closed until the operator intervenes.
-            if !cleanup_unconfirmed(&terminal) {
-                drop(reservation.0.take());
-            }
-            terminal
+            .await
         },
     )
 }

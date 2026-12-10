@@ -4,7 +4,7 @@ Provides contracts for persistent Workdir identity and Worker-bound operation se
 
 ## Reference index
 
-- [`CommandHost`] — host-owned memory reservations and required-by-default systemd execution isolation; [`CommandHost::from_config_dir`] owns host policy rather than Worker or request configuration.
+- [`CommandHost`] — host-owned optional per-command memory limits with required-by-default systemd execution isolation; [`CommandHost::from_config`] consumes resolved host settings, and [`CommandHost::validate_startup`] checks prerequisites before serving command requests.
 - [`WorkdirSession`] — provider operation and close boundaries.
 - [`WorkdirSessionRouter`] — aliases, connection generations, and detach coordination.
 - [`WorkdirToolBroker`] — scope delegation and write leases for child sessions.
