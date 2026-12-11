@@ -11,6 +11,8 @@ from pathlib import Path
 import re
 import subprocess
 import sys
+import shlex
+import tempfile
 import tarfile
 import uuid
 
@@ -53,15 +55,91 @@ def environment_lock(path):
         yield
 
 
+def docker_environment(environment):
+    return {k: v for k, v in environment.items()
+            if not k.startswith(("DOCKER_", "COMPOSE_", "YOI_"))}
+
+
+def local_endpoint(host):
+    if (not isinstance(host, str) or not host.startswith("unix:///")
+            or any(c in host for c in ("\\", "?", "#", "\n", "\r", "\0"))):
+        raise ValueError("only local Unix-socket Docker providers are supported; no remote/TLS switch")
+    return "unix://" + str(Path(host.removeprefix("unix://")).resolve())
+
+
+def valid_daemon_id(value):
+    if not isinstance(value, str) or not re.fullmatch(
+            r"(?:[0-9a-f]{64}|[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}|[A-Z2-7]{4}(?::[A-Z2-7]{4}){11})", value):
+        raise ValueError("Docker daemon identity is missing or unknown")
+    return value
+
+
+@contextmanager
+def docker_client(provider, environment=None):
+    host = local_endpoint(provider["host"])
+    env = docker_environment(os.environ) if environment is None else environment
+    env = {k: v for k, v in env.items() if not k.startswith("DOCKER_")}
+    # 空configでcurrentContext・認証・plugin設定を引き継がず、秘密を複製しない。
+    with tempfile.TemporaryDirectory(prefix="yoi-disposable-docker-") as config:
+        yield ["docker", "--config", config, "--host", host], env
+
+
+def daemon_identity(client, env):
+    return valid_daemon_id(run([*client, "info", "--format", "{{.ID}}"],
+                               capture=True, env=env, timeout=30).strip())
+
+
+def capture_provider(environment=None):
+    environment = dict(os.environ if environment is None else environment)
+    if any(environment.get(k) for k in ("DOCKER_TLS", "DOCKER_TLS_VERIFY", "DOCKER_CERT_PATH")):
+        raise ValueError("Docker TLS configuration is unsupported; no provider was changed")
+    host = environment.get("DOCKER_HOST")
+    context = environment.get("DOCKER_CONTEXT")
+    if context or not host:
+        config = Path(environment.get("DOCKER_CONFIG") or Path.home() / ".docker").resolve()
+        client = ["docker", "--config", config, "context"]
+        env = docker_environment(environment)
+        if not context:
+            context = run([*client, "show"], capture=True, env=env, timeout=30).strip()
+        if not context or context.startswith("-"):
+            raise ValueError("Docker context is unknown")
+        contexts = json.loads(run([*client, "inspect", context], capture=True, env=env, timeout=30))
+        if not isinstance(contexts, list) or len(contexts) != 1:
+            raise ValueError("Docker context is unknown")
+        selected = contexts[0]
+        endpoint = selected["Endpoints"]["docker"]
+        if selected.get("TLSMaterial") or endpoint.get("SkipTLSVerify"):
+            raise ValueError("Docker context TLS configuration is unsupported")
+        host = endpoint["Host"]
+    provider = {"host": local_endpoint(host)}
+    with docker_client(provider, environment) as (client, env):
+        provider["daemon_id"] = daemon_identity(client, env)
+    return provider
+
+
+def docker(provider, args, *, capture=False, timeout=120, env=None):
+    if not isinstance(provider, dict) or not {"host", "daemon_id"} <= provider.keys():
+        raise ValueError("missing Docker provider binding; existing state cannot be adopted automatically")
+    expected = valid_daemon_id(provider["daemon_id"])
+    with docker_client(provider, env) as (client, environment):
+        def verify():
+            if daemon_identity(client, environment) != expected:
+                raise RuntimeError("Docker daemon identity mismatch; operation not confirmed")
+        verify()
+        result = run([*client, *args], capture=capture, timeout=timeout, env=environment)
+        # 途中のsocket差替えも成功扱いせず、cleanupの不確実性を残す。
+        verify()
+        return result
+
+
 def compose(path, state, args, *, capture=False):
     # 明示ファイルと値だけを使い、呼出元のCOMPOSE_* / YOI_*で対象をすり替えない。
-    env = {k: v for k, v in os.environ.items()
-           if not k.startswith(("COMPOSE_", "YOI_"))}
+    env = docker_environment(os.environ)
     env.update({f"YOI_{s.upper()}_IMAGE": state["images"][s] for s in SERVICES})
     env["YOI_DISPOSABLE_PROJECT"] = state["project"]
     env["YOI_BROWSER_ORIGIN"] = state.get("origin", "http://localhost")
-    return run([
-        "docker", "compose", "--project-name", state["project"],
+    return docker(state.get("provider"), [
+        "compose", "--project-name", state["project"],
         "--project-directory", ROOT, "--file", ROOT / "compose.yaml",
         "--env-file", path.parent / "empty.env", *args,
     ], capture=capture, env=env)
@@ -81,6 +159,7 @@ def archive_image(archive):
 
 
 def build(output):
+    provider = capture_provider()
     # Nix flakeが取り込むcommitとimage identityを一緒に記録する。
     run(["git", "diff", "--quiet", "HEAD"])
     source = run(["git", "rev-parse", "HEAD"], capture=True).strip()
@@ -95,8 +174,8 @@ def build(output):
         service, image = archive_image(archive)
         if service in images:
             raise ValueError("duplicate Nix image repository")
-        run(["docker", "load", "--input", archive], timeout=180)
-        run(["docker", "image", "inspect", image], capture=True)
+        docker(provider, ["load", "--input", archive], timeout=180)
+        docker(provider, ["image", "inspect", image], capture=True)
         images[service] = image
         archives[service] = archive
     if set(images) != set(SERVICES):
@@ -108,18 +187,20 @@ def build(output):
 
 
 def start(images_path):
+    provider = capture_provider()
     manifest = json.loads(Path(images_path).read_text())
     for service in SERVICES:
         image = manifest["images"][service]
         if not re.fullmatch(r"sha256:[0-9a-f]{64}", image):
             raise ValueError("only immutable local image IDs are accepted")
-        run(["docker", "image", "inspect", image], capture=True)
+        docker(provider, ["image", "inspect", image], capture=True)
     project = "yoi-disposable-" + uuid.uuid4().hex
     directory = STATES / project
     directory.mkdir(parents=True, mode=0o700)
     path = directory / "state.json"
     (directory / "empty.env").touch(mode=0o600)
-    state = {"project": project, "source": manifest["source"], "images": manifest["images"]}
+    state = {"project": project, "source": manifest["source"], "images": manifest["images"],
+             "provider": provider}
     save(path, state)
     # 失敗してもidentityを先に残す。自動削除せず同じstateでlogs/destroyできる。
     print(f"State: {path}", flush=True)
@@ -146,6 +227,10 @@ def up(path, state, *, initialize=False):
     state["started"] = True
     save(path, state)
     print(f"URL: {state['origin']}\nState: {path}")
+    print("startedはCompose起動要求の成功のみ。HTTP readyの確認ではありません。")
+    print("環境ごとに新しい専用Browser profileが必須です。localhostの別portはcookieを隔離しません。")
+    print("chromium --user-data-dir " + shlex.quote(str(path.parent / "browser-profile"))
+          + " --new-window " + shlex.quote(state["origin"]))
     print("Serverは空DBから開始。setup STATE --handle NAME の出力を非公開で扱い、")
     print(f"{state['origin']}/hosting/setup で初回passkey登録・ログインしてください。")
     print("Runtime登録: connect STATE WORKSPACE_ID （fingerprintをBrowserと照合）")
@@ -154,6 +239,12 @@ def up(path, state, *, initialize=False):
 def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter, epilog="""
 起動: build → start --images IMAGE_JSON。Nix/Linux、Docker/Compose、Python 3.10+が必要。
+現在の認可済みlocal Unix-socket Docker providerのみ使用。remote/TLSは拒否し、providerは切り替えない。
+start前にendpointとdaemon IDを固定し、以後の全操作で照合する。bindingのない旧Stateは操作不可。
+startedはCompose起動要求の成功でありHTTP readyではない。自動retryはしない。
+環境ごとに新しい専用Browser profileが必須。localhostの別portはcookieを隔離しない。
+  chromium --user-data-dir ENV_DIR/browser-profile --new-window URL
+ENV_DIRはStateのある環境directory、URLは起動時の表示値。通常profileを使わない。
 stopは停止のみ、upは同じデータで再開、destroyはこの環境のcontainer/network/volumeのみ破棄。
 logsは認証情報を含み得るため、公開せず必要部分を秘匿して保存する。
 環境専用bridgeを使う。hostのDB/config/credentials/workdirはmountしない。
@@ -197,11 +288,11 @@ def operate(args, path, state):
     elif args.command == "destroy":
         compose(path, state, ["down", "--volumes", "--timeout", "10"])
         # 診断stateは残し、削除成功と資源残存を混同しない。
-        containers = run(["docker", "ps", "--all", "--quiet", "--filter",
+        containers = docker(state.get("provider"), ["ps", "--all", "--quiet", "--filter",
                           f"label=com.docker.compose.project={state['project']}"], capture=True)
-        volumes = run(["docker", "volume", "ls", "--quiet", "--filter",
+        volumes = docker(state.get("provider"), ["volume", "ls", "--quiet", "--filter",
                        f"label=com.docker.compose.project={state['project']}"], capture=True)
-        networks = run(["docker", "network", "ls", "--quiet", "--filter",
+        networks = docker(state.get("provider"), ["network", "ls", "--quiet", "--filter",
                         f"label=com.docker.compose.project={state['project']}"], capture=True)
         if containers.strip() or volumes.strip() or networks.strip():
             raise RuntimeError("cleanup incomplete; owned resources remain")
