@@ -4,6 +4,7 @@
   rustPlatform,
   pkg-config,
   openssl,
+  zstd,
   darwin,
 }:
 
@@ -44,7 +45,7 @@ rustPlatform.buildRustPackage rec {
   };
 
   # All four WIP SDK crates resolve from crates.io 0.3.0 via Cargo.lock checksums.
-  cargoHash = "sha256-v37ZG6HiLKe6ePIAPc1AwqDNjnRIS0KL2CmVz9qe9v4=";
+  cargoHash = "sha256-5KIQVh36i8KrJtpwPeBaHtjYE6WKg8HpmPbrk18tpsc=";
 
   depsExtraArgs = {
     # Older fetchCargoVendor utilities used crates.io's API download endpoint,
@@ -77,6 +78,7 @@ rustPlatform.buildRustPackage rec {
 
   buildInputs = [
     openssl
+    zstd
   ]
   ++ lib.optionals stdenv.hostPlatform.isDarwin (
     with darwin.apple_sdk.frameworks;
@@ -91,6 +93,11 @@ rustPlatform.buildRustPackage rec {
     "-p"
     "yoi"
   ];
+
+  preBuild = ''
+    # Nix builds must not use the checkout's host kache wrapper.
+    export RUSTC_WRAPPER=""
+  '';
 
   postBuild = ''
     cargo build --offline --profile release -p yoi-workspace-server --bin yoi-server

@@ -1,36 +1,84 @@
-name: yoi
+# 起動・所有資源の選択は scripts/disposable.py に集約する。
+name: ${YOI_DISPOSABLE_PROJECT:?use scripts/disposable.py}
+
+x-isolation: &isolation
+  restart: "no"
+  security_opt:
+    - no-new-privileges:true
+  cap_drop:
+    - ALL
+  cpus: 2
+  mem_limit: 2g
 
 services:
-  runtime:
-    image: yoi-runtime:latest
+  # 同じ環境のloopbackを共有し、製品のlocalhost認証契約を変えない。
+  webui:
+    <<: *isolation
+    image: ${YOI_WEBUI_IMAGE:?immutable image ID required}
     pull_policy: never
-    restart: unless-stopped
-    expose:
-      - "38800"
+    user: "65534:65534"
+    ports:
+      - target: 80
+        published: "0"
+        host_ip: 127.0.0.1
+        protocol: tcp
+    tmpfs:
+      - /tmp:size=16m,mode=1777
+      - /var/cache/nginx:size=16m,mode=1777
+      - /var/log/nginx:size=16m,mode=1777
+
+  server:
+    <<: *isolation
+    image: ${YOI_SERVER_IMAGE:?immutable image ID required}
+    pull_policy: never
+    network_mode: service:webui
+    depends_on:
+      - webui
+    command: [serve, --listen, "127.0.0.1:8787", --config, /run/config/server.toml]
+    environment:
+      HOME: /server-data/home
+      YOI_DATA_DIR: /server-data
+      YOI_CONFIG_DIR: /server-data/config
+    configs:
+      - source: server-host
+        target: /run/config/server.toml
+    volumes:
+      - server-data:/server-data
+
+  runtime:
+    <<: *isolation
+    image: ${YOI_RUNTIME_IMAGE:?immutable image ID required}
+    pull_policy: never
+    network_mode: service:webui
+    depends_on:
+      - webui
+    command: [--bind, "127.0.0.1:38800", --fs-root, /runtime-data, --workdir-target, /workdirs, --config, /run/config/runtime.toml]
+    environment:
+      HOME: /runtime-data/home
+      YOI_DATA_DIR: /runtime-data
+      YOI_CONFIG_DIR: /runtime-data/config
+    configs:
+      - source: runtime-host
+        target: /run/config/runtime.toml
     volumes:
       - runtime-data:/runtime-data
       - runtime-workdirs:/workdirs
 
-  server:
-    image: yoi-server:latest
-    pull_policy: never
-    restart: unless-stopped
-    depends_on:
-      - runtime
-    expose:
-      - "8787"
-    volumes:
-      - server-data:/server-data
-      - /etc/yoi/server.toml:/server-config/server.toml:ro
+configs:
+  server-host:
+    content: |
+      [browser]
+      public_urls = ["${YOI_BROWSER_ORIGIN:-http://localhost}"]
+  runtime-host:
+    # systemdはコンテナ内にない。commandの境界はこの専用コンテナでありhostではない。
+    content: |
+      [workdir.command]
+      isolation = "unconfined"
 
-  webui:
-    image: yoi-webui:latest
-    pull_policy: never
-    restart: unless-stopped
-    depends_on:
-      - server
-    ports:
-      - "${YOI_WEBUI_PORT:-8080}:80"
+# internal bridgeではDockerのhost port公開も無効になるため専用の通常bridgeを使う。
+# 外部通信の資格情報は渡さない。ネットワーク自体をegress sandboxとは扱わない。
+networks:
+  default: {}
 
 volumes:
   runtime-data:

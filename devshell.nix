@@ -3,6 +3,7 @@ pkgs.mkShell {
   packages = with pkgs; [
     nixfmt
     deno
+    python3
     git
     playwright-driver.browsers
     rustc

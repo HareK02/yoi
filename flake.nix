@@ -21,6 +21,7 @@
           if pkgs.stdenv.isLinux then
             import ./docker.nix {
               inherit pkgs yoi;
+              imageTag = self.rev or self.dirtyRev or "unversioned";
             }
           else
             { };

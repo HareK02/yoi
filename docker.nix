@@ -1,12 +1,11 @@
 {
   pkgs,
   yoi ? pkgs.callPackage ./package.nix { },
+  imageTag ? "unversioned",
 }:
 
 let
   lib = pkgs.lib;
-
-  imageTag = "latest";
 
   mkRoot =
     name: paths: _extraPathsToLink:
@@ -73,7 +72,7 @@ let
 
     outputHashAlgo = "sha256";
     outputHashMode = "recursive";
-    outputHash = "sha256-q+otr+ANR9gB8bRZKFZDfNpM6rnQ4B4wNd/s1QNeSA4=";
+    outputHash = "sha256-jpz+X1gYycFGRjZrY0YXyNwY8QJcCGcm7UvAVSs43cA=";
 
     buildPhase = ''
       runHook preBuild
@@ -81,7 +80,8 @@ let
       export HOME="$TMPDIR/home"
       export DENO_DIR="$TMPDIR/deno-cache"
       mkdir -p "$HOME" "$DENO_DIR"
-      deno task build
+      deno install --frozen-lockfile
+      deno run --cached-only --frozen-lockfile -A npm:vite@8.3.2 build
 
       runHook postBuild
     '';
@@ -89,8 +89,10 @@ let
     installPhase = ''
       runHook preInstall
 
-      mkdir -p "$out"
-      cp -R "$DENO_DIR" "$out/deno-cache"
+      # SQLite/WAL・V8 cacheや更新確認時刻は実行ごとに変わるため、
+      # 固定出力にはlockで固定したnpm依存だけを保存する。
+      mkdir -p "$out/deno-cache"
+      cp -R "$DENO_DIR/npm" "$out/deno-cache/npm"
       if [ -d node_modules ]; then
         cp -R node_modules "$out/node_modules"
       fi
@@ -119,7 +121,8 @@ let
         cp -R ${webuiDeps}/node_modules node_modules
         chmod -R u+w node_modules
       fi
-      deno task build
+      deno install --cached-only --frozen-lockfile
+      deno run --cached-only --frozen-lockfile -A npm:vite@8.3.2 build
 
       runHook postBuild
     '';
@@ -174,29 +177,30 @@ let
         root /usr/share/yoi-webui;
         index index.html;
 
-        resolver 127.0.0.11 valid=30s ipv6=off;
-        set $yoi_backend server:8787;
+        # ServerとRuntimeはwebuiのnetwork namespaceを共有する。
+        set $yoi_backend 127.0.0.1:8787;
+        proxy_http_version 1.1;
+        proxy_set_header Host $http_host;
+        proxy_set_header X-Real-IP $remote_addr;
+        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+        proxy_set_header X-Forwarded-Proto $scheme;
+        proxy_set_header Upgrade $http_upgrade;
+        proxy_set_header Connection $connection_upgrade;
+        proxy_read_timeout 3600s;
+        proxy_send_timeout 3600s;
+        proxy_buffering off;
 
         location = /api {
           proxy_pass http://$yoi_backend;
-          proxy_http_version 1.1;
-          proxy_set_header Host $host;
-          proxy_set_header X-Real-IP $remote_addr;
-          proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
-          proxy_set_header X-Forwarded-Proto $scheme;
-          proxy_set_header Upgrade $http_upgrade;
-          proxy_set_header Connection $connection_upgrade;
         }
 
         location /api/ {
           proxy_pass http://$yoi_backend;
-          proxy_http_version 1.1;
-          proxy_set_header Host $host;
-          proxy_set_header X-Real-IP $remote_addr;
-          proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
-          proxy_set_header X-Forwarded-Proto $scheme;
-          proxy_set_header Upgrade $http_upgrade;
-          proxy_set_header Connection $connection_upgrade;
+        }
+
+        # Ticket case操作は/api別名でなく正規経路を使う。
+        location /workspaces/ {
+          proxy_pass http://$yoi_backend;
         }
 
         location / {
@@ -234,7 +238,7 @@ in
       Entrypoint = [ "/bin/yoi-runtime" ];
       Cmd = [
         "--bind"
-        "0.0.0.0:38800"
+        "127.0.0.1:38800"
         "--display-name"
         "Docker Runtime"
         "--fs-root"
@@ -270,7 +274,8 @@ in
       Env = [
         "PATH=/bin"
         "YOI_DATA_DIR=/server-data"
-      ] ++ commonEnv;
+      ]
+      ++ commonEnv;
       ExposedPorts = {
         "8787/tcp" = { };
       };
