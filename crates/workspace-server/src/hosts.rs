@@ -6086,7 +6086,7 @@ fn workspace_runtime_operation(method: &str, path_and_query: &str) -> &'static s
         return "workers:stop";
     }
     if path == "/v1/protocol/ws" {
-        return "workers:list";
+        return "workers:protocol";
     }
     if path.ends_with("/protocol") || path.ends_with("/protocol/ws") {
         return "workers:protocol";

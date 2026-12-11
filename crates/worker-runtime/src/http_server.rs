@@ -63,8 +63,8 @@ use futures::{SinkExt, StreamExt};
 use protocol::stream::{decode_method, encode_event};
 #[cfg(feature = "ws-server")]
 use protocol::subscription::{
-    SubscriptionEvent, SubscriptionFrame, SubscriptionFramePayload, SubscriptionId,
-    SubscriptionRejectionCode, SubscriptionRequest, SubscriptionResponse,
+    EventSubscriptionSelector, SubscriptionEvent, SubscriptionFrame, SubscriptionFramePayload,
+    SubscriptionId, SubscriptionRejectionCode, SubscriptionRequest, SubscriptionResponse,
     SubscriptionTerminationCode,
 };
 use serde::{Deserialize, Serialize};
@@ -1389,7 +1389,13 @@ async fn runtime_protocol_ws_session(
     });
 
     let mut next_subscription_id = 1_u64;
-    let mut subscriptions = HashMap::<SubscriptionId, tokio::task::JoinHandle<()>>::new();
+    let mut subscriptions = HashMap::<
+        SubscriptionId,
+        (
+            tokio::task::JoinHandle<()>,
+            tokio::sync::mpsc::Sender<protocol::Method>,
+        ),
+    >::new();
     while let Some(message) = socket_receiver.next().await {
         let Ok(message) = message else {
             break;
@@ -1430,7 +1436,18 @@ async fn runtime_protocol_ws_session(
                     continue;
                 }
 
-                subscriptions.retain(|_, task| !task.is_finished());
+                subscriptions.retain(|_, (task, _)| !task.is_finished());
+                if let SubscriptionFramePayload::WorkerProtocol(message) = &frame.payload {
+                    let Some((_, methods)) = subscriptions.get(&message.subscription_id) else {
+                        break;
+                    };
+                    // Server admission binds Account attribution for each method on
+                    // this Workspace-signed, multiplexed protocol connection.
+                    if methods.try_send(message.method.clone()).is_err() {
+                        break;
+                    }
+                    continue;
+                }
                 let SubscriptionFramePayload::Request(request) = frame.payload else {
                     break;
                 };
@@ -1439,12 +1456,22 @@ async fn runtime_protocol_ws_session(
                         request_id,
                         selector,
                     } => {
-                        let subscription = match scope.as_ref() {
-                            Some(scope) => {
-                                runtime.subscribe_event_selector_scoped(scope, selector.clone())
-                            }
-                            None => runtime.subscribe_event_selector(selector.clone()),
-                        };
+                        let capture_runtime = runtime.clone();
+                        let capture_scope = scope.clone();
+                        let capture_selector = selector.clone();
+                        let subscription = tokio::task::spawn_blocking(move || {
+                            crate::protocol_subscription::RuntimeMultiplexedSubscription::open(
+                                capture_runtime,
+                                capture_scope,
+                                capture_selector,
+                            )
+                        })
+                        .await
+                        .unwrap_or_else(|error| {
+                            Err(RuntimeError::InvalidRequest(format!(
+                                "subscription capture unavailable: {error}"
+                            )))
+                        });
                         let mut subscription = match subscription {
                             Ok(subscription) => subscription,
                             Err(error) => {
@@ -1487,16 +1514,37 @@ async fn runtime_protocol_ws_session(
                             break;
                         }
 
+                        let (methods, mut method_receiver) = tokio::sync::mpsc::channel(256);
+                        let dispatcher = subscription.methods();
                         let event_outbound = outbound.clone();
                         let event_subscription_id = subscription_id.clone();
                         let task = tokio::spawn(async move {
                             loop {
-                                let frame = match subscription.recv().await {
-                                    Ok(update) => SubscriptionFrame::new(
+                                let update = tokio::select! {
+                                    update = subscription.recv() => update,
+                                    method = method_receiver.recv() => {
+                                        let Some(method) = method else { break; };
+                                        let replies = match &dispatcher {
+                                            Some(dispatcher) => dispatcher.send(method).await.unwrap_or_else(|error| vec![protocol_error_event(error.to_string())]),
+                                            None => vec![protocol_error_event("selected conversations are read-only")],
+                                        };
+                                        for event in replies {
+                                            let EventSubscriptionSelector::WorkerProtocol { worker_id, .. } = &selector else { break; };
+                                            let frame = SubscriptionFrame::new(SubscriptionFramePayload::Event(SubscriptionEvent::Event {
+                                                subscription_id: event_subscription_id.clone(),
+                                                payload: protocol::subscription::SubscriptionEventPayload::WorkerProtocol { worker_id: worker_id.clone(), event },
+                                            }));
+                                            if send_runtime_subscription_frame(&event_outbound, frame).await.is_err() { return; }
+                                        }
+                                        continue;
+                                    }
+                                };
+                                let frame = match update {
+                                    Ok(payload) => SubscriptionFrame::new(
                                         SubscriptionFramePayload::Event(
                                             SubscriptionEvent::Event {
                                                 subscription_id: event_subscription_id.clone(),
-                                                payload: update.payload,
+                                                payload,
                                             },
                                         ),
                                     ),
@@ -1535,13 +1583,13 @@ async fn runtime_protocol_ws_session(
                                 }
                             }
                         });
-                        subscriptions.insert(subscription_id, task);
+                        subscriptions.insert(subscription_id, (task, methods));
                     }
                     SubscriptionRequest::UnsubscribeEvents {
                         request_id,
                         subscription_id,
                     } => {
-                        if let Some(task) = subscriptions.remove(&subscription_id) {
+                        if let Some((task, _)) = subscriptions.remove(&subscription_id) {
                             task.abort();
                         }
                         if send_runtime_subscription_frame(
@@ -1576,7 +1624,7 @@ async fn runtime_protocol_ws_session(
         }
     }
 
-    for (_, task) in subscriptions {
+    for (_, (task, _)) in subscriptions {
         task.abort();
     }
     drop(outbound);
@@ -2531,7 +2579,8 @@ fn required_runtime_permission(method: &Method, path: &str) -> Option<&'static s
         return Some("workers:stop");
     }
     if path == runtime_api::RUNTIME_ROUTE_PROTOCOL_WS {
-        return Some("workers:list");
+        // Conversation attach and parent methods need protocol authority, not list.
+        return Some("workers:protocol");
     }
     if path.ends_with("/protocol") || path.ends_with("/protocol/ws") {
         return Some("workers:protocol");

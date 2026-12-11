@@ -28,6 +28,8 @@ pub mod management;
 pub mod observation;
 pub mod plugin;
 pub mod profile_archive;
+#[cfg(feature = "ws-server")]
+pub mod protocol_subscription;
 pub mod resource;
 #[cfg(feature = "restore-checkpoints")]
 pub mod restore_checkpoints;
