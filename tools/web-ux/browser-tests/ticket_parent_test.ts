@@ -267,7 +267,7 @@ Deno.test("Ticket hierarchy browser: reparent, retained retry, conflict, paging 
         evidence,
         errors,
       );
-      await hierarchy.getByText("Change or unlink parent", { exact: true })
+      await hierarchy.getByRole("button", { name: "Edit parent", exact: true })
         .click();
       await hierarchy.getByLabel("Ticket reference", { exact: true }).fill(
         "T-3",
@@ -313,7 +313,7 @@ Deno.test("Ticket hierarchy browser: reparent, retained retry, conflict, paging 
       ).waitFor();
       assertEquals(writes[1], writes[0]);
       await hierarchy.getByRole("link", { name: /T-3 Independent/ }).waitFor();
-      await hierarchy.getByText("Change or unlink parent", { exact: true })
+      await hierarchy.getByRole("button", { name: "Edit parent", exact: true })
         .click();
       await hierarchy.getByRole("button", {
         name: "Unlink parent",
@@ -337,12 +337,12 @@ Deno.test("Ticket hierarchy browser: reparent, retained retry, conflict, paging 
       }).click();
       await hierarchy.getByRole("link", { name: /T-3 Independent/ }).waitFor();
       await hierarchy.getByRole("button", {
-        name: "Load more children",
+        name: "Show more children",
         exact: true,
       }).click();
       await hierarchy.getByRole("link", { name: /T-12/ }).waitFor();
       conflict = true;
-      await hierarchy.getByText("Change or unlink parent", { exact: true })
+      await hierarchy.getByRole("button", { name: "Edit parent", exact: true })
         .click();
       await hierarchy.getByRole("button", {
         name: "Unlink parent",

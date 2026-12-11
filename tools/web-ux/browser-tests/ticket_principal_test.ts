@@ -28,9 +28,8 @@ Deno.test("principal replacement snapshots the target and observed assignment fo
     const page = await browser.newPage();
     await page.goto(`${base}/w/tickets/tickets/T-2`);
     await page.getByText("Self-reported handling: waiting", { exact: true }).waitFor();
-    await page.getByText("Choose responsible Subject", { exact: true }).click();
+    await page.getByRole("button", { name: "Change responsible Subject", exact: true }).click();
     await page.getByRole("combobox", { name: "Subject", exact: true }).selectOption("subject-other");
-    await page.getByText("Replace this delegation", { exact: true }).click();
     const sent: string[] = [];
     await page.route("**/assignments/orchestrator", async (route) => {
       if (route.request().method() === "PUT") {

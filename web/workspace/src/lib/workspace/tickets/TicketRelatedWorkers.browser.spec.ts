@@ -11,13 +11,16 @@ function ticket(): import("#lib/generated/ticket-api.ts").TicketDetail {
   return detail;
 }
 
-test("multiple involvement records use canonical management links, not UUIDs or live observations", async () => {
+test("involvement has a concise heading and canonical Worker links without management controls or a permanent disclaimer", async () => {
   const fetcher = vi.fn(); vi.stubGlobal("fetch", fetcher);
   const view = render(TicketRelatedWorkers, { workspaceId: "team", ticket: ticket() });
-  await fireEvent.click(view.getByText("Related Workers"));
-  expect(view.getByRole("link", { name: "Manage W-7" }).getAttribute("href")).toBe("/w/team/workers/W-7");
+  await fireEvent.click(view.getByText("Involved Workers"));
+  expect(view.getByRole("link", { name: "W-7" }).getAttribute("href")).toBe("/w/team/workers/W-7");
   expect(view.getByText("Retained Worker identity — management link unavailable")).toBeTruthy();
   expect(view.getByText(/Legacy assignment record/)).toBeTruthy();
+  expect(view.queryByText(/Involvement records only/)).toBeNull();
+  expect(view.queryByText(/Manage each Worker on its own page/)).toBeNull();
+  expect(view.queryByRole("link", { name: /^Manage / })).toBeNull();
   for (const raw of ["internal-runtime", "internal-worker", "hidden-worker-2", "hidden-assignment", "record-1"]) expect(view.container.textContent).not.toContain(raw);
   expect(view.queryByRole("button")).toBeNull();
   expect(fetcher).not.toHaveBeenCalled();
@@ -35,12 +38,12 @@ test("paging uses only the Ticket relation query and retains records on failure 
   });
   vi.stubGlobal("fetch", fetcher);
   const view = render(TicketRelatedWorkers, { workspaceId: "team", ticket: detail });
-  await fireEvent.click(view.getByText("Related Workers"));
+  await fireEvent.click(view.getByText("Involved Workers"));
   await fireEvent.click(view.getByRole("button", { name: "More related Worker records" }));
   await waitFor(() => expect(view.getByRole("alert")).toBeTruthy());
-  expect(view.getByRole("link", { name: "Manage W-7" })).toBeTruthy();
+  expect(view.getByRole("link", { name: "W-7" })).toBeTruthy();
   await fireEvent.click(view.getByRole("button", { name: "Retry more records" }));
-  await waitFor(() => expect(view.getByRole("link", { name: "Manage W-8" })).toBeTruthy());
+  await waitFor(() => expect(view.getByRole("link", { name: "W-8" })).toBeTruthy());
   expect(view.queryByRole("alert")).toBeNull();
   expect(view.queryByRole("button")).toBeNull();
   expect(fetcher).toHaveBeenCalledTimes(2);
@@ -49,7 +52,7 @@ test("paging uses only the Ticket relation query and retains records on failure 
 test("empty involvement is not a fake availability or assignment state", async () => {
   const fetcher = vi.fn(); vi.stubGlobal("fetch", fetcher);
   const view = render(TicketRelatedWorkers, { workspaceId: "team", ticket: fixtureDetail("T-2") });
-  await fireEvent.click(view.getByText("Related Workers"));
+  await fireEvent.click(view.getByText("Involved Workers"));
   expect(view.getByText("No related Worker records.")).toBeTruthy();
   expect(view.queryByRole("link")).toBeNull();
   expect(fetcher).not.toHaveBeenCalled();
@@ -61,7 +64,7 @@ test("paging response from the previous Ticket cannot replace the new route's re
   const pending = new Promise<Response>((done) => { resolve = done; });
   vi.stubGlobal("fetch", vi.fn(() => pending));
   const view = render(TicketRelatedWorkers, { workspaceId: "team", ticket: detail });
-  await fireEvent.click(view.getByText("Related Workers"));
+  await fireEvent.click(view.getByText("Involved Workers"));
   await fireEvent.click(view.getByRole("button", { name: "More related Worker records" }));
   await view.rerender({ workspaceId: "other", ticket: fixtureDetail("T-2") });
   resolve(Response.json({ ...detail.related_workers, items: [{ ...detail.related_workers.items[0], record_id: "late-record", worker_resource_key: "W-99" }], next_cursor: null }));
@@ -74,8 +77,8 @@ test("foreign Ticket relation page is rejected without hiding retained records",
   const detail = ticket(); detail.related_workers.next_cursor = "cursor";
   vi.stubGlobal("fetch", vi.fn(async () => Response.json({ ...detail.related_workers, ticket_id: "foreign-ticket", items: [], next_cursor: null })));
   const view = render(TicketRelatedWorkers, { workspaceId: "team", ticket: detail });
-  await fireEvent.click(view.getByText("Related Workers"));
+  await fireEvent.click(view.getByText("Involved Workers"));
   await fireEvent.click(view.getByRole("button", { name: "More related Worker records" }));
   await waitFor(() => expect(view.getByRole("alert").textContent).toContain("does not match this Ticket"));
-  expect(view.getByRole("link", { name: "Manage W-7" })).toBeTruthy();
+  expect(view.getByRole("link", { name: "W-7" })).toBeTruthy();
 });
