@@ -63,8 +63,8 @@ use futures::{SinkExt, StreamExt};
 use protocol::stream::{decode_method, encode_event};
 #[cfg(feature = "ws-server")]
 use protocol::subscription::{
-    SubscriptionEvent, SubscriptionFrame, SubscriptionFramePayload, SubscriptionId,
-    SubscriptionRejectionCode, SubscriptionRequest, SubscriptionResponse,
+    EventSubscriptionSelector, SubscriptionEvent, SubscriptionFrame, SubscriptionFramePayload,
+    SubscriptionId, SubscriptionRejectionCode, SubscriptionRequest, SubscriptionResponse,
     SubscriptionTerminationCode,
 };
 use serde::{Deserialize, Serialize};
@@ -1371,6 +1371,18 @@ async fn runtime_protocol_ws(
 }
 
 #[cfg(feature = "ws-server")]
+enum RuntimeSubscriptionControl {
+    Method {
+        request_id: protocol::subscription::SubscriptionRequestId,
+        method: protocol::Method,
+        input_source: Option<protocol::AuthenticatedInputSource>,
+    },
+    Refresh {
+        request_id: protocol::subscription::SubscriptionRequestId,
+    },
+}
+
+#[cfg(feature = "ws-server")]
 async fn runtime_protocol_ws_session(
     runtime: Runtime,
     scope: Option<RuntimeWorkspaceScope>,
@@ -1389,7 +1401,13 @@ async fn runtime_protocol_ws_session(
     });
 
     let mut next_subscription_id = 1_u64;
-    let mut subscriptions = HashMap::<SubscriptionId, tokio::task::JoinHandle<()>>::new();
+    let mut subscriptions = HashMap::<
+        SubscriptionId,
+        (
+            tokio::task::JoinHandle<()>,
+            tokio::sync::mpsc::Sender<RuntimeSubscriptionControl>,
+        ),
+    >::new();
     while let Some(message) = socket_receiver.next().await {
         let Ok(message) = message else {
             break;
@@ -1430,7 +1448,10 @@ async fn runtime_protocol_ws_session(
                     continue;
                 }
 
-                subscriptions.retain(|_, task| !task.is_finished());
+                subscriptions.retain(|_, (task, _)| !task.is_finished());
+                // This signed Server-to-Runtime lane requires correlated control
+                // requests. The browser-facing WorkerProtocol frame is handled
+                // separately by Server and must not bypass wrapper attribution.
                 let SubscriptionFramePayload::Request(request) = frame.payload else {
                     break;
                 };
@@ -1439,12 +1460,22 @@ async fn runtime_protocol_ws_session(
                         request_id,
                         selector,
                     } => {
-                        let subscription = match scope.as_ref() {
-                            Some(scope) => {
-                                runtime.subscribe_event_selector_scoped(scope, selector.clone())
-                            }
-                            None => runtime.subscribe_event_selector(selector.clone()),
-                        };
+                        let capture_runtime = runtime.clone();
+                        let capture_scope = scope.clone();
+                        let capture_selector = selector.clone();
+                        let subscription = tokio::task::spawn_blocking(move || {
+                            crate::protocol_subscription::RuntimeMultiplexedSubscription::open(
+                                capture_runtime,
+                                capture_scope,
+                                capture_selector,
+                            )
+                        })
+                        .await
+                        .unwrap_or_else(|error| {
+                            Err(RuntimeError::InvalidRequest(format!(
+                                "subscription capture unavailable: {error}"
+                            )))
+                        });
                         let mut subscription = match subscription {
                             Ok(subscription) => subscription,
                             Err(error) => {
@@ -1487,16 +1518,60 @@ async fn runtime_protocol_ws_session(
                             break;
                         }
 
+                        let (controls, mut control_receiver) = tokio::sync::mpsc::channel(256);
+                        let dispatcher = subscription.methods();
                         let event_outbound = outbound.clone();
                         let event_subscription_id = subscription_id.clone();
                         let task = tokio::spawn(async move {
                             loop {
-                                let frame = match subscription.recv().await {
-                                    Ok(update) => SubscriptionFrame::new(
+                                let update = tokio::select! {
+                                    update = subscription.recv() => update,
+                                    control = control_receiver.recv() => {
+                                        let Some(control) = control else { break; };
+                                        let response = match control {
+                                            RuntimeSubscriptionControl::Method { request_id, method, input_source } => {
+                                                // Method serde deliberately ignores its embedded trusted source.
+                                                // Only this Server-supplied wrapper may rebind attribution.
+                                                let method = authorize_runtime_protocol_method(method, input_source.as_ref());
+                                                let events = match &dispatcher {
+                                                    Some(dispatcher) => dispatcher.send(method).await.unwrap_or_else(|error| vec![protocol_error_event(error.to_string())]),
+                                                    None => vec![protocol_error_event("selected conversations are read-only")],
+                                                };
+                                                SubscriptionResponse::WorkerProtocolMethodResult {
+                                                    request_id,
+                                                    subscription_id: event_subscription_id.clone(),
+                                                    events,
+                                                }
+                                            }
+                                            RuntimeSubscriptionControl::Refresh { request_id } => {
+                                                match subscription.refresh().await {
+                                                    Ok(snapshot) => SubscriptionResponse::SnapshotRefreshed {
+                                                        request_id,
+                                                        subscription_id: event_subscription_id.clone(),
+                                                        snapshot,
+                                                    },
+                                                    Err(error) => SubscriptionResponse::SubscriptionRejected {
+                                                        request_id,
+                                                        subscription_id: Some(event_subscription_id.clone()),
+                                                        code: runtime_subscription_rejection_code(&error),
+                                                        message: error.to_string(),
+                                                    },
+                                                }
+                                            }
+                                        };
+                                        // Same task/queue as live delivery: the fresh snapshot is
+                                        // enqueued before recv can observe the replacement live stream.
+                                        let frame = SubscriptionFrame::new(SubscriptionFramePayload::Response(response));
+                                        if send_runtime_subscription_frame(&event_outbound, frame).await.is_err() { return; }
+                                        continue;
+                                    }
+                                };
+                                let frame = match update {
+                                    Ok(payload) => SubscriptionFrame::new(
                                         SubscriptionFramePayload::Event(
                                             SubscriptionEvent::Event {
                                                 subscription_id: event_subscription_id.clone(),
-                                                payload: update.payload,
+                                                payload,
                                             },
                                         ),
                                     ),
@@ -1535,13 +1610,71 @@ async fn runtime_protocol_ws_session(
                                 }
                             }
                         });
-                        subscriptions.insert(subscription_id, task);
+                        subscriptions.insert(subscription_id, (task, controls));
+                    }
+                    request @ (SubscriptionRequest::WorkerProtocolMethod { .. }
+                    | SubscriptionRequest::RefreshEvents { .. }) => {
+                        let (request_id, subscription_id, control) = match request {
+                            SubscriptionRequest::WorkerProtocolMethod {
+                                request_id,
+                                subscription_id,
+                                method,
+                                input_source,
+                            } => (
+                                request_id.clone(),
+                                subscription_id,
+                                RuntimeSubscriptionControl::Method {
+                                    request_id,
+                                    method,
+                                    input_source,
+                                },
+                            ),
+                            SubscriptionRequest::RefreshEvents {
+                                request_id,
+                                subscription_id,
+                            } => (
+                                request_id.clone(),
+                                subscription_id,
+                                RuntimeSubscriptionControl::Refresh { request_id },
+                            ),
+                            _ => unreachable!("control request matched above"),
+                        };
+                        let rejection = match subscriptions.get(&subscription_id) {
+                            Some((_, controls)) => controls.try_send(control).err().map(|_| {
+                                (
+                                    SubscriptionRejectionCode::CapacityExceeded,
+                                    "subscription control lane unavailable",
+                                )
+                            }),
+                            None => Some((
+                                SubscriptionRejectionCode::ResourceNotFound,
+                                "subscription not found",
+                            )),
+                        };
+                        if let Some((code, message)) = rejection {
+                            if send_runtime_subscription_frame(
+                                &outbound,
+                                SubscriptionFrame::new(SubscriptionFramePayload::Response(
+                                    SubscriptionResponse::SubscriptionRejected {
+                                        request_id,
+                                        subscription_id: Some(subscription_id),
+                                        code,
+                                        message: message.to_string(),
+                                    },
+                                )),
+                            )
+                            .await
+                            .is_err()
+                            {
+                                break;
+                            }
+                        }
                     }
                     SubscriptionRequest::UnsubscribeEvents {
                         request_id,
                         subscription_id,
                     } => {
-                        if let Some(task) = subscriptions.remove(&subscription_id) {
+                        if let Some((task, _)) = subscriptions.remove(&subscription_id) {
                             task.abort();
                         }
                         if send_runtime_subscription_frame(
@@ -1576,7 +1709,7 @@ async fn runtime_protocol_ws_session(
         }
     }
 
-    for (_, task) in subscriptions {
+    for (_, (task, _)) in subscriptions {
         task.abort();
     }
     drop(outbound);
@@ -1592,7 +1725,9 @@ fn subscription_frame_request_id(
     };
     Some(match request {
         SubscriptionRequest::SubscribeEvents { request_id, .. }
-        | SubscriptionRequest::UnsubscribeEvents { request_id, .. } => request_id.clone(),
+        | SubscriptionRequest::UnsubscribeEvents { request_id, .. }
+        | SubscriptionRequest::WorkerProtocolMethod { request_id, .. }
+        | SubscriptionRequest::RefreshEvents { request_id, .. } => request_id.clone(),
     })
 }
 
@@ -2531,7 +2666,8 @@ fn required_runtime_permission(method: &Method, path: &str) -> Option<&'static s
         return Some("workers:stop");
     }
     if path == runtime_api::RUNTIME_ROUTE_PROTOCOL_WS {
-        return Some("workers:list");
+        // Conversation attach and parent methods need protocol authority, not list.
+        return Some("workers:protocol");
     }
     if path.ends_with("/protocol") || path.ends_with("/protocol/ws") {
         return Some("workers:protocol");
@@ -3778,6 +3914,68 @@ mod tests {
                 ..
             } if operation_id == "request-1"
         ));
+    }
+
+    #[cfg(feature = "ws-server")]
+    #[test]
+    fn multiplexed_protocol_rebinds_server_wrapper_source_and_control_request_id() {
+        let request_id = protocol::subscription::SubscriptionRequestId::new("control-1").unwrap();
+        let subscription_id = SubscriptionId::new("upstream-1").unwrap();
+        let source = protocol::AuthenticatedInputSource::Account {
+            account_id: "admitted-account".into(),
+        };
+        let frame = SubscriptionFrame::new(SubscriptionFramePayload::Request(
+            SubscriptionRequest::WorkerProtocolMethod {
+                request_id: request_id.clone(),
+                subscription_id: subscription_id.clone(),
+                method: protocol::Method::NotifyTracked {
+                    receipt_scope: protocol::NotificationReceiptScope::Source,
+                    notification_request_id: "notification-1".into(),
+                    message: "hello".into(),
+                    source: protocol::AuthenticatedInputSource::Account {
+                        account_id: "ignored-wire-source".into(),
+                    },
+                },
+                input_source: Some(source),
+            },
+        ));
+        let wire = serde_json::to_string(&frame).unwrap();
+        let decoded: SubscriptionFrame = serde_json::from_str(&wire).unwrap();
+        decoded.validate().unwrap();
+        assert_eq!(
+            subscription_frame_request_id(&decoded),
+            Some(request_id.clone())
+        );
+        let SubscriptionFramePayload::Request(SubscriptionRequest::WorkerProtocolMethod {
+            method,
+            input_source,
+            ..
+        }) = decoded.payload
+        else {
+            panic!("expected method control");
+        };
+        assert!(matches!(
+            &method,
+            protocol::Method::NotifyTracked {
+                source: protocol::AuthenticatedInputSource::UntrustedWire,
+                ..
+            }
+        ));
+        assert!(matches!(
+            authorize_runtime_protocol_method(method, input_source.as_ref()),
+            protocol::Method::NotifyTracked {
+                receipt_scope: protocol::NotificationReceiptScope::BrowserConsole,
+                source: protocol::AuthenticatedInputSource::Account { account_id },
+                ..
+            } if account_id == "admitted-account"
+        ));
+        let refresh = SubscriptionFrame::new(SubscriptionFramePayload::Request(
+            SubscriptionRequest::RefreshEvents {
+                request_id: request_id.clone(),
+                subscription_id,
+            },
+        ));
+        assert_eq!(subscription_frame_request_id(&refresh), Some(request_id));
     }
 
     #[cfg(feature = "ws-server")]

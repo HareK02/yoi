@@ -12,7 +12,7 @@ use protocol::subscription::{
 use tokio::sync::mpsc;
 use tokio_tungstenite::tungstenite::Message;
 use tokio_tungstenite::tungstenite::client::IntoClientRequest;
-use tokio_tungstenite::{client_async_tls_with_config, connect_async};
+use tokio_tungstenite::{client_async_tls_with_config, connect_async_with_config};
 
 use crate::hosts::{RemoteRuntimeConfig, resolve_strict_remote_runtime_endpoint};
 
@@ -34,6 +34,7 @@ pub enum RuntimeSubscriptionBrokerError {
 pub enum BrokerSubscriptionEvent {
     Snapshot {
         snapshot: SubscriptionSnapshot,
+        method_lease: Option<SubscriptionRequestId>,
     },
     Event {
         payload: SubscriptionEventPayload,
@@ -64,6 +65,7 @@ pub struct BrokerSubscription {
     selector: EventSubscriptionSelector,
     receiver: mpsc::Receiver<BrokerSubscriptionEvent>,
     commands: mpsc::UnboundedSender<Command>,
+    method_lease: Option<SubscriptionRequestId>,
 }
 
 impl BrokerSubscription {
@@ -76,12 +78,31 @@ impl BrokerSubscription {
     pub async fn recv(&mut self) -> Option<BrokerSubscriptionEvent> {
         loop {
             if let Some(event) = self.receiver.recv().await {
+                if let BrokerSubscriptionEvent::Snapshot { method_lease, .. } = &event {
+                    if self.method_lease.is_none() {
+                        self.method_lease = method_lease.clone();
+                    }
+                }
                 return Some(event);
             }
             if self.restart().is_err() {
                 return None;
             }
         }
+    }
+
+    pub(crate) async fn send_method(&self, method: protocol::Method) -> Result<(), ()> {
+        let lease = self.method_lease.clone().ok_or(())?;
+        let (reply, response) = tokio::sync::oneshot::channel();
+        self.commands
+            .send(Command::Method {
+                downstream_id: self.downstream_id,
+                lease,
+                method,
+                reply,
+            })
+            .map_err(|_| ())?;
+        response.await.map_err(|_| ())?
     }
 
     pub(crate) fn restart(&mut self) -> Result<(), RuntimeSubscriptionBrokerError> {
@@ -303,12 +324,19 @@ impl RuntimeSubscriptionBroker {
             selector,
             receiver,
             commands: registration.commands,
+            method_lease: None,
         })
     }
 }
 
 #[derive(Debug)]
 enum Command {
+    Method {
+        downstream_id: u64,
+        lease: SubscriptionRequestId,
+        method: protocol::Method,
+        reply: tokio::sync::oneshot::Sender<Result<(), ()>>,
+    },
     Subscribe {
         downstream_id: u64,
         selector: EventSubscriptionSelector,
@@ -323,6 +351,10 @@ struct SelectorState {
     upstream_id: Option<SubscriptionId>,
     pending: bool,
     snapshot: Option<SubscriptionSnapshot>,
+    replay_bytes: usize,
+    lease: Option<SubscriptionRequestId>,
+    waiting: HashMap<u64, mpsc::Sender<BrokerSubscriptionEvent>>,
+    refreshing: bool,
 }
 impl SelectorState {
     fn new() -> Self {
@@ -331,6 +363,10 @@ impl SelectorState {
             upstream_id: None,
             pending: false,
             snapshot: None,
+            replay_bytes: 0,
+            lease: None,
+            waiting: HashMap::new(),
+            refreshing: false,
         }
     }
 }
@@ -343,6 +379,8 @@ struct State {
     downstream_index: HashMap<u64, EventSubscriptionSelector>,
     pending: HashMap<SubscriptionRequestId, EventSubscriptionSelector>,
     upstream_index: HashMap<SubscriptionId, EventSubscriptionSelector>,
+    pending_methods: HashMap<SubscriptionRequestId, (u64, SubscriptionId, SubscriptionRequestId)>,
+    pending_refresh: HashMap<SubscriptionRequestId, EventSubscriptionSelector>,
 }
 impl State {
     fn new(runtime_id: String, generation: u64) -> Self {
@@ -354,6 +392,8 @@ impl State {
             downstream_index: HashMap::new(),
             pending: HashMap::new(),
             upstream_index: HashMap::new(),
+            pending_methods: HashMap::new(),
+            pending_refresh: HashMap::new(),
         }
     }
     fn request_id(&mut self) -> SubscriptionRequestId {
@@ -363,11 +403,16 @@ impl State {
     }
     fn disconnected(&mut self, message: String) {
         self.pending.clear();
+        self.pending_methods.clear();
+        self.pending_refresh.clear();
         self.upstream_index.clear();
         for selector in self.selectors.values_mut() {
             selector.upstream_id = None;
             selector.pending = false;
             selector.snapshot = None;
+            selector.lease = None;
+            selector.refreshing = false;
+            selector.downstreams.extend(selector.waiting.drain());
             broadcast(
                 &mut selector.downstreams,
                 BrokerSubscriptionEvent::Disconnected {
@@ -381,11 +426,21 @@ impl State {
 struct EmbeddedEntry {
     lifetime: u64,
     downstreams: HashMap<u64, mpsc::Sender<BrokerSubscriptionEvent>>,
-    snapshot: SubscriptionSnapshot,
+    snapshot: Option<SubscriptionSnapshot>,
+    replay_bytes: usize,
+    methods: Option<worker_runtime::protocol_subscription::RuntimeProtocolMethods>,
+    refresh: mpsc::Sender<()>,
+    waiting: HashMap<u64, mpsc::Sender<BrokerSubscriptionEvent>>,
+    refreshing: bool,
     task: tokio::task::JoinHandle<()>,
 }
 
 enum EmbeddedUpdate {
+    Snapshot {
+        selector: EventSubscriptionSelector,
+        lifetime: u64,
+        snapshot: SubscriptionSnapshot,
+    },
     Event {
         selector: EventSubscriptionSelector,
         lifetime: u64,
@@ -399,22 +454,59 @@ enum EmbeddedUpdate {
     },
 }
 
-fn start_embedded_subscription(
+async fn start_embedded_subscription(
     runtime: &worker_runtime::Runtime,
     runtime_id: &str,
+    workspace_id: &str,
     selector: EventSubscriptionSelector,
     lifetime: u64,
     updates: mpsc::UnboundedSender<EmbeddedUpdate>,
-) -> Result<(SubscriptionSnapshot, tokio::task::JoinHandle<()>), worker_runtime::error::RuntimeError>
-{
-    let mut subscription = runtime.subscribe_event_selector(selector.clone())?;
+) -> Result<
+    (
+        SubscriptionSnapshot,
+        Option<worker_runtime::protocol_subscription::RuntimeProtocolMethods>,
+        mpsc::Sender<()>,
+        tokio::task::JoinHandle<()>,
+    ),
+    worker_runtime::error::RuntimeError,
+> {
+    let capture_runtime = runtime.clone();
+    let capture_scope = matches!(selector, EventSubscriptionSelector::WorkerProtocol { .. })
+        .then(|| worker_runtime::RuntimeWorkspaceScope::new(workspace_id, "embedded-backend"));
+    let capture_selector = selector.clone();
+    let mut subscription = tokio::task::spawn_blocking(move || {
+        worker_runtime::protocol_subscription::RuntimeMultiplexedSubscription::open(
+            capture_runtime,
+            capture_scope,
+            capture_selector,
+        )
+    })
+    .await
+    .map_err(|error| {
+        worker_runtime::error::RuntimeError::InvalidRequest(format!(
+            "subscription capture unavailable: {error}"
+        ))
+    })??;
+    let methods = subscription.methods();
     let snapshot = project_snapshot_runtime(subscription.snapshot().clone(), runtime_id);
     let task_runtime_id = runtime_id.to_string();
+    let (refresh, mut refresh_receiver) = mpsc::channel(1);
     let task = tokio::spawn(async move {
         loop {
-            match subscription.recv().await {
+            let update = tokio::select! {
+                update = subscription.recv() => update,
+                signal = refresh_receiver.recv() => {
+                    if signal.is_none() { return; }
+                    match subscription.refresh().await {
+                        Ok(snapshot) => { let _ = updates.send(EmbeddedUpdate::Snapshot { selector: selector.clone(), lifetime, snapshot: project_snapshot_runtime(snapshot, &task_runtime_id) }); }
+                        Err(error) => { let _ = updates.send(EmbeddedUpdate::Closed { selector, lifetime, code: SubscriptionTerminationCode::ResourceGone, message: error.to_string() }); return; }
+                    }
+                    continue;
+                }
+            };
+            match update {
                 Ok(update) => {
-                    let payload = project_payload_runtime(update.payload, &task_runtime_id);
+                    let payload = project_payload_runtime(update, &task_runtime_id);
                     if updates
                         .send(EmbeddedUpdate::Event {
                             selector: selector.clone(),
@@ -447,13 +539,13 @@ fn start_embedded_subscription(
             }
         }
     });
-    Ok((snapshot, task))
+    Ok((snapshot, methods, refresh, task))
 }
 
 async fn run_embedded_connection(
     runtime_id: String,
     runtime: worker_runtime::Runtime,
-    _workspace_id: String,
+    workspace_id: String,
     generation: u64,
     mut commands: mpsc::UnboundedReceiver<Command>,
     status: Arc<RwLock<RuntimeSubscriptionBrokerStatus>>,
@@ -468,8 +560,14 @@ async fn run_embedded_connection(
                 Some(Command::Subscribe { downstream_id, selector, events }) => {
                     downstream_index.insert(downstream_id, selector.clone());
                     if let Some(entry) = entries.get_mut(&selector) {
+                        if entry.snapshot.is_none() {
+                            entry.waiting.insert(downstream_id, events);
+                            if !entry.refreshing { entry.refreshing = true; let _ = entry.refresh.try_send(()); }
+                            continue;
+                        }
                         let _ = events.try_send(BrokerSubscriptionEvent::Snapshot {
-                            snapshot: entry.snapshot.clone(),
+                            snapshot: entry.snapshot.clone().expect("cached snapshot available"),
+                            method_lease: Some(SubscriptionRequestId::new(format!("embedded-{}", entry.lifetime)).unwrap()),
                         });
                         entry.downstreams.insert(downstream_id, events);
                     } else {
@@ -478,20 +576,27 @@ async fn run_embedded_connection(
                         match start_embedded_subscription(
                             &runtime,
                             &runtime_id,
+                            &workspace_id,
                             selector.clone(),
                             lifetime,
                             updates.clone(),
-                        ) {
-                            Ok((snapshot, task)) => {
+                        ).await {
+                            Ok((snapshot, methods, refresh, task)) => {
                                 let _ = events.try_send(BrokerSubscriptionEvent::Snapshot {
                                     snapshot: snapshot.clone(),
+                                    method_lease: Some(SubscriptionRequestId::new(format!("embedded-{lifetime}")).unwrap()),
                                 });
                                 entries.insert(
                                     selector,
                                     EmbeddedEntry {
                                         lifetime,
                                         downstreams: HashMap::from([(downstream_id, events)]),
-                                        snapshot,
+                                        snapshot: Some(snapshot),
+                                        replay_bytes: 0,
+                                        methods,
+                                        refresh,
+                                        waiting: HashMap::new(),
+                                        refreshing: false,
                                         task,
                                     },
                                 );
@@ -505,9 +610,32 @@ async fn run_embedded_connection(
                         }
                     }
                 }
+                Some(Command::Method { downstream_id, lease, method, reply }) => {
+                    let entry = downstream_index.get(&downstream_id).and_then(|selector| entries.get(selector));
+                    let dispatcher = entry.filter(|entry| lease.as_str() == format!("embedded-{}", entry.lifetime)).and_then(|entry| entry.methods.clone());
+                    // Direct replies belong to the selected shared subscription too.
+                    let result = match dispatcher {
+                        Some(dispatcher) => match dispatcher.send(method).await {
+                            Ok(replies) => {
+                                let selector = downstream_index.get(&downstream_id).unwrap().clone();
+                                let entry = entries.get_mut(&selector).unwrap();
+                                if let EventSubscriptionSelector::WorkerProtocol { worker_id, .. } = selector {
+                                    for event in replies {
+                                        let payload = SubscriptionEventPayload::WorkerProtocol { worker_id: worker_id.clone(), event };
+                                        if let Some(sender) = entry.downstreams.get(&downstream_id) { let _ = sender.try_send(BrokerSubscriptionEvent::Event { payload }); }
+                                    }
+                                }
+                                Ok(())
+                            },
+                            Err(_) => Err(()),
+                        },
+                        None => Err(()),
+                    };
+                    let _ = reply.send(result);
+                }
                 Some(Command::Unsubscribe(id)) => {
                     if let Some(selector) = downstream_index.remove(&id) {
-                        let empty = entries.get_mut(&selector).is_some_and(|entry| { entry.downstreams.remove(&id); entry.downstreams.is_empty() });
+                        let empty = entries.get_mut(&selector).is_some_and(|entry| { entry.downstreams.remove(&id); entry.waiting.remove(&id); entry.downstreams.is_empty() && entry.waiting.is_empty() });
                         if empty { if let Some(entry) = entries.remove(&selector) { entry.task.abort(); } }
                     }
                 }
@@ -523,12 +651,19 @@ async fn run_embedded_connection(
             update = update_receiver.recv() => {
                 let Some(update) = update else { return; };
                 match update {
+                    EmbeddedUpdate::Snapshot { selector, lifetime, snapshot } => {
+                        if let Some(entry) = entries.get_mut(&selector).filter(|entry| entry.lifetime == lifetime) {
+                            entry.snapshot = Some(snapshot.clone()); entry.replay_bytes = 0; entry.refreshing = false;
+                            entry.downstreams.extend(entry.waiting.drain());
+                            broadcast(&mut entry.downstreams, BrokerSubscriptionEvent::Snapshot { snapshot, method_lease: Some(SubscriptionRequestId::new(format!("embedded-{lifetime}")).unwrap()) });
+                        }
+                    }
                     EmbeddedUpdate::Event { selector, lifetime, payload } => {
                         if let Some(entry) = entries
                             .get_mut(&selector)
                             .filter(|entry| entry.lifetime == lifetime)
                         {
-                            apply_event_to_cached_snapshot(&mut entry.snapshot, &payload);
+                            apply_event_to_cached_snapshot(&mut entry.snapshot, &mut entry.replay_bytes, &payload);
                             broadcast(&mut entry.downstreams, BrokerSubscriptionEvent::Event { payload });
                         }
                     }
@@ -540,6 +675,7 @@ async fn run_embedded_connection(
                             continue;
                         }
                         let Some(mut entry) = entries.remove(&selector) else { continue; };
+                        entry.downstreams.extend(entry.waiting.drain());
                         broadcast(
                             &mut entry.downstreams,
                             BrokerSubscriptionEvent::Closed { code, message },
@@ -552,18 +688,25 @@ async fn run_embedded_connection(
                         match start_embedded_subscription(
                             &runtime,
                             &runtime_id,
+                            &workspace_id,
                             selector.clone(),
                             new_lifetime,
                             updates.clone(),
-                        ) {
-                            Ok((snapshot, task)) => {
+                        ).await {
+                            Ok((snapshot, methods, refresh, task)) => {
                                 broadcast(
                                     &mut entry.downstreams,
                                     BrokerSubscriptionEvent::Snapshot {
                                         snapshot: snapshot.clone(),
+                                        method_lease: Some(SubscriptionRequestId::new(format!("embedded-{new_lifetime}")).unwrap()),
                                     },
                                 );
-                                entry.snapshot = snapshot;
+                                entry.snapshot = Some(snapshot);
+                                entry.replay_bytes = 0;
+                                entry.methods = methods;
+                                entry.refresh = refresh;
+                                entry.refreshing = false;
+                                entry.downstreams.extend(entry.waiting.drain());
                                 entry.task = task;
                                 entry.lifetime = new_lifetime;
                                 entries.insert(selector, entry);
@@ -591,14 +734,18 @@ async fn run_embedded_connection(
 }
 
 fn apply_event_to_cached_snapshot(
-    snapshot: &mut SubscriptionSnapshot,
+    snapshot: &mut Option<SubscriptionSnapshot>,
+    replay_bytes: &mut usize,
     payload: &SubscriptionEventPayload,
 ) {
-    let SubscriptionSnapshot::Workers { workers } = snapshot else {
+    let Some(current) = snapshot.as_mut() else {
         return;
     };
-    match payload {
-        SubscriptionEventPayload::WorkerUpserted { worker } => {
+    match (current, payload) {
+        (
+            SubscriptionSnapshot::Workers { workers },
+            SubscriptionEventPayload::WorkerUpserted { worker },
+        ) => {
             if let Some(existing) = workers
                 .iter_mut()
                 .find(|existing| existing.worker_id == worker.worker_id)
@@ -608,8 +755,24 @@ fn apply_event_to_cached_snapshot(
                 workers.push(worker.clone());
             }
         }
-        SubscriptionEventPayload::WorkerRemoved { worker_id, .. } => {
-            workers.retain(|worker| worker.worker_id != *worker_id);
+        (
+            SubscriptionSnapshot::Workers { workers },
+            SubscriptionEventPayload::WorkerRemoved { worker_id, .. },
+        ) => workers.retain(|worker| worker.worker_id != *worker_id),
+        (
+            SubscriptionSnapshot::WorkerProtocol { events, .. },
+            SubscriptionEventPayload::WorkerProtocol { event, .. },
+        ) => {
+            // A later subscriber replays the exact snapshot/live prefix before joining
+            // live fanout. Do not invent a partial reducer for transient protocol events.
+            let event_bytes = serde_json::to_vec(event).map_or(usize::MAX, |value| value.len());
+            if events.len() >= 257 || (*replay_bytes).saturating_add(event_bytes) > 4 * 1024 * 1024
+            {
+                *snapshot = None;
+            } else {
+                *replay_bytes += event_bytes;
+                events.push(event.clone());
+            }
         }
         _ => {}
     }
@@ -732,6 +895,9 @@ fn apply_offline(state: &mut State, command: Command) {
                 .downstreams
                 .insert(downstream_id, events);
         }
+        Command::Method { reply, .. } => {
+            let _ = reply.send(Err(()));
+        }
         Command::Unsubscribe(id) => remove_downstream(state, id),
         Command::Shutdown(_) => unreachable!(),
     }
@@ -758,11 +924,84 @@ async fn apply_online(
             if let Some(snapshot) = &entry.snapshot {
                 let _ = events.try_send(BrokerSubscriptionEvent::Snapshot {
                     snapshot: snapshot.clone(),
+                    method_lease: entry.lease.clone(),
                 });
+                entry.downstreams.insert(downstream_id, events);
+            } else if entry.upstream_id.is_some() {
+                entry.waiting.insert(downstream_id, events);
+                if !entry.refreshing {
+                    entry.refreshing = true;
+                    let subscription_id = entry.upstream_id.clone().unwrap();
+                    let request_id = state.request_id();
+                    state
+                        .pending_refresh
+                        .insert(request_id.clone(), selector.clone());
+                    send_frame(
+                        socket,
+                        SubscriptionFrame::new(SubscriptionFramePayload::Request(
+                            SubscriptionRequest::RefreshEvents {
+                                request_id,
+                                subscription_id,
+                            },
+                        )),
+                    )
+                    .await?;
+                }
+            } else {
+                entry.downstreams.insert(downstream_id, events);
+                if !entry.pending {
+                    send_subscribe(socket, state, selector).await?;
+                }
             }
-            entry.downstreams.insert(downstream_id, events);
-            if entry.upstream_id.is_none() && !entry.pending {
-                send_subscribe(socket, state, selector).await?;
+        }
+        Command::Method {
+            downstream_id,
+            lease,
+            method,
+            reply,
+        } => {
+            let entry = state
+                .downstream_index
+                .get(&downstream_id)
+                .and_then(|selector| state.selectors.get(selector));
+            let target = entry
+                .filter(|entry| entry.lease.as_ref() == Some(&lease))
+                .and_then(|entry| entry.upstream_id.clone());
+            let Some(subscription_id) = target else {
+                let _ = reply.send(Err(()));
+                return Ok(());
+            };
+            if state.pending_methods.len() >= DOWNSTREAM_QUEUE_CAPACITY {
+                let _ = reply.send(Err(()));
+                return Ok(());
+            }
+            let request_id = state.request_id();
+            state.pending_methods.insert(
+                request_id.clone(),
+                (downstream_id, subscription_id.clone(), lease),
+            );
+            let input_source = match &method {
+                protocol::Method::SubmitTracked { source, .. }
+                | protocol::Method::SubmitIfIdle { source, .. }
+                | protocol::Method::NotifyTracked { source, .. } => Some(source.clone()),
+                _ => None,
+            };
+            let result = send_frame(
+                socket,
+                SubscriptionFrame::new(SubscriptionFramePayload::Request(
+                    SubscriptionRequest::WorkerProtocolMethod {
+                        request_id,
+                        subscription_id,
+                        method,
+                        input_source,
+                    },
+                )),
+            )
+            .await;
+            let failed = result.is_err();
+            let _ = reply.send(result);
+            if failed {
+                return Err(());
             }
         }
         Command::Unsubscribe(id) => {
@@ -806,6 +1045,7 @@ async fn send_subscribe(
         )),
     )
     .await?;
+    state.selectors.get_mut(&selector).unwrap().lease = Some(request_id.clone());
     state.pending.insert(request_id, selector.clone());
     state.selectors.get_mut(&selector).unwrap().pending = true;
     Ok(())
@@ -819,7 +1059,7 @@ async fn maybe_unsubscribe(
     let Some(entry) = state.selectors.get(&selector) else {
         return Ok(());
     };
-    if !entry.downstreams.is_empty() {
+    if !entry.downstreams.is_empty() || !entry.waiting.is_empty() {
         return Ok(());
     }
     if let Some(subscription_id) = entry.upstream_id.clone() {
@@ -862,16 +1102,56 @@ async fn handle_frame(
             entry.pending = false;
             entry.upstream_id = Some(subscription_id.clone());
             entry.snapshot = Some(snapshot.clone());
+            entry.replay_bytes = 0;
             state
                 .upstream_index
                 .insert(subscription_id, selector.clone());
             broadcast(
                 &mut entry.downstreams,
-                BrokerSubscriptionEvent::Snapshot { snapshot },
+                BrokerSubscriptionEvent::Snapshot {
+                    snapshot,
+                    method_lease: entry.lease.clone(),
+                },
             );
             if entry.downstreams.is_empty() {
                 maybe_unsubscribe(socket, state, selector).await?;
             }
+        }
+        SubscriptionFramePayload::Response(SubscriptionResponse::WorkerProtocolMethodResult {
+            request_id,
+            subscription_id,
+            events,
+        }) => {
+            route_method_result(state, request_id, subscription_id, events);
+        }
+        SubscriptionFramePayload::Response(SubscriptionResponse::SnapshotRefreshed {
+            request_id,
+            subscription_id,
+            snapshot,
+        }) => {
+            let Some(selector) = state.pending_refresh.remove(&request_id) else {
+                return Ok(());
+            };
+            let Some(entry) = state
+                .selectors
+                .get_mut(&selector)
+                .filter(|entry| entry.upstream_id.as_ref() == Some(&subscription_id))
+            else {
+                return Ok(());
+            };
+            snapshot.validate_for_selector(&selector).map_err(|_| ())?;
+            let snapshot = project_snapshot_runtime(snapshot, &state.runtime_id);
+            entry.snapshot = Some(snapshot.clone());
+            entry.replay_bytes = 0;
+            entry.refreshing = false;
+            entry.downstreams.extend(entry.waiting.drain());
+            broadcast(
+                &mut entry.downstreams,
+                BrokerSubscriptionEvent::Snapshot {
+                    snapshot,
+                    method_lease: entry.lease.clone(),
+                },
+            );
         }
         SubscriptionFramePayload::Response(SubscriptionResponse::Unsubscribed { .. }) => {}
         SubscriptionFramePayload::Response(SubscriptionResponse::SubscriptionRejected {
@@ -880,6 +1160,29 @@ async fn handle_frame(
             message,
             ..
         }) => {
+            if let Some((_, subscription_id, _)) = state.pending_methods.get(&request_id).cloned() {
+                route_method_result(
+                    state,
+                    request_id,
+                    subscription_id,
+                    vec![protocol::Event::Error {
+                        message,
+                        code: protocol::ErrorCode::InvalidRequest,
+                    }],
+                );
+                return Ok(());
+            }
+            if let Some(selector) = state.pending_refresh.remove(&request_id) {
+                if let Some(entry) = state.selectors.get_mut(&selector) {
+                    entry.refreshing = false;
+                    broadcast(
+                        &mut entry.waiting,
+                        BrokerSubscriptionEvent::Rejected { code, message },
+                    );
+                    entry.waiting.clear();
+                }
+                return Ok(());
+            }
             if let Some(selector) = state.pending.remove(&request_id) {
                 if let Some(mut entry) = state.selectors.remove(&selector) {
                     broadcast(
@@ -893,17 +1196,13 @@ async fn handle_frame(
             subscription_id,
             payload,
         }) => {
-            let selector = state
-                .upstream_index
-                .get(&subscription_id)
-                .cloned()
-                .ok_or(())?;
+            let Some(selector) = state.upstream_index.get(&subscription_id).cloned() else {
+                return Ok(());
+            };
             payload.validate_for_selector(&selector).map_err(|_| ())?;
             let payload = project_payload_runtime(payload, &state.runtime_id);
             let entry = state.selectors.get_mut(&selector).ok_or(())?;
-            if let Some(snapshot) = entry.snapshot.as_mut() {
-                apply_event_to_cached_snapshot(snapshot, &payload);
-            }
+            apply_event_to_cached_snapshot(&mut entry.snapshot, &mut entry.replay_bytes, &payload);
             broadcast(
                 &mut entry.downstreams,
                 BrokerSubscriptionEvent::Event { payload },
@@ -914,8 +1213,18 @@ async fn handle_frame(
             code,
             message,
         }) => {
-            let selector = state.upstream_index.remove(&subscription_id).ok_or(())?;
+            let Some(selector) = state.upstream_index.remove(&subscription_id) else {
+                return Ok(());
+            };
+            state
+                .pending_refresh
+                .retain(|_, selected| selected != &selector);
+            state
+                .pending_methods
+                .retain(|_, (_, selected, _)| selected != &subscription_id);
             let should_resubscribe = if let Some(entry) = state.selectors.get_mut(&selector) {
+                entry.refreshing = false;
+                entry.downstreams.extend(entry.waiting.drain());
                 entry.upstream_id = None;
                 entry.snapshot = None;
                 broadcast(
@@ -941,16 +1250,64 @@ async fn handle_frame(
     Ok(())
 }
 
+fn route_method_result(
+    state: &mut State,
+    request_id: SubscriptionRequestId,
+    subscription_id: SubscriptionId,
+    events: Vec<protocol::Event>,
+) {
+    let Some((downstream, expected_subscription, lease)) =
+        state.pending_methods.remove(&request_id)
+    else {
+        return;
+    };
+    if expected_subscription != subscription_id {
+        return;
+    }
+    let Some(selector) = state.downstream_index.get(&downstream) else {
+        return;
+    };
+    let Some(entry) = state.selectors.get(selector).filter(|entry| {
+        entry.upstream_id.as_ref() == Some(&subscription_id) && entry.lease.as_ref() == Some(&lease)
+    }) else {
+        return;
+    };
+    let EventSubscriptionSelector::WorkerProtocol {
+        worker_id,
+        internal_session_id: None,
+        ..
+    } = selector
+    else {
+        return;
+    };
+    let Some(sender) = entry.downstreams.get(&downstream) else {
+        return;
+    };
+    for event in events {
+        let _ = sender.try_send(BrokerSubscriptionEvent::Event {
+            payload: SubscriptionEventPayload::WorkerProtocol {
+                worker_id: worker_id.clone(),
+                event,
+            },
+        });
+    }
+}
+
 fn remove_downstream(state: &mut State, id: u64) {
+    state
+        .pending_methods
+        .retain(|_, (downstream, _, _)| *downstream != id);
     if let Some(selector) = state.downstream_index.remove(&id) {
         if let Some(entry) = state.selectors.get_mut(&selector) {
             entry.downstreams.remove(&id);
+            entry.waiting.remove(&id);
         }
     }
 }
 
 fn close_all(state: &mut State, replacement: u64) {
     for entry in state.selectors.values_mut() {
+        entry.downstreams.extend(entry.waiting.drain());
         broadcast(
             &mut entry.downstreams,
             BrokerSubscriptionEvent::Closed {
@@ -979,12 +1336,15 @@ fn broadcast(
 
 async fn send_frame(socket: &mut RuntimeSocket, frame: SubscriptionFrame) -> Result<(), ()> {
     frame.validate().map_err(|_| ())?;
-    socket
-        .send(Message::Text(
+    tokio::time::timeout(
+        Duration::from_secs(10),
+        socket.send(Message::Text(
             serde_json::to_string(&frame).map_err(|_| ())?.into(),
-        ))
-        .await
-        .map_err(|_| ())
+        )),
+    )
+    .await
+    .map_err(|_| ())?
+    .map_err(|_| ())
 }
 
 async fn connect_runtime(
@@ -1003,6 +1363,11 @@ async fn connect_runtime(
                 .map_err(|error| format!("invalid Runtime authorization header: {error}"))?,
         );
     }
+    // Retained conversation snapshots use the same frame limits as the direct
+    // protocol adapter; the bounded fanout/replay limits apply to live deltas.
+    let socket_config = tokio_tungstenite::tungstenite::protocol::WebSocketConfig::default()
+        .max_frame_size(None)
+        .max_message_size(None);
     if config.strict_public_egress {
         let base_url = config.base_url.clone();
         let (_, addresses) =
@@ -1027,18 +1392,21 @@ async fn connect_runtime(
         .map_err(|_| "Runtime subscription TCP connection timed out".to_string())??;
         tokio::time::timeout(
             config.timeout,
-            client_async_tls_with_config(request, stream, None, None),
+            client_async_tls_with_config(request, stream, Some(socket_config), None),
         )
         .await
         .map_err(|_| "Runtime subscription TLS/WebSocket handshake timed out".to_string())?
         .map(|(socket, _)| socket)
         .map_err(|error| format!("failed to connect Runtime subscription endpoint: {error}"))
     } else {
-        tokio::time::timeout(config.timeout, connect_async(request))
-            .await
-            .map_err(|_| "Runtime subscription connection timed out".to_string())?
-            .map(|(socket, _)| socket)
-            .map_err(|error| format!("failed to connect Runtime subscription endpoint: {error}"))
+        tokio::time::timeout(
+            config.timeout,
+            connect_async_with_config(request, Some(socket_config), false),
+        )
+        .await
+        .map_err(|_| "Runtime subscription connection timed out".to_string())?
+        .map(|(socket, _)| socket)
+        .map_err(|error| format!("failed to connect Runtime subscription endpoint: {error}"))
     }
 }
 fn runtime_endpoint(base_url: &str) -> String {
@@ -1060,7 +1428,7 @@ async fn runtime_token(
             .issue_async(
                 "GET".to_string(),
                 "/v1/protocol/ws".to_string(),
-                "workers:list".to_string(),
+                "workers:protocol".to_string(),
                 None,
                 Vec::new(),
             )

@@ -562,6 +562,7 @@ async fn embedded_downstream_overflow_recovers_through_a_fresh_snapshot() {
             {
                 BrokerSubscriptionEvent::Snapshot {
                     snapshot: SubscriptionSnapshot::Workers { workers },
+                    ..
                 } => {
                     saw_recovery_snapshot = true;
                     converged = workers.iter().any(|candidate| {
@@ -629,4 +630,170 @@ async fn embedded_shutdown_join_releases_runtime_store_owner_but_live_owner_is_r
     .await
     .expect("embedded broker shutdown did not join");
     let _reopened = Runtime::with_fs_store(options).unwrap();
+}
+
+fn conversation_snapshot(
+    worker_id: protocol::subscription::SubscriptionWorkerId,
+    session: &str,
+) -> SubscriptionSnapshot {
+    SubscriptionSnapshot::WorkerProtocol {
+        worker_id,
+        events: vec![protocol::Event::InternalWorkerSnapshot {
+            snapshot: protocol::InternalWorkerSnapshot {
+                worker: protocol::InternalWorkerRef {
+                    session_id: session.into(),
+                    parent_session_id: Some("root".into()),
+                    name: session.into(),
+                    kind: protocol::InternalWorkerKind::SubWorker,
+                },
+                session: Some(protocol::SessionSnapshot {
+                    entries: vec![],
+                    pending_submissions: Default::default(),
+                }),
+                greeting: None,
+                state: None,
+                status: protocol::WorkerStatus::Stopped,
+                error: None,
+                in_flight: Default::default(),
+                internal_workers: vec![],
+                sub_worker_restore_diagnostics: vec![],
+            },
+        }],
+    }
+}
+
+#[test]
+fn conversation_replay_retains_live_prefix_and_expires_before_serving_stale_snapshot() {
+    let worker_id = protocol::subscription::SubscriptionWorkerId::new("fixture-worker").unwrap();
+    let mut cache = Some(conversation_snapshot(worker_id.clone(), "child"));
+    let mut bytes = 0;
+    for n in 0..256 {
+        let payload = SubscriptionEventPayload::WorkerProtocol {
+            worker_id: worker_id.clone(),
+            event: protocol::Event::TextDelta {
+                text: n.to_string(),
+            },
+        };
+        apply_event_to_cached_snapshot(&mut cache, &mut bytes, &payload);
+    }
+    assert!(
+        matches!(&cache, Some(SubscriptionSnapshot::WorkerProtocol { events, .. }) if events.len() == 257 && matches!(&events[256], protocol::Event::TextDelta { text } if text == "255"))
+    );
+    apply_event_to_cached_snapshot(
+        &mut cache,
+        &mut bytes,
+        &SubscriptionEventPayload::WorkerProtocol {
+            worker_id: worker_id.clone(),
+            event: protocol::Event::TextDelta {
+                text: "beyond-window".into(),
+            },
+        },
+    );
+    assert!(
+        cache.is_none(),
+        "late joins must request a fresh paired snapshot after replay expiry"
+    );
+    let mut cache = Some(conversation_snapshot(worker_id.clone(), "child"));
+    let mut bytes = 0;
+    apply_event_to_cached_snapshot(
+        &mut cache,
+        &mut bytes,
+        &SubscriptionEventPayload::WorkerProtocol {
+            worker_id,
+            event: protocol::Event::TextDelta {
+                text: "x".repeat(4 * 1024 * 1024),
+            },
+        },
+    );
+    assert!(
+        cache.is_none(),
+        "one oversized delta must not expand the replay budget"
+    );
+}
+
+#[tokio::test]
+async fn retired_protocol_subscription_events_do_not_disconnect_or_mix_into_remaining_selector() {
+    tokio::time::timeout(Duration::from_secs(10), async {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let mut tasks = tokio::task::JoinSet::new();
+        tasks.spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let mut socket = tokio_tungstenite::accept_async(stream).await.unwrap();
+            let mut upstreams = Vec::new();
+            for index in 0..2 {
+                let Message::Text(text) = socket.next().await.unwrap().unwrap() else { panic!("subscribe frame") };
+                let frame: SubscriptionFrame = serde_json::from_str(&text).unwrap();
+                let SubscriptionFramePayload::Request(SubscriptionRequest::SubscribeEvents { request_id, selector }) = frame.payload else { panic!("subscribe request") };
+                let EventSubscriptionSelector::WorkerProtocol { worker_id, internal_session_id: Some(session), .. } = &selector else { panic!("child selector") };
+                let subscription_id = SubscriptionId::new(format!("fixture-{index}")).unwrap();
+                let snapshot = conversation_snapshot(worker_id.clone(), session);
+                let frame = SubscriptionFrame::new(SubscriptionFramePayload::Response(SubscriptionResponse::Subscribed { request_id, subscription_id: subscription_id.clone(), selector: selector.clone(), snapshot }));
+                socket.send(Message::Text(serde_json::to_string(&frame).unwrap().into())).await.unwrap();
+                upstreams.push((subscription_id, worker_id.clone()));
+            }
+            let Message::Text(text) = socket.next().await.unwrap().unwrap() else { panic!("unsubscribe frame") };
+            let frame: SubscriptionFrame = serde_json::from_str(&text).unwrap();
+            let SubscriptionFramePayload::Request(SubscriptionRequest::UnsubscribeEvents { request_id, subscription_id }) = frame.payload else { panic!("unsubscribe request") };
+            assert_eq!(subscription_id, upstreams[0].0);
+            let ack = SubscriptionFrame::new(SubscriptionFramePayload::Response(SubscriptionResponse::Unsubscribed { request_id, subscription_id }));
+            socket.send(Message::Text(serde_json::to_string(&ack).unwrap().into())).await.unwrap();
+            for ((subscription_id, worker_id), text) in upstreams.into_iter().zip(["retired-child", "remaining-child"]) {
+                let frame = SubscriptionFrame::new(SubscriptionFramePayload::Event(SubscriptionEvent::Event { subscription_id, payload: SubscriptionEventPayload::WorkerProtocol { worker_id, event: protocol::Event::TextDelta { text: text.into() } } }));
+                socket.send(Message::Text(serde_json::to_string(&frame).unwrap().into())).await.unwrap();
+            }
+            let _ = socket.next().await;
+        });
+        let broker = RuntimeSubscriptionBroker::new("fixture");
+        broker.register_remote_runtime(RemoteRuntimeConfig::new("fixture", "fixture", base, None));
+        let selector = |child: &str| EventSubscriptionSelector::WorkerProtocol { worker_id: protocol::subscription::SubscriptionWorkerId::new("fixture-worker").unwrap(), runtime_id: None, internal_session_id: Some(child.into()) };
+        let mut first = broker.subscribe("fixture", selector("first")).unwrap();
+        next_snapshot(&mut first).await;
+        let mut second = broker.subscribe("fixture", selector("second")).unwrap();
+        next_snapshot(&mut second).await;
+        drop(first);
+        assert!(matches!(next_event(&mut second).await, BrokerSubscriptionEvent::Event { payload: SubscriptionEventPayload::WorkerProtocol { event: protocol::Event::TextDelta { text }, .. } } if text == "remaining-child"));
+        assert!(broker.status("fixture").unwrap().connected);
+        broker.unregister_runtime("fixture");
+        tasks.join_next().await.unwrap().unwrap();
+    }).await.expect("retired subscription fixture timed out");
+}
+
+#[test]
+fn method_reply_for_detached_requester_never_reaches_another_or_rejoined_client() {
+    let selector = EventSubscriptionSelector::WorkerProtocol {
+        worker_id: protocol::subscription::SubscriptionWorkerId::new("fixture-worker").unwrap(),
+        runtime_id: None,
+        internal_session_id: None,
+    };
+    let mut state = State::new("fixture".into(), 1);
+    let upstream = SubscriptionId::new("shared-upstream").unwrap();
+    let lease = SubscriptionRequestId::new("lease").unwrap();
+    let request = SubscriptionRequestId::new("opaque-request").unwrap();
+    let (first, mut first_rx) = mpsc::channel(4);
+    let (second, mut second_rx) = mpsc::channel(4);
+    let mut entry = SelectorState::new();
+    entry.upstream_id = Some(upstream.clone());
+    entry.lease = Some(lease.clone());
+    entry.downstreams.insert(1, first);
+    entry.downstreams.insert(2, second);
+    state.selectors.insert(selector.clone(), entry);
+    state.downstream_index.insert(1, selector.clone());
+    state.downstream_index.insert(2, selector);
+    state
+        .pending_methods
+        .insert(request.clone(), (1, upstream.clone(), lease));
+    remove_downstream(&mut state, 1);
+    route_method_result(
+        &mut state,
+        request,
+        upstream,
+        vec![protocol::Event::Error {
+            message: "late direct reply".into(),
+            code: protocol::ErrorCode::InvalidRequest,
+        }],
+    );
+    assert!(first_rx.try_recv().is_err());
+    assert!(second_rx.try_recv().is_err());
+    assert!(state.pending_methods.is_empty());
 }

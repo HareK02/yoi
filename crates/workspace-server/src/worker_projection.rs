@@ -381,6 +381,7 @@ impl WorkerProjectionService {
             let commit = match event {
                 BrokerSubscriptionEvent::Snapshot {
                     snapshot: SubscriptionSnapshot::Workers { workers },
+                    ..
                 } => self.store.reconcile_worker_registry_snapshot(
                     self.workspace_id.as_str(),
                     runtime_id,
@@ -562,6 +563,7 @@ mod tests {
             unavailable.availability = SubscriptionWorkerAvailability::Unavailable;
             let event = if snapshot {
                 BrokerSubscriptionEvent::Snapshot {
+                    method_lease: None,
                     snapshot: SubscriptionSnapshot::Workers {
                         workers: vec![unavailable],
                     },
@@ -787,6 +789,7 @@ mod tests {
                 .apply_broker_event_owned_async(
                     "runtime-a",
                     BrokerSubscriptionEvent::Snapshot {
+                        method_lease: None,
                         snapshot: protocol::subscription::SubscriptionSnapshot::Workers {
                             workers: vec![observation(SubscriptionWorkerState::Idle)],
                         },

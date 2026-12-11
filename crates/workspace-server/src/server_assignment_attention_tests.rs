@@ -687,6 +687,7 @@ async fn orchestrator_attention_subscription_snapshots_only_establish_baselines(
         .unwrap()
     };
     let snapshot = |state| B::Snapshot {
+        method_lease: None,
         snapshot: SubscriptionSnapshot::Workers {
             workers: vec![summary(state)],
         },

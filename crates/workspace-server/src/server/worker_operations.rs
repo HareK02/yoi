@@ -994,31 +994,93 @@ impl WorkspaceWorker {
         context: &WorkerOperationContext,
         internal_session_id: Option<&str>,
     ) -> Result<WorkspaceWorkerEventConnection> {
-        let Some(internal_session_id) = internal_session_id else {
-            let connection = self.connect_protocol(context).await?;
-            return Ok(WorkspaceWorkerEventConnection {
-                termination: connection.sender.termination.clone(),
-                methods: Some(connection.sender),
-                events: connection.events,
-            });
-        };
         let _guard = self
             .authorize_operation(context, "observe")
             .await
             .map_err(|error| error.error)?;
-        let source = match context {
-            WorkerOperationContext::Browser { source, .. } => Some(source),
-            _ => None,
+        let selector = protocol::subscription::EventSubscriptionSelector::WorkerProtocol {
+            worker_id: protocol::subscription::SubscriptionWorkerId::new(
+                self.identity.worker_id.clone(),
+            )
+            .map_err(|error| Error::InvalidInput(error.to_string()))?,
+            runtime_id: None,
+            internal_session_id: internal_session_id.map(str::to_owned),
         };
-        let connection = connect_workspace_internal_worker_protocol(
-            &self.api,
-            &self.identity,
-            source,
-            internal_session_id,
-        )
-        .await?;
+        let mut subscription = self
+            .api
+            .runtime_subscription_broker()
+            .subscribe(&self.identity.runtime_id, selector)
+            .map_err(|error| Error::InvalidInput(error.to_string()))?;
+        let (initial, lease) = tokio::time::timeout(WORKER_PROTOCOL_TRANSPORT_TIMEOUT, async {
+            loop {
+                match subscription.recv().await {
+                    Some(crate::runtime_subscription::BrokerSubscriptionEvent::Snapshot {
+                        snapshot:
+                            protocol::subscription::SubscriptionSnapshot::WorkerProtocol {
+                                events, ..
+                            },
+                        method_lease,
+                    }) => break Ok((events, method_lease)),
+                    Some(crate::runtime_subscription::BrokerSubscriptionEvent::Disconnected {
+                        ..
+                    }) => continue,
+                    Some(crate::runtime_subscription::BrokerSubscriptionEvent::Rejected {
+                        message,
+                        ..
+                    }) => break Err(Error::InvalidInput(message)),
+                    _ => {
+                        break Err(Error::InvalidInput(
+                            "Worker subscription ended before its snapshot".into(),
+                        ));
+                    }
+                }
+            }
+        })
+        .await
+        .map_err(|_| Error::InvalidInput("Worker subscription snapshot timed out".into()))??;
+        let has_methods = internal_session_id.is_none();
+        let connection = spawn_worker_protocol_pump(move |mut methods, events| async move {
+            for event in initial {
+                if let Err(reason) = enqueue_worker_protocol_event(&events, event) {
+                    return reason;
+                }
+            }
+            loop {
+                tokio::select! {
+                    update = subscription.recv() => match update {
+                        Some(crate::runtime_subscription::BrokerSubscriptionEvent::Snapshot { snapshot: protocol::subscription::SubscriptionSnapshot::WorkerProtocol { events: replay, .. }, method_lease }) => {
+                            if has_methods && method_lease != lease { return WorkerProtocolEnd::Disconnected; }
+                            for event in replay {
+                                if let Err(reason) = enqueue_worker_protocol_event(&events, event) { return reason; }
+                            }
+                        }
+                        Some(crate::runtime_subscription::BrokerSubscriptionEvent::Event { payload: protocol::subscription::SubscriptionEventPayload::WorkerProtocol { event, .. } }) => {
+                            if let Err(reason) = enqueue_worker_protocol_event(&events, event) { return reason; }
+                        }
+                        Some(crate::runtime_subscription::BrokerSubscriptionEvent::Rejected { message, .. }) => {
+                            let _ = enqueue_worker_protocol_event(&events, protocol_error_event(message));
+                            return WorkerProtocolEnd::Disconnected;
+                        }
+                        Some(crate::runtime_subscription::BrokerSubscriptionEvent::Closed { .. })
+                        | Some(crate::runtime_subscription::BrokerSubscriptionEvent::Disconnected { .. })
+                        | None => return WorkerProtocolEnd::Disconnected,
+                        _ => return WorkerProtocolEnd::Disconnected,
+                    },
+                    method = methods.recv(), if has_methods => {
+                        let Some(method) = method else { return WorkerProtocolEnd::Disconnected; };
+                        if subscription.send_method(method).await.is_err() { return WorkerProtocolEnd::Disconnected; }
+                    }
+                }
+            }
+        });
         Ok(WorkspaceWorkerEventConnection {
-            methods: None,
+            methods: internal_session_id.is_none().then(|| {
+                WorkspaceWorkerMethodSender::new(
+                    self.clone(),
+                    connection.methods,
+                    connection.termination.clone(),
+                )
+            }),
             events: connection.events,
             termination: connection.termination,
         })
@@ -1028,22 +1090,11 @@ impl WorkspaceWorker {
         &self,
         context: &WorkerOperationContext,
     ) -> Result<WorkspaceWorkerConnection> {
-        let _guard = self
-            .authorize_operation(context, "observe")
-            .await
-            .map_err(|error| error.error)?;
-        let source = match context {
-            WorkerOperationContext::Browser { source, .. } => Some(source),
-            _ => None,
-        };
-        let connection =
-            connect_workspace_worker_protocol(&self.api, &self.identity, source).await?;
+        let connection = self.connect_event_subscription(context, None).await?;
         Ok(WorkspaceWorkerConnection {
-            sender: WorkspaceWorkerMethodSender::new(
-                self.clone(),
-                connection.methods,
-                connection.termination,
-            ),
+            sender: connection
+                .methods
+                .expect("root subscriptions have a method sender"),
             events: connection.events,
         })
     }

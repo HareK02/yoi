@@ -275,6 +275,10 @@ pub(crate) async fn serve_workspace_subscription<S>(
                                 break;
                             }
                         }
+                        SubscriptionFramePayload::Request(
+                            SubscriptionRequest::WorkerProtocolMethod { .. }
+                            | SubscriptionRequest::RefreshEvents { .. },
+                        ) => break,
                         SubscriptionFramePayload::WorkerProtocol(message) => {
                             let Some(subscription) = subscriptions.get(&message.subscription_id)
                             else {
