@@ -158,7 +158,17 @@ def archive_image(archive):
     return service, "sha256:" + hashlib.sha256(config).hexdigest()
 
 
-def build(output):
+def build_timeout_seconds(value):
+    try:
+        seconds = int(value)
+    except ValueError:
+        raise argparse.ArgumentTypeError("timeout must be an integer in 1..3600 seconds")
+    if not 1 <= seconds <= 3600:
+        raise argparse.ArgumentTypeError("timeout must be an integer in 1..3600 seconds")
+    return seconds
+
+
+def build(output, timeout_seconds=1800):
     provider = capture_provider()
     # Nix flakeが取り込むcommitとimage identityを一緒に記録する。
     run(["git", "diff", "--quiet", "HEAD"])
@@ -166,7 +176,7 @@ def build(output):
     outputs = json.loads(run([
         "nix", "build", "--no-link", "--json", "--max-jobs", "1", "--cores", "2",
         *[f".#docker-{s}" for s in SERVICES],
-    ], capture=True, timeout=1800))
+    ], capture=True, timeout=timeout_seconds))
     images = {}
     archives = {}
     for result in outputs:
@@ -254,6 +264,9 @@ logsは認証情報を含み得るため、公開せず必要部分を秘匿し�
     sub = parser.add_subparsers(dest="command", required=True)
     p = sub.add_parser("build", help="現commitのNix imageをbuild/loadしidentityを保存")
     p.add_argument("--output", default="target/disposable-images.json")
+    p.add_argument("--timeout-seconds", type=build_timeout_seconds, default=1800, metavar="INT",
+                   help="Nix buildのみの上限秒数 (1..3600、既定1800)。cold buildは1800秒を超え得るため、"
+                        "必要なら明示的に --timeout-seconds 3600 を指定。自動retryはしない")
     p = sub.add_parser("start", help="新しい空環境を作成。失敗時もStateを保持")
     p.add_argument("--images", default="target/disposable-images.json")
     for command in ("up", "status", "logs", "stop", "destroy", "connect", "connect-status", "setup"):
@@ -265,7 +278,7 @@ logsは認証情報を含み得るため、公開せず必要部分を秘匿し�
             p.add_argument("--handle", required=True, help="新環境の初期管理者handle")
     args = parser.parse_args()
     if args.command == "build":
-        build(args.output)
+        build(args.output, args.timeout_seconds)
     elif args.command == "start":
         start(args.images)
     else:

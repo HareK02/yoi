@@ -113,8 +113,9 @@ rustPlatform.buildRustPackage rec {
   '';
 
   postBuild = ''
-    cargo build --offline --profile release -p yoi-workspace-server --bin yoi-server
-    cargo build --offline --profile release -p worker-runtime --bin yoi-runtime
+    # buildRustPackageの明示targetと並列数を揃え、別target cacheでの再compileを避ける。
+    cargo build --offline --profile release --target ${stdenv.hostPlatform.rust.rustcTarget} -j "$NIX_BUILD_CORES" -p yoi-workspace-server --bin yoi-server
+    cargo build --offline --profile release --target ${stdenv.hostPlatform.rust.rustcTarget} -j "$NIX_BUILD_CORES" -p worker-runtime --bin yoi-runtime
   '';
 
   # The package check is a credential-free install smoke check below. Running the

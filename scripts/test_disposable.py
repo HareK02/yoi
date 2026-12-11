@@ -172,6 +172,77 @@ class DisposableBoundaryTests(unittest.TestCase):
             self.assertEqual(sum("load" in argv for argv in docker_commands), 3)
             self.assertTrue(all(argv[3:5] == ["--host", PROVIDER["host"]] for argv in docker_commands))
 
+    def test_build_cli_timeout_applies_only_to_nix_build(self):
+        for options, expected in (([], 1800), (["--timeout-seconds", "1"], 1),
+                                  (["--timeout-seconds", "2345"], 2345),
+                                  (["--timeout-seconds", "3600"], 3600)):
+            with self.subTest(options=options), tempfile.TemporaryDirectory() as directory:
+                output = Path(directory) / "images.json"
+                def reply(argv, **kwargs):
+                    if argv[0] == "git":
+                        return "ceff\n"
+                    if argv[:2] == ["nix", "build"]:
+                        return json.dumps([{"outputs": {"out": s}} for s in disposable.SERVICES])
+                    return docker_reply(argv, **kwargs)
+                with patch.object(sys, "argv", ["disposable.py", "build", "--output", str(output), *options]), \
+                        patch.object(disposable, "capture_provider", return_value=dict(PROVIDER)), \
+                        patch.object(disposable, "archive_image", side_effect=lambda s: (s, "sha256:" + "b" * 64)), \
+                        patch.object(disposable, "run", side_effect=reply) as command, \
+                        patch.object(sys, "stdout", io.StringIO()):
+                    disposable.main()
+                nix_calls = [c for c in command.call_args_list if c.args[0][:2] == ["nix", "build"]]
+                self.assertEqual(len(nix_calls), 1)
+                self.assertEqual(nix_calls[0].kwargs["timeout"], expected)
+                for call in command.call_args_list:
+                    argv = call.args[0]
+                    if argv[0] == "git":
+                        self.assertNotIn("timeout", call.kwargs)
+                    elif argv[0] == "docker":
+                        self.assertEqual(call.kwargs["timeout"],
+                                         180 if "load" in argv else 30 if "info" in argv else 120)
+                self.assertEqual(set(json.loads(output.read_text())["images"]), set(disposable.SERVICES))
+
+    def test_build_cli_rejects_invalid_timeout_before_commands(self):
+        for value in ("0", "-1", "3601", "999999999999", "1.5", "inf", "none", "abc", ""):
+            with self.subTest(value=value), \
+                    patch.object(sys, "argv", ["disposable.py", "build", "--timeout-seconds", value]), \
+                    patch.object(sys, "stderr", io.StringIO()), \
+                    patch.object(disposable, "capture_provider") as provider, \
+                    patch.object(disposable, "run") as command:
+                with self.assertRaises(SystemExit) as exit:
+                    disposable.main()
+                self.assertEqual(exit.exception.code, 2)
+                provider.assert_not_called()
+                command.assert_not_called()
+
+    def test_build_timeout_does_not_retry_or_load_images(self):
+        def reply(argv, **kwargs):
+            if argv[0] == "git":
+                return "ceff\n"
+            raise subprocess.TimeoutExpired(argv, kwargs["timeout"])
+        with patch.object(sys, "argv", ["disposable.py", "build", "--timeout-seconds", "3600"]), \
+                patch.object(disposable, "capture_provider", return_value=dict(PROVIDER)), \
+                patch.object(disposable, "run", side_effect=reply) as command, \
+                patch.object(disposable, "save") as save:
+            with self.assertRaises(subprocess.TimeoutExpired) as error:
+                disposable.main()
+            self.assertEqual(error.exception.timeout, 3600)
+            self.assertEqual(sum(c.args[0][0] == "nix" for c in command.call_args_list), 1)
+            self.assertFalse(any(c.args[0][0] == "docker" for c in command.call_args_list))
+            save.assert_not_called()
+
+    def test_build_help_explains_finite_cold_build_override_and_no_retry(self):
+        output = io.StringIO()
+        with patch.object(sys, "argv", ["disposable.py", "build", "--help"]), \
+                patch.object(sys, "stdout", output):
+            with self.assertRaises(SystemExit) as exit:
+                disposable.main()
+        self.assertEqual(exit.exception.code, 0)
+        text = " ".join(output.getvalue().split())
+        for expected in ("--timeout-seconds INT", "1..3600", "既定1800", "cold build",
+                         "1800秒を超え得る", "--timeout-seconds 3600", "自動retryはしない"):
+            self.assertIn(expected, text)
+
     def test_failed_start_retains_provider_identity_without_automatic_cleanup(self):
         with tempfile.TemporaryDirectory() as directory:
             base = Path(directory)
