@@ -9229,6 +9229,14 @@ fn embedded_runtime_diagnostic(error: &EmbeddedRuntimeError) -> RuntimeDiagnosti
             worker::startup_failure::internal_startup_failure_summary(&failure.startup().primary),
         ),
         EmbeddedRuntimeError::WorkerExecutionRejected {
+            operation: worker_runtime::execution::WorkerExecutionOperation::Input,
+            ..
+        } => diagnostic(
+            "embedded_worker_execution_rejected",
+            HostDiagnosticSeverity::Warning,
+            error.control_cause().explanation(),
+        ),
+        EmbeddedRuntimeError::WorkerExecutionRejected {
             operation,
             outcome,
             message,
