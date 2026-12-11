@@ -1,5 +1,5 @@
 <script lang="ts">
-  import { onDestroy, onMount, untrack } from "svelte";
+  import { onDestroy, onMount, tick, untrack } from "svelte";
   import type {
     TicketClosureReason,
     TicketDetail,
@@ -11,10 +11,12 @@
     TicketParentController,
   } from "./ticket-parent-controller.ts";
 
-  let { workspaceId, routeTicketId, ticket }: {
+  let { workspaceId, routeTicketId, ticket, refreshToken }: {
     workspaceId: string;
     routeTicketId: string;
     ticket: TicketDetail;
+    // 共通invalidate用。参照が変わると再取得し、ticketの参照更新も同様に扱う。
+    refreshToken?: unknown;
   } = $props();
   const controller = new TicketParentController(
     createTicketParentClient(),
@@ -32,6 +34,11 @@
   let reference = $state("");
   let selectedId = $state("");
   let searched = $state(false);
+  let editing = $state(false);
+  let editButton = $state<HTMLButtonElement>();
+  let searchInput = $state<HTMLInputElement>();
+  let refreshQueued = $state(false);
+  let childrenRetryMore = $state(false);
   const selected = $derived(
     $controller.candidates.find((item) => item.id === selectedId) ?? null,
   );
@@ -46,19 +53,30 @@
     }`,
   );
   let selectedIdentity = "";
+  let observedTicket: TicketDetail | undefined;
+  let observedRefreshToken: unknown;
   $effect(() => {
     if (!mounted) return;
     const ws = workspaceId;
     const id = routeTicketId;
-    const loadedId = ticket.id;
+    const currentTicket = ticket;
+    const loadedId = currentTicket.id;
+    const token = refreshToken;
     untrack(() => {
       const identity = JSON.stringify([ws, id, loadedId]);
-      if (identity === selectedIdentity) return;
+      const changed = currentTicket !== observedTicket ||
+        token !== observedRefreshToken;
+      observedTicket = currentTicket;
+      observedRefreshToken = token;
+      if (identity === selectedIdentity) {
+        if (changed && loadedId === id) refreshQueued = true;
+        return;
+      }
       selectedIdentity = identity;
-      query = "";
-      reference = "";
-      selectedId = "";
-      searched = false;
+      refreshQueued = false;
+      childrenRetryMore = false;
+      editing = false;
+      resetDraft();
       if (loadedId !== id) {
         controller.suspend();
         return;
@@ -66,8 +84,8 @@
       void controller.select(
         ws,
         id,
-        ticket.parent_link,
-        ticket.action_eligibility.can_set_parent,
+        currentTicket.parent_link,
+        currentTicket.action_eligibility.can_set_parent,
       );
     });
   });
@@ -75,11 +93,57 @@
     if (!mounted) return;
     controller.setEligibility(ticket.action_eligibility.can_set_parent);
   });
+  // controllerの読取中・保存中のguardで共通refreshを落とさず、完了後にまとめて読む。
+  // selectによる再初期化はせず、編集中の候補と結果不明の要求を保持する。
+  $effect(() => {
+    if (
+      !refreshQueued || $controller.loadingParent ||
+      $controller.loadingChildren || $controller.saving ||
+      $controller.workspaceId !== workspaceId ||
+      $controller.ticketId !== routeTicketId || ticket.id !== routeTicketId
+    ) return;
+    untrack(() => {
+      refreshQueued = false;
+      childrenRetryMore = false;
+      void controller.readParent();
+      void controller.readChildren();
+    });
+  });
   onDestroy(() => controller.dispose());
 
   function closureLabel(reason: TicketClosureReason | null): string {
     if (reason === null) return "reason unavailable";
     return typeof reason === "string" ? reason : reason.other;
+  }
+  function resetDraft(): void {
+    query = "";
+    reference = "";
+    selectedId = "";
+    searched = false;
+  }
+  async function beginEdit(): Promise<void> {
+    editing = true;
+    await tick();
+    searchInput?.focus();
+  }
+  async function cancelEdit(): Promise<void> {
+    editing = false;
+    resetDraft();
+    await tick();
+    editButton?.focus();
+  }
+  async function changeParent(parent: typeof selected): Promise<void> {
+    const identity = selectedIdentity;
+    await controller.change(parent, crypto.randomUUID());
+    if (identity !== selectedIdentity || !$controller.saved || $controller.pending) {
+      return;
+    }
+    await cancelEdit();
+  }
+  function readChildren(more = false): void {
+    if ($controller.loadingChildren) return;
+    childrenRetryMore = more;
+    void controller.readChildren(more);
   }
   function search(byReference = false): void {
     selectedId = "";
@@ -93,35 +157,48 @@
     class="ticket-detail-section ticket-hierarchy"
     aria-label="Parent and children"
   >
-    <div class="ticket-section-heading"><h2>Parent and children</h2></div>
-    <h3>Parent</h3>
+    <div class="ticket-section-heading">
+      <h2>Parent and children</h2>
+      {#if $controller.canSetParent && !editing}
+        <button
+          bind:this={editButton}
+          class="workspace-secondary-button"
+          type="button"
+          disabled={editBlocked || !$controller.parent}
+          onclick={() => void beginEdit()}
+        >{$controller.parent?.observation.parent_ticket_id ? "Edit parent" : "Set parent"}</button>
+      {/if}
+    </div>
     {#if $controller.parent?.parent}
       {@const parent = $controller.parent.parent}
-      <a class="hierarchy-link" href={ticketHref(workspaceId, parent)}>
-        <strong>{parent.resource_key}</strong> {parent.title}
-        <span>{parent.state}{parent.state === "closed"
-            ? ` · ${closureLabel(parent.closure_reason)}`
-            : ""}</span>
-      </a>
+      <div class="hierarchy-parent">
+        <h3>Parent</h3>
+        <a class="hierarchy-link" href={ticketHref(workspaceId, parent)}>
+          <strong>{parent.resource_key}</strong> {parent.title}
+          <span>{parent.state}{parent.state === "closed"
+              ? ` · ${closureLabel(parent.closure_reason)}`
+              : ""}</span>
+        </a>
+      </div>
     {:else if $controller.parent?.observation.parent_ticket_id}
       <p>Parent details unavailable.</p>
-    {:else if $controller.parent}
+    {:else if $controller.parent && !$controller.parentError}
       <p class="workspace-empty-copy">No parent.</p>
     {/if}
     {#if $controller.loadingParent}
-      <p role="status">Reading parent…</p>
+      <p role="status">Loading parent…</p>
     {/if}
     {#if $controller.parentError}
       <p class="workspace-callout is-error" role="alert">
-        {$controller.parentError}
+        Could not load parent. {$controller.parentError}
       </p>
+      <button
+        class="workspace-secondary-button"
+        type="button"
+        disabled={$controller.loadingParent || $controller.saving}
+        onclick={() => void controller.readParent()}
+      >Retry loading parent</button>
     {/if}
-    <button
-      class="workspace-secondary-button"
-      type="button"
-      disabled={$controller.loadingParent || $controller.saving}
-      onclick={() => void controller.readParent()}
-    >Reread parent</button>
     {#if $controller.retentionError}
       <p class="workspace-callout is-error" role="alert">
         {$controller.retentionError}
@@ -133,9 +210,7 @@
       </p>
     {/if}
     {#if $controller.saved}
-      <p role="status">
-        Parent operation saved. Current parent is read separately.
-      </p>
+      <p role="status">Parent change saved.</p>
     {/if}
     {#if $controller.pending}
       <p>Unresolved parent operation retained. New changes are blocked.</p>
@@ -172,11 +247,17 @@
         <pre>{$controller.pending.operation.body}</pre>
       </details>
     {/if}
-    {#if $controller.canSetParent && !$controller.loadingParent && !$controller.parentError && $controller.parent}
-      <details>
-        <summary>{$controller.parent.observation.parent_ticket_id
-            ? "Change or unlink parent"
-            : "Set parent"}</summary>
+    {#if editing && $controller.canSetParent}
+      <div class="parent-editor" role="group" aria-label="Edit parent">
+        <div class="hierarchy-actions">
+          <h3>Edit parent</h3>
+          <button
+            class="workspace-secondary-button"
+            type="button"
+            disabled={$controller.saving}
+            onclick={() => void cancelEdit()}
+          >Cancel</button>
+        </div>
         <form
           class="ticket-control-form"
           onsubmit={(event) => {
@@ -187,6 +268,7 @@
           <label>
             Search existing Tickets
             <input
+              bind:this={searchInput}
               bind:value={query}
               disabled={editBlocked || $controller.searching}
               required
@@ -223,12 +305,12 @@
         {#if $controller.searching}
           <p role="status">Finding Tickets…</p>
         {/if}
-        {#if $controller.searchError}
+        {#if searched && $controller.searchError}
           <p class="workspace-callout is-error" role="alert">
             {$controller.searchError}
           </p>
         {/if}
-        {#if $controller.candidates.length > 0}
+        {#if searched && $controller.candidates.length > 0}
           <fieldset disabled={editBlocked}>
             <legend>Choose existing parent</legend>
             {#each $controller.candidates as candidate (candidate.id)}
@@ -251,32 +333,31 @@
           <button
             class="workspace-secondary-button"
             type="button"
-            disabled={editBlocked || !selected}
-            onclick={() =>
-              selected && void controller.change(selected, crypto.randomUUID())}
+            disabled={editBlocked || !selected || selected.id === $controller.parent?.observation.parent_ticket_id}
+            onclick={() => selected && void changeParent(selected)}
           >Set selected parent</button>
         {:else if searched && !$controller.searching && !$controller.searchError}
           <p class="workspace-empty-copy">No other matching Tickets.</p>
         {/if}
-        {#if $controller.candidatesTruncated}
+        {#if searched && $controller.candidatesTruncated}
           <p>
             More matches are omitted. Refine the search or use an exact Ticket
             reference.
           </p>
         {/if}
-        {#if $controller.parent.observation.parent_ticket_id}
+        {#if $controller.parent?.observation.parent_ticket_id}
           <button
             class="workspace-secondary-button"
             type="button"
             disabled={editBlocked}
-            onclick={() => void controller.change(null, crypto.randomUUID())}
+            onclick={() => void changeParent(null)}
           >Unlink parent</button>
         {/if}
-      </details>
+      </div>
     {/if}
 
-    <h3>Direct children</h3>
-    {#if $controller.children}
+    {#if $controller.children && $controller.children.items.length > 0}
+      <h3>Children</h3>
       <ul class="hierarchy-children">
         {#each $controller.children.items as child (child.id)}
           <li>
@@ -287,42 +368,37 @@
                   : ""}</span>
             </a>
           </li>
-        {:else}
-          <li class="workspace-empty-copy">No direct children.</li>
         {/each}
       </ul>
-      {#if $controller.children.has_more}
-        <p>
-          Showing {$controller.children.items.length} direct children; more are
-          omitted.
-        </p>
-        {#if $controller.children.items.length < MAX_VISIBLE_CHILDREN}
-          <button
-            class="workspace-secondary-button"
-            type="button"
-            disabled={$controller.loadingChildren}
-            onclick={() => void controller.readChildren(true)}
-          >Load more children</button>
-        {/if}
+    {:else if $controller.children && !$controller.children.has_more && !$controller.loadingChildren && !$controller.childrenError}
+      <p class="workspace-empty-copy">No children.</p>
+    {/if}
+    {#if $controller.children?.has_more}
+      {#if !$controller.childrenError && $controller.children.items.length < MAX_VISIBLE_CHILDREN}
+        <button
+          class="workspace-secondary-button"
+          type="button"
+          disabled={$controller.loadingChildren}
+          onclick={() => readChildren(true)}
+        >Show more children</button>
+      {:else if $controller.children.items.length >= MAX_VISIBLE_CHILDREN}
+        <a href={childrenSearch}>View all children</a>
       {/if}
     {/if}
     {#if $controller.loadingChildren}
-      <p role="status">Reading children…</p>
+      <p role="status">Loading children…</p>
     {/if}
     {#if $controller.childrenError}
       <p class="workspace-callout is-error" role="alert">
-        {$controller.childrenError}
+        Could not load {childrenRetryMore ? "more children" : "children"}. {$controller.childrenError}
       </p>
-    {/if}
-    <div class="hierarchy-actions">
       <button
         class="workspace-secondary-button"
         type="button"
         disabled={$controller.loadingChildren}
-        onclick={() => void controller.readChildren()}
-      >Refresh children</button>
-      <a href={childrenSearch}>View children in Ticket search</a>
-    </div>
+        onclick={() => readChildren(childrenRetryMore)}
+      >{childrenRetryMore ? "Retry loading more children" : "Retry loading children"}</button>
+    {/if}
   </section>
 {/if}
 
@@ -331,14 +407,37 @@
     min-width: 0;
     overflow-wrap: anywhere;
   }
+  .ticket-section-heading {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    justify-content: space-between;
+    gap: var(--space-2);
+  }
+  .ticket-section-heading h2 {
+    margin: 0;
+  }
   h3 {
-    font-size: var(--font-size-body);
-    line-height: var(--line-height-body);
-    margin-block: var(--space-4) var(--space-2);
+    font-size: var(--font-size-compact);
+    line-height: var(--line-height-compact);
+    margin-block: var(--space-3) var(--space-1);
+  }
+  .hierarchy-parent {
+    display: grid;
+    grid-template-columns: auto minmax(0, 1fr);
+    align-items: baseline;
+    gap: var(--space-2);
+  }
+  .hierarchy-parent h3,
+  .parent-editor h3 {
+    margin: 0;
+  }
+  .parent-editor {
+    margin-block: var(--space-3);
   }
   .hierarchy-link {
     display: block;
-    padding-block: var(--space-2);
+    padding-block: var(--space-1);
   }
   .hierarchy-link strong,
   .parent-candidate strong {

@@ -53,13 +53,12 @@
 </script>
 
 <details class="ticket-detail-section ticket-related-workers">
-  <summary>Related Workers</summary>
-  <p class="workspace-empty-copy">Involvement records only. Manage each Worker on its own page; these records do not indicate current assignment, availability, or permissions.</p>
+  <summary>Involved Workers</summary>
   <ul class="related-worker-list">
     {#each records as record (record.record_id)}
       <li>
         {#if record.worker_resource_key}
-          <a href={`/w/${encodeURIComponent(workspaceId)}/workers/${encodeURIComponent(record.worker_resource_key)}`}>Manage {record.worker_resource_key}</a>
+          <a href={`/w/${encodeURIComponent(workspaceId)}/workers/${encodeURIComponent(record.worker_resource_key)}`}>{record.worker_resource_key}</a>
         {:else}
           <span>Retained Worker identity — management link unavailable</span>
         {/if}

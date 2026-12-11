@@ -371,6 +371,7 @@ Deno.test("immediate navigation: slow workspace switch clears old identity and p
     await page.goto(`${base}${detailPath}`);
     await page.getByRole("heading", { name: "Read-only investigation", exact: true }).waitFor();
     await page.getByText("Old privileged workspace", { exact: true }).first().waitFor();
+    await page.getByRole("button", { name: "Change responsible Subject", exact: true }).click();
     assert(
       await page.getByRole("button", { name: "Release assignment", exact: true }).isVisible(),
     );
