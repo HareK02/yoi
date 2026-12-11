@@ -153,11 +153,12 @@ rustPlatform.buildRustPackage rec {
     "$out/bin/yoi-runtime" --help >/dev/null
     test ! -e "$out/bin/yoi-pod"
     test ! -e "$out/share/yoi/resources"
-    if "$out/bin/yoi" --session not-a-uuid 2>yoi.err; then
-      echo "yoi unexpectedly accepted an invalid --session value" >&2
+    # 現CLIの引数拒否を確認し、廃止された--sessionのUUID診断には依存しない。
+    if "$out/bin/yoi" --unknown-install-check-option 2>yoi.err; then
+      echo "yoi unexpectedly accepted an unknown option" >&2
       exit 1
     fi
-    grep -q "invalid --session UUID" yoi.err
+    grep -q "unknown argument: --unknown-install-check-option" yoi.err
 
     runHook postInstallCheck
   '';
