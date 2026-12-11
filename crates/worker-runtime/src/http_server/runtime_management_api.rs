@@ -279,7 +279,10 @@ fn api_error(error: RuntimeHttpRestError) -> runtime_api::RuntimeApiError {
         runtime_api::RuntimeApiError::new(error.status.as_u16(), error.code, error.message);
     if error.startup.is_none() {
         if let Some(cause) = error.control {
-            response = response.with_control(cause).with_command(error.command);
+            response = response
+                .with_control(cause)
+                .with_command(error.command)
+                .with_submission(error.submission);
         }
     }
     response.error.startup = error.startup;
@@ -1493,5 +1496,84 @@ impl runtime_api::RuntimeApi for RuntimeManagementApi {
             "worker_retention_unavailable",
             "Worker retention requires filesystem storage",
         ))
+    }
+}
+
+#[cfg(test)]
+mod input_receipt_tests {
+    use super::*;
+    use crate::execution::{
+        WorkerExecutionOperation, WorkerExecutionOutcome, WorkerExecutionResult,
+    };
+
+    #[tokio::test]
+    async fn input_receipt_survives_runtime_error_api_adapter_and_http_transport() {
+        use protocol::control_failure::RuntimeControlCause as C;
+        for cause in [
+            C::ResultUnavailable,
+            C::StateUnavailable,
+            C::PersistenceFailed,
+        ] {
+            for accepted in [false, true] {
+                let mut result = if accepted {
+                    WorkerExecutionResult::accepted_submission(
+                        WorkerExecutionOperation::Input,
+                        "original-request",
+                        "durable-submission",
+                        protocol::SubmissionDisposition::Started,
+                    )
+                } else {
+                    WorkerExecutionResult::errored(
+                        WorkerExecutionOperation::Input,
+                        "PRIVATE_PROVIDER_DIAGNOSTIC",
+                    )
+                };
+                if let Some(receipt) = result.submission.as_mut() {
+                    receipt.outcome = protocol::SubmissionOutcome::InputCommitted;
+                }
+                result.outcome = WorkerExecutionOutcome::Errored;
+                result.control_cause = Some(cause);
+                result.message = Some("PRIVATE_PROVIDER_DIAGNOSTIC".into());
+                let runtime_error = || RuntimeError::WorkerExecutionRejected {
+                    worker_id: WorkerId::now_v7(),
+                    operation: result.operation,
+                    outcome: result.outcome,
+                    message: "PRIVATE_PROVIDER_DIAGNOSTIC".into(),
+                    result: result.clone(),
+                };
+                let expected = runtime_error().submission_receipt();
+                // Exercise the exact conversion used by send_worker_input, not
+                // a handwritten error body; then use the public HTTP decoder.
+                let error = api_error(RuntimeHttpRestError::runtime(runtime_error()));
+                assert_eq!(error.submission_receipt(), expected.as_ref());
+                let status = StatusCode::from_u16(error.status()).unwrap();
+                let current = runtime_api::server_support::http_error_response(status, error);
+                let legacy = RuntimeHttpRestError::runtime(runtime_error()).into_response();
+                for response in [current, legacy] {
+                    let status = response.status().as_u16();
+                    let content_type = response.headers()[axum::http::header::CONTENT_TYPE]
+                        .to_str()
+                        .unwrap()
+                        .to_owned();
+                    let bytes = axum::body::to_bytes(response.into_body(), 16384)
+                        .await
+                        .unwrap();
+                    assert!(
+                        !std::str::from_utf8(&bytes)
+                            .unwrap()
+                            .contains("PRIVATE_PROVIDER_DIAGNOSTIC")
+                    );
+                    let decoded = runtime_api::RuntimeApiError::decode_http_error(
+                        status,
+                        Some(&content_type),
+                        &bytes,
+                    )
+                    .unwrap();
+                    assert_eq!(decoded.control_cause(), Some(cause));
+                    assert_eq!(decoded.submission_receipt(), expected.as_ref());
+                    assert_eq!(decoded.submission_receipt().is_some(), accepted);
+                }
+            }
+        }
     }
 }

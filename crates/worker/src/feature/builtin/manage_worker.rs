@@ -101,17 +101,15 @@ impl WorkspaceWorkerControlService {
 }
 
 fn subworker_list_state(
-    status: crate::internal_worker::InternalWorkerSessionStatus,
+    status: crate::internal_worker::WorkerStatus,
 ) -> server_api::WorkerListState {
-    use crate::internal_worker::InternalWorkerSessionStatus as I;
+    use crate::internal_worker::WorkerStatus as I;
     use server_api::WorkerListState as S;
     match status {
         I::Idle => S::Idle,
         I::Running => S::Running,
         I::Paused => S::Paused,
-        I::Stopping => S::Stopping,
         I::Stopped => S::Stopped,
-        I::Failed => S::Failed,
     }
 }
 
@@ -360,16 +358,22 @@ impl WorkerControlService for WorkspaceWorkerControlService {
                             "unknown Worker or permission not granted".to_string(),
                         )
                     })?;
-                record.session.send(content).await.map_err(|error| {
-                    WorkspaceClientError::Request(format!(
-                        "WorkerSendInput requires an Idle SubWorker and never queues input: {error}"
-                    ))
-                })?;
+                let request_id =
+                    submission_request_id.unwrap_or_else(protocol::new_submission_request_id);
+                let receipt = record
+                    .session
+                    .send_with_id(request_id.clone(), content)
+                    .await
+                    .map_err(|error| subworker_input_error(error, request_id))?;
                 Ok(WorkspaceResponse {
                     content_type: None,
                     status: 200,
                     body: serde_json::json!({
-                        "subject": { "kind": "sub_worker", "name": name, "session_id": session_id }
+                        "subject": { "kind": "sub_worker", "name": name, "session_id": session_id },
+                        "submission_request_id": receipt.submission_request_id,
+                        "submission_id": receipt.submission_id,
+                        "disposition": receipt.disposition,
+                        "outcome": receipt.outcome,
                     })
                     .to_string(),
                 })
@@ -913,6 +917,9 @@ struct DirectSubWorkerMessageInput {
     /// Exact direct SubWorker target returned by WorkerList.
     target: DirectSubWorkerTargetInput,
     content: String,
+    /// Stable original intent. Exact retry retains this and the full input.
+    #[serde(default)]
+    submission_request_id: Option<String>,
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
@@ -1196,7 +1203,7 @@ impl Tool for WorkspaceWorkerTool {
                         target: input.target.into(),
                         content: input.content,
                         segments: None,
-                        submission_request_id: None,
+                        submission_request_id: input.submission_request_id,
                     }
                 };
                 let content = non_empty(input.content, "content")?;
@@ -1219,14 +1226,13 @@ impl Tool for WorkspaceWorkerTool {
                         content,
                         kind,
                         input.segments,
-                        if self.runtime_worker_control
-                            && self.operation == WorkerOperation::SendInput
-                        {
-                            Some(
-                                input
-                                    .submission_request_id
-                                    .unwrap_or_else(|| format!("worker-input:{}", ctx.call_id)),
-                            )
+                        if self.operation == WorkerOperation::SendInput {
+                            Some(input.submission_request_id.unwrap_or_else(|| {
+                                format!(
+                                    "worker-input:{}",
+                                    ctx.logical_call_id.as_deref().unwrap_or(&ctx.call_id)
+                                )
+                            }))
                         } else {
                             None
                         },
@@ -1238,7 +1244,7 @@ impl Tool for WorkspaceWorkerTool {
                         .map_err(|_| invalid_worker_target_response())?;
                     project_worker_target(&mut receipt)?;
                     return Ok(ToolOutput {
-                        summary: "SubWorker input accepted; model processing and completion are unconfirmed".into(),
+                        summary: "SubWorker input receipt observed; model processing and completion are unconfirmed".into(),
                         content: Some(receipt.to_string()),
                         attachments: Vec::new(),
                     });
@@ -1430,9 +1436,126 @@ fn unsupported_target(operation: WorkerOperation, kind: &str) -> ToolError {
     ))
 }
 
+fn subworker_input_error(
+    error: crate::internal_worker::InternalWorkerSessionError,
+    submission_request_id: String,
+) -> WorkspaceClientError {
+    use crate::controller::SubmissionError;
+    use crate::internal_worker::InternalWorkerSessionError as E;
+    WorkspaceClientError::WorkerInput(match error {
+        E::Input(error) => error,
+        E::Stopped => SubmissionError::Stopped {
+            submission_request_id,
+        },
+        // These legacy/session failures do not attest an admission verdict.
+        // In particular, never turn Build/Unavailable prose into a rejection.
+        E::ReviewContinuation(reason) => SubmissionError::Rejected {
+            submission_request_id,
+            reason: crate::controller::SubmissionRejection::ReviewContinuation(reason),
+        },
+        E::Build { .. } | E::Unavailable => SubmissionError::AdmissionUnknown {
+            submission_request_id,
+        },
+    })
+}
+
 fn control_tool_error(error: WorkspaceClientError) -> ToolError {
     use protocol::control_failure::RuntimeControlCause as C;
     let cause = match error {
+        WorkspaceClientError::WorkerInput(error) => {
+            use crate::controller::SubmissionError as E;
+            use tools::failure::ToolFailureBoundary as B;
+            // Only typed receipt fields and fixed labels cross the Tool boundary;
+            // persistence/provider messages and rejection payloads stay private.
+            let (cause, boundary, result) = match error {
+                E::Busy {
+                    submission_request_id,
+                    state,
+                } => (
+                    C::ExecutionRejected,
+                    B::Execution,
+                    serde_json::json!({
+                        "submission_request_id": submission_request_id,
+                        "disposition": "busy",
+                        "state": state,
+                    }),
+                ),
+                E::Stopped {
+                    submission_request_id,
+                } => (
+                    C::ExecutionUnavailable,
+                    B::Execution,
+                    serde_json::json!({
+                        "submission_request_id": submission_request_id,
+                        "disposition": "stopped",
+                    }),
+                ),
+                E::AcceptancePersistenceFailure {
+                    submission_request_id,
+                    ..
+                } => (
+                    C::PersistenceFailed,
+                    B::Execution,
+                    serde_json::json!({
+                        "submission_request_id": submission_request_id,
+                        "disposition": "persistence_failed",
+                    }),
+                ),
+                E::ReceiptUnavailable {
+                    submission_request_id,
+                    ..
+                }
+                | E::AdmissionUnknown {
+                    submission_request_id,
+                } => (
+                    C::TransportFailed,
+                    B::Observation,
+                    serde_json::json!({
+                        "submission_request_id": submission_request_id,
+                        "disposition": "admission_unknown",
+                    }),
+                ),
+                E::AcceptedDeliveryUnknown { receipt } => (
+                    C::TransportFailed,
+                    B::Observation,
+                    serde_json::json!({
+                        "submission_request_id": receipt.submission_request_id,
+                        "disposition": "accepted_unknown",
+                        "receipt": receipt,
+                    }),
+                ),
+                E::SubjectReleaseReserved {
+                    submission_request_id,
+                } => (
+                    C::ExecutionRejected,
+                    B::Execution,
+                    serde_json::json!({
+                        "submission_request_id": submission_request_id,
+                        "disposition": "subject_release_reserved",
+                    }),
+                ),
+                E::Rejected {
+                    submission_request_id,
+                    reason: crate::controller::SubmissionRejection::ReviewContinuation(reason),
+                } => (
+                    C::ExecutionRejected,
+                    B::Execution,
+                    serde_json::json!({"submission_request_id":submission_request_id, "disposition":"review_continuation_refused", "reason":reason}),
+                ),
+                E::Rejected {
+                    submission_request_id,
+                    ..
+                } => (
+                    C::InvalidRequest,
+                    B::Execution,
+                    serde_json::json!({
+                        "submission_request_id": submission_request_id,
+                        "disposition": "rejected",
+                    }),
+                ),
+            };
+            return worker_tool_failure(cause, boundary, &result);
+        }
         WorkspaceClientError::Unavailable(_) => C::ExecutionUnavailable,
         WorkspaceClientError::InvalidPath(_) => C::InvalidRequest,
         // Legacy clients have not attested a typed domain verdict. Their text is
@@ -1570,6 +1693,8 @@ fn tool_output(
             status: u16,
             #[serde(skip_serializing_if = "Option::is_none")]
             command: Option<protocol::WorkerCommandResult>,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            submission: Option<runtime_api::WorkerSubmissionAck>,
         }
         let details = match error_contract::problem::decode_problem_details::<
             protocol::control_failure::RuntimeControlFailure,
@@ -1601,7 +1726,8 @@ fn tool_output(
             boundary,
             &HttpObservation {
                 status: response.status,
-                command: details.and_then(|details| details.command),
+                command: details.as_ref().and_then(|details| details.command.clone()),
+                submission: details.and_then(|details| details.submission),
             },
         ));
     }
@@ -2091,6 +2217,7 @@ mod tests {
         denied: std::sync::atomic::AtomicBool,
         removals: Mutex<Vec<(String, String, String)>>,
         cancel_response: Mutex<Option<WorkspaceResponse>>,
+        input_response: Mutex<Option<WorkspaceResponse>>,
     }
 
     impl WorkspaceClient for RecordingWorkspaceClient {
@@ -2168,6 +2295,11 @@ mod tests {
             });
             let is_worker_lifecycle = request.path.ends_with("/stop");
             self.requests.lock().unwrap().push(request);
+            if is_worker_input {
+                if let Some(response) = self.input_response.lock().unwrap().take() {
+                    return Ok(response);
+                }
+            }
             if is_worker_cancel {
                 if let Some(response) = self.cancel_response.lock().unwrap().take() {
                     return Ok(response);
@@ -2282,6 +2414,8 @@ mod tests {
     #[derive(Debug, Default)]
     struct RecordingSubWorkerControl {
         sent: Mutex<Vec<(String, String)>>,
+        request_ids: Mutex<Vec<String>>,
+        input_error: Mutex<Option<crate::internal_worker::InternalWorkerSessionError>>,
         stopped: Mutex<Vec<String>>,
     }
 
@@ -2339,12 +2473,24 @@ mod tests {
                 ));
             }
             assert_eq!(session_id, "review-session");
+            let submission_request_id = submission_request_id.expect("stable Tool input ID");
+            self.request_ids
+                .lock()
+                .unwrap()
+                .push(submission_request_id.clone());
             self.sent.lock().unwrap().push((name.clone(), content));
+            if let Some(error) = self.input_error.lock().unwrap().take() {
+                return Err(subworker_input_error(error, submission_request_id));
+            }
             Ok(WorkspaceResponse {
                 content_type: None,
                 status: 200,
                 body: serde_json::json!({
-                    "subject": { "kind": "sub_worker", "name": name, "session_id": session_id }
+                    "subject": { "kind": "sub_worker", "name": name, "session_id": session_id },
+                    "submission_request_id": submission_request_id,
+                    "submission_id": "saved-submission",
+                    "disposition": protocol::SubmissionDisposition::Started,
+                    "outcome": protocol::SubmissionOutcome::Accepted,
                 })
                 .to_string(),
             })
@@ -2598,6 +2744,100 @@ mod tests {
         // Restore may prefix its recovery identity; the projected explanation stays intact.
         assert!(output.summary.ends_with(cause.explanation()));
         report.result
+    }
+
+    #[tokio::test]
+    async fn ordinary_send_input_tool_retains_input_receipt_without_claiming_delivery() {
+        // Only the Workspace transport is replaced. Execute the ordinary Tool's
+        // authorization, routing, typed request and final result projection.
+        async fn execute(response: WorkspaceResponse) -> ToolError {
+            let client = Arc::new(RecordingWorkspaceClient::default());
+            *client.input_response.lock().unwrap() = Some(response);
+            let error = WorkspaceWorkerTool {
+                operation: WorkerOperation::SendInput,
+                control: test_control(client.clone()),
+                runtime_worker_control: true,
+            }
+            .execute(
+                &serde_json::json!({
+                    "target": {"kind":"runtime_worker", "runtime_id":"r", "worker_id":"w"},
+                    "content":"original input", "submission_request_id":"original-request",
+                })
+                .to_string(),
+                ToolExecutionContext::new("call-receipt", "batch-receipt", 0),
+            )
+            .await
+            .unwrap_err();
+            assert_eq!(
+                client.authorizations.lock().unwrap()[0].operation,
+                "worker.send_input"
+            );
+            let requests = client.requests.lock().unwrap();
+            assert_eq!(
+                requests.len(),
+                1,
+                "unknown input must not trigger another send"
+            );
+            let body: serde_json::Value =
+                serde_json::from_str(requests[0].body.as_deref().unwrap()).unwrap();
+            assert_eq!(body["submission_request_id"], "original-request");
+            error
+        }
+        use protocol::control_failure::RuntimeControlCause as C;
+        use tools::failure::ToolFailureBoundary as B;
+        let receipt = runtime_api::WorkerSubmissionAck {
+            submission_request_id: "original-request".into(),
+            submission_id: "durable-submission".into(),
+            disposition: protocol::SubmissionDisposition::Started,
+            outcome: protocol::SubmissionOutcome::InputCommitted,
+        };
+        for cause in [C::ResultUnavailable, C::StateUnavailable] {
+            for submission in [None, Some(receipt.clone())] {
+                let input = server_api::RuntimeWorkerInputResult {
+                    submission: submission.clone(),
+                    command: None,
+                    control_explanation: Some(cause.explanation().into()),
+                    control: Some(cause),
+                    state: server_api::WorkerOperationState::Rejected,
+                    disposition: server_api::WorkerInputDisposition::Unknown,
+                    runtime_id: "r".into(),
+                    worker_id: "w".into(),
+                    diagnostics: vec![],
+                };
+                // Ordinary Server 200 result is still a Tool failure for unknown
+                // delivery, and retains the original accepted receipt when known.
+                let error = execute(WorkspaceResponse {
+                    content_type: Some("application/json".into()),
+                    status: 200,
+                    body: serde_json::to_string(&input).unwrap(),
+                })
+                .await;
+                let retained = assert_control_failure(error, B::Observation, cause);
+                let retained: server_api::RuntimeWorkerInputResult =
+                    serde_json::from_value(retained).unwrap();
+                assert_eq!(retained, input);
+
+                // A typed HTTP/control error must not drop the same evidence.
+                let problem = runtime_api::control_failure::control_problem_with_evidence(
+                    cause,
+                    None,
+                    submission.clone(),
+                )
+                .unwrap();
+                let error = execute(WorkspaceResponse {
+                    content_type: Some(problem.content_type.into()),
+                    status: problem.status,
+                    body: String::from_utf8(problem.body.to_vec()).unwrap(),
+                })
+                .await;
+                let retained = assert_control_failure(error, B::Observation, cause);
+                assert_eq!(
+                    retained.get("submission").cloned(),
+                    submission.map(|receipt| serde_json::to_value(receipt).unwrap())
+                );
+                assert!(!retained.to_string().contains("PRIVATE_"));
+            }
+        }
     }
 
     #[test]
@@ -3225,6 +3465,20 @@ mod tests {
             input_receipt["target"],
             serde_json::json!({"kind":"sub_worker","name":"reviewer","session_id":"review-session"})
         );
+        assert_eq!(
+            input_receipt["submission_request_id"],
+            "worker-input:call-send"
+        );
+        assert_eq!(input_receipt["submission_id"], "saved-submission");
+        assert_eq!(input_receipt["disposition"], "started");
+        assert_eq!(
+            input_receipt["outcome"],
+            serde_json::json!(protocol::SubmissionOutcome::Accepted)
+        );
+        assert_eq!(
+            *control.request_ids.lock().unwrap(),
+            vec!["worker-input:call-send"]
+        );
         let stopped = stop_tool
             .execute(
                 r#"{"target":{"kind":"sub_worker","name":"reviewer","session_id":"review-session"},"reason":"review completed"}"#,
@@ -3253,6 +3507,160 @@ mod tests {
             *control.stopped.lock().unwrap(),
             vec!["reviewer".to_string()]
         );
+    }
+
+    #[tokio::test]
+    async fn subworker_input_preserves_explicit_request_identity_on_both_tool_surfaces() {
+        for runtime_worker_control in [false, true] {
+            let control = Arc::new(RecordingSubWorkerControl::default());
+            let tool = WorkspaceWorkerTool {
+                operation: WorkerOperation::SendInput,
+                control: control.clone(),
+                runtime_worker_control,
+            };
+            let output = tool.execute(
+                r#"{"target":{"kind":"sub_worker","name":"reviewer","session_id":"review-session"},"content":"continue","submission_request_id":"original-intent"}"#,
+                ToolExecutionContext::new("different-call", "batch-control", 0),
+            ).await.unwrap();
+            assert_eq!(
+                *control.request_ids.lock().unwrap(),
+                vec!["original-intent"]
+            );
+            let receipt: serde_json::Value =
+                serde_json::from_str(output.content.as_deref().unwrap()).unwrap();
+            assert_eq!(receipt["submission_request_id"], "original-intent");
+        }
+    }
+
+    #[tokio::test]
+    async fn subworker_input_typed_failures_reach_tool_without_private_diagnostics() {
+        use crate::controller::{SubmissionError as E, SubmissionReceipt, SubmissionRejection};
+        use crate::internal_worker::InternalWorkerSessionError as I;
+        use protocol::control_failure::RuntimeControlCause as C;
+        use tools::failure::ToolFailureBoundary as B;
+
+        let request_id = "worker-input:call-typed-send";
+        let private = "private provider text /secret/path?token=do-not-expose";
+        let accepted = SubmissionReceipt {
+            submission_request_id: request_id.into(),
+            submission_id: "saved-accepted-submission".into(),
+            disposition: protocol::SubmissionDisposition::Started,
+            outcome: protocol::SubmissionOutcome::Accepted,
+        };
+        let cases = [
+            (
+                I::Input(E::Busy {
+                    submission_request_id: request_id.into(),
+                    state: protocol::WorkerState::Busy(protocol::WorkerBusyState::Run(
+                        protocol::WorkerRunState::Running,
+                    )),
+                }),
+                C::ExecutionRejected,
+                B::Execution,
+                "busy",
+            ),
+            (
+                I::Input(E::Stopped {
+                    submission_request_id: request_id.into(),
+                }),
+                C::ExecutionUnavailable,
+                B::Execution,
+                "stopped",
+            ),
+            (I::Stopped, C::ExecutionUnavailable, B::Execution, "stopped"),
+            (
+                I::Input(E::AcceptancePersistenceFailure {
+                    submission_request_id: request_id.into(),
+                    message: private.into(),
+                }),
+                C::PersistenceFailed,
+                B::Execution,
+                "persistence_failed",
+            ),
+            (
+                I::Input(E::AcceptedDeliveryUnknown {
+                    receipt: accepted.clone(),
+                }),
+                C::TransportFailed,
+                B::Observation,
+                "accepted_unknown",
+            ),
+            (
+                I::Input(E::AdmissionUnknown {
+                    submission_request_id: request_id.into(),
+                }),
+                C::TransportFailed,
+                B::Observation,
+                "admission_unknown",
+            ),
+            (
+                I::Input(E::ReceiptUnavailable {
+                    submission_request_id: request_id.into(),
+                    message: private.into(),
+                }),
+                C::TransportFailed,
+                B::Observation,
+                "admission_unknown",
+            ),
+            (
+                I::Build {
+                    message: private.into(),
+                },
+                C::TransportFailed,
+                B::Observation,
+                "admission_unknown",
+            ),
+            (
+                I::Unavailable,
+                C::TransportFailed,
+                B::Observation,
+                "admission_unknown",
+            ),
+            (
+                I::Input(E::SubjectReleaseReserved {
+                    submission_request_id: request_id.into(),
+                }),
+                C::ExecutionRejected,
+                B::Execution,
+                "subject_release_reserved",
+            ),
+            (
+                I::Input(E::Rejected {
+                    submission_request_id: request_id.into(),
+                    reason: SubmissionRejection::InvalidInvocation(private.into()),
+                }),
+                C::InvalidRequest,
+                B::Execution,
+                "rejected",
+            ),
+        ];
+        for (error, cause, boundary, disposition) in cases {
+            let control = Arc::new(RecordingSubWorkerControl::default());
+            *control.input_error.lock().unwrap() = Some(error);
+            let tool = WorkspaceWorkerTool {
+                operation: WorkerOperation::SendInput,
+                control: control.clone(),
+                runtime_worker_control: false,
+            };
+            let error = tool.execute(
+                r#"{"target":{"kind":"sub_worker","name":"reviewer","session_id":"review-session"},"content":"continue"}"#,
+                ToolExecutionContext::new("call-typed-send", "batch-control", 0),
+            ).await.unwrap_err();
+            let ToolError::ExecutionFailure(output) = &error else {
+                panic!("expected structured failure: {error:?}");
+            };
+            for text in [&output.summary, output.content.as_ref().unwrap()] {
+                assert!(!text.contains(private));
+                assert!(!text.contains("/secret/path"));
+            }
+            let result = assert_control_failure(error, boundary, cause);
+            assert_eq!(result["submission_request_id"], request_id);
+            assert_eq!(result["disposition"], disposition);
+            assert_eq!(*control.request_ids.lock().unwrap(), vec![request_id]);
+            if disposition == "accepted_unknown" {
+                assert_eq!(result["receipt"], serde_json::to_value(&accepted).unwrap());
+            }
+        }
     }
 
     #[tokio::test]
@@ -4839,6 +5247,28 @@ mod tests {
                 .unwrap();
         }
         assert!(control.ensure_permission(&subject, "remove").await.is_err());
+        // Observation-only fixture has no Controller: the production send branch
+        // must preserve the caller ID when converting its retained Stopped error.
+        let error = control
+            .send_input(
+                WorkerControlSubject::SubWorker {
+                    name: "child".into(),
+                    session_id: session_id.clone(),
+                },
+                "must not run".into(),
+                WorkerControlInputKind::User,
+                None,
+                Some("retained-stopped-intent".into()),
+            )
+            .await
+            .unwrap_err();
+        let result = assert_control_failure(
+            control_tool_error(error),
+            tools::failure::ToolFailureBoundary::Execution,
+            protocol::control_failure::RuntimeControlCause::ExecutionUnavailable,
+        );
+        assert_eq!(result["submission_request_id"], "retained-stopped-intent");
+        assert_eq!(result["disposition"], "stopped");
         let foreign = WorkspaceWorkerControlService {
             client: client.clone(),
             workspace_id: "workspace/test".into(),

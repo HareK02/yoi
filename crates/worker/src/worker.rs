@@ -10,6 +10,9 @@ mod image_recovery_tests;
 #[path = "worker_flow_capture_tests.rs"]
 mod flow_capture_tests;
 
+mod review_continuation;
+pub use review_continuation::{ReviewerContinuationBinding, ReviewerContinuationRefusal};
+
 use std::collections::{HashMap, VecDeque};
 #[cfg(test)]
 use std::path::Path;
@@ -289,14 +292,14 @@ impl PendingActivationState {
         request_id: &str,
         input: &[Segment],
         namespace: &str,
-    ) -> Result<Option<crate::controller::SubmissionReceipt>, String> {
+    ) -> Result<Option<crate::controller::SubmissionReceipt>, PendingSubmissionError> {
         let Some(receipt) = self.receipts.iter().find(|receipt| {
             receipt.submission_request_id == request_id && receipt.source_namespace == namespace
         }) else {
             return Ok(None);
         };
         if receipt.payload_digest != submission_payload_digest(input) {
-            return Err(PendingSubmissionError::IdempotencyConflict.to_string());
+            return Err(PendingSubmissionError::IdempotencyConflict);
         }
         Ok(Some(crate::controller::SubmissionReceipt {
             submission_request_id: receipt.submission_request_id.clone(),
@@ -727,6 +730,8 @@ impl WorkspaceResponse {
 
 #[derive(Debug, thiserror::Error)]
 pub enum WorkspaceClientError {
+    #[error(transparent)]
+    WorkerInput(#[from] crate::controller::SubmissionError),
     #[error("workspace Host authorization failed: {}", .0.reason.as_str())]
     AuthorizationFailed(workdir::authorization::HostAuthorizationFailure),
     #[error("workspace client is unavailable: {0}")]
@@ -1527,20 +1532,24 @@ pub trait WorkspaceClient: std::fmt::Debug + Send + Sync {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct ReviewerContext {
     pub ticket_id: String,
     pub merge_request_id: String,
 }
 
-#[derive(Debug)]
 pub struct ReviewerChildWorkspaceClient {
     inner: Arc<dyn WorkspaceClient>,
     context: ReviewerContext,
     capability_token: String,
+    // Serializes check + verdict dispatch, and retains the original immutable binding.
+    continuation: Mutex<Option<ReviewerContinuationBinding>>,
 }
 
 impl ReviewerChildWorkspaceClient {
+    /// Construct the private pre-registration client. Verdicts remain refused
+    /// until trusted spawn calls `bind_registered_request` with the exact receipt.
     pub fn new(
         inner: Arc<dyn WorkspaceClient>,
         context: ReviewerContext,
@@ -1550,6 +1559,7 @@ impl ReviewerChildWorkspaceClient {
             inner,
             context,
             capability_token,
+            continuation: Mutex::new(None),
         }
     }
 }
@@ -1651,8 +1661,11 @@ impl WorkspaceClient for ReviewerChildWorkspaceClient {
                         .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_'))
             });
         let merge_request_id = &self.context.merge_request_id;
-        let review_path =
-            format!("/api/w/{workspace_id}/merge-requests/{merge_request_id}/reviews");
+        let review_path = format!(
+            "/api/w/{}/merge-requests/{}/reviews",
+            encode_workspace_path_segment(workspace_id),
+            encode_workspace_path_segment(merge_request_id),
+        );
         let read_allowed = request.method == WorkspaceRequestMethod::Get
             || (request.method == WorkspaceRequestMethod::Post
                 && (request.path == ticket_query_path || is_ticket_show));
@@ -1675,6 +1688,28 @@ impl WorkspaceClient for ReviewerChildWorkspaceClient {
                 serde_json::to_string(&value)
                     .map_err(|error| WorkspaceClientError::Request(error.to_string()))?,
             );
+            // Reconcile the original request immediately before every verdict,
+            // including retries after rejected input or an uncertain response.
+            // Hold the lock through dispatch so concurrent calls cannot both
+            // pass a not_saved observation in this client.
+            let binding = self
+                .continuation
+                .lock()
+                .map_err(|_| ReviewerContinuationRefusal::Unknown.into_workspace_error())?;
+            let binding = binding.as_ref().ok_or_else(|| {
+                ReviewerContinuationRefusal::MissingBinding.into_workspace_error()
+            })?;
+            binding
+                .check_continuation(
+                    self.inner.as_ref(),
+                    &self.context,
+                    binding.child_session_id(),
+                )
+                .map_err(ReviewerContinuationRefusal::into_workspace_error)?;
+            return self
+                .inner
+                .execute(request)
+                .map_err(|_| ReviewerContinuationRefusal::Unknown.into_workspace_error());
         } else if !read_allowed {
             return Err(WorkspaceClientError::Unavailable(
                 "Reviewer child Workspace authority is read-only except for its one attested Merge Request review submission".to_string(),
@@ -2141,11 +2176,28 @@ mod reviewer_client_tests {
             &self,
             request: WorkspaceRequest,
         ) -> Result<WorkspaceResponse, WorkspaceClientError> {
+            let review_observation = request.path == "/api/w/ws/merge-requests/MR1?view=summary";
             self.requests.lock().expect("recording lock").push(request);
             Ok(WorkspaceResponse {
                 content_type: None,
                 status: 200,
-                body: "{}".into(),
+                body: if review_observation {
+                    serde_json::json!({
+                        "workspace_id":"ws", "merge_request_id":"MR1",
+                        "source":server_api::MergeRequestRefResponse {
+                        status: "known".into(), resolved_ref: Some("source-1".into()),
+                        observed_at: "2026-12-11T00:00:00Z".into(), diagnostic: None
+                    },
+                        "review_attempt":{
+                            "request_event_id":"request-1", "subject_ref":"source-1",
+                            "verdict":{"state":"not_saved"}, "grant":"issued",
+                            "snapshot":"current", "next_action":"correct_input_or_continue_review"
+                        }
+                    })
+                    .to_string()
+                } else {
+                    "{}".into()
+                },
             })
         }
     }
@@ -2379,6 +2431,9 @@ mod reviewer_client_tests {
         let inner = Arc::new(RecordingWorkspaceClient::default());
         let client = reviewer_client(inner.clone());
         client
+            .bind_registered_request("session-1", "request-1")
+            .unwrap();
+        client
             .execute(WorkspaceRequest::json(
                 WorkspaceRequestMethod::Post,
                 "/api/w/ws/merge-requests/MR1/reviews",
@@ -2387,9 +2442,15 @@ mod reviewer_client_tests {
             .expect("attested review should be forwarded");
 
         let requests = inner.requests.lock().expect("recording lock");
-        let body: serde_json::Value =
-            serde_json::from_str(requests[0].body.as_deref().expect("review body"))
-                .expect("review JSON");
+        let body: serde_json::Value = serde_json::from_str(
+            requests
+                .last()
+                .unwrap()
+                .body
+                .as_deref()
+                .expect("review body"),
+        )
+        .expect("review JSON");
         assert_eq!(body["capability_token"], "secret");
     }
 }

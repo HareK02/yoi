@@ -314,7 +314,7 @@ impl EnvironmentFixture {
             tokio::time::timeout(Duration::from_secs(5), record.session.wait_until_idle())
                 .await
                 .expect("scripted read turn must terminate"),
-            InternalWorkerSessionStatus::Idle,
+            WorkerStatus::Idle,
         );
         (record, client)
     }

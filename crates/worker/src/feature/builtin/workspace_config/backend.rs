@@ -191,6 +191,7 @@ impl WorkspaceConfigBackend {
                     WorkspaceClientError::Unavailable(_) => Cause::TransportUnavailable,
                     WorkspaceClientError::InvalidPath(_) => Cause::InvalidPath,
                     WorkspaceClientError::Request(_) => Cause::Communication,
+                    WorkspaceClientError::WorkerInput(_) => Cause::BackendRejected,
                     WorkspaceClientError::AuthorizationRejected { .. }
                     | WorkspaceClientError::AuthorizationFailed(_) => Cause::BackendRejected,
                 };

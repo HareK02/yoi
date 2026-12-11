@@ -255,6 +255,7 @@ fn authorization_error(error: crate::WorkspaceClientError) -> WorkdirError {
         E::Unavailable(_) => F::local(C::Unavailable, R::HostUnavailable),
         E::InvalidPath(_) => F::local(C::InvalidResponse, R::ResponseInvalid),
         E::Request(_) => F::local(C::RequestFailed, R::RequestFailed),
+        E::WorkerInput(_) => F::local(C::InvalidResponse, R::ResponseInvalid),
     };
     tracing::warn!(event = "workdir_host_authorization_failed",
         operation_ref = ?workdir::diagnostic::current(), correlation = ?workdir::diagnostic::correlation(),

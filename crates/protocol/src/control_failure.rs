@@ -165,6 +165,9 @@ pub struct RuntimeControlFailure {
     pub cause: RuntimeControlCause,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub command: Option<crate::WorkerCommandResult>,
+    /// Known acceptance is not erased by an uncertain delivery/operation result.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub submission: Option<crate::submission_outcome::WorkerSubmissionAck>,
 }
 
 impl FailureCause for RuntimeControlFailure {
@@ -172,7 +175,11 @@ impl FailureCause for RuntimeControlFailure {
         self.cause.identity()
     }
     fn validate(&self) -> Result<(), ContractError> {
-        self.cause.validate()
+        self.cause.validate()?;
+        if let Some(receipt) = &self.submission {
+            receipt.validate()?;
+        }
+        Ok(())
     }
 }
 impl WireDetails for RuntimeControlFailure {
@@ -238,6 +245,38 @@ mod tests {
     }
 
     #[test]
+    fn input_receipt_and_unknown_observation_remain_independent_typed_facts() {
+        let receipt = crate::submission_outcome::WorkerSubmissionAck {
+            submission_request_id: " original\n\0request ".into(),
+            submission_id: "durable-submission".into(),
+            disposition: crate::SubmissionDisposition::Started,
+            outcome: crate::SubmissionOutcome::InputCommitted,
+        };
+        for submission in [None, Some(receipt)] {
+            let expected = RuntimeControlFailure {
+                cause: RuntimeControlCause::ResultUnavailable,
+                command: None,
+                submission,
+            };
+            let facts = FailureFacts::new(expected.clone()).unwrap();
+            let browser =
+                error_contract::project_failure::<error_contract::Browser, _>(&facts, &()).unwrap();
+            let tool =
+                error_contract::project_failure::<error_contract::Tool, _>(&facts, &()).unwrap();
+            assert_eq!(browser.details(), tool.details());
+            let encoded =
+                error_contract::encode_projected_failure(&tool, Budget::new(16384, 16384)).unwrap();
+            match error_contract::decode_failure::<RuntimeControlFailure>(
+                encoded.as_bytes(),
+                Budget::new(16384, 16384),
+            ) {
+                DecodeFailure::Known(value) => assert_eq!(value.facts().cause(), &expected),
+                _ => panic!("typed input receipt lost"),
+            }
+        }
+    }
+
+    #[test]
     fn all_control_causes_use_the_same_safe_contract_for_every_audience() {
         roundtrip::<error_contract::Browser>();
         roundtrip::<error_contract::Tool>();
@@ -281,6 +320,7 @@ mod tests {
             let facts = FailureFacts::new(RuntimeControlFailure {
                 cause: RuntimeControlCause::ResultUnavailable,
                 command: Some(evidence.clone()),
+                submission: None,
             })
             .unwrap();
             let browser =

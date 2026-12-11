@@ -11,6 +11,7 @@ import type {
   WorkerFlowObservation,
   WorkerState,
   WorkerStateSnapshot,
+  WorkerSubmissionAck,
 } from "#lib/generated/protocol.ts";
 import type { ApiResult } from "#lib/workspace/api/http.ts";
 import { readBoundedJson } from "#lib/workspace/api/http.ts";
@@ -282,6 +283,36 @@ export function runtimeControlMessage(
     `${fallback}. The Runtime control explanation is unavailable.`;
 }
 
+function submissionAck(value: unknown): WorkerSubmissionAck {
+  const item = commandRecord(value, [
+    "submission_request_id", "submission_id", "disposition", "outcome",
+  ]);
+  // Opaque saved IDs may contain controls. Keep their bytes; never promote them
+  // to display prose or normalize them into a different request identity.
+  const identity = (value: unknown): string => {
+    if (typeof value !== "string" || value.length === 0 || new TextEncoder().encode(value).length > 512) {
+      return invalidCommand();
+    }
+    return value;
+  };
+  const outcome = failureRecord(item.outcome);
+  const stage = commandEnum(outcome.stage, [
+    "accepted", "input_committed", "failed_before_commit",
+  ]);
+  commandRecord(outcome, stage === "failed_before_commit" ? ["stage", "reason"] : ["stage"]);
+  return {
+    submission_request_id: identity(item.submission_request_id),
+    submission_id: identity(item.submission_id),
+    disposition: commandEnum(item.disposition, ["started", "queued"]),
+    outcome: stage === "failed_before_commit" ? {
+      stage,
+      reason: commandEnum(outcome.reason, [
+        "active_flow", "flow_resolution", "input_validation", "input_preparation", "persistence",
+      ]),
+    } : { stage },
+  };
+}
+
 export type RuntimeControlDetails = RuntimeControlCause | RuntimeControlFailure;
 
 export const decodeRuntimeControl: DetailsDecoder<RuntimeControlDetails> = (
@@ -302,7 +333,7 @@ export const decodeRuntimeControl: DetailsDecoder<RuntimeControlDetails> = (
       : { kind: "invalid" };
   }
   try {
-    const details = commandRecord(failure.details, ["cause"], ["command"]);
+    const details = commandRecord(failure.details, ["cause"], ["command", "submission"]);
     if (details.cause !== failure.reason) return { kind: "invalid" };
     return {
       kind: "known",
@@ -310,6 +341,9 @@ export const decodeRuntimeControl: DetailsDecoder<RuntimeControlDetails> = (
         cause: details.cause as RuntimeControlCause,
         ...(details.command === undefined ? {} : {
           command: details.command === null ? null : parseWorkerCommandResult(details.command),
+        }),
+        ...(details.submission === undefined ? {} : {
+          submission: details.submission === null ? null : submissionAck(details.submission),
         }),
       },
     };

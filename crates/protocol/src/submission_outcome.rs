@@ -42,3 +42,33 @@ pub struct SubmissionOutcomeSummary {
     pub submission_id: String,
     pub outcome: SubmissionOutcome,
 }
+
+/// Durable admission/input evidence, independent of delivery acknowledgement,
+/// model execution, and settlement of the operation which carried this receipt.
+/// Shared by Runtime success DTOs and typed control-error transport.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "typescript", derive(ts_rs::TS))]
+#[cfg_attr(feature = "json-schema", derive(schemars::JsonSchema))]
+#[serde(deny_unknown_fields)]
+pub struct WorkerSubmissionAck {
+    pub submission_request_id: String,
+    pub submission_id: String,
+    pub disposition: crate::SubmissionDisposition,
+    /// Outcome at observation time, not an immutable completion claim.
+    pub outcome: SubmissionOutcome,
+}
+
+impl WorkerSubmissionAck {
+    /// Bound identity metadata before disclosing it in a failure contract. Never
+    /// attach input bodies, arbitrary diagnostics or provider error details.
+    pub fn validate(&self) -> Result<(), error_contract::ContractError> {
+        // Request identities are opaque caller metadata. Keep the original
+        // bytes (including whitespace) rather than normalizing a saved receipt.
+        for id in [&self.submission_request_id, &self.submission_id] {
+            if id.is_empty() || id.len() > 512 {
+                return Err(error_contract::ContractError::InvalidDetails);
+            }
+        }
+        Ok(())
+    }
+}

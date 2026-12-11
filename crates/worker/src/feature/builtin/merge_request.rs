@@ -983,6 +983,21 @@ mod tests {
         }
     }
 
+    fn pending_review_observation_fixture() -> WorkspaceResponse {
+        response(json!({
+            "workspace_id": "ws", "merge_request_id": "MR-1",
+            "source":server_api::MergeRequestRefResponse {
+                        status: "known".into(), resolved_ref: Some("source-1".into()),
+                        observed_at: "2026-12-11T00:00:00Z".into(), diagnostic: None
+                    },
+            "review_attempt": {
+                "request_event_id": "request-1", "subject_ref": "source-1",
+                "verdict": {"state": "not_saved"}, "grant": "issued",
+                "snapshot": "current", "next_action": "correct_input_or_continue_review"
+            }
+        }))
+    }
+
     fn review_response_fixture() -> Value {
         json!({
             "event_id":"review-1", "sequence":2, "created_at":"2026-12-09T00:00:00Z",
@@ -1015,7 +1030,13 @@ mod tests {
             }),
         ] {
             let client = Arc::new(RecordingWorkspaceClient::new(
-                response.into_iter().collect(),
+                [
+                    pending_review_observation_fixture(),
+                    pending_review_observation_fixture(),
+                ]
+                .into_iter()
+                .chain(response)
+                .collect(),
             ));
             let reviewer = Arc::new(crate::worker::ReviewerChildWorkspaceClient::new(
                 client.clone(),
@@ -1025,6 +1046,9 @@ mod tests {
                 },
                 "fixture-capability".into(),
             ));
+            reviewer
+                .bind_registered_request("reviewer-session", "request-1")
+                .unwrap();
             let error = MergeRequestTool {
                 kind: Kind::Review,
                 client: reviewer,
@@ -1037,7 +1061,15 @@ mod tests {
             assert!(text.contains("do not resubmit"));
             assert!(!text.contains("private-response-canary"));
             assert!(!text.contains("fixture-capability"));
-            assert_eq!(client.requests.lock().unwrap().len(), 1);
+            let requests = client.requests.lock().unwrap();
+            assert_eq!(requests.len(), 3);
+            for request in &requests[..2] {
+                assert_eq!(request.method, WorkspaceRequestMethod::Get);
+                assert_eq!(request.path, "/api/w/ws/merge-requests/MR-1?view=summary");
+                assert!(request.body.is_none());
+            }
+            assert_eq!(requests[2].method, WorkspaceRequestMethod::Post);
+            assert_eq!(requests[2].path, "/api/w/ws/merge-requests/MR-1/reviews");
         }
     }
 
@@ -1406,10 +1438,12 @@ mod tests {
     async fn native_review_route_must_match_injected_capability_without_exposing_token() {
         use crate::worker::{ReviewerChildWorkspaceClient, ReviewerContext};
 
-        let inner = Arc::new(RecordingWorkspaceClient::new(vec![response(
-            review_response_fixture(),
-        )]));
-        let reviewer: Arc<dyn WorkspaceClient> = Arc::new(ReviewerChildWorkspaceClient::new(
+        let inner = Arc::new(RecordingWorkspaceClient::new(vec![
+            pending_review_observation_fixture(),
+            pending_review_observation_fixture(),
+            response(review_response_fixture()),
+        ]));
+        let reviewer = Arc::new(ReviewerChildWorkspaceClient::new(
             inner.clone(),
             ReviewerContext {
                 ticket_id: "T-1".into(),
@@ -1417,6 +1451,9 @@ mod tests {
             },
             "secret-capability".into(),
         ));
+        reviewer
+            .bind_registered_request("reviewer-session", "request-1")
+            .unwrap();
         let tool = native_merge_request_tools(
             reviewer,
             MergeRequestFeatureConfig {
@@ -1457,7 +1494,16 @@ mod tests {
                 ..
             }))
         ));
-        assert!(inner.requests.lock().expect("request lock").is_empty());
+        {
+            let requests = inner.requests.lock().expect("request lock");
+            assert_eq!(requests.len(), 1, "route mismatch must not dispatch");
+            assert_eq!(requests[0].method, WorkspaceRequestMethod::Get);
+            assert_eq!(
+                requests[0].path,
+                "/api/w/ws/merge-requests/MR-1?view=summary"
+            );
+            assert!(requests[0].body.is_none());
+        }
 
         execute_native_merge_request_tool(
             &tool,
@@ -1472,9 +1518,15 @@ mod tests {
         .await
         .unwrap_or_else(|_| panic!("matching Reviewer capability should execute"));
         let requests = inner.requests.lock().expect("request lock");
-        assert_eq!(requests.len(), 1);
-        assert_eq!(requests[0].path, "/api/w/ws/merge-requests/MR-1/reviews");
-        let body: Value = serde_json::from_str(requests[0].body.as_deref().unwrap()).unwrap();
+        assert_eq!(requests.len(), 3);
+        for request in &requests[..2] {
+            assert_eq!(request.method, WorkspaceRequestMethod::Get);
+            assert_eq!(request.path, "/api/w/ws/merge-requests/MR-1?view=summary");
+            assert!(request.body.is_none());
+        }
+        assert_eq!(requests[2].method, WorkspaceRequestMethod::Post);
+        assert_eq!(requests[2].path, "/api/w/ws/merge-requests/MR-1/reviews");
+        let body: Value = serde_json::from_str(requests[2].body.as_deref().unwrap()).unwrap();
         assert_eq!(body["capability_token"], "secret-capability");
     }
 

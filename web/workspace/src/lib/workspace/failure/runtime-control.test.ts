@@ -132,6 +132,52 @@ Deno.test("Runtime Problem decoding rejects malformed or unbounded command evide
   equal(decodeProblem(text, 409, "application/problem+json", decodeRuntimeControl).kind, "invalid");
 });
 
+Deno.test("Runtime HTTP uncertainty retains known submission acceptance without claiming execution", async () => {
+  for (const outcome of [{ stage: "accepted" }, { stage: "input_committed" }, { stage: "failed_before_commit", reason: "persistence" }]) {
+    const submission = {
+      submission_request_id: " original\n\u0000request ", submission_id: "durable-input",
+      disposition: "started", outcome,
+    };
+    const details = { cause: "result_unavailable", submission };
+    try {
+      await runtimeControlJson(new Response(JSON.stringify(problem(details, "result_unavailable", "unknown")), {
+        status: 409, headers: { "content-type": "application/problem+json" },
+      }), () => { throw new Error("success parser reached"); });
+      throw new Error("expected uncertain operation");
+    } catch (error) {
+      assert(error instanceof RuntimeControlHttpError, "typed HTTP error missing");
+      assert(error.receipt.kind === "problem", "accepted receipt lost");
+      equal(error.receipt.problem.yoi_failure.details, details);
+      equal(error.receipt.problem.yoi_failure.category, "unknown");
+    }
+  }
+  for (const submission of [undefined, null]) {
+    const details = { cause: "result_unavailable", ...(submission === undefined ? {} : { submission }) };
+    const receipt = decode(problem(details, "result_unavailable", "unknown"));
+    assert(receipt.kind === "problem", "admission unknown rejected");
+    equal(receipt.problem.yoi_failure.details, details);
+  }
+});
+
+Deno.test("Runtime Problem decoding rejects malformed submission receipts and private extensions", () => {
+  const receipt = {
+    submission_request_id: "input-request", submission_id: "durable-input",
+    disposition: "started", outcome: { stage: "accepted" },
+  };
+  for (const submission of [
+    {}, { ...receipt, submission_id: "" },
+    { ...receipt, submission_request_id: "x".repeat(513) },
+    { ...receipt, submission_id: "界".repeat(171) },
+    { ...receipt, disposition: "completed" },
+    { ...receipt, outcome: { stage: "completed" } },
+    { ...receipt, outcome: { stage: "failed_before_commit", reason: "provider-secret" } },
+    { ...receipt, outcome: { stage: "accepted", body: "private-input" } },
+    { ...receipt, body: "private-input" },
+  ]) {
+    equal(decode(problem({ cause: "execution_rejected", submission })).kind, "invalid");
+  }
+});
+
 Deno.test("Runtime HTTP error retains typed details but never forwards unknown raw fields into its notice", async () => {
   const command = acknowledged();
   const value = {

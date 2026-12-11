@@ -121,7 +121,11 @@ export type WorkerCommandDelivery = "enqueued" | "unknown";
 
 export type WorkerCommandObservationFailure = "timed_out" | "lagged" | "closed" | "send_failed";
 
-export type RuntimeControlFailure = { cause: RuntimeControlCause, command?: WorkerCommandResult | null, };
+export type RuntimeControlFailure = { cause: RuntimeControlCause, command?: WorkerCommandResult | null,
+/**
+ * Known acceptance is not erased by an uncertain delivery/operation result.
+ */
+submission?: WorkerSubmissionAck | null, };
 
 export type WorkerRunState = "running" | "pausing" | "paused" | "cancelling";
 
@@ -335,6 +339,12 @@ export type SubmissionFailureReason = "active_flow" | "flow_resolution" | "input
 export type SubmissionOutcome = { "stage": "accepted" } | { "stage": "input_committed" } | { "stage": "failed_before_commit", reason: SubmissionFailureReason, };
 
 export type SubmissionOutcomeSummary = { submission_request_id: string, submission_id: string, outcome: SubmissionOutcome, };
+
+export type WorkerSubmissionAck = { submission_request_id: string, submission_id: string, disposition: SubmissionDisposition,
+/**
+ * Outcome at observation time, not an immutable completion claim.
+ */
+outcome: SubmissionOutcome, };
 
 export type SessionSnapshot = { pending_submissions: PendingSubmissionsSnapshot, entries: Array<SessionSnapshotEntry>, };
 

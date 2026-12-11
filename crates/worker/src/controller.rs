@@ -2,6 +2,8 @@
 pub(crate) mod commands;
 use commands::{ControllerMessage, ControllerReceiver};
 pub use commands::{WorkerCommandNotDeliveredReason, WorkerCommandSendError};
+mod submission;
+pub use submission::{SubmissionError, SubmissionInput, SubmissionRejection};
 
 use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
@@ -47,7 +49,7 @@ use workdir::{
 // ---------------------------------------------------------------------------
 
 /// Saved acceptance only; neither processing nor execution cleanup is implied.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct SubmissionReceipt {
     pub submission_request_id: String,
     pub submission_id: String,
@@ -60,6 +62,8 @@ type WorkdirDisconnectNotice = Arc<dyn Fn(&str, &str) -> Result<(), String> + Se
 #[derive(Clone)]
 pub struct WorkerHandle {
     method_tx: mpsc::Sender<ControllerMessage>,
+    #[cfg(test)]
+    drop_next_submission_reply: Arc<std::sync::atomic::AtomicBool>,
     working_event_tx: broadcast::Sender<Event>,
     pub shared_state: Arc<WorkerSharedState>,
     pub runtime_dir: Arc<RuntimeDir>,
@@ -78,6 +82,11 @@ pub struct WorkerHandle {
 }
 
 impl WorkerHandle {
+    #[cfg(test)]
+    pub(crate) fn drop_next_submission_reply_for_test(&self) {
+        self.drop_next_submission_reply
+            .store(true, Ordering::Release);
+    }
     /// Host-only reconciliation after authoritative connection release. No new
     /// provider session is opened, and existing/descendant handles are fenced by
     /// the root router even when a tool is currently running.
@@ -216,6 +225,16 @@ impl WorkerHandle {
         input: &[protocol::Segment],
         source: &protocol::AuthenticatedInputSource,
     ) -> Result<Option<SubmissionReceipt>, String> {
+        self.reconcile_submission_typed(submission_request_id, input, source)
+            .map_err(|error| error.to_string())
+    }
+
+    fn reconcile_submission_typed(
+        &self,
+        submission_request_id: &str,
+        input: &[protocol::Segment],
+        source: &protocol::AuthenticatedInputSource,
+    ) -> Result<Option<SubmissionReceipt>, SubmissionError> {
         let namespace = if matches!(source, protocol::AuthenticatedInputSource::UntrustedWire) {
             format!("direct:{}", self.session_id)
         } else {
@@ -223,8 +242,12 @@ impl WorkerHandle {
         };
         self.pending_activations
             .lock()
-            .map_err(|_| "pending activation receipt state is poisoned".to_string())?
+            .map_err(|_| SubmissionError::ReceiptUnavailable {
+                submission_request_id: submission_request_id.to_owned(),
+                message: "pending activation receipt state is poisoned".to_owned(),
+            })?
             .reconcile_submission(submission_request_id, input, &namespace)
+            .map_err(|error| submission::acceptance_error(submission_request_id.to_owned(), &error))
     }
 
     /// Transport closure belongs to this Controller endpoint, not a WorkerRef.
@@ -342,6 +365,10 @@ impl WorkerHandle {
     pub fn delete_uncommitted_uploaded_files(&self) -> Result<u64, session_store::StoreError> {
         self.artifact_store
             .delete_uncommitted_uploaded_files(self.session_id)
+    }
+
+    pub(crate) fn protocol_sender(&self) -> broadcast::Sender<Event> {
+        self.working_event_tx.clone()
     }
 
     pub fn subscribe(&self) -> broadcast::Receiver<Event> {
@@ -840,6 +867,43 @@ pub struct ControllerShutdownReport {
 
 pub type ShutdownReceiver = oneshot::Receiver<ControllerShutdownReport>;
 
+/// Owner callbacks observe turn results, never admission or execution state.
+#[derive(Clone)]
+pub(crate) struct ControllerObserver {
+    pub(crate) sink: SegmentLogSink,
+    pub(crate) turn: Arc<
+        dyn Fn(Option<&str>, &Result<WorkerRunResult, WorkerError>, Option<String>) + Send + Sync,
+    >,
+    pub(crate) shutdown: Arc<dyn Fn(bool) + Send + Sync>,
+}
+
+pub(crate) struct InternalControllerConfig {
+    pub(crate) registry: Arc<SpawnedWorkerRegistry>,
+    pub(crate) observer: ControllerObserver,
+    pub(crate) interrupted: bool,
+    pub(crate) command_event_broker: Option<workdir::WorkdirToolBrokerRouter>,
+}
+
+async fn observe_controller_turn<F>(
+    future: F,
+    observer: Option<&ControllerObserver>,
+    input_id: Option<&str>,
+) -> Result<WorkerRunResult, WorkerError>
+where
+    F: std::future::Future<Output = Result<WorkerRunResult, WorkerError>>,
+{
+    let prior =
+        observer.and_then(|observer| crate::internal_worker::latest_terminal_id(&observer.sink));
+    let result = future.await;
+    if let Some(observer) = observer {
+        let terminal = crate::internal_worker::latest_terminal_id(&observer.sink)
+            .filter(|id| Some(id) != prior.as_ref());
+        let notification_id = protocol::new_submission_request_id();
+        (observer.turn)(input_id.or(Some(&notification_id)), &result, terminal);
+    }
+    result
+}
+
 pub struct WorkerController;
 
 // Own the real command receiver and all snapshot sources before starting any
@@ -852,9 +916,12 @@ pub(crate) struct InitializedWorkerController<C: LlmClient, St: Store> {
     pub(crate) handle: WorkerHandle,
     pub(crate) shared_state: WorkerStateOwner,
     method_rx: ControllerReceiver,
+    #[cfg(test)]
+    drop_next_submission_reply: Arc<std::sync::atomic::AtomicBool>,
     shutdown_tx: oneshot::Sender<ControllerShutdownReport>,
     shutdown_rx: ShutdownReceiver,
-    registry_reclaim: PreparedSpawnedWorkerRegistryLoad<St>,
+    registry_reclaim: Option<PreparedSpawnedWorkerRegistryLoad<St>>,
+    observer: Option<ControllerObserver>,
     shutdown_after_idle: ShutdownAfterIdleRequest,
     command_events: Option<PreparedWorkdirCommandEvents>,
 }
@@ -891,6 +958,19 @@ impl WorkerController {
                 .map_err(std::io::Error::other)?;
         }
         Ok(())
+    }
+
+    pub(crate) async fn spawn_internal<St>(
+        worker: Worker<Box<dyn LlmClient>, St>,
+        config: InternalControllerConfig,
+    ) -> std::io::Result<(WorkerHandle, ShutdownReceiver, tokio::task::JoinHandle<()>)>
+    where
+        St: Store + WorkerMetadataStore + Clone + Send + Sync + 'static,
+    {
+        // Unique ephemeral artifacts only. Session persistence stays caller-owned.
+        let base = std::env::temp_dir();
+        let initialized = Self::initialize_inner(worker, &base, None, true, Some(config)).await?;
+        initialized.publish().await
     }
 
     pub async fn spawn<C, St>(
@@ -1009,7 +1089,7 @@ impl WorkerController {
         C: LlmClient + Clone + 'static,
         St: Store + WorkerMetadataStore + Clone + Send + Sync + 'static,
     {
-        Self::initialize_inner(worker, runtime_base, runtime_run, true).await
+        Self::initialize_inner(worker, runtime_base, runtime_run, true, None).await
     }
 
     pub(crate) async fn initialize_restored<St>(
@@ -1022,7 +1102,7 @@ impl WorkerController {
         let parent = run_dir
             .parent()
             .ok_or_else(|| std::io::Error::other("run path has no parent"))?;
-        Self::initialize_inner(worker, parent, Some(run_dir), false).await
+        Self::initialize_inner(worker, parent, Some(run_dir), false, None).await
     }
 
     async fn initialize_inner<C, St>(
@@ -1030,6 +1110,7 @@ impl WorkerController {
         runtime_base: &Path,
         runtime_run: Option<&Path>,
         canonical_startup: bool,
+        internal: Option<InternalControllerConfig>,
     ) -> Result<InitializedWorkerController<C, St>, std::io::Error>
     where
         C: LlmClient + Clone + 'static,
@@ -1057,17 +1138,38 @@ impl WorkerController {
         let runtime_dir = Arc::new(if let Some(run_dir) = runtime_run {
             RuntimeDir::create_worker_run(run_dir).await?
         } else {
-            RuntimeDir::create(runtime_base, &worker.manifest().worker.name).await?
+            RuntimeDir::create(
+                runtime_base,
+                &if internal.is_some() {
+                    format!("yoi-internal-{}", uuid::Uuid::now_v7())
+                } else {
+                    worker.manifest().worker.name.clone()
+                },
+            )
+            .await?
         });
 
         let spawner_name = worker.manifest().worker.name.clone();
-        let registry_reclaim = SpawnedWorkerRegistry::prepare_from_worker_state_with_reclaim(
-            runtime_dir.clone(),
-            worker.store().clone(),
-            spawner_name.clone(),
-            Some(worker.scope().clone()),
-        )?;
-        let spawned_registry = registry_reclaim.registry.clone();
+        let registry_reclaim = if internal.is_none() {
+            Some(
+                SpawnedWorkerRegistry::prepare_from_worker_state_with_reclaim(
+                    runtime_dir.clone(),
+                    worker.store().clone(),
+                    spawner_name.clone(),
+                    Some(worker.scope().clone()),
+                )?,
+            )
+        } else {
+            None
+        };
+        let spawned_registry = match &internal {
+            Some(config) => config.registry.clone(),
+            None => registry_reclaim
+                .as_ref()
+                .expect("ordinary registry")
+                .registry
+                .clone(),
+        };
 
         // Hand the alerter to the Worker so internal operations (compaction,
         // AGENTS.md ingestion during the first turn) can emit user-facing
@@ -1095,24 +1197,32 @@ impl WorkerController {
         wire_event_bridges_on_engine(&mut worker, &working_event_tx, &alerter, &in_flight);
 
         // === 3. Tool registration (builtin / memory / spawn-orchestration) ===
-        let fs_for_view = register_worker_tools(
-            &mut worker,
-            runtime_base.to_path_buf(),
-            spawned_registry.clone(),
-            Some(method_tx.downgrade()),
-            None,
-        )
-        .await?;
+        // Internal owners installed the exact delegated composition already.
+        // Reinstalling ordinary defaults here would cross the ownership boundary.
+        let fs_for_view = if internal.is_none() {
+            register_worker_tools(
+                &mut worker,
+                runtime_base.to_path_buf(),
+                spawned_registry.clone(),
+                Some(method_tx.downgrade()),
+                None,
+            )
+            .await?
+        } else {
+            worker.workdir_session()
+        };
 
         // Intake role Workers self-terminate only after a successful
         // TicketIntakeReady turn has fully settled back to Idle. The request
         // is transient controller state, not model-visible context or ticket
         // claim metadata.
         let shutdown_after_idle = ShutdownAfterIdleRequest::default();
-        worker.add_post_tool_call_hook(TicketIntakeReadyShutdownHook::new(
-            shutdown_after_idle.clone(),
-            is_ticket_intake_role(worker.runtime_ticket_role()),
-        ));
+        if internal.is_none() {
+            worker.add_post_tool_call_hook(TicketIntakeReadyShutdownHook::new(
+                shutdown_after_idle.clone(),
+                is_ticket_intake_role(worker.runtime_ticket_role()),
+            ));
+        }
 
         // Materialise pending tool factories so the greeting reflects
         // the actual registered set instead of a hand-maintained mirror.
@@ -1144,6 +1254,11 @@ impl WorkerController {
             manifest_toml,
             greeting,
         );
+        if internal.as_ref().is_some_and(|config| config.interrupted) {
+            shared_state.transition(WorkerState::Busy(WorkerBusyState::Run(
+                WorkerRunState::Paused,
+            )));
+        }
         let flow_state = shared_state.clone();
         let flow_events = working_event_tx.clone();
         worker.attach_flow_observer(Arc::new(move |flow| {
@@ -1202,8 +1317,12 @@ impl WorkerController {
                 stage_pending_notifications(&pending_notices, &notice_buffer);
                 Ok(())
             });
+        #[cfg(test)]
+        let drop_next_submission_reply = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let handle = WorkerHandle {
             method_tx,
+            #[cfg(test)]
+            drop_next_submission_reply: drop_next_submission_reply.clone(),
             working_event_tx: working_event_tx.clone(),
             shared_state: shared_state.reader(),
             runtime_dir: runtime_dir.clone(),
@@ -1218,17 +1337,35 @@ impl WorkerController {
             workdir_disconnect_notice,
         };
 
-        let command_events = fs_for_view
+        let sessions = internal
             .as_ref()
-            .map(|session| PreparedWorkdirCommandEvents::new(session, &handle.in_flight));
+            .and_then(|config| config.command_event_broker.as_ref())
+            .map(|broker| broker.sessions())
+            .unwrap_or_else(|| worker.workdir_sessions());
+        let mut observed_sessions = Vec::new();
+        for alias in sessions.aliases() {
+            if let Ok(selected) = sessions.resolve(Some(alias.as_str())) {
+                observed_sessions.push(selected.session);
+            }
+        }
+        if observed_sessions.is_empty() {
+            observed_sessions.extend(fs_for_view);
+        }
+        let command_events = Some(PreparedWorkdirCommandEvents::new_many(
+            observed_sessions,
+            &handle.in_flight,
+        ));
         Ok(InitializedWorkerController {
             worker,
             handle,
             method_rx: ControllerReceiver::new(method_rx, shared_state.clone(), working_event_tx),
+            #[cfg(test)]
+            drop_next_submission_reply,
             shared_state,
             shutdown_tx,
             shutdown_rx,
             registry_reclaim,
+            observer: internal.map(|config| config.observer),
             shutdown_after_idle,
             command_events,
         })
@@ -1250,20 +1387,20 @@ where
     pub(crate) async fn prepare_publication(
         &mut self,
     ) -> std::io::Result<PreparedControllerPublication> {
-        let loaded_registry = self.registry_reclaim.apply().await?;
-        debug_assert!(Arc::ptr_eq(
-            &loaded_registry.registry,
-            &self.handle.spawned_registry
-        ));
-        if loaded_registry.reclaimed_unreachable {
-            self.worker.push_notify("Restored Worker state contained unreachable delegated child Workers; their delegated write scopes were reclaimed before resume.".to_string());
+        if let Some(reclaim) = self.registry_reclaim.as_mut() {
+            let loaded_registry = reclaim.apply().await?;
+            debug_assert!(Arc::ptr_eq(
+                &loaded_registry.registry,
+                &self.handle.spawned_registry
+            ));
+            if loaded_registry.reclaimed_unreachable {
+                self.worker.push_notify("Restored Worker state contained unreachable delegated child Workers; their delegated write scopes were reclaimed before resume.".to_string());
+            }
+            loaded_registry
+                .registry
+                .restore_sub_workers_before_publication()
+                .await?;
         }
-        // Feature-owned child recovery follows the Host's restore decision, but
-        // precedes exposure; generic model-visible restore hooks remain deferred.
-        loaded_registry
-            .registry
-            .restore_sub_workers_before_publication()
-            .await?;
         let command_observer = self
             .command_events
             .take()
@@ -1280,9 +1417,12 @@ where
             handle,
             shared_state,
             method_rx,
+            #[cfg(test)]
+            drop_next_submission_reply,
             shutdown_tx,
             shutdown_rx,
             shutdown_after_idle,
+            observer,
             ..
         } = self;
         let PreparedControllerPublication { command_observer } = publication;
@@ -1313,57 +1453,78 @@ where
             shutdown_tx,
             shutdown_after_idle,
             command_observer,
+            observer,
+            #[cfg(test)]
+            drop_next_submission_reply,
         ));
 
         (handle, shutdown_rx, controller_task)
     }
 }
 
-pub(crate) fn wire_workdir_command_events(
-    session: &Arc<dyn WorkdirSession>,
-    in_flight: &InFlightEvents,
-) -> Option<tokio::task::JoinHandle<()>> {
-    PreparedWorkdirCommandEvents::new(session, in_flight).start()
-}
-
 struct PreparedWorkdirCommandEvents {
-    session: std::sync::Weak<dyn WorkdirSession>,
+    sessions: Vec<std::sync::Weak<dyn WorkdirSession>>,
     in_flight: InFlightEvents,
-    events: Option<broadcast::Receiver<WorkdirCommandEvent>>,
+    events: Vec<broadcast::Receiver<WorkdirCommandEvent>>,
 }
 
 impl PreparedWorkdirCommandEvents {
-    fn new(session: &Arc<dyn WorkdirSession>, in_flight: &InFlightEvents) -> Self {
-        // Subscribe before reading command state; hold the receiver privately
-        // across the durable decision instead of creating a publication gap.
-        let events = session.subscribe_command_events();
-        in_flight.replace_command_snapshot(protocol_command_snapshots(session.as_ref()));
+    fn new_many(sessions: Vec<Arc<dyn WorkdirSession>>, in_flight: &InFlightEvents) -> Self {
+        // Subscribe across every delegated alias before reading the combined snapshot.
+        let events = sessions
+            .iter()
+            .filter_map(|session| session.subscribe_command_events())
+            .collect();
+        in_flight.replace_command_snapshot(
+            sessions
+                .iter()
+                .flat_map(|session| protocol_command_snapshots(session.as_ref()))
+                .collect(),
+        );
         Self {
-            session: Arc::downgrade(session),
+            sessions: sessions.iter().map(Arc::downgrade).collect(),
             in_flight: in_flight.clone(),
             events,
         }
     }
 
     fn start(self) -> Option<tokio::task::JoinHandle<()>> {
+        use futures_util::StreamExt;
         let Self {
-            session,
+            sessions,
             in_flight,
             events,
         } = self;
-        let mut events = events?;
-        Some(tokio::spawn(async move {
-            loop {
-                match events.recv().await {
-                    Ok(event) => in_flight.publish_command_event(protocol_command_event(event)),
-                    Err(broadcast::error::RecvError::Lagged(_)) => {
-                        let Some(session) = session.upgrade() else {
-                            break;
-                        };
-                        in_flight
-                            .replace_command_snapshot(protocol_command_snapshots(session.as_ref()));
+        if events.is_empty() {
+            return None;
+        }
+        let streams = events.into_iter().map(|receiver| {
+            Box::pin(futures_util::stream::unfold(
+                receiver,
+                |mut receiver| async move {
+                    match receiver.recv().await {
+                        Err(broadcast::error::RecvError::Closed) => None,
+                        result => Some((result, receiver)),
                     }
-                    Err(broadcast::error::RecvError::Closed) => break,
+                },
+            ))
+        });
+        let mut events = futures_util::stream::select_all(streams);
+        Some(tokio::spawn(async move {
+            while let Some(result) = events.next().await {
+                match result {
+                    Ok(event) => in_flight.publish_command_event(protocol_command_event(event)),
+                    Err(broadcast::error::RecvError::Lagged(_)) => in_flight
+                        .replace_command_snapshot(
+                            sessions
+                                .iter()
+                                .filter_map(std::sync::Weak::upgrade)
+                                .flat_map(|session| protocol_command_snapshots(session.as_ref()))
+                                .collect(),
+                        ),
+                    Err(broadcast::error::RecvError::Closed) => {
+                        unreachable!("closed streams are removed")
+                    }
                 }
             }
         }))
@@ -2423,6 +2584,8 @@ async fn controller_loop<C, St>(
     shutdown_tx: oneshot::Sender<ControllerShutdownReport>,
     shutdown_after_idle: ShutdownAfterIdleRequest,
     mut command_observer: Option<tokio::task::JoinHandle<()>>,
+    observer: Option<ControllerObserver>,
+    #[cfg(test)] drop_next_submission_reply: Arc<std::sync::atomic::AtomicBool>,
 ) where
     C: LlmClient + Clone + 'static,
     St: Store + WorkerMetadataStore + Clone + 'static,
@@ -2435,7 +2598,11 @@ async fn controller_loop<C, St>(
     let _release_lifetime = crate::subject_release::ControllerLifetime(release_control.clone());
     let notification_coalesce_delay = worker.notification_coalesce_delay();
     let pending_submissions = worker.pending_submission_handle();
-    let mut pending = match prepare_pending_run(&pending_submissions, &notify_buffer, None, false) {
+    let mut pending = match if shared_state.catalog_status() == WorkerStatus::Paused {
+        Ok(None)
+    } else {
+        prepare_pending_run(&pending_submissions, &notify_buffer, None, false)
+    } {
         Ok(pending) => pending,
         Err(error) => {
             let _ = working_event_tx.send(Event::Error {
@@ -2496,15 +2663,28 @@ async fn controller_loop<C, St>(
                     let committed_submission = submission.clone();
                     let extension = pending_submissions.activation_extension();
                     drive_turn(
-                        worker.run_with_input_extensions_and_commit_hook(
-                            submission.input,
-                            vec![extension],
-                            submission.provenance,
-                            input_committed_hook(
-                                pending_submissions.clone(),
-                                committed_submission.submission_id.clone(),
-                                input_commit_tx,
+                        observe_controller_turn(
+                            worker.run_with_input_extensions_and_commit_hook(
+                                submission.input,
+                                if observer.is_some() {
+                                    vec![
+                                        extension,
+                                        crate::internal_worker::input_identity(
+                                            &committed_submission.submission_request_id,
+                                        ),
+                                    ]
+                                } else {
+                                    vec![extension]
+                                },
+                                submission.provenance,
+                                input_committed_hook(
+                                    pending_submissions.clone(),
+                                    committed_submission.submission_id.clone(),
+                                    input_commit_tx,
+                                ),
                             ),
+                            observer.as_ref(),
+                            finished_submission_request_id.as_deref(),
                         ),
                         &mut method_rx,
                         &working_event_tx,
@@ -2519,7 +2699,11 @@ async fn controller_loop<C, St>(
                 }
                 PendingRun::RunForNotification { invoke_kind, .. } => {
                     drive_turn(
-                        worker.run_for_notification(invoke_kind),
+                        observe_controller_turn(
+                            worker.run_for_notification(invoke_kind),
+                            observer.as_ref(),
+                            None,
+                        ),
                         &mut method_rx,
                         &working_event_tx,
                         &cancel_tx,
@@ -2533,7 +2717,7 @@ async fn controller_loop<C, St>(
                 }
                 PendingRun::Resume => {
                     drive_turn(
-                        worker.resume(),
+                        observe_controller_turn(worker.resume(), observer.as_ref(), None),
                         &mut method_rx,
                         &working_event_tx,
                         &cancel_tx,
@@ -2614,8 +2798,8 @@ async fn controller_loop<C, St>(
                 )
             })
             .flatten();
-        let method = if let Some(method) = deferred_methods.pop_front() {
-            method
+        let input = if let Some(method) = deferred_methods.pop_front() {
+            commands::ControllerInput::protocol(method)
         } else if let Some(remaining) = notification_delay {
             tokio::select! {
                 method = method_rx.recv() => match method {
@@ -2682,10 +2866,41 @@ async fn controller_loop<C, St>(
             }
         };
 
+        #[cfg(test)]
+        if let Some((message, done)) = input.compaction_failure {
+            let prior = crate::internal_worker::latest_terminal_id(&worker.sink());
+            let persisted = worker.persist_test_compaction_run_failure(message.clone());
+            if let Some(observer) = &observer {
+                let diagnostic = persisted
+                    .as_ref()
+                    .err()
+                    .map(ToString::to_string)
+                    .unwrap_or(message);
+                let terminal = crate::internal_worker::latest_terminal_id(&worker.sink())
+                    .filter(|id| Some(id) != prior.as_ref());
+                (observer.turn)(
+                    None,
+                    &Err(WorkerError::Engine(EngineError::Aborted(diagnostic))),
+                    terminal,
+                );
+            }
+            let _ = done.send(persisted.map_err(|error| error.to_string()));
+            let _ = working_event_tx.send(Event::Shutdown);
+            break;
+        }
+        let commands::ControllerInput {
+            method,
+            mut submission_reply,
+            ..
+        } = input;
+
         let _method_admission = if release_fenced_method(&method) {
             match release_control.authority.enter() {
                 Ok(lease) => Some(lease),
                 Err(error) => {
+                    if let Some(reply) = submission_reply.take() {
+                        reply.reject_subject_release();
+                    }
                     let _ = working_event_tx.send(Event::Error {
                         code: ErrorCode::InvalidRequest,
                         message: error.to_string(),
@@ -2700,6 +2915,9 @@ async fn controller_loop<C, St>(
         if shared_state.snapshot().state != WorkerState::Idle
             && reject_idle_only_submission(&method, &working_event_tx)
         {
+            if let Some(reply) = submission_reply.take() {
+                reply.reject_busy(shared_state.snapshot().state);
+            }
             continue;
         }
 
@@ -2795,13 +3013,24 @@ async fn controller_loop<C, St>(
                 let request_id = submission_request_id.clone();
                 let (source_namespace, provenance) =
                     resolved_input_source(&pending_submissions, &source);
-                match pending_submissions.accept_from_source(
+                let acceptance_result = pending_submissions.accept_from_source(
                     submission_request_id,
                     input,
                     source_namespace,
                     provenance,
                     shared_state.catalog_status() == WorkerStatus::Idle,
-                ) {
+                );
+                if let Some(reply) = submission_reply.take() {
+                    #[cfg(test)]
+                    let drop_reply = acceptance_result.is_ok()
+                        && drop_next_submission_reply.swap(false, Ordering::AcqRel);
+                    #[cfg(not(test))]
+                    let drop_reply = false;
+                    if !drop_reply {
+                        reply.complete_acceptance(&acceptance_result);
+                    }
+                }
+                match acceptance_result {
                     Ok(acceptance) => {
                         let _ = working_event_tx.send(Event::SubmissionAccepted {
                             submission_request_id: acceptance.submission_request_id.clone(),
@@ -3046,6 +3275,10 @@ async fn controller_loop<C, St>(
                             _ = release_control.notified() => { release_control.reject_busy(); }
                             result = &mut compact => break result,
                             method = method_rx.recv() => {
+                                let method = match method {
+                                    Some(input) => { if let Some(reply) = input.submission_reply { reply.reject_busy(shared_state.snapshot().state); continue; } Some(input.method) },
+                                    None => None,
+                                };
                                 match method {
                                     Some(Method::Cancel { command }) => {
                                         acknowledge_command(
@@ -3239,34 +3472,42 @@ async fn controller_loop<C, St>(
         .err()
         .unwrap_or_default();
 
-    loop {
-        match spawned_registry.shutdown_internal().await {
-            Ok(()) => break,
-            Err(error) => {
-                tracing::warn!(%error, "Internal SubWorker cleanup failed; retrying");
-                tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    // Internal registry/scope teardown belongs to its parent owner, which freezes
+    // descendant history before revoking delegated sessions. Controller joins only
+    // its own execution and Feature tasks; it must not race that owner.
+    if observer.is_none() {
+        loop {
+            match spawned_registry.shutdown_internal().await {
+                Ok(()) => break,
+                Err(error) => {
+                    tracing::warn!(%error, "Internal SubWorker cleanup failed; retrying");
+                    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+                }
             }
         }
-    }
 
-    let sessions = worker.workdir_sessions();
-    while !sessions.is_empty() {
-        match sessions.close_all().await {
-            Ok(()) => break,
-            Err(error) => {
-                tracing::warn!(%error, "Workdir session set close failed; retrying");
-                tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        let sessions = worker.workdir_sessions();
+        while !sessions.is_empty() {
+            match sessions.close_all().await {
+                Ok(()) => break,
+                Err(error) => {
+                    tracing::warn!(%error, "Workdir session set close failed; retrying");
+                    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+                }
             }
         }
-    }
 
-    spawned_registry.bash_output().revoke();
+        spawned_registry.bash_output().revoke();
+    }
 
     if let Some(observer) = command_observer.take() {
         observer.abort();
         let _ = observer.await;
     }
 
+    if let Some(observer) = observer {
+        (observer.shutdown)(feature_failures.is_empty());
+    }
     let _ = shutdown_tx.send(ControllerShutdownReport { feature_failures });
 }
 
@@ -3467,6 +3708,12 @@ where
                 };
             }
             method = method_rx.recv(), if input_commit.is_none() => {
+                let method = match method {
+                    Some(input) => {
+                        if let Some(reply) = input.submission_reply { reply.reject_busy(shared_state.snapshot().state); continue; }
+                        Some(input.method)
+                    }, None => None,
+                };
                 match method {
                     Some(Method::Cancel { command }) => {
                         if !matches!(
@@ -4156,7 +4403,7 @@ mod tests {
                     worker.materialize_durable_session_head().await.unwrap();
                 }
                 let mut initialized =
-                    WorkerController::initialize_inner(worker, root.path(), None, canonical)
+                    WorkerController::initialize_inner(worker, root.path(), None, canonical, None)
                         .await
                         .unwrap();
                 let entered = Arc::new(tokio::sync::Notify::new());
@@ -4686,11 +4933,11 @@ mod tests {
             .map(|(production, _)| production)
             .expect("controller test module marker");
         let startup = production
-            .split_once("async fn spawn_initialized")
+            .split_once("async fn initialize_inner")
             .map(|(_, startup)| startup)
             .expect("controller startup implementation");
         let feature_install = startup
-            .find("let fs_for_view = register_worker_tools(")
+            .find("register_worker_tools(")
             .expect("feature installation call");
         let materialize = startup
             .find(".materialize_durable_session_head()")
@@ -4706,12 +4953,10 @@ mod tests {
         assert!(materialize_gate < materialize);
         assert!(materialize < exposure);
         let observer_preparation = startup
-            .find("PreparedWorkdirCommandEvents::new(session")
+            .find("PreparedWorkdirCommandEvents::new_many(")
             .unwrap();
         let recover = startup.find(".recover_unfinished_compaction()").unwrap();
-        let reclaim = startup
-            .find("self.registry_reclaim.apply().await?")
-            .unwrap();
+        let reclaim = startup.find("reclaim.apply().await?").unwrap();
         let observer_start = startup
             .find(".and_then(PreparedWorkdirCommandEvents::start)")
             .unwrap();
@@ -5481,3 +5726,6 @@ mod tests {
 #[cfg(test)]
 #[path = "controller_bash_read_tests.rs"]
 mod bash_read_tests;
+
+#[cfg(test)]
+mod common_session_tests;
