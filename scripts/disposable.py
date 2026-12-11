@@ -210,14 +210,14 @@ def operate(args, path, state):
         print("Owned containers/volumes/networks removed; diagnostic state retained.")
     elif args.command == "setup":
         print("次の一時Bearerは初期設定専用です。共有ログやTicketへ転載しないでください。", flush=True)
-        compose(path, state, ["exec", "server", "/bin/yoi-server", "hosting-admin",
+        compose(path, state, ["exec", "-T", "server", "/bin/yoi-server", "hosting-admin",
                               "--handle", args.handle, "--create-user"])
     elif args.command == "connect-status":
-        compose(path, state, ["exec", "runtime", "/bin/yoi-runtime", "connect", "status",
+        compose(path, state, ["exec", "-T", "runtime", "/bin/yoi-runtime", "connect", "status",
                               "--server-url", "http://127.0.0.1:8787", "--workspace-id", args.workspace,
                               "--fs-root", "/runtime-data"])
     elif args.command == "connect":
-        compose(path, state, ["exec", "runtime", "/bin/yoi-runtime", "connect", "request",
+        compose(path, state, ["exec", "-T", "runtime", "/bin/yoi-runtime", "connect", "request",
                               "--server-url", "http://127.0.0.1:8787", "--workspace-id", args.workspace,
                               "--endpoint", "http://127.0.0.1:38800", "--fs-root", "/runtime-data"])
         compose(path, state, ["restart", "runtime"])
