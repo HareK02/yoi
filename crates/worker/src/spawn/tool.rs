@@ -1328,15 +1328,20 @@ impl Tool for SubWorkerSpawnTool {
                 Err(_) => {
                     let _ = session.stop().await;
                     let _ = workdir_scope.close().await;
-                    return Err(reviewer_launch_unknown("child session registration", None));
+                    return Err(reviewer_launch_failure(
+                        "child session registration",
+                        None,
+                        false,
+                    ));
                 }
             };
             if !child_response.is_success() {
                 let _ = session.stop().await;
                 let _ = workdir_scope.close().await;
-                return Err(reviewer_launch_unknown(
+                return Err(reviewer_launch_failure(
                     "child session registration",
-                    Some(child_response.status),
+                    Some(&child_response),
+                    false,
                 ));
             }
             let body = serde_json::json!({
@@ -1358,9 +1363,10 @@ impl Tool for SubWorkerSpawnTool {
                 Err(_) => {
                     let _ = session.stop().await;
                     let _ = workdir_scope.close().await;
-                    return Err(reviewer_launch_unknown(
+                    return Err(reviewer_launch_failure(
                         "request registration transport",
                         None,
+                        true,
                     ));
                 }
             };
@@ -1409,17 +1415,91 @@ impl Tool for SubWorkerSpawnTool {
     }
 }
 
-fn reviewer_launch_unknown(stage: &'static str, status: Option<u16>) -> ToolError {
-    let status = status
-        .map(|status| format!(" (HTTP {status})"))
+// Only the public API envelope crosses this boundary, as in Ticket tool errors.
+// Backend owns message redaction; raw bodies, diagnostic messages, attachments,
+// unknown fields and transport/parser causes must not reach the model.
+fn reviewer_launch_failure(
+    stage: &'static str,
+    response: Option<&crate::worker::WorkspaceResponse>,
+    child_registered: bool,
+) -> ToolError {
+    let public_error = response
+        .filter(|response| !(200..300).contains(&response.status))
+        .filter(|response| response.body.len() <= 64 * 1024)
+        .and_then(|response| {
+            serde_json::from_str::<server_api::RepositoryApiError>(&response.body).ok()
+        });
+    // These closed source diagnostics are emitted before request_review (and
+    // its atomic request/grant commit) in the registration endpoint. Neither a
+    // 4xx/5xx status nor message text proves absence of that commit. Do not apply
+    // this contract to child identity registration or unrecognized store errors.
+    let rejected = child_registered
+        && public_error.as_ref().is_some_and(|error| {
+            matches!(error.diagnostics.as_slice(), [diagnostic] if matches!(
+                diagnostic.code.as_str(),
+                "source_workdir_ref_mismatch"
+                    | "source_workdir_repository_mismatch"
+                    | "source_workdir_dirty"
+            ))
+        });
+    let status = response
+        .map(|response| format!(" (HTTP {})", response.status))
         .unwrap_or_default();
-    ToolError::ExecutionFailed(format!(
-        "Reviewer launch outcome is unknown during {stage}{status}. Stop and reconcile saved request/review events with ShowMergeRequest before any further launch or submission. Do not automatically retry or reissue the request. Response and transport details are withheld."
-    ))
+    let outcome = if rejected {
+        "Reviewer request/grant was not registered: registration rejected"
+    } else {
+        "Reviewer launch outcome is unknown"
+    };
+    let mut message = format!("{outcome} during {stage}{status}.");
+    if let Some(error) = public_error {
+        let detail = if error.message.trim().is_empty() {
+            &error.error
+        } else {
+            &error.message
+        };
+        let mut chars = detail.trim().chars();
+        let bounded: String = chars
+            .by_ref()
+            .take(1024)
+            .map(|ch| if ch.is_control() { ' ' } else { ch })
+            .collect();
+        if !bounded.is_empty() {
+            message.push(' ');
+            message.push_str(&bounded);
+            if chars.next().is_some() {
+                message.push('…');
+            }
+        }
+        let codes: Vec<_> = error
+            .diagnostics
+            .iter()
+            .take(4)
+            .map(|diagnostic| diagnostic.code.as_str())
+            .filter(|code| {
+                !code.is_empty()
+                    && code.len() <= 64
+                    && code
+                        .bytes()
+                        .all(|ch| ch.is_ascii_alphanumeric() || matches!(ch, b'_' | b'-' | b'.'))
+            })
+            .collect();
+        if !codes.is_empty() {
+            message.push_str(&format!(" [{}]", codes.join(", ")));
+        }
+    }
+    if child_registered {
+        message.push_str(
+            " Child session identity registration was accepted; Reviewer task was not started.",
+        );
+    } else {
+        message.push_str(" Review request registration was not attempted; child session identity registration is unconfirmed. Reviewer task was not started.");
+    }
+    message.push_str(" Stop and reconcile saved request/review events with ShowMergeRequest before any further launch or submission. Do not automatically retry or reissue the request. Raw response and transport details are withheld.");
+    ToolError::ExecutionFailed(message)
 }
 
-// Decode only the public receipt, never project the raw registration response or
-// parser/transport errors. Legacy 204 acceptance is not a reason to issue again.
+// Decode only the public receipt. A malformed success may follow a committed
+// request/grant; legacy 204 acceptance is not a reason to issue again.
 fn decode_review_request_receipt(
     response: &crate::worker::WorkspaceResponse,
 ) -> Result<Option<server_api::ReviewRequestReceipt>, ToolError> {
@@ -1429,13 +1509,17 @@ fn decode_review_request_receipt(
             .ok()
             .filter(|receipt| {
                 !receipt.request_event_id.trim().is_empty()
+                    && receipt.request_event_id.len() <= 256
                     && !receipt.request_event_id.chars().any(char::is_control)
             })
             .map(Some)
-            .ok_or_else(|| reviewer_launch_unknown("request receipt validation", Some(200))),
-        status => Err(reviewer_launch_unknown(
+            .ok_or_else(|| {
+                reviewer_launch_failure("request receipt validation", Some(response), true)
+            }),
+        _ => Err(reviewer_launch_failure(
             "request registration",
-            Some(status),
+            Some(response),
+            true,
         )),
     }
 }
@@ -2572,6 +2656,7 @@ thread = true
     struct DriveAllowingParentClient {
         requests: Mutex<Vec<WorkspaceRequest>>,
         review_registration_response: Option<Result<(u16, &'static str), &'static str>>,
+        child_registration_response: Option<Result<(u16, &'static str), &'static str>>,
     }
 
     impl WorkspaceClient for DriveAllowingParentClient {
@@ -2589,9 +2674,14 @@ thread = true
             request: WorkspaceRequest,
         ) -> Result<WorkspaceResponse, WorkspaceClientError> {
             let registration = request.path.ends_with("/review-capabilities");
+            let child_registration = request.path.ends_with("/reviewer-child-sessions");
             self.requests.lock().unwrap().push(request);
             let (status, body) = if registration {
                 self.review_registration_response
+                    .unwrap_or(Ok((204, "")))
+                    .map_err(|error| WorkspaceClientError::Request(error.into()))?
+            } else if child_registration {
+                self.child_registration_response
                     .unwrap_or(Ok((204, "")))
                     .map_err(|error| WorkspaceClientError::Request(error.into()))?
             } else {
@@ -2602,6 +2692,76 @@ thread = true
                 status,
                 body: body.into(),
             })
+        }
+    }
+
+    #[test]
+    fn reviewer_registration_diagnostics_are_bounded_and_do_not_infer_commit_from_prose() {
+        let render = |status, body| {
+            reviewer_launch_failure(
+                "request registration",
+                Some(&WorkspaceResponse {
+                    status,
+                    content_type: None,
+                    body,
+                }),
+                true,
+            )
+            .to_string()
+        };
+        for code in [
+            "source_workdir_ref_mismatch",
+            "source_workdir_dirty",
+            "source_workdir_repository_mismatch",
+        ] {
+            let body = serde_json::json!({
+                "error": "Bad Gateway", "message": "Public source rejection",
+                "diagnostics": [{"code": code, "severity": "error", "message": "private-diagnostic-sentinel"}],
+            }).to_string();
+            let diagnostic = render(502, body);
+            assert!(diagnostic.contains(code), "{diagnostic}");
+            assert!(diagnostic.contains("not registered"), "{diagnostic}");
+            assert!(!diagnostic.contains("private-diagnostic-sentinel"));
+        }
+        for body in [
+            // Prose is not a persistence guarantee, even with a matching code string.
+            serde_json::json!({"error":"Bad Gateway", "message":"source_workdir_ref_mismatch: not saved", "diagnostics":[]}),
+            serde_json::json!({"error":"Bad Gateway", "message":"Public storage outcome unknown", "diagnostics":[{"code":"db_operation_outcome_unknown", "severity":"error", "message":"private-diagnostic-sentinel"}]}),
+            // Conflicting/partial structured evidence must not become a clean rejection.
+            serde_json::json!({"error":"Bad Gateway", "message":"Public partial failure", "diagnostics":[{"code":"source_workdir_ref_mismatch", "severity":"error", "message":"private-diagnostic-sentinel"}, {"code":"db_operation_outcome_unknown", "severity":"error", "message":"private-diagnostic-sentinel"}]}),
+        ] {
+            let diagnostic = render(502, body.to_string());
+            assert!(diagnostic.contains("outcome is unknown"), "{diagnostic}");
+            assert!(!diagnostic.contains("request/grant was not registered"));
+            assert!(!diagnostic.contains("private-diagnostic-sentinel"));
+        }
+        let long_message = format!("{}private-tail-sentinel", "あ\n".repeat(2048));
+        let diagnostic = render(500, serde_json::json!({"error":"Error", "message":long_message, "diagnostics":[{"code":"/private/path-sentinel", "severity":"error", "message":"private-diagnostic-sentinel"}]}).to_string());
+        assert!(diagnostic.len() < 5 * 1024);
+        assert!(!diagnostic.contains('\n'));
+        assert!(!diagnostic.contains("private-"));
+        assert!(diagnostic.contains('…'));
+        for body in [
+            "<html>private-body-sentinel</html>".into(),
+            "private-body-sentinel".repeat(5000),
+            serde_json::json!({"error":"Error", "message":"private-body-sentinel", "capability_token":"private-binding-sentinel"}).to_string(),
+        ] {
+            let diagnostic = render(502, body);
+            assert!(diagnostic.contains("unknown"));
+            assert!(!diagnostic.contains("private-"));
+            assert!(!diagnostic.contains("capability_token"));
+        }
+        for request_event_id in ["x".repeat(257), "id\nprivate-binding-sentinel".into()] {
+            let response = WorkspaceResponse {
+                status: 200,
+                content_type: None,
+                body: serde_json::json!({"request_event_id":request_event_id}).to_string(),
+            };
+            let diagnostic = decode_review_request_receipt(&response)
+                .unwrap_err()
+                .to_string();
+            assert!(diagnostic.contains("unknown"));
+            assert!(!diagnostic.contains("private-binding-sentinel"));
         }
     }
 
@@ -2635,7 +2795,7 @@ thread = true
     // and the model are fixtures. Store-backed request issuance is tested separately.
     #[tokio::test]
     async fn reviewer_spawn_projects_receipts_and_stops_unknown_registration_without_secrets() {
-        for (response, expected) in [
+        for (child_registration, response, expected) in [
             (
                 Ok((200, r#"{"request_event_id":"public-request"}"#)),
                 Ok(Some("public-request")),
@@ -2650,7 +2810,31 @@ thread = true
                 Err(()),
             ),
             (Err("private-response-sentinel"), Err(())),
-        ] {
+            (Err("timeout: private-response-sentinel"), Err(())),
+            (Ok((502, "")), Err(())),
+            (Ok((502, "<html>private-response-sentinel</html>")), Err(())),
+            (Ok((502, "{")), Err(())),
+            (Ok((200, "")), Err(())),
+            (Ok((200, r#"{"request_event_id":""}"#)), Err(())),
+            (
+                Ok((502, r#"{"error":"Bad Gateway","message":"source_workdir_ref_mismatch: Current Coder Workdir selector and HEAD do not match the provider-published source ref","diagnostics":[{"code":"source_workdir_ref_mismatch","severity":"error","message":"private-response-sentinel"}]}"#)),
+                Err(()),
+            ),
+            (
+                Ok((409, r#"{"error":"Conflict","message":"Public conflict detail","diagnostics":[{"code":"review_conflict","severity":"error","message":"private-response-sentinel"}]}"#)),
+                Err(()),
+            ),
+        ]
+        .into_iter()
+        .map(|(response, expected)| (false, response, expected))
+        .chain([
+            (true, Err("timeout: private-response-sentinel"), Err(())),
+            (true, Ok((502, "")), Err(())),
+            (true, Ok((403, r#"{"error":"Forbidden","message":"Public denial","diagnostics":[]}"#)), Err(())),
+            // A source code from another registration stage cannot prove absence
+            // of a review request/grant commit.
+            (true, Ok((502, r#"{"error":"Bad Gateway","message":"Public source denial","diagnostics":[{"code":"source_workdir_ref_mismatch","severity":"error","message":"private-response-sentinel"}]}"#)), Err(())),
+        ]) {
             let runtime = TempDir::new().unwrap();
             let workspace_root = runtime.path().join("project");
             let available_profiles = write_project_profile_registry(
@@ -2662,7 +2846,8 @@ thread = true
             let scope = SharedScope::new(Scope::from_config(&manifest.scope).unwrap());
             let registry = SpawnedWorkerRegistry::new_internal("parent".into(), scope.clone());
             let parent_client = Arc::new(DriveAllowingParentClient {
-                review_registration_response: Some(response),
+                review_registration_response: (!child_registration).then_some(response),
+                child_registration_response: child_registration.then_some(response),
                 ..Default::default()
             });
             let broker = workdir::WorkdirToolBrokerRouter::from_single(
@@ -2710,22 +2895,15 @@ thread = true
                     .iter()
                     .filter(|request| request.path.ends_with("/review-capabilities"))
                     .count(),
-                1
+                usize::from(!child_registration)
             );
-            let registration_body: serde_json::Value = serde_json::from_str(
-                registration_requests
+            assert_eq!(registration_requests.iter().filter(|request| request.path.ends_with("/reviewer-child-sessions")).count(), 1);
+            let registration_body: Option<serde_json::Value> = registration_requests
                     .iter()
                     .find(|request| request.path.ends_with("/review-capabilities"))
-                    .unwrap()
-                    .body
-                    .as_ref()
-                    .unwrap(),
-            )
-            .unwrap();
-            let capability = registration_body["capability_token"]
-                .as_str()
-                .unwrap()
-                .to_owned();
+                    .map(|request| serde_json::from_str(request.body.as_ref().unwrap()).unwrap());
+            let capability = registration_body.as_ref().and_then(|body| body["capability_token"].as_str());
+            let capability = capability.unwrap_or("unissued-capability-sentinel").to_owned();
             drop(registration_requests);
             match expected {
                 Ok(expected_id) => {
@@ -2773,7 +2951,27 @@ thread = true
                 }
                 Err(()) => {
                     let diagnostic = result.unwrap_err().to_string();
-                    assert!(diagnostic.contains("unknown"));
+                    let known_rejection = !child_registration && matches!(response, Ok((502, body)) if body.contains("source_workdir_ref_mismatch"));
+                    if known_rejection {
+                        assert!(diagnostic.contains("source_workdir_ref_mismatch"), "{diagnostic}");
+                        assert!(diagnostic.contains("selector and HEAD"), "{diagnostic}");
+                        assert!(diagnostic.contains("HTTP 502"), "{diagnostic}");
+                        assert!(diagnostic.contains("not registered"), "{diagnostic}");
+                        assert!(!diagnostic.contains("outcome is unknown"), "{diagnostic}");
+                    } else {
+                        assert!(diagnostic.contains("unknown"), "{diagnostic}");
+                    }
+                    assert!(diagnostic.contains("Reviewer task was not started"), "{diagnostic}");
+                    if child_registration {
+                        assert!(diagnostic.contains("Review request registration was not attempted"), "{diagnostic}");
+                        assert!(diagnostic.contains("child session identity registration is unconfirmed"), "{diagnostic}");
+                    } else {
+                        assert!(diagnostic.contains("Child session identity registration was accepted"), "{diagnostic}");
+                    }
+                    if matches!(response, Ok((409, _))) {
+                        assert!(diagnostic.contains("review_conflict"), "{diagnostic}");
+                        assert!(diagnostic.contains("Public conflict detail"), "{diagnostic}");
+                    }
                     assert!(diagnostic.contains("ShowMergeRequest"));
                     assert!(diagnostic.contains("Do not automatically retry"));
                     assert!(!diagnostic.contains("private-response-sentinel"));
