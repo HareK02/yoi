@@ -344,6 +344,145 @@ async fn mr_open_rechecks_actual_git_not_saved_clean_catalog() {
     f.refused("source_workdir_ref_mismatch").await;
 }
 
+// The real signed registration route and SQLite distinguish child identity
+// acceptance from the atomic review request/grant commit. This pins the closed
+// source diagnostic contract consumed by SubWorkerSpawn; HTTP 502 alone is not
+// evidence of rejection before persistence.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn reviewer_source_rejection_preserves_diagnostic_before_request_grant_commit() {
+    let f = SourceFixture::new().await;
+    let (status, opened) = f.open().await;
+    assert_eq!(status, StatusCode::OK, "{opened}");
+    let mr_id = opened["merge_request_id"].as_str().unwrap();
+    let child_id = uuid::Uuid::now_v7().to_string();
+    let (status, body) = public_request(
+        &f.provider.api,
+        signed_request(
+            &f.provider.api,
+            &f.provider.identity,
+            &f.provider.child,
+            "/internal/reviewer-child-sessions",
+            json!({"child_session_id": child_id}),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::NO_CONTENT, "{body}");
+    let store = merge_request_store(
+        &f.provider.api,
+        &parse_workspace_id(TEST_WORKSPACE_ID).unwrap(),
+    )
+    .unwrap();
+    let before = store
+        .thread_page_by_id(TEST_WORKSPACE_ID, mr_id, None, 200)
+        .unwrap();
+    for (code, change) in [
+        ("source_workdir_ref_mismatch", "selector"),
+        ("source_workdir_ref_mismatch", "head"),
+        ("source_workdir_dirty", "dirty"),
+    ] {
+        match change {
+            "selector" => {
+                git(
+                    f.binding.root(),
+                    &["checkout", "-b", "wrong-review-selector"],
+                );
+            }
+            "head" => {
+                git(
+                    f.binding.root(),
+                    &[
+                        "-c",
+                        "user.name=Test",
+                        "-c",
+                        "user.email=test@example.invalid",
+                        "commit",
+                        "--allow-empty",
+                        "-m",
+                        "unpublished-review",
+                    ],
+                );
+            }
+            _ => {
+                std::fs::write(f.binding.root().join("untracked-review.txt"), "dirty").unwrap();
+            }
+        }
+        let token = format!("isolated-review-capability-{change}");
+        let (status, body) = public_request(
+            &f.provider.api,
+            signed_request(
+                &f.provider.api,
+                &f.provider.identity,
+                &f.provider.child,
+                &format!("/merge-requests/{mr_id}/review-capabilities"),
+                json!({"ticket_id": f.ticket, "child_session_id": child_id, "capability_token": token}),
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_GATEWAY, "{body}");
+        let error: server_api::RepositoryApiError = serde_json::from_value(body).unwrap();
+        assert_eq!(error.diagnostics.len(), 1);
+        assert_eq!(error.diagnostics[0].code, code);
+        assert!(error.message.contains(if change == "dirty" {
+            "must be clean"
+        } else {
+            "selector and HEAD"
+        }));
+        assert!(
+            store
+                .review_capability_status(TEST_WORKSPACE_ID, mr_id, &token, None)
+                .unwrap()
+                .is_none()
+        );
+        assert_eq!(
+            store
+                .thread_page_by_id(TEST_WORKSPACE_ID, mr_id, None, 200)
+                .unwrap(),
+            before
+        );
+        match change {
+            "selector" => {
+                git(f.binding.root(), &["checkout", "work/mr-source"]);
+            }
+            "head" => {
+                git(f.binding.root(), &["reset", "--hard", "HEAD^"]);
+            }
+            _ => {
+                std::fs::remove_file(f.binding.root().join("untracked-review.txt")).unwrap();
+            }
+        }
+    }
+    // The same accepted child identity can still register once source evidence
+    // matches. This is an explicit test action, not client automatic recovery.
+    let token = "isolated-valid-review-capability";
+    let (status, body) = public_request(
+        &f.provider.api,
+        signed_request(
+            &f.provider.api,
+            &f.provider.identity,
+            &f.provider.child,
+            &format!("/merge-requests/{mr_id}/review-capabilities"),
+            json!({"ticket_id": f.ticket, "child_session_id": child_id, "capability_token": token}),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let receipt: server_api::ReviewRequestReceipt = serde_json::from_value(body).unwrap();
+    assert!(!receipt.request_event_id.is_empty());
+    assert!(
+        store
+            .review_capability_status(TEST_WORKSPACE_ID, mr_id, token, None)
+            .unwrap()
+            .is_some()
+    );
+    let after = store
+        .thread_page_by_id(TEST_WORKSPACE_ID, mr_id, None, 200)
+        .unwrap();
+    assert_eq!(after.len(), before.len() + 1);
+    assert!(
+        matches!(after.last(), Some(merge_request::MergeRequestThreadEvent::ReviewRequested(event)) if event.event_id == receipt.request_event_id)
+    );
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn mr_open_rejects_detached_link_even_with_runtime_projection_remaining() {
     let f = SourceFixture::new().await;
