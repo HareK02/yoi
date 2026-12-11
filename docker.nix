@@ -15,12 +15,10 @@ let
 
   runtimeDirs = pkgs.runCommand "yoi-runtime-dirs" { } ''
     mkdir -p "$out/runtime-data" "$out/workdirs"
-    chmod 0777 "$out/runtime-data" "$out/workdirs"
   '';
 
   serverDirs = pkgs.runCommand "yoi-server-dirs" { } ''
     mkdir -p "$out/server-data" "$out/workspace"
-    chmod 0777 "$out/server-data" "$out/workspace"
   '';
 
   runtimeRoot =
@@ -234,6 +232,11 @@ in
     name = "yoi-runtime";
     tag = imageTag;
     copyToRoot = runtimeRoot;
+    # Nix storeではwrite bitが除かれるため、専用volumeの初期modeはimage layerで確定する。
+    # CAP_DAC_OVERRIDE等は追加せず、既定のcontainer uidだけに書込みを許可する。
+    extraCommands = ''
+      chmod 0700 runtime-data workdirs
+    '';
     config = {
       Entrypoint = [ "/bin/yoi-runtime" ];
       Cmd = [
@@ -262,6 +265,9 @@ in
     name = "yoi-server";
     tag = imageTag;
     copyToRoot = serverRoot;
+    extraCommands = ''
+      chmod 0700 server-data workspace
+    '';
     config = {
       Entrypoint = [ "/bin/yoi-server" ];
       Cmd = [
