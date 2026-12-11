@@ -437,6 +437,23 @@ pub enum SubscriptionRequest {
         request_id: SubscriptionRequestId,
         subscription_id: SubscriptionId,
     },
+    /// Trusted Server-to-Runtime control lane. Browser WorkerProtocol frames
+    /// remain separate; the Server owns request correlation and attribution.
+    #[cfg_attr(feature = "typescript", ts(skip))]
+    #[cfg_attr(feature = "json-schema", schemars(skip))]
+    WorkerProtocolMethod {
+        request_id: SubscriptionRequestId,
+        subscription_id: SubscriptionId,
+        method: crate::Method,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        input_source: Option<crate::AuthenticatedInputSource>,
+    },
+    /// Refresh the paired snapshot/live stream without replacing the upstream
+    /// subscription identity or its captured execution lease.
+    RefreshEvents {
+        request_id: SubscriptionRequestId,
+        subscription_id: SubscriptionId,
+    },
 }
 
 impl SubscriptionRequest {
@@ -452,6 +469,15 @@ impl SubscriptionRequest {
             Self::UnsubscribeEvents {
                 request_id,
                 subscription_id,
+            }
+            | Self::RefreshEvents {
+                request_id,
+                subscription_id,
+            }
+            | Self::WorkerProtocolMethod {
+                request_id,
+                subscription_id,
+                ..
             } => {
                 request_id.validate()?;
                 subscription_id.validate()
@@ -474,6 +500,18 @@ pub enum SubscriptionResponse {
     Unsubscribed {
         request_id: SubscriptionRequestId,
         subscription_id: SubscriptionId,
+    },
+    /// Direct replies belong only to the requesting downstream, never the
+    /// shared live event stream or replay cache.
+    WorkerProtocolMethodResult {
+        request_id: SubscriptionRequestId,
+        subscription_id: SubscriptionId,
+        events: Vec<WorkerProtocolEvent>,
+    },
+    SnapshotRefreshed {
+        request_id: SubscriptionRequestId,
+        subscription_id: SubscriptionId,
+        snapshot: SubscriptionSnapshot,
     },
     SubscriptionRejected {
         request_id: SubscriptionRequestId,
@@ -499,9 +537,23 @@ impl SubscriptionResponse {
                 selector.validate()?;
                 snapshot.validate_for_selector(selector)
             }
+            Self::SnapshotRefreshed {
+                request_id,
+                subscription_id,
+                snapshot,
+            } => {
+                request_id.validate()?;
+                subscription_id.validate()?;
+                snapshot.validate()
+            }
             Self::Unsubscribed {
                 request_id,
                 subscription_id,
+            }
+            | Self::WorkerProtocolMethodResult {
+                request_id,
+                subscription_id,
+                ..
             } => {
                 request_id.validate()?;
                 subscription_id.validate()
@@ -844,6 +896,21 @@ pub enum SubscriptionSnapshot {
 }
 
 impl SubscriptionSnapshot {
+    /// Structural validation when the selector is retained by the receiver.
+    /// Consumers must also validate_for_selector against that retained selector.
+    pub fn validate(&self) -> Result<(), SubscriptionValidationError> {
+        match self {
+            Self::Workers { workers } => validate_workers(workers),
+            Self::WorkerProtocol { worker_id, .. } => worker_id.validate(),
+            Self::WorkspaceWorkdirs { workdirs } => {
+                for workdir in workdirs {
+                    workdir.validate()?;
+                }
+                Ok(())
+            }
+        }
+    }
+
     pub fn validate_for_selector(
         &self,
         selector: &EventSubscriptionSelector,
@@ -1405,6 +1472,72 @@ mod tests {
                 }
             })
         );
+    }
+
+    #[test]
+    fn runtime_control_frames_are_correlated_and_validate_ids() {
+        let frames = [
+            SubscriptionFramePayload::Request(SubscriptionRequest::WorkerProtocolMethod {
+                request_id: request_id(),
+                subscription_id: subscription_id(),
+                method: crate::Method::ListCompletions {
+                    kind: crate::CompletionKind::File,
+                    prefix: "src/".to_string(),
+                    request_id: None,
+                    context: None,
+                },
+                input_source: None,
+            }),
+            SubscriptionFramePayload::Request(SubscriptionRequest::RefreshEvents {
+                request_id: request_id(),
+                subscription_id: subscription_id(),
+            }),
+            SubscriptionFramePayload::Response(SubscriptionResponse::WorkerProtocolMethodResult {
+                request_id: request_id(),
+                subscription_id: subscription_id(),
+                events: vec![],
+            }),
+            SubscriptionFramePayload::Response(SubscriptionResponse::SnapshotRefreshed {
+                request_id: request_id(),
+                subscription_id: subscription_id(),
+                snapshot: SubscriptionSnapshot::WorkerProtocol {
+                    worker_id: worker_id("worker-1"),
+                    events: vec![],
+                },
+            }),
+        ];
+        for payload in frames {
+            let frame = SubscriptionFrame::new(payload);
+            frame.validate().unwrap();
+            let value = serde_json::to_value(&frame).unwrap();
+            let decoded: SubscriptionFrame = serde_json::from_value(value.clone()).unwrap();
+            decoded.validate().unwrap();
+            assert_eq!(serde_json::to_value(decoded).unwrap(), value);
+            let params = if value["frame"] == "request" {
+                "params"
+            } else {
+                "payload"
+            };
+            for field in ["request_id", "subscription_id"] {
+                let mut invalid = value.clone();
+                invalid["message"][params][field] = " ".into();
+                let decoded: SubscriptionFrame = serde_json::from_value(invalid).unwrap();
+                assert!(decoded.validate().is_err(), "invalid {field} accepted");
+            }
+        }
+    }
+
+    #[test]
+    fn refreshed_snapshot_is_structurally_validated() {
+        let response = SubscriptionResponse::SnapshotRefreshed {
+            request_id: request_id(),
+            subscription_id: subscription_id(),
+            snapshot: SubscriptionSnapshot::WorkerProtocol {
+                worker_id: SubscriptionWorkerId(" ".to_string()),
+                events: vec![],
+            },
+        };
+        assert!(response.validate().is_err());
     }
 
     #[test]

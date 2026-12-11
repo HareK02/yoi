@@ -92,7 +92,7 @@ async fn unsubscribe(socket: &mut TestWebSocket, subscription_id: SubscriptionId
 #[tokio::test]
 async fn signed_shared_protocol_preserves_scope_sharing_snapshot_boundary_and_reconnect() {
     crate::restore_test_environment::require_restore_test_environment();
-    tokio::time::timeout(std::time::Duration::from_secs(60), async {
+    tokio::time::timeout(std::time::Duration::from_secs(150), async {
         let dir = tempfile::tempdir().unwrap();
         let (api, backend) = test_api_with_recording_backend(dir.path()).await;
         let backend_url = api.config.backend_base_url.clone().unwrap();
@@ -251,6 +251,220 @@ async fn signed_shared_protocol_preserves_scope_sharing_snapshot_boundary_and_re
         assert!(old_parent.send_method(protocol_test_completion("stale-before-reconnect")).await.is_err(), "old method lease must not retarget a reattached execution");
         emit(Some(&child), "after-reconnect");
         assert!(matches!(retained.recv().await, Some(crate::runtime_subscription::BrokerSubscriptionEvent::Event { payload: SubscriptionEventPayload::WorkerProtocol { event: protocol::Event::TextDelta { text }, .. } }) if text == "after-reconnect"));
+        first.close(None).await.unwrap();
+        second.close(None).await.unwrap();
+        raw_root.close(None).await.unwrap();
+        drop(retained);
+        drop(old_parent);
+        reply_ownership_and_refresh_contract(api.runtime_subscription_broker(), "runtime-a", &backend, &worker_ref, &child).await;
         api.runtime_subscription_broker().unregister_runtime("runtime-a");
     }).await.expect("signed shared protocol fixture timed out");
+}
+
+async fn broker_snapshot(
+    subscription: &mut crate::runtime_subscription::BrokerSubscription,
+) -> SubscriptionSnapshot {
+    loop {
+        match subscription.recv().await.unwrap() {
+            crate::runtime_subscription::BrokerSubscriptionEvent::Snapshot { snapshot, .. } => {
+                return snapshot;
+            }
+            crate::runtime_subscription::BrokerSubscriptionEvent::Disconnected { .. } => continue,
+            other => panic!("expected initial snapshot: {other:?}"),
+        }
+    }
+}
+async fn broker_delta(
+    subscription: &mut crate::runtime_subscription::BrokerSubscription,
+    expected: &str,
+) {
+    assert!(
+        matches!(subscription.recv().await, Some(crate::runtime_subscription::BrokerSubscriptionEvent::Event { payload: SubscriptionEventPayload::WorkerProtocol { event: protocol::Event::TextDelta { text }, .. } }) if text == expected)
+    );
+}
+async fn broker_completion(subscription: &mut crate::runtime_subscription::BrokerSubscription) {
+    assert!(matches!(
+        subscription.recv().await,
+        Some(
+            crate::runtime_subscription::BrokerSubscriptionEvent::Event {
+                payload: SubscriptionEventPayload::WorkerProtocol {
+                    event: protocol::Event::Completions { .. },
+                    ..
+                }
+            }
+        )
+    ));
+}
+
+// Both the embedded and signed remote transports exercise this exact contract.
+async fn reply_ownership_and_refresh_contract(
+    broker: &crate::runtime_subscription::RuntimeSubscriptionBroker,
+    runtime_id: &str,
+    backend: &DeterministicExecutionBackend,
+    worker: &worker_runtime::identity::WorkerRef,
+    child: &protocol::InternalWorkerSnapshot,
+) {
+    let selector = |selected: Option<&str>| EventSubscriptionSelector::WorkerProtocol {
+        worker_id: SubscriptionWorkerId::new(worker.worker_id.to_string()).unwrap(),
+        runtime_id: None,
+        internal_session_id: selected.map(str::to_owned),
+    };
+    let mut root_a = broker.subscribe(runtime_id, selector(None)).unwrap();
+    let mut root_b = broker.subscribe(runtime_id, selector(None)).unwrap();
+    broker_snapshot(&mut root_a).await;
+    broker_snapshot(&mut root_b).await;
+    let emit = |selected: bool, text: String| {
+        let event = protocol::Event::TextDelta { text };
+        backend.emit_worker_event(
+            worker,
+            if selected {
+                protocol::Event::InternalWorker {
+                    worker: child.worker.clone(),
+                    event: Box::new(event),
+                }
+            } else {
+                event
+            },
+        );
+    };
+    for request_id in [Some("same-client-id"), None] {
+        for second in [false, true] {
+            let (requester, other) = if second {
+                (&mut root_b, &mut root_a)
+            } else {
+                (&mut root_a, &mut root_b)
+            };
+            let mut method = protocol_test_completion("client-context");
+            if let protocol::Method::ListCompletions { request_id: id, .. } = &mut method {
+                *id = request_id.map(str::to_owned);
+            }
+            requester.send_method(method).await.unwrap();
+            broker_completion(requester).await;
+            emit(false, "reply-owner-barrier".into());
+            broker_delta(requester, "reply-owner-barrier").await;
+            broker_delta(other, "reply-owner-barrier").await;
+        }
+    }
+    let mut late = broker.subscribe(runtime_id, selector(None)).unwrap();
+    let SubscriptionSnapshot::WorkerProtocol { events, .. } = broker_snapshot(&mut late).await
+    else {
+        panic!("root snapshot")
+    };
+    assert!(
+        !events
+            .iter()
+            .any(|event| matches!(event, protocol::Event::Completions { .. })),
+        "direct replies must never enter replay"
+    );
+    drop(late);
+    let mut child_a = broker
+        .subscribe(runtime_id, selector(Some(&child.worker.session_id)))
+        .unwrap();
+    let mut child_b = broker
+        .subscribe(runtime_id, selector(Some(&child.worker.session_id)))
+        .unwrap();
+    broker_snapshot(&mut child_a).await;
+    broker_snapshot(&mut child_b).await;
+    for selected in [false, true] {
+        let (a, b) = if selected {
+            (&mut child_a, &mut child_b)
+        } else {
+            (&mut root_a, &mut root_b)
+        };
+        for byte_budget in [false, true] {
+            let count = if byte_budget { 1 } else { 258 };
+            for n in 0..count {
+                let text = if byte_budget {
+                    "x".repeat(4 * 1024 * 1024)
+                } else {
+                    format!("prefix-{n}")
+                };
+                emit(selected, text.clone());
+                broker_delta(a, &text).await;
+                broker_delta(b, &text).await;
+            }
+            let mut late = broker
+                .subscribe(
+                    runtime_id,
+                    selector(selected.then_some(child.worker.session_id.as_str())),
+                )
+                .unwrap();
+            broker_snapshot(&mut late).await;
+            // Healthy subscribers receive a same-execution state reset, not Closed
+            // or Disconnected. The captured method capability remains valid.
+            assert!(matches!(
+                a.recv().await,
+                Some(crate::runtime_subscription::BrokerSubscriptionEvent::Snapshot { .. })
+            ));
+            assert!(matches!(
+                b.recv().await,
+                Some(crate::runtime_subscription::BrokerSubscriptionEvent::Snapshot { .. })
+            ));
+            if !selected {
+                a.send_method(protocol_test_completion("after-refresh"))
+                    .await
+                    .unwrap();
+                broker_completion(a).await;
+            }
+            emit(selected, "after-fresh-boundary".into());
+            broker_delta(a, "after-fresh-boundary").await;
+            broker_delta(b, "after-fresh-boundary").await;
+            broker_delta(&mut late, "after-fresh-boundary").await;
+        }
+    }
+    root_a
+        .send_method(protocol::Method::SubmitTracked {
+            submission_request_id: "trusted-wrapper-source".into(),
+            input: vec![],
+            source: protocol::AuthenticatedInputSource::Account {
+                account_id: "fixture-account".into(),
+            },
+        })
+        .await
+        .unwrap();
+    root_a
+        .send_method(protocol_test_completion("source-dispatch-barrier"))
+        .await
+        .unwrap();
+    loop {
+        if matches!(
+            root_a.recv().await,
+            Some(
+                crate::runtime_subscription::BrokerSubscriptionEvent::Event {
+                    payload: SubscriptionEventPayload::WorkerProtocol {
+                        event: protocol::Event::Completions { .. },
+                        ..
+                    }
+                }
+            )
+        ) {
+            break;
+        }
+    }
+    assert!(backend.protocol_methods().iter().any(|(target, method)| target == worker && matches!(method, protocol::Method::SubmitTracked { source: protocol::AuthenticatedInputSource::Account { account_id }, .. } if account_id == "fixture-account")), "trusted method source must survive the signed shared wire");
+}
+
+#[tokio::test]
+async fn embedded_replies_are_private_and_late_join_preserves_healthy_root_and_child() {
+    tokio::time::timeout(std::time::Duration::from_secs(90), async {
+        let dir = tempfile::tempdir().unwrap();
+        let (api, backend) = test_api_with_recording_backend(dir.path()).await;
+        let identity = spawn_ticket_check_source(&api, "embedded-shared-contract");
+        let worker = worker_runtime::identity::WorkerRef::try_from(&identity).unwrap();
+        let child = retained_child("shared-child");
+        *backend.contexts.lock().unwrap()[&worker]
+            .internal_workers
+            .lock()
+            .unwrap() = vec![child.clone()];
+        reply_ownership_and_refresh_contract(
+            api.runtime_subscription_broker(),
+            &identity.runtime_id,
+            &backend,
+            &worker,
+            &child,
+        )
+        .await;
+    })
+    .await
+    .expect("embedded shared contract timed out");
 }

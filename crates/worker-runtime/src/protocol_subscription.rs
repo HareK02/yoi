@@ -21,7 +21,14 @@ pub struct RuntimeMultiplexedSubscription {
 enum Source {
     Catalog(RuntimeEventSelectorSubscription),
     Protocol {
-        _transport: Arc<WorkerProtocolTransport>,
+        runtime: Runtime,
+        scope: Option<RuntimeWorkspaceScope>,
+        worker: WorkerRef,
+        selector: EventSubscriptionSelector,
+        /// Initial execution fence, also retained for read-only children.
+        captured_transport: Arc<WorkerProtocolTransport>,
+        /// Owns the currently paired snapshot/live capture.
+        live_transport: Arc<WorkerProtocolTransport>,
         worker_id: protocol::subscription::SubscriptionWorkerId,
         events: tokio::sync::mpsc::Receiver<protocol::Event>,
         projection: WorkerProtocolProjection,
@@ -107,9 +114,9 @@ impl RuntimeMultiplexedSubscription {
         let methods = internal_session_id
             .is_none()
             .then(|| RuntimeProtocolMethods {
-                runtime,
-                scope,
-                worker,
+                runtime: runtime.clone(),
+                scope: scope.clone(),
+                worker: worker.clone(),
                 transport: transport.clone(),
             });
         Ok(Self {
@@ -118,13 +125,88 @@ impl RuntimeMultiplexedSubscription {
                 events: vec![snapshot],
             },
             source: Source::Protocol {
-                _transport: transport,
+                runtime,
+                scope,
+                worker,
+                selector,
+                captured_transport: transport.clone(),
+                live_transport: transport,
                 worker_id,
                 events,
                 projection,
                 methods,
             },
         })
+    }
+
+    /// Capture a fresh paired snapshot/live stream on the original execution.
+    /// The caller serializes this with recv and method dispatch, publishing the
+    /// returned snapshot before reading any event from the replacement stream.
+    /// Neither the subscription identity nor its initial method lease changes.
+    pub async fn refresh(&mut self) -> Result<SubscriptionSnapshot, RuntimeError> {
+        let Source::Protocol {
+            runtime,
+            scope,
+            worker,
+            selector,
+            captured_transport,
+            ..
+        } = &self.source
+        else {
+            return Err(RuntimeError::InvalidRequest(
+                "catalog subscriptions do not support conversation refresh".to_string(),
+            ));
+        };
+        let runtime = runtime.clone();
+        let scope = scope.clone();
+        let worker = worker.clone();
+        let selector = selector.clone();
+        let captured_transport = captured_transport.clone();
+        let fresh = tokio::task::spawn_blocking(move || {
+            let validate = || {
+                captured_transport.validate().map_err(|result| {
+                    RuntimeError::WorkerExecutionRejected {
+                        worker_id: worker.worker_id,
+                        operation: result.operation,
+                        outcome: result.outcome,
+                        message: result.message_or_default(),
+                        result,
+                    }
+                })
+            };
+            validate()?;
+            let fresh = Self::open(runtime, scope, selector)?;
+            // Attaching may have raced execution replacement. Never install a
+            // stream captured from the replacement, even for read-only children.
+            validate()?;
+            Ok::<_, RuntimeError>(fresh)
+        })
+        .await
+        .map_err(|error| {
+            RuntimeError::InvalidRequest(format!("subscription refresh unavailable: {error}"))
+        })??;
+
+        if let (
+            Source::Protocol {
+                live_transport,
+                events,
+                projection,
+                ..
+            },
+            Source::Protocol {
+                live_transport: fresh_transport,
+                events: fresh_events,
+                projection: fresh_projection,
+                ..
+            },
+        ) = (&mut self.source, fresh.source)
+        {
+            *live_transport = fresh_transport;
+            *events = fresh_events;
+            *projection = fresh_projection;
+        }
+        self.snapshot = fresh.snapshot;
+        Ok(self.snapshot.clone())
     }
 
     pub fn snapshot(&self) -> &SubscriptionSnapshot {

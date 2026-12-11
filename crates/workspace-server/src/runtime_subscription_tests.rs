@@ -758,3 +758,42 @@ async fn retired_protocol_subscription_events_do_not_disconnect_or_mix_into_rema
         tasks.join_next().await.unwrap().unwrap();
     }).await.expect("retired subscription fixture timed out");
 }
+
+#[test]
+fn method_reply_for_detached_requester_never_reaches_another_or_rejoined_client() {
+    let selector = EventSubscriptionSelector::WorkerProtocol {
+        worker_id: protocol::subscription::SubscriptionWorkerId::new("fixture-worker").unwrap(),
+        runtime_id: None,
+        internal_session_id: None,
+    };
+    let mut state = State::new("fixture".into(), 1);
+    let upstream = SubscriptionId::new("shared-upstream").unwrap();
+    let lease = SubscriptionRequestId::new("lease").unwrap();
+    let request = SubscriptionRequestId::new("opaque-request").unwrap();
+    let (first, mut first_rx) = mpsc::channel(4);
+    let (second, mut second_rx) = mpsc::channel(4);
+    let mut entry = SelectorState::new();
+    entry.upstream_id = Some(upstream.clone());
+    entry.lease = Some(lease.clone());
+    entry.downstreams.insert(1, first);
+    entry.downstreams.insert(2, second);
+    state.selectors.insert(selector.clone(), entry);
+    state.downstream_index.insert(1, selector.clone());
+    state.downstream_index.insert(2, selector);
+    state
+        .pending_methods
+        .insert(request.clone(), (1, upstream.clone(), lease));
+    remove_downstream(&mut state, 1);
+    route_method_result(
+        &mut state,
+        request,
+        upstream,
+        vec![protocol::Event::Error {
+            message: "late direct reply".into(),
+            code: protocol::ErrorCode::InvalidRequest,
+        }],
+    );
+    assert!(first_rx.try_recv().is_err());
+    assert!(second_rx.try_recv().is_err());
+    assert!(state.pending_methods.is_empty());
+}
