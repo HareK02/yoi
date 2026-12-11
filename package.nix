@@ -5,6 +5,7 @@
   pkg-config,
   openssl,
   zstd,
+  sqlite,
   darwin,
 }:
 
@@ -30,6 +31,17 @@ let
       || isExcludedTree ".worktree"
       || isExcludedTree "work-items"
       || isExcludedTree "docs/report"
+      # 起動操作やimageの変更だけでRust全体を再compileしない。
+      # Cargoのsource・resources・test memberとinclude入力は保持する。
+      || isExcludedTree "scripts"
+      || builtins.elem relPath [
+        ".gitignore"
+        "compose.yaml"
+        "docker.nix"
+        "flake.nix"
+        "devshell.nix"
+        "package.nix"
+      ]
       || isExcludedTree "web/workspace/node_modules"
       || isExcludedTree "web/workspace/.svelte-kit"
       || isExcludedTree "web/workspace/build"
@@ -79,6 +91,7 @@ rustPlatform.buildRustPackage rec {
   buildInputs = [
     openssl
     zstd
+    sqlite
   ]
   ++ lib.optionals stdenv.hostPlatform.isDarwin (
     with darwin.apple_sdk.frameworks;
