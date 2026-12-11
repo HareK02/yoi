@@ -19,7 +19,7 @@ use session_store::WorkerMetadata;
 use session_store::external_storage::{FeatureChildStore, FeatureExternalStorage};
 use uuid::Uuid;
 
-const REGISTRY_VERSION: u32 = 1;
+const REGISTRY_VERSION: u32 = 2;
 
 /// A retained identity, not a Session or a claim that a Worker is running.
 ///
@@ -35,6 +35,9 @@ pub(crate) struct ChildRecord {
     pub(crate) name: String,
     pub(crate) operation_id: String,
     pub(crate) config: Value,
+    /// Private original review capability, never a spawn fingerprint or history.
+    #[serde(deserialize_with = "required_option")]
+    pub(crate) review_binding: Option<crate::worker::ReviewerContinuationBinding>,
     pub(crate) registered: bool,
     /// Allocation may have published child data. Missing/corrupt data after this
     /// fence is never an unused reservation. Older rows lack that evidence, so
@@ -226,6 +229,15 @@ impl SubWorkerPersistence {
         self.storage.after_registry_temp_sync(hook)
     }
 
+    pub(crate) fn bind_review(
+        &self,
+        id: Uuid,
+        binding: crate::worker::ReviewerContinuationBinding,
+    ) -> io::Result<()> {
+        self.mutate(Mutation::BindReview { id, binding })
+            .map(|_| ())
+    }
+
     pub(crate) fn mark_registered(&self, id: Uuid) -> io::Result<()> {
         self.mutate(Mutation::MarkRegistered(id)).map(|_| ())
     }
@@ -321,6 +333,10 @@ enum Mutation {
         name: String,
         config: Value,
     },
+    BindReview {
+        id: Uuid,
+        binding: crate::worker::ReviewerContinuationBinding,
+    },
     MarkCreationStarted(Uuid),
     MarkRegistered(Uuid),
     RequestStop(Uuid),
@@ -356,7 +372,36 @@ struct RegistryState {
 impl RegistryState {
     fn open(storage: &dyn RegistryStorage) -> io::Result<Self> {
         let (registry, bytes) = match storage.read_registry()? {
-            Some(bytes) => (decode(&bytes)?, bytes),
+            Some(bytes) => {
+                // Owner-locked v1 -> v2 migration retains identity/input/config
+                // byte values. A legacy review has no reconstructable capability.
+                let value: Value = serde_json::from_slice(&bytes)
+                    .map_err(|_| invalid("invalid SubWorker registry"))?;
+                if value.get("version").and_then(Value::as_u64) == Some(1) {
+                    let mut migrated = value;
+                    migrated["version"] = Value::from(REGISTRY_VERSION);
+                    let rows = migrated
+                        .get_mut("rows")
+                        .and_then(Value::as_array_mut)
+                        .ok_or_else(|| invalid("missing SubWorker rows"))?;
+                    for row in rows {
+                        let row = row
+                            .as_object_mut()
+                            .ok_or_else(|| invalid("invalid SubWorker row"))?;
+                        if row.contains_key("review_binding") {
+                            return Err(invalid("unexpected private binding in legacy registry"));
+                        }
+                        row.insert("review_binding".into(), Value::Null);
+                    }
+                    let candidate = serde_json::to_vec(&migrated).map_err(io::Error::other)?;
+                    let registry = decode(&candidate)?;
+                    let candidate = encode(&registry)?;
+                    storage.publish_registry(&candidate)?;
+                    (registry, candidate)
+                } else {
+                    (decode(&bytes)?, bytes)
+                }
+            }
             None => {
                 let registry = Registry {
                     version: REGISTRY_VERSION,
@@ -597,6 +642,7 @@ impl Registry {
                 name: name.clone(),
                 operation_id: operation_id.clone(),
                 config: config.clone(),
+                review_binding: None,
                 registered: false,
                 creation_started: false,
                 stop_requested: false,
@@ -612,7 +658,8 @@ impl Registry {
             | Mutation::MarkRegistered(id)
             | Mutation::RequestStop(id)
             | Mutation::RecordError { id, .. }
-            | Mutation::MarkNotified { id, .. } => *id,
+            | Mutation::MarkNotified { id, .. }
+            | Mutation::BindReview { id, .. } => *id,
             Mutation::Reserve { .. } => unreachable!(),
         };
         // Check scope before taking a mutable reference; UUID possession is not
@@ -636,6 +683,17 @@ impl Registry {
                 if matches!(mutation, Mutation::MarkRegistered(_)) {
                     row.registered = true;
                 }
+            }
+            Mutation::BindReview { binding, .. } => {
+                if row.stop_requested
+                    || row
+                        .review_binding
+                        .as_ref()
+                        .is_some_and(|saved| saved != binding)
+                {
+                    return Err(invalid("cannot replace or revive a saved review binding"));
+                }
+                row.review_binding = Some(binding.clone());
             }
             Mutation::RequestStop(_) => row.stop_requested = true,
             Mutation::RecordError { error, .. } => row.last_error = error.clone(),
@@ -1211,7 +1269,7 @@ mod tests {
         reserve(&mut state, &disk, None, "a", "a");
         let valid: Value = serde_json::from_slice(&disk.bytes()).unwrap();
         for invalid in [
-            serde_json::json!({"version": 2, "rows": []}),
+            serde_json::json!({"version": 3, "rows": []}),
             serde_json::json!({"version": 1}),
             serde_json::json!({"version": 1, "rows": [], "extra": true}),
         ] {

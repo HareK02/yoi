@@ -218,16 +218,22 @@ mod tests {
     #[derive(Debug, Default)]
     struct RecordingClient {
         calls: Mutex<Vec<Call>>,
+        responses: Mutex<std::collections::VecDeque<WorkspaceResponse>>,
     }
 
     impl RecordingClient {
         fn response(&self, call: Call) -> Result<WorkspaceResponse, WorkspaceClientError> {
             self.calls.lock().unwrap().push(call);
-            Ok(WorkspaceResponse {
-                content_type: None,
-                status: 202,
-                body: "forwarded".into(),
-            })
+            Ok(self
+                .responses
+                .lock()
+                .unwrap()
+                .pop_front()
+                .unwrap_or(WorkspaceResponse {
+                    content_type: None,
+                    status: 202,
+                    body: "forwarded".into(),
+                }))
         }
         fn binary_response(
             &self,
@@ -608,12 +614,36 @@ mod tests {
             ticket_id: "T1".into(),
             merge_request_id: "MR1".into(),
         };
-        let client =
-            InternalChildWorkspaceClient::new(Arc::new(ReviewerChildWorkspaceClient::new(
-                inner.clone(),
-                context.clone(),
-                "trusted-token".into(),
-            )));
+        let authorization = serde_json::json!({"scope": {
+            "kind": "merge_request", "workspace_id": "ws", "merge_request_id": "MR1"
+        }});
+        let observation = serde_json::json!({
+            "workspace_id": "ws", "merge_request_id": "MR1",
+            "source": {"status": "known", "resolved_ref": "source-1"},
+            "review_attempt": {
+                "request_event_id": "request-1", "subject_ref": "source-1",
+                "verdict": {"state": "not_saved"}, "grant": "issued",
+                "snapshot": "current", "next_action": "correct_input_or_continue_review"
+            }
+        });
+        *inner.responses.lock().unwrap() =
+            [&authorization, &observation, &authorization, &observation]
+                .into_iter()
+                .map(|body| WorkspaceResponse {
+                    content_type: None,
+                    status: 200,
+                    body: body.to_string(),
+                })
+                .collect();
+        let reviewer = Arc::new(ReviewerChildWorkspaceClient::new(
+            inner.clone(),
+            context.clone(),
+            "trusted-token".into(),
+        ));
+        reviewer
+            .bind_registered_request("reviewer-session", "request-1")
+            .unwrap();
+        let client = InternalChildWorkspaceClient::new(reviewer);
         assert_eq!(client.reviewer_context(), Some(&context));
         assert_eq!(client.kind(), "runtime-reviewer-child");
         let request = WorkspaceRequest::json(
@@ -626,9 +656,44 @@ mod tests {
             .execute_with_timeout(request, Duration::from_secs(1))
             .unwrap();
         let calls = inner.calls.lock().unwrap();
-        let [Call::Json(request, None)] = calls.as_slice() else {
+        let [
+            Call::Json(binding_auth, Some(binding_auth_timeout)),
+            Call::Json(binding_read, Some(binding_read_timeout)),
+            Call::Json(verdict_auth, Some(verdict_auth_timeout)),
+            Call::Json(verdict_read, Some(verdict_read_timeout)),
+            Call::Json(request, None),
+        ] = calls.as_slice()
+        else {
             panic!("unexpected calls: {calls:?}")
         };
+        for (auth, read, auth_timeout, read_timeout) in [
+            (
+                binding_auth,
+                binding_read,
+                binding_auth_timeout,
+                binding_read_timeout,
+            ),
+            (
+                verdict_auth,
+                verdict_read,
+                verdict_auth_timeout,
+                verdict_read_timeout,
+            ),
+        ] {
+            assert_eq!(auth.method, WorkspaceRequestMethod::Post);
+            assert_eq!(auth.path, "/api/w/ws/authorization/check");
+            let body: serde_json::Value =
+                serde_json::from_str(auth.body.as_ref().unwrap()).unwrap();
+            assert_eq!(body["operation"], "merge_request.read");
+            assert_eq!(body["resource"], authorization["scope"]);
+            assert_eq!(read.method, WorkspaceRequestMethod::Get);
+            assert_eq!(read.path, "/api/w/ws/merge-requests/MR1?view=summary");
+            assert!(read.body.is_none());
+            assert_eq!(*auth_timeout, Duration::from_secs(10));
+            assert_eq!(*read_timeout, Duration::from_secs(10));
+        }
+        assert_eq!(request.method, WorkspaceRequestMethod::Post);
+        assert_eq!(request.path, "/api/w/ws/merge-requests/MR1/reviews");
         let body: serde_json::Value = serde_json::from_str(request.body.as_ref().unwrap()).unwrap();
         assert_eq!(body["capability_token"], "trusted-token");
         assert_eq!(body["verdict"], "approve");

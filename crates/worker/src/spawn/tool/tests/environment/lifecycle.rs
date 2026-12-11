@@ -189,7 +189,7 @@ async fn actual_spawn_delivers_to_busy_and_idle_internal_parent_before_model_sup
             let leaf = fixture.registry.get_internal("leaf").expect("real SubWorkerSpawn must register its child");
             if !busy {
                 ends.recv().await.unwrap();
-                assert_eq!(parent.wait_until_idle().await, InternalWorkerSessionStatus::Idle);
+                assert_eq!(parent.wait_until_idle().await, WorkerStatus::Idle);
             }
             let mixed = mixed_list(fixture.registry.clone(), 10).await;
             assert_eq!(mixed["items"].as_array().unwrap().len(), 2);
@@ -202,12 +202,12 @@ async fn actual_spawn_delivers_to_busy_and_idle_internal_parent_before_model_sup
             assert_eq!(bounded["items"].as_array().unwrap().len(), 1);
             assert_eq!(bounded["truncated"], true);
             child_gate.add_permits(1);
-            assert_eq!(leaf.session.wait_until_idle().await, InternalWorkerSessionStatus::Idle);
+            assert_eq!(leaf.session.wait_until_idle().await, WorkerStatus::Idle);
             if busy { parent_client.release_second.notify_one(); }
             assert_eq!(observations.recv().await.unwrap(), 1);
             let completed = ends.recv().await.unwrap();
             assert_eq!(completed.fact, crate::internal_worker::InternalWorkerLifecycleFact::RunFinished);
-            assert_eq!(parent.wait_until_idle().await, InternalWorkerSessionStatus::Idle);
+            assert_eq!(parent.wait_until_idle().await, WorkerStatus::Idle);
             let entries = parent.entries();
             let notification = entries.iter().find_map(|entry| match entry {
                 LogEntry::AnnotatedSystemItem { entry, .. } if matches!(&entry.item, SystemItem::Notification { message, .. } if message.contains("SubWorker `leaf` lifecycle")) => Some(entry),
@@ -219,14 +219,14 @@ async fn actual_spawn_delivers_to_busy_and_idle_internal_parent_before_model_sup
             child_gate.add_permits(1);
             assert_eq!(observations.recv().await.unwrap(), 2);
             ends.recv().await.unwrap();
-            assert_eq!(parent.wait_until_idle().await, InternalWorkerSessionStatus::Idle);
+            assert_eq!(parent.wait_until_idle().await, WorkerStatus::Idle);
             let observer = SpawnedSubWorkerObservationProvider::new(fixture.registry.clone());
             let subject = WorkerObservationSubjectRef::SubWorker { name: "leaf".into(), session_id: leaf.session.session_id_string() };
             observer.capture_worker_session(&subject).await.expect("retained child remains observable after run completion");
             fixture.registry.remove_internal("leaf").await.unwrap().unwrap();
             assert_eq!(observations.recv().await.unwrap(), 3);
             ends.recv().await.unwrap();
-            assert_eq!(parent.wait_until_idle().await, InternalWorkerSessionStatus::Idle);
+            assert_eq!(parent.wait_until_idle().await, WorkerStatus::Idle);
             assert!(fixture.registry.get_internal("leaf").is_none());
             assert!(matches!(observer.capture_worker_session(&subject).await, Err(WorkerObservationError::NotFound)));
             assert!(observer.list_worker_sessions().await.unwrap().is_empty());

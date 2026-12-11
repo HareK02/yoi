@@ -4,8 +4,7 @@
 //! Loss uses the session state owner; overlap controls independent source sequences.
 use super::*;
 use crate::internal_worker::{
-    InternalWorkerSessionHandle, InternalWorkerSessionStatus,
-    test_internal_worker_session_with_greeting,
+    InternalWorkerSessionHandle, WorkerStatus, test_internal_worker_session_with_greeting,
 };
 
 #[derive(Clone, Copy, Debug)]
@@ -236,7 +235,7 @@ async fn exercise_inner(
         mut parent_rx,
     } = setup(root, service).await;
     consume(parent_rx.recv().await.unwrap());
-    source.force_status(InternalWorkerSessionStatus::Running);
+    source.force_status(WorkerStatus::Running);
     child_tx
         .send(Event::WorkerState {
             snapshot: source.protocol_snapshot().state.unwrap(),

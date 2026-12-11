@@ -37,7 +37,7 @@ async fn committed_pending_admission_reopens_paused_until_explicit_same_input() 
             parent.tool.restore_children().await.unwrap();
             let record = parent.registry.get_internal("child").unwrap();
             assert_eq!(record.session.session_id_string(), saved.session_id);
-            assert_eq!(record.session.status(), InternalWorkerSessionStatus::Paused);
+            assert_eq!(record.session.status(), WorkerStatus::Paused);
             assert_eq!(record.session.protocol_snapshot().status, protocol::WorkerStatus::Paused);
             assert_eq!(fixture.calls(), 1, "no automatic execution while reconstructing accepted input");
             drop(record);
@@ -46,13 +46,13 @@ async fn committed_pending_admission_reopens_paused_until_explicit_same_input() 
         let parent = fixture.open();
         parent.tool.restore_children().await.unwrap();
         let record = parent.registry.get_internal("child").unwrap();
-        assert_eq!(record.session.status(), InternalWorkerSessionStatus::Paused);
+        assert_eq!(record.session.status(), WorkerStatus::Paused);
         let accepted = record.session.send_with_id(request.into(), text.into()).await.unwrap();
         assert_eq!(accepted.submission_id, submission_id);
-        assert_eq!(record.session.wait_until_idle().await, InternalWorkerSessionStatus::Idle);
+        assert_eq!(record.session.wait_until_idle().await, WorkerStatus::Paused);
         let entries = record.session.entries();
-        assert_eq!(entries.iter().filter(|entry| matches!(entry, LogEntry::AnnotatedUserInput { segments, .. } if segments.iter().any(|segment| matches!(segment, protocol::Segment::Text { content } if content == text)))).count(), 1);
-        assert_eq!(fixture.calls(), 2);
+        assert_eq!(entries.iter().filter(|entry| matches!(entry, LogEntry::AnnotatedUserInput { segments, .. } if segments.iter().any(|segment| matches!(segment, protocol::Segment::Text { content } if content == text)))).count(), 0);
+        assert_eq!(fixture.calls(), 1, "exact accepted replay does not implicitly Resume a paused Controller");
         drop(record);
         parent.shutdown().await;
     }).await.expect("saved admission must require explicit recovery without polling");

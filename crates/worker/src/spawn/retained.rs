@@ -4,9 +4,7 @@ use std::{io, sync::Arc};
 
 use super::registry::{InternalSpawnedWorkerRecord, SpawnedWorkerRegistry};
 use crate::feature::builtin::sub_worker::persistence::RetainedSubWorkerView;
-use crate::internal_worker::{
-    InternalWorkerSessionHandle, InternalWorkerSessionStatus, InternalWorkerVisibility,
-};
+use crate::internal_worker::{InternalWorkerSessionHandle, InternalWorkerVisibility, WorkerStatus};
 use session_store::{Store, WorkerMetadataStore};
 
 pub(super) fn child(
@@ -60,9 +58,9 @@ fn descendant(
         entries,
         error,
         if stopped {
-            InternalWorkerSessionStatus::Stopped
+            WorkerStatus::Stopped
         } else {
-            InternalWorkerSessionStatus::Failed
+            WorkerStatus::Stopped
         },
         InternalWorkerVisibility::ParentClient,
     )

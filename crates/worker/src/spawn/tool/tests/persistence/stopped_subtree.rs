@@ -130,10 +130,7 @@ async fn assert_retained_subtree(
         .get_internal_observation("child", &a.session_id)
         .unwrap();
     assert_eq!(retained.durable_id, Some(a.child_id));
-    assert_eq!(
-        retained.session.status(),
-        InternalWorkerSessionStatus::Stopped
-    );
+    assert_eq!(retained.session.status(), WorkerStatus::Stopped);
     assert!(retained.workdir_tool_scope.session_router().is_empty());
     assert!(retained.session.send("must not revive A").await.is_err());
     assert!(retained.child_registry.list_internal().is_empty());
@@ -142,7 +139,7 @@ async fn assert_retained_subtree(
         .get_internal_observation("leaf", &b.session_id)
         .expect("stopped A must retain B as observation, not as a runnable child");
     assert_eq!(leaf.durable_id, Some(b.child_id));
-    assert_eq!(leaf.session.status(), InternalWorkerSessionStatus::Stopped);
+    assert_eq!(leaf.session.status(), WorkerStatus::Stopped);
     assert!(leaf.workdir_tool_scope.session_router().is_empty());
     assert!(leaf.session.send("must not revive B").await.is_err());
 
@@ -289,7 +286,7 @@ async fn stopped_subtree_retains_nested_history_live_and_across_two_full_reopens
                     .expect("A's production tool call must create B");
                 assert_eq!(
                     b_record.session.wait_until_idle().await,
-                    InternalWorkerSessionStatus::Idle
+                    WorkerStatus::Idle
                 );
                 let view = parent.persistence.retained_view();
                 let a = stored_session(&view, a_record.durable_id.unwrap());
@@ -298,8 +295,8 @@ async fn stopped_subtree_retains_nested_history_live_and_across_two_full_reopens
                 assert_eq!((a.inputs, b.inputs), (1, 1));
                 assert_eq!(
                     (a.runs, b.runs),
-                    (2, 1),
-                    "A completes its tool-use response and final response; B completes once"
+                    (1, 1),
+                    "One logical Run includes A’s tool response and final response; B completes once"
                 );
                 assert!(b.history.to_string().contains(LEAF_INPUT));
                 assert!(b.history.to_string().contains(RESULT));
@@ -506,10 +503,7 @@ async fn failed_ancestor_subtree(stop_leaf: bool) {
             idle(&parent).await;
             let a_record = parent.registry.get_internal("child").unwrap();
             let b_record = a_record.child_registry.get_internal("leaf").unwrap();
-            assert_eq!(
-                b_record.session.wait_until_idle().await,
-                InternalWorkerSessionStatus::Idle
-            );
+            assert_eq!(b_record.session.wait_until_idle().await, WorkerStatus::Idle);
             let a_store = a_record.session.store_drop_witness();
             let b_store = b_record.session.store_drop_witness();
             let leaf_tools = observation_tools_for_registry(a_record.child_registry.clone());
@@ -663,7 +657,7 @@ async fn failed_ancestor_subtree(stop_leaf: bool) {
             let b = stored_session(&nested, b_id);
             assert_eq!((a.inputs, b.inputs, b.runs), (1, 1, 1));
             assert!(
-                a.runs >= 2,
+                a.runs >= 1,
                 "A may also finish the ordinary B-stop notification before failing"
             );
             let calls = fixture.calls();
@@ -709,10 +703,7 @@ async fn failed_ancestor_subtree(stop_leaf: bool) {
                 assert!(history.contains(LEAF_INPUT) && history.contains(RESULT));
                 let retained = parent.registry.get_internal("child").unwrap();
                 assert_eq!(retained.durable_id, Some(a.child_id));
-                assert_eq!(
-                    retained.session.status(),
-                    InternalWorkerSessionStatus::Failed
-                );
+                assert_eq!(retained.session.status(), WorkerStatus::Stopped);
                 assert!(retained.workdir_tool_scope.session_router().is_empty());
                 assert!(retained.scope_delegated.is_empty());
                 assert!(
@@ -753,7 +744,7 @@ async fn failed_ancestor_subtree(stop_leaf: bool) {
                     .await
                     .unwrap();
                 assert_eq!(root_list["items"].as_array().unwrap().len(), 1);
-                assert_eq!(root_list["items"][0]["state"], "failed");
+                assert_eq!(root_list["items"][0]["state"], "stopped");
                 assert!(
                     observation_call(
                         &root_tools,
@@ -771,10 +762,7 @@ async fn failed_ancestor_subtree(stop_leaf: bool) {
                 assert_eq!(list["items"].as_array().unwrap().len(), 1);
                 let target = list["items"][0]["target"].clone();
                 assert_eq!(target["session_id"], b.session_id);
-                assert_eq!(
-                    list["items"][0]["state"],
-                    if stop_leaf { "stopped" } else { "failed" }
-                );
+                assert_eq!(list["items"][0]["state"], "stopped");
                 assert!(
                     observation_call(&root_tools, "ViewSessionOverview", json!({"target":target}))
                         .await

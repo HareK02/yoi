@@ -19,6 +19,7 @@ mod command_admission;
 use command_admission::{command_execution_result, controller_command_identity, observe_command};
 
 mod deferred_workdir;
+mod idle_submission;
 mod restore_recovery;
 mod submission_acceptance;
 
@@ -5646,9 +5647,45 @@ where
         method: Method,
         submission_request_id: String,
     ) -> WorkerExecutionResult {
-        let request_id = submission_request_id.clone();
         #[cfg(test)]
         let lost_ack = self.lost_submission_ack.lock().unwrap().take();
+        if let Method::SubmitIfIdle {
+            submission_request_id,
+            input,
+            source,
+        } = method
+        {
+            // Use the private Controller reply, not public event text. Keep the
+            // nested Result intact across the adapter so a known Busy/Stopped or
+            // persistence failure cannot become transport uncertainty.
+            let submission =
+                self.run_cancellable_on_adapter_runtime(USER_INPUT_TASK_TIMEOUT, async move {
+                    let submission = worker
+                        .submit_if_idle(submission_request_id, input, source)
+                        .await;
+                    #[cfg(test)]
+                    if let Ok(receipt) = submission.as_ref()
+                        && let Some(loss) = lost_ack.as_ref()
+                        && loss.drop_typed_receipt(receipt).await
+                    {
+                        return Err(
+                            "timed out waiting for durable Worker Submit acceptance".to_string()
+                        );
+                    }
+                    Ok(submission)
+                });
+            return match submission {
+                Ok(submission) => idle_submission::execution_result(operation, submission),
+                Err(message) => WorkerExecutionResult::errored(operation, message)
+                    .with_control_cause(
+                        protocol::control_failure::RuntimeControlCause::ResultUnavailable,
+                    ),
+            };
+        }
+
+        // Human SubmitTracked retains its FIFO contract. It is not converted to
+        // idle-only input as a side effect of the ordinary Runtime adapter fix.
+        let request_id = submission_request_id.clone();
         self.run_cancellable_on_adapter_runtime(USER_INPUT_TASK_TIMEOUT, async move {
             // Subscribe before enqueueing so a fast durable acceptance cannot
             // race the Runtime acknowledgement.
@@ -9172,8 +9209,12 @@ where
         worker_ref: &WorkerRef,
         input: WorkerInput,
     ) -> WorkerExecutionResult {
-        let unknown =
-            |message| WorkerExecutionResult::errored(WorkerExecutionOperation::Input, message);
+        let unknown = |message| {
+            WorkerExecutionResult::errored(WorkerExecutionOperation::Input, message)
+                .with_control_cause(
+                    protocol::control_failure::RuntimeControlCause::ResultUnavailable,
+                )
+        };
         if !matches!(
             input.kind,
             WorkerInputKind::User | WorkerInputKind::UserIfIdle
@@ -9267,7 +9308,12 @@ where
                     .retain_submission_acceptance(ack, &fingerprint)
             })
         {
-            result = unknown(&message);
+            // The lookup already proved acceptance. Preserve that receipt when
+            // local termination-evidence bookkeeping fails.
+            result.outcome = crate::execution::WorkerExecutionOutcome::Errored;
+            result.control_cause =
+                Some(protocol::control_failure::RuntimeControlCause::StateUnavailable);
+            result.message = Some(message);
         }
         // Identify the Controller observed, not the originating run of a receipt
         // retained across Controller replacement. Only this scope's original
@@ -9305,6 +9351,9 @@ where
                     return WorkerExecutionResult::rejected(
                         WorkerExecutionOperation::Input,
                         "WorkerRef does not reference a live Worker execution",
+                    )
+                    .with_control_cause(
+                        protocol::control_failure::RuntimeControlCause::ExecutionUnavailable,
                     );
                 }
             },
@@ -9417,15 +9466,22 @@ where
         } else {
             self.send_method(WorkerExecutionOperation::Input, worker, method)
         };
-        if result.is_accepted()
-            && let Some(ack) = result.submission.as_ref()
+        if let Some(ack) = result.submission.as_ref()
             && Some(&ack.submission_request_id) == submission_request_id.as_ref()
             && let Some(fingerprint) = submission_binding
             && let Err(message) = execution
                 .tasks
                 .retain_submission_acceptance(ack, &fingerprint)
         {
-            result = WorkerExecutionResult::errored(WorkerExecutionOperation::Input, message);
+            // Scope bookkeeping failure cannot erase durable acceptance, even
+            // when delivery acknowledgement was already unknown.
+            result.outcome = crate::execution::WorkerExecutionOutcome::Errored;
+            result.control_cause =
+                Some(protocol::control_failure::RuntimeControlCause::StateUnavailable);
+            result.message = Some(match result.message.take() {
+                Some(previous) => format!("{previous}; {message}"),
+                None => message,
+            });
         }
         result.execution_id = Some(execution.tasks.execution_id);
         result
@@ -10298,6 +10354,7 @@ mod tests {
     include!("worker_backend/sub_worker_runtime_recovery_tests.rs");
     include!("worker_backend/termination_persistence_tests.rs");
     include!("worker_backend/submission_termination_tests.rs");
+    include!("worker_backend/idle_submission_tests.rs");
     #[cfg(feature = "fs-store")]
     include!("subject_delete_create_tests.rs");
 
@@ -18010,6 +18067,26 @@ mod tests {
             .send_input(&detail.worker_ref, input("running-input"))
             .unwrap_err();
         assert!(error.to_string().contains("WorkerNotify"), "{error}");
+        let result = error.execution_result().expect("typed busy input result");
+        assert_eq!(
+            result.outcome,
+            crate::execution::WorkerExecutionOutcome::Busy
+        );
+        assert_eq!(
+            result.control_cause,
+            Some(protocol::control_failure::RuntimeControlCause::ExecutionRejected)
+        );
+        assert!(result.submission.is_none());
+        // The saved receipt is replayed even while the Worker is Busy, without
+        // enqueueing a second turn or falling back to public protocol events.
+        let replay = runtime
+            .send_input(&detail.worker_ref, input("idle-input"))
+            .unwrap()
+            .submission
+            .unwrap();
+        assert_eq!(replay.submission_request_id, "idle-input");
+        assert_eq!(replay.disposition, protocol::SubmissionDisposition::Started);
+        assert_eq!(replay.outcome, protocol::SubmissionOutcome::InputCommitted);
         // Notify resumes Paused turns. Observe its durable receipt while the
         // model is still Running, before testing the Paused admission boundary.
         let mut notify = WorkerInput::user("advisory");
@@ -18034,6 +18111,16 @@ mod tests {
             .send_input(&detail.worker_ref, input("paused-input"))
             .unwrap_err();
         assert!(error.to_string().contains("WorkerNotify"), "{error}");
+        let result = error.execution_result().expect("typed paused input result");
+        assert_eq!(
+            result.outcome,
+            crate::execution::WorkerExecutionOutcome::Busy
+        );
+        assert_eq!(
+            result.control_cause,
+            Some(protocol::control_failure::RuntimeControlCause::ExecutionRejected)
+        );
+        assert!(result.submission.is_none());
         let handle = backend
             .workers
             .lock()
@@ -18093,10 +18180,39 @@ mod tests {
         assert!(!entries.contains("running-input"));
         assert!(!entries.contains("paused-input"));
         runtime.stop_worker(&detail.worker_ref, None).unwrap();
+        // Exercise the same adapter helper on the captured closed endpoint.
+        // Runtime's stopped lifecycle precheck is owned by the parent caller.
+        let result = backend.send_submit_and_wait_for_acceptance(
+            WorkerExecutionOperation::Input,
+            handle,
+            Method::SubmitIfIdle {
+                submission_request_id: "closed-input".into(),
+                input: vec![Segment::text("closed-input")],
+                source: protocol::AuthenticatedInputSource::Backend {
+                    operation_id: "closed-input".into(),
+                },
+            },
+            "closed-input".into(),
+        );
+        assert_eq!(
+            result.outcome,
+            crate::execution::WorkerExecutionOutcome::Rejected
+        );
+        assert_eq!(
+            result.control_cause,
+            Some(protocol::control_failure::RuntimeControlCause::ExecutionUnavailable)
+        );
+        assert!(result.submission.is_none());
         let error = runtime
             .send_input(&detail.worker_ref, input("stopped-input"))
             .unwrap_err();
-        assert!(error.to_string().contains("WorkerNotify"), "{error}");
+        let crate::error::RuntimeError::WorkerExecutionRejected { result, .. } = error else {
+            panic!("expected typed stopped input refusal");
+        };
+        assert_eq!(
+            result.control_cause,
+            Some(protocol::control_failure::RuntimeControlCause::ExecutionUnavailable)
+        );
     }
 
     #[test]

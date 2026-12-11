@@ -178,7 +178,7 @@ impl<St: Store + Clone> LifecyclePublisher<St> {
     }
 }
 
-pub(super) fn latest_terminal_id(sink: &SegmentLogSink) -> Option<String> {
+pub(crate) fn latest_terminal_id(sink: &SegmentLogSink) -> Option<String> {
     sink.subscribe_with_snapshot()
         .0
         .iter()

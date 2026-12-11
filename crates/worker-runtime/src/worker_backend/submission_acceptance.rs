@@ -119,6 +119,39 @@ impl LostSubmissionAck {
             evidence: Default::default(),
         }
     }
+
+    /// Idle-only Runtime input now observes a private typed reply, not an Event.
+    /// Keep the original real receipt-loss/elapsed-time test seam on that path.
+    pub(super) async fn drop_typed_receipt(
+        &self,
+        receipt: &worker::controller::SubmissionReceipt,
+    ) -> bool {
+        if self.request_id != receipt.submission_request_id {
+            return false;
+        }
+        let at = Instant::now();
+        let deadline = at + self.post_drop_budget.min(USER_INPUT_COMMIT_TIMEOUT);
+        self.evidence
+            .lock()
+            .unwrap()
+            .push(LostAckObservation::Dropped {
+                request_id: receipt.submission_request_id.clone(),
+                submission_id: receipt.submission_id.clone(),
+                disposition: receipt.disposition,
+                outcome: receipt.outcome,
+                at,
+                deadline,
+            });
+        tokio::time::sleep_until(deadline).await;
+        self.evidence
+            .lock()
+            .unwrap()
+            .push(LostAckObservation::Elapsed {
+                at: Instant::now(),
+                deadline,
+            });
+        true
+    }
 }
 
 #[cfg(test)]

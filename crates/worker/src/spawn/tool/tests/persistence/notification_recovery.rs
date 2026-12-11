@@ -362,10 +362,7 @@ async fn missing_failed_projection_after_finished_restores_failed_without_replay
             );
             let retained = parent.registry.get_internal("child").unwrap();
             assert_eq!(retained.session.session_id_string(), saved.session_id);
-            assert_eq!(
-                retained.session.status(),
-                InternalWorkerSessionStatus::Failed
-            );
+            assert_eq!(retained.session.status(), WorkerStatus::Stopped);
             assert!(retained.session.protocol_snapshot().error.is_some());
             assert!(retained.workdir_tool_scope.session_router().is_empty());
             assert!(
@@ -395,7 +392,7 @@ async fn missing_failed_projection_after_finished_restores_failed_without_replay
             .iter()
             .find(|item| item["target"]["session_id"] == saved.session_id)
             .unwrap();
-        assert_eq!(item["state"], "failed");
+        assert_eq!(item["state"], "stopped");
         assert!(
             item["permissions"]
                 .as_array()
@@ -447,7 +444,7 @@ async fn missing_failed_projection_after_finished_restores_failed_without_replay
                 .unwrap()
                 .session
                 .status(),
-            InternalWorkerSessionStatus::Failed
+            WorkerStatus::Stopped
         );
         assert_eq!(committed(&parent), saved);
         assert_eq!(

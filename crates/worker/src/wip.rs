@@ -6883,7 +6883,9 @@ status: 200,
             "/api/w/workspace/merge-requests/MR-1?view=detail&after=7&limit=25"
         );
 
+        let review_observation = crate::worker::WorkspaceResponse { content_type: None, status: 200, body: json!({"workspace_id":"workspace", "merge_request_id":"MR-1", "source":{"status":"known", "resolved_ref":"source-1"}, "review_attempt":{"request_event_id":"request-1", "subject_ref":"source-1", "verdict":{"state":"not_saved"}, "grant":"issued", "snapshot":"current", "next_action":"correct_input_or_continue_review"}}).to_string() };
         let reviewer_inner = Arc::new(ScriptedWorkspaceClient::new([
+            review_observation.clone(), review_observation,
             crate::worker::WorkspaceResponse {
                 content_type: None,
 status: 200,
@@ -6907,17 +6909,22 @@ status: 200,
                 .to_string(),
             },
         ]).with_authorizations([
-            expected_authorization("merge_request.review", "merge_request", Some(("merge_request_id", "MR-1")))
+            expected_authorization("merge_request.read", "merge_request", Some(("merge_request_id", "MR-1"))),
+            expected_authorization("merge_request.review", "merge_request", Some(("merge_request_id", "MR-1"))),
+            expected_authorization("merge_request.read", "merge_request", Some(("merge_request_id", "MR-1")))
         ]));
-        let reviewer_client: Arc<dyn crate::worker::WorkspaceClient> =
-            Arc::new(ReviewerChildWorkspaceClient::new(
-                reviewer_inner.clone(),
-                ReviewerContext {
-                    ticket_id: "T-685".into(),
-                    merge_request_id: "MR-1".into(),
-                },
-                "review-capability-secret".into(),
-            ));
+        let reviewer_client = Arc::new(ReviewerChildWorkspaceClient::new(
+            reviewer_inner.clone(),
+            ReviewerContext {
+                ticket_id: "T-685".into(),
+                merge_request_id: "MR-1".into(),
+            },
+            "review-capability-secret".into(),
+        ));
+        reviewer_client
+            .bind_registered_request("reviewer-session", "request-1")
+            .unwrap();
+        let reviewer_client: Arc<dyn crate::worker::WorkspaceClient> = reviewer_client;
         let reviewer_config = MergeRequestFeatureConfig {
             show: true,
             review: true,
@@ -6964,13 +6971,13 @@ status: 200,
             .unwrap();
         reviewer_inner.assert_authorizations_consumed();
         let reviewer_requests = reviewer_inner.requests();
-        assert_eq!(reviewer_requests.len(), 1);
+        assert_eq!(reviewer_requests.len(), 3);
         assert_eq!(
-            reviewer_requests[0].path,
+            reviewer_requests[2].path,
             "/api/w/workspace/merge-requests/MR-1/reviews"
         );
         let review_body: Json =
-            serde_json::from_str(reviewer_requests[0].body.as_deref().unwrap()).unwrap();
+            serde_json::from_str(reviewer_requests[2].body.as_deref().unwrap()).unwrap();
         assert_eq!(review_body["capability_token"], "review-capability-secret");
 
         let orchestrator_client = Arc::new(

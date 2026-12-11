@@ -1,4 +1,4 @@
-//! Real Worker/Engine/actor/Store connections with a scripted model. File-store
+//! Real Worker/Engine/Controller/Store connections with a scripted model. File-store
 //! cases reopen committed history; they do not establish Host restart, child
 //! discovery, or parent model processing. Part of the normal worker lib suite.
 use super::*;
@@ -40,7 +40,7 @@ async fn configured_actor_with_store<St>(
     mpsc::Sender<()>,
 )
 where
-    St: Store + session_store::WorkerMetadataStore + Clone + 'static,
+    St: Store + session_store::WorkerMetadataStore + Clone + Send + Sync + 'static,
 {
     configured_actor_with_recovery(
         store,
@@ -64,7 +64,7 @@ async fn configured_actor_with_recovery<St>(
     mpsc::Sender<()>,
 )
 where
-    St: Store + session_store::WorkerMetadataStore + Clone + 'static,
+    St: Store + session_store::WorkerMetadataStore + Clone + Send + Sync + 'static,
 {
     let mut engine =
         Engine::<_, agen::state::Mutable, crate::SessionHistoryMetadata>::new_annotated(client);
@@ -108,6 +108,27 @@ async fn next(
         .unwrap()
 }
 
+async fn settled_request(handle: &InternalWorkerSessionHandle, request: &str) {
+    let mut events = handle.protocol_sender().subscribe();
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let snapshot = handle.protocol_snapshot();
+            if snapshot
+                .state
+                .as_ref()
+                .and_then(|state| state.last_finished_submission_request_id.as_deref())
+                == Some(request)
+            {
+                assert_eq!(snapshot.status, WorkerStatus::Idle);
+                return;
+            }
+            events.recv().await.unwrap();
+        }
+    })
+    .await
+    .expect("common Controller post-run fence");
+}
+
 fn finished() -> Box<dyn LlmClient> {
     Box::new(OneTurnClient {
         calls: Arc::default(),
@@ -141,10 +162,7 @@ async fn injected_file_store_reopens_actor_history_and_lifecycle_sources() {
     let run = next(&mut events).await;
     assert_eq!(run.fact, Fact::RunFinished);
     assert!(run.source_recorded);
-    assert_eq!(
-        handle.wait_until_idle().await,
-        InternalWorkerSessionStatus::Idle
-    );
+    assert_eq!(handle.wait_until_idle().await, WorkerStatus::Idle);
     handle.stop().await.unwrap();
     let stop = next(&mut events).await;
     assert!(matches!(stop.fact, Fact::Stopped { .. }));
@@ -190,10 +208,7 @@ async fn continued_runs_and_concurrent_idle_stops_keep_separate_source_facts() {
     for _ in 0..2 {
         handle.send("same input").await.unwrap();
         runs.push(next(&mut events).await);
-        assert_eq!(
-            handle.wait_until_idle().await,
-            InternalWorkerSessionStatus::Idle
-        );
+        assert_eq!(handle.wait_until_idle().await, WorkerStatus::Idle);
     }
     let (left, right) = tokio::join!(handle.stop(), handle.stop());
     left.unwrap();
@@ -264,15 +279,19 @@ async fn running_stop_and_cancel_preserve_the_run_result_before_separate_stop() 
                 .iter()
                 .any(|entry| matches!(entry, LogEntry::AnnotatedUserInput { .. }))
         );
+        if !manual_stop {
+            assert_eq!(handle.wait_until_idle().await, WorkerStatus::Idle);
+            assert!(
+                events.try_recv().is_err(),
+                "cancel is not Controller shutdown"
+            );
+            handle.stop().await.unwrap();
+        }
         let stopped = next(&mut events).await;
         assert_eq!(
             stopped.fact,
             Fact::Stopped {
-                reason: if manual_stop {
-                    "stop_requested"
-                } else {
-                    "run_terminal"
-                }
+                reason: "stop_requested"
             }
         );
         assert_ne!(run.source_id, stopped.source_id);
@@ -282,7 +301,7 @@ async fn running_stop_and_cancel_preserve_the_run_result_before_separate_stop() 
                 WorkerRunResult::Cancelled | WorkerRunResult::RolledBack
             ))
         ));
-        assert_eq!(handle.status(), InternalWorkerSessionStatus::Stopped);
+        assert_eq!(handle.status(), WorkerStatus::Stopped);
         handle.stop().await.unwrap();
     }
 }
@@ -302,7 +321,8 @@ async fn rolled_back_cancel_terminal_save_failure_is_not_reported_as_saved_cance
     let run = next(&mut events).await;
     assert_eq!(run.fact, Fact::RunFailed);
     assert!(run.terminal_entry_id.is_none());
-    assert!(matches!(next(&mut events).await.fact, Fact::Stopped { .. }));
+    assert_eq!(handle.wait_until_idle().await, WorkerStatus::Idle);
+    assert!(events.try_recv().is_err());
     assert!(matches!(
         handle.wait_for_turn_outcome().await,
         Some(InternalWorkerTurnOutcome::Failed { .. })
@@ -371,7 +391,7 @@ async fn completion_competing_with_stop_emits_one_run_fact_and_one_stop_fact() {
         }
     );
     assert_ne!(run.source_id, stop.source_id);
-    assert_eq!(handle.status(), InternalWorkerSessionStatus::Stopped);
+    assert_eq!(handle.status(), WorkerStatus::Stopped);
     assert!(events.recv().await.is_none());
     assert_eq!(
         handle
@@ -384,34 +404,6 @@ async fn completion_competing_with_stop_emits_one_run_fact_and_one_stop_fact() {
         2,
         "one saved source per fact despite competing stops"
     );
-}
-
-#[tokio::test]
-async fn command_channel_closure_reports_idle_and_running_actor_shutdown() {
-    for running in [false, true] {
-        let (client, entered) = held();
-        let (handle, mut events, _) = actor(client, None).await;
-        if running {
-            handle.send("hold").await.unwrap();
-            tokio::time::timeout(Duration::from_secs(5), entered.notified())
-                .await
-                .unwrap();
-        }
-        drop(handle);
-        if running {
-            assert!(matches!(
-                next(&mut events).await.fact,
-                Fact::RunCancelled | Fact::RunRolledBack
-            ));
-        }
-        assert_eq!(
-            next(&mut events).await.fact,
-            Fact::Stopped {
-                reason: "command_channel_closed"
-            }
-        );
-        assert!(events.recv().await.is_none());
-    }
 }
 
 #[tokio::test]
@@ -429,51 +421,19 @@ async fn limit_and_provider_failure_are_not_reported_as_success() {
         let event = next(&mut events).await;
         assert_eq!(event.fact, expected);
         assert!(event.terminal_entry_id.is_some());
+        assert_eq!(handle.wait_until_idle().await, WorkerStatus::Idle);
+        assert!(
+            events.try_recv().is_err(),
+            "a failed turn is not a stopped child"
+        );
+        handle.stop().await.unwrap();
         assert_eq!(
             next(&mut events).await.fact,
             Fact::Stopped {
-                reason: "run_terminal"
+                reason: "stop_requested"
             }
         );
-        assert_eq!(
-            handle.wait_until_idle().await,
-            InternalWorkerSessionStatus::Stopped
-        );
     }
-}
-
-#[derive(Clone)]
-struct PanickingClient;
-#[async_trait]
-impl LlmClient for PanickingClient {
-    fn clone_boxed(&self) -> Box<dyn LlmClient> {
-        Box::new(self.clone())
-    }
-    async fn stream(
-        &self,
-        _: Request,
-    ) -> Result<Pin<Box<dyn Stream<Item = Result<LlmEvent, ClientError>> + Send>>, ClientError>
-    {
-        panic!("private-provider-payload");
-    }
-}
-
-#[tokio::test]
-async fn actor_panic_notifies_unknown_without_fabricating_terminal_or_stop() {
-    let (handle, mut events, _) = actor(Box::new(PanickingClient), None).await;
-    handle.send("panic").await.unwrap();
-    let event = next(&mut events).await;
-    assert_eq!(event.fact, Fact::ExecutionUnknown);
-    assert!(event.input_id.is_some());
-    assert!(event.terminal_entry_id.is_none());
-    assert!(!format!("{event:?}").contains("private-provider-payload"));
-    assert_eq!(
-        handle.wait_until_idle().await,
-        InternalWorkerSessionStatus::Failed
-    );
-    assert!(handle.wait_for_turn_outcome().await.is_none());
-    assert!(handle.stop().await.is_err());
-    assert!(events.recv().await.is_none());
 }
 
 #[tokio::test]
@@ -484,10 +444,7 @@ async fn failed_terminal_and_source_appends_do_not_claim_saved_success() {
     handle.send("successful prior run").await.unwrap();
     let prior = next(&mut events).await;
     assert!(prior.terminal_entry_id.is_some());
-    assert_eq!(
-        handle.wait_until_idle().await,
-        InternalWorkerSessionStatus::Idle
-    );
+    assert_eq!(handle.wait_until_idle().await, WorkerStatus::Idle);
     store.fail_next_append_matching(|entry| matches!(entry, LogEntry::RunCompleted { .. }));
     handle.send("fail terminal save").await.unwrap();
     let event = next(&mut events).await;
@@ -498,7 +455,8 @@ async fn failed_terminal_and_source_appends_do_not_claim_saved_success() {
         "failed continuation must not borrow the prior run's terminal"
     );
     assert!(event.source_recorded);
-    assert!(matches!(next(&mut events).await.fact, Fact::Stopped { .. }));
+    assert_eq!(handle.wait_until_idle().await, WorkerStatus::Idle);
+    assert!(events.try_recv().is_err());
     handle.stop().await.unwrap();
 
     let store = EphemeralSessionStore::default();
@@ -547,7 +505,7 @@ impl LlmClient for OutputThenHold {
 }
 
 #[tokio::test]
-async fn paused_run_is_not_completed_and_stop_reports_its_unfinished_execution() {
+async fn paused_run_is_not_a_completed_run_and_shutdown_is_a_separate_fact() {
     // A pause before any AI output is intentionally rolled back by Worker; hold
     // after output so this exercises a real resumable pause instead.
     let entered = Arc::new(tokio::sync::Notify::new());
@@ -566,14 +524,19 @@ async fn paused_run_is_not_completed_and_stop_reports_its_unfinished_execution()
         tokio::time::timeout(Duration::from_secs(5), handle.wait_until_idle())
             .await
             .unwrap(),
-        InternalWorkerSessionStatus::Paused
+        WorkerStatus::Paused
     );
     assert!(
         events.try_recv().is_err(),
         "paused run is not a terminal source"
     );
     handle.stop().await.unwrap();
-    assert_eq!(next(&mut events).await.fact, Fact::ExecutionUnknown);
+    assert!(matches!(
+        handle.wait_for_turn_outcome().await,
+        Some(InternalWorkerTurnOutcome::Completed(
+            WorkerRunResult::Paused
+        ))
+    ));
     assert_eq!(
         next(&mut events).await.fact,
         Fact::Stopped {
@@ -632,7 +595,7 @@ async fn cleanup_failure_is_not_a_confirmed_stop_or_successful_stop_ack() {
     handle.wait_until_idle().await;
     assert!(handle.stop().await.is_err());
     assert_eq!(next(&mut events).await.fact, Fact::StopUnconfirmed);
-    assert_eq!(handle.status(), InternalWorkerSessionStatus::Failed);
+    assert_eq!(handle.status(), WorkerStatus::Stopped);
     assert!(handle.stop().await.is_err());
     assert!(events.recv().await.is_none());
 }
@@ -663,9 +626,11 @@ async fn acceptance_failure_does_not_send_or_publish_running() {
         .await;
     assert!(matches!(
         result,
-        Err(InternalWorkerSessionError::Acceptance { .. })
+        Err(InternalWorkerSessionError::Input(
+            crate::controller::SubmissionError::AcceptancePersistenceFailure { .. }
+        ))
     ));
-    assert_eq!(handle.status(), InternalWorkerSessionStatus::Idle);
+    assert_eq!(handle.status(), WorkerStatus::Idle);
     assert_eq!(calls.load(Ordering::SeqCst), 0);
     assert!(events.try_recv().is_err());
     handle.stop().await.unwrap();
@@ -689,15 +654,19 @@ async fn exact_replay_while_running_or_finished_never_repeats_a_committed_input(
     assert_eq!(accepted.submission_id, replay.submission_id);
     assert!(matches!(
         handle.send_with_id("stable".into(), "changed".into()).await,
-        Err(InternalWorkerSessionError::Acceptance { .. })
+        Err(InternalWorkerSessionError::Input(
+            crate::controller::SubmissionError::Rejected { .. }
+        ))
     ));
     assert!(matches!(
         handle.send("other").await,
-        Err(InternalWorkerSessionError::Busy)
+        Err(InternalWorkerSessionError::Input(
+            crate::controller::SubmissionError::Busy { .. }
+        ))
     ));
     cancel.send(()).await.unwrap();
     next(&mut events).await;
-    next(&mut events).await;
+    assert_eq!(handle.wait_until_idle().await, WorkerStatus::Idle);
     handle.stop().await.unwrap();
 
     let calls = Arc::new(AtomicUsize::new(0));
@@ -722,13 +691,13 @@ async fn exact_replay_while_running_or_finished_never_repeats_a_committed_input(
     assert_eq!(accepted.submission_id, replay.submission_id);
     assert_eq!(
         accepted.disposition,
-        protocol::SubmissionDisposition::Queued
+        protocol::SubmissionDisposition::Started
     );
     assert_eq!(replay.disposition, accepted.disposition);
     assert_eq!(replay.outcome, protocol::SubmissionOutcome::InputCommitted);
     assert_eq!(handle.entries().len(), count);
     assert_eq!(calls.load(Ordering::SeqCst), 1);
-    assert_eq!(handle.status(), InternalWorkerSessionStatus::Idle);
+    assert_eq!(handle.status(), WorkerStatus::Idle);
     assert!(events.try_recv().is_err());
     handle.stop().await.unwrap();
 }
@@ -738,7 +707,7 @@ async fn materialized_worker<St>(
     client: Box<dyn LlmClient>,
 ) -> Worker<Box<dyn LlmClient>, St>
 where
-    St: Store + session_store::WorkerMetadataStore + Clone + 'static,
+    St: Store + session_store::WorkerMetadataStore + Clone + Send + Sync + 'static,
 {
     let mut resolved_manifest = manifest();
     resolved_manifest.model.auth = Some(manifest::AuthRef::None);
@@ -797,7 +766,7 @@ async fn interrupted_pending_input_and_notifications_require_explicit_send() {
     )
     .await
     .unwrap();
-    assert_eq!(handle.status(), InternalWorkerSessionStatus::Paused);
+    assert_eq!(handle.status(), WorkerStatus::Paused);
     assert_eq!(handle.protocol_snapshot().status, WorkerStatus::Paused);
     assert!(
         tokio::time::timeout(Duration::from_millis(30), async {
@@ -814,19 +783,19 @@ async fn interrupted_pending_input_and_notifications_require_explicit_send() {
             .iter()
             .any(|entry| matches!(entry, LogEntry::AnnotatedUserInput { .. }))
     );
-    // An explicit replay may activate the saved, not-yet-committed input.
+    // Replaying a saved receipt is observation, not an activation boundary.
     handle
         .send_with_id("accepted-before-loss".into(), "old pending input".into())
         .await
         .unwrap();
-    handle.wait_until_idle().await;
-    assert_eq!(calls.load(Ordering::SeqCst), 1);
-    assert!(
-        handle
-            .entries()
-            .iter()
-            .any(|entry| matches!(entry, LogEntry::AnnotatedUserInput { .. }))
-    );
+    assert_eq!(handle.status(), WorkerStatus::Paused);
+    assert_eq!(calls.load(Ordering::SeqCst), 0);
+    assert!(matches!(
+        handle.send("new input while interrupted").await,
+        Err(InternalWorkerSessionError::Input(
+            crate::controller::SubmissionError::Busy { .. }
+        ))
+    ));
     handle.stop().await.unwrap();
 }
 
@@ -868,11 +837,7 @@ async fn stopped_and_failed_recovery_never_execute_pending_work() {
         )
         .await
         .unwrap();
-        let expected = if recovery == InternalSessionRecovery::Stopped {
-            InternalWorkerSessionStatus::Stopped
-        } else {
-            InternalWorkerSessionStatus::Failed
-        };
+        let expected = WorkerStatus::Stopped;
         assert_eq!(handle.status(), expected);
         assert_eq!(handle.protocol_snapshot().status, WorkerStatus::Stopped);
         assert!(handle.protocol_snapshot().state.is_none());
@@ -900,11 +865,11 @@ async fn retained_handle_is_observation_only_and_stop_confirms_only_no_live_acto
         segment,
         vec![],
         Some("authority unavailable".into()),
-        InternalWorkerSessionStatus::Idle,
+        WorkerStatus::Stopped,
         InternalWorkerVisibility::ParentClient,
     );
-    assert!(handle.command_tx.is_closed());
-    assert_eq!(handle.status(), InternalWorkerSessionStatus::Failed);
+    assert!(handle.controller.is_none());
+    assert_eq!(handle.status(), WorkerStatus::Stopped);
     assert_eq!(
         handle.protocol_snapshot().error.as_deref(),
         Some("authority unavailable")
@@ -914,68 +879,8 @@ async fn retained_handle_is_observation_only_and_stop_confirms_only_no_live_acto
         Err(InternalWorkerSessionError::Stopped)
     ));
     handle.stop().await.unwrap();
-    assert_eq!(handle.status(), InternalWorkerSessionStatus::Failed);
+    assert_eq!(handle.status(), WorkerStatus::Stopped);
     assert!(handle.wait_for_turn_outcome().await.is_none());
-}
-
-#[tokio::test]
-async fn accepted_but_closed_command_channel_keeps_receipt_and_unknown_execution() {
-    let (handle, _, _) = configured_actor_with_recovery(
-        EphemeralSessionStore::default(),
-        finished(),
-        None,
-        InternalSessionRecovery::Interrupted,
-        |_| {},
-    )
-    .await;
-    let mut undeliverable = handle.clone();
-    let (closed_tx, closed_rx) = mpsc::channel(1);
-    drop(closed_rx);
-    undeliverable.command_tx = closed_tx;
-    let error = undeliverable
-        .send_with_id("saved-before-send".into(), "input".into())
-        .await
-        .unwrap_err();
-    let submission_id = match error {
-        InternalWorkerSessionError::AcceptedActorUnavailable { submission_id } => submission_id,
-        other => panic!("expected saved acceptance with unknown delivery: {other}"),
-    };
-    assert!(handle.entries().iter().any(|entry| matches!(entry,
-        LogEntry::Extension { domain, payload, .. }
-        if domain == "worker.pending_activations.v1"
-            && payload["receipts"].as_array().is_some_and(|receipts| receipts.iter().any(|receipt|
-                receipt["submission_request_id"] == "saved-before-send"
-                    && receipt["submission_id"] == submission_id)))));
-    let count = handle.entries().len();
-    let replay = undeliverable
-        .send_with_id("saved-before-send".into(), "input".into())
-        .await
-        .unwrap();
-    assert_eq!(replay.submission_id, submission_id);
-    assert_eq!(replay.disposition, protocol::SubmissionDisposition::Queued);
-    assert_eq!(handle.entries().len(), count);
-    assert!(handle.wait_for_turn_outcome().await.is_none());
-    assert!(
-        !handle
-            .entries()
-            .iter()
-            .any(|entry| matches!(entry, LogEntry::AnnotatedUserInput { .. }))
-    );
-    assert!(
-        handle.stop().await.is_err(),
-        "failed live actor is not a retained no-live handle"
-    );
-    // Test-only cleanup through the still-live original sender, without changing
-    // the failed handle into a retained observation or claiming a run occurred.
-    let (done, stopped) = tokio::sync::oneshot::channel();
-    assert!(
-        handle
-            .command_tx
-            .send(InternalWorkerSessionCommand::Stop(done))
-            .await
-            .is_ok()
-    );
-    stopped.await.unwrap().unwrap();
 }
 
 #[tokio::test]
@@ -1012,6 +917,7 @@ async fn file_store_reopen_preserves_pending_ids_and_committed_replay_fences() {
     for recovery in [
         InternalSessionRecovery::Stopped,
         InternalSessionRecovery::Interrupted,
+        InternalSessionRecovery::Idle,
     ] {
         let store = open();
         let mut restored =
@@ -1045,7 +951,9 @@ async fn file_store_reopen_preserves_pending_ids_and_committed_replay_fences() {
         )
         .await
         .unwrap();
-        assert_eq!(calls.load(Ordering::SeqCst), 0);
+        if recovery != InternalSessionRecovery::Idle {
+            assert_eq!(calls.load(Ordering::SeqCst), 0);
+        }
         if recovery == InternalSessionRecovery::Stopped {
             assert!(
                 handle
@@ -1053,17 +961,31 @@ async fn file_store_reopen_preserves_pending_ids_and_committed_replay_fences() {
                     .await
                     .is_err()
             );
-        } else {
-            assert_eq!(handle.protocol_snapshot().status, WorkerStatus::Paused);
+        } else if recovery == InternalSessionRecovery::Interrupted {
+            assert_eq!(handle.status(), WorkerStatus::Paused);
             let replay = handle
                 .send_with_id("durable-id".into(), "durable payload".into())
                 .await
                 .unwrap();
             assert_eq!(replay.submission_id, accepted.submission_id);
-            assert_eq!(
-                handle.wait_until_idle().await,
-                InternalWorkerSessionStatus::Idle
-            );
+            assert_eq!(calls.load(Ordering::SeqCst), 0);
+            assert_eq!(handle.status(), WorkerStatus::Paused);
+            assert!(matches!(
+                handle.send("not an implicit resume").await,
+                Err(InternalWorkerSessionError::Input(
+                    crate::controller::SubmissionError::Busy { .. }
+                ))
+            ));
+        } else {
+            // The owner explicitly reconstructed a known Idle execution. Queue
+            // consumption is Controller startup, not an effect of receipt replay.
+            settled_request(&handle, "durable-id").await;
+            let replay = handle
+                .send_with_id("durable-id".into(), "durable payload".into())
+                .await
+                .unwrap();
+            assert_eq!(replay.submission_id, accepted.submission_id);
+            assert_eq!(handle.wait_until_idle().await, WorkerStatus::Idle);
             assert_eq!(calls.load(Ordering::SeqCst), 1);
         }
         handle.stop().await.unwrap();
@@ -1098,7 +1020,7 @@ async fn file_store_reopen_preserves_pending_ids_and_committed_replay_fences() {
         None,
         None,
         None,
-        InternalSessionRecovery::Interrupted,
+        InternalSessionRecovery::Idle,
     )
     .await
     .unwrap();
@@ -1114,7 +1036,7 @@ async fn file_store_reopen_preserves_pending_ids_and_committed_replay_fences() {
     );
     assert_eq!(replay.disposition, accepted.disposition);
     assert_eq!(replay.outcome, protocol::SubmissionOutcome::InputCommitted);
-    assert_eq!(handle.status(), InternalWorkerSessionStatus::Paused);
+    assert_eq!(handle.status(), WorkerStatus::Idle);
     assert_eq!(handle.entries().len(), before);
     assert!(
         handle

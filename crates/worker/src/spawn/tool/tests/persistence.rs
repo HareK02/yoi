@@ -338,7 +338,7 @@ async fn idle(parent: &ParentGeneration) {
         .expect("production spawn/restore must register child");
     assert_eq!(
         record.session.wait_until_idle().await,
-        InternalWorkerSessionStatus::Idle,
+        WorkerStatus::Idle,
         "child execution/restore error: {:?}",
         record.session.protocol_snapshot().error
     );
@@ -467,7 +467,7 @@ async fn creation_checkpoint_reopens_as_same_operation(checkpoint: CreationCheck
             if let Some(session_id) = materialized_session {
                 let record = parent.registry.get_internal("child").unwrap();
                 assert_eq!(record.session.session_id_string(), session_id.to_string());
-                assert_eq!(record.session.status(), InternalWorkerSessionStatus::Idle);
+                assert_eq!(record.session.status(), WorkerStatus::Idle);
             } else {
                 assert!(parent.registry.get_internal("child").is_none());
             }
@@ -841,7 +841,8 @@ async fn observation_call(
     let output = tools[name]
         .execute(
             &input.to_string(),
-            agen::tool::ToolExecutionContext::direct(),
+            agen::tool::ToolExecutionContext::direct()
+                .with_logical_call_id(uuid::Uuid::now_v7().to_string()),
         )
         .await?;
     Ok(serde_json::from_str(output.content.as_deref().unwrap()).unwrap())
@@ -1209,10 +1210,7 @@ async fn revoked_command_or_changed_attachment_restores_failed_observation_not_e
                     .registry
                     .get_internal("child")
                     .expect("valid old history remains observable");
-                assert_eq!(
-                    retained.session.status(),
-                    InternalWorkerSessionStatus::Failed
-                );
+                assert_eq!(retained.session.status(), WorkerStatus::Stopped);
                 assert_eq!(retained.session.session_id_string(), old.session_id);
                 assert!(retained.workdir_tool_scope.session_router().is_empty());
                 assert!(retained.session.send("must not run").await.is_err());
@@ -1220,7 +1218,7 @@ async fn revoked_command_or_changed_attachment_restores_failed_observation_not_e
             let observer = SpawnedSubWorkerObservationProvider::new(parent.registry.clone());
             let subjects = observer.list_worker_sessions().await.unwrap();
             assert_eq!(subjects.len(), 1);
-            assert_eq!(subjects[0].status, "failed");
+            assert_eq!(subjects[0].status, "stopped");
             let capture = observer
                 .capture_worker_session(&WorkerObservationSubjectRef::SubWorker {
                     name: "child".into(),

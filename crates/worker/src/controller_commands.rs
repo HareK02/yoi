@@ -3,6 +3,7 @@
 //! broadcast events remain available to protocol clients but cannot satisfy an
 //! unrelated Host request.
 
+use super::submission::{SubmissionReply, SubmissionRequest};
 use super::*;
 use std::sync::atomic::AtomicU64;
 
@@ -39,7 +40,16 @@ pub(crate) type CommandReply =
     oneshot::Sender<Result<WorkerCommandAcknowledgement, WorkerCommandSendError>>;
 
 pub(crate) enum ControllerMessage {
+    #[cfg(test)]
+    CompactionFailure {
+        message: String,
+        reply: oneshot::Sender<Result<(), String>>,
+    },
     Protocol(Method),
+    Submission {
+        request: SubmissionRequest,
+        reply: SubmissionReply,
+    },
     Command {
         method: Method,
         reply: CommandReply,
@@ -49,6 +59,26 @@ pub(crate) enum ControllerMessage {
         issued_id: Arc<AtomicU64>,
         reply: CommandReply,
     },
+}
+
+/// Dequeued input and its private acceptance reply travel together. Deferred
+/// input must retain this envelope; dropping it does not prove rejection.
+pub(crate) struct ControllerInput {
+    #[cfg(test)]
+    pub(crate) compaction_failure: Option<(String, oneshot::Sender<Result<(), String>>)>,
+    pub(crate) method: Method,
+    pub(crate) submission_reply: Option<SubmissionReply>,
+}
+
+impl ControllerInput {
+    pub(crate) fn protocol(method: Method) -> Self {
+        Self {
+            method,
+            #[cfg(test)]
+            compaction_failure: None,
+            submission_reply: None,
+        }
+    }
 }
 
 pub(crate) struct ControllerReceiver {
@@ -79,9 +109,23 @@ impl ControllerReceiver {
 
     // There is no await between dequeue, ID allocation and ledger admission.
     // All controller phases use this receiver, including Run and compaction.
-    pub(crate) async fn recv(&mut self) -> Option<Method> {
+    pub(crate) async fn recv(&mut self) -> Option<ControllerInput> {
         loop {
             let (method, reply, host_admitted) = match self.rx.recv().await? {
+                #[cfg(test)]
+                ControllerMessage::CompactionFailure { message, reply } => {
+                    let mut input = ControllerInput::protocol(Method::ListWorkers);
+                    input.compaction_failure = Some((message, reply));
+                    return Some(input);
+                }
+                ControllerMessage::Submission { request, reply } => {
+                    return Some(ControllerInput {
+                        #[cfg(test)]
+                        compaction_failure: None,
+                        method: request.into_method(),
+                        submission_reply: Some(reply),
+                    });
+                }
                 ControllerMessage::Protocol(method) => (method, None, false),
                 ControllerMessage::Command { method, reply } => (method, Some(reply), false),
                 ControllerMessage::HostCommand {
@@ -102,7 +146,7 @@ impl ControllerReceiver {
                 }
             };
             let Some((envelope, kind)) = command_identity(&method) else {
-                return Some(method);
+                return Some(ControllerInput::protocol(method));
             };
             let admission = if host_admitted {
                 WorkerCommandAdmission::Accepted
@@ -138,7 +182,7 @@ impl ControllerReceiver {
                             continue;
                         }
                     }
-                    return Some(method);
+                    return Some(ControllerInput::protocol(method));
                 }
                 WorkerCommandAdmission::Conflict | WorkerCommandAdmission::StaleCommandId => {
                     let acknowledgement = WorkerCommandAcknowledgement {
@@ -195,6 +239,16 @@ fn command_method(kind: WorkerCommandKind, command: WorkerCommandEnvelope) -> Me
 }
 
 impl WorkerHandle {
+    #[cfg(test)]
+    pub(crate) async fn fail_compaction_for_test(&self, message: String) -> Result<(), String> {
+        let (reply, done) = oneshot::channel();
+        self.method_tx
+            .send(ControllerMessage::CompactionFailure { message, reply })
+            .await
+            .map_err(|_| "Controller closed".to_owned())?;
+        done.await
+            .map_err(|_| "Controller result unknown".to_owned())?
+    }
     /// Allocate an ID at this Controller's dequeue/admission boundary and wait
     /// for its correlated disposition. Accepted is not Run/maintenance completion.
     ///
