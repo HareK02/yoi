@@ -78,7 +78,7 @@ async fn notification_test_worker(
 #[tokio::test]
 async fn internal_parent_commits_child_notification_once_before_model_supply() {
     use crate::internal_worker::{
-        InternalWorkerSessionStatus, InternalWorkerVisibility, prepare_internal_worker_session,
+        InternalWorkerVisibility, WorkerStatus, prepare_internal_worker_session,
     };
     use session_store::{LogEntry, SystemItem};
 
@@ -159,7 +159,7 @@ async fn internal_parent_commits_child_notification_once_before_model_supply() {
         .await
         .unwrap();
     let mut replayed = None;
-    if notified == InternalWorkerSessionStatus::Idle {
+    if notified == WorkerStatus::Idle {
         deliver(notification).unwrap();
         parent.send("continue after receipt replay").await.unwrap();
         replayed = Some(
@@ -171,10 +171,10 @@ async fn internal_parent_commits_child_notification_once_before_model_supply() {
     let snapshot = parent.protocol_snapshot();
     parent.stop().await.unwrap();
 
-    assert_eq!(initial, InternalWorkerSessionStatus::Idle);
-    assert_eq!(child_status, InternalWorkerSessionStatus::Idle);
-    assert_eq!(notified, InternalWorkerSessionStatus::Idle, "{snapshot:?}");
-    assert_eq!(replayed, Some(InternalWorkerSessionStatus::Idle));
+    assert_eq!(initial, WorkerStatus::Idle);
+    assert_eq!(child_status, WorkerStatus::Idle);
+    assert_eq!(notified, WorkerStatus::Idle, "{snapshot:?}");
+    assert_eq!(replayed, Some(WorkerStatus::Idle));
     let entries = parent.entries();
     let notifications = entries.iter().filter_map(|entry| match entry {
         LogEntry::AnnotatedSystemItem { entry, .. }
@@ -268,8 +268,8 @@ async fn lifecycle_pending_save_failure_and_lost_acceptance_reply_retry_one_sour
 #[tokio::test(start_paused = true)]
 async fn lifecycle_lost_reply_after_parent_commit_does_not_wake_or_commit_twice() {
     use crate::internal_worker::{
-        InternalWorkerLifecycleEvent, InternalWorkerLifecycleFact, InternalWorkerSessionStatus,
-        InternalWorkerVisibility, prepare_internal_worker_session,
+        InternalWorkerLifecycleEvent, InternalWorkerLifecycleFact, InternalWorkerVisibility,
+        WorkerStatus, prepare_internal_worker_session,
     };
     use crate::spawn::tool::ParentNotificationTarget;
     let client = ScriptedClient::new(vec![finished_response(), finished_response()]);
@@ -326,10 +326,7 @@ async fn lifecycle_lost_reply_after_parent_commit_does_not_wake_or_commit_twice(
         .await
         .unwrap()
         .unwrap();
-    assert_eq!(
-        parent.wait_until_idle().await,
-        InternalWorkerSessionStatus::Idle
-    );
+    assert_eq!(parent.wait_until_idle().await, WorkerStatus::Idle);
     assert_eq!(pending.snapshot().notification_count, 0);
     assert!(buffer.is_empty());
     let method: Method = serde_json::from_value(first.clone()).unwrap();

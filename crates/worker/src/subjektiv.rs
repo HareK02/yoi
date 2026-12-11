@@ -308,7 +308,8 @@ pub(crate) fn record_backend_session(
                 | crate::WorkspaceClientError::AuthorizationFailed(_) => {
                     SessionRegistrationCause::outcome_unknown()
                 }
-                crate::WorkspaceClientError::InvalidPath(_) => {
+                crate::WorkspaceClientError::WorkerInput(_)
+                | crate::WorkspaceClientError::InvalidPath(_) => {
                     SessionRegistrationCause::invalid_response()
                 }
             };

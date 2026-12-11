@@ -563,14 +563,20 @@ async fn queued_host_commands_allocate_only_after_external_dequeue_admission() {
     assert!(poll!(&mut shutdown).is_pending());
     // Even shared state still has the old ID: enqueue did not issue IDs.
     assert_eq!(handle.shared_state.snapshot(), stale_observation);
-    let external = bounded(endpoint.method_rx.recv()).await.unwrap();
+    let external = bounded(endpoint.method_rx.recv())
+        .await
+        .map(|input| input.method)
+        .unwrap();
     assert!(matches!(external, Method::Pause { command } if command.command_id == 50_000));
     for (kind, expected_id) in [
         (WorkerCommandKind::Cancel, 50_001),
         (WorkerCommandKind::Compact, 50_002),
         (WorkerCommandKind::Shutdown, 50_003),
     ] {
-        let method = bounded(endpoint.method_rx.recv()).await.unwrap();
+        let method = bounded(endpoint.method_rx.recv())
+            .await
+            .map(|input| input.method)
+            .unwrap();
         assert_eq!(
             commands::command_identity(&method),
             Some((WorkerCommandEnvelope::new(expected_id), kind))
@@ -604,13 +610,17 @@ async fn pending_exact_retry_joins_original_reply_and_completed_retry_has_no_sec
     assert!(poll!(&mut first).is_pending());
     assert!(poll!(&mut retry).is_pending());
     assert!(matches!(
-        bounded(endpoint.method_rx.recv()).await,
+        bounded(endpoint.method_rx.recv())
+            .await
+            .map(|input| input.method),
         Some(Method::Cancel { .. })
     ));
     handle.send(Method::ListWorkers).await.unwrap();
     // The retry is consumed into the existing ledger, not returned to a handler.
     assert!(matches!(
-        bounded(endpoint.method_rx.recv()).await,
+        bounded(endpoint.method_rx.recv())
+            .await
+            .map(|input| input.method),
         Some(Method::ListWorkers)
     ));
     assert!(poll!(&mut retry).is_pending());
@@ -629,7 +639,9 @@ async fn pending_exact_retry_joins_original_reply_and_completed_retry_has_no_sec
     assert!(poll!(&mut replay).is_pending());
     handle.send(Method::ListWorkers).await.unwrap();
     assert!(matches!(
-        bounded(endpoint.method_rx.recv()).await,
+        bounded(endpoint.method_rx.recv())
+            .await
+            .map(|input| input.method),
         Some(Method::ListWorkers)
     ));
     assert_eq!(bounded(replay).await.unwrap(), original);
@@ -750,7 +762,9 @@ async fn response_loss_distinguishes_not_delivered_unissued_and_issued_unknown()
         assert!(poll!(&mut response).is_pending());
         if dequeued {
             assert!(matches!(
-                bounded(endpoint.method_rx.recv()).await,
+                bounded(endpoint.method_rx.recv())
+                    .await
+                    .map(|input| input.method),
                 Some(Method::Cancel { .. })
             ));
         }
@@ -809,7 +823,9 @@ async fn unrelated_broadcast_acknowledgements_cannot_satisfy_direct_command_repl
     }
     assert!(poll!(&mut response).is_pending());
     assert!(matches!(
-        bounded(endpoint.method_rx.recv()).await,
+        bounded(endpoint.method_rx.recv())
+            .await
+            .map(|input| input.method),
         Some(Method::Pause { .. })
     ));
     acknowledge_command(
@@ -839,7 +855,9 @@ async fn shutdown_exact_retry_reaches_handler_and_replays_recorded_admission() {
         tokio::pin!(response);
         assert!(poll!(&mut response).is_pending());
         assert!(matches!(
-            bounded(endpoint.method_rx.recv()).await,
+            bounded(endpoint.method_rx.recv())
+                .await
+                .map(|input| input.method),
             Some(Method::Shutdown { .. })
         ));
         acknowledge_command(
@@ -1030,7 +1048,9 @@ async fn command_id_exhaustion_and_non_command_methods_do_not_dispatch_fresh_eff
         .await
         .unwrap();
     assert!(matches!(
-        bounded(endpoint.method_rx.recv()).await,
+        bounded(endpoint.method_rx.recv())
+            .await
+            .map(|input| input.method),
         Some(Method::Pause { .. })
     ));
     let host = handle.send_host_command(WorkerCommandKind::Cancel);
@@ -1038,7 +1058,9 @@ async fn command_id_exhaustion_and_non_command_methods_do_not_dispatch_fresh_eff
     assert!(poll!(&mut host).is_pending());
     handle.send(Method::ListWorkers).await.unwrap();
     assert!(matches!(
-        bounded(endpoint.method_rx.recv()).await,
+        bounded(endpoint.method_rx.recv())
+            .await
+            .map(|input| input.method),
         Some(Method::ListWorkers)
     ));
     assert_eq!(
@@ -1068,7 +1090,10 @@ async fn bounded_wait_timeout_does_not_reissue_and_original_request_can_still_re
             .is_err()
     );
     assert_eq!(handle.shared_state.snapshot().last_command_id, 0);
-    let method = bounded(endpoint.method_rx.recv()).await.unwrap();
+    let method = bounded(endpoint.method_rx.recv())
+        .await
+        .map(|input| input.method)
+        .unwrap();
     let (envelope, kind) = commands::command_identity(&method).unwrap();
     assert_eq!(envelope.command_id, 1);
     assert!(
@@ -1168,7 +1193,9 @@ async fn command_only_snapshot_mutation_is_published_before_effects_and_retries_
     };
     handle.send(method.clone()).await.unwrap();
     assert!(matches!(
-        bounded(endpoint.method_rx.recv()).await,
+        bounded(endpoint.method_rx.recv())
+            .await
+            .map(|input| input.method),
         Some(Method::Pause { .. })
     ));
     let Event::WorkerState { snapshot: admitted } = events.try_recv().unwrap() else {
@@ -1192,7 +1219,9 @@ async fn command_only_snapshot_mutation_is_published_before_effects_and_retries_
     handle.send(method).await.unwrap();
     handle.send(Method::ListWorkers).await.unwrap();
     assert!(matches!(
-        bounded(endpoint.method_rx.recv()).await,
+        bounded(endpoint.method_rx.recv())
+            .await
+            .map(|input| input.method),
         Some(Method::ListWorkers)
     ));
     assert!(

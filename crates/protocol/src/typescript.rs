@@ -167,6 +167,7 @@ pub fn generated_protocol_types() -> String {
     push_decl::<crate::SubmissionFailureReason>(&cfg, &mut output);
     push_decl::<crate::SubmissionOutcome>(&cfg, &mut output);
     push_decl::<crate::SubmissionOutcomeSummary>(&cfg, &mut output);
+    push_decl::<crate::submission_outcome::WorkerSubmissionAck>(&cfg, &mut output);
     push_decl::<SessionSnapshot>(&cfg, &mut output);
     push_decl::<ReasoningConfig>(&cfg, &mut output);
     push_decl::<ContextTokenSource>(&cfg, &mut output);

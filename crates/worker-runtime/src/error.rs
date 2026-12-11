@@ -206,6 +206,22 @@ pub enum RuntimeError {
 }
 
 impl RuntimeError {
+    /// The original receipt remains evidence even when Input returns Err.
+    /// Do not infer acceptance from prose, outcome, or an unrelated Spawn result.
+    pub fn submission_receipt(&self) -> Option<runtime_api::WorkerSubmissionAck> {
+        let result = self.execution_result()?;
+        if result.operation != crate::execution::WorkerExecutionOperation::Input {
+            return None;
+        }
+        let receipt = result.submission.as_ref()?;
+        Some(runtime_api::WorkerSubmissionAck {
+            submission_request_id: receipt.submission_request_id.clone(),
+            submission_id: receipt.submission_id.clone(),
+            disposition: receipt.disposition,
+            outcome: receipt.outcome,
+        })
+    }
+
     pub fn command_result(&self) -> Option<&protocol::WorkerCommandResult> {
         self.execution_result()
             .and_then(|result| result.command.as_ref())

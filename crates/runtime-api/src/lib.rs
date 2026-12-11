@@ -111,6 +111,8 @@ pub struct RuntimeApiError {
     control: Option<control_failure::RuntimeControlCause>,
     #[serde(skip)]
     command: Option<protocol::WorkerCommandResult>,
+    #[serde(skip)]
+    submission: Option<WorkerSubmissionAck>,
     pub error: RuntimeApiErrorDetail,
     #[serde(skip)]
     status: u16,
@@ -153,6 +155,13 @@ impl RuntimeApiError {
     pub fn command_result(&self) -> Option<&protocol::WorkerCommandResult> {
         self.command.as_ref()
     }
+    pub fn with_submission(mut self, submission: Option<WorkerSubmissionAck>) -> Self {
+        self.submission = submission;
+        self
+    }
+    pub fn submission_receipt(&self) -> Option<&WorkerSubmissionAck> {
+        self.submission.as_ref()
+    }
     pub fn control_cause(&self) -> Option<control_failure::RuntimeControlCause> {
         self.control
     }
@@ -166,6 +175,7 @@ impl RuntimeApiError {
             status,
             control: None,
             command: None,
+            submission: None,
             management: None,
             create_failure: None,
         }
@@ -196,7 +206,11 @@ impl api_macros::HttpError for RuntimeApiError {
             let encoded = if let Some(cause) = self.management {
                 management_failure::management_problem(cause)
             } else if let Some(cause) = self.control {
-                control_failure::control_problem_with_command(cause, self.command.clone())
+                control_failure::control_problem_with_evidence(
+                    cause,
+                    self.command.clone(),
+                    self.submission.clone(),
+                )
             } else {
                 return None;
             };
@@ -1186,15 +1200,7 @@ pub struct WorkerLifecycleResponse {
     pub ack: WorkerLifecycleAck,
 }
 
-#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize, schemars::JsonSchema)]
-#[serde(deny_unknown_fields)]
-pub struct WorkerSubmissionAck {
-    pub submission_request_id: String,
-    pub submission_id: String,
-    pub disposition: protocol::SubmissionDisposition,
-    /// Outcome at observation time, not an immutable completion claim.
-    pub outcome: protocol::SubmissionOutcome,
-}
+pub use protocol::submission_outcome::WorkerSubmissionAck;
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 pub struct WorkerInteractionAck {

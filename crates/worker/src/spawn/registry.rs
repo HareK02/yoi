@@ -1775,8 +1775,7 @@ mod tests {
 
     use super::*;
     use crate::internal_worker::{
-        InternalWorkerSessionStatus, test_internal_worker_session,
-        test_internal_worker_session_with_greeting,
+        WorkerStatus, test_internal_worker_session, test_internal_worker_session_with_greeting,
     };
 
     struct LegacyRestoreFixture {
@@ -2172,9 +2171,7 @@ mod tests {
         assert_eq!(selected.error.as_deref(), Some("retained observation"));
 
         // A newer child source is deliberately not eligible until forwarded.
-        grandchild
-            .session
-            .force_status(InternalWorkerSessionStatus::Running);
+        grandchild.session.force_status(WorkerStatus::Running);
         assert!(select_snapshot(&grandchild_id).unwrap().state.is_none());
         registry
             .internal_records
@@ -2406,9 +2403,7 @@ mod tests {
             );
         });
         started_rx.recv().unwrap();
-        record
-            .session
-            .force_status(InternalWorkerSessionStatus::Running);
+        record.session.force_status(WorkerStatus::Running);
         assert!(matches!(
             parent_rx.try_recv(),
             Err(broadcast::error::TryRecvError::Empty)
@@ -2561,9 +2556,7 @@ mod tests {
                 history: vec![entry],
                 extensions: Vec::new(),
             });
-        record
-            .session
-            .force_status(InternalWorkerSessionStatus::Idle);
+        record.session.force_status(WorkerStatus::Idle);
         child_tx
             .send(Event::WorkerState {
                 snapshot: protocol::WorkerStatus::Idle.into(),
@@ -2607,9 +2600,7 @@ mod tests {
             .lock()
             .unwrap()
             .push(record.clone());
-        record
-            .session
-            .force_status(InternalWorkerSessionStatus::Running);
+        record.session.force_status(WorkerStatus::Running);
         child_tx
             .send(Event::WorkerState {
                 snapshot: protocol::WorkerStatus::Running.into(),
@@ -2925,9 +2916,7 @@ mod tests {
         let registry = registry();
         for name in ["first", "second"] {
             let (record, _events) = record(name, InternalWorkerVisibility::ParentClient).await;
-            record
-                .session
-                .force_status(InternalWorkerSessionStatus::Running);
+            record.session.force_status(WorkerStatus::Running);
             install_record(&registry, record);
         }
 
@@ -3061,9 +3050,7 @@ mod tests {
     async fn running_worker_is_stopped_before_removal() {
         let registry = registry();
         let (record, _events) = record("running", InternalWorkerVisibility::ParentClient).await;
-        record
-            .session
-            .force_status(InternalWorkerSessionStatus::Running);
+        record.session.force_status(WorkerStatus::Running);
         install_record(&registry, record);
 
         let summary = registry.remove_internal("running").await.unwrap().unwrap();

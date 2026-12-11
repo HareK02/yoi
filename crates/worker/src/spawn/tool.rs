@@ -20,6 +20,7 @@ use manifest::{
     ToolOutputLimitsPartial, WorkerManifest, WorkerManifestConfig, WorkerMetaConfig,
 };
 use serde::{Deserialize, Serialize};
+use session_store::WorkerMetadataStore;
 use tokio::sync::mpsc;
 use workdir::{
     WorkdirToolBrokerRouter, WorkdirToolScope, WorkdirToolScopePermission, WorkdirToolScopeRule,
@@ -28,7 +29,7 @@ use workdir::{
 use crate::PromptCatalogSource;
 use crate::controller::register_worker_tools;
 use crate::feature::builtin::drive::delegation::restrict_internal_child_drive;
-use crate::internal_worker::InternalWorkerSessionStatus;
+use crate::internal_worker::WorkerStatus;
 use crate::internal_worker::{
     EphemeralSessionStore, InternalSessionRecovery, InternalWorkerVisibility,
     prepare_internal_worker_session_with_recovery,
@@ -552,7 +553,22 @@ impl SubWorkerSpawnTool {
                 Fact::Stopped { .. } => None,
                 fact => Some(fact),
             });
-            if state.last_run_interrupted {
+            let engine_failure = entries
+                .iter()
+                .rev()
+                .find_map(|entry| match entry {
+                    session_store::LogEntry::RunErrored { failure, .. } => {
+                        Some(*failure == Some(protocol::RunFailureKind::Engine))
+                    }
+                    session_store::LogEntry::RunCompleted { .. }
+                    | session_store::LogEntry::RunCancelled { .. }
+                    | session_store::LogEntry::Invoke { .. } => Some(false),
+                    _ => None,
+                })
+                .unwrap_or(false);
+            if engine_failure && matches!(last_fact, Some(Fact::RunFailed | Fact::RunInterrupted)) {
+                InternalSessionRecovery::Idle
+            } else if state.last_run_interrupted {
                 InternalSessionRecovery::Interrupted
             } else {
                 match last_fact {
@@ -684,10 +700,10 @@ impl SubWorkerSpawnTool {
             InternalWorkerVisibility::ParentClient,
             Some(child_registry.clone()),
             Some(Arc::new(move |event| {
-                if !matches!(
-                    event.fact,
-                    crate::internal_worker::InternalWorkerLifecycleFact::RunFinished
-                        | crate::internal_worker::InternalWorkerLifecycleFact::Stopped { .. }
+                if matches!(event.fact,
+                    crate::internal_worker::InternalWorkerLifecycleFact::Stopped { reason: "run_terminal" }
+                        | crate::internal_worker::InternalWorkerLifecycleFact::ExecutionUnknown
+                        | crate::internal_worker::InternalWorkerLifecycleFact::StopUnconfirmed
                 ) {
                     if let Some(registry) = registry.upgrade() {
                         let lifecycle_child_name = lifecycle_child_name.clone();
@@ -720,11 +736,7 @@ impl SubWorkerSpawnTool {
         let session = session_result.map_err(|error| {
             ToolError::ExecutionFailed(format!("prepare Internal Worker session: {error}"))
         })?;
-        let workdir_scope = if restore
-            && matches!(
-                session.status(),
-                InternalWorkerSessionStatus::Failed | InternalWorkerSessionStatus::Stopped
-            ) {
+        let workdir_scope = if restore && matches!(session.status(), WorkerStatus::Stopped) {
             workdir_scope.close().await.map_err(|error| {
                 ToolError::ExecutionFailed(format!(
                     "close non-runnable restored child scope: {error}"
@@ -957,12 +969,39 @@ impl SubWorkerSpawnTool {
                 "saved SubWorker attachment identity no longer matches the parent".into(),
             ));
         }
-        if saved.input.review.is_some() {
-            return Err(ToolError::ExecutionFailed("saved Reviewer child requires a current independent review capability; not reissued from saved authority".into()));
-        }
         let store = persistence
             .child_store(row.id, false)
             .map_err(|error| ToolError::ExecutionFailed(format!("open retained child: {error}")))?;
+        let reviewer = if let Some(review) = &saved.input.review {
+            let binding = row.review_binding.clone().ok_or_else(|| ToolError::ExecutionFailed("saved Reviewer original request binding is unavailable; no capability is reissued".into()))?;
+            let metadata = store
+                .read_by_name(&row.name)
+                .map_err(|_| {
+                    ToolError::ExecutionFailed("saved Reviewer metadata is unavailable".into())
+                })?
+                .and_then(|metadata| metadata.active)
+                .ok_or_else(|| {
+                    ToolError::ExecutionFailed("saved Reviewer Session is unavailable".into())
+                })?;
+            let context = ReviewerContext {
+                ticket_id: review.ticket_id.clone(),
+                merge_request_id: review.merge_request_id.clone(),
+            };
+            let session_id = metadata.session_id.to_string();
+            binding
+                .check_continuation(self.workspace_context.client(), &context, &session_id)
+                .map_err(|error| ToolError::ExecutionFailed(error.to_string()))?;
+            let client = ReviewerChildWorkspaceClient::restore(
+                self.workspace_context.client_handle(),
+                binding.clone(),
+                &context,
+                &session_id,
+            )
+            .map_err(|error| ToolError::ExecutionFailed(error.to_string()))?;
+            Some((binding, context, Arc::new(client)))
+        } else {
+            None
+        };
         let reservation = self
             .registry
             .reserve_internal_name(row.name.clone())
@@ -979,7 +1018,15 @@ impl SubWorkerSpawnTool {
         })?);
         let mut fallback = self.spawner_manifest.clone();
         fallback.worker.name = row.name.clone();
-        let context = restrict_internal_child_drive(self.workspace_context.clone());
+        let context = if let Some((_, _, client)) = &reviewer {
+            crate::worker::WorkerWorkspaceContext::with_client(
+                self.workspace_context.workspace_id().cloned(),
+                client.clone(),
+            )
+        } else {
+            self.workspace_context.clone()
+        };
+        let context = restrict_internal_child_drive(context);
         let record = match self
             .build_child_record(
                 row.name.clone(),
@@ -1002,6 +1049,13 @@ impl SubWorkerSpawnTool {
                 return Err(error);
             }
         };
+        if let Some((binding, context, _)) = reviewer {
+            record.session.bind_reviewer_continuation(
+                binding,
+                self.workspace_context.client_handle(),
+                context,
+            );
+        }
         if let Err(error) = persistence.mark_registered(row.id) {
             let _ = record.session.stop().await;
             let _ = lease.close().await;
@@ -1215,6 +1269,7 @@ impl Tool for SubWorkerSpawnTool {
                 ),
             )
         });
+        let mut reviewer_client = None;
         let child_workspace_context =
             if let Some((ticket_id, merge_request_id, capability_token)) = &reviewer_capability {
                 let workspace_id =
@@ -1232,15 +1287,15 @@ impl Tool for SubWorkerSpawnTool {
                         "reviewer handoff requires Workspace API authority".to_string(),
                     ));
                 }
-                let child_client: Arc<dyn crate::worker::WorkspaceClient> =
-                    Arc::new(ReviewerChildWorkspaceClient::new(
-                        parent_client.clone(),
-                        ReviewerContext {
-                            ticket_id: ticket_id.clone(),
-                            merge_request_id: merge_request_id.clone(),
-                        },
-                        capability_token.clone(),
-                    ));
+                let child_client = Arc::new(ReviewerChildWorkspaceClient::new(
+                    parent_client.clone(),
+                    ReviewerContext {
+                        ticket_id: ticket_id.clone(),
+                        merge_request_id: merge_request_id.clone(),
+                    },
+                    capability_token.clone(),
+                ));
+                reviewer_client = Some(child_client.clone());
                 crate::worker::WorkerWorkspaceContext::with_client(Some(workspace_id), child_client)
             } else {
                 self.workspace_context.clone()
@@ -1380,6 +1435,32 @@ impl Tool for SubWorkerSpawnTool {
             };
         }
 
+        if let Some(client) = reviewer_client {
+            let receipt = review_receipt
+                .as_ref()
+                .ok_or_else(|| reviewer_launch_unknown("missing exact request receipt", None))?;
+            let binding = client
+                .bind_registered_request(&session.session_id_string(), &receipt.request_event_id)
+                .map_err(|_| reviewer_launch_unknown("original request binding", None))?;
+            if let (Some(persistence), Some(row)) = (&persistence, &durable) {
+                persistence
+                    .bind_review(row.id, binding.clone())
+                    .map_err(|_| reviewer_launch_unknown("private binding persistence", None))?;
+            }
+            let review = input
+                .review
+                .as_ref()
+                .expect("reviewer capability requires review");
+            session.bind_reviewer_continuation(
+                binding,
+                self.workspace_context.client_handle(),
+                ReviewerContext {
+                    ticket_id: review.ticket_id.clone(),
+                    merge_request_id: review.merge_request_id.clone(),
+                },
+            );
+        }
+
         if let (Some(persistence), Some(row)) = (&persistence, &durable) {
             persistence
                 .mark_registered(row.id)
@@ -1413,6 +1494,17 @@ impl Tool for SubWorkerSpawnTool {
             request_event_id,
         ))
     }
+}
+
+// Local binding can fail after accepted registration, including legacy 204
+// without an exact request reference. Do not claim that request/grant is absent.
+fn reviewer_launch_unknown(stage: &'static str, status: Option<u16>) -> ToolError {
+    let status = status
+        .map(|status| format!(" (HTTP {status})"))
+        .unwrap_or_default();
+    ToolError::ExecutionFailed(format!(
+        "Reviewer launch outcome is unknown during {stage}{status}. Child session identity registration was accepted; review request registration was accepted, but its exact reference or private binding is unconfirmed. Reviewer task was not started. Stop and reconcile saved request/review events with ShowMergeRequest before any further launch or submission. Do not automatically retry or reissue the request. Raw response and transport details are withheld."
+    ))
 }
 
 // Only the public API envelope crosses this boundary, as in Ticket tool errors.
@@ -2338,7 +2430,7 @@ thread = true
             tokio::time::timeout(Duration::from_secs(5), record.session.wait_until_idle())
                 .await
                 .expect("supplied model child must finish without a live provider"),
-            crate::internal_worker::InternalWorkerSessionStatus::Idle
+            crate::internal_worker::WorkerStatus::Idle
         );
         assert_eq!(calls.load(Ordering::SeqCst), 1);
         record.session.stop().await.unwrap();
@@ -2493,7 +2585,7 @@ thread = true
         );
         assert_eq!(
             record.session.wait_until_idle().await,
-            crate::internal_worker::InternalWorkerSessionStatus::Idle
+            crate::internal_worker::WorkerStatus::Idle
         );
         let child_output_view = record.child_registry.bash_output();
         let child_bash = tools::BashTool::new(
@@ -2590,7 +2682,7 @@ thread = true
             .unwrap();
         assert_eq!(
             record.session.wait_until_idle().await,
-            crate::internal_worker::InternalWorkerSessionStatus::Idle
+            crate::internal_worker::WorkerStatus::Idle
         );
         assert_eq!(calls.load(Ordering::SeqCst), 2);
         let latest_capture =
@@ -2602,26 +2694,28 @@ thread = true
             .unwrap();
         assert!(latest_capture.session.entries.len() > first_capture.session.entries.len());
 
+        let parent_scope_before_failure = spawner_scope.snapshot().is_writable(&workspace_root);
         fail_requests.store(true, Ordering::SeqCst);
         record
             .session
-            .send("trigger terminal failure".to_string())
+            .send("trigger model failure".to_string())
             .await
             .unwrap();
-        assert_eq!(
-            record.session.wait_until_idle().await,
-            InternalWorkerSessionStatus::Stopped
-        );
+        assert_eq!(record.session.wait_until_idle().await, WorkerStatus::Idle);
         assert_eq!(calls.load(Ordering::SeqCst), 3);
         assert!(
-            spawner_scope.snapshot().is_writable(&workspace_root),
-            "Stopped terminal child must release its delegated Workdir session"
+            record
+                .session
+                .entries()
+                .iter()
+                .any(|entry| matches!(entry, session_store::LogEntry::RunErrored { .. }))
         );
         assert!(
-            !record.workdir_tool_scope.is_active(),
-            "stopped child must revoke cloned scoped sessions"
+            spawner_scope.snapshot().is_writable(&workspace_root) == parent_scope_before_failure,
+            "model failure alone does not change the parent scope"
         );
-        assert!(child_output_view.metadata(&output_id).is_none());
+        assert!(record.workdir_tool_scope.is_active());
+        assert!(child_output_view.metadata(&output_id).is_some());
         assert!(registry.bash_output().metadata(&output_id).is_some());
         assert!(registry.get_internal("reviewer-child").is_some());
 
@@ -2675,7 +2769,20 @@ thread = true
         ) -> Result<WorkspaceResponse, WorkspaceClientError> {
             let registration = request.path.ends_with("/review-capabilities");
             let child_registration = request.path.ends_with("/reviewer-child-sessions");
+            let observation = request.method == crate::worker::WorkspaceRequestMethod::Get
+                && request.path.ends_with("/merge-requests/MR1?view=summary");
             self.requests.lock().unwrap().push(request);
+            if observation {
+                let request = self
+                    .review_registration_response
+                    .and_then(Result::ok)
+                    .and_then(|(_, body)| serde_json::from_str::<serde_json::Value>(body).ok())
+                    .and_then(|value| value["request_event_id"].as_str().map(str::to_owned));
+                return Ok(WorkspaceResponse { content_type: None, status: 200, body: serde_json::json!({"workspace_id":"workspace-test", "merge_request_id":"MR1", "source":server_api::MergeRequestRefResponse {
+                        status: "known".into(), resolved_ref: Some("fixture-source".into()),
+                        observed_at: "2026-12-11T00:00:00Z".into(), diagnostic: None
+                    }, "review_attempt":{"request_event_id":request, "subject_ref":"fixture-source", "verdict":{"state":"not_saved"}, "grant":"issued", "snapshot":"current", "next_action":"correct_input_or_continue_review"}}).to_string() });
+            }
             let (status, body) = if registration {
                 self.review_registration_response
                     .unwrap_or(Ok((204, "")))
@@ -2800,7 +2907,7 @@ thread = true
                 Ok((200, r#"{"request_event_id":"public-request"}"#)),
                 Ok(Some("public-request")),
             ),
-            (Ok((204, "private-response-sentinel")), Ok(None)),
+            (Ok((204, "private-response-sentinel")), Err(())),
             (Ok((200, "private-response-sentinel")), Err(())),
             (
                 Ok((
@@ -2932,7 +3039,7 @@ thread = true
                         )
                         .await
                         .unwrap(),
-                        InternalWorkerSessionStatus::Idle
+                        WorkerStatus::Idle
                     );
                     let requests = captured.lock().unwrap();
                     assert_eq!(requests.len(), 1);
@@ -3010,7 +3117,13 @@ thread = true
             let spawner_scope = SharedScope::new(Scope::from_config(&manifest.scope).unwrap());
             let registry =
                 SpawnedWorkerRegistry::new_internal("parent".into(), spawner_scope.clone());
-            let parent_client = Arc::new(DriveAllowingParentClient::default());
+            let parent_client = Arc::new(DriveAllowingParentClient {
+                review_registration_response: Some(Ok((
+                    200,
+                    r#"{"request_event_id":"drive-review"}"#,
+                ))),
+                ..Default::default()
+            });
             let drive_request = WorkspaceRequest::get("/api/w/workspace-test/drive/root");
             assert!(
                 parent_client
@@ -3068,10 +3181,7 @@ thread = true
             .await
             .unwrap_or_else(|error| panic!("profile={profile}: {error:?}"));
             let record = registry.get_internal("child").unwrap();
-            assert_eq!(
-                record.session.wait_until_idle().await,
-                InternalWorkerSessionStatus::Idle
-            );
+            assert_eq!(record.session.wait_until_idle().await, WorkerStatus::Idle);
             assert_eq!(calls.load(Ordering::SeqCst), 1);
             assert!(
                 manifest.feature.drive.enabled,
@@ -3223,7 +3333,7 @@ thread = true
             .expect("remote Internal Worker registry record");
         assert_eq!(
             record.session.wait_until_idle().await,
-            crate::internal_worker::InternalWorkerSessionStatus::Idle
+            crate::internal_worker::WorkerStatus::Idle
         );
         assert!(record.installed_tools.iter().any(|tool| tool == "Write"));
         assert!(!record.installed_tools.iter().any(|tool| tool == "Bash"));

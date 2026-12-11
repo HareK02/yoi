@@ -122,7 +122,7 @@ async fn live_terminal_read_failure_is_unavailable_until_safe_owner_reopen() {
             parent.tool.restore_children().await.unwrap();
             let record = parent.registry.get_internal("child").unwrap();
             assert_eq!(record.session.session_id_string(), old.session_id);
-            assert_eq!(record.session.status(), InternalWorkerSessionStatus::Failed);
+            assert_eq!(record.session.status(), WorkerStatus::Stopped);
             assert!(record.workdir_tool_scope.session_router().is_empty());
             assert!(
                 record
@@ -192,10 +192,7 @@ async fn spawn_healthy(parent: &ParentGeneration) -> (uuid::Uuid, String) {
         .await
         .unwrap();
     let record = parent.registry.get_internal("healthy").unwrap();
-    assert_eq!(
-        record.session.wait_until_idle().await,
-        InternalWorkerSessionStatus::Idle
-    );
+    assert_eq!(record.session.wait_until_idle().await, WorkerStatus::Idle);
     let id = parent.persistence.get("healthy").unwrap().unwrap().id;
     (id, record.session.session_id_string())
 }
@@ -385,7 +382,7 @@ async fn unreadable_known_child_is_reported_without_session_or_authority_and_hea
                 let record = parent.registry.get_internal("healthy").unwrap();
                 assert_eq!(record.durable_id, Some(healthy.0));
                 assert_eq!(record.session.session_id_string(), healthy.1);
-                assert_eq!(record.session.status(), InternalWorkerSessionStatus::Idle);
+                assert_eq!(record.session.status(), WorkerStatus::Idle);
                 let tools = observation_tools(&parent);
                 observation_call(
                     &tools,
@@ -398,10 +395,7 @@ async fn unreadable_known_child_is_reported_without_session_or_authority_and_hea
                 .await
                 .unwrap();
                 drop(tools);
-                assert_eq!(
-                    record.session.wait_until_idle().await,
-                    InternalWorkerSessionStatus::Idle
-                );
+                assert_eq!(record.session.wait_until_idle().await, WorkerStatus::Idle);
                 drop(record);
                 assert_eq!(
                     fixture.calls(),

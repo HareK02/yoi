@@ -70,6 +70,21 @@ Deno.test('generated subscription validator accepts a current exact frame', () =
   assert(result.value.frame === 'response', 'expected response frame');
 });
 
+Deno.test('Browser lane rejects Runtime-only direct replies and snapshot refreshes', () => {
+  for (const message of [
+    { result: 'worker_protocol_method_result', payload: {
+      request_id: 'request-1', subscription_id: 'subscription-1', events: [],
+    } },
+    { result: 'snapshot_refreshed', payload: {
+      request_id: 'request-1', subscription_id: 'subscription-1',
+      snapshot: { topic: 'workers', data: { workers: [] } },
+    } },
+  ]) {
+    assert(!decode({ protocol_version: 2, frame: 'response', message }).ok,
+      'Runtime-only response was promoted into Browser input');
+  }
+});
+
 Deno.test('pending submission previews accept new and legacy runtime payloads', () => {
   for (const preview of [undefined, '日本語 <b>literal</b>', null]) {
     const result = decode(subscribedFrame({

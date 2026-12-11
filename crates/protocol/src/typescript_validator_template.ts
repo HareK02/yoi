@@ -244,6 +244,8 @@ function validateInboundFrameSemantics(frame: SubscriptionFrame): boolean {
     if (message.result === 'unsubscribed') {
       return validateIdentifier(message.payload.subscription_id, MAX_CORRELATION_ID_BYTES);
     }
+    // Runtime-only direct replies and snapshot refreshes must not enter the Browser lane.
+    if (message.result !== 'subscription_rejected') return false;
     return (
       (message.payload.subscription_id == null ||
         validateIdentifier(message.payload.subscription_id, MAX_CORRELATION_ID_BYTES)) &&

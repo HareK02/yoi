@@ -2814,6 +2814,7 @@ impl IntoResponse for RuntimeHttpWorkdirError {
 
 #[derive(Debug)]
 struct RuntimeHttpRestError {
+    submission: Option<runtime_api::WorkerSubmissionAck>,
     command: Option<protocol::WorkerCommandResult>,
     management: Option<workdir::management_failure::WorkdirManagementFailure>,
     control: Option<protocol::control_failure::RuntimeControlCause>,
@@ -2835,6 +2836,7 @@ impl RuntimeHttpRestError {
             management: None,
             create_failure: None,
             command: None,
+            submission: None,
         }
     }
 
@@ -2842,6 +2844,7 @@ impl RuntimeHttpRestError {
         // Working-directory refusal/cleanup classification is owned by that domain.
         // Do not replace its existing 400/403/409/503 boundary with a generic control 502.
         let command = error.command_result().cloned();
+        let submission = error.submission_receipt();
         let control = if matches!(&error, RuntimeError::WorkingDirectory(_)) {
             None
         } else {
@@ -2875,6 +2878,7 @@ impl RuntimeHttpRestError {
             management: None,
             create_failure,
             command,
+            submission,
         }
     }
 
@@ -2909,6 +2913,7 @@ impl RuntimeHttpRestError {
         );
         response.control = Some(cause);
         response.command = error.command_result().cloned();
+        response.submission = error.submission_receipt();
         response
     }
 
@@ -2963,7 +2968,8 @@ impl IntoResponse for RuntimeHttpRestError {
                     cause.explanation(),
                 )
                 .with_control(cause)
-                .with_command(self.command);
+                .with_command(self.command)
+                .with_submission(self.submission);
                 return runtime_api::server_support::http_error_response(self.status, error);
             }
         }

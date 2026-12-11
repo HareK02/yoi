@@ -77,12 +77,21 @@ pub fn control_problem_with_command(
     cause: RuntimeControlCause,
     command: Option<protocol::WorkerCommandResult>,
 ) -> Result<api_macros::HttpErrorResponse, error_contract::ContractError> {
-    let Some(command) = command else {
+    control_problem_with_evidence(cause, command, None)
+}
+
+pub fn control_problem_with_evidence(
+    cause: RuntimeControlCause,
+    command: Option<protocol::WorkerCommandResult>,
+    submission: Option<super::WorkerSubmissionAck>,
+) -> Result<api_macros::HttpErrorResponse, error_contract::ContractError> {
+    if command.is_none() && submission.is_none() {
         return control_problem(cause);
-    };
+    }
     let facts = FailureFacts::new(RuntimeControlFailure {
         cause,
-        command: Some(command),
+        command,
+        submission,
     })?;
     let projected = project_failure::<Browser, _>(&facts, &())?;
     api_macros::http::problem_response(&projected, &ControlBoundary, "", Budget::new(16384, 16384))
@@ -127,7 +136,8 @@ impl super::RuntimeApiError {
                 return Ok(
                     Self::new(status, details.cause.reason(), details.cause.explanation())
                         .with_control(details.cause)
-                        .with_command(details.command.clone()),
+                        .with_command(details.command.clone())
+                        .with_submission(details.submission.clone()),
                 );
             }
             return match api_macros::http::decode_problem_response::<RuntimeControlCause>(
@@ -162,6 +172,65 @@ impl super::RuntimeApiError {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn input_receipt_http_roundtrip_preserves_acceptance_independently_of_uncertainty() {
+        let receipt = super::super::WorkerSubmissionAck {
+            submission_request_id: " original\n\0request ".into(),
+            submission_id: "original-durable-submission".into(),
+            disposition: protocol::SubmissionDisposition::Started,
+            outcome: protocol::SubmissionOutcome::InputCommitted,
+        };
+        for cause in [
+            RuntimeControlCause::ResultUnavailable,
+            RuntimeControlCause::StateUnavailable,
+            RuntimeControlCause::PersistenceFailed,
+        ] {
+            // None is admission unknown/save failure; Some is known acceptance
+            // with an independently failed observation/bookkeeping operation.
+            for submission in [None, Some(receipt.clone())] {
+                let owner = super::super::RuntimeApiError::new(
+                    500,
+                    "PRIVATE_CODE",
+                    "PRIVATE_PROVIDER_DIAGNOSTIC",
+                )
+                .with_control(cause)
+                .with_submission(submission.clone());
+                let response = api_macros::HttpError::custom_response(&owner).unwrap();
+                assert!(
+                    !std::str::from_utf8(&response.body)
+                        .unwrap()
+                        .contains("PRIVATE_")
+                );
+                let received = super::super::RuntimeApiError::decode_control_error(
+                    response.status,
+                    response.content_type,
+                    &response.body,
+                )
+                .unwrap();
+                assert_eq!(received.control_cause(), Some(cause));
+                assert_eq!(received.submission_receipt(), submission.as_ref());
+                let response = api_macros::HttpError::custom_response(&received).unwrap();
+                let received = super::super::RuntimeApiError::decode_control_error(
+                    response.status,
+                    response.content_type,
+                    &response.body,
+                )
+                .unwrap();
+                assert_eq!(received.submission_receipt(), submission.as_ref());
+            }
+        }
+        let mut oversized = receipt;
+        oversized.submission_id = "x".repeat(513);
+        assert!(
+            control_problem_with_evidence(
+                RuntimeControlCause::ResultUnavailable,
+                None,
+                Some(oversized)
+            )
+            .is_err()
+        );
+    }
+
     #[test]
     fn all_control_problems_roundtrip_with_transport_metadata_and_reject_mismatched_status() {
         for cause in RuntimeControlCause::ALL {

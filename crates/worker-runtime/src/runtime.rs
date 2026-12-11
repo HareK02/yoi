@@ -3876,9 +3876,23 @@ impl Runtime {
             // Live busy state is checked atomically by the controller, not here.
             if worker.status() == WorkerStatus::Stopped || worker.has_pending_lifecycle_operation()
             {
-                return Err(RuntimeError::InvalidRequest(
-                    "WorkerSendInput requires an Idle Worker and never queues input. Use WorkerNotify for information about work already in progress.".to_string(),
-                ));
+                let cause = if worker.status() == WorkerStatus::Stopped {
+                    protocol::control_failure::RuntimeControlCause::ExecutionUnavailable
+                } else {
+                    protocol::control_failure::RuntimeControlCause::CommandInvalidState
+                };
+                let result = WorkerExecutionResult::rejected(
+                    WorkerExecutionOperation::Input,
+                    "WorkerSendInput was not dispatched: no settled live Controller",
+                )
+                .with_control_cause(cause);
+                return Err(RuntimeError::WorkerExecutionRejected {
+                    worker_id: worker_ref.worker_id,
+                    operation: result.operation,
+                    outcome: result.outcome,
+                    message: result.message_or_default(),
+                    result,
+                });
             }
         }
         self.ensure_worker_operation_settled(worker_ref)?;
@@ -3912,6 +3926,10 @@ impl Runtime {
             dispatch_result.require_command_acknowledgement(protocol::WorkerCommandKind::Compact);
         }
         if let Some(expected) = expected_submission_id.as_ref()
+            && !matches!(
+                dispatch_result.control_cause,
+                Some(protocol::control_failure::RuntimeControlCause::PersistenceFailed)
+            )
             && matches!(
                 dispatch_result.outcome,
                 crate::execution::WorkerExecutionOutcome::Accepted
