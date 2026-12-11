@@ -6883,7 +6883,10 @@ status: 200,
             "/api/w/workspace/merge-requests/MR-1?view=detail&after=7&limit=25"
         );
 
-        let review_observation = crate::worker::WorkspaceResponse { content_type: None, status: 200, body: json!({"workspace_id":"workspace", "merge_request_id":"MR-1", "source":{"status":"known", "resolved_ref":"source-1"}, "review_attempt":{"request_event_id":"request-1", "subject_ref":"source-1", "verdict":{"state":"not_saved"}, "grant":"issued", "snapshot":"current", "next_action":"correct_input_or_continue_review"}}).to_string() };
+        let review_observation = crate::worker::WorkspaceResponse { content_type: None, status: 200, body: json!({"workspace_id":"workspace", "merge_request_id":"MR-1", "source":server_api::MergeRequestRefResponse {
+                        status: "known".into(), resolved_ref: Some("source-1".into()),
+                        observed_at: "2026-12-11T00:00:00Z".into(), diagnostic: None
+                    }, "review_attempt":{"request_event_id":"request-1", "subject_ref":"source-1", "verdict":{"state":"not_saved"}, "grant":"issued", "snapshot":"current", "next_action":"correct_input_or_continue_review"}}).to_string() };
         let reviewer_inner = Arc::new(ScriptedWorkspaceClient::new([
             review_observation.clone(), review_observation,
             crate::worker::WorkspaceResponse {

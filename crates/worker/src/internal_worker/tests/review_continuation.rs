@@ -59,7 +59,7 @@ impl Change {
                 observation["review_attempt"]["next_action"] = json!("do_not_resubmit");
             }
             // Keep the original attempt intact: independently observe a moved source.
-            Self::Source => observation["source"]["resolved_ref"] = json!("moved-source"),
+            Self::Source => observation["source"]["ref"] = json!("moved-source"),
             Self::Revoked => observation["review_attempt"]["grant"] = json!("revoked"),
             Self::Consumed => observation["review_attempt"]["grant"] = json!("consumed"),
             Self::Request => {
@@ -98,7 +98,10 @@ impl ReviewApi {
         Self {
             observation: Mutex::new(json!({
                 "workspace_id":"ws", "merge_request_id":"MR1",
-                "source":{"status":"known", "resolved_ref":SOURCE},
+                "source":server_api::MergeRequestRefResponse {
+                        status: "known".into(), resolved_ref: Some(SOURCE.into()),
+                        observed_at: "2026-12-11T00:00:00Z".into(), diagnostic: None
+                    },
                 "review_attempt":{
                     "request_event_id":REQUEST, "subject_ref":SOURCE,
                     "verdict":{"state":"not_saved"}, "grant":"issued",

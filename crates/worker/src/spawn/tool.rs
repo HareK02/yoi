@@ -2681,7 +2681,10 @@ thread = true
                     .and_then(Result::ok)
                     .and_then(|(_, body)| serde_json::from_str::<serde_json::Value>(body).ok())
                     .and_then(|value| value["request_event_id"].as_str().map(str::to_owned));
-                return Ok(WorkspaceResponse { content_type: None, status: 200, body: serde_json::json!({"workspace_id":"workspace-test", "merge_request_id":"MR1", "source":{"status":"known", "resolved_ref":"fixture-source"}, "review_attempt":{"request_event_id":request, "subject_ref":"fixture-source", "verdict":{"state":"not_saved"}, "grant":"issued", "snapshot":"current", "next_action":"correct_input_or_continue_review"}}).to_string() });
+                return Ok(WorkspaceResponse { content_type: None, status: 200, body: serde_json::json!({"workspace_id":"workspace-test", "merge_request_id":"MR1", "source":server_api::MergeRequestRefResponse {
+                        status: "known".into(), resolved_ref: Some("fixture-source".into()),
+                        observed_at: "2026-12-11T00:00:00Z".into(), diagnostic: None
+                    }, "review_attempt":{"request_event_id":request, "subject_ref":"fixture-source", "verdict":{"state":"not_saved"}, "grant":"issued", "snapshot":"current", "next_action":"correct_input_or_continue_review"}}).to_string() });
             }
             let (status, body) = if registration {
                 self.review_registration_response

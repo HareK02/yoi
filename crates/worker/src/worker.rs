@@ -2184,7 +2184,10 @@ mod reviewer_client_tests {
                 body: if review_observation {
                     serde_json::json!({
                         "workspace_id":"ws", "merge_request_id":"MR1",
-                        "source":{"status":"known", "resolved_ref":"source-1"},
+                        "source":server_api::MergeRequestRefResponse {
+                        status: "known".into(), resolved_ref: Some("source-1".into()),
+                        observed_at: "2026-12-11T00:00:00Z".into(), diagnostic: None
+                    },
                         "review_attempt":{
                             "request_event_id":"request-1", "subject_ref":"source-1",
                             "verdict":{"state":"not_saved"}, "grant":"issued",

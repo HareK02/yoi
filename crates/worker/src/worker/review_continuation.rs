@@ -12,8 +12,8 @@ use super::{
     WorkspaceRequest, encode_workspace_path_segment,
 };
 use server_api::{
-    ReviewAttemptStatus, ReviewGrantState, ReviewNextAction, ReviewSnapshotState,
-    ReviewVerdictState,
+    MergeRequestRefResponse, ReviewAttemptStatus, ReviewGrantState, ReviewNextAction,
+    ReviewSnapshotState, ReviewVerdictState,
 };
 use std::{fmt, sync::Arc, time::Duration};
 
@@ -86,19 +86,13 @@ impl ReviewerContinuationRefusal {
 }
 
 // Only the existing ShowMR projection is needed. Unknown top-level fields are
-// deliberately ignored; the attempt itself is the strict, shared API DTO.
+// deliberately ignored; source and attempt use their shared wire DTOs.
 #[derive(serde::Deserialize)]
 struct ReviewObservation {
     workspace_id: String,
     merge_request_id: String,
-    source: SourceObservation,
+    source: MergeRequestRefResponse,
     review_attempt: Option<ReviewAttemptStatus>,
-}
-
-#[derive(serde::Deserialize)]
-struct SourceObservation {
-    status: String,
-    resolved_ref: Option<String>,
 }
 
 impl ReviewerContinuationBinding {
@@ -313,7 +307,7 @@ mod tests {
             Self {
                 observation: Mutex::new(json!({
                     "workspace_id":"ws", "merge_request_id":"MR1",
-                    "source":{"status":"known", "resolved_ref":"source-1"},
+                    "source":source_observation("known", Some("source-1")),
                     "review_attempt":{
                         "request_event_id":"request-1", "subject_ref":"source-1",
                         "verdict":{"state":"not_saved"}, "grant":"issued",
@@ -413,6 +407,16 @@ mod tests {
         }
     }
 
+    fn source_observation(status: &str, resolved_ref: Option<&str>) -> Value {
+        serde_json::to_value(MergeRequestRefResponse {
+            status: status.into(),
+            resolved_ref: resolved_ref.map(str::to_owned),
+            observed_at: "2026-12-11T00:00:00Z".into(),
+            diagnostic: None,
+        })
+        .unwrap()
+    }
+
     fn context() -> ReviewerContext {
         ReviewerContext {
             ticket_id: "T1".into(),
@@ -457,7 +461,7 @@ mod tests {
     }
 
     #[test]
-    fn private_roundtrip_restores_same_session_and_original_capability() {
+    fn production_source_wire_binds_and_restores_same_session_and_original_capability() {
         let (inner, client, binding) = fixture();
         assert!(!format!("{client:?} {binding:?}").contains(SECRET));
         // Private saved config MUST retain the credential; this is not model output.
@@ -587,15 +591,15 @@ mod tests {
     fn current_attempt_still_requires_known_unchanged_source() {
         for (source, expected) in [
             (
-                json!({"status":"known", "resolved_ref":"moved"}),
+                source_observation("known", Some("moved")),
                 ReviewerContinuationRefusal::SourceChanged,
             ),
             (
-                json!({"status":"unknown", "resolved_ref":"source-1"}),
+                source_observation("unknown", Some("source-1")),
                 ReviewerContinuationRefusal::Unknown,
             ),
             (
-                json!({"status":"known", "resolved_ref":null}),
+                source_observation("known", None),
                 ReviewerContinuationRefusal::Unknown,
             ),
         ] {
@@ -611,9 +615,28 @@ mod tests {
     }
 
     #[test]
+    fn malformed_source_wire_refuses_binding_and_never_dispatches_verdict() {
+        for source in [
+            json!({"status":"known", "resolved_ref":"source-1", "observed_at":"now"}),
+            json!({"status":"known", "observed_at":"now"}),
+        ] {
+            let inner = Arc::new(Client::new());
+            inner.observation.lock().unwrap()["source"] = source;
+            let client = ReviewerChildWorkspaceClient::new(inner.clone(), context(), SECRET.into());
+            assert!(matches!(
+                client.bind_registered_request("session-1", "request-1"),
+                Err(ReviewerContinuationRefusal::Unknown)
+            ));
+            assert!(client.execute(review("approve")).is_err());
+            assert_eq!(inner.posts(), 0);
+        }
+    }
+
+    #[test]
     fn target_or_coder_movement_does_not_change_original_review_binding() {
         let (inner, client, binding) = fixture();
-        inner.observation.lock().unwrap()["target"] = json!({"resolved_ref":"moved-target"});
+        inner.observation.lock().unwrap()["target"] =
+            source_observation("known", Some("moved-target"));
         inner.observation.lock().unwrap()["worker_assignment"] =
             json!({"operation_id":"new-coder"});
         binding

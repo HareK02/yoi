@@ -12510,6 +12510,17 @@
                     "type": "null"
                   }
                 ]
+              },
+              "submission": {
+                "anyOf": [
+                  {
+                    "$ref": "#/components/schemas/WorkerSubmissionAck"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "description": "Known acceptance is not erased by an uncertain delivery/operation result."
               }
             },
             "required": [
@@ -24783,6 +24794,7 @@
       },
       "WorkerSubmissionAck": {
         "additionalProperties": false,
+        "description": "Durable admission/input evidence, independent of delivery acknowledgement,\nmodel execution, and settlement of the operation which carried this receipt.\nShared by Runtime success DTOs and typed control-error transport.",
         "properties": {
           "disposition": {
             "$ref": "#/components/schemas/SubmissionDisposition"
@@ -27363,7 +27375,7 @@
   "info": {
     "title": "Yoi Server API",
     "version": "0.1.0",
-    "x-yoi-source-digest": "sha256:1aa7827b1886c0c292a8952c97aef0e5b39c4f64871bc7c5beb43cd494a12b6c"
+    "x-yoi-source-digest": "sha256:cac22acea87a58ee19cae4bf3230cc4ac2c7614114a83fb09e07c5088f5dc953"
   },
   "openapi": "3.1.0",
   "paths": {

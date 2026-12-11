@@ -5452,21 +5452,7 @@ impl WorkspaceWorkerRuntime for EmbeddedWorkerRuntime {
                     .map(|submission| submission.submission_request_id),
                 diagnostics: Vec::new(),
             },
-            Err(error) => {
-                let disposition = match &error {
-                    EmbeddedRuntimeError::WorkerExecutionRejected {
-                        outcome: worker_runtime::execution::WorkerExecutionOutcome::Errored,
-                        ..
-                    } => WorkerInputDisposition::Unknown,
-                    _ => WorkerInputDisposition::Rejected,
-                };
-                embedded_input_rejected(
-                    &self.runtime_id,
-                    worker_id,
-                    disposition,
-                    embedded_runtime_diagnostic(&error),
-                )
-            }
+            Err(error) => embedded_input_error(&self.runtime_id, worker_id, &error),
         }
     }
 
@@ -8557,7 +8543,7 @@ impl WorkspaceWorkerRuntime for RemoteWorkerRuntime {
             }
         };
         let worker_id_owned = worker_id.to_string();
-        match self.run_runtime_api(
+        match self.run_runtime_api_typed(
             self.request_timeout,
             MAX_REMOTE_RUNTIME_RESPONSE_BYTES,
             move |client| async move { client.send_worker_input(worker_id_owned, input).await },
@@ -8574,7 +8560,7 @@ impl WorkspaceWorkerRuntime for RemoteWorkerRuntime {
                     .map(|submission| submission.submission_request_id),
                 diagnostics: Vec::new(),
             },
-            Err(diagnostic) => remote_input_rejected(&self.runtime_id, worker_id, diagnostic),
+            Err(error) => remote_input_error(&self.runtime_id, worker_id, error),
         }
     }
 
@@ -8963,6 +8949,50 @@ fn profile_display_name(profile_label: &str) -> String {
         })
         .collect::<Vec<_>>()
         .join(" ")
+}
+
+fn embedded_input_error(
+    runtime_id: &str,
+    worker_id: &str,
+    error: &EmbeddedRuntimeError,
+) -> WorkerInputResult {
+    let disposition = match error {
+        EmbeddedRuntimeError::WorkerExecutionRejected {
+            outcome: worker_runtime::execution::WorkerExecutionOutcome::Errored,
+            ..
+        } => WorkerInputDisposition::Unknown,
+        _ => WorkerInputDisposition::Rejected,
+    };
+    let mut result = embedded_input_rejected(
+        runtime_id,
+        worker_id,
+        disposition,
+        embedded_runtime_diagnostic(error),
+    );
+    result.submission = error.submission_receipt();
+    result
+}
+
+fn remote_input_error(
+    runtime_id: &str,
+    worker_id: &str,
+    error: RemoteRuntimeApiError,
+) -> WorkerInputResult {
+    let (diagnostic, submission) = match error {
+        RemoteRuntimeApiError::ClientSetup(diagnostic) => (diagnostic, None),
+        RemoteRuntimeApiError::Client(error) => {
+            let submission = match &error {
+                runtime_api::client_support::ClientError::Public { error, .. } => {
+                    error.submission_receipt().cloned()
+                }
+                _ => None,
+            };
+            (runtime_api_diagnostic(runtime_id, error), submission)
+        }
+    };
+    let mut result = remote_input_rejected(runtime_id, worker_id, diagnostic);
+    result.submission = submission;
+    result
 }
 
 fn embedded_input_rejected(
@@ -12303,6 +12333,141 @@ mod tests {
         assert_eq!(queries.len(), 3);
         assert!(queries.iter().all(|input| input.content == "frozen input"
             && input.submission_request_id.as_deref() == Some("stored-request")));
+    }
+
+    #[test]
+    fn input_receipt_reaches_embedded_and_remote_hosts_without_erasing_uncertainty() {
+        use worker_runtime::execution::{
+            WorkerExecutionBackend, WorkerExecutionOperation, WorkerExecutionOutcome,
+            WorkerExecutionResult, WorkerExecutionSpawnRequest, WorkerExecutionSpawnResult,
+        };
+        struct InputBackend {
+            creation: AcceptingExecutionBackend,
+            result: Mutex<WorkerExecutionResult>,
+        }
+        impl WorkerExecutionBackend for InputBackend {
+            fn backend_id(&self) -> &str {
+                "uncertain-input-test"
+            }
+            fn spawn_worker(
+                &self,
+                request: WorkerExecutionSpawnRequest,
+            ) -> WorkerExecutionSpawnResult {
+                self.creation.spawn_worker(request)
+            }
+            fn dispatch_input(
+                &self,
+                _: &EmbeddedWorkerRef,
+                input: EmbeddedWorkerInput,
+            ) -> WorkerExecutionResult {
+                assert_eq!(input.kind, EmbeddedWorkerInputKind::UserIfIdle);
+                assert_eq!(
+                    input.submission_request_id.as_deref(),
+                    Some("original-request")
+                );
+                self.result.lock().unwrap().clone()
+            }
+        }
+        let backend = Arc::new(InputBackend {
+            creation: AcceptingExecutionBackend::default(),
+            result: Mutex::new(WorkerExecutionResult::errored(
+                WorkerExecutionOperation::Input,
+                "unset",
+            )),
+        });
+        let embedded =
+            EmbeddedWorkerRuntime::new_memory_with_execution_backend("local:test", backend.clone())
+                .unwrap();
+        let spawned = embedded.spawn_worker(test_create_binding(), embedded_spawn_request());
+        assert_eq!(spawned.state, InternalWorkerOperationState::Accepted);
+        let worker_id = spawned.worker.unwrap().worker.worker_id;
+        let request = || WorkerInputRequest {
+            kind: WorkerInputKind::UserIfIdle,
+            content: "original input".into(),
+            source: None,
+            submission_request_id: Some("original-request".into()),
+            segments: None,
+        };
+        let receipt = runtime_api::WorkerSubmissionAck {
+            submission_request_id: "original-request".into(),
+            submission_id: "durable-submission".into(),
+            disposition: protocol::SubmissionDisposition::Started,
+            outcome: protocol::SubmissionOutcome::InputCommitted,
+        };
+        // StateUnavailable is the real backend's post-acceptance task/receipt
+        // bookkeeping failure. ResultUnavailable is lost acknowledgement.
+        for cause in [
+            RuntimeControlCause::ResultUnavailable,
+            RuntimeControlCause::StateUnavailable,
+        ] {
+            for accepted in [false, true] {
+                let mut result = WorkerExecutionResult::errored(
+                    WorkerExecutionOperation::Input,
+                    "PRIVATE_PROVIDER_DIAGNOSTIC",
+                );
+                result.control_cause = Some(cause);
+                if accepted {
+                    result.submission = Some(worker_runtime::execution::WorkerSubmissionAck {
+                        submission_request_id: receipt.submission_request_id.clone(),
+                        submission_id: receipt.submission_id.clone(),
+                        disposition: receipt.disposition,
+                        outcome: receipt.outcome,
+                    });
+                }
+                assert_eq!(result.outcome, WorkerExecutionOutcome::Errored);
+                *backend.result.lock().unwrap() = result;
+                // Real Runtime::send_input -> WorkerExecutionRejected -> Host.
+                let local = embedded.send_input(&worker_id, request());
+                let expected = accepted.then(|| receipt.clone());
+                assert_eq!(local.submission, expected);
+                assert_eq!(local.disposition, WorkerInputDisposition::Unknown);
+                assert_eq!(local.state, InternalWorkerOperationState::Rejected);
+                assert_eq!(local.diagnostics[0].control, Some(cause));
+                assert!(
+                    !serde_json::to_string(&local)
+                        .unwrap()
+                        .contains("PRIVATE_PROVIDER_DIAGNOSTIC")
+                );
+
+                // Produce the response with the actual Runtime API error DTO;
+                // exercise the generated HTTP client and remote Host adapter.
+                let owner = runtime_api::RuntimeApiError::new(
+                    500,
+                    "PRIVATE_CODE",
+                    "PRIVATE_PROVIDER_DIAGNOSTIC",
+                )
+                .with_control(cause)
+                .with_submission(expected.clone());
+                let problem = api_macros::HttpError::custom_response(&owner).unwrap();
+                let mut response = mock_response(
+                    "POST",
+                    format!("/v1/workers/{worker_id}/input"),
+                    true,
+                    problem.status,
+                    String::from_utf8(problem.body.to_vec()).unwrap(),
+                );
+                response.content_type = problem.content_type;
+                let (url, server) = serve_mock_http(vec![response]);
+                let remote = RemoteWorkerRuntime::new(
+                    RemoteRuntimeConfig::new(
+                        "remote:test",
+                        "Remote Test",
+                        url,
+                        Some("secret-token".into()),
+                    ),
+                    "workspace-test".into(),
+                    "http://127.0.0.1:8787".into(),
+                )
+                .unwrap();
+                let remote = remote.send_input(&worker_id, request());
+                server.join().unwrap();
+                assert_eq!(remote.submission, expected);
+                assert_eq!(remote.disposition, local.disposition);
+                assert_eq!(remote.state, local.state);
+                assert_eq!(remote.diagnostics[0].control, Some(cause));
+                assert!(!serde_json::to_string(&remote).unwrap().contains("PRIVATE_"));
+            }
+        }
     }
 
     #[test]
