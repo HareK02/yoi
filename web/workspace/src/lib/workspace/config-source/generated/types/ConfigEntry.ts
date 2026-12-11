@@ -2,4 +2,9 @@
 import type { ConfigContentType } from "./ConfigContentType";
 import type { VirtualPath } from "./VirtualPath";
 
-export type ConfigEntry = { path: VirtualPath, content_type: ConfigContentType, content: string, content_digest: string, };
+export type ConfigEntry = {
+  path: VirtualPath;
+  content_type: ConfigContentType;
+  content: string;
+  content_digest: string;
+};

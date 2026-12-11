@@ -2,4 +2,19 @@
 import type { ConfigContentType } from "./ConfigContentType";
 import type { VirtualPath } from "./VirtualPath";
 
-export type ConfigTreeChange = { "kind": "create", path: VirtualPath, content_type: ConfigContentType, content: string, } | { "kind": "update", path: VirtualPath, expected_digest: string, content: string, } | { "kind": "rename", from: VirtualPath, to: VirtualPath, expected_digest: string, } | { "kind": "delete", path: VirtualPath, expected_digest: string, };
+export type ConfigTreeChange = {
+  "kind": "create";
+  path: VirtualPath;
+  content_type: ConfigContentType;
+  content: string;
+} | {
+  "kind": "update";
+  path: VirtualPath;
+  expected_digest: string;
+  content: string;
+} | {
+  "kind": "rename";
+  from: VirtualPath;
+  to: VirtualPath;
+  expected_digest: string;
+} | { "kind": "delete"; path: VirtualPath; expected_digest: string };
