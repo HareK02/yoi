@@ -1263,6 +1263,81 @@ mod tests {
     }
 
     #[test]
+    fn v1_migration_preserves_identity_and_fences_and_never_invents_review_authority() {
+        let disk = DiskStorage::new();
+        let mut state = RegistryState::open(&disk).unwrap();
+        let root = reserve(&mut state, &disk, None, "original-root", "parent");
+        let child = reserve(
+            &mut state,
+            &disk,
+            Some(root.id),
+            "original-child",
+            "reviewer",
+        );
+        state
+            .mutate(&disk, Some(root.id), Mutation::MarkRegistered(child.id))
+            .unwrap();
+        state
+            .mutate(&disk, Some(root.id), Mutation::RequestStop(child.id))
+            .unwrap();
+        let expected = state.registry.clone();
+        let mut legacy: Value = serde_json::from_slice(&disk.bytes()).unwrap();
+        legacy["version"] = Value::from(1);
+        for row in legacy["rows"].as_array_mut().unwrap() {
+            row.as_object_mut().unwrap().remove("review_binding");
+        }
+        fs::write(disk.path(), serde_json::to_vec(&legacy).unwrap()).unwrap();
+        let migrated = RegistryState::open(&disk).unwrap();
+        assert_eq!(migrated.registry.rows, expected.rows);
+        assert!(
+            migrated
+                .registry
+                .rows
+                .iter()
+                .all(|row| row.review_binding.is_none())
+        );
+        let committed = disk.bytes();
+        let publishes = disk.publishes.get();
+        assert_eq!(decode(&committed).unwrap().rows, expected.rows);
+        assert_eq!(
+            RegistryState::open(&disk).unwrap().registry.rows,
+            expected.rows
+        );
+        assert_eq!(
+            disk.publishes.get(),
+            publishes,
+            "do not republish an applied migration"
+        );
+    }
+
+    #[test]
+    fn v1_migration_publication_failure_preserves_original_or_reopens_committed_candidate() {
+        for failure in [Failure::BeforeRename, Failure::AfterRename] {
+            let disk = DiskStorage::new();
+            let mut state = RegistryState::open(&disk).unwrap();
+            let expected = reserve(&mut state, &disk, None, "original", "child");
+            let mut legacy: Value = serde_json::from_slice(&disk.bytes()).unwrap();
+            legacy["version"] = Value::from(1);
+            legacy["rows"][0]
+                .as_object_mut()
+                .unwrap()
+                .remove("review_binding");
+            let bytes = serde_json::to_vec(&legacy).unwrap();
+            fs::write(disk.path(), &bytes).unwrap();
+            disk.failure.set(failure);
+            assert!(RegistryState::open(&disk).is_err());
+            if matches!(failure, Failure::BeforeRename) {
+                assert_eq!(disk.bytes(), bytes);
+            } else {
+                assert_eq!(decode(&disk.bytes()).unwrap().rows, vec![expected.clone()]);
+            }
+            let reopened = RegistryState::open(&disk).unwrap();
+            assert_eq!(reopened.registry.rows, vec![expected]);
+            assert!(reopened.registry.rows[0].review_binding.is_none());
+        }
+    }
+
+    #[test]
     fn schema_rejects_unknown_versions_fields_missing_links_and_duplicate_identity() {
         let disk = DiskStorage::new();
         let mut state = RegistryState::open(&disk).unwrap();
