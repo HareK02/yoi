@@ -1096,7 +1096,7 @@ async fn wait_members_recorded(
             .unwrap();
         for job in jobs {
             assert_eq!(job.state, BackendJobState::Completed);
-            assert_job_teardown(f.api(), &job);
+            assert_job_teardown(f.api(), &job).await;
         }
     }
 }
@@ -1265,7 +1265,108 @@ fn assert_no_active_journal_generation(api: &WorkspaceApi, journal_id: &str) {
     assert!(!active, "ended Job must relinquish Journal write ownership");
 }
 
-fn assert_job_teardown(api: &WorkspaceApi, job: &crate::backend_job::BackendJobRecord) {
+async fn assert_job_teardown(api: &WorkspaceApi, job: &crate::backend_job::BackendJobRecord) {
+    // These independent owners may finish after the immutable execution result.
+    // Observe them without driving recovery or manufacturing completion evidence.
+    for phase in ["execution", "receiver", "administrative removal"] {
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(20);
+        loop {
+            let attempts = api
+                .store
+                .list_backend_job_attempts(TEST_WORKSPACE_ID, &job.request.job_id)
+                .unwrap();
+            assert!(!attempts.is_empty());
+            let ready = match phase {
+                "execution" => {
+                    subjektiv_journal::require_job_effects_ended(api, job).is_ok()
+                        && attempts.iter().all(|attempt| {
+                            api.require_backend_job_attempt_effects_ended(attempt)
+                                .is_ok()
+                        })
+                }
+                "receiver" => attempts.iter().all(|attempt| {
+                    api.config_store
+                        .job_result_handling(
+                            TEST_WORKSPACE_ID,
+                            &attempt.job_id,
+                            &attempt.attempt_id,
+                        )
+                        .unwrap()
+                        .is_some_and(|receipt| receipt.state == "completed")
+                }),
+                _ => attempts.iter().all(|attempt| {
+                    attempt.worker_cleanup_state == Some(BackendJobWorkerCleanupState::Completed)
+                        && !api
+                            .backend_job_recovery
+                            .cleanup_owner_ids()
+                            .contains(&attempt.attempt_id)
+                        && attempt.worker.as_ref().is_none_or(|worker| {
+                            api.runtime.worker(worker).is_err()
+                                && api
+                                    .store
+                                    .get_worker_registry(TEST_WORKSPACE_ID, worker)
+                                    .unwrap()
+                                    .is_none()
+                        })
+                }),
+            };
+            if ready {
+                break;
+            }
+            if tokio::time::Instant::now() >= deadline {
+                let observations = attempts
+                    .iter()
+                    .map(|attempt| {
+                        let removal = attempt
+                            .worker
+                            .as_ref()
+                            .and_then(|worker| {
+                                api.config_store
+                                    .recover_worker_removal_execution(TEST_WORKSPACE_ID, worker)
+                                    .unwrap()
+                            })
+                            .map(|saved| (saved.plan.operation_id, saved.plan.state));
+                        (
+                            attempt.attempt_id.clone(),
+                            attempt.state,
+                            attempt.worker_cleanup_state,
+                            api.config_store
+                                .job_result_handling(
+                                    TEST_WORKSPACE_ID,
+                                    &attempt.job_id,
+                                    &attempt.attempt_id,
+                                )
+                                .unwrap(),
+                            removal,
+                        )
+                    })
+                    .collect::<Vec<_>>();
+                panic!(
+                    "{phase} did not settle for Job {}; exact attempts/receipts/removal operations={observations:?}; cleanup owners={:?}",
+                    job.request.job_id,
+                    api.backend_job_recovery.cleanup_owner_ids()
+                );
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+    }
+    let received = api
+        .store
+        .get_backend_job(TEST_WORKSPACE_ID, &job.request.job_id)
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        received.result, job.result,
+        "receivers and removal cannot rewrite the execution result"
+    );
+    assert_eq!(received.failure_detail, job.failure_detail);
+    if received.state == BackendJobState::Completed {
+        assert_ne!(
+            received.input_disposition,
+            crate::backend_job::JobInputDisposition::Available,
+            "the completed Journal receiver retires its input before its receipt completes"
+        );
+    }
     subjektiv_journal::require_job_effects_ended(api, job).unwrap();
     let attempts = api
         .store
@@ -2137,7 +2238,7 @@ async fn failed_recording_releases_producer_but_retains_input_checkpoint_and_fai
         "retained failure: {:?}",
         jobs[0].failure_detail
     );
-    assert_job_teardown(f.api(), &jobs[0]);
+    assert_job_teardown(f.api(), &jobs[0]).await;
     f.assert_removed_with_pending_recording();
     assert!(matches!(
         store.active_journal_generation(&host, &journal_id),
@@ -2159,7 +2260,8 @@ async fn failed_recording_releases_producer_but_retains_input_checkpoint_and_fai
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 6)]
-async fn completed_checkpoint_with_failed_job_cleanup_keeps_job_finalizing_not_source_occupied() {
+async fn completed_checkpoint_with_failed_job_cleanup_keeps_execution_complete_not_source_occupied()
+{
     let f = RemovalFixture::new().await;
     f.seed_active(vec![RemovalFixture::history(
         "cleanup-delayed",
@@ -2227,12 +2329,12 @@ async fn completed_checkpoint_with_failed_job_cleanup_keeps_job_finalizing_not_s
         .get_backend_job(TEST_WORKSPACE_ID, &job.request.job_id)
         .unwrap()
         .unwrap();
-    assert_eq!(completed.state, BackendJobState::Finalizing);
+    assert_eq!(completed.state, BackendJobState::Completed);
     assert!(
         completed.result.is_some(),
         "accepted result survives failed teardown"
     );
-    assert!(subjektiv_journal::require_job_effects_ended(f.api(), &completed).is_err());
+    subjektiv_journal::require_job_effects_ended(f.api(), &completed).unwrap();
     let cleanup_plan = f
         .api()
         .config_store
@@ -2311,7 +2413,7 @@ async fn completed_checkpoint_with_failed_job_cleanup_keeps_job_finalizing_not_s
     assert_eq!(finalized.result, completed.result);
     assert_eq!(finalized.input_digest, completed.input_digest);
     assert_eq!(finalized.current_attempt, completed.current_attempt);
-    assert_job_teardown(f.api(), &finalized);
+    assert_job_teardown(f.api(), &finalized).await;
     assert!(!store.journal_retention_required(&host).unwrap());
     assert!(matches!(
         store.active_journal_generation(&host, &journal_id),
@@ -2513,7 +2615,7 @@ async fn physical_archive_publication_failure_holds_source_then_restarts_origina
         .unwrap()
         .unwrap();
     assert_eq!(job.state, BackendJobState::Completed);
-    assert_job_teardown(f.api(), &job);
+    assert_job_teardown(f.api(), &job).await;
     let archive = f
         .api()
         .config_store
@@ -3290,7 +3392,7 @@ async fn partial_checkpoint_then_real_attempt_stop_recovers_same_input_after_sou
     assert_eq!(completed_jobs.len(), 1);
     assert_eq!(completed_jobs[0].state, BackendJobState::Completed);
     assert_eq!(completed_jobs[0].input_digest, original_job.input_digest);
-    assert_job_teardown(f.api(), &completed_jobs[0]);
+    assert_job_teardown(f.api(), &completed_jobs[0]).await;
     assert!(!store.journal_retention_required(&host).unwrap());
     assert_eq!(f.prepared().plan.operation_id, removal.plan.operation_id);
     assert_eq!(

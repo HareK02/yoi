@@ -1,5 +1,5 @@
-//! Job completion belongs to the resource owner, not the result callback.
-//! Attempt outcomes remain immutable while Finalizing owns the unfinished release.
+//! Common Job completion waits for execution and Host effects, not management
+//! removal or consumer-specific retirement. Attempt outcomes remain immutable.
 use super::*;
 
 pub(super) const MIGRATION_NAME: &str = "Backend Job completion after owned resource release";
@@ -14,10 +14,9 @@ pub(super) fn current_schema(sql: &str) -> String {
         .replacen(OLD_RESULT, NEW_RESULT, 1)
 }
 
-/// Caller owns the transaction. Cleanup completion confirms execution fencing;
-/// do not require unavailable receipts again for already released historical owners.
-/// Successful Journal input retires before completion, while failed input remains
-/// the durable same-Job recovery responsibility rather than being silently discarded.
+/// Caller owns the transaction. A saved cleanup completion is an existing
+/// execution checkpoint; otherwise require the exact Controller/Host fence.
+/// Management removal and consumer input retirement keep their own responsibilities.
 pub(super) fn settle(
     conn: &Connection,
     workspace: &str,
@@ -30,6 +29,7 @@ pub(super) fn settle(
         job.state,
         BackendJobState::Completed | BackendJobState::Failed
     ) {
+        capture_attempt_results(conn, workspace, id, now)?;
         return Ok(job);
     }
     if job.state != BackendJobState::Finalizing {
@@ -43,21 +43,11 @@ pub(super) fn settle(
         .find(|a| a.attempt == job.current_attempt)
         .ok_or_else(|| Error::Store("Finalizing attempt missing".into()))?;
     for attempt in &attempts {
-        if !attempt.state.terminal()
-            || attempt.worker_cleanup_state != Some(BackendJobWorkerCleanupState::Completed)
-        {
+        if !backend_job_recovery_store::execution_finished(conn, workspace, attempt)? {
             return Err(Error::RepositoryConflict(
-                "Job execution, Host effects or resource release remains unconfirmed".into(),
+                "Job execution or Host effects remain unconfirmed".into(),
             ));
         }
-    }
-    if current.state == BackendJobAttemptState::Completed
-        && job.request.grants.subjektiv_journal.is_some()
-        && job.input_disposition == crate::backend_job::JobInputDisposition::Available
-    {
-        return Err(Error::RepositoryConflict(
-            "Journal input retirement remains owned by the Job".into(),
-        ));
     }
     let state = match current.state {
         BackendJobAttemptState::Completed => BackendJobState::Completed,
@@ -69,11 +59,22 @@ pub(super) fn settle(
         }
     };
     conn.execute("UPDATE backend_jobs SET state=?3,completed_at=?4,updated_at=?4 WHERE workspace_id=?1 AND job_id=?2 AND state='finalizing'", params![workspace,id,state.as_str(),now])?;
-    if state == BackendJobState::Completed {
-        notification_routing::jobs::capture(conn, workspace, id, &current.attempt_id)?;
-    }
+    capture_attempt_results(conn, workspace, id, now)?;
+
     read_backend_job(conn, workspace, id)?
         .ok_or_else(|| Error::Store("Completed Job disappeared".into()))
+}
+
+// Receiver responsibility follows immutable attempt identity, including older
+// terminal attempts after retry. Duplicate settlement never resets handling.
+fn capture_attempt_results(conn: &Connection, workspace: &str, job: &str, now: &str) -> Result<()> {
+    for attempt in backend_job_recovery_store::history(conn, workspace, job)? {
+        if attempt.state.terminal() {
+            backend_job_result_handling::capture(conn, workspace, job, &attempt.attempt_id, now)?;
+            notification_routing::jobs::capture(conn, workspace, job, &attempt.attempt_id)?;
+        }
+    }
+    Ok(())
 }
 
 /// Store fixtures substitute external receipts, not the finalization transaction.

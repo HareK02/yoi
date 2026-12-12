@@ -62,5 +62,22 @@ pub(super) fn tail(conn: &Connection, current: i64) -> Result<Vec<(i64, &'static
     tail.push((150, runtime_enrollment_store::MIGRATION_NAME));
     tail.push((151, ticket_worker_separation::MIGRATION_NAME));
     tail.push((152, external_workdir_retirement::MIGRATION_NAME));
+    tail.push((
+        153,
+        if backend_job_result_handling::results_first_history(conn, current)? {
+            backend_job_result_handling::MIGRATION_NAME
+        } else {
+            ticket_comment_inputs::MIGRATION_NAME
+        },
+    ));
+    tail.push((
+        154,
+        if job_repository_convergence::repository_first_history(conn, current)? {
+            repository_unregistration::MIGRATION_NAME
+        } else {
+            backend_job_result_handling::CONVERGENCE_NAME
+        },
+    ));
+    tail.push((155, job_repository_convergence::MIGRATION_NAME));
     Ok(tail)
 }

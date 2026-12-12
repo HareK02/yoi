@@ -51,7 +51,10 @@ pub(super) fn verify_workspace_ticket_boundary(
     conn: &Connection,
     workspace_version: i64,
 ) -> Result<()> {
-    if workspace_version >= 153 {
+    if workspace_version >= 154
+        || (workspace_version == 153
+            && !backend_job_result_handling::results_first_history(conn, workspace_version)?)
+    {
         return ticket::verify_sqlite_ticket_schema(conn).map_err(component_error);
     }
     let (target, expected) = if workspace_version >= 151 {
