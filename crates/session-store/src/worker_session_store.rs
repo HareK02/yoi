@@ -1025,6 +1025,7 @@ impl Store for WorkerSessionStore {
         session_id: SessionId,
         reference: &UploadedFileRef,
     ) -> Result<Vec<u8>, StoreError> {
+        let _retention = self.lock_publication(session_id)?;
         self.ensure_session(session_id, false)?;
         read_uploaded_file(&self.root.join(PASTE_ARTIFACTS_DIR), reference)
     }
@@ -1034,6 +1035,7 @@ impl Store for WorkerSessionStore {
         session_id: SessionId,
         artifact_id: &str,
     ) -> Result<(UploadedFileRef, Vec<u8>), StoreError> {
+        let _retention = self.lock_publication(session_id)?;
         self.ensure_session(session_id, false)?;
         read_uploaded_file_by_id(&self.root.join(PASTE_ARTIFACTS_DIR), artifact_id)
     }

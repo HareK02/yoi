@@ -104,6 +104,7 @@ fn builtin_declarations_preserve_legacy_exact_keys_without_using_legacy_resource
 // Independent exact expectations: every other catalog key is denied. Do not
 // derive these from declarations or the legacy resource-operation table.
 const CONVERSATION_KEYS: &[&str] = &[
+    "attachments.read",
     "chat.read",
     "chat.send",
     "session.record",
@@ -159,6 +160,7 @@ const WORK_COORDINATION_KEYS: &[&str] = &[
     "notification.diagnostics.read",
     "worker.list",
     "worker.discover",
+    "worker.workdir_connections",
     "worker.observe.list",
     "worker.observe",
     "worker.create",
@@ -198,6 +200,8 @@ const WORK_COORDINATION_KEYS: &[&str] = &[
     "ticket.relation.read",
     "ticket.relation.record",
     "ticket.relation.remove",
+    "ticket.related_worker.read",
+    "ticket.related_worker.add",
     "ticket.assignment.assign",
     "ticket.assignment.clear",
     "ticket.assignment.update",
@@ -210,6 +214,7 @@ const WORK_COORDINATION_KEYS: &[&str] = &[
 ];
 
 const WORK_EXECUTION_KEYS: &[&str] = &[
+    "attachments.read",
     "filesystem.read",
     "filesystem.write",
     "bash.execute",
@@ -224,6 +229,7 @@ const WORK_EXECUTION_KEYS: &[&str] = &[
     "ticket.query",
     "ticket.read",
     "ticket.relation.read",
+    "ticket.related_worker.read",
     "ticket.event.add",
     "ticket.implementation_result.write",
     "ticket.implementation_result.read",

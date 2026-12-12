@@ -21,19 +21,29 @@ const IMAGE_READ_CHUNK_BYTES: usize = 1024 * 1024;
 
 const DESCRIPTION: &str = "Attach an image from the selected Workdir attachment to the next model request. \
 Supported formats: PNG, JPEG, GIF, and WebP. \
-When exactly one Workdir is attached, target_workdir may be omitted.";
+When exactly one Workdir is attached, target_workdir may be omitted. Alternatively use source={kind:session_attachment,artifact_id} for an original referenced by current Session input, without a Workdir/copy. Each use checks current authority and input binding; the bounded whole original is decoded. PDF is not an image; use Read for embedded PDF text (not OCR/native document input).";
 
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
-struct ViewImageParams {
-    /// Worker-local alias of the Workdir attachment to use.
-    #[serde(default)]
-    target_workdir: Option<String>,
-    /// Image file to attach to the next model request.
-    path: String,
+#[serde(untagged, deny_unknown_fields)]
+enum ViewImageParams {
+    Workdir {
+        #[serde(default)]
+        target_workdir: Option<String>,
+        path: String,
+    },
+    Attachment {
+        source: ImageSource,
+    },
+}
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+enum ImageSource {
+    SessionAttachment { artifact_id: String },
 }
 
 struct ViewImageTool {
     router: Arc<WorkdirSessionRouter>,
+    attachments: Option<crate::attachment::AttachmentReader>,
 }
 
 #[async_trait]
@@ -46,20 +56,46 @@ impl Tool for ViewImageTool {
         let input: ViewImageParams = serde_json::from_str(input_json).map_err(|error| {
             ToolError::InvalidArgument(format!("invalid ViewImage input: {error}"))
         })?;
-        let selected = crate::routing::resolve_session(
-            &self.router,
-            input.target_workdir.as_deref(),
-            workdir::WorkdirSessionCapability::Read,
-        )?;
-        let path = WorkdirPath::new(&input.path).map_err(ToolsError::from)?;
-        let bytes = read_workdir_bytes(selected.session.as_ref(), path.clone(), MAX_IMAGE_BYTES)
-            .await
-            .map_err(|error| {
-                crate::WorkdirToolError::operation(
-                    workdir::failure::WorkdirFailureOperation::ReadBytes,
-                    error,
-                )
-            })?;
+        let (path, bytes) = match input {
+            ViewImageParams::Attachment {
+                source: ImageSource::SessionAttachment { artifact_id },
+            } => {
+                let service = self.attachments.as_ref().ok_or_else(|| {
+                    ToolError::ExecutionFailed(
+                        "Session attachment read service is not provided in this context".into(),
+                    )
+                })?;
+                let content = service.read(&artifact_id)?;
+                if !content.media_type.starts_with("image/") {
+                    return Err(crate::attachment::AttachmentReadError::Unsupported(format!("{} is not an image; PDF is not an image; use Read for embedded PDF text (not OCR/native document input)", content.media_type)).into());
+                }
+                if content.bytes.len() > MAX_IMAGE_BYTES {
+                    return Err(crate::attachment::AttachmentReadError::TooLarge.into());
+                }
+                (artifact_id, content.bytes)
+            }
+            ViewImageParams::Workdir {
+                target_workdir,
+                path,
+            } => {
+                let selected = crate::routing::resolve_session(
+                    &self.router,
+                    target_workdir.as_deref(),
+                    workdir::WorkdirSessionCapability::Read,
+                )?;
+                let workdir_path = WorkdirPath::new(&path).map_err(ToolsError::from)?;
+                let bytes =
+                    read_workdir_bytes(selected.session.as_ref(), workdir_path, MAX_IMAGE_BYTES)
+                        .await
+                        .map_err(|error| {
+                            crate::WorkdirToolError::operation(
+                                workdir::failure::WorkdirFailureOperation::ReadBytes,
+                                error,
+                            )
+                        })?;
+                (path, bytes)
+            }
+        };
         let mime_type = detect_image_mime(&bytes).ok_or_else(|| {
             ToolError::InvalidArgument(
                 "unsupported image; expected PNG, JPEG, GIF, or WebP bytes".to_string(),
@@ -185,9 +221,37 @@ pub fn view_image_tool(session: WorkdirSessionHandle) -> ToolDefinition {
 }
 
 pub fn routed_view_image_tool(router: Arc<WorkdirSessionRouter>) -> ToolDefinition {
+    image_definition(router, None)
+}
+
+pub fn routed_view_image_tool_with_attachments(
+    router: Arc<WorkdirSessionRouter>,
+    attachments: crate::attachment::AttachmentReader,
+) -> ToolDefinition {
+    image_definition(router, Some(attachments))
+}
+
+fn image_definition(
+    router: Arc<WorkdirSessionRouter>,
+    attachments: Option<crate::attachment::AttachmentReader>,
+) -> ToolDefinition {
     Arc::new(move || {
         let schema = schemars::schema_for!(ViewImageParams);
-        let schema_value = serde_json::to_value(schema).unwrap_or(serde_json::json!({}));
+        let mut schema_value = serde_json::to_value(schema).unwrap_or(serde_json::json!({}));
+        let mut properties = serde_json::Map::new();
+        for variant in schema_value["anyOf"]
+            .as_array()
+            .expect("image alternatives")
+        {
+            properties.extend(
+                variant["properties"]
+                    .as_object()
+                    .expect("image fields")
+                    .clone(),
+            );
+        }
+        schema_value["type"] = serde_json::json!("object");
+        schema_value["properties"] = serde_json::Value::Object(properties);
         let meta = ToolMeta::new("ViewImage")
             .description(format!(
                 "{DESCRIPTION} Maximum image size: {MAX_IMAGE_BYTES} bytes."
@@ -195,6 +259,7 @@ pub fn routed_view_image_tool(router: Arc<WorkdirSessionRouter>) -> ToolDefiniti
             .input_schema(schema_value);
         let tool: Arc<dyn Tool> = Arc::new(ViewImageTool {
             router: router.clone(),
+            attachments: attachments.clone(),
         });
         (meta, crate::workdir_audit::with_receipts(tool))
     })

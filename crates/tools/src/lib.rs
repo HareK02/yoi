@@ -1,5 +1,6 @@
 #![doc = include_str!("../README.md")]
 
+pub mod attachment;
 pub mod checkout;
 pub mod error;
 pub mod failure;
@@ -26,7 +27,10 @@ pub use edit::{edit_tool, routed_edit_tool};
 pub use error::ToolsError;
 pub use glob::{glob_tool, routed_glob_tool};
 pub use grep::{grep_tool, routed_grep_tool};
-pub use read::{ReadSource, read_tool, routed_read_tool, routed_read_tool_with_output};
+pub use read::{
+    ReadSource, read_tool, routed_read_tool, routed_read_tool_with_attachments,
+    routed_read_tool_with_output,
+};
 pub use tracker::{ChangeStat, Tracker};
 pub use view_image::{
     detect_image_mime, read_workdir_bytes, routed_view_image_tool, view_image_tool,
