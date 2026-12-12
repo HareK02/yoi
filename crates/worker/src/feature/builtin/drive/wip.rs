@@ -28,9 +28,11 @@
 //! The provider resolves one entry under current Backend authorization and creates a self-scoped
 //! contract for its kind. Metadata, descriptor, validator, and handler are fixed to one publication;
 //! the route binds the entry/creation parent. Move destinations accept typed Entry paths.
-//! Interfaces describe operations for the entry kind; the Backend rejects writes under read-only
-//! grants. Native Invoke applies current Host and provider constraints. [`crate::wip`] owns the shared
-//! cache, validator, and cancellation contracts.
+//! Interfaces describe operations for the entry kind; mutation publication additionally observes
+//! common execution permission on that entry/creation parent, not the all-writes capability bit.
+//! Relocation destinations and Workdir sources are checked when their arguments are known. Native
+//! Invoke repeats current Host/provider authorization and never treats publication as a lease.
+//! [`crate::wip`] owns the shared cache, validator, and cancellation contracts.
 use super::{
     DriveFeature, SPECS, Spec,
     backend::{DriveError, decimal},
@@ -150,27 +152,40 @@ impl WipSubtreeProvider for DriveProvider {
             }
             Err(error) => return Err(protocol(error)),
         };
-        let capabilities = match self.feature.backend.capabilities().await {
-            Ok(capabilities) => capabilities,
-            Err(error)
-                if matches!(
-                    error.classification_source(),
-                    DriveError::Denied | DriveError::NotFound
-                ) =>
-            {
-                return Ok(None);
-            }
-            Err(error) => return Err(protocol(error)),
-        };
         let root = path == ROOT;
-        let specs: Vec<_> = if root {
+        let candidates = if root {
             root_specs()
         } else {
             entry_specs(&entry)
+        };
+        let mut specs = Vec::new();
+        for spec in candidates {
+            // The Workspace-wide all-writes summary is not a grant for this
+            // operation. Observe its exact parent/file using common authority;
+            // unknown authorization fails publication, never broadens it.
+            if let Some(operation) = mutation_permission(&spec) {
+                if !self
+                    .feature
+                    .backend
+                    .publication_allows(operation, &entry.entry)
+                    .await
+                    .map_err(protocol)?
+                {
+                    continue;
+                }
+                if spec.operation == "edit"
+                    && !self
+                        .feature
+                        .backend
+                        .publication_allows("drive.read_text", &entry.entry)
+                        .await
+                        .map_err(protocol)?
+                {
+                    continue;
+                }
+            }
+            specs.push(spec);
         }
-        .into_iter()
-        .filter(|spec| !mutation(spec) || capabilities.write)
-        .collect();
         let common_mutations: Vec<_> = specs
             .iter()
             .filter_map(|spec| match spec.operation {
@@ -268,10 +283,18 @@ fn object_validator(
 }
 
 fn mutation(spec: &Spec) -> bool {
-    matches!(
-        spec.operation,
-        "write" | "edit" | "delete" | "relocate" | "create_folder" | "create_text" | "save_workdir"
-    )
+    mutation_permission(spec).is_some()
+}
+fn mutation_permission(spec: &Spec) -> Option<&'static str> {
+    match spec.operation {
+        "write" | "edit" => Some("drive.update_text"),
+        "delete" => Some("drive.delete"),
+        "relocate" => Some("drive.relocate"),
+        "create_folder" => Some("drive.create_folder"),
+        "create_text" => Some("drive.create_text"),
+        "save_workdir" => Some("drive.upload"),
+        _ => None,
+    }
 }
 
 fn root_specs() -> Vec<Spec> {

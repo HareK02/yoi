@@ -34,7 +34,10 @@ struct State {
     denied_metadata: BTreeSet<String>,
     deny_created_inspect: bool,
     revoked: bool,
+    // Legacy all-writes capability projection, not the selected-operation authority.
     write: bool,
+    selected_operations: Option<BTreeSet<String>>,
+    authorizations: Vec<server_api::authorization::OperationAuthorizationRequest>,
     lose_next_response: bool,
     hide_next_receipt: bool,
     mutation_failure: Option<DriveApiErrorCode>,
@@ -110,6 +113,8 @@ impl Client {
             deny_created_inspect: false,
             revoked: false,
             write: true,
+            selected_operations: None,
+            authorizations: Vec::new(),
             lose_next_response: false,
             hide_next_receipt: false,
             mutation_failure: None,
@@ -129,6 +134,27 @@ fn query(path: &str) -> (String, BTreeMap<String, String>) {
     )
 }
 impl State {
+    // A transport/state substitute for Host checks, not common-authority DB integration.
+    // An explicit selection can allow create/update while the all-writes projection is false.
+    // Without a selection, write=false retains the existing read-only fixture behavior.
+    fn allows_operation(&self, operation: &str) -> bool {
+        !self.revoked
+            && match &self.selected_operations {
+                Some(selected) => selected.contains(operation),
+                None => {
+                    self.write
+                        || !matches!(
+                            operation,
+                            "drive.create_folder"
+                                | "drive.create_text"
+                                | "drive.update_text"
+                                | "drive.delete"
+                                | "drive.relocate"
+                                | "drive.upload"
+                        )
+                }
+            }
+    }
     fn create(
         &mut self,
         parent: &DriveEntryRef,
@@ -181,7 +207,14 @@ impl State {
                 code,
             ));
         }
-        if !self.write {
+        let operation = match &request.mutation {
+            DriveMutation::CreateFolder { .. } => "drive.create_folder",
+            DriveMutation::CreateText { .. } => "drive.create_text",
+            DriveMutation::UpdateText { .. } => "drive.update_text",
+            DriveMutation::Delete { .. } => "drive.delete",
+            DriveMutation::Relocate { .. } => "drive.relocate",
+        };
+        if !self.allows_operation(operation) {
             return Ok(failure(403, DriveApiErrorCode::Denied));
         }
         let rid = &request.request_id;
@@ -258,10 +291,27 @@ impl WorkspaceClient for Client {
         if request.path.ends_with("/authorization/check") {
             let input: server_api::authorization::OperationAuthorizationRequest =
                 serde_json::from_str(request.body.as_deref().unwrap()).unwrap();
-            return Ok(if state.revoked {
-                failure(403, DriveApiErrorCode::Denied)
-            } else {
+            let allowed = state.allows_operation(&input.operation);
+            state.authorizations.push(input.clone());
+            return Ok(if allowed {
                 response(json!({"scope":input.resource}))
+            } else {
+                use workdir::authorization::{
+                    HostAuthorizationClassification as C, HostAuthorizationFailure as F,
+                    HostAuthorizationReason as R,
+                };
+                let mut error = server_api::RepositoryApiError::new(
+                    403,
+                    "Authorization",
+                    "Host check denied",
+                    vec![],
+                );
+                error.authorization = Some(F::local(C::Denied, R::HostDenied));
+                WorkspaceResponse {
+                    content_type: Some("application/json".into()),
+                    status: 403,
+                    body: serde_json::to_string(&error).unwrap(),
+                }
             });
         }
         state.requests.push(request.path.clone());
@@ -358,7 +408,12 @@ impl WorkspaceClient for Client {
         state.requests.push(request.path.clone());
         let (operation, args) = query(&request.path);
         assert_eq!(args["entry_workspace_id"], "workspace");
-        if state.revoked || (operation == "upload" && !state.write) {
+        let permission = if operation == "upload" {
+            "drive.upload"
+        } else {
+            "drive.read_chunk"
+        };
+        if !state.allows_operation(permission) {
             let denied = failure(403, DriveApiErrorCode::Denied);
             return Ok(WorkspaceBinaryResponse {
                 content_type: denied.content_type,
@@ -1250,7 +1305,17 @@ async fn read_only_publication_keeps_navigation_but_exposes_no_mutations() {
     let (service, root) = root(&runtime).await;
     let (_, signature) = native(&runtime, "/drive").await;
     assert!(signature.contains("operation search\n"));
-    for operation in ["create_folder", "create_text", "save_workdir"] {
+    for (operation, arguments) in [
+        ("create_folder", json!({"name":"denied"})),
+        (
+            "create_text",
+            json!({"name":"denied.md","content":"denied"}),
+        ),
+        (
+            "save_workdir",
+            json!({"target_workdir":"source","path":"artifact.md","name":"denied.md"}),
+        ),
+    ] {
         assert!(!signature.contains(&format!("operation {operation}\n")));
         assert!(
             runtime
@@ -1258,7 +1323,7 @@ async fn read_only_publication_keeps_navigation_but_exposes_no_mutations() {
                     "/drive".into(),
                     service.clone(),
                     operation.into(),
-                    json!({}),
+                    arguments,
                     execution()
                 )
                 .await
@@ -1274,10 +1339,56 @@ async fn read_only_publication_keeps_navigation_but_exposes_no_mutations() {
     )
     .await;
     let selected = path(&found["entries"][0]);
-    let (_, signature) = native(&runtime, selected).await;
+    let (file, signature) = native(&runtime, selected).await;
     assert!(signature.contains("operation read\n"));
+    assert_eq!(
+        invoke(&runtime, selected, &file, "read", json!({})).await["text"],
+        "alpha body"
+    );
     for operation in ["relocate", "delete", "write", "edit"] {
         assert!(!signature.contains(&format!("operation {operation}\n")));
+    }
+    for (contract, operation, arguments) in [
+        (
+            crate::file_operation::Contract::Write,
+            "write",
+            json!({"content":"denied"}),
+        ),
+        (
+            crate::file_operation::Contract::Edit,
+            "edit",
+            json!({"old_string":"alpha","new_string":"denied"}),
+        ),
+    ] {
+        assert!(
+            runtime
+                .invoke(
+                    selected.into(),
+                    contract.reference(),
+                    operation.into(),
+                    arguments,
+                    execution(),
+                )
+                .await
+                .is_err()
+        );
+    }
+    for (operation, arguments) in [
+        ("delete", json!({})),
+        ("relocate", json!({"parent":path(&root),"name":"denied.md"})),
+    ] {
+        assert!(
+            runtime
+                .invoke(
+                    selected.into(),
+                    file.clone(),
+                    operation.into(),
+                    arguments,
+                    execution(),
+                )
+                .await
+                .is_err()
+        );
     }
     let object = inspect(&runtime, selected).await;
     for interface in object["interfaces"].as_array().unwrap() {
@@ -1318,22 +1429,28 @@ async fn model_call(tools: &BTreeMap<String, Arc<dyn Tool>>, name: &str, input: 
             .unwrap(),
     )
 }
-async fn model_native(tools: &BTreeMap<String, Arc<dyn Tool>>, path: &str) -> Value {
+async fn model_interface(
+    tools: &BTreeMap<String, Arc<dyn Tool>>,
+    path: &str,
+    name: &str,
+) -> (Value, String) {
     let object = model_call(tools, "Inspect", json!({"path":path})).await;
     let interface = object["interfaces"]
         .as_array()
         .unwrap()
         .iter()
-        .find(|i| i["reference"]["name"] == NATIVE)
+        .find(|i| i["reference"]["name"] == name)
         .unwrap();
     let definition = model_call(tools, "Inspect", json!({"path":interface["path"]})).await;
-    assert!(
-        definition["interface_signature"]
-            .as_str()
-            .unwrap()
-            .contains("path: entry")
-    );
-    interface["reference"].clone()
+    (
+        interface["reference"].clone(),
+        definition["interface_signature"].as_str().unwrap().into(),
+    )
+}
+async fn model_native(tools: &BTreeMap<String, Arc<dyn Tool>>, path: &str) -> Value {
+    let (reference, signature) = model_interface(tools, path, NATIVE).await;
+    assert!(signature.contains("path: entry"));
+    reference
 }
 async fn model_invoke(
     tools: &BTreeMap<String, Arc<dyn Tool>>,
@@ -1348,6 +1465,229 @@ async fn model_invoke(
         json!({"path":path,"interface":reference,"operation":operation,"arguments":arguments}),
     )
     .await
+}
+
+// Production model Tools, WIP descriptors/validators and Drive adapter; only the
+// Workspace transport/state is substituted. This is not a common-authority DB test.
+#[tokio::test]
+async fn model_tools_allow_selected_create_and_common_updates_when_all_writes_capability_is_false()
+{
+    use crate::file_operation::Contract;
+    use server_api::authorization::PermissionResource;
+
+    let client = Client::new();
+    {
+        let mut state = client.0.lock().unwrap();
+        state.write = false;
+        state.selected_operations = Some(
+            [
+                "drive.capabilities",
+                "drive.root",
+                "drive.metadata",
+                "drive.list",
+                "drive.search",
+                "drive.read_text",
+                "drive.read_chunk",
+                "drive.request_status",
+                "drive.create_text",
+                "drive.update_text",
+            ]
+            .into_iter()
+            .map(str::to_owned)
+            .collect(),
+        );
+    }
+    let feature = DriveFeature::new(client.clone(), Arc::new(WorkdirSessionRouter::new()));
+    assert!(!feature.backend.capabilities().await.unwrap().write);
+    let mut mounts = WipMountRegistry::new();
+    wip::mount_drive_wip(&mut mounts, &feature).unwrap();
+    let mut engine = agen::Engine::<_, agen::state::Mutable, ()>::new_annotated(NoLlm);
+    engine.register_tools(
+        feature
+            .tools()
+            .into_iter()
+            .map(|(_, definition)| definition),
+    );
+    crate::wip::install_wip_mode_with_mounts(&mut engine, "drive-selected-tools".into(), mounts)
+        .unwrap();
+    let handle = engine.tool_server_handle();
+    handle.flush_pending();
+    for name in ["DriveCreateText", "DriveWrite", "DriveEdit"] {
+        assert!(handle.get_tool(name).is_none(), "no compatibility fallback");
+    }
+    let tools: BTreeMap<_, _> = ["Inspect", "Invoke"]
+        .into_iter()
+        .map(|name| (name.into(), handle.get_tool(name).unwrap().1))
+        .collect();
+    let (service, signature) = model_interface(&tools, "/drive", NATIVE).await;
+    assert!(signature.contains("operation create_text\n"));
+    for operation in ["create_folder", "save_workdir"] {
+        assert!(!signature.contains(&format!("operation {operation}\n")));
+    }
+    let root = model_invoke(&tools, "/drive", &service, "root", json!({})).await;
+    let root_ref = model_native(&tools, path(&root)).await;
+    let children = model_invoke(&tools, path(&root), &root_ref, "list", json!({})).await;
+    let folder = &children["entries"][0];
+    assert_eq!(folder["metadata"]["entry"]["node_id"], "2");
+    let folder_checks_start = client.0.lock().unwrap().authorizations.len();
+    let (folder_ref, signature) = model_interface(&tools, path(folder), NATIVE).await;
+    let folder_checks_end = client.0.lock().unwrap().authorizations.len();
+    assert!(signature.contains("operation create_text\n"));
+    assert!(signature.contains("operation list\n"));
+    for (operation, arguments) in [
+        ("create_folder", json!({"name":"not-created"})),
+        (
+            "save_workdir",
+            json!({"target_workdir":"source","path":"artifact.md","name":"not-uploaded.md"}),
+        ),
+        ("delete", json!({})),
+        ("relocate", json!({"parent":path(&root),"name":"not-moved"})),
+    ] {
+        assert!(!signature.contains(&format!("operation {operation}\n")));
+        assert!(
+            tools["Invoke"]
+                .execute(
+                    &json!({"path":path(folder),"interface":folder_ref,"operation":operation,"arguments":arguments})
+                        .to_string(),
+                    execution(),
+                )
+                .await
+                .is_err(),
+            "unselected {operation} must not dispatch"
+        );
+    }
+    assert!(client.0.lock().unwrap().mutations.is_empty());
+    assert!(client.0.lock().unwrap().uploads.is_empty());
+    let created = model_invoke(
+        &tools,
+        path(folder),
+        &folder_ref,
+        "create_text",
+        json!({"name":"selected.md","content":"created body"}),
+    )
+    .await;
+    let selected = path(&created["entry"]);
+    let file_checks_start = client.0.lock().unwrap().authorizations.len();
+    let (file_ref, signature) = model_interface(&tools, selected, NATIVE).await;
+    let file_checks_end = client.0.lock().unwrap().authorizations.len();
+    assert!(signature.contains("operation read\n"));
+    for (operation, arguments) in [
+        ("delete", json!({})),
+        (
+            "relocate",
+            json!({"parent":path(folder),"name":"not-moved.md"}),
+        ),
+    ] {
+        assert!(!signature.contains(&format!("operation {operation}\n")));
+        assert!(
+            tools["Invoke"]
+                .execute(
+                    &json!({"path":selected,"interface":file_ref,"operation":operation,"arguments":arguments})
+                        .to_string(),
+                    execution(),
+                )
+                .await
+                .is_err()
+        );
+    }
+    assert_eq!(client.0.lock().unwrap().mutations.len(), 1);
+    let (write_ref, signature) =
+        model_interface(&tools, selected, &Contract::Write.reference().name).await;
+    assert!(signature.contains("operation write\n"));
+    model_invoke(
+        &tools,
+        selected,
+        &write_ref,
+        "write",
+        json!({"content":"written body"}),
+    )
+    .await;
+    // Observe the returned entry again before selecting the other common contract.
+    let (edit_ref, signature) =
+        model_interface(&tools, selected, &Contract::Edit.reference().name).await;
+    assert!(signature.contains("operation edit\n"));
+    model_invoke(
+        &tools,
+        selected,
+        &edit_ref,
+        "edit",
+        json!({"old_string":"written","new_string":"edited"}),
+    )
+    .await;
+    let file_ref = model_native(&tools, selected).await;
+    assert_eq!(
+        model_invoke(&tools, selected, &file_ref, "read", json!({})).await["text"],
+        "edited body"
+    );
+    {
+        let state = client.0.lock().unwrap();
+        assert!(
+            !state.write,
+            "selected writes must not widen the capability"
+        );
+        assert_eq!(state.mutations.len(), 3);
+        assert!(
+            matches!(&state.mutations[0].mutation, DriveMutation::CreateText { parent, .. } if *parent == reference("2"))
+        );
+        assert!(
+            state.mutations[1..]
+                .iter()
+                .all(|request| matches!(&request.mutation, DriveMutation::UpdateText { .. }))
+        );
+        assert!(state.uploads.is_empty());
+        // Check publication-time Host requests, not just effect-time mutation checks.
+        for (operation, node_id, range) in [
+            (
+                "drive.create_text",
+                "2",
+                folder_checks_start..folder_checks_end,
+            ),
+            (
+                "drive.update_text",
+                created["entry"]["metadata"]["entry"]["node_id"]
+                    .as_str()
+                    .unwrap(),
+                file_checks_start..file_checks_end,
+            ),
+        ] {
+            let checks: Vec<_> = state.authorizations[range]
+                .iter()
+                .filter(|check| check.operation == operation)
+                .collect();
+            assert!(!checks.is_empty(), "missing Host check for {operation}");
+            let expected = PermissionResource::DriveEntry {
+                workspace_id: "workspace".into(),
+                node_id: node_id.into(),
+            };
+            assert!(
+                checks.iter().all(|check| check.resource == expected),
+                "{operation} must bind the actual parent/file: {checks:?}"
+            );
+        }
+    }
+    // Refresh after the successful edit so stale content membership cannot be
+    // the reason the later Invoke fails. Only revocation changes after this read.
+    let (edit_ref, _) = model_interface(&tools, selected, &Contract::Edit.reference().name).await;
+    // Cached common write membership must not survive revocation into dispatch.
+    let count = client.0.lock().unwrap().requests.len();
+    client.0.lock().unwrap().revoked = true;
+    assert!(
+        tools["Invoke"]
+            .execute(
+                &json!({"path":selected,"interface":edit_ref,"operation":"edit","arguments":{"old_string":"edited","new_string":"revoked"}})
+                    .to_string(),
+                execution(),
+            )
+            .await
+            .is_err()
+    );
+    let state = client.0.lock().unwrap();
+    assert_eq!(
+        state.requests.len(),
+        count,
+        "revoked cached Invoke must not dispatch"
+    );
+    assert_eq!(state.mutations.len(), 3);
 }
 
 #[tokio::test]
