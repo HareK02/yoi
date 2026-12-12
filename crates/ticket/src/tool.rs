@@ -115,7 +115,8 @@ const CREATE_DESCRIPTION: &str = "Create a Ticket through the configured typed T
 const EDIT_ITEM_DESCRIPTION: &str = "Edit a Ticket item through the configured typed Ticket backend. \
 This updates the current item title and/or initial comment body without adding a discussion entry. Intended for \
 User/Companion authoring surfaces, not Orchestrator implementation control.";
-const EDIT_POST_DESCRIPTION: &str = "Edit an initial or discussion comment by stable event_ref and exact expected_body. \
+const EDIT_POST_DESCRIPTION: &str = "Edit an initial or own discussion comment by stable event_ref and exact expected_body. \
+Discussion comments require the authenticated original author; initial requirements retain separate authoring permissions. \
 Preserves original author and time and records edit metadata without adding a discussion entry. \
 System events and case judgments cannot be edited. The Workspace backend supplies the authenticated editor.";
 const LIST_DESCRIPTION: &str = "Query Tickets from the configured typed Ticket backend as a bounded \
@@ -1964,7 +1965,8 @@ fn ticket_event_json(event: &crate::TicketEvent, body_max_bytes: usize) -> Value
             "body": truncate_text(&input.body, body_max_bytes),
             "body_truncated": input.body.len() > body_max_bytes,
         })),
-        "editable": event.kind == TicketEventKind::Comment,
+        "editable": event.kind == TicketEventKind::Comment
+            && (event.is_initial || event.author.as_deref() == Some(default_author().as_str())),
         "event_ref": event.event_ref,
         "is_initial": event.is_initial,
         "kind": event.kind.as_str(),

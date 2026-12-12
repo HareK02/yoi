@@ -431,6 +431,9 @@ pub struct TicketFeatureConfig {
     pub intake: bool,
     #[serde(default)]
     pub workflow: bool,
+    /// Configure coordination reads without enabling handling mutations; grants remain separate.
+    #[serde(default)]
+    pub coordination_read: bool,
 }
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Default)]

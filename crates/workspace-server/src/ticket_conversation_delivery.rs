@@ -779,7 +779,7 @@ mod tests {
                     event_ref: receipt.event_ref.clone(),
                     expected_body: input.body.clone(),
                     body: "EDITED text must not replace the original delivery".into(),
-                    author: "writer".into(),
+                    author: "user:writer".into(),
                 },
             )
             .unwrap();
@@ -848,7 +848,7 @@ mod tests {
                     event_ref: receipt.event_ref.clone(),
                     expected_body: input.body.clone(),
                     body: "Current editable text".into(),
-                    author: "writer".into(),
+                    author: "user:writer".into(),
                 },
             )
             .unwrap();
@@ -1320,7 +1320,7 @@ mod tests {
                     event_ref: receipt.event_ref.clone(),
                     expected_body: receipt.body.clone(),
                     body: "EDITED runtime post must not be the notification input".into(),
-                    author: "writer".into(),
+                    author: "user:writer".into(),
                 },
             )
             .unwrap();

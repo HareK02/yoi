@@ -4,6 +4,10 @@
 use super::*;
 use ticket::{TicketConversationComment, TicketConversationPrincipal};
 
+mod post_edits {
+    include!("ticket_post_edit_tests.rs");
+}
+
 async fn response_body(api: &WorkspaceApi, request: Request<Body>, expected: StatusCode) -> String {
     let result = build_router(api.clone()).oneshot(request).await.unwrap();
     let status = result.status();
@@ -387,7 +391,7 @@ async fn conversation_rejects_spoofing_foreign_recipients_and_revoked_source_wit
                 event_ref: post["event_ref"].as_str().unwrap().into(),
                 expected_body: "original input".into(),
                 body: "edited input".into(),
-                author: "fixture-editor".into(),
+                author: format!("user:{}", post["author"]["account_id"].as_str().unwrap()),
             },
         )
         .unwrap();

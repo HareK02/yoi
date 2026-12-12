@@ -21,10 +21,8 @@ function assertThrows(operation: () => unknown, _type: typeof Error): void {
 import { fixtureDetail, fixturePost } from "../home/dashboard.test-fixtures.ts";
 import {
   historyGaps,
-  historyRefreshCursors,
   mergeHistory,
   readHistoryPage,
-  refreshHistory,
   replacePost,
 } from "./ticket-timeline.ts";
 const post = (sequence: number) =>
@@ -114,44 +112,7 @@ Deno.test("history read connects numeric cursors to the strict detail parser and
   assertThrows(() => historyGaps([post(-1)]), Error);
 });
 
-Deno.test("refresh re-reads retained boundaries and latest, failing atomically instead of empty history", async () => {
-  const calls: Array<number | null> = [];
-  const read = async (cursor: number | null) => {
-    calls.push(cursor);
-    return {
-      ...fixtureDetail(),
-      events: cursor === null ? [post(10)] : [post(1), post(2)],
-    };
-  };
-  const pages = await refreshHistory([3, 3], read);
-  assertEquals(calls, [3, null]);
-  assertEquals(pages.flatMap((p) => p.events.map((e) => e.sequence)), [
-    1,
-    2,
-    10,
-  ]);
-  let rejected = false;
-  try {
-    await refreshHistory([3], async (cursor) => {
-      if (cursor === 3) throw Error("denied");
-      return read(cursor);
-    });
-  } catch {
-    rejected = true;
-  }
-  assertEquals(rejected, true);
-});
-
-Deno.test("refresh covers all loaded intervals without fetching a large unseen gap", () => {
-  const events = [
-    ...Array.from({ length: 205 }, (_, i) => post(i + 50)),
-    post(900),
-    post(901),
-  ];
-  assertEquals(historyRefreshCursors(events), [55, 155, 255, 902]);
-});
-
-Deno.test("same-digest refresh keeps the full body but takes current editability; a new digest invalidates cached text", () => {
+Deno.test("same-digest incoming page keeps the full body but takes current editability; a new digest invalidates cached text", () => {
   const complete = post(3);
   const preview = {
     ...complete,

@@ -51,6 +51,8 @@ mod notification_diagnostics;
 mod parent_links;
 mod related_workers_public;
 mod results;
+#[cfg(test)]
+mod surface_tests;
 mod tags;
 
 use crate::feature::contracts::{
@@ -670,6 +672,8 @@ pub struct TicketFeatureAccess {
     pub thread: bool,
     pub intake: bool,
     pub workflow: bool,
+    /// Read-only coordination surface, not a Host authorization grant.
+    pub coordination_read: bool,
 }
 
 impl TicketFeatureAccess {
@@ -679,6 +683,7 @@ impl TicketFeatureAccess {
             thread: false,
             intake: false,
             workflow: false,
+            coordination_read: false,
         }
     }
 
@@ -688,6 +693,7 @@ impl TicketFeatureAccess {
             thread: true,
             intake: false,
             workflow: false,
+            coordination_read: false,
         }
     }
 
@@ -697,6 +703,7 @@ impl TicketFeatureAccess {
             thread: true,
             intake: true,
             workflow: false,
+            coordination_read: false,
         }
     }
 
@@ -706,6 +713,7 @@ impl TicketFeatureAccess {
             thread: true,
             intake: false,
             workflow: true,
+            coordination_read: false,
         }
     }
 
@@ -715,6 +723,7 @@ impl TicketFeatureAccess {
             thread: true,
             intake: false,
             workflow: false,
+            coordination_read: false,
         }
     }
 
@@ -724,7 +733,12 @@ impl TicketFeatureAccess {
             thread: false,
             intake: false,
             workflow: false,
+            coordination_read: false,
         }
+    }
+
+    fn reads_coordination(self) -> bool {
+        self.coordination_read || self.authoring || self.workflow
     }
 
     pub fn tool_names(self) -> Vec<&'static str> {
@@ -739,20 +753,25 @@ impl TicketFeatureAccess {
                 assignment_tracking::TOOL_NAMES
                     .iter()
                     .copied()
-                    .filter(|name| *name != "TicketAssignmentTrackingUpdate" || self.workflow),
+                    .filter(|name| {
+                        if *name == "TicketAssignmentTrackingUpdate" {
+                            self.workflow
+                        } else {
+                            self.reads_coordination()
+                        }
+                    }),
             )
             .chain(
                 assignment_public::TOOL_NAMES
                     .iter()
                     .copied()
                     .filter(|name| {
-                        assignment_public::READ_TOOL_NAMES.contains(name)
+                        (*name == "TicketImplementationResultQuery"
+                            || (assignment_public::READ_TOOL_NAMES.contains(name)
+                                && self.reads_coordination()))
                             || self.authoring
                             || self.workflow
-                            || (matches!(
-                                *name,
-                                "TicketAssignmentAnswer" | "TicketImplementationResult"
-                            ) && self.thread)
+                            || (*name == "TicketImplementationResult" && self.thread)
                     }),
             )
             .chain(
@@ -763,7 +782,10 @@ impl TicketFeatureAccess {
                         *name == "TicketRelatedWorkersQuery" || self.authoring || self.workflow
                     }),
             )
-            .chain(std::iter::once(notification_diagnostics::NAME))
+            .chain(
+                std::iter::once(notification_diagnostics::NAME)
+                    .filter(|_| self.reads_coordination()),
+            )
             .chain(
                 parent_links::TOOL_NAMES.iter().copied().filter(|name| {
                     *name == "TicketChildrenQuery" || self.authoring || self.workflow
@@ -788,12 +810,8 @@ const READ_ONLY_TOOL_NAMES: &[&str] = &[
     "QueryTicket",
     "ShowTicket",
     "WorkspaceTagList",
-    "TicketAssignmentTrackingQuery",
-    "TicketAssignmentTrackingHistory",
-    "TicketAssignmentsQuery",
-    "TicketAssignmentDiagnostics",
     "TicketImplementationResultQuery",
-    "NotificationDiagnostics",
+    "TicketRelatedWorkersQuery",
     "TicketChildrenQuery",
 ];
 
@@ -826,8 +844,6 @@ const WORKSPACE_AUTHORING_TOOL_NAMES: &[&str] = &[
     "TicketTagsSet",
     "TicketAssignmentTrackingQuery",
     "TicketAssignmentTrackingHistory",
-    "TicketRelatedWorkerAdd",
-    "TicketRelatedWorkersQuery",
     "TicketOrchestratorAssign",
     "TicketOrchestratorClear",
     "TicketAssignmentsQuery",
@@ -835,6 +851,8 @@ const WORKSPACE_AUTHORING_TOOL_NAMES: &[&str] = &[
     "TicketAssignmentAnswer",
     "TicketImplementationResult",
     "TicketImplementationResultQuery",
+    "TicketRelatedWorkerAdd",
+    "TicketRelatedWorkersQuery",
     "NotificationDiagnostics",
     "TicketParentSet",
     "TicketChildrenQuery",
@@ -857,8 +875,6 @@ const WORKFLOW_TOOL_NAMES: &[&str] = &[
     "TicketAssignmentTrackingQuery",
     "TicketAssignmentTrackingHistory",
     "TicketAssignmentTrackingUpdate",
-    "TicketRelatedWorkerAdd",
-    "TicketRelatedWorkersQuery",
     "TicketOrchestratorAssign",
     "TicketOrchestratorClear",
     "TicketAssignmentsQuery",
@@ -866,6 +882,8 @@ const WORKFLOW_TOOL_NAMES: &[&str] = &[
     "TicketAssignmentAnswer",
     "TicketImplementationResult",
     "TicketImplementationResultQuery",
+    "TicketRelatedWorkerAdd",
+    "TicketRelatedWorkersQuery",
     "NotificationDiagnostics",
     "TicketParentSet",
     "TicketChildrenQuery",
@@ -4304,6 +4322,7 @@ mod tests {
                 thread: true,
                 intake: true,
                 workflow: true,
+                coordination_read: false,
             },
         ] {
             let normal = enabled_ticket_definitions(client.clone(), access);
@@ -4451,9 +4470,8 @@ mod tests {
             .unwrap_err();
 
         assert!(
-            error
-                .to_string()
-                .contains("Ticket operation authorization failed")
+            matches!(error, TicketError::AuthorizationUnconfirmed(_)),
+            "{error}"
         );
     }
 

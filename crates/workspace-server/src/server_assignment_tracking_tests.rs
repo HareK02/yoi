@@ -2424,6 +2424,9 @@ async fn generic_delegated_worker_authors_with_operation_grants_but_cannot_self_
             "ticket.assignment.clear",
             "ticket.assignment.answer",
             "ticket.assignment.update",
+            "ticket.assignment.query",
+            "ticket.assignment.history",
+            "ticket.assignment.diagnostics",
         ],
     );
     let (_, authorization) = test_worker_policy_authorizations(
@@ -2484,6 +2487,25 @@ async fn generic_delegated_worker_authors_with_operation_grants_but_cannot_self_
         saved["assignment"]["assigned_by"],
         format!("worker:{}/{worker_id}", body.runtime_id)
     );
+    // Explicit non-body read authority is independent of Profile name and lineage.
+    let read_paths = [
+        tracking_path(&ticket),
+        format!("{}/history?assignment_id={}&limit=1", tracking_path(&ticket), current.assignment_id),
+        format!("{}/assignments?limit=1", tracking_path(&ticket)),
+        format!("/api/w/{TEST_WORKSPACE_ID}/tickets/{ticket}/assignment-diagnostics?assignment_id={}&limit=1", current.assignment_id),
+    ];
+    let before_reads = api.store.get_ticket_assignment_tracking(TEST_WORKSPACE_ID, &ticket, &current.assignment_id).unwrap().unwrap();
+    for (index, path) in read_paths.iter().enumerate() {
+        let result = tracking_response(app.clone(), runtime_source_request(&identity, Some(worker_id), "GET", path, Vec::new()), StatusCode::OK).await;
+        match index {
+            0 => assert_eq!(result[0]["assignment_id"], current.assignment_id),
+            1 => assert_eq!(result["items"][0]["event_id"], json!(current.last_event_id)),
+            2 => assert_eq!(result["items"][0]["assignment_id"], current.assignment_id),
+            3 => assert_eq!(result["assignment_id"], current.assignment_id),
+            _ => unreachable!(),
+        }
+    }
+    assert_eq!(api.store.get_ticket_assignment_tracking(TEST_WORKSPACE_ID, &ticket, &current.assignment_id).unwrap().unwrap(), before_reads);
     // Operation policy alone never makes a background Worker the Subject body.
     tracking_response(
         app.clone(),
@@ -2556,6 +2578,9 @@ async fn generic_delegated_worker_authors_with_operation_grants_but_cannot_self_
         ),
     ] {
         tracking_response(app.clone(), request, StatusCode::FORBIDDEN).await;
+    }
+    for path in &read_paths {
+        tracking_response(app.clone(), runtime_source_request(&identity, Some(worker_id), "GET", path, Vec::new()), StatusCode::FORBIDDEN).await;
     }
     let retained = api
         .store

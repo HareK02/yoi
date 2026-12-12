@@ -307,7 +307,7 @@ fn editable_comment_preserves_immutable_sent_input_without_assignment_dependency
                 event_ref: post.event_ref.clone(),
                 expected_body: post.body.clone(),
                 body: "Edited presentation only".into(),
-                author: "editor".into(),
+                author: post.author.clone().unwrap(),
             },
         )
         .unwrap();
@@ -322,7 +322,7 @@ fn editable_comment_preserves_immutable_sent_input_without_assignment_dependency
     assert_eq!(sent_input.body, "Original sent body");
     assert_eq!(edited_post.author, post.author);
     assert_eq!(edited_post.at, post.at);
-    assert_eq!(edited_post.edited_by.as_deref(), Some("editor"));
+    assert_eq!(edited_post.edited_by, post.author);
     assert!(edited_post.edited_at.is_some());
     backend
         .add_event(

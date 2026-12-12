@@ -62,25 +62,86 @@ test("candidate permission failure is explicit and plain @text never guesses a r
   expect(input).toHaveProperty("value", "@Mika");
 });
 
-test("header resource editing replaces the list, retains failed drafts, and cancel restores saved targets", async () => {
+test("resource row edit retains other rows, failed drafts, and cancel restores saved values", async () => {
   const source = data();
-  source.ticket.data.targets = [{ repository_key: "main", ref_selector: "develop", access: "read_write" }];
+  source.ticket.data.targets = [
+    { repository_key: "main", ref_selector: "develop", access: "read_write" },
+    { repository_key: "docs", ref_selector: "published", access: "read_only" },
+  ];
   let patch: unknown;
   install((_path, init) => {
     if (init?.method === "PATCH") { patch = JSON.parse(String(init.body)); return new Response("Conflict", { status: 409 }); }
     return new Response(null, { status: 403 });
   });
   const view = render(PageContent, { data: source });
-  const resources = within(view.getByRole("region", { name: "Repository resources" }));
+  const region = view.getByRole("region", { name: "Repository resources" });
+  const resources = within(region);
   expect(resources.getByText("develop")).toBeTruthy();
-  await fireEvent.click(resources.getByRole("button", { name: "Edit resources" }));
-  expect(resources.queryByText("develop", { selector: "code" })).toBeNull();
+  const menu = region.querySelector<HTMLDetailsElement>("details.ticket-resource-actions")!;
+  expect(menu.open).toBe(false);
+  expect(menu.querySelector("summary")?.getAttribute("aria-label")).toBe("Actions for resource main");
+  await fireEvent.click(menu.querySelector("summary")!);
+  await fireEvent.click(within(menu).getByRole("button", { name: "Edit resource" }));
+  expect(resources.getByText("published", { selector: "code" })).toBeTruthy();
+  expect(resources.getAllByRole("textbox", { name: "Ref selector" })).toHaveLength(1);
   await fireEvent.input(resources.getByRole("textbox", { name: "Ref selector" }), { target: { value: "work/ux" } });
-  await fireEvent.click(resources.getByRole("button", { name: "Save targets" }));
-  await waitFor(() => expect(patch).toEqual({ target: { action: "set", targets: [{ repository_key: "main", ref_selector: "work/ux", access: "read_write" }] } }));
+  await fireEvent.click(resources.getByRole("button", { name: "Save resource" }));
+  await waitFor(() => expect(resources.getByRole("alert").textContent).toContain("409"));
+  expect(patch).toEqual({ target: { action: "set", targets: [
+    { repository_key: "main", ref_selector: "work/ux", access: "read_write" },
+    { repository_key: "docs", ref_selector: "published", access: "read_only" },
+  ] } });
   expect(resources.getByRole("textbox", { name: "Ref selector" })).toHaveProperty("value", "work/ux");
-  await fireEvent.click(resources.getByRole("button", { name: "Cancel resource edit" }));
-  expect(resources.getByText("develop")).toBeTruthy();
-  await fireEvent.click(resources.getByRole("button", { name: "Edit resources" }));
+  await fireEvent.click(resources.getByRole("button", { name: "Cancel" }));
+  expect(resources.getByText("develop", { selector: "code" })).toBeTruthy();
+  expect(resources.getByText("published", { selector: "code" })).toBeTruthy();
+  const currentMenu = region.querySelector("details.ticket-resource-actions")!;
+  await fireEvent.click(currentMenu.querySelector("summary")!);
+  await fireEvent.click(within(currentMenu as HTMLElement).getByRole("button", { name: "Edit resource" }));
   expect(resources.getByRole("textbox", { name: "Ref selector" })).toHaveProperty("value", "develop");
+});
+
+test("cancelling a resource add keeps existing rows; row removal and final clear use the array PATCH contract", async () => {
+  const source = data();
+  const main = { repository_key: "main", ref_selector: "develop", access: "read_write" as const };
+  const docs = { repository_key: "docs", ref_selector: "published", access: "read_only" as const };
+  source.ticket.data.targets = [main, docs];
+  source.repositories.data.items.push({ ...source.repositories.data.items[0], repository_key: "docs" });
+  const writes: unknown[] = [];
+  let current = structuredClone(source.ticket.data);
+  install((_path, init) => {
+    if (init?.method === "PATCH") {
+      const patch = JSON.parse(String(init.body));
+      writes.push(patch);
+      current = { ...current, targets: patch.target.action === "clear" ? [] : patch.target.targets };
+      return Response.json(current);
+    }
+    return new Response(null, { status: 403 });
+  });
+  const view = render(PageContent, { data: source });
+  const region = view.getByRole("region", { name: "Repository resources" });
+  const resources = within(region);
+  await fireEvent.click(resources.getByRole("button", { name: "Add repository resource" }));
+  expect(resources.getByText("develop", { selector: "code" })).toBeTruthy();
+  expect(resources.getByText("published", { selector: "code" })).toBeTruthy();
+  await fireEvent.input(resources.getByRole("textbox", { name: "Ref selector" }), { target: { value: "Cancelled add draft" } });
+  expect(resources.getByRole("button", { name: "Add resource" })).toHaveProperty("disabled", true);
+  await fireEvent.click(resources.getByRole("button", { name: "Cancel" }));
+  expect(writes).toEqual([]);
+  expect(resources.queryByRole("form", { name: "Add repository resource" })).toBeNull();
+  expect(resources.getByText("develop", { selector: "code" })).toBeTruthy();
+  expect(resources.getByText("published", { selector: "code" })).toBeTruthy();
+  // Repository selection, duplicate suppression and successful add are covered
+  // by ticket_followup_ux_test.ts in Chromium. happyDOM does not reliably apply
+  // repeated select changes through Svelte's select binding.
+  for (const [key, expected] of [["main", [docs]], ["docs", []]] as const) {
+    const summary = region.querySelector(`summary[aria-label="Actions for resource ${key}"]`)!;
+    await fireEvent.click(summary);
+    await fireEvent.click(within(summary.parentElement!).getByRole("button", { name: "Remove resource" }));
+    await waitFor(() => expect(region.querySelector(`summary[aria-label="Actions for resource ${key}"]`)).toBeNull());
+    expect(writes.at(-1)).toEqual({ target: expected.length ? { action: "set", targets: expected } : { action: "clear" } });
+  }
+  expect(resources.getByText("No repository targets.")).toBeTruthy();
+  expect(resources.queryByRole("button", { name: "Save targets" })).toBeNull();
+  expect(resources.queryByRole("button", { name: "Edit resources" })).toBeNull();
 });

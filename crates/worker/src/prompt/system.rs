@@ -480,6 +480,7 @@ mod tests {
                 thread: config.thread,
                 intake: config.intake,
                 workflow: config.workflow,
+                coordination_read: config.coordination_read,
             },
         );
         assert!(!tools.iter().any(|meta| matches!(

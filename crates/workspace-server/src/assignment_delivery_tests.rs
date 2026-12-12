@@ -1021,7 +1021,7 @@ async fn assignment_content_edits_are_atomic_durable_inputs_without_appending_po
                 event_ref: comment.event_ref,
                 expected_body: comment.body,
                 body: ticket::MarkdownText::new("Edited discussion"),
-                author: "fixture-editor".into(),
+                author: comment.author.unwrap(),
             },
         )
         .unwrap();
@@ -1833,14 +1833,14 @@ async fn comment_input_edit_preserves_pending_delivery_snapshot_receipt_and_hand
     assert_eq!(original.sent_input.as_ref().unwrap().body, "Explicit continuing answer");
     backend.edit_post("tracking".into(), ticket::TicketPostEdit {
         event_ref: original.event_ref.clone(), expected_body: original.body.clone(),
-        body: ticket::MarkdownText::new("Edited conversation, not a resend"), author: "fixture-editor".into(),
+        body: ticket::MarkdownText::new("Edited conversation, not a resend"), author: original.author.clone().unwrap(),
     }).unwrap();
     let post = backend.show("tracking".into()).unwrap().events.last().unwrap().clone();
     assert_eq!(post.event_ref, original.event_ref);
     assert_eq!(post.author, original.author);
     assert_eq!(post.sent_input, original.sent_input);
     let public = crate::authority::ticket_event_detail(0, &post);
-    assert!(public.editable);
+    assert!(!public.editable, "viewerless projection grants no edit eligibility");
     assert_eq!(public.kind, "comment");
     assert_eq!(public.sent_input.unwrap().body, "Explicit continuing answer");
     assert_eq!(public.body.as_deref(), Some("Edited conversation, not a resend"));

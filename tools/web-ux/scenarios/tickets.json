@@ -36,7 +36,7 @@
       "id": "posts",
       "label": "Discussion with initial post and edited replies",
       "path": "/w/tickets-posts/tickets/T-900",
-      "goal": "Read and edit any discussion post without changing Ticket metadata",
+      "goal": "Read discussion and edit only own posts; initial requirement authoring remains separate",
       "dataState": "Four realistic posts, distinct authors, original and edited times",
       "ready": {
         "kind": "selector",
@@ -54,7 +54,11 @@
           "interaction": [
             {
               "action": "click",
-              "selector": ".ticket-timeline article:first-of-type button"
+              "selector": ".ticket-timeline article:first-of-type header details.ticket-post-actions > summary"
+            },
+            {
+              "action": "click",
+              "selector": ".ticket-timeline article:first-of-type button:has-text(\"Edit post\")"
             }
           ],
           "fullPage": true
@@ -65,7 +69,7 @@
           "interaction": [
             {
               "action": "click",
-              "selector": ".ticket-timeline article:first-of-type button[type=button]"
+              "selector": ".ticket-timeline article:first-of-type button:has-text(\"Cancel post edit\")"
             },
             {
               "action": "click",

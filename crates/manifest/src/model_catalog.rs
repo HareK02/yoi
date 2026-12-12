@@ -12,6 +12,16 @@
 //! [`resolve_model_manifest`] is the single entry point for resolving either ref
 //! or inline [`crate::ModelManifest`] declarations into a final [`ModelConfig`],
 //! including validation before passing it to the wire layer.
+//!
+//! OpenRouter is no longer supplied by the builtin catalogs. Profiles using
+//! `openrouter/<model_id>` now fail with [`ResolveError::UnknownProvider`] unless
+//! the user explicitly supplies that provider. No other provider is substituted.
+//! To keep a custom route, the user can define their own provider/model catalogs
+//! (each replaces its entire builtin catalog), or remove `ref` and supply inline
+//! `scheme`, `base_url`, `model_id`, and `auth`, with appropriate capabilities and
+//! context limits. Endpoint compatibility remains the user's responsibility.
+//! Catalog withdrawal does not rewrite user configuration, secrets, or saved
+//! Sessions; previously saved model declarations are not migrated automatically.
 
 use std::path::{Path, PathBuf};
 
@@ -236,9 +246,9 @@ pub fn load_models_from(path: &Path) -> Result<Vec<ModelEntry>, CatalogError> {
 // --- ref resolution / manifest → ModelConfig ---------------------------------
 
 /// Splits `<provider_id>/<model_id>` once, at the first `/`.
-/// Model IDs containing `/`, such as OpenRouter's
-/// `openrouter/anthropic/claude-sonnet-4.6`, resolve as provider=`openrouter`,
-/// model_id=`anthropic/claude-sonnet-4.6`.
+/// A user-defined router ref `my-router/namespace/model` resolves as
+/// provider=`my-router`, model_id=`namespace/model`. The provider must exist
+/// in the selected catalog.
 fn split_ref(s: &str) -> Option<(&str, &str)> {
     let (provider, rest) = s.split_once('/')?;
     if provider.is_empty() || rest.is_empty() {
@@ -561,6 +571,113 @@ mod tests {
         };
         let err = resolve_with_catalogs(&manifest, &providers, &models).unwrap_err();
         assert!(matches!(err, ResolveError::MalformedRef(_)));
+    }
+
+    #[test]
+    fn builtin_catalogs_withdraw_openrouter_without_redirecting_refs() {
+        let providers = load_builtin_providers().unwrap();
+        let models = load_builtin_models().unwrap();
+        assert!(!providers.iter().any(|provider| provider.id == "openrouter"));
+        assert!(!models.iter().any(|model| model.provider == "openrouter"));
+
+        let manifest = ModelManifest {
+            ref_: Some("openrouter/anthropic/claude-sonnet-4.6".into()),
+            ..Default::default()
+        };
+        assert!(matches!(
+            resolve_with_catalogs(&manifest, &providers, &models),
+            Err(ResolveError::UnknownProvider(id)) if id == "openrouter"
+        ));
+    }
+
+    #[test]
+    fn builtin_models_resolve_through_their_own_provider() {
+        let providers = load_builtin_providers().unwrap();
+        let models = load_builtin_models().unwrap();
+        for model in &models {
+            let provider = providers
+                .iter()
+                .find(|provider| provider.id == model.provider)
+                .unwrap_or_else(|| panic!("orphan model {}/{}", model.provider, model.id));
+            let manifest = ModelManifest {
+                ref_: Some(format!("{}/{}", model.provider, model.id)),
+                ..Default::default()
+            };
+            let config = resolve_with_catalogs(&manifest, &providers, &models).unwrap();
+            assert_eq!(config.model_id, model.id);
+            assert_eq!(config.scheme, provider.scheme);
+            assert_eq!(config.base_url, provider.base_url);
+            assert_eq!(config.auth, auth_hint_to_ref(&provider.auth_hint));
+        }
+    }
+
+    #[test]
+    fn user_catalogs_can_explicitly_supply_openrouter_over_chat() {
+        let dir = tempfile::tempdir().unwrap();
+        let provider_path = dir.path().join("providers.toml");
+        let model_path = dir.path().join("models.toml");
+        std::fs::write(
+            &provider_path,
+            r#"
+[[provider]]
+id = "openrouter"
+display_name = "User-managed router"
+scheme = "openai_chat"
+base_url = "https://router.example.invalid"
+auth_hint = { kind = "secret_ref", ref = "user/router/key" }
+"#,
+        )
+        .unwrap();
+        std::fs::write(
+            &model_path,
+            r#"
+[[model]]
+id = "namespace/model"
+provider = "openrouter"
+context_window = 32000
+"#,
+        )
+        .unwrap();
+        let providers = load_providers_from(&provider_path).unwrap();
+        let models = load_models_from(&model_path).unwrap();
+        let manifest: ModelManifest =
+            toml::from_str(r#"ref = "openrouter/namespace/model""#).unwrap();
+        let config = resolve_with_catalogs(&manifest, &providers, &models).unwrap();
+        assert_eq!(config.scheme, SchemeKind::OpenaiChat);
+        assert_eq!(config.model_id, "namespace/model");
+        assert_eq!(
+            config.base_url.as_deref(),
+            Some("https://router.example.invalid")
+        );
+        assert_eq!(
+            config.auth,
+            AuthRef::SecretRef {
+                ref_: "user/router/key".into()
+            }
+        );
+        assert_eq!(config.context_window, 32000);
+    }
+
+    #[test]
+    fn inline_openai_schemes_do_not_require_a_builtin_provider() {
+        let providers = load_builtin_providers().unwrap();
+        let models = load_builtin_models().unwrap();
+        for scheme in [SchemeKind::OpenaiChat, SchemeKind::OpenaiResponses] {
+            let manifest = ModelManifest {
+                scheme: Some(scheme),
+                model_id: Some("namespace/custom-model".into()),
+                base_url: Some("https://custom.example.invalid".into()),
+                auth: Some(AuthRef::SecretRef {
+                    ref_: "user/custom/key".into(),
+                }),
+                ..Default::default()
+            };
+            let config = resolve_with_catalogs(&manifest, &providers, &models).unwrap();
+            assert_eq!(config.scheme, scheme);
+            assert_eq!(config.model_id, "namespace/custom-model");
+            assert_eq!(config.base_url, manifest.base_url);
+            assert_eq!(Some(config.auth), manifest.auth);
+        }
     }
 
     #[test]

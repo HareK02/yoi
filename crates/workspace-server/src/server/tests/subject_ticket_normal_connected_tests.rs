@@ -393,6 +393,31 @@ impl NormalModel {
         done()
     }
     async fn editor(&self, request: &agen::llm_client::Request, input: Value) -> Vec<Event> {
+        for forbidden in [
+            "TicketAssignmentTrackingQuery",
+            "TicketAssignmentTrackingHistory",
+            "TicketAssignmentsQuery",
+            "TicketAssignmentDiagnostics",
+            "NotificationDiagnostics",
+            "TicketAssignmentAnswer",
+        ] {
+            assert!(
+                !request.tools.iter().any(|tool| tool.name == forbidden),
+                "bounded Coder exposed {forbidden}"
+            );
+        }
+        for required in [
+            "ShowTicket",
+            "Read",
+            "Write",
+            "Bash",
+            "TicketImplementationResult",
+        ] {
+            assert!(
+                request.tools.iter().any(|tool| tool.name == required),
+                "missing {required}"
+            );
+        }
         let ticket = input["ticket"].as_str().unwrap();
         let Some(requirements) = success(request, "normal-editor-requirements") else {
             return call(

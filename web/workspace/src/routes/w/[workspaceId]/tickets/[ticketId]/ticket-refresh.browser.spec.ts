@@ -19,85 +19,83 @@ function setup() {
   return { ticket, data };
 }
 
-test.each([false, true])("reference failure=%s does not block current detail or discard loaded range and drafts", async (failReference) => {
+test.each([false, true])("permalink read failure=%s does not block route delivery or discard loaded range and drafts", async (failReference) => {
   const { ticket, data } = setup();
   data.postRef = "outside:7";
   const fresh = structuredClone(ticket);
   fresh.assignment_tracking[0].tracking = { status: "waiting", progress: "Latest progress" };
   const older = fixturePost("Loaded earlier probe range", { event_ref: "post:80", sequence: 80, is_initial: false });
-  const reference = fixturePost("Reference admitted at first read", { event_ref: "outside:7", sequence: 7, is_initial: false });
-  let phase = 1;
+  const reference = fixturePost("Referenced outside the current range", { event_ref: "outside:7", sequence: 7, is_initial: false });
   let referenceReads = 0;
   const historyCursors: unknown[] = [];
   vi.stubGlobal("fetch", vi.fn(async (input: string, init?: RequestInit) => {
     const path = String(input);
     if (path.includes("/posts/")) {
       referenceReads++;
-      return phase === 2 && failReference
+      return failReference
         ? new Response("SYNTHETIC_PRIVATE_REJECTION", { status: 403 })
         : Response.json(reference);
     }
     if (path.endsWith("/show")) {
       const body = JSON.parse(String(init?.body));
       historyCursors.push(body.event_cursor ?? null);
-      if (phase === 1) return Response.json({ ...ticket, events: [older] });
-      return Response.json(body.event_cursor == null ? fresh : { ...fresh, events: [older] });
+      return Response.json({ ...ticket, events: [older] });
     }
     return new Response(null, { status: 403 });
   }));
   const view = render(PageContent, { data });
-  await waitFor(() => expect(view.getByText("Reference admitted at first read", { selector: ".rich-markdown p" })).toBeTruthy());
+  if (failReference) {
+    // Other fixture reads can also fail with 403. Wait for the permalink's
+    // own error before paging, rather than accidentally observing participants.
+    await waitFor(() => expect(view.container.querySelector(".ticket-discussion [role=alert]")?.textContent).toContain("403"));
+    expect(view.container.textContent).not.toContain("SYNTHETIC_PRIVATE_REJECTION");
+  } else {
+    await waitFor(() => expect(view.getByText(reference.body!, { selector: ".rich-markdown p" })).toBeTruthy());
+  }
   await fireEvent.click(view.getByRole("button", { name: "Load earlier history" }));
-  await waitFor(() => expect(view.getByText("Loaded earlier probe range", { selector: ".rich-markdown p" })).toBeTruthy());
+  await waitFor(() => expect(view.getByText(older.body!, { selector: ".rich-markdown p" })).toBeTruthy());
   await fireEvent.input(view.getByRole("textbox", { name: "Comment" }), { target: { value: "Unsent reference probe draft" } });
   await fireEvent.click(view.getByRole("button", { name: "Edit title" }));
   await fireEvent.input(view.getByRole("textbox", { name: "Title" }), { target: { value: "Reference title draft" } });
   const beforeHistoryCount = historyCursors.length;
-  phase = 2;
-  await fireEvent.click(view.getByRole("button", { name: "Refresh history" }));
+  await view.rerender({ data: { ...data, ticket: { data: fresh, error: null } } });
   await waitFor(() => expect(view.getByText("Latest progress")).toBeTruthy());
   expect(view.getByText("Self-reported handling: waiting")).toBeTruthy();
-  if (failReference) {
-    await waitFor(() => expect(view.getAllByRole("alert").some(node => node.textContent?.includes("Referenced post refresh failed"))).toBe(true));
-    expect(view.container.textContent).toContain("403");
-    expect(view.container.textContent).not.toContain("SYNTHETIC_PRIVATE_REJECTION");
-    expect(view.getByText("Reference admitted at first read", { selector: ".rich-markdown p" })).toBeTruthy();
-  } else {
-    expect(view.queryAllByRole("alert").some(node => node.textContent?.includes("refresh failed"))).toBe(false);
-  }
-  expect(referenceReads).toBe(2);
-  expect(historyCursors.length).toBeGreaterThan(beforeHistoryCount);
-  expect(historyCursors.slice(beforeHistoryCount)).toContain(null);
-  expect(view.getByText("Loaded earlier probe range", { selector: ".rich-markdown p" })).toBeTruthy();
+  // Successfully loaded references stay cached. Rejected references are not
+  // loaded posts; route delivery may retry them, so do not impose a one-read
+  // cache contract on failures. Their rejection was verified before paging.
+  if (!failReference) expect(referenceReads).toBe(1);
+  expect(view.container.textContent).not.toContain("SYNTHETIC_PRIVATE_REJECTION");
+  expect(historyCursors).toHaveLength(beforeHistoryCount);
+  expect(view.getByText(older.body!, { selector: ".rich-markdown p" })).toBeTruthy();
+  if (!failReference) expect(view.getByText(reference.body!, { selector: ".rich-markdown p" })).toBeTruthy();
   expect(view.getByRole("textbox", { name: "Comment" })).toHaveProperty("value", "Unsent reference probe draft");
   expect(view.getByRole("textbox", { name: "Title" })).toHaveProperty("value", "Reference title draft");
+  expect(view.queryByRole("textbox", { name: "Post reference" })).toBeNull();
+  expect(view.queryByRole("button", { name: "Refresh history" })).toBeNull();
 });
 
-test("equal-detail delivery fences late history from an earlier same-Ticket read", async () => {
+test("equal-detail route delivery fences late pagination from an earlier same-Ticket read", async () => {
   const { ticket, data } = setup();
-  const stale = structuredClone(ticket);
-  stale.assignment_tracking[0].tracking = { status: "waiting", progress: "Obsolete response must not display" };
-  let phase = "initial";
+  const stale = { ...structuredClone(ticket), events: [fixturePost("Obsolete history must not display", { event_ref: "stale:80", sequence: 80, is_initial: false })] };
   let started = false;
   let release!: (value: Response) => void;
   const pending = new Promise<Response>(resolve => { release = resolve; });
   vi.stubGlobal("fetch", vi.fn(async (input: string) => {
-    if (String(input).endsWith("/show") && phase === "old") {
+    if (String(input).endsWith("/show")) {
       started = true;
       return await pending;
     }
     return new Response(null, { status: 403 });
   }));
   const view = render(PageContent, { data });
-  phase = "old";
-  await fireEvent.click(view.getByRole("button", { name: "Refresh history" }));
+  await fireEvent.click(view.getByRole("button", { name: "Load earlier history" }));
   await waitFor(() => expect(started).toBe(true));
-  phase = "new";
   await view.rerender({ data: structuredClone(data) });
-  await waitFor(() => expect(view.getByRole("button", { name: "Refresh history" })).toHaveProperty("disabled", false));
+  await waitFor(() => expect(view.getByRole("button", { name: "Load earlier history" })).toHaveProperty("disabled", false));
   release(Response.json(stale));
   await pending;
   await new Promise(resolve => setTimeout(resolve, 0));
-  expect(view.container.textContent).not.toContain("Obsolete response must not display");
+  expect(view.container.textContent).not.toContain("Obsolete history must not display");
   expect(view.getByText("Inspecting the view")).toBeTruthy();
 });

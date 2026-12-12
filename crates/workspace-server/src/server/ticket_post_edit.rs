@@ -1,0 +1,120 @@
+//! Post ownership is independent of Ticket requirement-authoring authority.
+//! The Host resolves stable identities before storage and before display-name projection;
+//! missing legacy authors and delegated Workers never inherit another principal's posts.
+use super::*;
+use ticket::TicketConversationPrincipal;
+
+pub(super) struct Editor {
+    legacy: String,
+    conversation: Option<String>,
+}
+
+fn principal_author(principal: &TicketConversationPrincipal) -> String {
+    match principal {
+        TicketConversationPrincipal::User { account_id } => format!("user:{account_id}"),
+        TicketConversationPrincipal::Subject { subject_id } => format!("subject:{subject_id}"),
+    }
+}
+
+impl Editor {
+    pub(super) fn authenticated(
+        api: &WorkspaceApi,
+        context: Option<&server_api::ServerRequestContext>,
+        source: Option<&WorkerMutationSource>,
+        ticket_id: &str,
+    ) -> ApiResult<Self> {
+        if let Some(source) = source {
+            subject_authorization::authorize(
+                api,
+                source,
+                &server_api::authorization::OperationAuthorizationRequest {
+                    operation: "ticket.edit_post".into(),
+                    resource: server_api::authorization::PermissionResource::Ticket {
+                        workspace_id: api.workspace_id().into(),
+                        ticket_id: ticket_id.into(),
+                    },
+                },
+            )?;
+            return Ok(Self {
+                legacy: format!("worker:{}/{}", source.runtime_id, source.worker_id),
+                conversation: subject_authorization::current_body_subject(api, source)?
+                    .map(|id| format!("subject:{id}")),
+            });
+        }
+        let context = context.ok_or_else(|| {
+            Error::WorkspacePermissionDenied("Post edits require an authenticated editor".into())
+        })?;
+        let actor = context.actor.as_ref().ok_or_else(|| {
+            Error::WorkspacePermissionDenied("Post edits require an authenticated editor".into())
+        })?;
+        if !api
+            .store
+            .workspace_account_has_access(api.workspace_id(), &actor.account_id)?
+        {
+            return Err(Error::WorkspacePermissionDenied(
+                "Current Workspace membership required".into(),
+            )
+            .into());
+        }
+        Ok(Self {
+            legacy: authenticated_ticket_post_author(context, None)?,
+            conversation: Some(format!("user:{}", actor.account_id)),
+        })
+    }
+
+    fn author_for(&self, post: &server_api::TicketEventDetail) -> Option<&str> {
+        if !post.is_initial && post.attributes.contains_key("conversation_author") {
+            self.conversation.as_deref()
+        } else {
+            Some(&self.legacy)
+        }
+    }
+
+    pub(super) fn can_edit(&self, post: &server_api::TicketEventDetail) -> bool {
+        if post.kind != "comment" {
+            return false;
+        }
+        if post.is_initial {
+            return true;
+        }
+        let owner = if let Some(value) = post.attributes.get("conversation_author") {
+            serde_json::from_str::<TicketConversationPrincipal>(value)
+                .ok()
+                .map(|principal| principal_author(&principal))
+        } else {
+            post.author.clone()
+        };
+        owner
+            .as_deref()
+            .is_some_and(|owner| self.author_for(post) == Some(owner))
+    }
+
+    pub(super) fn authorize(&self, post: &ticket::TicketEvent) -> ApiResult<String> {
+        if post.kind != ticket::TicketEventKind::Comment {
+            return Err(Error::Ticket(ticket::TicketError::Conflict(
+                "only comment posts can be edited".into(),
+            ))
+            .into());
+        }
+        let detail = crate::authority::ticket_event_detail(0, post);
+        if !self.can_edit(&detail) {
+            return Err(Error::WorkspacePermissionDenied(
+                "Only the original author may edit a discussion comment".into(),
+            )
+            .into());
+        }
+        Ok(self
+            .author_for(&detail)
+            .expect("authorized editor identity")
+            .to_owned())
+    }
+}
+
+pub(super) fn project<'a>(
+    editor: Option<&Editor>,
+    posts: impl Iterator<Item = &'a mut server_api::TicketEventDetail>,
+) {
+    for post in posts {
+        post.editable = editor.is_some_and(|editor| editor.can_edit(post));
+    }
+}

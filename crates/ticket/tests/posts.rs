@@ -3,6 +3,8 @@
 
 #[path = "posts/content_changes.rs"]
 mod content_changes;
+#[path = "posts/ownership.rs"]
+mod ownership;
 
 use rusqlite::{Connection, params};
 use tempfile::TempDir;
@@ -52,7 +54,11 @@ fn initial_and_discussion_comments_share_identity_authorship_and_cas_edits() {
             event_ref: original.event_ref.clone(),
             expected_body: original.body.clone(),
             body: MarkdownText::new(format!("Edited {}", original.event_ref)),
-            author: "editor".into(),
+            author: if original.is_initial {
+                "editor".into()
+            } else {
+                original.author.clone().unwrap()
+            },
         };
         let (previous, current) = backend
             .edit_post_with_snapshots(reference.id.clone().into(), edit.clone())
@@ -64,7 +70,7 @@ fn initial_and_discussion_comments_share_identity_authorship_and_cas_edits() {
             .unwrap();
         assert_eq!(post.author, original.author);
         assert_eq!(post.at, original.at);
-        assert_eq!(post.edited_by.as_deref(), Some("editor"));
+        assert_eq!(post.edited_by.as_deref(), Some(edit.author.as_str()));
         assert!(post.edited_at.is_some());
         assert_eq!(current.meta.created_by.as_deref(), Some("creator"));
         assert_eq!(current.meta.created_at, initial_time);

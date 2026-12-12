@@ -20,6 +20,7 @@ test.each([true, false])("initial=%s has the same author, timestamp and body-onl
   const view = render(TicketPost, { post: value, busy: false, load, save });
   expect(view.getByText("Mika")).toBeTruthy();
   expect(view.container.querySelector("time")?.dateTime).toBe(value.at);
+  await fireEvent.click(view.container.querySelector("header details.ticket-post-actions > summary")!);
   await fireEvent.click(view.getByRole("button", { name: "Edit post" }));
   expect(view.getByRole("textbox", { name: "Post body" })).toHaveProperty("value", value.body);
   expect(view.getByText("Editing a comment does not resend it. Send additional content as a new comment.")).toBeTruthy();
@@ -89,7 +90,7 @@ test.each([false, true])("edited comment discloses its frozen sent text (shorten
   const view = render(TicketPost, { post: ordinary, busy: false, load: async () => ordinary, save: async () => {} });
   expect(view.getByText("Ordinary comment")).toBeTruthy();
   expect(view.container.querySelector(".ticket-sent-input")).toBeNull();
-  expect(view.getByRole("button", { name: "Edit post" })).toBeTruthy();
+  expect(view.container.querySelector("header details.ticket-post-actions button")?.textContent).toBe("Edit post");
 
   const sent_input = { assignment_id: "assignment-1", body: "Original submitted text", body_truncated };
   const edited = parseTicketEvent(post({ is_initial: false, body: "Edited comment text", sent_input, edited_at: "2026-10-13T11:30:00Z", edited_by: "Rin" }));
@@ -101,7 +102,7 @@ test.each([false, true])("edited comment discloses its frozen sent text (shorten
   expect(disclosure.querySelector("summary")?.textContent).toBe("Original text sent to Subject");
   expect(disclosure.textContent).toContain("Original submitted text");
   expect(disclosure.textContent?.includes("This sent text is shortened.")).toBe(body_truncated);
-  expect(view.getByRole("button", { name: "Edit post" })).toBeTruthy();
+  expect(view.container.querySelector("header details.ticket-post-actions button")?.textContent).toBe("Edit post");
 
   await view.rerender({ post: parseTicketEvent({ ...edited, body: sent_input.body, body_truncated }) });
   expect(view.container.querySelector(".ticket-sent-input")).toBeNull();
@@ -136,6 +137,7 @@ test("truncated post fetches the full body and its observation before editing", 
   const load = vi.fn(async () => full);
   const view = render(TicketPost, { post: preview, busy: false, load, save });
   expect(view.queryByRole("textbox")).toBeNull();
+  await fireEvent.click(view.container.querySelector("header details.ticket-post-actions > summary")!);
   await fireEvent.click(view.getByRole("button", { name: "Edit post" }));
   await waitFor(() => expect(view.getByRole("textbox", { name: "Post body" })).toHaveProperty("value", full.body));
   await fireEvent.click(view.getByRole("button", { name: "Save post" }));
@@ -147,6 +149,7 @@ test("a failed or still-truncated full-post read cannot open a partial editor", 
   const preview = post({ body: "Short preview", body_truncated: true });
   const save = vi.fn(async () => {});
   const view = render(TicketPost, { post: preview, busy: false, load: async () => preview, save });
+  await fireEvent.click(view.container.querySelector("header details.ticket-post-actions > summary")!);
   await fireEvent.click(view.getByRole("button", { name: "Edit post" }));
   await waitFor(() => expect(view.getByRole("alert").textContent).toContain("No partial text can be saved"));
   expect(view.queryByRole("textbox")).toBeNull();
@@ -159,6 +162,7 @@ test("conflicts retain the draft and stale digest until explicit discard and rel
   const save = vi.fn(async () => { throw new Error("HTTP (409)"); });
   const load = vi.fn(async () => current).mockResolvedValueOnce(value);
   const view = render(TicketPost, { post: value, busy: false, load, save });
+  await fireEvent.click(view.container.querySelector("header details.ticket-post-actions > summary")!);
   await fireEvent.click(view.getByRole("button", { name: "Edit post" }));
   await fireEvent.input(view.getByRole("textbox", { name: "Post body" }), { target: { value: "My draft" } });
   await fireEvent.click(view.getByRole("button", { name: "Save post" }));
@@ -170,4 +174,33 @@ test("conflicts retain the draft and stale digest until explicit discard and rel
   await fireEvent.click(view.getByRole("button", { name: "Discard draft and load current post" }));
   await waitFor(() => expect(view.getByRole("textbox", { name: "Post body" })).toHaveProperty("value", current.body));
   expect(view.getByRole("button", { name: "Save post" })).toHaveProperty("disabled", false);
+});
+
+// DOM Testing Library may find controls inside a closed details element. Assert
+// disclosure structure/open state rather than treating queryByRole as visibility.
+test.each([true, false])("initial=%s keeps Reply, Edit and permalink inside a closed header disclosure", async (is_initial) => {
+  const value = post({ is_initial });
+  const onreply = vi.fn();
+  const view = render(TicketPost, { post: value, busy: false, load: async () => value, save: async () => {}, href: "?post=post-1", onreply });
+  const actions = view.container.querySelector<HTMLDetailsElement>("article > header > details.ticket-post-actions")!;
+  expect(actions).toBeTruthy();
+  expect(actions.open).toBe(false);
+  expect(actions.querySelector("summary")?.getAttribute("aria-label")).toBe(is_initial ? "Actions for initial post" : "Post actions");
+  expect(Array.from(actions.querySelectorAll("button")).map(node => node.textContent)).toEqual(["Reply", "Edit post"]);
+  expect(actions.querySelector("a")?.textContent).toBe("Link to this post");
+  expect(actions.querySelector("a")?.getAttribute("href")).toBe("?post=post-1");
+  expect(Array.from(view.container.querySelectorAll("button, a")).every(node => actions.contains(node))).toBe(true);
+  await fireEvent.click(actions.querySelector("summary")!);
+  await fireEvent.click(actions.querySelector("button")!);
+  expect(onreply).toHaveBeenCalledWith(value);
+});
+
+test("a non-editable other-Worker comment still offers reply and permalink but never editing", () => {
+  const value = post({ is_initial: false, editable: false, author: "worker:runtime/other", author_worker_key: "W-7" });
+  const view = render(TicketPost, { post: value, busy: false, load: async () => value, save: async () => {}, href: "?post=post-1", onreply: () => {} });
+  const actions = view.container.querySelector<HTMLDetailsElement>("header > details.ticket-post-actions")!;
+  expect(actions.open).toBe(false);
+  expect(Array.from(actions.querySelectorAll("button")).map(node => node.textContent)).toEqual(["Reply"]);
+  expect(actions.querySelector("a")?.getAttribute("href")).toBe("?post=post-1");
+  expect(view.queryByRole("button", { name: "Edit post" })).toBeNull();
 });

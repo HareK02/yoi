@@ -77,6 +77,7 @@ async fn ticket_post_worker_keys_connect_detail_history_single_and_edit_without_
         author(&foreign),
         "worker:unknown-runtime/missing".into(),
         "workspace-user:[\"account\",\"user\"]".into(),
+        author(&editor),
     ];
     for identity in &identities {
         let mut event = NewTicketEvent::new(TicketEventKind::Comment, "Discussion");
@@ -104,7 +105,7 @@ async fn ticket_post_worker_keys_connect_detail_history_single_and_edit_without_
         Some(b_key.as_str())
     );
     assert!(
-        detail.events[1..]
+        detail.events[1..4]
             .iter()
             .all(|event| event.author_worker_key.is_none())
     );
@@ -148,6 +149,7 @@ async fn ticket_post_worker_keys_connect_detail_history_single_and_edit_without_
         (2, None),
         (3, None),
         (4, None),
+        (5, Some(&editor_key)),
     ] {
         let uri = format!("{base}/posts/{}", original.events[index].event_ref);
         let post: server_api::TicketEventDetail = serde_json::from_value(
@@ -160,6 +162,19 @@ async fn ticket_post_worker_keys_connect_detail_history_single_and_edit_without_
             "T945_POST_CONTRACT={}",
             json!({"shape": "single", "value": post})
         );
+        if index != 0 && post.author.as_deref() != Some(author(&editor).as_str()) {
+            request_json(
+                worker_app.clone(),
+                "PATCH",
+                &uri,
+                Some(json!({"expected_body_digest": post.body_digest, "body": "Updated"})),
+                StatusCode::FORBIDDEN,
+            )
+            .await;
+            let persisted = backend.show(reference.id.clone().into()).unwrap();
+            assert_eq!(persisted.events[index], original.events[index]);
+            continue;
+        }
         let edited: TicketDetail = serde_json::from_value(
             request_json(
                 worker_app.clone(),

@@ -2,6 +2,7 @@
   import { untrack } from "svelte";
   import MentionComposer from "#lib/workspace/tickets/MentionComposer.svelte";
   import { mentionIdentityLabel } from "#lib/workspace/tickets/mention-draft.ts";
+  import TicketResources from "#lib/workspace/tickets/TicketResources.svelte";
   import TicketTimeline from "#lib/workspace/tickets/TicketTimeline.svelte";
   import TicketTags from "#lib/workspace/tickets/TicketTags.svelte";
   import TicketRelatedWorkers from "#lib/workspace/tickets/TicketRelatedWorkers.svelte";
@@ -39,39 +40,14 @@
     TicketPostEditRequest,
     TicketClosureReason,
     TicketTarget,
-    TicketTargetAccess,
   } from "#lib/generated/ticket-api.ts";
   import type {
-    RepositorySummary,
     TicketDetail,
   } from "#lib/workspace/sidebar/types.ts";
   import type { PageData as RouteData } from "./$types";
   import type { ResolvedPageData } from "#lib/workspace/navigation/deferred.ts";
 
   type PageData = Pick<ResolvedPageData<RouteData>, "workspaceId" | "ticketId" | "ticket" | "repositories" | "postRef">;
-
-  type EditableTicketTarget = {
-    repository_key: string;
-    ref_selector: string;
-    access: TicketTargetAccess;
-  };
-
-
-  function editableTargets(targets: TicketTarget[]): EditableTicketTarget[] {
-    return targets.map((target) => ({
-      repository_key: target.repository_key,
-      ref_selector: target.ref_selector ?? "",
-      access: target.access,
-    }));
-  }
-
-  function normalizedTargets(targets: EditableTicketTarget[]): TicketTarget[] {
-    return targets.map((target) => ({
-      repository_key: target.repository_key.trim(),
-      ref_selector: target.ref_selector.trim() || null,
-      access: target.access,
-    }));
-  }
 
   const { data } = $props<{ data: PageData }>();
 
@@ -83,11 +59,7 @@
   let ticket = $state<TicketDetail>(loadedTicket);
   const mergeRequests = $derived(ticket.merge_requests);
   let editing = $state(false);
-  let editingTargets = $state(false);
   let editTitle = $state(loadedTicket.title);
-  let targetDrafts = $state<EditableTicketTarget[]>(
-    editableTargets(loadedTicket.targets),
-  );
   let closureReason = $state("unknown");
   let otherClosureReason = $state("");
   let threadRole = $state("comment");
@@ -115,32 +87,6 @@
   let routeTicketSnapshot = JSON.stringify([initialData.workspaceId, initialData.ticketId, loadedTicket]);
   let routeIdentity = JSON.stringify([initialData.workspaceId, initialData.ticketId]);
   let routeGeneration = 0;
-  function repositoryFor(repositoryKey: string): RepositorySummary | null {
-    return (loadedRepositories?.items ?? []).find((repository: RepositorySummary) =>
-      repository.repository_key === repositoryKey
-    ) ?? null;
-  }
-
-  function effectiveRefSelector(target: EditableTicketTarget): string {
-    return target.ref_selector.trim() ||
-      repositoryFor(target.repository_key)?.default_selector || "";
-  }
-
-  const targetCandidateValid = $derived.by(() => {
-
-    const repositoryKeys = new Set<string>();
-
-    for (const target of targetDrafts) {
-      const repository = repositoryFor(target.repository_key);
-      if (
-        !target.repository_key || repository === null ||
-        repositoryKeys.has(target.repository_key)
-      ) return false;
-      repositoryKeys.add(target.repository_key);
-
-    }
-    return true;
-  });
   const ticketPath = $derived(
     workspaceApiPath(
       data.workspaceId,
@@ -149,18 +95,14 @@
   );
 
   function applyTicket(updatedTicket: TicketDetail): void {
-    const targetsUnchanged = JSON.stringify(normalizedTargets(targetDrafts)) === JSON.stringify(ticket.targets);
     ticket = updatedTicket;
     if (!editing) editTitle = updatedTicket.title;
-    if (targetsUnchanged) targetDrafts = editableTargets(updatedTicket.targets);
   }
 
   function resetTicketView(updatedTicket: TicketDetail): void {
     applyTicket(updatedTicket);
     editTitle = updatedTicket.title;
-    targetDrafts = editableTargets(updatedTicket.targets);
     editing = false;
-    editingTargets = false;
     caseComment = null;
     commentError = null;
     closureReason = "unknown";
@@ -275,26 +217,21 @@
     ) editing = false;
   }
 
-  function addTarget(access: TicketTargetAccess = "read_only"): void {
-    targetDrafts.push({ repository_key: "", ref_selector: "", access });
-  }
-
-  function removeTarget(index: number): void {
-    targetDrafts.splice(index, 1);
-  }
-
-  function targetEditBody(): Record<string, unknown> {
-    const targets = normalizedTargets(targetDrafts);
-    return {
-      target: targets.length > 0
-        ? { action: "set", targets }
-        : { action: "clear" },
-    };
-  }
-
-  async function saveTarget(event: SubmitEvent) {
-    event.preventDefault();
-    if (await mutate("target", "", targetEditBody(), "PATCH")) editingTargets = false;
+  async function saveResources(targets: TicketTarget[]): Promise<void> {
+    if (busy) throw new Error("Another Ticket operation is pending.");
+    const generation = routeGeneration;
+    busy = "target";
+    try {
+      const response = await workspaceApiJsonWithBody(ticketPath, {
+        method: "PATCH",
+        body: JSON.stringify({ target: targets.length ? { action: "set", targets } : { action: "clear" } }),
+      }, parseTicketDetail, TICKET_BROWSER_API_MAX_RESPONSE_BYTES);
+      if (generation === routeGeneration) applyTicket(response);
+    } catch (error) {
+      throw new Error(ticketMutationError(error));
+    } finally {
+      if (generation === routeGeneration) busy = null;
+    }
   }
 
   function selectedClosureReason(): TicketClosureReason {
@@ -528,7 +465,7 @@
     <main class="ticket-detail-main" aria-label="Ticket thread">
       <section class="ticket-thread">
         {#key JSON.stringify([data.workspaceId, ticket.id])}
-          <TicketTimeline {ticket} refreshToken={data.ticket} path={ticketPath} postRef={data.postRef} busy={busy !== null} load={loadPost} save={savePost} onrefresh={applyTicket} onreply={beginReply} />
+          <TicketTimeline {ticket} refreshToken={data.ticket} path={ticketPath} postRef={data.postRef} busy={busy !== null} load={loadPost} save={savePost} onreply={beginReply} />
         {/key}
         <form class="ticket-control-form ticket-thread-composer" aria-label="Add a comment" onsubmit={appendThread}>
           <BevelLine decorative />
@@ -599,60 +536,9 @@
     <div class="ticket-column-divider"><BevelLine direction="y" length="100%" decorative /></div>
     <aside class="ticket-control-rail" aria-label="Ticket details">
       <div class="ticket-mobile-sidebar-divider"><BevelLine decorative /></div>
-      <section class="ticket-control-card ticket-resources" aria-label="Repository resources">
-        <div class="ticket-section-heading"><h2>Repository resources</h2>{#if !editingTargets}<button class="workspace-secondary-button" type="button" disabled={busy !== null} onclick={() => { editingTargets = true; }}>Edit resources</button>{/if}</div>
-        {#if !editingTargets}<ul class="ticket-resource-summary">
-          {#each ticket.targets as target}
-            <li>
-              <strong>{target.repository_key}</strong>
-              <span class="ticket-resource-access">{target.access === "read_write" ? "Read/write" : "Read only"}</span>
-              <code>{target.ref_selector ?? "Ref not specified"}</code>
-            </li>
-          {:else}
-            <li class="workspace-empty-copy">No repository targets.</li>
-          {/each}
-        </ul>{/if}
-        {#if data.repositories.error}<p class="workspace-callout is-error">Repository catalog unavailable: {data.repositories.error}</p>{/if}
-        {#if editingTargets}
-          <form class="ticket-control-form ticket-resource-editor" aria-label="Edit repository resources" onsubmit={saveTarget}>
-            <div class="ticket-target-list">
-              {#each targetDrafts as target, index}
-                {@const selectedRepository = repositoryFor(target.repository_key)}
-                <fieldset class="ticket-target-row">
-                  <legend>Target {index + 1}</legend>
-                  <label>Repository
-                    <select bind:value={target.repository_key} disabled={busy !== null} required>
-                      <option value="">Choose repository</option>
-                      {#each loadedRepositories?.items ?? [] as repository}
-                        <option value={repository.repository_key}>{repository.repository_key}</option>
-                      {/each}
-                    </select>
-                  </label>
-                  <label>Ref selector<input bind:value={target.ref_selector} placeholder={selectedRepository?.default_selector ?? "branch, tag, or commit"} disabled={busy !== null} /></label>
-                  <label>Access
-                    <select bind:value={target.access} disabled={busy !== null}>
-                      <option value="read_write">Read and write</option>
-                      <option value="read_only">Read only</option>
-                    </select>
-                  </label>
-                    <button class="workspace-secondary-button" type="button" disabled={busy !== null} onclick={() => removeTarget(index)}>Remove target</button>
-                </fieldset>
-              {:else}
-                <p class="workspace-empty-copy">No repository targets.</p>
-              {/each}
-            </div>
-              <button
-                class="workspace-secondary-button"
-                type="button"
-                disabled={busy !== null} onclick={() => addTarget()}
-              >Add target</button>
-            <button class="workspace-secondary-button" type="submit" disabled={busy !== null || !targetCandidateValid}>
-              {busy === "target" ? "Saving…" : "Save targets"}
-            </button>
-            <button class="workspace-secondary-button" type="button" disabled={busy !== null} onclick={() => { targetDrafts = editableTargets(ticket.targets); editingTargets = false; }}>Cancel resource edit</button>
-          </form>
-        {/if}
-      </section>
+      {#key JSON.stringify([data.workspaceId, ticket.id])}
+        <TicketResources targets={ticket.targets} repositories={loadedRepositories?.items ?? []} catalogError={data.repositories.error} busy={busy !== null} save={saveResources} />
+      {/key}
       <BevelLine decorative />
       {#each ticket.action_eligibility.blockers as blocker}<p class="workspace-callout">{blocker}</p>{/each}
       {#key JSON.stringify([data.workspaceId, ticket.id])}

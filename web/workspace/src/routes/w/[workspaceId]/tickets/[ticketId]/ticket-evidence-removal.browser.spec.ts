@@ -99,6 +99,7 @@ test("member rejection stays visible and reply with typed mention still posts th
   await waitFor(() => expect(within(roster).getByRole("alert").textContent).toContain("403"));
   expect(roster.textContent).not.toContain("PRIVATE_DETAIL");
   const post = view.getAllByRole("article", { name: "Discussion post" })[0];
+  await fireEvent.click(post.querySelector("summary")!);
   await fireEvent.click(within(post).getByRole("button", { name: "Reply" }));
   await fireEvent.input(view.getByRole("textbox", { name: "Comment" }), {
     target: { value: "Please inspect this reply @Pro", selectionStart: 30, selectionEnd: 30 },

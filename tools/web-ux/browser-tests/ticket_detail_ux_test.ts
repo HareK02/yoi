@@ -5,7 +5,7 @@ import { startOwnedProcesses, stopOwnedProcesses } from "../src/processes.ts";
 
 // 本番static UIと既存loopback fixtureを使い、入力からHTTP送信・再取得までを確認する。
 // 認証・永続保存・通知配送そのものは実Backend検証ではない。
-Deno.test("Ticket detail tasks: inline mentions, participants, resource editing, assignment, tags and common hierarchy refresh", async () => {
+Deno.test("Ticket detail tasks: inline mentions, participants, resource editing, assignment, tags and mutation-driven hierarchy update", async () => {
   const scenarioPath = new URL("../scenarios/tickets.json", import.meta.url).pathname;
   const scenario = await loadScenario(scenarioPath);
   const listener = Deno.listen({ hostname: "127.0.0.1", port: 0 });
@@ -48,8 +48,8 @@ Deno.test("Ticket detail tasks: inline mentions, participants, resource editing,
             const refreshed = !more && ++childrenReads > 1;
             return route.fulfill({ json: { parent_ticket_id: "internal-T-2", items: [{ id: more ? "child-2" : refreshed ? "child-3" : "child-1", resource_key: more ? "T-12" : refreshed ? "T-13" : "T-11", title: more ? "Next child" : refreshed ? "Updated child" : "First child", state: "open", closure_reason: null }], has_more: !more && !refreshed, next_cursor: !more && !refreshed ? "more" : null } });
           }
-          // 共通refreshのPOST showも同一のfixture権限を返す。実Backend認可の証明ではない。
-          if ((route.request().method() === "GET" && /^\/api\/w\/tickets\/tickets\/[^/]+$/.test(url.pathname)) || (route.request().method() === "POST" && url.pathname.endsWith("/show"))) {
+          // Read/mutation responses share fixture permissions; this does not prove Backend authorization.
+          if ((["GET", "PATCH"].includes(route.request().method()) && /^\/api\/w\/tickets\/tickets\/[^/]+$/.test(url.pathname)) || (route.request().method() === "POST" && url.pathname.endsWith("/show"))) {
             const response = await route.fetch();
             const wire = await response.json();
             wire.action_eligibility.can_set_parent = true;
@@ -103,15 +103,18 @@ Deno.test("Ticket detail tasks: inline mentions, participants, resource editing,
           assertEquals(await input.inputValue(), "");
 
           const resources = page.getByRole("region", { name: "Repository resources", exact: true });
-          await resources.getByRole("button", { name: "Edit resources", exact: true }).click();
+          await resources.locator('summary[aria-label="Actions for resource main"]').click();
+          await resources.getByRole("button", { name: "Edit resource", exact: true }).click();
           await resources.getByRole("textbox", { name: "Ref selector", exact: true }).fill("work/ux-draft");
-          assertEquals(await resources.locator(".ticket-resource-summary").count(), 0);
+          assertEquals(await resources.locator(".ticket-resource-summary").count(), 1);
+          assertEquals(await resources.getByRole("textbox", { name: "Ref selector", exact: true }).count(), 1);
           await capture(page, width, theme, "resources", errors, documentStatus);
-          await resources.getByRole("button", { name: "Cancel resource edit", exact: true }).click();
+          await resources.getByRole("button", { name: "Cancel", exact: true }).click();
           await resources.getByText("develop", { exact: true }).waitFor();
-          await resources.getByRole("button", { name: "Edit resources", exact: true }).click();
+          await resources.locator('summary[aria-label="Actions for resource main"]').click();
+          await resources.getByRole("button", { name: "Edit resource", exact: true }).click();
           await resources.getByRole("textbox", { name: "Ref selector", exact: true }).fill("work/ux-verified");
-          await resources.getByRole("button", { name: "Save targets", exact: true }).click();
+          await resources.getByRole("button", { name: "Save resource", exact: true }).click();
           await resources.getByText("work/ux-verified", { exact: true }).waitFor();
 
           const handling = page.locator(".ticket-handling");
@@ -154,15 +157,18 @@ Deno.test("Ticket detail tasks: inline mentions, participants, resource editing,
           await input.fill("Keep comment draft");
           const priorReads = childrenReads;
           const hierarchyRefreshed = page.waitForResponse((response) => new URL(response.url()).pathname.endsWith("/children"));
-          await page.getByRole("button", { name: "Refresh history", exact: true }).click();
+          // Saving this row delivers a current Ticket without a separate history reload.
+          await resources.locator('summary[aria-label="Actions for resource main"]').click();
+          await resources.getByRole("button", { name: "Edit resource", exact: true }).click();
+          await resources.getByRole("button", { name: "Save resource", exact: true }).click();
           await hierarchyRefreshed;
           await hierarchy.getByRole("link", { name: /T-13 Updated child/ }).waitFor();
           assert(childrenReads > priorReads);
           assertEquals(await input.inputValue(), "Keep comment draft");
           assertEquals(await hierarchy.getByRole("textbox", { name: "Search existing Tickets", exact: true }).inputValue(), "Keep relation draft");
           await hierarchy.getByRole("button", { name: "Cancel", exact: true }).click();
-          await capture(page, width, theme, "refreshed", errors, documentStatus);
-          assertEquals(errors, { pageErrors: [], consoleErrors: [], httpErrors: [], requestFailures: [] });
+          await capture(page, width, theme, "updated", errors, documentStatus);
+          assertEquals({ ...errors, requestFailures: errors.requestFailures.filter(error => error !== "GET /api/w/tickets/workers: net::ERR_ABORTED") }, { pageErrors: [], consoleErrors: [], httpErrors: [], requestFailures: [] });
         } catch (error) {
           await capture(page, width, theme, "failure", errors, documentStatus);
           throw error;

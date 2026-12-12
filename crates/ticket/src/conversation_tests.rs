@@ -190,7 +190,7 @@ fn reply_to_rejects_other_ticket_missing_system_event_and_display_ordinal() {
     backend
         .add_event(
             one.id.clone().into(),
-            NewTicketEvent::new(TicketEventKind::Decision, "A system decision"),
+            NewTicketEvent::new(TicketEventKind::Plan, "A saved plan"),
         )
         .unwrap();
     let system_ref = backend

@@ -494,7 +494,12 @@ fn validate_profile_with_grant(
         ("feature.drive", drive.enabled),
         (
             "feature.ticket",
-            ticket.enabled || ticket.authoring || ticket.thread || ticket.intake || ticket.workflow,
+            ticket.enabled
+                || ticket.authoring
+                || ticket.thread
+                || ticket.intake
+                || ticket.workflow
+                || ticket.coordination_read,
         ),
         ("feature.merge_request", merge_request.any()),
         ("feature.orchestration", orchestration.enabled),

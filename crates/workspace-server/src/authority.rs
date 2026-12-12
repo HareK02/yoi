@@ -1097,7 +1097,8 @@ pub(crate) fn ticket_event_detail(sequence: usize, event: &TicketEvent) -> Ticke
         edited_by: event.edited_by.clone(),
         author_worker_key: None,
         edited_by_worker_key: None,
-        editable: event.kind == ticket::TicketEventKind::Comment,
+        // Eligibility needs the authenticated viewer; a comment kind is not authority.
+        editable: false,
         body_digest: ticket_post_body_digest(event.body.as_str()),
         body_truncated,
         sequence,
