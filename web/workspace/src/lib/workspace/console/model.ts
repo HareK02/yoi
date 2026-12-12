@@ -1459,6 +1459,10 @@ export function applyProtocolEvent(
         ),
       );
       break;
+    case "greeting":
+      next.cwd = event.data.greeting.cwd;
+      next.workerMetadata = metadataFromGreeting(event.data.greeting);
+      break;
     case "snapshot": {
       next.cwd = event.data.greeting.cwd;
       next.workerMetadata = metadataFromGreeting(event.data.greeting);

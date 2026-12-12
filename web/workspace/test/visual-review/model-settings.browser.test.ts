@@ -76,7 +76,7 @@ Deno.test("Worker model settings in the actual isolated Console", async () => {
             let emit: (event: unknown) => void = () => {
               throw new Error("Fixture socket not ready");
             };
-            let publishSnapshot: () => void = () => {
+            let publishGreeting: () => void = () => {
               throw new Error("Fixture snapshot not ready");
             };
             const applied = [{
@@ -162,6 +162,13 @@ Deno.test("Worker model settings in the actual isolated Console", async () => {
                       greeting: {
                         ...initial.data.greeting,
                         model: config.effective,
+                        context_window: config.effective === second
+                          ? 32000
+                          : 200000,
+                        context_usage: {
+                          tokens: config.effective === second ? 1800 : 2400,
+                          source: "estimated",
+                        },
                       },
                       session: {
                         ...initial.data.session,
@@ -175,7 +182,11 @@ Deno.test("Worker model settings in the actual isolated Console", async () => {
                     },
                   });
                   snapshot.data.events = [update()];
-                  publishSnapshot = () => emit(update());
+                  publishGreeting = () =>
+                    emit({
+                      event: "greeting",
+                      data: { greeting: update().data.greeting },
+                    });
                 }
                 socket.send(JSON.stringify(incoming));
               });
@@ -197,7 +208,7 @@ Deno.test("Worker model settings in the actual isolated Console", async () => {
                   failure: null,
                 };
                 emit({ event: "session_entry_committed", data: { entry } });
-                publishSnapshot();
+                publishGreeting();
               };
               socket.onMessage((message) => {
                 const outgoing = JSON.parse(String(message));
@@ -384,6 +395,19 @@ Deno.test("Worker model settings in the actual isolated Console", async () => {
               assertEquals(
                 await page.getByText("Model applied", { exact: true }).count(),
                 2,
+              );
+              await page.waitForFunction(
+                (model) =>
+                  document.querySelector(".worker-model")?.textContent
+                    ?.includes(model),
+                second,
+              );
+              const footer = page.getByLabel("Worker model and context", {
+                exact: true,
+              });
+              assert(
+                (await footer.locator(".worker-context").getAttribute("title"))
+                  ?.includes("1.8k / 32.0k (6%)"),
               );
               await capture("applied-history");
 

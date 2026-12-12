@@ -4794,3 +4794,29 @@ Deno.test("discovery metadata preserves selected body, inflight and descendant p
   assertEquals(consoleWorkerViews(reloaded).map(view => view.sessionId), [null, "child", "nested"]);
   assertEquals(reloaded.internalWorkers[0].console.workerState, null);
 });
+
+Deno.test("live model Greeting updates footer metadata without replacing transcript or Worker state", () => {
+  const snapshot = snapshotEvent("/repo", [
+    { kind: "message", role: "user", content: [{ kind: "text", text: "Keep the conversation" }] },
+  ]) as SnapshotEvent;
+  snapshot.data.greeting = { ...snapshot.data.greeting, model: "old-model", context_window: 200000, context_usage: { tokens: 2400, source: "estimated" } };
+  const applied: SessionSnapshotEntry = { kind: "config_applied", entry_id: "live-model-boundary", timestamp: 2, provenance: "legacy_unknown", key: "core.model", previous: "old-model", value: "new-model" };
+  const prefix: ConsoleEventInput[] = [
+    { eventId: "snapshot", event: snapshot },
+    { eventId: "committed", event: { event: "session_entry_committed", data: { entry: applied } } },
+  ];
+  const before = projectConsole(prefix);
+  const greeting = { ...snapshot.data.greeting, model: "new-model", context_window: 32000, context_usage: { tokens: 1800, source: "estimated" as const } };
+  const projector = createConsoleProjector();
+  projector.append(prefix);
+  const live = projector.append([{ eventId: "model-greeting", event: { event: "greeting", data: { greeting } } }]);
+  assertEquals(live.lines, before.lines);
+  assertEquals(live.workerState, before.workerState);
+  assertEquals(live.tasks, before.tasks);
+  assertEquals(live.workerMetadata, { model: "new-model", reasoning: null, contextWindow: 32000, contextTokens: 1800, contextSource: "estimated" });
+  const reconnected = projectConsole([{ eventId: "reconnect", event: { ...snapshot, data: { ...snapshot.data, greeting } } }]);
+  assertEquals(live.workerMetadata, reconnected.workerMetadata);
+  const measured = projector.append([{ eventId: "new-context", event: { event: "context_usage", data: { usage: { tokens: 2000, source: "measured" } } } }]);
+  assertEquals(measured.workerMetadata?.contextWindow, 32000);
+  assertEquals(measured.workerMetadata?.contextTokens, 2000);
+});
