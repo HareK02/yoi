@@ -1,5 +1,5 @@
-# 起動・所有資源の選択は scripts/disposable.py に集約する。
-name: ${YOI_DISPOSABLE_PROJECT:?use scripts/disposable.py}
+# 起動・所有資源の選択は deno task disposable に集約する。
+name: ${YOI_DISPOSABLE_PROJECT:?use deno task disposable}
 
 x-isolation: &isolation
   restart: "no"
