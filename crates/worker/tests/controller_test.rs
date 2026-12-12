@@ -1115,6 +1115,7 @@ async fn feature_flags_default_to_core_tool_surface_only() {
             "Edit",
             "Glob",
             "Grep",
+            "ImportAttachment",
             "Read",
             "ReadInputArtifact",
             "SearchInputArtifact",
