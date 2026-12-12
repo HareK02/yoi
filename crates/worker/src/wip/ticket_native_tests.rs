@@ -310,7 +310,7 @@ async fn ticket_inspect_explains_unpublished_mr_input_root() {
     crate::feature::builtin::ticket::mount_workspace_http_ticket_wip(
         &mut registry,
         client.clone(),
-        crate::feature::builtin::ticket::TicketFeatureAccess::read_only(),
+        crate::feature::builtin::ticket::TicketFeatureAccess { coordination_read: true, ..Default::default() },
         &namespace,
     )
     .unwrap();
