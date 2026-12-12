@@ -286,25 +286,6 @@ pub(super) fn complete(
     require_mr_operation(api, worker, mr_id, "merge_request.read")?;
     let store = merge_request_store(api, api.workspace_id())?;
     let mr = store.get_by_id(api.workspace_id(), mr_id)?;
-    let admit = |conn: &rusqlite::Connection, current: &merge_request::MergeRequest| {
-        require_mr_operation(api, worker, mr_id, "merge_request.complete")
-            .and_then(|_| require_mr_operation(api, worker, mr_id, "merge_request.read"))
-            .map_err(|e| merge_request::MergeRequestError::Unauthorized(e.error.to_string()))?;
-        if !current.current_worker().is_some_and(|owner| {
-            owner.operation_id == request.expected_owner_operation_id
-                && owner.worker.as_ref().is_some_and(|w| {
-                    w.runtime_id == worker.runtime_id && w.worker_id == worker.worker_id
-                })
-        }) {
-            return Err(merge_request::MergeRequestError::Unauthorized(
-                "completion requires the current MR Worker and observed ownership operation".into(),
-            ));
-        }
-        if !current.state.is_completed() {
-            validate_completion_source(conn, current, &request.expected_source_ref)?;
-        }
-        Ok(())
-    };
     // Check ownership before any provider access as well as under the writer lock.
     let (owner, assigned) = current_mr_worker(&store, api.workspace_id(), mr_id)?;
     if assigned != *worker || owner.operation_id != request.expected_owner_operation_id {
@@ -390,30 +371,55 @@ pub(super) fn complete(
         }
         (target.resolved_ref.clone(), target.resolved_ref)
     };
-    let result = store
-        .record_verified_completion(
-            &merge_request::ConfirmedMergeRequestPublication {
-                workspace_id: api.workspace_id().into(),
-                merge_request_id: mr_id.into(),
-                operation_id: request.operation_id.clone(),
-                repository_id: mr.repository_id.clone(),
-                target: mr.selector_to.clone(),
-                source: request.expected_source_ref.clone(),
-                approval_event_id: request.approval_event_id.clone(),
-                owner_operation_id: request.expected_owner_operation_id.clone(),
-                worker: merge_request::WorkerIdentity {
-                    runtime_id: worker.runtime_id.clone(),
-                    worker_id: worker.worker_id.clone(),
+    // Provider observations stay outside authority reservations. At commit, use
+    // independent readers while retaining Subject/registry reservations and the
+    // MR writer; current policy and ownership are checked even on exact replay.
+    let result = with_validation_authority(api, |authority| {
+        let admit = |conn: &rusqlite::Connection, current: &merge_request::MergeRequest| {
+            require_mr_operation(authority, worker, mr_id, "merge_request.complete")
+                .and_then(|_| require_mr_operation(authority, worker, mr_id, "merge_request.read"))
+                .map_err(|e| merge_request::MergeRequestError::Unauthorized(e.error.to_string()))?;
+            if !current.current_worker().is_some_and(|owner| {
+                owner.operation_id == request.expected_owner_operation_id
+                    && owner.worker.as_ref().is_some_and(|w| {
+                        w.runtime_id == worker.runtime_id && w.worker_id == worker.worker_id
+                    })
+            }) {
+                return Err(merge_request::MergeRequestError::Unauthorized(
+                    "completion requires the current MR Worker and observed ownership operation"
+                        .into(),
+                ));
+            }
+            if !current.state.is_completed() {
+                validate_completion_source(conn, current, &request.expected_source_ref)?;
+            }
+            Ok(())
+        };
+        store
+            .record_verified_completion(
+                &merge_request::ConfirmedMergeRequestPublication {
+                    workspace_id: api.workspace_id().into(),
+                    merge_request_id: mr_id.into(),
+                    operation_id: request.operation_id.clone(),
+                    repository_id: mr.repository_id.clone(),
+                    target: mr.selector_to.clone(),
+                    source: request.expected_source_ref.clone(),
+                    approval_event_id: request.approval_event_id.clone(),
+                    owner_operation_id: request.expected_owner_operation_id.clone(),
+                    worker: merge_request::WorkerIdentity {
+                        runtime_id: worker.runtime_id.clone(),
+                        worker_id: worker.worker_id.clone(),
+                    },
+                    target_before,
+                    target_after,
                 },
-                target_before,
-                target_after,
-            },
-            &approval.ticket_content_digest,
-            Utc::now(),
-            admit,
-        )
-        .map_err(Error::from)
-        .map_err(Into::into);
+                &approval.ticket_content_digest,
+                Utc::now(),
+                admit,
+            )
+            .map_err(Error::from)
+            .map_err(Into::into)
+    });
     #[cfg(test)]
     {
         handler_span.outcome = if result.is_ok() { "ok" } else { "error" };
