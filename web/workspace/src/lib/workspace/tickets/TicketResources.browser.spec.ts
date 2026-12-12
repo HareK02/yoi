@@ -12,8 +12,7 @@ function props(save = vi.fn(async () => {})): ComponentProps<typeof TicketResour
 }
 async function edit(view: { container: HTMLElement }, key: string) {
   const row = view.container.querySelectorAll("li")[key === "main" ? 0 : 1];
-  await fireEvent.click(within(row).getByText("⋯"));
-  await fireEvent.click(within(row).getByRole("button", { name: "Edit resource" }));
+  await fireEvent.click(within(row).getByRole("button", { name: `Edit resource ${key}` }));
 }
 
 test("one row edit preserves other displayed values and saves their exact order and null selector", async () => {
@@ -55,8 +54,7 @@ test("removing a row preserves all unaffected resource values", async () => {
   const save = vi.fn(async () => {});
   const view = render(TicketResources, props(save));
   const row = within(view.container.querySelectorAll("li")[1]);
-  await fireEvent.click(row.getByText("⋯"));
-  await fireEvent.click(row.getByRole("button", { name: "Remove resource" }));
+  await fireEvent.click(row.getByRole("button", { name: "Remove resource docs" }));
   await waitFor(() => expect(save).toHaveBeenLastCalledWith([first]));
 });
 
@@ -69,6 +67,8 @@ test("pending writes suppress double submission and observed changes to the edit
   await fireEvent.submit(view.getByRole("form"));
   await fireEvent.submit(view.getByRole("form"));
   expect(save).toHaveBeenCalledTimes(1);
+  expect(view.getByRole("status").textContent).toBe("Saving…");
+  expect(view.getByRole("button", { name: "Cancel" })).toHaveProperty("disabled", true);
   finish();
   await waitFor(() => expect(view.queryByRole("textbox")).toBeNull());
   await edit(view, "main");
