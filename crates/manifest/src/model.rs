@@ -31,9 +31,9 @@ pub use agen::llm_client::capability::{ModelCapability, ReasoningControl, Reason
 )]
 pub struct ModelManifest {
     /// Catalog reference in `<provider_id>/<model_id_in_ref>` form. Splits at
-    /// the first `/` to look up the provider catalog. For model IDs containing
-    /// `/`, such as OpenRouter's `anthropic/claude-sonnet-4`, use
-    /// `openrouter/anthropic/claude-sonnet-4`; only the first `/` is split.
+    /// the first `/` to look up the provider catalog. For a user-defined router
+    /// serving model ID `namespace/model`, use `my-router/namespace/model`;
+    /// only the first `/` is split. This does not imply a builtin router entry.
     #[serde(default, rename = "ref", skip_serializing_if = "Option::is_none")]
     pub ref_: Option<String>,
     /// Explicit wire format. Required without ref; an override with ref.
