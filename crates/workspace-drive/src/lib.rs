@@ -185,6 +185,7 @@ pub struct CollectionPage {
 }
 
 type Authorizer = dyn Fn(&Connection, bool) -> Result<()> + Send + Sync;
+type AuthorityFence = dyn Fn() -> Result<Box<dyn std::any::Any>> + Send + Sync;
 
 /// Workspace-scoped storage of the latest document tree.
 /// SQLite is authoritative for the tree and latest blob references; names/parents never determine blob paths.
@@ -197,6 +198,7 @@ type Authorizer = dyn Fn(&Connection, bool) -> Result<()> + Send + Sync;
 #[derive(Clone)]
 pub struct Drive {
     authorizer: Option<Arc<Authorizer>>,
+    authority_fence: Option<Arc<AuthorityFence>>,
     database: FeatureDatabase,
     authority_database: Option<FeatureDatabase>,
     blobs: Arc<blob::BlobStore>,
@@ -232,6 +234,7 @@ impl Drive {
         })?;
         Ok(Self {
             authorizer: None,
+            authority_fence: None,
             authority_database: None,
             database,
             blobs,
@@ -330,7 +333,28 @@ impl Drive {
             ..self.clone()
         }
     }
+    /// Reserves an upstream authority before Drive/attached-catalog admission.
+    /// The returned guard spans authorization, blob I/O and COMMIT/rollback. It
+    /// is reacquired on every operation/replay; it is not a cached verdict.
+    /// Hosts must use the same upstream-to-catalog order as authority mutations.
+    pub fn with_authority_fence<F, G>(&self, fence: F) -> Self
+    where
+        F: Fn() -> Result<G> + Send + Sync + 'static,
+        G: 'static,
+    {
+        Self {
+            authority_fence: Some(Arc::new(move || {
+                Ok(Box::new(fence()?) as Box<dyn std::any::Any>)
+            })),
+            ..self.clone()
+        }
+    }
     fn transaction<T>(&self, operation: impl FnOnce(&Transaction<'_>) -> Result<T>) -> Result<T> {
+        let _authority_fence = self
+            .authority_fence
+            .as_ref()
+            .map(|fence| fence())
+            .transpose()?;
         // This is outside FeatureDatabase::try_transaction: releasing the lease
         // inside its callback would expose the commit/rollback window.
         let _catalog_lease = self

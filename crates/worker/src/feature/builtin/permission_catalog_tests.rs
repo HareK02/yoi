@@ -104,6 +104,14 @@ fn builtin_declarations_preserve_legacy_exact_keys_without_using_legacy_resource
 // Independent exact expectations: every other catalog key is denied. Do not
 // derive these from declarations or the legacy resource-operation table.
 const CONVERSATION_KEYS: &[&str] = &[
+    "drive.capabilities",
+    "drive.root",
+    "drive.search",
+    "drive.metadata",
+    "drive.list",
+    "drive.read_text",
+    "drive.read_chunk",
+    "drive.request_status",
     "attachments.read",
     "chat.read",
     "chat.send",
@@ -157,6 +165,14 @@ const CONVERSATION_KEYS: &[&str] = &[
 ];
 
 const WORK_COORDINATION_KEYS: &[&str] = &[
+    "drive.capabilities",
+    "drive.root",
+    "drive.search",
+    "drive.metadata",
+    "drive.list",
+    "drive.read_text",
+    "drive.read_chunk",
+    "drive.request_status",
     "notification.diagnostics.read",
     "worker.list",
     "worker.discover",
@@ -214,6 +230,20 @@ const WORK_COORDINATION_KEYS: &[&str] = &[
 ];
 
 const WORK_EXECUTION_KEYS: &[&str] = &[
+    "drive.capabilities",
+    "drive.root",
+    "drive.search",
+    "drive.metadata",
+    "drive.list",
+    "drive.read_text",
+    "drive.read_chunk",
+    "drive.create_folder",
+    "drive.create_text",
+    "drive.update_text",
+    "drive.delete",
+    "drive.relocate",
+    "drive.upload",
+    "drive.request_status",
     "attachments.read",
     "filesystem.read",
     "filesystem.write",
@@ -356,8 +386,6 @@ fn retired_subject_references_are_not_current_catalog_aliases() {
 #[test]
 fn semantic_sets_keep_ownership_and_exclusions_separate() {
     let registry = registry();
-    let reference =
-        PermissionReference::Set(PermissionSetId::parse(WORK_COORDINATION_PERMISSION_SET).unwrap());
     let policy = assignment(WORK_COORDINATION_PERMISSION_SET);
     assert!(allows(&registry, &policy, "worker", "worker.create"));
     assert!(
@@ -392,29 +420,41 @@ fn semantic_sets_keep_ownership_and_exclusions_separate() {
         ),
         Err(PermissionError::Ownership(_))
     ));
-    let mut excluded = subject_default_permission_assignment();
-    excluded.exclusions.push(reference);
-    assert_exact_policy(&registry, &excluded, CONVERSATION_KEYS);
-    excluded.exclusions = vec![PermissionReference::Set(
-        PermissionSetId::parse(CONVERSATION_PERMISSION_SET).unwrap(),
-    )];
-    assert_exact_policy(&registry, &excluded, WORK_COORDINATION_KEYS);
+    for (set, excluded_keys, retained_keys) in [
+        (
+            WORK_COORDINATION_PERMISSION_SET,
+            WORK_COORDINATION_KEYS,
+            CONVERSATION_KEYS,
+        ),
+        (
+            CONVERSATION_PERMISSION_SET,
+            CONVERSATION_KEYS,
+            WORK_COORDINATION_KEYS,
+        ),
+    ] {
+        let mut excluded = subject_default_permission_assignment();
+        excluded.exclusions = vec![PermissionReference::Set(
+            PermissionSetId::parse(set).unwrap(),
+        )];
+        // Shared Drive reads are excluded even when the other set also grants them.
+        let remaining: Vec<_> = retained_keys
+            .iter()
+            .copied()
+            .filter(|key| !excluded_keys.contains(key))
+            .collect();
+        assert_exact_policy(&registry, &excluded, &remaining);
+    }
 }
 
 #[test]
 fn feature_owned_execution_contribution_updates_do_not_expand_an_issued_grant() {
     let mut registry = registry();
     let policy = subject_default_delegation_assignment();
-    let before = registry.host().resolve(Some(&policy));
-    let read = PermissionKey::parse("ticket.read").unwrap();
-    let child = registry
-        .host()
-        .issue_delegation(&before, &[read.clone()])
-        .unwrap();
-    let ticket = registry
+    let read = PermissionKey::parse("drive.read_text").unwrap();
+    let drive = registry
         .namespace_handle(
-            &FeatureId::builtin("ticket"),
-            &NamespaceId::parse("ticket").unwrap(),
+            &FeatureId::builtin("drive"),
+            &NamespaceId::parse("drive").unwrap(),
         )
         .unwrap()
         .clone();
@@ -423,22 +463,31 @@ fn feature_owned_execution_contribution_updates_do_not_expand_an_issued_grant() 
         .catalog()
         .namespaces
         .into_iter()
-        .find(|n| n.namespace.as_str() == "ticket")
+        .find(|n| n.namespace.as_str() == "drive")
         .unwrap()
         .declaration;
-    let contribution = declaration
+    let original = declaration.clone();
+    for contribution in declaration
         .sets
         .iter_mut()
-        .find(|set| set.set.as_str() == WORK_EXECUTION_PERMISSION_SET)
+        .filter(|set| set.set.as_str() == WORK_EXECUTION_PERMISSION_SET)
+    {
+        for reference in &mut contribution.children {
+            if let PermissionReference::Namespace(namespace) = reference {
+                namespace.keys.retain(|key| key == &read);
+            }
+        }
+    }
+    registry.update(&drive, declaration).unwrap();
+    assert!(!allows(&registry, &policy, "drive", "drive.create_text"));
+    let before = registry.host().resolve(Some(&policy));
+    let child = registry
+        .host()
+        .issue_delegation(&before, &[read.clone()])
         .unwrap();
-    contribution
-        .children
-        .push(PermissionReference::Namespace(NamespacePermissions {
-            namespace: NamespaceId::parse("ticket").unwrap(),
-            keys: vec![PermissionKey::parse("ticket.edit_item").unwrap()],
-        }));
-    registry.update(&ticket, declaration.clone()).unwrap();
-    assert!(allows(&registry, &policy, "ticket", "ticket.edit_item"));
+    let mut declaration = original;
+    registry.update(&drive, declaration.clone()).unwrap();
+    assert!(allows(&registry, &policy, "drive", "drive.create_text"));
     let current = registry.host().resolve(Some(&policy));
     let limited = registry
         .host()
@@ -464,7 +513,7 @@ fn feature_owned_execution_contribution_updates_do_not_expand_an_issued_grant() 
             }
         }
     }
-    registry.update(&ticket, declaration).unwrap();
+    registry.update(&drive, declaration).unwrap();
     let current = registry.host().resolve(Some(&policy));
     let limited = registry
         .host()
@@ -497,6 +546,10 @@ fn subject_defaults_do_not_override_unset_empty_individual_excluded_or_revoked_p
         },
         &["ticket.read"],
     );
+    let drive_read = PermissionReference::Namespace(NamespacePermissions {
+        namespace: NamespaceId::parse("drive").unwrap(),
+        keys: vec![PermissionKey::parse("drive.read_text").unwrap()],
+    });
     let body: Vec<_> = CONVERSATION_KEYS
         .iter()
         .chain(WORK_COORDINATION_KEYS)
@@ -511,14 +564,19 @@ fn subject_defaults_do_not_override_unset_empty_individual_excluded_or_revoked_p
             WORK_COORDINATION_KEYS,
         ),
     ] {
-        let mut excluded = policy.clone();
-        excluded.exclusions.push(ticket_read.clone());
-        let remaining: Vec<_> = expected
-            .iter()
-            .copied()
-            .filter(|key| *key != "ticket.read")
-            .collect();
-        assert_exact_policy(&registry, &excluded, &remaining);
+        for (reference, key) in [
+            (&ticket_read, "ticket.read"),
+            (&drive_read, "drive.read_text"),
+        ] {
+            let mut excluded = policy.clone();
+            excluded.exclusions.push(reference.clone());
+            let remaining: Vec<_> = expected
+                .iter()
+                .copied()
+                .filter(|expected| *expected != key)
+                .collect();
+            assert_exact_policy(&registry, &excluded, &remaining);
+        }
         let mut excluded_set = policy.clone();
         excluded_set.exclusions = policy.grants.clone();
         assert_exact_policy(&registry, &excluded_set, &[]);

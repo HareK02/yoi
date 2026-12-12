@@ -12,7 +12,7 @@
         filesystem = { enabled = false; };
         filesystem_write = { enabled = false; };
         bash = { enabled = false; };
-        drive = { enabled = false; };
+        drive = { enabled = true; };
         task = { enabled = false; };
         subjektiv = {
             enabled = true;

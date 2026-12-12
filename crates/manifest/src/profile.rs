@@ -1369,7 +1369,13 @@ mod tests {
                 .unwrap();
             let expected = matches!(
                 entry.name.as_str(),
-                "default" | "ticket-worker" | "coder" | "companion" | "intake" | "orchestrator"
+                "default"
+                    | "ticket-worker"
+                    | "coder"
+                    | "companion"
+                    | "intake"
+                    | "orchestrator"
+                    | "async-chat"
             );
             assert_eq!(
                 resolved.manifest.feature.drive.enabled, expected,
@@ -1911,10 +1917,10 @@ mod tests {
             manifest.web.as_ref().and_then(|web| web.enabled),
             Some(false)
         );
+        assert!(feature.drive.enabled);
         for flag in [
             feature.web,
             feature.image,
-            feature.drive,
             feature.workdir_catalog,
             feature.workspace_config,
         ] {
