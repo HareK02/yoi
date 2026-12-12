@@ -83,6 +83,9 @@ impl Default for RequestBodyEncoding {
 pub enum ConversationHeaderPolicy {
     /// Do not derive any transport headers from [`Request::cache_key`].
     None,
+    /// Require a stable coding conversation ID in [`Request::cache_key`] and
+    /// identify Yoi to OpenCode Go with its own user agent.
+    OpenCodeGo,
     /// Send OpenAI-compatible conversation headers from [`Request::cache_key`].
     OpenAiCompatible {
         /// Send the legacy `session_id` header in addition to `session-id`.
@@ -113,6 +116,15 @@ impl TransportPolicy {
     /// Plain JSON requests with no derived conversation headers.
     pub fn standard() -> Self {
         Self::default()
+    }
+
+    /// OpenCode Go requires the harness's own user agent and a stable coding
+    /// conversation ID; keep its request body as plain JSON.
+    pub fn opencode_go() -> Self {
+        Self {
+            request_body_encoding: RequestBodyEncoding::Json,
+            conversation_headers: ConversationHeaderPolicy::OpenCodeGo,
+        }
     }
 
     /// OpenAI-compatible backend profile that uses zstd JSON bodies and
@@ -285,6 +297,28 @@ impl<S: Scheme> HttpTransport<S> {
         request: &Request,
     ) -> Result<(), ClientError> {
         headers.insert(ACCEPT, HeaderValue::from_static("text/event-stream"));
+
+        if self.policy.conversation_headers == ConversationHeaderPolicy::OpenCodeGo {
+            let cache_key = request
+                .cache_key
+                .as_deref()
+                .filter(|key| !key.trim().is_empty())
+                .ok_or_else(|| {
+                    ClientError::Config(
+                        "OpenCode Go requires a nonempty stable conversation cache_key".to_string(),
+                    )
+                })?;
+            let value = HeaderValue::from_str(cache_key).map_err(|e| {
+                ClientError::Config(format!(
+                    "invalid OpenCode Go conversation header value: {e}"
+                ))
+            })?;
+            headers.insert(HeaderName::from_static("x-opencode-session"), value);
+            headers.insert(
+                reqwest::header::USER_AGENT,
+                HeaderValue::from_static(concat!("yoi/", env!("CARGO_PKG_VERSION"))),
+            );
+        }
 
         if let ConversationHeaderPolicy::OpenAiCompatible {
             include_legacy_session_id,
@@ -922,6 +956,8 @@ mod tests {
         assert_eq!(headers.get("session_id").unwrap(), "segment-123");
         assert_eq!(headers.get("x-client-request-id").unwrap(), "segment-123");
         assert_eq!(headers.get(CONTENT_ENCODING).unwrap(), "zstd");
+        assert!(headers.get("x-opencode-session").is_none());
+        assert!(headers.get("user-agent").is_none());
 
         let diagnostics = request_header_diagnostics(&headers);
         assert_eq!(diagnostics["content_type"], "application/json");
@@ -951,6 +987,108 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn opencode_go_policy_sends_own_headers_and_plain_json() {
+        let transport = transport(ResolvedAuth::ApiKey("api-key".to_string()))
+            .with_transport_policy(TransportPolicy::opencode_go());
+        let request = Request::new().user("hello").cache_key("conversation-123");
+        let mut headers = transport.build_headers().await.unwrap();
+        headers.insert("user-agent", HeaderValue::from_static("other-harness/1"));
+        transport
+            .apply_stream_headers(&mut headers, &request)
+            .unwrap();
+        let body = transport.scheme.build_request_body(
+            &transport.model_id,
+            &request,
+            &transport.capability,
+        );
+        let encoded = transport.encode_request_body(&body, &mut headers).unwrap();
+
+        assert_eq!(headers.get(ACCEPT).unwrap(), "text/event-stream");
+        assert_eq!(headers.get(CONTENT_TYPE).unwrap(), "application/json");
+        assert_eq!(headers.get("authorization").unwrap(), "Bearer api-key");
+        assert_eq!(
+            headers.get("x-opencode-session").unwrap(),
+            "conversation-123"
+        );
+        assert_eq!(
+            headers.get("user-agent").unwrap(),
+            concat!("yoi/", env!("CARGO_PKG_VERSION"))
+        );
+        for name in [
+            "session-id",
+            "session_id",
+            "thread-id",
+            "x-client-request-id",
+        ] {
+            assert!(headers.get(name).is_none(), "unexpected {name}");
+        }
+        assert!(headers.get(CONTENT_ENCODING).is_none());
+        let RequestBody::Json(decoded) = encoded else {
+            panic!("OpenCode Go should keep request body as JSON");
+        };
+        assert_eq!(decoded, body);
+    }
+
+    #[test]
+    fn opencode_go_session_is_stable_across_requests() {
+        let transport =
+            transport(ResolvedAuth::None).with_transport_policy(TransportPolicy::opencode_go());
+        for message in ["first turn", "second turn"] {
+            let request = Request::new().user(message).cache_key("conversation-123");
+            let mut headers = HeaderMap::new();
+            transport
+                .apply_stream_headers(&mut headers, &request)
+                .unwrap();
+            assert_eq!(
+                headers.get("x-opencode-session").unwrap(),
+                "conversation-123"
+            );
+        }
+    }
+
+    #[test]
+    fn opencode_go_rejects_missing_empty_or_invalid_session() {
+        let transport =
+            transport(ResolvedAuth::None).with_transport_policy(TransportPolicy::opencode_go());
+        for key in [
+            None,
+            Some(""),
+            Some(" \t "),
+            Some("bad\r\nvalue"),
+            Some("bad\0value"),
+        ] {
+            let mut request = Request::new().user("hello");
+            request.cache_key = key.map(str::to_string);
+            let mut headers = HeaderMap::new();
+            assert!(
+                matches!(
+                    transport.apply_stream_headers(&mut headers, &request),
+                    Err(ClientError::Config(_))
+                ),
+                "session {key:?} should be rejected"
+            );
+            assert!(headers.get("x-opencode-session").is_none());
+            assert!(headers.get("user-agent").is_none());
+        }
+    }
+
+    #[test]
+    fn standard_policy_does_not_require_or_validate_conversation_key() {
+        let transport = transport(ResolvedAuth::None);
+        for key in [None, Some(""), Some("bad\r\nvalue")] {
+            let mut request = Request::new();
+            request.cache_key = key.map(str::to_string);
+            let mut headers = HeaderMap::new();
+            headers.insert("user-agent", HeaderValue::from_static("custom-client/1"));
+            transport
+                .apply_stream_headers(&mut headers, &request)
+                .unwrap();
+            assert!(headers.get("x-opencode-session").is_none());
+            assert_eq!(headers.get("user-agent").unwrap(), "custom-client/1");
+        }
+    }
+
+    #[tokio::test]
     async fn standard_policy_does_not_get_conversation_headers_or_compression() {
         let transport = transport(ResolvedAuth::ApiKey("api-key".to_string()));
         let request = Request::new().user("hello").cache_key("segment-123");
@@ -971,6 +1109,8 @@ mod tests {
         assert!(headers.get("session_id").is_none());
         assert!(headers.get("x-client-request-id").is_none());
         assert!(headers.get(CONTENT_ENCODING).is_none());
+        assert!(headers.get("x-opencode-session").is_none());
+        assert!(headers.get("user-agent").is_none());
 
         let RequestBody::Json(decoded) = encoded else {
             panic!("standard transport policy should keep request body as JSON");
