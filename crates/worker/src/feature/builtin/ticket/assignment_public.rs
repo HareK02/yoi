@@ -1,16 +1,9 @@
 //! Public delegation operations over shared host-bound typed Workspace forwarding.
 //! Source/actor authorization and assignment/receipt authority remain Backend-owned.
 //!
-//! Assign targets responsibility, not Worker execution: the target principal is not the actor.
-//! The nullable expected assignment must be explicitly observed, never omitted as unknown.
-//! A new reissue creates a delegation; an exact retry retains its operation identity and full input.
-//! Saved delegation plus notification failure is not failed Assign. Reread and reconcile stale or
-//! unknown outcomes rather than silently generating a new operation key or using another transport.
-//!
-//! Answers continue waiting/inprogress against the same assignment/event CAS without reporting
-//! progress; done needs explicit reissue. Retained assignments and sanitized diagnostics are reads,
-//! not mutation authority. Delivery/start cursors are independent of handling history; Runtime
-//! acceptance, Worker liveness, and the absence of diagnostics never attest model processing.
+//! New requests and continuation belong to ordinary Ticket comments. Assign/Answer are
+//! retired on model-facing surfaces; retained HTTP dispatch DTOs are not new-write authority.
+//! Assignment lifecycle, history and diagnostics preserve their existing authorization.
 #[cfg(test)]
 mod authorization_tests;
 #[cfg(test)]
@@ -19,11 +12,9 @@ use super::*;
 use crate::worker::WorkspaceServerOperation;
 
 pub(super) const TOOL_NAMES: &[&str] = &[
-    "TicketOrchestratorAssign",
     "TicketOrchestratorClear",
     "TicketAssignmentsQuery",
     "TicketAssignmentDiagnostics",
-    "TicketAssignmentAnswer",
     "TicketImplementationResult",
     "TicketImplementationResultQuery",
 ];
@@ -32,6 +23,22 @@ pub(super) const READ_TOOL_NAMES: &[&str] = &[
     "TicketAssignmentDiagnostics",
     "TicketImplementationResultQuery",
 ];
+
+pub(super) const RETIRED_MESSAGE: &str = "ticket_request_surface_retired: Assign/Answer/Queue no longer accept new requests or continuation. Use an ordinary TicketComment with explicit stable mentions/reply and a stable operation_key. No recipient is inferred and no comment was posted. Legacy Assign/Answer HTTP supports exact replay/read compatibility only; reconcile an uncertain old write using its original request/key, never convert it into a new comment automatically.";
+
+pub(super) fn is_retired(name: &str) -> bool {
+    matches!(
+        name,
+        "TicketOrchestratorAssign"
+            | "TicketAssignmentAnswer"
+            | "orchestrator_assign"
+            | "assignment_answer"
+            | "TicketQueue"
+            | "QueueReady"
+            | "queue"
+            | "queue_ready"
+    )
+}
 
 #[derive(Clone, Copy)]
 pub(super) enum PublicAssignmentKind {
@@ -144,9 +151,7 @@ impl PublicAssignmentKind {
 }
 pub(super) fn description(name: &str) -> &'static str {
     match name {
-        "TicketOrchestratorAssign" => {
-            "Explicitly delegate or reissue this Ticket to a target Subject principal using the existing role-assignment API. Query current assignment first; provide observed expected_assignment_id (explicit null only when unassigned), target principal and stable operation_id. Assign persists initial waiting without ready/Queue. Explicit reissue after done creates a new row even for the same principal and preserves the old result. Exact retry keeps the same operation_id and full input; never automatically generate a new key after conflict or unknown outcome. Reread and reconcile stale responsibility. Saved Assign and notification failure are separate outcomes, not a reason to reassign. Backend authenticates the actor and validates role/principal; target principal is not an authority claim. This does not start/stop Workers, close the case, or authorize review/merge."
-        }
+        "TicketOrchestratorAssign" => RETIRED_MESSAGE,
         "TicketOrchestratorClear" => {
             "Release the observed current Subject delegation using assignment_id and stable operation_id. Query first; exact retry retains the same full input/key, stale conflict requires rereading, and unknown outcome is not automatic success/failure or a new operation. Preserve last handling/result and release history; do not turn release into done, Worker stop, work transfer or resource cleanup. Done/closed do not require clear. Actor authority is authenticated by Backend, never supplied by the model."
         }
@@ -156,9 +161,7 @@ pub(super) fn description(name: &str) -> &'static str {
         "TicketAssignmentDiagnostics" => {
             "Read bounded sanitized existing delivery/acceptance/start evidence for an assignment_id, with independent after_input_event_id and after_start_operation_id cursors (limit 1..100). Saved delegation, notification persistence, Runtime acceptance and actual processing are distinct; absent acknowledgement may mean unknown outcome, not failed Assign. History/unknown are not pending work. No rendered content or binding credentials are exposed. Never infer or update self-reported handling from these diagnostics, Worker liveness or MR state."
         }
-        "TicketAssignmentAnswer" => {
-            "Append continuing input to the observed current waiting/inprogress assignment with assignment_id, expected_last_event_id, stable operation_key and bounded answer body. Query current tracking first. Answers continue the same row without automatic inprogress; done requires explicit new Assign/reissue instead. Backend authenticates/fences source, current assignment and event CAS, then saves input/audit/exact receipt atomically and notifies committed input. Exact retry retains full input/key; stale/cleared/replaced conflicts require rereading, and unknown outcome must not be retried as a fresh operation. No model actor/role claims, new assignment, case closure or Worker start."
-        }
+        "TicketAssignmentAnswer" => RETIRED_MESSAGE,
         "TicketImplementationResult" => {
             "Report facts as the authenticated active Workspace Worker for this Ticket: an explicit handoff, result or blocker with kind, bounded body and optional retained MR/source evidence. No current or pinned implementation assignment or Orchestrator delegation match is required; do not supply assignment identities or actor claims. The Host owns transport retry identity: retries of the same tool invocation and full input are idempotent; a new invocation is a new report. If the outcome is uncertain, reconcile saved evidence rather than blindly submitting a new invocation. This is not AssignmentAnswer, a handling update or approval. Result and durable notification source commit together. No case closure, new Assign, Worker stop or integration occurs."
         }
@@ -229,6 +232,9 @@ impl Tool for PublicAssignmentTool {
         input: &str,
         ctx: ToolExecutionContext,
     ) -> Result<ToolOutput, ToolError> {
+        if is_retired(self.kind.name()) {
+            return Err(ToolError::InvalidArgument(RETIRED_MESSAGE.into()));
+        }
         let command = match self.kind {
             PublicAssignmentKind::Assign => Command::Assign(
                 serde_json::from_str(input)
@@ -283,6 +289,9 @@ pub(super) async fn execute_native_value(
     command: Value,
     ctx: ToolExecutionContext,
 ) -> Option<Result<Value, ToolError>> {
+    if is_retired(tool_name) {
+        return Some(Err(ToolError::InvalidArgument(RETIRED_MESSAGE.into())));
+    }
     let parse = |error: serde_json::Error| ToolError::InvalidArgument(error.to_string());
     let command = match tool_name {
         "TicketOrchestratorAssign" => serde_json::from_value(command).map(Command::Assign),
@@ -329,6 +338,9 @@ async fn execute_value(
     ctx: ToolExecutionContext,
 ) -> Result<Value, ToolError> {
     let kind = command.kind();
+    if is_retired(kind.name()) {
+        return Err(ToolError::InvalidArgument(RETIRED_MESSAGE.into()));
+    }
     client
         .workspace_id()
         .filter(|id| !id.trim().is_empty())
@@ -660,28 +672,8 @@ mod native_command_tests {
     }
 
     #[tokio::test]
-    async fn internal_assign_requires_observed_null_and_result_rejects_missing_host_identity() {
+    async fn result_rejects_missing_host_identity() {
         let client = AuthorizedClient::new(json!({}));
-        let mut assign = super::tests::cases()
-            .into_iter()
-            .find(|(k, _, _)| matches!(k, PublicAssignmentKind::Assign))
-            .unwrap()
-            .1;
-        assign
-            .as_object_mut()
-            .unwrap()
-            .remove("expected_assignment_id");
-        assert!(matches!(
-            execute_native(
-                client.clone(),
-                "TicketOrchestratorAssign",
-                assign,
-                ToolExecutionContext::direct()
-            )
-            .await
-            .unwrap(),
-            Err(ToolError::InvalidArgument(_))
-        ));
         let result = json!({"ticket":"T-743", "kind":"result", "body":"Done"});
         assert!(matches!(
             execute_native(

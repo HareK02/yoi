@@ -137,3 +137,34 @@ test("cancelling a resource add keeps existing rows; row removal and final clear
   expect(resources.queryByRole("button", { name: "Save targets" })).toBeNull();
   expect(resources.queryByRole("button", { name: "Edit resources" })).toBeNull();
 });
+
+test("reply to a legacy post never infers its author; two explicit Subjects share the ordinary comment request", async () => {
+  const source = data();
+  source.ticket.data.initial_post.author = "legacy:unmapped-worker";
+  const writes: Record<string, unknown>[] = [];
+  install((path, init) => {
+    if (path.endsWith("/conversation-candidates")) return Response.json({ candidates: [
+      { kind: "subject", subject_id: "a", display_name: "Research" },
+      { kind: "subject", subject_id: "b", display_name: "Design" },
+    ], next_cursor: null });
+    if (path.endsWith("/conversation-comments")) { writes.push(JSON.parse(String(init?.body))); throw new Error("Lost response"); }
+    return new Response(null, { status: 403 });
+  });
+  const view = render(PageContent, { data: source });
+  await fireEvent.click(view.getByRole("button", { name: "Reply" }));
+  expect(view.getByText(/To notify someone, select them with @/)).toBeTruthy();
+  expect(view.queryByRole("list", { name: "Mentions" })).toBeNull();
+  const input = view.getByRole("textbox", { name: "Comment" });
+  await fireEvent.input(input, { target: { value: "@Research", selectionStart: 9, selectionEnd: 9 } });
+  await fireEvent.focus(input);
+  await waitFor(() => expect(view.getByRole("option", { name: "Research Subject · a" })).toBeTruthy());
+  await fireEvent.keyDown(input, { key: "Enter" });
+  await fireEvent.input(input, { target: { value: "@Research @Design", selectionStart: 17, selectionEnd: 17 } });
+  await waitFor(() => expect(view.getByRole("option", { name: "Design Subject · b" })).toBeTruthy());
+  await fireEvent.keyDown(input, { key: "Enter" });
+  expect(view.getByRole("list", { name: "Mentions" }).children).toHaveLength(2);
+  await fireEvent.click(view.getByRole("button", { name: "Add comment" }));
+  await waitFor(() => expect(writes).toHaveLength(1));
+  expect(writes[0]).toMatchObject({ mentions: [{ kind: "subject", subject_id: "a" }, { kind: "subject", subject_id: "b" }], reply_to: source.ticket.data.initial_post.event_ref });
+  expect(writes[0]).not.toHaveProperty("assignment_id");
+});

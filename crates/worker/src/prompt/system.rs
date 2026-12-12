@@ -451,7 +451,9 @@ mod tests {
         );
         assert!(!tools.iter().any(|meta| matches!(
             meta.name.as_str(),
-            "TicketMarkReady"
+            "TicketOrchestratorAssign"
+                | "TicketAssignmentAnswer"
+                | "TicketMarkReady"
                 | "TicketQueue"
                 | "TicketIntakeReady"
                 | "CompleteTicket"
@@ -489,8 +491,8 @@ mod tests {
         )));
         for (name, input) in [
             (
-                "TicketOrchestratorAssign",
-                serde_json::json!({"ticket":"T-743","principal":{"kind":"subject","subject_id":"subject-a"},"expected_assignment_id":null,"operation_id":"delegate-research"}),
+                "TicketComment",
+                serde_json::json!({"ticket":"T-743", "body":"Continue option A", "mentions":[{"kind":"subject","subject_id":"subject-a"},{"kind":"user","account_id":"user-b"}], "reply_to":"observed-post", "operation_key":"conversation-continuation"}),
             ),
             (
                 "TicketAssignmentTrackingUpdate",
@@ -499,10 +501,6 @@ mod tests {
             (
                 "TicketAssignmentTrackingUpdate",
                 serde_json::json!({"ticket":"T-743", "assignment_id":"delegation", "expected_last_event_id":"assigned", "operation_key":"wait-for-answer", "tracking":{"status":"waiting", "waiting_reason":"User requested confirmation first", "next_action":"Read the user's answer on this assignment"}}),
-            ),
-            (
-                "TicketAssignmentAnswer",
-                serde_json::json!({"ticket":"T-743","assignment_id":"delegation","expected_last_event_id":"waiting","operation_key":"answer-on-same-row","body":"Option A approved; continue within scope"}),
             ),
             (
                 "TicketCaseUpdate",

@@ -63,7 +63,32 @@ roles migrate as legacy provenance, preserving actor/time; pending and failed as
 operations are not success evidence. The original assignment-history reader remains
 available for consumers that need only the source history.
 
-## Subject responsibility schema
+## Conversation and retained responsibility schema
+
+New requests, continuations and replies use `TicketConversationComment` with stable
+User/Subject authors and typed mentions. There is no sole-assignee requirement;
+conversation membership creates neither handling obligations nor execution/resource
+authority. The Host still authenticates authors, authorizes Ticket/recipient access,
+and owns delivery. Store component tests do not substitute for those checks.
+
+`sqlite_answer_ticket_assignment_in_transaction` retains the old wire/input shape
+for exact receipt replay only. A fresh key is rejected without appending a post,
+input, tracking event or delivery source. Exact replay checks the original Ticket,
+full input, source and actor; it never rewrites the immutable receipt or redelivers
+history. Existing assignment identity, singleton constraints, handling, pending
+input/delivery and history remain available for ongoing legacy work. This retirement
+requires no data rewrite, new schema version or removal of the historical unique index.
+
+`TicketBackend::queue_ready` / `TicketBackendOperation::QueueReady` and the legacy
+`TicketQueue` tool reject new admission without modifying the Ticket or creating
+notification sources. QueueReady has no keyed receipt to replay. Old queued metadata,
+routing events and their attributes remain readable and available to the Host's
+pending-delivery machinery; retirement never rewrites or redelivers those inputs.
+Dependency checks remain read-only context, not queue admission authority. Their
+historical DTO retains `queue_guard` and `queue_tickets`, but eligibility is always
+false with an explicit retirement reason/blocker and the candidate list is empty.
+Dependency blockers remain available separately and within the guard's context;
+case state and overlays cannot revive queue admission.
 
 Component migration 14 owns the Subject principal CHECKs and assignment/current,
 operation, and legacy tracking/history guards. Fresh standalone stores and Workspace
@@ -93,7 +118,7 @@ generation. Migration history selects the exact verified contract.
 
 Old `workspace_agent` relationships, handling/results, audit source JSON, and receipts
 remain readable as historical data, with a nonoperational diagnostic. They are not
-converted to an arbitrary Subject or replayed as new input. Newly authorized Subject
-Assign/reissue creates a distinct identity. Tracking sources use the Rust/JSON field
-`subject_id`; historical `agent_key` audit JSON remains an unmodified JSON value,
-not an alias accepted as current Subject authority.
+converted to an arbitrary Subject or replayed as new input. New work is requested
+through ordinary conversation, not Assign/reissue. Retained tracking sources use the
+Rust/JSON field `subject_id`; historical `agent_key` audit JSON remains an unmodified
+JSON value, not an alias accepted as current Subject authority.

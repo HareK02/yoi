@@ -338,8 +338,25 @@ async fn orchestrator_assignment_receipts_bind_verified_source_even_when_readabl
     let (_directory, store) = tracking_store_fixture().await;
     let source = orchestrator_mutation_runtime_source();
     let record = orchestrator_mutation_record("source-a");
+    assert!(matches!(
+        store.set_current_ticket_orchestrator_assignment(
+            &record,
+            None,
+            "fresh-event",
+            "fresh-runtime-assign",
+            false,
+            &source
+        ),
+        Err(Error::TicketAssignmentConflict(_))
+    ));
+    assert!(
+        store
+            .get_ticket_assignment_operation("w", "fresh-runtime-assign")
+            .unwrap()
+            .is_none()
+    );
     let assigned = store
-        .set_current_ticket_orchestrator_assignment(
+        .seed_legacy_subject_assignment(
             &record,
             None,
             "source-event",
@@ -378,7 +395,7 @@ async fn orchestrator_assignment_receipts_bind_verified_source_even_when_readabl
     );
     let second = orchestrator_mutation_record("source-b");
     store
-        .set_current_ticket_orchestrator_assignment(
+        .seed_legacy_subject_assignment(
             &second,
             None,
             "second-event",
@@ -523,7 +540,7 @@ async fn orchestrator_assignment_all_runtime_retries_fence_singleton_and_binding
         let source = orchestrator_mutation_runtime_source();
         let record = orchestrator_mutation_record("source-a");
         store
-            .set_current_ticket_orchestrator_assignment(
+            .seed_legacy_subject_assignment(
                 &record,
                 None,
                 "assigned-event",
@@ -587,8 +604,8 @@ async fn orchestrator_assignment_all_runtime_retries_fence_singleton_and_binding
 }
 
 #[tokio::test]
-async fn orchestrator_assignment_account_authoring_is_trusted_source_bound_and_never_requires_a_runtime()
- {
+async fn orchestrator_assignment_account_receipt_replay_is_source_bound_and_fresh_assign_conflicts()
+{
     let (_directory, store) = tracking_store_fixture().await;
     store
         .with_conn(|conn| {
@@ -606,7 +623,7 @@ async fn orchestrator_assignment_account_authoring_is_trusted_source_bound_and_n
     };
     let record = orchestrator_mutation_record("account-a");
     let assigned = store
-        .set_current_ticket_orchestrator_assignment(
+        .seed_legacy_subject_assignment(
             &record,
             None,
             "account-event",
@@ -616,6 +633,23 @@ async fn orchestrator_assignment_account_authoring_is_trusted_source_bound_and_n
         )
         .unwrap();
     assert_eq!(assigned.assigned_by, "readable Backend attribution");
+    assert!(matches!(
+        store.set_current_ticket_orchestrator_assignment(
+            &record,
+            None,
+            "fresh-event",
+            "fresh-account-assign",
+            false,
+            &source
+        ),
+        Err(Error::TicketAssignmentConflict(_))
+    ));
+    assert!(
+        store
+            .get_ticket_assignment_operation("w", "fresh-account-assign")
+            .unwrap()
+            .is_none()
+    );
     assert_eq!(
         store
             .set_current_ticket_orchestrator_assignment(
@@ -914,7 +948,7 @@ async fn orchestrator_clear_receipt_compares_nullable_reason_as_full_payload_not
     let source = orchestrator_mutation_runtime_source();
     let record = orchestrator_mutation_record("reason-a");
     store
-        .set_current_ticket_orchestrator_assignment(
+        .seed_legacy_subject_assignment(
             &record,
             None,
             "reason-assign-event",
@@ -984,6 +1018,39 @@ fn assignment_answer_source() -> TicketOrchestratorAssignmentSourceContext {
     }
 }
 
+// Import immutable sent-input and receipt rows; never revive the retired writer.
+fn seed_legacy_assignment_answer(
+    store: &SqliteWorkspaceStore,
+    input: &ticket::TicketAssignmentAnswer,
+    source: &TicketOrchestratorAssignmentSourceContext,
+    actor: &str,
+) -> ticket::TicketAssignmentAnswerReceipt {
+    store.with_conn_mut(|conn| {
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let index: i64 = tx.query_row("SELECT COALESCE(MAX(event_index),-1)+1 FROM typed_ticket_events WHERE workspace_id='w' AND ticket_id='tracking'", [], |r| r.get(0))?;
+        let receipt = ticket::TicketAssignmentAnswerReceipt {
+            assignment_id: input.assignment_id.clone(),
+            input_event_id: format!("ticket-event:{index}"),
+            event_index: index as u64,
+        };
+        let input_json = serde_json::to_string(&serde_json::json!({"kind":"assignment_answer", "answer":input})).unwrap();
+        let source_json = serde_json::to_string(&serde_json::json!({"kind":"assignment_answer", "source":source, "actor":actor})).unwrap();
+        tx.execute("INSERT INTO typed_ticket_events(workspace_id,ticket_id,event_index,kind,author,at,heading,body,event_ref) VALUES('w','tracking',?1,'comment',?2,'2026-10-12T00:00:00Z','Comment',?3,'tracking:' || ?1)", params![index,actor,input.body])?;
+        tx.execute("INSERT INTO typed_ticket_assignment_comment_inputs(workspace_id,ticket_id,event_index,assignment_id,body) VALUES('w','tracking',?1,?2,?3)", params![index,input.assignment_id,input.body])?;
+        for (key, value) in [
+            ("orchestrator_assignment_id", input.assignment_id.as_str()),
+            ("expected_last_event_id", input.expected_last_event_id.as_str()),
+            ("operation_key", input.operation_key.as_str()),
+            ("authenticated_source", source_json.as_str()),
+        ] {
+            tx.execute("INSERT INTO typed_ticket_event_attributes(workspace_id,ticket_id,event_index,key,value) VALUES('w','tracking',?1,?2,?3)", params![index,key,value])?;
+        }
+        tx.execute("INSERT INTO typed_ticket_assignment_tracking_operations(workspace_id,operation_key,ticket_id,input_json,source_context_json,result_json) VALUES('w',?1,'tracking',?2,?3,?4)", params![input.operation_key,input_json,source_json,serde_json::to_string(&receipt).unwrap()])?;
+        tx.commit()?;
+        Ok(receipt)
+    }).unwrap()
+}
+
 #[tokio::test]
 async fn assignment_answer_replay_returns_saved_event_without_new_assignment_or_status_change() {
     let (dir, store) = tracking_store_fixture().await;
@@ -993,15 +1060,12 @@ async fn assignment_answer_replay_returns_saved_event_without_new_assignment_or_
         .get_ticket_assignment_tracking("w", "tracking", "answer-a")
         .unwrap()
         .unwrap();
-    let saved = store
-        .answer_ticket_assignment(
-            "w",
-            "tracking",
-            &input,
-            &assignment_answer_source(),
-            "authenticated-worker:r/worker",
-        )
-        .unwrap();
+    let saved = seed_legacy_assignment_answer(
+        &store,
+        &input,
+        &assignment_answer_source(),
+        "authenticated-worker:r/worker",
+    );
     drop(store);
     let store = SqliteWorkspaceStore::open(dir.path().join("workspace.db")).unwrap();
     assert_eq!(
@@ -1078,13 +1142,9 @@ async fn assignment_answer_replay_returns_saved_event_without_new_assignment_or_
 }
 
 #[tokio::test]
-async fn assignment_answer_receipt_failure_rolls_back_body_audit_and_ticket_touch() {
+async fn assignment_answer_fresh_input_conflicts_without_body_audit_or_ticket_touch() {
     let (_dir, store) = tracking_store_fixture().await;
     tracking_store_assign(&store, "answer-a", "answer-assign");
-    store.with_conn(|conn| {
-        conn.execute_batch("CREATE TRIGGER reject_answer_receipt BEFORE INSERT ON typed_ticket_assignment_tracking_operations BEGIN SELECT RAISE(ABORT,'receipt failed'); END;")?;
-        Ok(())
-    }).unwrap();
     let before: String = store
         .with_conn(|conn| {
             Ok(conn.query_row(
@@ -1094,19 +1154,20 @@ async fn assignment_answer_receipt_failure_rolls_back_body_audit_and_ticket_touc
             )?)
         })
         .unwrap();
-    assert!(
-        store
-            .answer_ticket_assignment(
-                "w",
-                "tracking",
-                &assignment_answer_input("failed-key"),
-                &assignment_answer_source(),
-                "authenticated-worker:r/worker"
-            )
-            .is_err()
-    );
+    assert!(matches!(
+        store.answer_ticket_assignment(
+            "w",
+            "tracking",
+            &assignment_answer_input("fresh-key"),
+            &assignment_answer_source(),
+            "authenticated-worker:r/worker"
+        ),
+        Err(Error::TicketAssignmentConflict(_))
+    ));
     store
         .with_conn(|conn| {
+            assert_eq!(conn.query_row("SELECT count(*) FROM typed_ticket_assignment_tracking_operations WHERE operation_key='fresh-key'", [], |r| r.get::<_, i64>(0))?, 0);
+            assert_eq!(conn.query_row("SELECT count(*) FROM typed_ticket_assignment_comment_inputs", [], |r| r.get::<_, i64>(0))?, 0);
             assert_eq!(
                 conn.query_row(
                     "SELECT count(*) FROM typed_ticket_events WHERE kind='comment' AND event_index>=0",
@@ -1142,15 +1203,12 @@ async fn assignment_answer_new_input_rejects_replaced_or_changed_handling_but_ex
     let (_dir, store) = tracking_store_fixture().await;
     tracking_store_assign(&store, "answer-a", "answer-assign");
     let input = assignment_answer_input("saved-answer");
-    let saved = store
-        .answer_ticket_assignment(
-            "w",
-            "tracking",
-            &input,
-            &assignment_answer_source(),
-            "actor",
-        )
-        .unwrap();
+    let saved = seed_legacy_assignment_answer(
+        &store,
+        &input,
+        &assignment_answer_source(),
+        "actor",
+    );
     let mut update = tracking_store_input("answer-a", "event-answer-assign", "next-status");
     update.tracking.status = TicketAssignmentTrackingStatus::Waiting;
     store
@@ -1277,10 +1335,16 @@ async fn assignment_identity_pages_keep_release_and_last_status_separate_and_rej
 }
 
 #[tokio::test]
-async fn assignment_answer_concurrent_exact_retry_on_two_connections_creates_one_event_and_receipt()
-{
+async fn assignment_answer_concurrent_exact_retry_on_two_connections_preserves_one_event_and_receipt()
+ {
     let (dir, store) = tracking_store_fixture().await;
     tracking_store_assign(&store, "answer-a", "answer-assign");
+    let saved = seed_legacy_assignment_answer(
+        &store,
+        &assignment_answer_input("concurrent-answer"),
+        &assignment_answer_source(),
+        "actor",
+    );
     let path = dir.path().join("workspace.db");
     let first = SqliteWorkspaceStore::open(&path).unwrap();
     let second = SqliteWorkspaceStore::open(&path).unwrap();
@@ -1302,6 +1366,7 @@ async fn assignment_answer_concurrent_exact_retry_on_two_connections_creates_one
         let b = scope.spawn(move || run(&second));
         (a.join().unwrap(), b.join().unwrap())
     });
+    assert_eq!(results.0, saved);
     assert_eq!(results.0, results.1);
     store.with_conn(|conn| {
         assert_eq!(conn.query_row("SELECT count(*) FROM typed_ticket_events WHERE kind='comment' AND event_index>=0",[],|r| r.get::<_,i64>(0))?,1);

@@ -29,6 +29,12 @@ async fn runtime_and_account_subject_assign_replay_after_clear_and_retained_work
             }))
             .unwrap()
         };
+        let legacy_source = if runtime_source {
+            legacy_runtime_assignment_source(&api, &source)
+        } else {
+            legacy_account_assignment_source("assign-replay-owner")
+        };
+        seed_legacy_tracking_assignment(&api, &ticket, "saved-assign", None, &legacy_source);
         let saved = tracking_response(
             app.clone(),
             request("PUT", &path, input("saved-assign")),
@@ -69,16 +75,29 @@ async fn runtime_and_account_subject_assign_replay_after_clear_and_retained_work
         })).unwrap();
         let added = tracking_response(
             app.clone(),
-            Request::builder().method("POST").uri(&related_path)
-                .header(CONTENT_TYPE,"application/json")
-                .header("authorization",format!("Bearer {token}"))
-                .body(Body::from(related_input)).unwrap(),
+            Request::builder()
+                .method("POST")
+                .uri(&related_path)
+                .header(CONTENT_TYPE, "application/json")
+                .header("authorization", format!("Bearer {token}"))
+                .body(Body::from(related_input))
+                .unwrap(),
             StatusCode::OK,
-        ).await;
-        let involvement = browser_ticket_detail(&api, &ticket).unwrap().0.related_workers.items;
+        )
+        .await;
+        let involvement = browser_ticket_detail(&api, &ticket)
+            .unwrap()
+            .0
+            .related_workers
+            .items;
         assert_eq!(involvement.len(), 1);
         assert_eq!(involvement[0].record.record_id, added["record_id"]);
-        assert!(api.store.get_current_ticket_worker_assignment(TEST_WORKSPACE_ID, &ticket).unwrap().is_none());
+        assert!(
+            api.store
+                .get_current_ticket_worker_assignment(TEST_WORKSPACE_ID, &ticket)
+                .unwrap()
+                .is_none()
+        );
         let retained = api
             .store
             .get_ticket_assignment_tracking(TEST_WORKSPACE_ID, &ticket, assignment)
@@ -118,16 +137,13 @@ async fn runtime_and_account_subject_assign_replay_after_clear_and_retained_work
         );
         // Receipt replay does not recreate a delegation or transfer manual work.
         assert_eq!(counts(), before);
-        let fresh = tracking_response(
+        tracking_response(
             app,
             request("PUT", &path, input("new-assign")),
-            StatusCode::OK,
+            StatusCode::CONFLICT,
         )
         .await;
-        assert_ne!(
-            fresh["assignment"]["assignment_id"].as_str(),
-            Some(assignment)
-        );
+        assert_eq!(counts(), before);
         assert_eq!(
             api.store
                 .get_ticket_assignment_tracking(TEST_WORKSPACE_ID, &ticket, assignment)
@@ -135,9 +151,15 @@ async fn runtime_and_account_subject_assign_replay_after_clear_and_retained_work
                 .unwrap(),
             retained
         );
-        assert_eq!(browser_ticket_detail(&api, &ticket).unwrap().0.related_workers.items, involvement);
-        assert!(api.store.get_current_ticket_worker_assignment(TEST_WORKSPACE_ID, &ticket).unwrap().is_none());
         assert_eq!(
+            browser_ticket_detail(&api, &ticket)
+                .unwrap()
+                .0
+                .related_workers
+                .items,
+            involvement
+        );
+        assert!(
             api.store
                 .get_current_ticket_role_assignment(
                     TEST_WORKSPACE_ID,
@@ -145,11 +167,124 @@ async fn runtime_and_account_subject_assign_replay_after_clear_and_retained_work
                     TicketAssignmentRole::Orchestrator
                 )
                 .unwrap()
-                .unwrap()
-                .assignment_id,
-            fresh["assignment"]["assignment_id"].as_str().unwrap()
+                .is_none()
         );
     }
+}
+
+// Explicit pre-retirement storage fixtures; request helpers never seed history.
+fn legacy_runtime_assignment_source(
+    api: &WorkspaceApi,
+    worker: &RuntimeWorkerRef,
+) -> crate::store::TicketOrchestratorAssignmentSourceContext {
+    let agent_key = api
+        .store
+        .require_current_worker_singleton_owner(TEST_WORKSPACE_ID, worker)
+        .unwrap()
+        .and_then(|lease| {
+            lease
+                .key
+                .strip_prefix(SUBJEKTIV_SINGLETON_PREFIX)
+                .map(str::to_owned)
+        })
+        .unwrap_or_default();
+    let authentication_binding_id = api.config_store.with_conn(|conn| {
+        Ok(conn.query_row("SELECT binding_id FROM workspace_runtime_bindings WHERE workspace_id=?1 AND runtime_id=?2", rusqlite::params![TEST_WORKSPACE_ID,worker.runtime_id], |r| r.get::<_,String>(0))?)
+    }).unwrap();
+    crate::store::TicketOrchestratorAssignmentSourceContext::Runtime {
+        runtime_id: worker.runtime_id.clone(),
+        worker_id: worker.worker_id.clone(),
+        agent_key,
+        authentication_binding_id,
+    }
+}
+fn legacy_account_assignment_source(
+    user: &str,
+) -> crate::store::TicketOrchestratorAssignmentSourceContext {
+    crate::store::TicketOrchestratorAssignmentSourceContext::Account {
+        account_id: format!("account-{TEST_WORKSPACE_ID}"),
+        user_id: format!("user-{user}"),
+    }
+}
+fn legacy_assignment_actor(
+    source: &crate::store::TicketOrchestratorAssignmentSourceContext,
+) -> String {
+    match source {
+        crate::store::TicketOrchestratorAssignmentSourceContext::Runtime {
+            runtime_id,
+            worker_id,
+            ..
+        } => format!("worker:{runtime_id}/{worker_id}"),
+        crate::store::TicketOrchestratorAssignmentSourceContext::Account {
+            account_id,
+            user_id,
+        } => format!(
+            "workspace-user:{}",
+            serde_json::to_string(&(account_id, user_id)).unwrap()
+        ),
+    }
+}
+fn seed_legacy_tracking_assignment(
+    api: &WorkspaceApi,
+    ticket: &str,
+    operation: &str,
+    expected: Option<&str>,
+    source: &crate::store::TicketOrchestratorAssignmentSourceContext,
+) {
+    seed_legacy_tracking_assignment_principal(
+        api,
+        ticket,
+        operation,
+        expected,
+        source,
+        internal_ticket_assignment_principal(
+            serde_json::from_value(test_assignment_principal(api)).unwrap(),
+        )
+        .unwrap(),
+    );
+}
+fn seed_legacy_tracking_assignment_principal(
+    api: &WorkspaceApi,
+    ticket: &str,
+    operation: &str,
+    expected: Option<&str>,
+    source: &crate::store::TicketOrchestratorAssignmentSourceContext,
+    principal: TicketAssignmentPrincipal,
+) {
+    api.store
+        .seed_legacy_subject_assignment(
+            &TicketRoleAssignmentRecord {
+                workspace_id: TEST_WORKSPACE_ID.into(),
+                ticket_id: ticket.into(),
+                assignment_id: format!("legacy-{operation}"),
+                role: TicketAssignmentRole::Orchestrator,
+                principal,
+                assigned_by: legacy_assignment_actor(source),
+                assigned_at: "2026-10-01T00:00:00Z".into(),
+            },
+            expected,
+            &format!("legacy-event-{operation}"),
+            operation,
+            expected.is_some(),
+            source,
+        )
+        .unwrap();
+}
+fn seed_legacy_tracking_answer(
+    api: &WorkspaceApi,
+    ticket: &str,
+    value: &serde_json::Value,
+    source: &crate::store::TicketOrchestratorAssignmentSourceContext,
+) {
+    let answer: ticket::TicketAssignmentAnswer = serde_json::from_value(value.clone()).unwrap();
+    let actor = legacy_assignment_actor(source);
+    api.config_store.with_conn(|conn| {
+        let index:i64=conn.query_row("SELECT coalesce(max(event_index),-1)+1 FROM typed_ticket_events WHERE workspace_id=?1 AND ticket_id=?2",rusqlite::params![TEST_WORKSPACE_ID,ticket],|r|r.get(0))?;
+        conn.execute("INSERT INTO typed_ticket_events(workspace_id,ticket_id,event_index,event_ref,kind,body,author,at) VALUES(?1,?2,?3,?4,'comment',?5,?6,'2026-10-01T00:00:01Z')",rusqlite::params![TEST_WORKSPACE_ID,ticket,index,format!("{ticket}:{index}"),answer.body,actor])?;
+        conn.execute("INSERT INTO typed_ticket_assignment_comment_inputs(workspace_id,ticket_id,event_index,assignment_id,body) VALUES(?1,?2,?3,?4,?5)",rusqlite::params![TEST_WORKSPACE_ID,ticket,index,answer.assignment_id,answer.body])?;
+        conn.execute("INSERT INTO typed_ticket_assignment_tracking_operations(workspace_id,operation_key,ticket_id,input_json,source_context_json,result_json) VALUES(?1,?2,?3,?4,?5,?6)",rusqlite::params![TEST_WORKSPACE_ID,answer.operation_key,ticket,json!({"kind":"assignment_answer","answer":answer}).to_string(),json!({"kind":"assignment_answer","source":source,"actor":actor}).to_string(),json!({"assignment_id":answer.assignment_id,"input_event_id":format!("ticket-event:{index}"),"event_index":index}).to_string()])?;
+        Ok(())
+    }).unwrap();
 }
 
 fn tracking_path(ticket: &str) -> String {
@@ -326,15 +461,14 @@ async fn replaced_worker_cannot_retry_assign_clear_and_new_owner_cannot_reuse_ol
             &ticket,
             "replacement-new-request",
         ),
-        StatusCode::OK,
+        StatusCode::CONFLICT,
     )
     .await;
     let next = api
         .store
         .list_current_ticket_assignment_tracking(TEST_WORKSPACE_ID, &ticket)
         .unwrap();
-    assert_eq!(next.len(), 1);
-    assert_ne!(next[0].assignment_id, current.assignment_id);
+    assert!(next.is_empty());
 }
 
 #[tokio::test]
@@ -412,6 +546,13 @@ async fn authenticated_account_assign_and_clear_retries_preserve_source_and_reje
             .unwrap()
     };
     let app = build_router(api.clone());
+    seed_legacy_tracking_assignment(
+        &api,
+        &ticket,
+        "account-assign",
+        None,
+        &legacy_account_assignment_source("assignment-account-owner"),
+    );
     let assigned = tracking_response(
         app.clone(),
         request(&owner, "PUT", &path, body.clone()),
@@ -481,6 +622,13 @@ async fn assign_tracking(
     source: &RuntimeWorkerRef,
     ticket: &str,
 ) -> ticket::TicketAssignmentTrackingProjection {
+    seed_legacy_tracking_assignment(
+        api,
+        ticket,
+        "assign-tracking",
+        None,
+        &legacy_runtime_assignment_source(api, source),
+    );
     let value = tracking_response(build_router(api.clone()), runtime_source_request(
         identity, Some(&source.worker_id), "PUT",
         &format!("/api/w/{TEST_WORKSPACE_ID}/tickets/{ticket}/assignments/orchestrator"),
@@ -899,6 +1047,13 @@ async fn tracking_unassign_and_reassign_keep_results_and_fence_old_assignment() 
         )
         .await,
         result
+    );
+    seed_legacy_tracking_assignment(
+        &api,
+        &ticket,
+        "assign-again",
+        None,
+        &legacy_runtime_assignment_source(&api, &source),
     );
     tracking_response(app.clone(), runtime_source_request(&identity, Some(&source.worker_id), "PUT", &format!("/api/w/{TEST_WORKSPACE_ID}/tickets/{ticket}/assignments/orchestrator"), serde_json::to_vec(&serde_json::json!({"operation_id":"assign-again", "principal":test_assignment_principal(&api)})).unwrap()), StatusCode::OK).await;
     let next = api
@@ -1413,6 +1568,13 @@ async fn same_principal_reassignment_retains_old_result_and_projects_replacement
         StatusCode::OK,
     )
     .await;
+    seed_legacy_tracking_assignment(
+        &api,
+        &ticket,
+        "request-again",
+        Some(&current.assignment_id),
+        &legacy_runtime_assignment_source(&api, &source),
+    );
     let assignment = tracking_response(app.clone(), runtime_source_request(&identity, Some(&source.worker_id), "PUT", &format!("/api/w/{TEST_WORKSPACE_ID}/tickets/{ticket}/assignments/orchestrator"), serde_json::to_vec(&serde_json::json!({"operation_id":"request-again", "expected_assignment_id":current.assignment_id,"principal":test_assignment_principal(&api)})).unwrap()), StatusCode::OK).await;
     let next_id = assignment["assignment"]["assignment_id"].as_str().unwrap();
     assert_ne!(next_id, current.assignment_id);
@@ -1518,6 +1680,12 @@ async fn public_assignment_answer_authenticates_source_replays_saved_result_and_
         StatusCode::UNAUTHORIZED,
     )
     .await;
+    seed_legacy_tracking_answer(
+        &api,
+        &ticket,
+        &body,
+        &legacy_account_assignment_source("answer-owner"),
+    );
     let saved = tracking_response(app.clone(), account_request(&body), StatusCode::OK).await;
     assert_eq!(saved["assignment_id"], current.assignment_id);
     let backend = browser_ticket_backend(&api).unwrap();
@@ -1567,6 +1735,13 @@ async fn public_assignment_answer_authenticates_source_replays_saved_result_and_
     .await;
     let assignment_path =
         format!("/api/w/{TEST_WORKSPACE_ID}/tickets/{ticket}/assignments/orchestrator");
+    seed_legacy_tracking_assignment(
+        &api,
+        &ticket,
+        "replace-after-read",
+        Some(&current.assignment_id),
+        &legacy_runtime_assignment_source(&api, &source),
+    );
     tracking_response(app.clone(),runtime_source_request(&identity,Some(&source.worker_id),"PUT",&assignment_path,serde_json::to_vec(&serde_json::json!({"operation_id":"replace-after-read","expected_assignment_id":current.assignment_id,"principal":test_assignment_principal(&api)})).unwrap()),StatusCode::OK).await;
     let mut stale = body.clone();
     stale["operation_key"] = "fresh-stale-answer".into();
@@ -1794,6 +1969,12 @@ async fn catalog_assignment_routes_apply_cookie_workspace_auth_and_origin_to_bro
         .insert(TEST_WORKSPACE_ID.into(), build_inner_router(api.clone()));
     let app = workspace_server_router(catalog);
     let body = serde_json::json!({"assignment_id":current.assignment_id,"expected_last_event_id":current.last_event_id,"operation_key":"cookie-answer","body":"Authorized browser continuation"});
+    seed_legacy_tracking_answer(
+        &api,
+        &ticket,
+        &body,
+        &legacy_account_assignment_source("assignment-cookie"),
+    );
     let mut receipt = None;
     for prefix in [
         format!("/api/w/{TEST_WORKSPACE_ID}"),
@@ -1866,7 +2047,9 @@ async fn catalog_assignment_routes_apply_cookie_workspace_auth_and_origin_to_bro
         .events;
     let answers = events
         .iter()
-        .filter(|event| event.kind == ticket::TicketEventKind::Comment && event.sent_input.is_some())
+        .filter(|event| {
+            event.kind == ticket::TicketEventKind::Comment && event.sent_input.is_some()
+        })
         .collect::<Vec<_>>();
     assert_eq!(answers.len(), 1);
     assert!(
@@ -1886,6 +2069,12 @@ async fn canonical_answer_uses_actual_runtime_binding_and_rejects_tampered_sourc
     let current = assign_tracking(&api, &identity, &source, &ticket).await;
     let path = format!("/workspaces/{TEST_WORKSPACE_ID}/tickets/{ticket}/assignment-answer");
     let input = serde_json::json!({"assignment_id":current.assignment_id,"expected_last_event_id":current.last_event_id,"operation_key":"runtime-answer","body":"Runtime-authenticated continuation"});
+    seed_legacy_tracking_answer(
+        &api,
+        &ticket,
+        &input,
+        &legacy_runtime_assignment_source(&api, &source),
+    );
     let request = || {
         runtime_source_request(
             &identity,
@@ -1964,7 +2153,8 @@ async fn canonical_answer_uses_actual_runtime_binding_and_rejects_tampered_sourc
             .unwrap()
             .events
             .iter()
-            .filter(|event| event.kind == ticket::TicketEventKind::Comment && event.sent_input.is_some())
+            .filter(|event| event.kind == ticket::TicketEventKind::Comment
+                && event.sent_input.is_some())
             .count(),
         1
     );
@@ -2142,6 +2332,16 @@ async fn two_subjects_signed_assignment_isolates_current_subjects_and_stale_rece
         );
         let assign = json!({"operation_id":format!("assign-{name}"),
             "principal":{"kind":"subject", "subject_id":subject.id}});
+        seed_legacy_tracking_assignment_principal(
+            &api,
+            &ticket.id,
+            &format!("assign-{name}"),
+            None,
+            &legacy_runtime_assignment_source(&api, &body),
+            TicketAssignmentPrincipal::Subject {
+                subject_id: subject.id.clone(),
+            },
+        );
         let receipt = tracking_response(
             app.clone(),
             runtime_source_request(
@@ -2239,8 +2439,18 @@ async fn two_subjects_signed_assignment_isolates_current_subjects_and_stale_rece
             .unwrap(),
         *current_b
     );
-    // Same Subject body may author reassignment if granted, but ownership of A
-    // immediately moves to B. A's old done receipt remains evidence, not authority.
+    // A saved pre-retirement reassignment moves A to B; the old done receipt
+    // remains evidence, not authority.
+    seed_legacy_tracking_assignment_principal(
+        &api,
+        ticket_a,
+        "a-to-b",
+        Some(&current_a.assignment_id),
+        &legacy_runtime_assignment_source(&api, body_a),
+        TicketAssignmentPrincipal::Subject {
+            subject_id: subject_b.clone(),
+        },
+    );
     let reassign = json!({"operation_id":"a-to-b", "expected_assignment_id":current_a.assignment_id,
         "principal":{"kind":"subject", "subject_id":subject_b}});
     let path = format!("/api/w/{TEST_WORKSPACE_ID}/tickets/{ticket_a}/assignments/orchestrator");
@@ -2468,6 +2678,9 @@ async fn generic_delegated_worker_authors_with_operation_grants_but_cannot_self_
     let worker_id = child["worker_id"].as_str().unwrap();
     assert!(child["worker"]["singleton_key"].is_null());
     assert_eq!(child["worker"]["profile"], "builtin:intake");
+    let generic_source =
+        legacy_runtime_assignment_source(&api, &RuntimeWorkerRef::new(&body.runtime_id, worker_id));
+    seed_legacy_tracking_assignment(&api, &ticket, "generic-assign", None, &generic_source);
     let saved = tracking_response(
         app.clone(),
         assignment_request(&api, &identity, worker_id, &ticket, "generic-assign"),
@@ -2490,13 +2703,29 @@ async fn generic_delegated_worker_authors_with_operation_grants_but_cannot_self_
     // Explicit non-body read authority is independent of Profile name and lineage.
     let read_paths = [
         tracking_path(&ticket),
-        format!("{}/history?assignment_id={}&limit=1", tracking_path(&ticket), current.assignment_id),
+        format!(
+            "{}/history?assignment_id={}&limit=1",
+            tracking_path(&ticket),
+            current.assignment_id
+        ),
         format!("{}/assignments?limit=1", tracking_path(&ticket)),
-        format!("/api/w/{TEST_WORKSPACE_ID}/tickets/{ticket}/assignment-diagnostics?assignment_id={}&limit=1", current.assignment_id),
+        format!(
+            "/api/w/{TEST_WORKSPACE_ID}/tickets/{ticket}/assignment-diagnostics?assignment_id={}&limit=1",
+            current.assignment_id
+        ),
     ];
-    let before_reads = api.store.get_ticket_assignment_tracking(TEST_WORKSPACE_ID, &ticket, &current.assignment_id).unwrap().unwrap();
+    let before_reads = api
+        .store
+        .get_ticket_assignment_tracking(TEST_WORKSPACE_ID, &ticket, &current.assignment_id)
+        .unwrap()
+        .unwrap();
     for (index, path) in read_paths.iter().enumerate() {
-        let result = tracking_response(app.clone(), runtime_source_request(&identity, Some(worker_id), "GET", path, Vec::new()), StatusCode::OK).await;
+        let result = tracking_response(
+            app.clone(),
+            runtime_source_request(&identity, Some(worker_id), "GET", path, Vec::new()),
+            StatusCode::OK,
+        )
+        .await;
         match index {
             0 => assert_eq!(result[0]["assignment_id"], current.assignment_id),
             1 => assert_eq!(result["items"][0]["event_id"], json!(current.last_event_id)),
@@ -2505,7 +2734,13 @@ async fn generic_delegated_worker_authors_with_operation_grants_but_cannot_self_
             _ => unreachable!(),
         }
     }
-    assert_eq!(api.store.get_ticket_assignment_tracking(TEST_WORKSPACE_ID, &ticket, &current.assignment_id).unwrap().unwrap(), before_reads);
+    assert_eq!(
+        api.store
+            .get_ticket_assignment_tracking(TEST_WORKSPACE_ID, &ticket, &current.assignment_id)
+            .unwrap()
+            .unwrap(),
+        before_reads
+    );
     // Operation policy alone never makes a background Worker the Subject body.
     tracking_response(
         app.clone(),
@@ -2521,6 +2756,7 @@ async fn generic_delegated_worker_authors_with_operation_grants_but_cannot_self_
     let answer = json!({"assignment_id":current.assignment_id,
         "expected_last_event_id":current.last_event_id, "operation_key":"generic-answer", "body":"Additional authorized input"});
     let answer_path = format!("/workspaces/{TEST_WORKSPACE_ID}/tickets/{ticket}/assignment-answer");
+    seed_legacy_tracking_answer(&api, &ticket, &answer, &generic_source);
     let receipt = tracking_response(
         app.clone(),
         runtime_source_request(
@@ -2580,7 +2816,12 @@ async fn generic_delegated_worker_authors_with_operation_grants_but_cannot_self_
         tracking_response(app.clone(), request, StatusCode::FORBIDDEN).await;
     }
     for path in &read_paths {
-        tracking_response(app.clone(), runtime_source_request(&identity, Some(worker_id), "GET", path, Vec::new()), StatusCode::FORBIDDEN).await;
+        tracking_response(
+            app.clone(),
+            runtime_source_request(&identity, Some(worker_id), "GET", path, Vec::new()),
+            StatusCode::FORBIDDEN,
+        )
+        .await;
     }
     let retained = api
         .store
