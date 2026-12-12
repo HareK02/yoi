@@ -554,7 +554,7 @@ async fn mr_query_http_checks_collection_and_item_permissions_and_authenticated_
 }
 
 #[tokio::test]
-async fn publication_authority_reads_current_policy_while_catalog_owner_is_occupied() {
+async fn completion_authority_reads_current_policy_while_catalog_owner_is_occupied() {
     // Real Host SQLite and current Subject policy. Both publication and manual
     // completion must recheck their own keys, without caching a previous verdict
     // or reentering an ordinary owner while the completion writer is held.
@@ -575,7 +575,7 @@ async fn publication_authority_reads_current_policy_while_catalog_owner_is_occup
         );
         f.adopt_policy(&policy, "{}").await;
         let mut connection = rusqlite::Connection::open(&f.api.config.database_path).unwrap();
-        mr_publication::with_validation_authority(&f.api, |authority| {
+        mr_publication::with_completion_authority(&f.api, &f.source, |authority| {
             let writer = connection
                 .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
                 .unwrap();

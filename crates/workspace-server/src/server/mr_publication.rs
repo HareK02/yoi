@@ -149,6 +149,21 @@ pub(super) fn with_validation_authority<T>(
     })?
 }
 
+/// Preserve Account-root completion without a Subject provider dependency.
+/// This only selects reservation owners; admission must still recheck current
+/// authority inside the completion writer, including on replay.
+pub(super) fn with_completion_authority<T>(
+    api: &WorkspaceApi,
+    worker: &RuntimeWorkerRef,
+    complete: impl FnOnce(&WorkspaceApi) -> ApiResult<T>,
+) -> ApiResult<T> {
+    if subject_authorization::has_subject_authority(api, worker)? {
+        with_validation_authority(api, complete)
+    } else {
+        complete(api)
+    }
+}
+
 pub(super) fn publish(
     api: &WorkspaceApi,
     mr_id: &str,
@@ -371,10 +386,10 @@ pub(super) fn complete(
         }
         (target.resolved_ref.clone(), target.resolved_ref)
     };
-    // Provider observations stay outside authority reservations. At commit, use
-    // independent readers while retaining Subject/registry reservations and the
-    // MR writer; current policy and ownership are checked even on exact replay.
-    let result = with_validation_authority(api, |authority| {
+    // Provider observations stay outside authority reservations. Subject-backed
+    // admission uses independent readers under reservations through MR commit;
+    // every path rechecks current policy and ownership, including exact replay.
+    let result = with_completion_authority(api, worker, |authority| {
         let admit = |conn: &rusqlite::Connection, current: &merge_request::MergeRequest| {
             require_mr_operation(authority, worker, mr_id, "merge_request.complete")
                 .and_then(|_| require_mr_operation(authority, worker, mr_id, "merge_request.read"))
