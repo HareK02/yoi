@@ -191,6 +191,7 @@ pub fn validate_profile_execution_target(
         || feature.ticket.thread
         || feature.ticket.intake
         || feature.ticket.workflow
+        || feature.ticket.coordination_read
     {
         requirements.insert(WorkspaceAuthorityRequirement::Ticket);
     }

@@ -1980,6 +1980,7 @@ where
             thread: feature_config.ticket.thread,
             intake: feature_config.ticket.intake,
             workflow: feature_config.ticket.workflow,
+            coordination_read: feature_config.ticket.coordination_read,
         };
         // Ticket tools are typed operations over the current workspace Ticket backend.
         // Workspace access must be authority-bound to the Backend Workspace API; the
@@ -2249,6 +2250,7 @@ where
                 thread: feature_config.ticket.thread,
                 intake: feature_config.ticket.intake,
                 workflow: feature_config.ticket.workflow,
+                coordination_read: feature_config.ticket.coordination_read,
             };
             crate::feature::builtin::ticket::mount_workspace_http_ticket_wip(
                 &mut wip_mount_registry,

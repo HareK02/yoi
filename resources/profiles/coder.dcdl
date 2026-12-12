@@ -15,7 +15,7 @@ import "./base.dcdl" // {
         web = { enabled = true; };
         sub_worker = { enabled = true; };
         flow = { enabled = true; };
-        ticket = { enabled = true; thread = true; };
+        ticket = { enabled = true; authoring = false; thread = true; intake = false; workflow = false; coordination_read = false; };
         merge_request = {
             query = true;
             show = true;

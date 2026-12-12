@@ -193,6 +193,7 @@ async fn large_ticket_interface_is_explicitly_bounded_and_selected_operation_rem
             thread: true,
             intake: true,
             workflow: true,
+            coordination_read: false,
         },
         &namespace,
     )
@@ -309,7 +310,7 @@ async fn ticket_inspect_explains_unpublished_mr_input_root() {
     crate::feature::builtin::ticket::mount_workspace_http_ticket_wip(
         &mut registry,
         client.clone(),
-        crate::feature::builtin::ticket::TicketFeatureAccess::read_only(),
+        crate::feature::builtin::ticket::TicketFeatureAccess { coordination_read: true, ..Default::default() },
         &namespace,
     )
     .unwrap();

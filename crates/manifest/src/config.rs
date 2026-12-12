@@ -323,6 +323,7 @@ pub struct TicketFeatureConfigPartial {
     pub thread: Option<bool>,
     pub intake: Option<bool>,
     pub workflow: Option<bool>,
+    pub coordination_read: Option<bool>,
 }
 
 impl TicketFeatureConfigPartial {
@@ -333,6 +334,7 @@ impl TicketFeatureConfigPartial {
             thread: other.thread.or(self.thread),
             intake: other.intake.or(self.intake),
             workflow: other.workflow.or(self.workflow),
+            coordination_read: other.coordination_read.or(self.coordination_read),
         }
     }
 }
@@ -508,6 +510,7 @@ impl From<TicketFeatureConfigPartial> for TicketFeatureConfig {
             thread: value.thread.unwrap_or_default(),
             intake: value.intake.unwrap_or_default(),
             workflow: value.workflow.unwrap_or_default(),
+            coordination_read: value.coordination_read.unwrap_or_default(),
         }
     }
 }
@@ -520,6 +523,7 @@ impl From<TicketFeatureConfig> for TicketFeatureConfigPartial {
             thread: Some(value.thread),
             intake: Some(value.intake),
             workflow: Some(value.workflow),
+            coordination_read: Some(value.coordination_read),
         }
     }
 }
@@ -3015,6 +3019,22 @@ ref = "codex-oauth/gpt-5.6-luna"
             assert!(feature.subjektiv.profile.enabled);
             assert_eq!(feature.subjektiv.profile.extraction.threshold, Some(321));
         }
+    }
+
+    #[test]
+    fn coordination_reads_overlay_and_roundtrip_without_enabling_handling() {
+        let base: TicketFeatureConfigPartial =
+            serde_json::from_value(serde_json::json!({"enabled":true,"thread":true})).unwrap();
+        let overlay: TicketFeatureConfigPartial =
+            serde_json::from_value(serde_json::json!({"coordination_read":true})).unwrap();
+        let config = TicketFeatureConfig::from(base.merge(overlay));
+        assert!(config.enabled && config.thread && config.coordination_read);
+        assert!(!config.workflow && !config.authoring);
+        let roundtrip = TicketFeatureConfig::from(TicketFeatureConfigPartial::from(config));
+        assert_eq!(roundtrip, config);
+        let disabled = TicketFeatureConfigPartial::from(config)
+            .merge(serde_json::from_value(serde_json::json!({"coordination_read":false})).unwrap());
+        assert!(!TicketFeatureConfig::from(disabled).coordination_read);
     }
 
     #[test]

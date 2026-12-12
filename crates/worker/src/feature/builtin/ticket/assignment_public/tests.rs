@@ -586,8 +586,9 @@ fn public_assignment_normal_and_wip_access_excludes_mutations_for_read_only_and_
         let normal = enabled_ticket_definitions(client.clone(), access);
         let native = native_ticket_tools(client, access).unwrap();
         for name in READ_TOOL_NAMES {
-            assert!(normal.iter().any(|d| d().0.name == *name));
-            assert!(native.iter().any(|t| t.name == *name));
+            let expected = *name == "TicketImplementationResultQuery";
+            assert_eq!(normal.iter().any(|d| d().0.name == *name), expected);
+            assert_eq!(native.iter().any(|t| t.name == *name), expected);
         }
         for name in [
             "TicketOrchestratorAssign",
@@ -684,13 +685,14 @@ fn resolved_builtin_profiles_expose_assignment_capabilities_without_repo_or_mr_p
         let config = resolved.manifest.feature.ticket;
         assert!(config.enabled, "{profile}");
         let delegates = config.authoring || config.workflow;
-        let answers = delegates || config.thread;
+        let answers = delegates;
         let reports = config.workflow;
         let access = TicketFeatureAccess {
             authoring: config.authoring,
             thread: config.thread,
             intake: config.intake,
             workflow: config.workflow,
+            coordination_read: config.coordination_read,
         };
         let names = access.tool_names();
         assert_eq!(
@@ -713,11 +715,13 @@ fn resolved_builtin_profiles_expose_assignment_capabilities_without_repo_or_mr_p
             reports,
             "{profile}"
         );
-        assert!(
-            names.contains(&"TicketAssignmentsQuery")
-                && names.contains(&"TicketAssignmentDiagnostics"),
-            "{profile}"
-        );
+        for name in ["TicketAssignmentsQuery", "TicketAssignmentDiagnostics"] {
+            assert_eq!(
+                names.contains(&name),
+                delegates || config.coordination_read,
+                "{profile}: {name}"
+            );
+        }
         assert!(
             !names.iter().any(|name| matches!(
                 *name,

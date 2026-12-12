@@ -153,7 +153,15 @@ async fn tracking_operations_authorize_exact_ticket_before_dispatch_and_recheck_
         assert_eq!(auth[0].resource, ticket("T-1"));
         assert_eq!(auth[2].resource, ticket("T-2"));
         drop(auth);
-        let tools = native_ticket_tools(client.clone(), TicketFeatureAccess::workflow()).unwrap();
+        let access = if matches!(kind, TrackingToolKind::Update) {
+            TicketFeatureAccess::workflow()
+        } else {
+            TicketFeatureAccess {
+                coordination_read: true,
+                ..Default::default()
+            }
+        };
+        let tools = native_ticket_tools(client.clone(), access).unwrap();
         let handler = TicketItemWipHandler {
             tools: operation_map(
                 tools
