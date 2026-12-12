@@ -59,6 +59,8 @@ pub(crate) struct OpenAIMessage {
     pub tool_call_id: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub name: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reasoning_content: Option<String>,
 }
 
 /// OpenAI content
@@ -133,6 +135,7 @@ impl OpenAIScheme {
                 tool_calls: vec![],
                 tool_call_id: None,
                 name: None,
+                reasoning_content: None,
             });
         }
 
@@ -199,6 +202,7 @@ impl OpenAIScheme {
                 tool_calls: vec![],
                 tool_call_id: None,
                 name: None,
+                reasoning_content: None,
             });
         }
     }
@@ -211,6 +215,7 @@ impl OpenAIScheme {
         let mut messages = Vec::new();
         let mut pending_tool_calls: Vec<OpenAIToolCall> = Vec::new();
         let mut pending_assistant_text: Option<String> = None;
+        let mut pending_reasoning: Option<String> = None;
         let mut pending_tool_result_images: Vec<OpenAIContentPart> = Vec::new();
 
         for item in items {
@@ -221,13 +226,31 @@ impl OpenAIScheme {
                 );
             }
             match item {
-                Item::AssistantResponseBoundary { .. } => {}
+                Item::AssistantResponseBoundary { .. } => {
+                    if self.reasoning_content {
+                        self.flush_pending_assistant(
+                            &mut messages,
+                            &mut pending_tool_calls,
+                            &mut pending_assistant_text,
+                            &mut pending_reasoning,
+                        );
+                    }
+                }
                 Item::Message { role, content, .. } => {
+                    if self.reasoning_content && *role == Role::Assistant {
+                        pending_assistant_text
+                            .get_or_insert_with(String::new)
+                            .push_str(
+                                &content.iter().map(ContentPart::as_text).collect::<String>(),
+                            );
+                        continue;
+                    }
                     // Flush pending tool calls
                     self.flush_pending_assistant(
                         &mut messages,
                         &mut pending_tool_calls,
                         &mut pending_assistant_text,
+                        &mut pending_reasoning,
                     );
 
                     let openai_role = match role {
@@ -249,6 +272,7 @@ impl OpenAIScheme {
                         tool_calls: vec![],
                         tool_call_id: None,
                         name: None,
+                        reasoning_content: None,
                     });
                 }
 
@@ -283,6 +307,7 @@ impl OpenAIScheme {
                         &mut messages,
                         &mut pending_tool_calls,
                         &mut pending_assistant_text,
+                        &mut pending_reasoning,
                     );
 
                     let mut text = match content {
@@ -310,10 +335,17 @@ impl OpenAIScheme {
                         tool_calls: vec![],
                         tool_call_id: Some(call_id.clone()),
                         name: None,
+                        reasoning_content: None,
                     });
                 }
 
                 Item::Reasoning { text, .. } => {
+                    if self.reasoning_content {
+                        pending_reasoning
+                            .get_or_insert_with(String::new)
+                            .push_str(text);
+                        continue;
+                    }
                     // Reasoning is treated as assistant text in OpenAI
                     // (OpenAI doesn't have native reasoning support like Claude)
                     if let Some(ref mut existing) = pending_assistant_text {
@@ -330,6 +362,7 @@ impl OpenAIScheme {
             &mut messages,
             &mut pending_tool_calls,
             &mut pending_assistant_text,
+            &mut pending_reasoning,
         );
         Self::flush_pending_tool_result_images(&mut messages, &mut pending_tool_result_images);
 
@@ -341,14 +374,19 @@ impl OpenAIScheme {
         messages: &mut Vec<OpenAIMessage>,
         pending_tool_calls: &mut Vec<OpenAIToolCall>,
         pending_assistant_text: &mut Option<String>,
+        pending_reasoning: &mut Option<String>,
     ) {
-        if !pending_tool_calls.is_empty() || pending_assistant_text.is_some() {
+        if !pending_tool_calls.is_empty()
+            || pending_assistant_text.is_some()
+            || pending_reasoning.is_some()
+        {
             messages.push(OpenAIMessage {
                 role: "assistant".to_string(),
                 content: pending_assistant_text.take().map(OpenAIContent::Text),
                 tool_calls: std::mem::take(pending_tool_calls),
                 tool_call_id: None,
                 name: None,
+                reasoning_content: pending_reasoning.take(),
             });
         }
     }
@@ -387,6 +425,44 @@ mod tests {
             vision: true,
             ..cap()
         }
+    }
+
+    #[test]
+    fn reasoning_opt_in_preserves_response_boundaries_and_tool_association() {
+        let request = Request::new()
+            .user("question")
+            .item(Item::assistant_response_boundary("r1"))
+            .item(Item::reasoning("first"))
+            .item(Item::assistant_message("visible"))
+            .item(Item::tool_call("c1", "lookup", "{}"))
+            .item(Item::tool_result("c1", "result"))
+            .item(Item::assistant_response_boundary("r2"))
+            .item(Item::reasoning("second"))
+            .item(Item::assistant_message("answer"))
+            .item(Item::assistant_response_boundary("r3"))
+            .item(Item::reasoning("third"))
+            .item(Item::tool_call("c2", "lookup", "{}"));
+        let scheme = OpenAIScheme::new().with_reasoning_content(true);
+        let json = serde_json::to_value(scheme.build_request("model", &request, &cap())).unwrap();
+        let messages = json["messages"].as_array().unwrap();
+        assert_eq!(messages.len(), 5);
+        assert_eq!(messages[1]["reasoning_content"], "first");
+        assert_eq!(messages[1]["content"], "visible");
+        assert_eq!(messages[1]["tool_calls"][0]["id"], "c1");
+        assert_eq!(messages[2]["role"], "tool");
+        assert_eq!(messages[3]["reasoning_content"], "second");
+        assert_eq!(messages[3]["content"], "answer");
+        assert_eq!(messages[4]["reasoning_content"], "third");
+        let generic =
+            serde_json::to_value(OpenAIScheme::new().build_request("model", &request, &cap()))
+                .unwrap();
+        assert!(
+            generic["messages"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .all(|m| m.get("reasoning_content").is_none())
+        );
     }
 
     #[test]

@@ -7,15 +7,30 @@ use crate::llm_client::{
     auth::AuthRequirement,
     capability::ModelCapability,
     client::ConfigWarning,
-    event::Event,
+    event::{BlockStop, BlockType, DeltaContent, Event},
     scheme::Scheme,
     types::{Request, RequestConfig},
 };
 
 use super::OpenAIScheme;
 
+/// Request-local reasoning scopes, closed before visible text or tools.
+#[derive(Default)]
+pub struct OpenAIStreamState {
+    thinking: std::collections::BTreeSet<usize>,
+}
+
+fn thinking_stop(index: usize) -> Event {
+    Event::BlockStop(BlockStop {
+        index,
+        block_type: BlockType::Thinking,
+        stop_reason: None,
+        reasoning: Some(Default::default()),
+    })
+}
+
 impl Scheme for OpenAIScheme {
-    type State = ();
+    type State = OpenAIStreamState;
 
     fn default_base_url(&self) -> &'static str {
         "https://api.openai.com"
@@ -43,13 +58,41 @@ impl Scheme for OpenAIScheme {
         &self,
         _event_type: &str,
         data: &str,
-        _state: &mut Self::State,
+        state: &mut Self::State,
     ) -> Result<Vec<Event>, ClientError> {
         // `data: [DONE]` is a terminal marker.
         if data.trim() == "[DONE]" {
-            return Ok(Vec::new());
+            return Ok(std::mem::take(&mut state.thinking)
+                .into_iter()
+                .map(thinking_stop)
+                .collect());
         }
-        Ok(self.parse_event(data)?.unwrap_or_default())
+        let events = self.parse_event(data)?.unwrap_or_default();
+        if !self.reasoning_content {
+            return Ok(events);
+        }
+        let mut output = Vec::new();
+        for event in events {
+            if let Event::BlockDelta(delta) = &event {
+                if matches!(delta.delta, DeltaContent::Thinking(_)) {
+                    state.thinking.insert(delta.index);
+                } else {
+                    output.extend(
+                        std::mem::take(&mut state.thinking)
+                            .into_iter()
+                            .map(thinking_stop),
+                    );
+                }
+            } else if matches!(event, Event::BlockStart(_) | Event::BlockStop(_)) {
+                output.extend(
+                    std::mem::take(&mut state.thinking)
+                        .into_iter()
+                        .map(thinking_stop),
+                );
+            }
+            output.push(event);
+        }
+        Ok(output)
     }
 
     fn preserves_unsigned_reasoning(
