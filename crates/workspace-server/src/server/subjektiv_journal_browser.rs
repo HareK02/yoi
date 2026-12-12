@@ -103,6 +103,7 @@ pub(super) struct RecordingJobObservation {
     pub input_disposition: JobInputDisposition,
     pub failure: Option<RecordingJobFailure>,
     pub cleanup_failure: Option<RecordingJobFailure>,
+    pub result_handling: Option<crate::store::BackendJobResultHandling>,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -185,7 +186,13 @@ fn recording_job(
     let failures = attempt.failure_for_browser(&BackgroundJobFailureVisibility {
         can_view_cause: true,
     });
+    let result_handling = api.config_store.job_result_handling(
+        api.workspace_id(),
+        &job.request.job_id,
+        &attempt.attempt_id,
+    )?;
     Ok(Some(RecordingJobObservation {
+        result_handling,
         job_id: job.request.job_id,
         state: job.state,
         attempt_id: attempt.attempt_id,

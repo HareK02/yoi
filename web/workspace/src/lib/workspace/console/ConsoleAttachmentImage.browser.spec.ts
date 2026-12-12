@@ -98,7 +98,7 @@ test("Normal images wait for the Console scroll viewport and ignore a disposed o
     expect(loadConsoleAttachment).not.toHaveBeenCalled();
     observers[1].notify(true);
     await view.findByAltText("Tool output attachment");
-    expect(loadConsoleAttachment).toHaveBeenCalledExactlyOnceWith("/image/b");
+    expect(loadConsoleAttachment).toHaveBeenCalledExactlyOnceWith("/image/b", { signal: expect.any(AbortSignal) });
   } finally {
     cleanup();
     scroll.remove();
@@ -200,7 +200,7 @@ test("a late response from a replaced attachment cannot replace the current prev
   let resolveOld!: (value: Blob) => void;
   vi.mocked(loadConsoleAttachment).mockImplementationOnce(() => new Promise((resolve) => resolveOld = resolve));
   const view = render(ConsoleAttachmentImage, { attachment, url: "/image/a" });
-  await waitFor(() => expect(loadConsoleAttachment).toHaveBeenCalledWith("/image/a"));
+  await waitFor(() => expect(loadConsoleAttachment).toHaveBeenCalledWith("/image/a", { signal: expect.any(AbortSignal) }));
   await view.rerender({ attachment, url: "/image/b" });
   await view.findByRole("button", { name: "Enlarge tool output image" });
   resolveOld(blob);

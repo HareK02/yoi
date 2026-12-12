@@ -634,14 +634,15 @@ fn require_settled_child(conn: &Connection, workspace: &str, id: &str) -> Result
         job.state,
         BackendJobState::Completed | BackendJobState::Failed
     ) || attempts.is_empty()
-        || attempts.iter().any(|a| {
-            !a.state.terminal()
-                || a.worker_cleanup_state != Some(BackendJobWorkerCleanupState::Completed)
-        })
     {
-        return Err(conflict(
-            "Recording child execution or cleanup still owns resources",
-        ));
+        return Err(conflict("Recording child execution still owns resources"));
+    }
+    for attempt in &attempts {
+        if !backend_job_recovery_store::execution_finished(conn, workspace, attempt)? {
+            return Err(conflict(
+                "Recording child execution or Host effects remain unconfirmed",
+            ));
+        }
     }
     Ok(())
 }

@@ -3,12 +3,17 @@
   let { job }: { job: RecordingJobObservation | null } = $props();
   const jobStates = {
     pending: '待機・実行中（未完了）',
-    finalizing: '終了・資源解放処理中（未完了）',
-    completed: '終了・資源解放済み',
+    finalizing: '実行終了確認中（未完了）',
+    completed: '実行完了',
     failed: '失敗',
   };
   const attemptStates = { reserved: '予約済み', dispatching: 'dispatch中', dispatched: 'dispatch済み', completed: '完了', failed: '失敗' };
   const cleanupStates = { pending: '待機中', executing: '実行中', completed: '完了', failed: '失敗' };
+  const resultHandlingStates = {
+    pending: '未完了（受信側処理待ち）',
+    failed: '失敗（受信側に残件あり）',
+    completed: '完了（この結果の処理）',
+  } satisfies Record<NonNullable<RecordingJobObservation['result_handling']>['state'], string>;
   const failureStates = {
     known: '保存された失敗理由',
     legacy_without_facts: '旧履歴のため失敗の詳細なし',
@@ -35,11 +40,18 @@
       <div><dt>Job</dt><dd class:attention={job.state === 'finalizing'} class:error={job.state === 'failed'}>{jobStates[job.state]}</dd></div>
       <div><dt>結果</dt><dd>{job.result_accepted ? '受理済み（Job完了とは別）' : '未受理'}</dd></div>
       <div><dt>反映</dt><dd>{job.application === 'applied' ? '適用済み' : job.application === 'not_required' ? '不要（記録成功を意味しません）' : '未確定'}</dd></div>
-      <div><dt>終了処理</dt><dd class:error={job.cleanup_state === 'failed'}>{job.cleanup_state === null ? '保存された状態なし' : cleanupStates[job.cleanup_state]}</dd></div>
+      <div><dt>管理資源の削除処理</dt><dd class:error={job.cleanup_state === 'failed'}>{job.cleanup_state === null ? '保存された状態なし' : cleanupStates[job.cleanup_state]}</dd></div>
+      <div>
+        <dt>受信側の結果処理</dt>
+        <dd class:attention={job.result_handling?.state === 'pending'} class:error={job.result_handling?.state === 'failed'}>
+          {job.result_handling === null ? '保存された観測なし（完了とはみなしません）' : resultHandlingStates[job.result_handling.state]}
+          {#if job.result_handling?.detail}<p>{job.result_handling.detail}</p>{/if}
+        </dd>
+      </div>
       <div><dt>Job入力</dt><dd>{job.input_disposition === 'available' ? '利用可能' : job.input_disposition === 'reclaimed' ? '回収済み' : '明示消去済み'}</dd></div>
     </dl>
     {#if job.failure}{@render failure('Jobの失敗', job.failure)}{/if}
-    {#if job.cleanup_failure}{@render failure('終了処理の失敗', job.cleanup_failure)}{/if}
+    {#if job.cleanup_failure}{@render failure('管理資源の削除処理の失敗', job.cleanup_failure)}{/if}
     <p class="muted">このJobの観測です。Journal全範囲の記録完了や、元Worker・原資料の削除状態とは別です。</p>
     <details>
       <summary>Jobとattemptの識別情報</summary>

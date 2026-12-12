@@ -95,6 +95,8 @@ pub(in crate::store) fn capture(
     let id = crate::backend_job::delivery_id(job, attempt);
     let record = read_backend_job(conn, workspace, job)?
         .ok_or_else(|| Error::InvalidInput("Job notification source disappeared".into()))?;
+    let outcome = read_backend_job_attempt(conn, workspace, job, attempt)?
+        .ok_or_else(|| Error::InvalidInput("Job notification attempt disappeared".into()))?;
     capture_result(
         conn,
         workspace,
@@ -103,7 +105,7 @@ pub(in crate::store) fn capture(
         &id,
         &record.request.purpose,
         &record.request.notification_target,
-        record.result_digest.as_deref(),
+        outcome.result_digest.as_deref(),
     )
 }
 
@@ -188,7 +190,7 @@ pub(in crate::store) fn route(
         let tx=conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let job=read_backend_job(&tx,workspace,&source.job_id)?.ok_or_else(||Error::InvalidInput("Job notification source disappeared".into()))?;
         let attempt=read_backend_job_attempt(&tx,workspace,&source.job_id,&source.attempt_id)?.ok_or_else(||Error::InvalidInput("Job notification attempt disappeared".into()))?;
-        if job.state!=BackendJobState::Completed || attempt.state!=BackendJobAttemptState::Completed || attempt.attempt!=job.current_attempt || source.delivery_id!=crate::backend_job::delivery_id(&source.job_id,&source.attempt_id) {
+        if !attempt.state.terminal() || source.delivery_id!=crate::backend_job::delivery_id(&source.job_id,&source.attempt_id) {
             return Err(Error::InvalidInput("Job notification requires its current committed result".into()));
         }
         capture(&tx,workspace,&source.job_id,&source.attempt_id)?;
