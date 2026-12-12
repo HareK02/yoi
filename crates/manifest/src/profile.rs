@@ -1319,6 +1319,17 @@ mod tests {
                 )
                 .unwrap();
             assert_eq!(resolved.manifest.worker.name, "role-worker");
+            crate::model_catalog::resolve_with_catalogs(
+                &resolved.manifest.model,
+                &crate::model_catalog::load_builtin_providers().unwrap(),
+                &crate::model_catalog::load_builtin_models().unwrap(),
+            )
+            .unwrap_or_else(|err| {
+                panic!(
+                    "builtin profile {} has an unresolved model: {err}",
+                    entry.name
+                )
+            });
             if matches!(
                 entry.name.as_str(),
                 "job" | "standalone-subjektiv-consolidation"
