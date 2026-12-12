@@ -1,0 +1,146 @@
+//! Production upload/Submit/model tool → Feature require/provide → Session
+//! reader → routed local write → ordinary Read/Bash. Only the LLM is scripted;
+//! all files and commands are isolated in owned temporary directories.
+use super::*;
+use session_store::Store;
+use sha2::{Digest, Sha256};
+
+fn sha256(bytes: &[u8]) -> String {
+    Sha256::digest(bytes)
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect()
+}
+
+#[tokio::test]
+async fn selected_originals_import_as_normal_files_without_changing_session_bytes() {
+    let fixture = AttachmentFixture::new();
+    let destination = tempfile::TempDir::new().unwrap();
+    let untouched = tempfile::TempDir::new().unwrap();
+    let client = AttachmentClient::new(vec![
+        AttachmentStep::new(
+            "ImportAttachment",
+            "日本語.txt",
+            json!({"target_workdir":"chosen", "file_path":"copied.txt"}),
+        ),
+        AttachmentStep::new(
+            "ImportAttachment",
+            "pixel.png",
+            json!({"target_workdir":"chosen", "file_path":"copied.png"}),
+        ),
+        AttachmentStep::new(
+            "ImportAttachment",
+            "pages.pdf",
+            json!({"target_workdir":"chosen", "file_path":"copied.pdf"}),
+        ),
+        AttachmentStep::new(
+            "Read",
+            "",
+            json!({"target_workdir":"chosen", "file_path":"copied.txt"}),
+        ),
+        AttachmentStep::new(
+            "Bash",
+            "",
+            json!({"target_workdir":"chosen", "cwd":".", "command":"sha256sum copied.txt copied.png copied.pdf; printf 'copy-only edit' > copied.txt", "timeout":10}),
+        ),
+        AttachmentStep::new("Read", "日本語.txt", json!({"limit":100})),
+    ]);
+    let router = Arc::new(workdir::WorkdirSessionRouter::new());
+    for (alias, dir) in [("chosen", &destination), ("other", &untouched)] {
+        let session = LocalWorkdirSession::new(
+            manifest::Scope::writable(dir.path()).unwrap(),
+            dir.path().to_path_buf(),
+        )
+        .with_command_host(workdir::CommandHost::unconfined())
+        .unwrap();
+        router
+            .attach(
+                workdir::WorkdirAttachmentAlias::new(alias).unwrap(),
+                Arc::new(session),
+            )
+            .unwrap();
+    }
+    let mut prepared = fixture.bootstrap(client.clone()).prepare().await.unwrap();
+    let session_id = prepared.worker().session_id();
+    prepared.worker_mut().bind_workdir_sessions(router);
+    let running = RunningAttachments(Some(prepared.start().await.unwrap()));
+    let png = tiny_png();
+    let pdf = two_page_attachment_pdf();
+    let mut originals = Vec::new();
+    for (name, mime, bytes) in [
+        ("日本語.txt", "text/plain", JAPANESE_TEXT.as_bytes()),
+        ("pixel.png", "image/png", png.as_slice()),
+        ("pages.pdf", "application/pdf", pdf.as_slice()),
+    ] {
+        originals.push((
+            running.handle().upload_file(name, mime, bytes).unwrap(),
+            bytes,
+        ));
+    }
+    running
+        .submit(
+            "import-originals",
+            originals
+                .iter()
+                .map(|(file, _)| protocol::Segment::UploadedFile { file: file.clone() })
+                .collect(),
+        )
+        .await;
+    let requests = client.requests();
+    assert_eq!(requests.len(), 7);
+    for (i, (_, original)) in originals.iter().enumerate() {
+        let (result, _) = tool_result(&requests[i + 1], i);
+        let result: Value = serde_json::from_str(result).unwrap();
+        assert_eq!(result["sha256"], sha256(original));
+        assert_eq!(result["bytes_written"], original.len());
+        assert_eq!(result["target_workdir"], "chosen");
+        assert_eq!(result["created"], true);
+    }
+    assert!(tool_result(&requests[4], 3).0.contains("添付の日本語"));
+    let command = tool_result(&requests[5], 4).0;
+    for (_, original) in &originals {
+        assert!(command.contains(&sha256(original)), "{command}");
+    }
+    assert!(tool_result(&requests[6], 5).0.contains("添付の日本語"));
+    assert_eq!(
+        std::fs::read(destination.path().join("copied.png")).unwrap(),
+        png
+    );
+    assert_eq!(
+        std::fs::read(destination.path().join("copied.pdf")).unwrap(),
+        pdf
+    );
+    assert_eq!(
+        std::fs::read(destination.path().join("copied.txt")).unwrap(),
+        b"copy-only edit"
+    );
+    assert_eq!(std::fs::read_dir(untouched.path()).unwrap().count(), 0);
+    let (entries, _) = running.handle().sink.subscribe_with_snapshot();
+    for (original, bytes) in &originals {
+        let bound = entries
+            .iter()
+            .find_map(|entry| match entry {
+                LogEntry::AnnotatedUserInput { segments, .. } => {
+                    segments.iter().find_map(|segment| match segment {
+                        protocol::Segment::UploadedFile { file }
+                            if file.artifact_id == original.artifact_id =>
+                        {
+                            Some(file)
+                        }
+                        _ => None,
+                    })
+                }
+                _ => None,
+            })
+            .expect("committed typed attachment binding");
+        assert!(bound.source_entry_id.is_some());
+        assert_eq!(
+            fixture
+                .store()
+                .read_uploaded_file(session_id, bound)
+                .unwrap(),
+            *bytes
+        );
+    }
+    running.stop().await;
+}

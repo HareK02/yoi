@@ -1948,6 +1948,13 @@ where
                 && model_supports_image_attachments(&spawner_manifest.model),
         },
     );
+    if feature_config.filesystem.enabled && feature_config.filesystem_write.enabled {
+        feature_registry.add_module(
+            crate::feature::builtin::attachment_import::AttachmentImportFeature {
+                router: workdir_sessions.clone(),
+            },
+        );
+    }
     let feature_prompt_contribution =
         crate::feature::builtin::subjektiv_composition::compose(worker, &mut feature_registry)?;
     if sub_worker_enabled && !runtime_worker_enabled {
