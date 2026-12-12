@@ -77,11 +77,7 @@ test("resource row edit retains other rows, failed drafts, and cancel restores s
   const region = view.getByRole("region", { name: "Repository resources" });
   const resources = within(region);
   expect(resources.getByText("develop")).toBeTruthy();
-  const menu = region.querySelector<HTMLDetailsElement>("details.ticket-resource-actions")!;
-  expect(menu.open).toBe(false);
-  expect(menu.querySelector("summary")?.getAttribute("aria-label")).toBe("Actions for resource main");
-  await fireEvent.click(menu.querySelector("summary")!);
-  await fireEvent.click(within(menu).getByRole("button", { name: "Edit resource" }));
+  await fireEvent.click(resources.getByRole("button", { name: "Edit resource main" }));
   expect(resources.getByText("published", { selector: "code" })).toBeTruthy();
   expect(resources.getAllByRole("textbox", { name: "Ref selector" })).toHaveLength(1);
   await fireEvent.input(resources.getByRole("textbox", { name: "Ref selector" }), { target: { value: "work/ux" } });
@@ -95,9 +91,7 @@ test("resource row edit retains other rows, failed drafts, and cancel restores s
   await fireEvent.click(resources.getByRole("button", { name: "Cancel" }));
   expect(resources.getByText("develop", { selector: "code" })).toBeTruthy();
   expect(resources.getByText("published", { selector: "code" })).toBeTruthy();
-  const currentMenu = region.querySelector("details.ticket-resource-actions")!;
-  await fireEvent.click(currentMenu.querySelector("summary")!);
-  await fireEvent.click(within(currentMenu as HTMLElement).getByRole("button", { name: "Edit resource" }));
+  await fireEvent.click(resources.getByRole("button", { name: "Edit resource main" }));
   expect(resources.getByRole("textbox", { name: "Ref selector" })).toHaveProperty("value", "develop");
 });
 
@@ -135,10 +129,8 @@ test("cancelling a resource add keeps existing rows; row removal and final clear
   // by ticket_followup_ux_test.ts in Chromium. happyDOM does not reliably apply
   // repeated select changes through Svelte's select binding.
   for (const [key, expected] of [["main", [docs]], ["docs", []]] as const) {
-    const summary = region.querySelector(`summary[aria-label="Actions for resource ${key}"]`)!;
-    await fireEvent.click(summary);
-    await fireEvent.click(within(summary.parentElement!).getByRole("button", { name: "Remove resource" }));
-    await waitFor(() => expect(region.querySelector(`summary[aria-label="Actions for resource ${key}"]`)).toBeNull());
+    await fireEvent.click(resources.getByRole("button", { name: `Remove resource ${key}` }));
+    await waitFor(() => expect(resources.queryByRole("button", { name: `Remove resource ${key}` })).toBeNull());
     expect(writes.at(-1)).toEqual({ target: expected.length ? { action: "set", targets: expected } : { action: "clear" } });
   }
   expect(resources.getByText("No repository targets.")).toBeTruthy();
