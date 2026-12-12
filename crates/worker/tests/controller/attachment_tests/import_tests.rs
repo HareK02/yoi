@@ -144,3 +144,26 @@ async fn selected_originals_import_as_normal_files_without_changing_session_byte
     }
     running.stop().await;
 }
+
+#[tokio::test]
+async fn import_publication_is_local_to_filesystem_write_and_never_required_by_direct_read() {
+    for (filesystem, write) in [(false, false), (false, true), (true, false)] {
+        let mut fixture = AttachmentFixture::new();
+        fixture.manifest.feature.filesystem.enabled = filesystem;
+        fixture.manifest.feature.filesystem_write.enabled = write;
+        let client = AttachmentClient::new(vec![]);
+        let running = fixture.start(client.clone()).await;
+        running
+            .submit(
+                "surface",
+                vec![protocol::Segment::text("Inspect tool composition")],
+            )
+            .await;
+        let requests = client.requests();
+        let names = request_tool_names(&requests[0]);
+        assert!(!names.iter().any(|name| name == "ImportAttachment"));
+        assert!(!names.iter().any(|name| name == "Write"));
+        assert!(names.iter().any(|name| name == "Read"));
+        running.stop().await;
+    }
+}
