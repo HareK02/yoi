@@ -51,6 +51,21 @@ export function createDriveFixture() {
     let state = workspaces.get(id);
     if (state) return state;
     state = { nodes: new Map(), receipts: new Map(), grants: [], next: 100n };
+    // Synthetic retained audit data, never an access-control source.
+    if (id === "home-owner" || id === "home-long") {
+      state.grants = [{
+        grant_id: "1",
+        workspace_id: id,
+        runtime_id: id === "home-long" ? `fixture-runtime-${"r".repeat(100)}` : "fixture-runtime",
+        worker_id: id === "home-long" ? `fixture-worker-a-${"w".repeat(100)}` : "fixture-worker-a",
+        access: "read_write",
+        revoked: false,
+        created_by: "fixture-owner",
+        created_at: instant,
+        revoked_by: null,
+        revoked_at: null,
+      }];
+    }
     workspaces.set(id, state);
     const add = (
       nodeId: string,
@@ -249,21 +264,7 @@ export function createDriveFixture() {
     }
     if (path === "/grants") {
       if (id === "home-member") return failure("denied");
-      if (request.method === "POST") {
-        const input = await request.json();
-        const grant: DriveGrantResponse = {
-          ...input,
-          grant_id: String(state.grants.length + 1),
-          workspace_id: id,
-          revoked: false,
-          created_by: "fixture-owner",
-          created_at: instant,
-          revoked_by: null,
-          revoked_at: null,
-        };
-        state.grants.push(grant);
-        return Response.json(grant);
-      }
+      if (request.method === "POST") return failure("invalid");
       return Response.json({ grants: state.grants, next_after: null });
     }
     if (/^\/grants\/\d+$/.test(path) && request.method === "DELETE") {

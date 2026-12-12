@@ -13,7 +13,6 @@ import {
   createDriveGrant,
   DriveGrantError,
   listDriveGrants,
-  revokeDriveGrant,
 } from "../../src/lib/workspace/drive-grants/api.ts";
 // Preserve the real network implementation before temporarily binding the grant
 // adapter's same-origin global fetch to this isolated child/loopback authority.
@@ -96,7 +95,10 @@ async function download(
   const response = await fetchFn(
     driveDownloadUrl(ws, entry.entry, entry.last_mutation_id),
   );
-  assert(response.status === 200, "download must succeed at exact last_mutation_id");
+  assert(
+    response.status === 200,
+    "download must succeed at exact last_mutation_id",
+  );
   equal(
     response.headers.get("x-content-type-options"),
     "nosniff",
@@ -133,38 +135,31 @@ equal(
 // HTTP facsimile. Only URL resolution/auth are bound; every response is real DB/API.
 try {
   globalThis.fetch = fetchOwner;
-  const grants = await listDriveGrants(ws);
-  assert(
-    grants.length === 2,
-    "real Worker grants must be listed by the Web adapter",
+  equal(
+    await listDriveGrants(ws),
+    [],
+    "common-authorized Worker reads/writes require no legacy grant rows",
   );
-  const worker = grants[0];
   for (const access of ["read_only", "read_write"] as const) {
-    const created = await createDriveGrant(ws, {
-      runtime_id: worker.runtime_id,
-      worker_id: worker.worker_id,
-      access,
-    });
-    equal(
-      created.access,
-      access,
-      "grant access must not be silently downgraded",
-    );
-    assert(
-      (await listDriveGrants(ws)).some((grant) =>
-        grant.grant_id === created.grant_id && !grant.revoked
-      ),
-      "grant must be durably visible",
-    );
-    const revoked = await revokeDriveGrant(ws, created);
-    assert(
-      revoked.revoked &&
-        (await listDriveGrants(ws)).some((grant) =>
-          grant.grant_id === created.grant_id && grant.revoked
-        ),
-      "revoke must be durably visible",
-    );
+    try {
+      await createDriveGrant(ws, {
+        runtime_id: "retired-runtime",
+        worker_id: "retired-worker",
+        access,
+      });
+      throw new Error("legacy issuance must remain disabled");
+    } catch (error) {
+      assert(
+        error instanceof DriveGrantError && error.outcome === "not_committed",
+        "legacy issuance must be rejected, not unknown or successful",
+      );
+    }
   }
+  equal(
+    await listDriveGrants(ws),
+    [],
+    "rejected issuance must not create audit records",
+  );
   globalThis.fetch = authenticatedFetch(fixture.origin, fixture.foreign_token);
   try {
     await listDriveGrants(ws);

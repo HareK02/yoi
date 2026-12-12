@@ -1,11 +1,5 @@
 // @vitest-environment happy-dom
-import {
-  cleanup,
-  fireEvent,
-  render,
-  screen,
-  waitFor,
-} from "@testing-library/svelte";
+import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/svelte";
 import { afterEach, expect, test, vi } from "vitest";
 import { tick } from "svelte";
 import WorkerDriveGrants from "./WorkerDriveGrants.svelte";
@@ -13,6 +7,7 @@ import {
   createDriveGrant,
   listDriveGrants,
   parseDriveGrantListResponse,
+  revokeDriveGrant,
 } from "./api.ts";
 import type { DriveGrantResponse } from "#lib/generated/drive-api.ts";
 
@@ -59,10 +54,7 @@ function deferred<T>() {
   return { promise, resolve };
 }
 async function select(index = 0) {
-  const combo = screen.getByRole("combobox", {
-    name: "Worker",
-  }) as HTMLSelectElement;
-  await fireEvent.change(combo, {
+  await fireEvent.change(screen.getByRole("combobox", { name: "Worker" }), {
     target: {
       value: JSON.stringify([
         workers[index].runtime_id,
@@ -70,27 +62,53 @@ async function select(index = 0) {
       ]),
     },
   });
-  expect(combo.value).toBe(
-    JSON.stringify([workers[index].runtime_id, workers[index].worker_id]),
-  );
 }
 const props = { workspaceId: "space", workers, canManage: true };
+const mark = () => screen.findByRole("button", { name: "Mark legacy grant 1 revoked" });
 afterEach(() => {
   cleanup();
   vi.unstubAllGlobals();
 });
 
-test("non-owner has no grant surface and makes no grant requests", async () => {
+test("non-owner has no legacy audit surface or requests", async () => {
   const fetch = vi.fn();
   vi.stubGlobal("fetch", fetch);
   render(WorkerDriveGrants, { ...props, canManage: false });
   await tick();
-  expect(screen.queryByRole("region", { name: "Worker Drive grants" }))
-    .toBeNull();
+  expect(
+    screen.queryByRole("region", { name: "Legacy Worker Drive grant history" }),
+  ).toBeNull();
   expect(fetch).not.toHaveBeenCalled();
 });
 
-test("catalog readiness gates selection and removed Workers cannot retain grants", async () => {
+test.each([[], [grant()], [grant({ revoked: true })]].map((grants) => ({ grants })))(
+  "legacy rows never expose issuance or claim effective access: $grants",
+  async ({ grants }) => {
+    const fetch = vi.fn(async (_input: RequestInfo | URL, _init?: RequestInit) => page(grants));
+    vi.stubGlobal("fetch", fetch);
+    render(WorkerDriveGrants, props);
+    await select();
+    await waitFor(() => expect(screen.queryByText("Loading all grant pages…")).toBeNull());
+    expect(screen.getByText(/these grants no longer authorize Drive access/))
+      .toBeTruthy();
+    expect(screen.queryByRole("button", { name: /Add Drive|Create Drive/ }))
+      .toBeNull();
+    expect(screen.queryByRole("combobox", { name: "Access" })).toBeNull();
+    if (grants.length) {
+      expect(await screen.findByText(/No effective access/)).toBeTruthy();
+      expect(screen.getByText(/common execution grant/)).toBeTruthy();
+      if (grants[0].revoked) {
+        expect(screen.queryByRole("button", { name: /Mark legacy/ }))
+          .toBeNull();
+      }
+    } else {expect(
+        await screen.findByText(/This does not describe current access/),
+      ).toBeTruthy();}
+    expect(fetch.mock.calls.every((call) => !call[1]?.method)).toBe(true);
+  },
+);
+
+test("catalog readiness gates selection and removed Workers cannot retain audit controls", async () => {
   const fetch = vi.fn(async () => page([grant()]));
   vi.stubGlobal("fetch", fetch);
   const view = render(WorkerDriveGrants, { ...props, workersReady: false });
@@ -98,17 +116,16 @@ test("catalog readiness gates selection and removed Workers cannot retain grants
   expect(fetch).not.toHaveBeenCalled();
   await view.rerender({ workersReady: true });
   await select();
-  expect(await screen.findByRole("button", { name: "Revoke Drive grant 1" }))
-    .toBeTruthy();
+  await mark();
   await view.rerender({ workers: [workers[1]] });
-  expect(screen.queryByRole("button", { name: /Revoke/ })).toBeNull();
+  expect(screen.queryByRole("button", { name: /Mark legacy/ })).toBeNull();
   expect(
     (screen.getByRole("combobox", { name: "Worker" }) as HTMLSelectElement)
       .value,
   ).toBe("");
 });
 
-test("all pages are loaded and active grants match both runtime and Worker identities", async () => {
+test("all pages must complete; history matches Workspace, Runtime and Worker including revoked records", async () => {
   const second = deferred<Response>();
   const fetch = vi.fn().mockResolvedValueOnce(
     page([grant({ runtime_id: "runtime-b" })], "1"),
@@ -120,8 +137,7 @@ test("all pages are loaded and active grants match both runtime and Worker ident
   expect(fetch.mock.calls[1][0]).toBe(
     "/api/w/space/drive/grants?limit=200&after=1",
   );
-  expect(screen.queryByText("No active Drive grants for this Worker."))
-    .toBeNull();
+  expect(screen.queryByText(/No legacy Drive grant records/)).toBeNull();
   second.resolve(
     page([
       grant({ grant_id: "2" }),
@@ -129,66 +145,53 @@ test("all pages are loaded and active grants match both runtime and Worker ident
       grant({ grant_id: "4", revoked: true }),
     ]),
   );
-  expect(await screen.findByRole("button", { name: "Revoke Drive grant 2" }))
-    .toBeTruthy();
-  expect(screen.getAllByRole("button", { name: /Revoke/ })).toHaveLength(1);
-  expect(screen.queryByRole("button", { name: "Add Drive grant" })).toBeNull();
+  expect(
+    await screen.findByRole("button", { name: "Mark legacy grant 2 revoked" }),
+  ).toBeTruthy();
+  expect(screen.getAllByRole("button", { name: /Mark legacy/ })).toHaveLength(
+    1,
+  );
+  expect(screen.getByText(/Grant 4 · Marked revoked/)).toBeTruthy();
+  expect(screen.queryByText(/Grant 1 ·/)).toBeNull();
 });
 
 test.each(["read_only", "read_write"] as const)(
-  "create %s and revoke use current Backend authentication and confirmed state",
+  "marking historical %s revoked uses authenticated audit API without claiming current revocation",
   async (access) => {
-    const created = grant({ access });
-    const fetch = vi.fn().mockResolvedValueOnce(page()).mockResolvedValueOnce(
-      Response.json(created),
-    ).mockResolvedValueOnce(page([created])).mockResolvedValueOnce(
-      Response.json({
-        ...created,
-        revoked: true,
-        revoked_at: "now",
-        revoked_by: "owner",
-      }),
-    ).mockResolvedValueOnce(page());
+    const row = grant({ access });
+    const revoked = grant({
+      access,
+      revoked: true,
+      revoked_at: "now",
+      revoked_by: "owner",
+    });
+    const fetch = vi.fn().mockResolvedValueOnce(page([row]))
+      .mockResolvedValueOnce(Response.json(revoked)).mockResolvedValueOnce(
+        page([revoked]),
+      );
     vi.stubGlobal("fetch", fetch);
     render(WorkerDriveGrants, props);
     await select();
-    await fireEvent.click(
-      await screen.findByRole("button", { name: "Add Drive grant" }),
-    );
-    await fireEvent.change(screen.getByRole("combobox", { name: "Access" }), {
-      target: { value: access },
+    await fireEvent.click(await mark());
+    expect(
+      await screen.findByText(
+        "Legacy record marked revoked. Current Drive access is unchanged.",
+      ),
+    ).toBeTruthy();
+    await screen.findByText(/Grant 1 · Marked revoked/);
+    expect(fetch.mock.calls[1][0]).toBe("/api/w/space/drive/grants/1");
+    expect(fetch.mock.calls[1][1]).toMatchObject({
+      method: "DELETE",
+      credentials: "same-origin",
     });
-    await fireEvent.click(
-      screen.getByRole("button", { name: "Create Drive grant" }),
-    );
-    const revoke = await screen.findByRole("button", {
-      name: "Revoke Drive grant 1",
-    });
-    await waitFor(() =>
-      expect((revoke as HTMLButtonElement).disabled).toBe(false)
-    );
-    expect(JSON.parse(fetch.mock.calls[1][1].body)).toEqual({
-      runtime_id: "runtime-a",
-      worker_id: "worker",
-      access,
-    });
-    expect(fetch.mock.calls[1][1].credentials).toBe("same-origin");
-    expect(fetch.mock.calls[1][1].headers).toEqual({
-      "content-type": "application/json",
-    });
-    await fireEvent.click(revoke);
-    await waitFor(() =>
-      expect(screen.queryByRole("button", { name: /Revoke/ })).toBeNull()
-    );
-    expect(fetch.mock.calls[3][0]).toBe("/api/w/space/drive/grants/1");
-    expect(fetch.mock.calls[3][1].method).toBe("DELETE");
+    expect(screen.queryByRole("button", { name: /Mark legacy/ })).toBeNull();
   },
 );
 
 test.each(["typed unknown", "transport loss", "malformed success"])(
-  "%s blocks mutation retry and offers only an explicit authority refresh",
+  "%s blocks blind audit retry until explicit refresh",
   async (kind) => {
-    const fetch = vi.fn().mockResolvedValueOnce(page());
+    const fetch = vi.fn().mockResolvedValueOnce(page([grant()]));
     if (kind === "transport loss") {
       fetch.mockRejectedValueOnce(new Error("lost"));
     } else {fetch.mockResolvedValueOnce(
@@ -200,38 +203,30 @@ test.each(["typed unknown", "transport loss", "malformed success"])(
           }, { status: 503 })
           : Response.json({}),
       );}
-    fetch.mockResolvedValueOnce(page([grant()]));
+    fetch.mockResolvedValueOnce(page([grant({ revoked: true })]));
     vi.stubGlobal("fetch", fetch);
     render(WorkerDriveGrants, props);
     await select();
-    await fireEvent.click(
-      await screen.findByRole("button", { name: "Add Drive grant" }),
-    );
-    await fireEvent.click(
-      screen.getByRole("button", { name: "Create Drive grant" }),
-    );
+    await fireEvent.click(await mark());
     expect((await screen.findByRole("alert")).textContent).toContain(
       "outcome unknown",
     );
-    expect(screen.queryByRole("button", { name: "Create Drive grant" }))
-      .toBeNull();
-    expect(screen.queryByText("No active Drive grants for this Worker."))
-      .toBeNull();
+    expect(screen.queryByRole("button", { name: /Mark legacy/ })).toBeNull();
+    expect(screen.queryByText(/Legacy record marked revoked/)).toBeNull();
     expect(fetch).toHaveBeenCalledTimes(2);
     await fireEvent.click(
       screen.getByRole("button", { name: "Refresh grants" }),
     );
-    expect(await screen.findByRole("button", { name: "Revoke Drive grant 1" }))
-      .toBeTruthy();
-    expect(fetch.mock.calls.filter((call) => call[1]?.method === "POST"))
+    await screen.findByText(/Grant 1 · Marked revoked/);
+    expect(fetch.mock.calls.filter((call) => call[1]?.method === "DELETE"))
       .toHaveLength(1);
   },
 );
 
-test("typed denial is not reported as an unknown or successful mutation", async () => {
+test("typed audit denial is not unknown or success", async () => {
   vi.stubGlobal(
     "fetch",
-    vi.fn().mockResolvedValueOnce(page()).mockResolvedValueOnce(
+    vi.fn().mockResolvedValueOnce(page([grant()])).mockResolvedValueOnce(
       Response.json({
         code: "denied",
         classification: "not_committed",
@@ -241,34 +236,26 @@ test("typed denial is not reported as an unknown or successful mutation", async 
   );
   render(WorkerDriveGrants, props);
   await select();
-  await fireEvent.click(
-    await screen.findByRole("button", { name: "Add Drive grant" }),
-  );
-  await fireEvent.click(
-    screen.getByRole("button", { name: "Create Drive grant" }),
-  );
+  await fireEvent.click(await mark());
   expect((await screen.findByRole("alert")).textContent).toBe(
     "Drive access denied",
   );
-  expect(screen.queryByText("Drive grant created.")).toBeNull();
+  expect(screen.queryByText(/Legacy record marked revoked/)).toBeNull();
 });
 
 test.each(["Worker", "Workspace", "permission", "removed Worker"])(
-  "late mutation response cannot affect a changed %s scope",
+  "late audit mutation cannot affect changed %s scope",
   async (change) => {
     const pending = deferred<Response>();
-    const fetch = vi.fn().mockResolvedValueOnce(page()).mockReturnValueOnce(
-      pending.promise,
-    ).mockResolvedValue(page());
-    vi.stubGlobal("fetch", fetch);
+    vi.stubGlobal(
+      "fetch",
+      vi.fn().mockResolvedValueOnce(page([grant()])).mockReturnValueOnce(
+        pending.promise,
+      ).mockResolvedValue(page()),
+    );
     const view = render(WorkerDriveGrants, props);
     await select();
-    await fireEvent.click(
-      await screen.findByRole("button", { name: "Add Drive grant" }),
-    );
-    await fireEvent.click(
-      screen.getByRole("button", { name: "Create Drive grant" }),
-    );
+    await fireEvent.click(await mark());
     if (change === "Worker") await select(1);
     if (change === "Workspace") await view.rerender({ workspaceId: "other" });
     if (change === "permission") await view.rerender({ canManage: false });
@@ -277,17 +264,16 @@ test.each(["Worker", "Workspace", "permission", "removed Worker"])(
         workers: [workers[1]],
       });
     }
-    pending.resolve(Response.json(grant()));
+    pending.resolve(Response.json(grant({ revoked: true })));
     await pending.promise;
     await tick();
     await tick();
-    expect(screen.queryByText("Drive grant created.")).toBeNull();
-    expect(screen.queryByRole("button", { name: "Revoke Drive grant 1" }))
-      .toBeNull();
+    expect(screen.queryByText(/Legacy record marked revoked/)).toBeNull();
+    expect(screen.queryByRole("button", { name: /Mark legacy/ })).toBeNull();
   },
 );
 
-test("late list response cannot replace the selected Worker state", async () => {
+test("late list response cannot replace selected Worker history", async () => {
   const pending = deferred<Response>();
   vi.stubGlobal(
     "fetch",
@@ -298,87 +284,53 @@ test("late list response cannot replace the selected Worker state", async () => 
   render(WorkerDriveGrants, props);
   await select();
   await select(1);
-  expect(await screen.findByRole("button", { name: "Revoke Drive grant 2" }))
-    .toBeTruthy();
+  await screen.findByRole("button", { name: "Mark legacy grant 2 revoked" });
   pending.resolve(page([grant()]));
   await pending.promise;
   await tick();
   await tick();
-  expect(screen.queryByRole("button", { name: "Revoke Drive grant 1" }))
+  expect(screen.queryByRole("button", { name: "Mark legacy grant 1 revoked" }))
     .toBeNull();
-  expect(screen.getByRole("button", { name: "Revoke Drive grant 2" }))
-    .toBeTruthy();
 });
 
-test("unchanged catalog identities do not clear an in-flight mutation", async () => {
-  const pending = deferred<Response>();
-  vi.stubGlobal(
-    "fetch",
-    vi.fn().mockResolvedValueOnce(page()).mockReturnValueOnce(pending.promise)
-      .mockResolvedValueOnce(page([grant()])),
-  );
-  const view = render(WorkerDriveGrants, props);
-  await select();
-  await fireEvent.click(
-    await screen.findByRole("button", { name: "Add Drive grant" }),
-  );
-  await fireEvent.click(
-    screen.getByRole("button", { name: "Create Drive grant" }),
-  );
-  await view.rerender({
-    workers: workers.map((worker) => ({
-      ...worker,
-      display_name: `${worker.label} updated`,
-    })),
-  });
-  expect(
-    (screen.getByRole("button", { name: "Saving…" }) as HTMLButtonElement)
-      .disabled,
-  ).toBe(true);
-  pending.resolve(Response.json(grant()));
-  expect(await screen.findByText("Drive grant created.")).toBeTruthy();
-});
+test.each(["renamed", "readiness refresh"])(
+  "catalog %s cannot abandon or duplicate in-flight audit mutation",
+  async (change) => {
+    const pending = deferred<Response>();
+    const fetch = vi.fn().mockResolvedValueOnce(page([grant()]))
+      .mockReturnValueOnce(pending.promise).mockResolvedValueOnce(
+        page([grant({ revoked: true })]),
+      );
+    vi.stubGlobal("fetch", fetch);
+    const view = render(WorkerDriveGrants, props);
+    await select();
+    const button = await mark();
+    await fireEvent.click(button);
+    await fireEvent.click(button);
+    if (change === "renamed") {
+      await view.rerender({
+        workers: workers.map((worker) => ({
+          ...worker,
+          display_name: "renamed",
+        })),
+      });
+    } else {
+      await view.rerender({ workersReady: false });
+      await view.rerender({ workersReady: true });
+    }
+    expect((await mark() as HTMLButtonElement).disabled).toBe(true);
+    expect(fetch.mock.calls.filter((call) => call[1]?.method === "DELETE"))
+      .toHaveLength(1);
+    pending.resolve(Response.json(grant({ revoked: true })));
+    expect(
+      await screen.findByText(
+        "Legacy record marked revoked. Current Drive access is unchanged.",
+      ),
+    ).toBeTruthy();
+  },
+);
 
-test("pending create accepts only one submission", async () => {
-  const pending = deferred<Response>();
-  const fetch = vi.fn().mockResolvedValueOnce(page()).mockReturnValueOnce(
-    pending.promise,
-  ).mockResolvedValueOnce(page([grant()]));
-  vi.stubGlobal("fetch", fetch);
-  render(WorkerDriveGrants, props);
-  await select();
-  await fireEvent.click(
-    await screen.findByRole("button", { name: "Add Drive grant" }),
-  );
-  const button = screen.getByRole("button", { name: "Create Drive grant" });
-  await fireEvent.click(button);
-  await fireEvent.submit(button.closest("form")!);
-  expect(fetch.mock.calls.filter((call) => call[1]?.method === "POST"))
-    .toHaveLength(1);
-  pending.resolve(Response.json(grant()));
-  expect(await screen.findByText("Drive grant created.")).toBeTruthy();
-});
-
-test("an uncertain revoke cannot claim removal or permit a blind retry", async () => {
-  vi.stubGlobal(
-    "fetch",
-    vi.fn().mockResolvedValueOnce(page([grant()])).mockRejectedValueOnce(
-      new Error("transport lost"),
-    ),
-  );
-  render(WorkerDriveGrants, props);
-  await select();
-  await fireEvent.click(
-    await screen.findByRole("button", { name: "Revoke Drive grant 1" }),
-  );
-  expect((await screen.findByRole("alert")).textContent).toContain(
-    "outcome unknown",
-  );
-  expect(screen.queryByText("Drive grant revoked.")).toBeNull();
-  expect(screen.queryByRole("button", { name: /Revoke/ })).toBeNull();
-});
-
-test("complete Backend Worker identifiers are available in a disclosure", async () => {
+test("complete long Worker identifiers remain in disclosure without issuance controls", async () => {
   const item = {
     ...workers[0],
     runtime_id: `runtime-${"r".repeat(140)}`,
@@ -390,13 +342,13 @@ test("complete Backend Worker identifiers are available in a disclosure", async 
   await fireEvent.change(screen.getByRole("combobox", { name: "Worker" }), {
     target: { value: JSON.stringify([item.runtime_id, item.worker_id]) },
   });
-  await screen.findByRole("button", { name: "Add Drive grant" });
+  await screen.findByText(/No legacy Drive grant records/);
   const identity = screen.getByText("Worker identity").closest("details");
   expect(screen.getByText(item.runtime_id).closest("details")).toBe(identity);
   expect(screen.getByText(item.worker_id).closest("details")).toBe(identity);
 });
 
-test("parser rejects malformed access, missing revocation state and noncanonical grant cursors", () => {
+test("parser rejects malformed access, missing revocation state and noncanonical cursors", () => {
   for (
     const value of [
       { grants: [grant({ access: "admin" as never })], next_after: null },
@@ -406,7 +358,7 @@ test("parser rejects malformed access, missing revocation state and noncanonical
   ) expect(() => parseDriveGrantListResponse(value)).toThrow();
 });
 
-test("foreign Workspace pages and cyclic cursors never become a complete grant list", async () => {
+test("foreign Workspace pages and cyclic cursors cannot become complete history", async () => {
   for (
     const result of [page([grant({ workspace_id: "other" })]), page([], "1")]
   ) {
@@ -415,10 +367,16 @@ test("foreign Workspace pages and cyclic cursors never become a complete grant l
   }
 });
 
-test("successful response with wrong Worker identity is an unknown mutation outcome", async () => {
+test("legacy issuance rejection stays typed and never becomes an unknown outcome", async () => {
   vi.stubGlobal(
     "fetch",
-    vi.fn(async () => Response.json(grant({ runtime_id: "runtime-b" }))),
+    vi.fn(async () =>
+      Response.json({
+        code: "invalid",
+        classification: "not_committed",
+        message: "Use common execution permissions",
+      }, { status: 400 })
+    ),
   );
   await expect(
     createDriveGrant("space", {
@@ -426,46 +384,15 @@ test("successful response with wrong Worker identity is an unknown mutation outc
       worker_id: "worker",
       access: "read_only",
     }),
-  ).rejects.toMatchObject({ outcome: "unknown" });
+  ).rejects.toMatchObject({ outcome: "not_committed" });
 });
 
-test("Catalog readiness refresh does not unlock or abandon a pending grant on the same Worker", async () => {
-  const pending = deferred<Response>();
-  let committed = false;
-  const fetch = vi.fn((_: RequestInfo | URL, init?: RequestInit) => {
-    if (init?.method === "POST") return pending.promise;
-    return Promise.resolve(page(committed ? [grant()] : []));
+test("audit revoke response with wrong Worker identity is unknown", async () => {
+  vi.stubGlobal(
+    "fetch",
+    vi.fn(async () => Response.json(grant({ runtime_id: "runtime-b", revoked: true }))),
+  );
+  await expect(revokeDriveGrant("space", grant())).rejects.toMatchObject({
+    outcome: "unknown",
   });
-  vi.stubGlobal("fetch", fetch);
-  const view = render(WorkerDriveGrants, { ...props, workersReady: true });
-  await select();
-  await waitFor(() =>
-    expect(screen.getByRole("button", { name: "Add Drive grant" }))
-      .toBeDefined()
-  );
-  await fireEvent.click(
-    screen.getByRole("button", { name: "Add Drive grant" }),
-  );
-  await fireEvent.click(
-    screen.getByRole("button", { name: "Create Drive grant" }),
-  );
-  await view.rerender({ ...props, workersReady: false });
-  await view.rerender({ ...props, workersReady: true });
-  await tick();
-  const add = screen.queryByRole("button", { name: "Add Drive grant" }) as
-    | HTMLButtonElement
-    | null;
-  if (add) expect(add.disabled).toBe(true);
-  const saving = screen.getByRole("button", {
-    name: "Saving…",
-  }) as HTMLButtonElement;
-  expect(saving.disabled).toBe(true);
-  committed = true;
-  pending.resolve(Response.json(grant()));
-  await waitFor(() =>
-    expect(screen.getByRole("button", { name: "Revoke Drive grant 1" }))
-      .toBeDefined()
-  );
-  expect(fetch.mock.calls.filter(([, init]) => init?.method === "POST"))
-    .toHaveLength(1);
 });
