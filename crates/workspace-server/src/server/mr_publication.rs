@@ -267,6 +267,8 @@ pub(super) fn complete(
     mr_id: &str,
     request: server_api::CompleteMergeRequestRequest,
 ) -> ApiResult<merge_request::MergeEvent> {
+    #[cfg(test)]
+    let mut handler_span = diagnostic::Span::start("complete-handler");
     for value in [
         &request.operation_id,
         &request.expected_owner_operation_id,
@@ -351,6 +353,8 @@ pub(super) fn complete(
             .selector_from
             .as_deref()
             .ok_or_else(|| Error::InvalidInput("MR source requires repair".into()))?;
+        #[cfg(test)]
+        let mut provider_span = diagnostic::Span::start("source-target-observation");
         let source = observe_published_source_ref(
             api,
             api.workspace_id(),
@@ -371,14 +375,22 @@ pub(super) fn complete(
             || target.repository_id != mr.repository_id
             || source.source_fingerprint != target.source_fingerprint
         {
+            #[cfg(test)]
+            {
+                provider_span.outcome = "not-confirmed";
+            }
             return Err(merge_request::MergeRequestError::NotReady(
                 "provider did not confirm that the MR target contains the approved source".into(),
             )
             .into());
         }
+        #[cfg(test)]
+        {
+            provider_span.outcome = "confirmed";
+        }
         (target.resolved_ref.clone(), target.resolved_ref)
     };
-    store
+    let result = store
         .record_verified_completion(
             &merge_request::ConfirmedMergeRequestPublication {
                 workspace_id: api.workspace_id().into(),
@@ -401,7 +413,79 @@ pub(super) fn complete(
             admit,
         )
         .map_err(Error::from)
-        .map_err(Into::into)
+        .map_err(Into::into);
+    #[cfg(test)]
+    {
+        handler_span.outcome = if result.is_ok() { "ok" } else { "error" };
+    }
+    result
+}
+
+#[cfg(test)]
+pub(super) mod diagnostic {
+    use std::{io::Write, sync::Mutex, time::Instant};
+
+    static RECORDS: Mutex<Option<(Instant, Vec<serde_json::Value>)>> = Mutex::new(None);
+
+    pub(crate) fn begin() {
+        *RECORDS.lock().unwrap() = Some((Instant::now(), Vec::new()));
+    }
+
+    pub(crate) struct Span {
+        label: &'static str,
+        start: Instant,
+        pub(crate) outcome: &'static str,
+    }
+
+    impl Span {
+        pub(crate) fn start(label: &'static str) -> Self {
+            Self {
+                label,
+                start: Instant::now(),
+                outcome: "error",
+            }
+        }
+    }
+
+    impl Drop for Span {
+        fn drop(&mut self) {
+            let end = Instant::now();
+            if let Some((origin, records)) = RECORDS.lock().unwrap().as_mut() {
+                records.push(serde_json::json!({
+                    "label": self.label,
+                    "elapsed_start_s": self.start.duration_since(*origin).as_secs_f64(),
+                    "elapsed_end_s": end.duration_since(*origin).as_secs_f64(),
+                    "outcome": self.outcome,
+                }));
+            }
+        }
+    }
+
+    pub(crate) fn point(label: &'static str, error: bool) {
+        let now = Instant::now();
+        if let Some((origin, records)) = RECORDS.lock().unwrap().as_mut() {
+            let elapsed = now.duration_since(*origin).as_secs_f64();
+            records.push(serde_json::json!({
+                "label": label,
+                "elapsed_start_s": elapsed,
+                "elapsed_end_s": elapsed,
+                "outcome": if error { "error" } else { "ok" },
+            }));
+        }
+    }
+
+    pub(crate) fn save() {
+        let (_, records) = RECORDS.lock().unwrap().take().unwrap();
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../target/t921-cy-spans-20261212/observations.jsonl");
+        let mut file = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(path)
+            .unwrap();
+        serde_json::to_writer(&mut file, &records).unwrap();
+        writeln!(file).unwrap();
+    }
 }
 
 // The provider and SQLite cannot commit together. Fence newer source evidence

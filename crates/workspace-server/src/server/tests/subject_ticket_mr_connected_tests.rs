@@ -1641,6 +1641,17 @@ impl agen::llm_client::LlmClient for FullModel {
             .rev()
             .find(|item| matches!(item, Item::ToolResult { .. }))
         {
+            match call_id.as_str() {
+                "manual-push" => crate::server::mr_publication::diagnostic::point(
+                    "manual-push-result",
+                    *is_error,
+                ),
+                "manual-complete" => crate::server::mr_publication::diagnostic::point(
+                    "manual-complete-result",
+                    *is_error,
+                ),
+                _ => {}
+            }
             eprintln!(
                 "MR scenario tool result: {call_id} error={is_error} {}",
                 summary.chars().take(400).collect::<String>()
@@ -1871,7 +1882,9 @@ async fn live_coder_reviewer_and_flow_verifier_complete_isolated_mr() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 8)]
 async fn rejected_publication_recovers_with_ordinary_git_and_verified_completion() {
+    crate::server::mr_publication::diagnostic::begin();
     full_mr_run(false, false, None, false, false, true).await;
+    crate::server::mr_publication::diagnostic::save();
 }
 
 async fn full_mr_run(
