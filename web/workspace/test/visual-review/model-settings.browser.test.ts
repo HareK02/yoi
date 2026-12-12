@@ -492,6 +492,8 @@ Deno.test("Worker model settings in the actual isolated Console", async () => {
                 trace.filter((method) => method === "resume").length,
                 1,
               );
+              await page.getByText("Model applied", { exact: true }).nth(2)
+                .waitFor();
               assertEquals(
                 await page.getByText("Model applied", { exact: true }).count(),
                 3,
@@ -592,12 +594,16 @@ Deno.test("Worker model settings in the actual isolated Console", async () => {
               await picker.waitFor();
               await status.getByText(`Effective: ${first}`, { exact: true })
                 .waitFor();
+              await page.getByText("Model applied", { exact: true }).nth(2)
+                .waitFor();
               assertEquals(
                 await page.getByText("Model applied", { exact: true }).count(),
                 3,
               );
               await page.getByRole("switch", { name: "Overview", exact: true })
                 .click();
+              await page.getByText("Model applied", { exact: true }).nth(2)
+                .waitFor();
               assertEquals(
                 await page.getByText("Model applied", { exact: true }).count(),
                 3,

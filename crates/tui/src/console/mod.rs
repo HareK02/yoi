@@ -2452,15 +2452,30 @@ mod tests {
             &mut connection,
             ConsoleEvent::Parent(Some(Event::ConfigResult {
                 request_id,
+                result: ConfigResponse::Value {
+                    state: accepted.clone(),
+                },
+            })),
+        )
+        .await
+        .unwrap();
+        let Method::ConfigGet { request_id, .. } = next_method(&mut peer).await else {
+            panic!("unconfirmed config must not let Resume reach transport");
+        };
+        assert!(
+            app.model_config_blocks_run(),
+            "Get reconciliation is still required after acceptance"
+        );
+        handle_console_event(
+            &mut app,
+            &mut connection,
+            ConsoleEvent::Parent(Some(Event::ConfigResult {
+                request_id,
                 result: ConfigResponse::Value { state: accepted },
             })),
         )
         .await
         .unwrap();
-        assert!(
-            matches!(next_method(&mut peer).await, Method::ConfigGet { .. }),
-            "unconfirmed config must not let Resume reach transport"
-        );
         send_console_method(&mut app, &mut connection, &resume)
             .await
             .unwrap();
