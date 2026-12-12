@@ -11,24 +11,27 @@ fn delivery_store_external_event(
     }).unwrap();
 }
 
+// Seed retained Answer SQL rows, then exercise only the production exact-replay path.
 fn delivery_store_answer(store: &SqliteWorkspaceStore, key: &str) {
     let current = store
         .list_current_ticket_assignment_tracking("w", "tracking")
         .unwrap()
         .remove(0);
+    let input = ticket::TicketAssignmentAnswer {
+        assignment_id: current.assignment_id,
+        expected_last_event_id: current.last_event_id.unwrap(),
+        operation_key: key.into(),
+        body: "Explicit continuing answer".into(),
+    };
+    let source = delivery_tracking_answer_source();
+    let exists = store.with_conn(|conn| {
+        Ok(conn.query_row("SELECT EXISTS(SELECT 1 FROM typed_ticket_assignment_tracking_operations WHERE workspace_id='w' AND operation_key=?1)", [key], |r| r.get::<_, bool>(0))?)
+    }).unwrap();
+    if !exists {
+        seed_legacy_assignment_answer(store, &input, &source, "fixture-actor");
+    }
     store
-        .answer_ticket_assignment(
-            "w",
-            "tracking",
-            &ticket::TicketAssignmentAnswer {
-                assignment_id: current.assignment_id,
-                expected_last_event_id: current.last_event_id.unwrap(),
-                operation_key: key.into(),
-                body: "Explicit continuing answer".into(),
-            },
-            &delivery_tracking_answer_source(),
-            "fixture-actor",
-        )
+        .answer_ticket_assignment("w", "tracking", &input, &source, "fixture-actor")
         .unwrap();
 }
 
@@ -51,7 +54,7 @@ fn delivery_store_reserve_initial(
 }
 
 #[tokio::test]
-async fn assignment_delivery_waiting_self_reports_do_not_busy_loop_and_answers_are_pending() {
+async fn assignment_delivery_waiting_self_reports_do_not_busy_loop_and_retained_answers_are_pending() {
     let (_directory, store) = delivery_tracking_fixture().await;
     // Existing history before Assign must not become a new consideration input.
     delivery_store_external_event(&store, 0, "comment", None);
@@ -113,7 +116,7 @@ async fn assignment_delivery_waiting_self_reports_do_not_busy_loop_and_answers_a
             .unwrap()
             .is_empty()
     );
-    // Explicit fenced answers remain inputs; own tracking/history and ordinary
+    // Retained fenced answers remain inputs; own tracking/history and ordinary
     // comments remain excluded.
     delivery_store_external_event(&store, 4, "assignment_tracking_updated", None);
     delivery_store_external_event(&store, 5, "history", None);
@@ -1396,7 +1399,7 @@ async fn subject_assignment_delivery_fences_subject_target_and_current_body_befo
 }
 
 // Delivery contract fixtures are separate from the retained legacy tracking/migration
-// fixtures: new operational input requires an assigned Subject and a live body lease.
+// fixtures: retained operational input still requires its Subject and a live body lease.
 fn delivery_tracking_source() -> TicketAssignmentTrackingSourceContext {
     TicketAssignmentTrackingSourceContext {
         actor: "authenticated-worker:r/worker".into(),
