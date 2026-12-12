@@ -19321,6 +19321,7 @@
             "$ref": "#/components/schemas/TicketQueueGuard"
           },
           "queue_tickets": {
+            "description": "Retained wire field; empty because queue admission is retired.",
             "items": {
               "type": "string"
             },
@@ -27375,7 +27376,7 @@
   "info": {
     "title": "Yoi Server API",
     "version": "0.1.0",
-    "x-yoi-source-digest": "sha256:e76ef37f94879abc53cd2a58e1fb05c2ea4870d6bdbf678a1ad0e05397ab62d2"
+    "x-yoi-source-digest": "sha256:301e2a9219ac48434938411805125da0ed2857aa3dfe3c6a6eab6be3839028a0"
   },
   "openapi": "3.1.0",
   "paths": {
