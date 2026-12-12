@@ -10,7 +10,14 @@ async fn notification_wip_executes_same_read_and_honors_host_denial() {
         if !denied {
             client.grant("notification.diagnostics.read", ticket("T-755"));
         }
-        let tools = native_ticket_tools(client.clone(), TicketFeatureAccess::read_only()).unwrap();
+        let tools = native_ticket_tools(
+            client.clone(),
+            TicketFeatureAccess {
+                coordination_read: true,
+                ..Default::default()
+            },
+        )
+        .unwrap();
         let handler = TicketCollectionWipHandler {
             tools: operation_map(
                 tools
@@ -153,7 +160,10 @@ async fn notification_tool_and_wip_share_bounded_read_contract() {
     assert!(!projection.mutating);
     assert!(projection.identity_field.is_none());
     for access in [
-        TicketFeatureAccess::read_only(),
+        TicketFeatureAccess {
+            coordination_read: true,
+            ..Default::default()
+        },
         TicketFeatureAccess::workspace_authoring(),
         TicketFeatureAccess::workflow(),
     ] {

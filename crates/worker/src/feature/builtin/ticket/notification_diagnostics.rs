@@ -285,7 +285,14 @@ mod authorization_tests {
                 .is_err()
         );
         assert!(client.requests.lock().unwrap().is_empty());
-        let tools = native_ticket_tools(client.clone(), TicketFeatureAccess::read_only()).unwrap();
+        let tools = native_ticket_tools(
+            client.clone(),
+            TicketFeatureAccess {
+                coordination_read: true,
+                ..Default::default()
+            },
+        )
+        .unwrap();
         let handler = TicketCollectionWipHandler {
             tools: operation_map(
                 tools
@@ -356,7 +363,14 @@ mod authorization_tests {
             serde_json::from_str::<Value>(output.content.as_deref().unwrap()).unwrap(),
             response
         );
-        let tools = native_ticket_tools(client.clone(), TicketFeatureAccess::read_only()).unwrap();
+        let tools = native_ticket_tools(
+            client.clone(),
+            TicketFeatureAccess {
+                coordination_read: true,
+                ..Default::default()
+            },
+        )
+        .unwrap();
         let handler = TicketCollectionWipHandler {
             tools: operation_map(
                 tools

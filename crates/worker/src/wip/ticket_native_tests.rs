@@ -193,6 +193,7 @@ async fn large_ticket_interface_is_explicitly_bounded_and_selected_operation_rem
             thread: true,
             intake: true,
             workflow: true,
+            coordination_read: false,
         },
         &namespace,
     )

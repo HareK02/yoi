@@ -73,10 +73,10 @@ impl TrackingToolKind {
 pub(super) fn description(name: &str) -> &'static str {
     match name {
         "TicketAssignmentTrackingQuery" => {
-            "Read the current Ticket delegation, or one retained assignment_id with its role/principal, Assign actor/time and separate release/replacement record, and durable self-reported waiting/inprogress/done, last event identity, waiting reason, progress, next action and result. Tracking is independent of Ticket open/closed, Worker running/idle/stop, MR and delivery state."
+            "Read the current Ticket delegation, or one retained assignment_id with its role/principal, Assign actor/time and separate release/replacement record, and durable self-reported waiting/inprogress/done, last event identity, waiting reason, progress, next action and result. For authorized coordination or explicit investigation, not a bounded implementation/review prerequisite. Feature exposure grants no read authority; this API is not restricted to a Profile name or spawn parent. Tracking is independent of Ticket open/closed, Worker running/idle/stop, MR and delivery state."
         }
         "TicketAssignmentTrackingHistory" => {
-            "Read bounded immutable history for one assignment_id, including released/replaced delegations. Continue with the returned event identity. Historical results do not grant execution rights or create a new request."
+            "Read bounded immutable history for one assignment_id, including released/replaced delegations. Continue with the returned event identity. For authorized coordination or explicit investigation, not a bounded implementation/review prerequisite. Historical results do not grant execution rights or create a new request."
         }
         "TicketAssignmentTrackingUpdate" => {
             "Record the current assigned Subject's self-reported handling of one delegation with assignment_id, observed last_event_id CAS and an exact-retry operation key. Direct waiting-to-done and post-close result recording are allowed. Answers during waiting continue the same row; explicit reissue after done requires a new Assign row, not overwriting the previous result. Send the complete tracking payload. Exact retry uses the same operation_key and full input; different input with that key is rejected. On CAS/stale conflict reread current authority and reconcile; unknown outcome is not success or failure and must not become a fresh operation automatically. Backend authenticates the current Subject body; model role names never authorize. This neither closes/reopens the Ticket, releases actual work, restores grants, starts/stops Workers nor approves/merges MRs. Released/replaced assignments reject new updates; exact retry receipts are not fresh observations."
@@ -590,7 +590,11 @@ mod tests {
             assert_eq!(native.identity_field, Some("ticket"));
             assert_eq!(native.mutating, *name == "TicketAssignmentTrackingUpdate");
         }
-        let reads = TicketFeatureAccess::read_only().tool_names();
+        let reads = TicketFeatureAccess {
+            coordination_read: true,
+            ..Default::default()
+        }
+        .tool_names();
         assert!(reads.contains(&"TicketAssignmentTrackingQuery"));
         assert!(reads.contains(&"TicketAssignmentTrackingHistory"));
         assert!(!reads.contains(&"TicketAssignmentTrackingUpdate"));
