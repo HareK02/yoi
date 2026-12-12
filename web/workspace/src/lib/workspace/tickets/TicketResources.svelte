@@ -71,6 +71,7 @@
     <header class="ticket-resource-editor-header">
       <h3 class="ticket-resource-editor-title">{original ? `Edit resource: ${original.repository_key}` : "Add repository resource"}</h3>
       <div class="ticket-resource-editor-actions">
+        {#if pending}<span role="status">Saving…</span>{/if}
         <TicketResourceAction icon={original ? "save" : "add"} label={pending ? "Saving…" : original ? "Save resource" : "Add resource"} type="submit" primary disabled={busy || pending || !valid} />
         <TicketResourceAction icon="cancel" label="Cancel" disabled={busy || pending} onclick={() => cancel()} />
       </div>

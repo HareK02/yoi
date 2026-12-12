@@ -127,6 +127,7 @@ Deno.test("Resource editor keeps fields, errors and actions within one row acros
       await form.getByRole("button", { name: "Save resource", exact: true }).click();
       await form.getByRole("button", { name: "Saving…", exact: true }).waitFor();
       assertEquals(await form.getByRole("button", { name: "Cancel", exact: true }).isDisabled(), true);
+      if (!before) assertEquals(await form.getByRole("status").textContent(), "Saving…");
       await capture("saving");
       release();
       await resources.getByRole("alert").waitFor();

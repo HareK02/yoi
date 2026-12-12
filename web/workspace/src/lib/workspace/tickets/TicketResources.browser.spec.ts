@@ -67,6 +67,8 @@ test("pending writes suppress double submission and observed changes to the edit
   await fireEvent.submit(view.getByRole("form"));
   await fireEvent.submit(view.getByRole("form"));
   expect(save).toHaveBeenCalledTimes(1);
+  expect(view.getByRole("status").textContent).toBe("Saving…");
+  expect(view.getByRole("button", { name: "Cancel" })).toHaveProperty("disabled", true);
   finish();
   await waitFor(() => expect(view.queryByRole("textbox")).toBeNull());
   await edit(view, "main");
