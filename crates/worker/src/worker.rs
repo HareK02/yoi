@@ -6352,9 +6352,13 @@ impl<C: LlmClient + 'static, St: Store> Worker<C, St> {
         Arc::new(
             crate::feature::builtin::attachment_read::BoundAttachmentReader {
                 read: Arc::new(move |id| {
-                    authority
-                        .authorize_attachment_read()
-                        .map_err(|e| E::PermissionDenied(e.to_string()))?;
+                    authority.authorize_attachment_read().map_err(|e| {
+                        if e.is_authorization_denial() {
+                            E::PermissionDenied("current Host authority denied".into())
+                        } else {
+                            E::Unavailable("current Host authority could not be verified".into())
+                        }
+                    })?;
                     let _guard = state
                         .append_lock
                         .lock()

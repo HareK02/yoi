@@ -1942,7 +1942,8 @@ where
             workdir_read: feature_config.filesystem.enabled,
             router: workdir_sessions.clone(),
             tracker: tracker.clone(),
-            bash_output: feature_config.bash.enabled.then(|| bash_output.clone()),
+            bash_output: (feature_config.filesystem.enabled && feature_config.bash.enabled)
+                .then(|| bash_output.clone()),
             image: feature_config.image.enabled
                 && model_supports_image_attachments(&spawner_manifest.model),
         },

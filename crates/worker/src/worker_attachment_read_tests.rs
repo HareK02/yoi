@@ -119,7 +119,7 @@ async fn original_missing_and_corruption_are_distinct_failures() {
 }
 
 #[derive(Debug)]
-struct AttachmentAuthority(std::sync::atomic::AtomicBool);
+struct AttachmentAuthority(std::sync::atomic::AtomicU8);
 impl WorkspaceClient for AttachmentAuthority {
     fn workspace_id(&self) -> Option<&str> {
         Some("workspace-test")
@@ -131,12 +131,11 @@ impl WorkspaceClient for AttachmentAuthority {
         true
     }
     fn authorize_attachment_read(&self) -> Result<(), WorkspaceClientError> {
-        if self.0.load(Ordering::SeqCst) {
-            Ok(())
-        } else {
-            Err(WorkspaceClientError::Request(
-                "current grant revoked".into(),
-            ))
+        use workdir::authorization::{HostAuthorizationClassification as C, HostAuthorizationFailure as F, HostAuthorizationReason as R};
+        match self.0.load(Ordering::SeqCst) {
+            0 => Ok(()),
+            1 => Err(WorkspaceClientError::AuthorizationFailed(F::local(C::Denied, R::HostDenied))),
+            _ => Err(WorkspaceClientError::Unavailable("authority transport unavailable".into())),
         }
     }
     fn execute(&self, _: WorkspaceRequest) -> Result<WorkspaceResponse, WorkspaceClientError> {
@@ -148,9 +147,7 @@ impl WorkspaceClient for AttachmentAuthority {
 async fn acquired_service_and_retained_model_supply_recheck_current_authority() {
     let (_dir, mut worker) = rewind_test_worker().await;
     let file = commit_attachment(&worker, "authorized.txt");
-    let authority = Arc::new(AttachmentAuthority(std::sync::atomic::AtomicBool::new(
-        true,
-    )));
+    let authority = Arc::new(AttachmentAuthority(std::sync::atomic::AtomicU8::new(0)));
     worker.workspace_context = WorkerWorkspaceContext::with_client(
         Some(WorkspaceId::new("workspace-test").unwrap()),
         authority.clone(),
@@ -165,7 +162,7 @@ async fn acquired_service_and_retained_model_supply_recheck_current_authority() 
         .insert(ProtectedInputKind::SessionAttachments);
     let supply = worker.protected_input_supply();
     assert!(supply.authorize(std::iter::empty()).await.is_ok());
-    authority.0.store(false, Ordering::SeqCst);
+    authority.0.store(1, Ordering::SeqCst);
     assert!(matches!(
         service.read(&file.artifact_id),
         Err(E::PermissionDenied(_))
@@ -174,6 +171,9 @@ async fn acquired_service_and_retained_model_supply_recheck_current_authority() 
         supply.authorize(std::iter::empty()).await.is_err(),
         "cached content cannot bypass revoked supply authority"
     );
+    authority.0.store(2, Ordering::SeqCst);
+    assert!(matches!(service.read(&file.artifact_id), Err(E::Unavailable(_))));
+    assert!(supply.authorize(std::iter::empty()).await.is_err());
     let loc = worker.segment_state.location();
     let entries = worker
         .store

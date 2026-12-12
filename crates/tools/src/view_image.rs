@@ -27,11 +27,14 @@ When exactly one Workdir is attached, target_workdir may be omitted. Alternative
 #[serde(untagged, deny_unknown_fields)]
 enum ViewImageParams {
     Workdir {
+        /// Worker-local alias of the Workdir attachment to use.
         #[serde(default)]
         target_workdir: Option<String>,
+        /// Image file to attach to the next model request.
         path: String,
     },
     Attachment {
+        /// A Session-owned original reference; not a Workdir path or permission.
         source: ImageSource,
     },
 }
