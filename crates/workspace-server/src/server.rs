@@ -38576,7 +38576,10 @@ pub(crate) fn authorize_browser_worker_method(
         | protocol::Method::WorkerEvent(_) => {
             Err("authenticated Worker input source is server-owned")
         }
-        other @ (protocol::Method::ListPendingSubmissions
+        other @ (protocol::Method::ConfigList { .. }
+        | protocol::Method::ConfigGet { .. }
+        | protocol::Method::ConfigSet { .. }
+        | protocol::Method::ListPendingSubmissions
         | protocol::Method::CancelPendingSubmission { .. }
         | protocol::Method::ClearPendingSubmissions { .. }
         | protocol::Method::ContinuePending { .. }

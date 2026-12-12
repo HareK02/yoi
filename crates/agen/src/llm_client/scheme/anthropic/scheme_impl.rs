@@ -98,6 +98,15 @@ impl Scheme for AnthropicScheme {
         self.parse_with_state(event_type, data, state)
     }
 
+    fn output_token_reserve(&self, request: &Request) -> u64 {
+        u64::from(
+            request
+                .config
+                .max_tokens
+                .unwrap_or(super::request::DEFAULT_MAX_TOKENS),
+        )
+    }
+
     fn default_capability(&self) -> ModelCapability {
         super::capability::default_capability()
     }

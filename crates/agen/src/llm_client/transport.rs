@@ -197,6 +197,7 @@ pub struct HttpTransport<S: Scheme> {
     base_url: String,
     auth: ResolvedAuth,
     capability: ModelCapability,
+    context_window: Option<u64>,
     policy: TransportPolicy,
 }
 
@@ -219,8 +220,18 @@ impl<S: Scheme> HttpTransport<S> {
             base_url,
             auth,
             capability,
+            context_window: None,
             policy: TransportPolicy::default(),
         }
+    }
+
+    /// Supply the resolved model's effective, backend-clamped context limit.
+    ///
+    /// Client-change validation fails closed when this metadata is missing.
+    /// Ordinary streaming is unchanged; the construction layer owns resolution.
+    pub fn with_context_window(mut self, context_window: u64) -> Self {
+        self.context_window = Some(context_window);
+        self
     }
 
     /// Set a backend-specific HTTP transport policy.
@@ -488,6 +499,7 @@ impl<S: Scheme + Clone> Clone for HttpTransport<S> {
             base_url: self.base_url.clone(),
             auth: self.auth.clone(),
             capability: self.capability.clone(),
+            context_window: self.context_window,
             policy: self.policy.clone(),
         }
     }
@@ -538,6 +550,91 @@ async fn classify_error_response(resp: reqwest::Response) -> ClientError {
 impl<S: Scheme + Clone + 'static> LlmClient for HttpTransport<S> {
     fn clone_boxed(&self) -> Box<dyn LlmClient> {
         Box::new(self.clone())
+    }
+
+    fn validate_request_for_client_change(&self, request: &Request) -> Result<(), String> {
+        use super::{Item, ToolCallingSupport};
+
+        let has_tool_history = request
+            .items
+            .iter()
+            .any(|item| matches!(item, Item::ToolCall { .. } | Item::ToolResult { .. }));
+        if self.capability.tool_calling == ToolCallingSupport::None
+            && (has_tool_history || !request.tools.is_empty())
+        {
+            return Err("new model cannot preserve tool calls/results or registered tools".into());
+        }
+        let mut image_estimate = 0_u64;
+        for item in &request.items {
+            match item {
+                Item::ToolResult { attachments, .. } => {
+                    if !attachments.is_empty() && !self.capability.vision {
+                        return Err("new model cannot preserve history image attachments".into());
+                    }
+                    for attachment in attachments {
+                        let crate::tool::Attachment::Image(image) = attachment;
+                        let size = imagesize::blob_size(image.data()).map_err(|_| {
+                            "cannot assess image context for model change: unreadable dimensions".to_string()
+                        })?;
+                        let pixels = (size.width as u64).saturating_mul(size.height as u64);
+                        if pixels == 0 {
+                            return Err(
+                                "cannot assess image context for model change: zero dimensions"
+                                    .into(),
+                            );
+                        }
+                        // Compressed bytes can conceal arbitrarily large images.
+                        // Without model-specific image tokenizers, reserve one
+                        // token per pixel in addition to the wire-byte estimate.
+                        image_estimate = image_estimate.saturating_add(pixels);
+                    }
+                }
+                Item::Reasoning {
+                    id,
+                    summary,
+                    encrypted_content,
+                    signature,
+                    ..
+                } => {
+                    if id.is_some() || encrypted_content.is_some() || signature.is_some() {
+                        return Err(
+                            "model change cannot safely transfer opaque or signed reasoning".into(),
+                        );
+                    }
+                    if !self
+                        .scheme
+                        .preserves_unsigned_reasoning(!summary.is_empty(), &self.capability)
+                    {
+                        return Err("new scheme cannot preserve reasoning text and summary".into());
+                    }
+                }
+                _ => {}
+            }
+        }
+
+        let limit = self
+            .context_window
+            .filter(|limit| *limit > 0)
+            .ok_or_else(|| "new model context limit is unavailable".to_string())?;
+        let body = self
+            .scheme
+            .build_request_body(&self.model_id, request, &self.capability);
+        // No old-model usage measurements: use the complete new wire body at
+        // one token per serialized byte, deliberately more conservative than
+        // the ordinary bytes/4 fallback. This includes system/tools and binary
+        // encodings rather than pretending images cost no context. It remains
+        // an estimate, not a tokenizer or a provider acceptance guarantee.
+        let wire_bytes = serde_json::to_vec(&body)
+            .map_err(|error| format!("new model request estimate failed: {error}"))?
+            .len() as u64;
+        let input_estimate = wire_bytes.saturating_add(image_estimate);
+        let reserved_output = self.scheme.output_token_reserve(request);
+        if input_estimate.saturating_add(reserved_output) > limit {
+            return Err(format!(
+                "new model context estimate exceeds limit (input={input_estimate}, output={reserved_output}, limit={limit})"
+            ));
+        }
+        Ok(())
     }
 
     fn validate_config(&self, config: &RequestConfig) -> Vec<ConfigWarning> {

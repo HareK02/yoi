@@ -3,6 +3,8 @@
 //! Tests for state transitions using the Type-state pattern (Mutable/Locked)
 //! and state preservation between turns.
 
+#[path = "engine_state/client_change.rs"]
+mod client_change;
 mod common;
 
 use std::sync::atomic::{AtomicUsize, Ordering};

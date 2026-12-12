@@ -3718,6 +3718,50 @@ impl<C: LlmClient, S: EngineState, A: Send + Sync> Engine<C, S, A> {
 }
 
 impl<C: LlmClient, A: Send + Sync> Engine<C, Mutable, A> {
+    /// Validate a candidate without changing this engine or caller-owned history.
+    ///
+    /// The host decides whether configuration actually changed, serializes this
+    /// check with history/tool changes, and commits its durable switch record
+    /// before calling [`replace_client`](Self::replace_client). No model request
+    /// is sent. Opaque/provider-identified reasoning cannot safely cross model
+    /// identities; unsigned text is accepted only when the candidate preserves it.
+    /// Deferred tools must be materialized before validation so their schemas
+    /// participate in capability and context checks.
+    pub fn validate_client_change(&self, client: &C, history: &History<A>) -> Result<(), String> {
+        if history.items().any(|item| {
+            matches!(item, Item::Reasoning {
+            id, encrypted_content, signature, ..
+        } if id.is_some() || encrypted_content.is_some() || signature.is_some())
+        }) {
+            return Err("model change cannot safely transfer opaque or signed reasoning".into());
+        }
+        if self.tool_server.has_pending() {
+            return Err("materialize deferred tools before model-change validation".into());
+        }
+        let definitions = self.tool_server.tool_definitions_sorted();
+        let request = self.build_request(&definitions, &history.items_cloned());
+        client.validate_request_for_client_change(&request)
+    }
+
+    /// Adopt a prepared client after the host's durable boundary has committed.
+    ///
+    /// The caller must first validate this client against unchanged history and
+    /// tool definitions. This operation is infallible and does not reset an
+    /// interrupted run's budget, tool ownership, callbacks, or history. Provider
+    /// completion capabilities are read from the new client on every request.
+    ///
+    /// Old-model token/savings estimators and prefix anchors are invalidated.
+    /// The host owns usage records and model context settings outside the engine;
+    /// reinstall estimators using [`set_token_estimator`](Self::set_token_estimator)
+    /// and [`set_savings_estimator`](Self::set_savings_estimator) with new-model
+    /// measurements only. Prune policy and the conversation cache key are retained.
+    pub fn replace_client(&mut self, client: C) {
+        self.client = client;
+        self.token_estimator = None;
+        self.savings_estimator = None;
+        self.cache_anchor = None;
+    }
+
     /// Create a new annotated Engine (in Mutable state).
     pub fn new_annotated(client: C) -> Self {
         let text_block_collector = TextBlockCollector::new();
@@ -4415,6 +4459,39 @@ mod tests {
     use super::*;
     use crate::tool::{Attachment, ImageAttachment};
     use std::time::Duration;
+
+    #[test]
+    fn client_change_invalidates_model_estimates_but_preserves_conversation_key() {
+        use crate::llm_client::scheme::{Scheme, openai_chat::OpenAIScheme};
+        use crate::llm_client::transport::{HttpTransport, ResolvedAuth};
+        let make_client = |model| {
+            let scheme = OpenAIScheme::new();
+            HttpTransport::new(
+                scheme.clone(),
+                model,
+                "http://unused.invalid",
+                ResolvedAuth::None,
+                scheme.default_capability(),
+            )
+            .with_context_window(20_000)
+        };
+        let mut engine = Engine::new(make_client("old"));
+        engine.set_token_estimator(Some(Box::new(|_| Vec::new())));
+        engine.set_savings_estimator(Some(Box::new(|_, _| 0)));
+        engine.set_cache_anchor(Some(0));
+        engine.set_cache_key(Some("same-conversation".into()));
+        let next = make_client("new");
+        engine
+            .validate_client_change(&next, &History::new())
+            .unwrap();
+        engine.replace_client(next);
+        assert!(engine.token_estimator.is_none());
+        assert!(engine.savings_estimator.is_none());
+        let request = engine.build_request(&[], &[Item::user_message("preserved")]);
+        assert_eq!(request.cache_anchor, None);
+        assert_eq!(request.cache_key.as_deref(), Some("same-conversation"));
+        assert_eq!(request.items, vec![Item::user_message("preserved")]);
+    }
 
     #[test]
     fn tool_execution_attempt_fence_rejects_duplicate_and_stale_results() {

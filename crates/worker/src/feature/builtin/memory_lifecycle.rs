@@ -37,7 +37,7 @@ use crate::feature::session::{
 };
 use crate::feature::{
     BackgroundTaskDeclaration, FeatureDescriptor, FeatureInstallContext, FeatureInstallError,
-    FeatureModule, FeatureRegistryBuilder,
+    FeatureModule, FeatureRegistryBuilder, ServiceDeclaration, ServiceId,
 };
 use crate::hook::{HookError, HookErrorCategory};
 use crate::internal_worker::{
@@ -53,6 +53,44 @@ use protocol::Event;
 const SUBJEKTIV_TASK_NAME: &str = "subjektiv-memory-lifecycle";
 const SUBJEKTIV_EXTRACT_DOMAIN: &str = "subjektiv.extract.v1";
 const TASK_TIMEOUT: Duration = Duration::from_secs(300);
+pub(crate) const SUBJEKTIV_LIFECYCLE_MODEL_SERVICE_ID: &str = "subjektiv-lifecycle-model";
+
+struct FollowingModel {
+    model: manifest::ModelManifest,
+    client: Box<dyn LlmClient>,
+}
+
+/// Owner-bound refresh state shared with all installed background-task clones.
+/// Running extractions retain their snapshot; only later preparations follow a
+/// committed primary-model switch. An explicit extraction model never follows.
+pub(crate) struct SubjektivLifecycleModelService {
+    follows_primary: bool,
+    following: ArcSwap<FollowingModel>,
+}
+
+impl SubjektivLifecycleModelService {
+    /// Call only after the primary model's durable switch boundary has committed.
+    /// Model metadata and client are published together, without rebuilding a
+    /// client or changing an already running extraction.
+    pub(crate) fn refresh_following_model(
+        &self,
+        model: manifest::ModelManifest,
+        client: Box<dyn LlmClient>,
+    ) {
+        if self.follows_primary {
+            self.following
+                .store(Arc::new(FollowingModel { model, client }));
+        }
+    }
+}
+
+fn lifecycle_model_service_declaration() -> ServiceDeclaration {
+    ServiceDeclaration::new(
+        ServiceId::builtin(SUBJEKTIV_LIFECYCLE_MODEL_SERVICE_ID),
+        "1",
+        "Committed primary-model refresh for following memory extraction",
+    )
+}
 
 /// Subject-scoped extraction of committed parent runs through an explicit Host.
 #[derive(Clone)]
@@ -67,7 +105,7 @@ struct SubjektivLifecycleTask {
     extensions: SessionExtensionHandle,
     host: crate::subjektiv::SubjektivHostConnection,
     manifest: WorkerManifest,
-    client: Box<dyn LlmClient>,
+    model_service: Arc<SubjektivLifecycleModelService>,
     prompts: Arc<ArcSwap<PromptCatalog>>,
     workspace_context: WorkerWorkspaceContext,
     event_tx: Option<broadcast::Sender<Event>>,
@@ -96,6 +134,13 @@ impl SubjektivLifecycleFeature {
         config
             .validate_execution()
             .map_err(|message| std::io::Error::new(std::io::ErrorKind::InvalidInput, message))?;
+        let model_service = Arc::new(SubjektivLifecycleModelService {
+            follows_primary: config.profile.extraction.model.is_none(),
+            following: ArcSwap::from_pointee(FollowingModel {
+                model: manifest.model.clone(),
+                client,
+            }),
+        });
         Ok(Some(Self {
             task: SubjektivLifecycleTask {
                 config: config.profile.extraction,
@@ -103,7 +148,7 @@ impl SubjektivLifecycleFeature {
                 extensions,
                 host,
                 manifest,
-                client,
+                model_service,
                 prompts,
                 workspace_context,
                 event_tx,
@@ -118,6 +163,7 @@ impl FeatureModule for SubjektivLifecycleFeature {
             .with_description(
                 "Observes terminal committed parent runs and stages bounded Memory candidates for the host-connected subject.",
             )
+            .with_provided_service(lifecycle_model_service_declaration())
             .with_background_task(BackgroundTaskDeclaration::worker_managed(
                 SUBJEKTIV_TASK_NAME,
                 "Extract provenance-preserving candidates into subject-scoped staging after committed runs.",
@@ -125,6 +171,10 @@ impl FeatureModule for SubjektivLifecycleFeature {
     }
 
     fn install(&self, context: &mut FeatureInstallContext<'_>) -> Result<(), FeatureInstallError> {
+        context.services().provide(
+            lifecycle_model_service_declaration(),
+            self.task.model_service.clone(),
+        )?;
         context
             .background_tasks()
             .register(subjektiv_lifecycle_task_spec(), self.task.clone())
@@ -219,11 +269,13 @@ impl SubjektivLifecycleTask {
         }
     }
 
-    fn extraction_manifest(&self) -> WorkerManifest {
+    fn extraction_manifest(&self, following_model: &manifest::ModelManifest) -> WorkerManifest {
         let mut manifest = self.manifest.clone();
-        if let Some(model) = self.config.model.clone() {
-            manifest.model = model;
-        }
+        manifest.model = self
+            .config
+            .model
+            .clone()
+            .unwrap_or_else(|| following_model.clone());
         if let Some(reasoning) = self.config.reasoning.clone() {
             manifest.engine.reasoning = Some(reasoning);
         }
@@ -329,6 +381,7 @@ impl SubjektivLifecycleTask {
             source,
             events.run_id.to_string(),
         );
+        let following = self.model_service.following.load_full();
         let client = if let Some(model) = self.config.model.as_ref() {
             match crate::model_client::build_client(model) {
                 Ok(client) => client,
@@ -338,7 +391,7 @@ impl SubjektivLifecycleTask {
                 }
             }
         } else {
-            self.client.clone_boxed()
+            following.client.clone_boxed()
         };
         let memory_language = self.host.host.settings().language;
         let system_prompt = match self
@@ -352,7 +405,7 @@ impl SubjektivLifecycleTask {
                 return Ok(());
             }
         };
-        let manifest = self.extraction_manifest();
+        let manifest = self.extraction_manifest(&following.model);
 
         let cancellation_observer = cancellation.clone();
         let cancel_observer = move |sender: tokio::sync::mpsc::Sender<()>| {
@@ -991,6 +1044,24 @@ permission = "write"
         event_tx: broadcast::Sender<Event>,
         workspace_client: Arc<dyn WorkspaceClient>,
     ) -> SubjektivLifecycleTask {
+        test_task_with_config(
+            capture,
+            client,
+            extension_writes,
+            event_tx,
+            workspace_client,
+            test_config(),
+        )
+    }
+
+    fn test_task_with_config(
+        capture: CommittedSessionCapture,
+        client: Box<dyn LlmClient>,
+        extension_writes: Arc<Mutex<Vec<(CommittedSessionLocation, String, serde_json::Value)>>>,
+        event_tx: broadcast::Sender<Event>,
+        workspace_client: Arc<dyn WorkspaceClient>,
+        config: manifest::ResolvedSubjektivFeatureConfig,
+    ) -> SubjektivLifecycleTask {
         let capture_handle = CommittedSessionCaptureHandle::new(move || Ok(capture.clone()));
         let extensions = SessionExtensionHandle::new(move |location, domain, payload| {
             extension_writes
@@ -1001,7 +1072,7 @@ permission = "write"
         });
         SubjektivLifecycleFeature::from_resolved_config(
             true,
-            test_config(),
+            config,
             capture_handle,
             extensions,
             Some(crate::subjektiv::test_connection(workspace_client)),
@@ -1042,6 +1113,12 @@ permission = "write"
 
     async fn run_background_task(task: SubjektivLifecycleTask) {
         let registry = start_background_task(task);
+        wait_for_background_task(&registry).await;
+    }
+
+    async fn wait_for_background_task(
+        registry: &crate::feature::background::FeatureBackgroundTaskRegistry,
+    ) {
         tokio::time::timeout(Duration::from_secs(5), async {
             loop {
                 if !registry.diagnostics().is_empty() {
@@ -1145,6 +1222,103 @@ permission = "write"
         assert!(feature.is_none());
     }
 
+    #[tokio::test]
+    async fn following_model_refresh_reaches_installed_background_task_clones() {
+        // Real service installation -> shared model refresh -> extraction Worker
+        // and pointer commit. Only model and Subject Host transports are fixtures.
+        let old = ScriptClient::new(Vec::new());
+        let old_calls = old.calls.clone();
+        let new = ScriptClient::new(vec![finish_empty_events("finish-new"), completed_events()]);
+        let new_calls = new.calls.clone();
+        let writes = Arc::new(Mutex::new(Vec::new()));
+        let (event_tx, _) = broadcast::channel(64);
+        let task = test_task(
+            capture(2, 250),
+            Box::new(old),
+            writes.clone(),
+            event_tx,
+            Arc::new(RecordingSubjektivClient::default()),
+        );
+        let initial = task.model_service.following.load_full();
+        let report = FeatureRegistryBuilder::new()
+            .with_module(SubjektivLifecycleFeature { task: task.clone() })
+            .install_into_pending(
+                &mut Vec::new(),
+                &mut crate::hook::HookRegistryBuilder::default(),
+            );
+        assert!(!report.has_errors(), "{}", report.error_message());
+        let service = report
+            .services
+            .service::<SubjektivLifecycleModelService>(&ServiceId::builtin(
+                SUBJEKTIV_LIFECYCLE_MODEL_SERVICE_ID,
+            ))
+            .unwrap();
+        let mut model = test_manifest().model;
+        model.model_id = Some("new-memory-following-model".into());
+        service.refresh_following_model(model.clone(), Box::new(new));
+        assert_eq!(
+            task.extraction_manifest(&service.following.load().model)
+                .model,
+            model
+        );
+        assert_eq!(
+            initial.model.model_id.as_deref(),
+            Some("test-model"),
+            "prior snapshots stay stable"
+        );
+        report
+            .background_tasks
+            .start_run_committed(HookInvocationContext {
+                worker_id: "worker-1".into(),
+                session_id: "session-1".into(),
+                run_id: Some("run-1".into()),
+                ..Default::default()
+            })
+            .unwrap();
+        wait_for_background_task(&report.background_tasks).await;
+        assert_eq!(old_calls.load(Ordering::SeqCst), 0);
+        assert_eq!(new_calls.load(Ordering::SeqCst), 2);
+        assert_eq!(
+            writes.lock().unwrap().len(),
+            1,
+            "new client completed extraction"
+        );
+    }
+
+    #[test]
+    fn explicit_memory_model_is_not_overwritten_by_primary_refresh() {
+        let writes = Arc::new(Mutex::new(Vec::new()));
+        let (event_tx, _) = broadcast::channel(64);
+        let mut config = test_config();
+        let explicit = manifest::ModelManifest {
+            ref_: Some("fixture-memory/explicit-model".into()),
+            ..Default::default()
+        };
+        config.profile.extraction.model = Some(explicit.clone());
+        let task = test_task_with_config(
+            capture(2, 250),
+            Box::new(ScriptClient::new(Vec::new())),
+            writes,
+            event_tx,
+            Arc::new(RecordingSubjektivClient::default()),
+            config,
+        );
+        let before = task.model_service.following.load_full();
+        task.model_service.refresh_following_model(
+            manifest::ModelManifest::default(),
+            Box::new(ScriptClient::new(Vec::new())),
+        );
+        assert!(
+            Arc::ptr_eq(&before, &task.model_service.following.load_full()),
+            "an explicit memory model must not adopt a new primary snapshot"
+        );
+        assert_eq!(
+            task.extraction_manifest(&task.model_service.following.load().model)
+                .model,
+            explicit
+        );
+    }
+
     #[test]
     fn extraction_manifest_applies_memory_model_and_reasoning_overrides() {
         use agen::llm_client::capability::{ReasoningControl, ReasoningEffort};
@@ -1167,7 +1341,7 @@ permission = "write"
         });
         task.config.reasoning = Some(ReasoningControl::Effort(ReasoningEffort::Medium));
 
-        let manifest = task.extraction_manifest();
+        let manifest = task.extraction_manifest(&task.model_service.following.load().model);
         assert_eq!(
             manifest.model.ref_.as_deref(),
             Some("codex-oauth/gpt-5.6-luna")

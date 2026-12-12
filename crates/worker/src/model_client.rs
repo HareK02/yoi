@@ -165,8 +165,45 @@ fn build_transport<S: Scheme>(
             resolved,
             capability,
         )
+        .with_context_window(config.context_window)
         .with_transport_policy(policy),
     ))
+}
+
+pub(crate) fn resolve_execution_model(
+    manifest: &ModelManifest,
+) -> Result<ModelConfig, catalog::ResolveError> {
+    if manifest.ref_.is_some() {
+        catalog::resolve_model_manifest(manifest)
+    } else {
+        catalog::resolve_with_catalogs(manifest, &[], &[])
+    }
+}
+
+pub(crate) fn resolved_model_snapshot(config: &ModelConfig) -> ModelManifest {
+    fn snapshot<S: Scheme>(scheme: S, config: &ModelConfig) -> ModelManifest {
+        ModelManifest {
+            ref_: None,
+            scheme: Some(config.scheme),
+            model_id: Some(config.model_id.clone()),
+            base_url: Some(effective_base_url(&scheme, config)),
+            auth: Some(config.auth.clone()),
+            capability: Some(
+                config
+                    .capability
+                    .clone()
+                    .unwrap_or_else(|| scheme.default_capability()),
+            ),
+            context_window: Some(config.context_window),
+            max_context_window: config.max_context_window,
+        }
+    }
+    match config.scheme {
+        SchemeKind::Anthropic => snapshot(AnthropicScheme::new(), config),
+        SchemeKind::OpenaiChat => snapshot(OpenAIScheme::new(), config),
+        SchemeKind::OpenaiResponses => snapshot(OpenAIResponsesScheme::new(), config),
+        SchemeKind::Gemini => snapshot(GeminiScheme::new(), config),
+    }
 }
 
 // Transport policy follows the resolved endpoint, not a provider alias: inline
@@ -235,7 +272,7 @@ fn build_from_config(config: &ModelConfig) -> Result<Box<dyn LlmClient>, Provide
 /// Build an [`LlmClient`] from a [`ModelManifest`], accepting refs or inline configuration
 /// and resolving the catalog internally.
 pub fn build_client(manifest: &ModelManifest) -> Result<Box<dyn LlmClient>, ProviderError> {
-    let config = catalog::resolve_model_manifest(manifest)?;
+    let config = resolve_execution_model(manifest)?;
     build_from_config(&config)
 }
 

@@ -1761,6 +1761,34 @@ pub(crate) fn project_session_snapshot_for_segment(
                 total_turn_count = *persisted_total;
             }
             LogEntry::PausedTurnAbandoned { .. } => active_run_turn_count = None,
+            LogEntry::Extension {
+                ts,
+                domain,
+                payload,
+            } if domain == "worker.configuration.applied.v1" => {
+                if let (Some(key), Some(previous), Some(value)) = (
+                    payload.get("key").and_then(serde_json::Value::as_str),
+                    payload.get("previous"),
+                    payload.get("value"),
+                ) {
+                    let entry_id = payload
+                        .get("entry_id")
+                        .cloned()
+                        .and_then(|value| serde_json::from_value(value).ok());
+                    entries.push(run_transition_entry(
+                        entry_id.as_ref(),
+                        &session_key,
+                        segment_id.as_ref(),
+                        log_index,
+                        *ts,
+                        SessionSnapshotEntryData::ConfigApplied {
+                            key: key.to_owned(),
+                            previous: previous.clone(),
+                            value: value.clone(),
+                        },
+                    ));
+                }
+            }
             // Configuration, usage, and extension state are controller/storage
             // authority rather than committed conversation.
             LogEntry::ConfigChanged { .. }

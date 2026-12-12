@@ -19,6 +19,7 @@ mod input;
 mod invocation_tests;
 pub mod keys;
 mod markdown;
+mod model_config;
 mod scroll;
 pub mod setup_model;
 mod standalone_picker;

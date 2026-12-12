@@ -167,3 +167,132 @@ async fn import_publication_is_local_to_filesystem_write_and_never_required_by_d
         running.stop().await;
     }
 }
+
+#[tokio::test]
+async fn model_pending_cancel_and_restore_preserve_attachment_import_composition() {
+    async fn config(handle: &WorkerHandle, method: Method) -> protocol::ConfigResponse {
+        let request = match &method {
+            Method::ConfigList { request_id }
+            | Method::ConfigGet { request_id, .. }
+            | Method::ConfigSet { request_id, .. } => request_id.clone(),
+            _ => unreachable!(),
+        };
+        let mut events = handle.subscribe();
+        handle.send(method).await.unwrap();
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            loop {
+                if let Event::ConfigResult { request_id, result } = events.recv().await.unwrap() {
+                    if request_id == request {
+                        break result;
+                    }
+                }
+            }
+        })
+        .await
+        .unwrap()
+    }
+    let fixture = AttachmentFixture::new();
+    let client = AttachmentClient::new(vec![]);
+    let running = fixture.start(client.clone()).await;
+    let protocol::ConfigResponse::Listed { settings } = config(
+        running.handle(),
+        Method::ConfigList {
+            request_id: "combined-list".into(),
+        },
+    )
+    .await
+    else {
+        panic!("model owner discovery");
+    };
+    let descriptor = settings
+        .into_iter()
+        .find(|setting| setting.key == "core.model")
+        .expect("model owner installed alongside attachment Features");
+    let protocol::ConfigResponse::Value { state } = config(
+        running.handle(),
+        Method::ConfigGet {
+            request_id: "combined-get".into(),
+            key: descriptor.key.clone(),
+        },
+    )
+    .await
+    else {
+        panic!("effective state");
+    };
+    let alternative = descriptor
+        .choices
+        .into_iter()
+        .find(|choice| choice.value != state.effective)
+        .expect("Runtime catalog alternative");
+    let protocol::ConfigResponse::Value { state: pending } = config(
+        running.handle(),
+        Method::ConfigSet {
+            request_id: "combined-select".into(),
+            key: descriptor.key.clone(),
+            value: alternative.value.clone(),
+            expected_revision: state.revision,
+        },
+    )
+    .await
+    else {
+        panic!("pending selection");
+    };
+    assert_eq!(pending.effective, state.effective);
+    assert_eq!(pending.pending, Some(alternative.value));
+    let protocol::ConfigResponse::Value { state: cancelled } = config(
+        running.handle(),
+        Method::ConfigSet {
+            request_id: "combined-cancel".into(),
+            key: descriptor.key.clone(),
+            value: state.effective.clone(),
+            expected_revision: pending.revision,
+        },
+    )
+    .await
+    else {
+        panic!("cancel selection");
+    };
+    assert_eq!(cancelled.pending, None);
+    running
+        .submit(
+            "combined-first",
+            vec![protocol::Segment::text(
+                "Inspect installed tools after model selection cancellation",
+            )],
+        )
+        .await;
+    assert!(
+        request_tool_names(&client.requests()[0])
+            .iter()
+            .any(|name| name == "ImportAttachment")
+    );
+    let (entries, _) = running.handle().sink.subscribe_with_snapshot();
+    assert!(!entries.iter().any(|entry|matches!(entry,LogEntry::Extension {domain,..} if domain=="worker.configuration.applied.v1")));
+    running.stop().await;
+    let restored_client = AttachmentClient::new(vec![]);
+    let restored = fixture.restore(restored_client.clone()).await;
+    let protocol::ConfigResponse::Value { state: reopened } = config(
+        restored.handle(),
+        Method::ConfigGet {
+            request_id: "combined-restored".into(),
+            key: descriptor.key,
+        },
+    )
+    .await
+    else {
+        panic!("restored state");
+    };
+    assert_eq!(reopened, cancelled);
+    restored
+        .submit(
+            "combined-after-restore",
+            vec![protocol::Segment::text("Inspect restored composition")],
+        )
+        .await;
+    assert!(
+        request_tool_names(&restored_client.requests()[0])
+            .iter()
+            .any(|name| name == "ImportAttachment")
+    );
+    restored.stop().await;
+}

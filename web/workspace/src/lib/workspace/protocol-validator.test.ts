@@ -441,3 +441,39 @@ Deno.test('messaging pages use generated structural validation and bounded match
   const extra = JSON.parse(JSON.stringify(frame)); extra.message.result.page.internal_session = [];
   assertEquals(decodeSubscriptionFrame(JSON.stringify(extra)).ok, false);
 });
+
+Deno.test('generated validator accepts common config results, unsolicited state and durable application/notification resume', () => {
+  const state = { key: 'core.model', revision: 3, effective: 'catalog/first', pending: 'catalog/second', failure: null };
+  const frame = (event: unknown) => subscribedFrame({
+    selector: { topic: 'worker_protocol', worker_id: 'worker-1' },
+    snapshot: { topic: 'worker_protocol', data: { worker_id: 'worker-1', events: [event] } },
+  });
+  for (const request_id of ['request-1', '']) {
+    for (const result of [
+      { kind: 'listed', settings: [{ key: 'feature.fixture.enabled', owner: 'feature.fixture', value_schema: { type: 'boolean' }, writable: true, apply_at: 'immediate', choices: [{ label: 'Enabled', value: true }] }] },
+      { kind: 'value', state },
+      { kind: 'value', state: { ...state, revision: 4, pending: null, failure: 'Preparation failed' } },
+      { kind: 'rejected', code: 'conflict', message: 'Refresh state' },
+    ]) {
+      const value = frame({ event: 'config_result', data: { request_id, result } });
+      const resultFrame = decode(value);
+      assert(resultFrame.ok, `config rejected: ${JSON.stringify(resultFrame)}`);
+      assertEquals(resultFrame.value, value);
+    }
+  }
+  for (const entry of [
+    { kind: 'config_applied', key: 'core.model', previous: 'catalog/first', value: 'catalog/second' },
+    { kind: 'config_applied', key: 'feature.fixture.enabled', previous: false, value: { count: 2 } },
+    { kind: 'run_resumed', source: 'notification', active_run_turn_count: 1 },
+  ]) {
+    const value = frame({ event: 'session_entry_committed', data: { entry: {
+      entry_id: 'entry-1', timestamp: 1, provenance: 'legacy_unknown', ...entry,
+    } } });
+    assert(decode(value).ok, `entry rejected: ${JSON.stringify(value)}`);
+  }
+  for (const invalid of [
+    { event: 'config_result', data: { request_id: '', result: { kind: 'value', state: { ...state, revision: -1 } } } },
+    { event: 'config_result', data: { request_id: '', result: { kind: 'rejected', code: 'invented', message: 'No' } } },
+    { event: 'config_result', data: { result: { kind: 'value', state } } },
+  ]) assert(!decode(frame(invalid)).ok, 'invalid config result accepted');
+});
