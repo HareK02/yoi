@@ -1,6 +1,230 @@
 // These catalog tests substitute the execution response. The real Controller
 // join and fs-store reopen connection is covered in worker_backend tests.
 #[test]
+fn current_stopped_execution_preserves_incomplete_provenance_without_requiring_it() {
+    for unrelated_submission in [false, true] {
+        let (runtime, backend) = runtime_and_backend();
+        runtime.store_config_bundle(test_bundle()).unwrap();
+        let mut request = task_request("accepted original input");
+        let mut input = WorkerInput::user("original Job input");
+        input.submission_request_id = Some("original-input".into());
+        request.initial_input = Some(input);
+        let worker = runtime.create_worker(request).unwrap();
+        let operation_id = WorkerLifecycleOperationId::new();
+        runtime
+            .begin_stop_operation(&worker.worker_ref, operation_id)
+            .unwrap();
+        let mut result = backend.stop_worker_operation(WorkerExecutionStopRequest {
+            worker_ref: worker.worker_ref.clone(),
+            operation_id,
+        });
+        let receipt = result.termination.as_mut().unwrap();
+        receipt.submissions.clear();
+        if unrelated_submission {
+            receipt
+                .submissions
+                .push(crate::execution::WorkerSubmissionAck {
+                    outcome: protocol::SubmissionOutcome::Accepted,
+                    submission_request_id: "not-the-original-input".into(),
+                    submission_id: "other-submission".into(),
+                    disposition: protocol::SubmissionDisposition::Started,
+                });
+        }
+        let original = receipt.clone();
+        runtime
+            .commit_stopped_worker(&worker.worker_ref, operation_id, result)
+            .unwrap();
+        let token = runtime
+            .worker_detail(&worker.worker_ref)
+            .unwrap()
+            .restore_observation_token
+            .unwrap();
+        assert_eq!(
+            runtime
+                .current_stopped_execution(&worker.worker_ref, &token)
+                .unwrap(),
+            Some(original.clone())
+        );
+        assert_eq!(
+            runtime
+                .lock()
+                .unwrap()
+                .worker(&worker.worker_ref)
+                .unwrap()
+                .restore_guard
+                .execution_termination,
+            Some(original)
+        );
+        // Legacy canonical Stopped may have no retained receipt at all. Do not
+        // manufacture a receipt or turn missing provenance into active execution.
+        runtime
+            .lock()
+            .unwrap()
+            .worker_mut(&worker.worker_ref)
+            .unwrap()
+            .restore_guard
+            .execution_termination = None;
+        assert_eq!(
+            runtime
+                .current_stopped_execution(&worker.worker_ref, &token)
+                .unwrap(),
+            None
+        );
+        assert_eq!(*backend.stop_count.lock().unwrap(), 1);
+        assert_eq!(*backend.restore_count.lock().unwrap(), 0);
+    }
+}
+
+#[test]
+fn current_stopped_execution_rejects_active_pending_stop_and_restore() {
+    let (runtime, _) = runtime_and_backend();
+    runtime.store_config_bundle(test_bundle()).unwrap();
+    let worker = runtime
+        .create_worker(task_request("lifecycle boundary"))
+        .unwrap();
+    let token = runtime
+        .worker_detail(&worker.worker_ref)
+        .unwrap()
+        .restore_observation_token
+        .unwrap();
+    assert!(
+        runtime
+            .current_stopped_execution(&worker.worker_ref, &token)
+            .is_err()
+    );
+    let request = test_stop_request(&runtime, &worker.worker_ref, "stop-for-current-read");
+    runtime
+        .coordinate_worker_stop(&worker.worker_ref, request.clone())
+        .unwrap();
+    let token = runtime
+        .worker_detail(&worker.worker_ref)
+        .unwrap()
+        .restore_observation_token
+        .unwrap();
+    assert!(
+        runtime
+            .current_stopped_execution(&worker.worker_ref, &token)
+            .is_err()
+    );
+    runtime
+        .stop_worker_request(&worker.worker_ref, request)
+        .unwrap();
+    let request = runtime.test_restore_request(&worker.worker_ref);
+    runtime
+        .coordinate_worker_restore_operation(
+            &worker.worker_ref,
+            runtime_api::WorkerRestoreCoordinationRequest {
+                expected_observation_token: request.expected_observation_token,
+                request_id: request.request_id,
+                preparation: Some(runtime_api::WorkerRestorePreparation::default()),
+            },
+            None,
+        )
+        .unwrap();
+    let token = runtime
+        .worker_detail(&worker.worker_ref)
+        .unwrap()
+        .restore_observation_token
+        .unwrap();
+    assert!(
+        runtime
+            .current_stopped_execution(&worker.worker_ref, &token)
+            .is_err()
+    );
+}
+
+#[test]
+fn current_stopped_execution_rejects_a_previous_stopped_generation_and_busy_lifecycle() {
+    let (runtime, _) = runtime_and_backend();
+    runtime.store_config_bundle(test_bundle()).unwrap();
+    let worker = runtime
+        .create_worker(task_request("stopped generation"))
+        .unwrap();
+    runtime.stop_worker(&worker.worker_ref, None).unwrap();
+    let old_token = runtime
+        .worker_detail(&worker.worker_ref)
+        .unwrap()
+        .restore_observation_token
+        .unwrap();
+    runtime
+        .restore_worker(
+            &worker.worker_ref,
+            runtime.test_restore_request(&worker.worker_ref),
+        )
+        .unwrap();
+    runtime.stop_worker(&worker.worker_ref, None).unwrap();
+    assert!(
+        runtime
+            .current_stopped_execution(&worker.worker_ref, &old_token)
+            .is_err()
+    );
+    let token = runtime
+        .worker_detail(&worker.worker_ref)
+        .unwrap()
+        .restore_observation_token
+        .unwrap();
+    assert!(
+        runtime
+            .current_stopped_execution(&worker.worker_ref, &token)
+            .is_ok()
+    );
+    let operation_lock = runtime.worker_operation_lock(worker.worker_id).unwrap();
+    let guard = operation_lock.lock().unwrap();
+    assert!(
+        runtime
+            .current_stopped_execution(&worker.worker_ref, &token)
+            .is_err()
+    );
+    drop(guard);
+    assert!(
+        runtime
+            .current_stopped_execution(&worker.worker_ref, &token)
+            .is_ok()
+    );
+}
+
+#[test]
+fn stopped_execution_action_holds_lifecycle_exclusion_without_holding_runtime_state() {
+    let (runtime, _) = runtime_and_backend();
+    runtime.store_config_bundle(test_bundle()).unwrap();
+    let worker = runtime
+        .create_worker(task_request("stopped action"))
+        .unwrap();
+    runtime.stop_worker(&worker.worker_ref, None).unwrap();
+    let token = runtime
+        .worker_detail(&worker.worker_ref)
+        .unwrap()
+        .restore_observation_token
+        .unwrap();
+    let expected = runtime
+        .current_stopped_execution(&worker.worker_ref, &token)
+        .unwrap();
+    let operation_lock = runtime.worker_operation_lock(worker.worker_id).unwrap();
+    let returned = runtime
+        .with_current_stopped_execution(&worker.worker_ref, &token, |receipt| {
+            assert!(matches!(
+                operation_lock.try_lock(),
+                Err(std::sync::TryLockError::WouldBlock)
+            ));
+            let state = runtime
+                .inner
+                .try_lock()
+                .expect("Runtime state must be unlocked during the action");
+            assert!(matches!(
+                state.worker(&worker.worker_ref).unwrap().execution,
+                WorkerExecutionState::Stopped
+            ));
+            receipt
+        })
+        .unwrap();
+    assert_eq!(returned, expected);
+    assert!(
+        operation_lock.try_lock().is_ok(),
+        "lifecycle exclusion ends with the action"
+    );
+}
+
+#[test]
 fn stop_termination_unknown_save_reconciles_result_without_resuming_stop_before_or_after_reopen() {
     for reconcile_in_process in [true, false] {
         let dir = tempfile::tempdir().unwrap();

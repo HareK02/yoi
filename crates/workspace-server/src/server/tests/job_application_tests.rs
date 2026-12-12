@@ -871,3 +871,152 @@ async fn finite_recording_resumes_checkpoint_tail_without_source_and_waits_for_c
         "one dispatch per saved prefix, no source restart"
     );
 }
+
+#[tokio::test]
+async fn journal_receiver_storage_failures_preserve_common_outcome_and_reopen_same_prefix() {
+    for cut in ["generation_close", "input_retirement"] {
+        let f = RecordingFixture::new(true).await;
+        let api = &f.fixture.api;
+        assert!(!backend_recording_job::step(api, &f.job_id).unwrap());
+        let dispatched = f.dispatch_child(api);
+        f.checkpoint(api, &dispatched);
+        let feature = api
+            .feature_storage
+            .open(&api.subjektiv_registration)
+            .unwrap();
+        if cut == "generation_close" {
+            feature.with_connection(|conn| { conn.execute_batch("CREATE TRIGGER injected_generation_close BEFORE UPDATE OF active ON journal_generations BEGIN SELECT RAISE(ABORT,'injected close failure'); END")?; Ok(()) }).unwrap();
+        } else {
+            api.config_store.with_conn(|conn| {conn.execute_batch("CREATE TRIGGER injected_input_retirement BEFORE UPDATE OF input_disposition ON backend_jobs WHEN NEW.input_disposition='reclaimed' BEGIN SELECT RAISE(ABORT,'injected retirement failure'); END")?;Ok(())}).unwrap();
+        }
+        let current = api
+            .store
+            .get_backend_job_attempt(
+                api.workspace_id(),
+                &dispatched.job.request.job_id,
+                &dispatched.attempt.attempt_id,
+            )
+            .unwrap()
+            .unwrap();
+        api.backend_job_recovery
+            .stopping
+            .store(false, Ordering::Release);
+        api.run_backend_job_cleanup(current).await.unwrap();
+        tokio::time::timeout(
+            std::time::Duration::from_secs(10),
+            api.stop_backend_job_recovery(),
+        )
+        .await
+        .expect("failed domain receiver must wake recovery shutdown");
+        let child = &dispatched.job.request.job_id;
+        assert!(job_result_consumers::consume(api, child, &dispatched.attempt.attempt_id).is_err());
+        // Reopen must validate the real catalog shape, not accept our persistent
+        // fault trigger as a product schema. Reapply the fault after reopening.
+        if cut == "input_retirement" {
+            api.config_store
+                .with_conn(|conn| {
+                    conn.execute_batch("DROP TRIGGER injected_input_retirement")?;
+                    Ok(())
+                })
+                .unwrap();
+        }
+        let reopened = f.reopened_api();
+        assert_eq!(
+            reopened
+                .config_store
+                .job_result_handling(api.workspace_id(), child, &dispatched.attempt.attempt_id)
+                .unwrap()
+                .unwrap()
+                .state,
+            "failed"
+        );
+        if cut == "input_retirement" {
+            reopened.config_store.with_conn(|conn| {
+                conn.execute_batch("CREATE TRIGGER injected_input_retirement BEFORE UPDATE OF input_disposition ON backend_jobs WHEN NEW.input_disposition='reclaimed' BEGIN SELECT RAISE(ABORT,'injected retirement failure'); END")?;
+                Ok(())
+            }).unwrap();
+        }
+        let outcome = reopened
+            .store
+            .get_backend_job(api.workspace_id(), child)
+            .unwrap()
+            .unwrap();
+        assert_eq!(outcome.state, BackendJobState::Completed, "{cut}");
+        assert_eq!(
+            outcome.input_disposition,
+            crate::backend_job::JobInputDisposition::Available
+        );
+        assert!(
+            job_result_consumers::consume(&reopened, child, &dispatched.attempt.attempt_id)
+                .is_err(),
+            "{cut}"
+        );
+        let receipt = reopened
+            .config_store
+            .job_result_handling(api.workspace_id(), child, &dispatched.attempt.attempt_id)
+            .unwrap()
+            .unwrap();
+        assert_eq!(receipt.state, "failed");
+        assert!(
+            reopened
+                .store
+                .find_active_backend_job_for_resource(
+                    api.workspace_id(),
+                    &dispatched.job.request.resource_key().unwrap()
+                )
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            backend_recording_job::step(&reopened, &f.job_id).is_err(),
+            "domain failure, not a common cleanup wait"
+        );
+        f.assert_saved_chunks(&reopened);
+        if cut == "generation_close" {
+            feature
+                .with_connection(|conn| {
+                    conn.execute_batch("DROP TRIGGER injected_generation_close")?;
+                    Ok(())
+                })
+                .unwrap();
+        } else {
+            reopened
+                .config_store
+                .with_conn(|conn| {
+                    conn.execute_batch("DROP TRIGGER injected_input_retirement")?;
+                    Ok(())
+                })
+                .unwrap();
+        }
+        job_result_consumers::consume(&reopened, child, &dispatched.attempt.attempt_id).unwrap();
+        job_result_consumers::consume(&reopened, child, &dispatched.attempt.attempt_id).unwrap();
+        let handled = reopened
+            .config_store
+            .job_result_handling(api.workspace_id(), child, &dispatched.attempt.attempt_id)
+            .unwrap()
+            .unwrap();
+        assert_eq!(handled.state, "completed");
+        let after = reopened
+            .store
+            .get_backend_job(api.workspace_id(), child)
+            .unwrap()
+            .unwrap();
+        assert_eq!(after.result_digest, outcome.result_digest);
+        assert_eq!(after.state, outcome.state);
+        assert_eq!(
+            after.input_disposition,
+            crate::backend_job::JobInputDisposition::Reclaimed
+        );
+        assert!(!backend_recording_job::step(&reopened, &f.job_id).unwrap());
+        let tail = f.child(&reopened);
+        assert_ne!(tail.request.job_id, *child);
+        assert_eq!(
+            subjektiv::journal::recording::JournalInput::decode(&tail.request.input)
+                .unwrap()
+                .capture,
+            f.chunks[1]
+        );
+        f.assert_saved_chunks(&reopened);
+        reopened.stop_backend_job_recovery().await;
+    }
+}

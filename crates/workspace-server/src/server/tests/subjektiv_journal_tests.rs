@@ -1559,7 +1559,7 @@ fn lock_journal_domain(f: &RuntimeFixture) -> JournalCompletionSaveFault {
 }
 
 #[tokio::test]
-async fn cleanup_feature_storage_outage_beyond_budget_recovers_without_sweep() {
+async fn journal_storage_outage_preserves_receiver_failure_without_blocking_common_cleanup() {
     let f = RuntimeFixture::new().await;
     let gate = Arc::new(tokio::sync::Semaphore::new(0));
     *f.api
@@ -1592,59 +1592,24 @@ async fn cleanup_feature_storage_outage_beyond_budget_recovers_without_sweep() {
         .lock()
         .unwrap() = None;
     gate.add_permits(1);
-    tokio::time::timeout(
-        std::time::Duration::from_secs(20),
-        f.api
-            .backend_job_recovery
-            .cleanup_storage_settlement
-            .notified(),
+    let blocked = wait_for_backend_job_worker_cleanup(
+        &f.api,
+        &f.request.job_id,
+        &dispatched.attempt.attempt_id,
+        BackendJobWorkerCleanupState::Completed,
     )
-    .await
-    .expect("real Feature storage fault did not exhaust initial cleanup settlement");
-    let blocked = current_journal_attempt(&f, &dispatched.attempt.attempt_id);
+    .await;
     assert_eq!(blocked.state, BackendJobAttemptState::Failed);
     assert_eq!(blocked.failure_category.as_deref(), Some("cancelled"));
-    assert_ne!(
-        blocked.worker_cleanup_state,
-        Some(BackendJobWorkerCleanupState::Completed)
-    );
-    assert!(
-        f.api
-            .backend_job_recovery
-            .cleanup_owner_ids()
-            .contains(&blocked.attempt_id),
-        "Feature outage exhausted cleanup retries and lost its autonomous owner"
-    );
-    assert_eq!(
-        blocked.worker_cleanup_failure_category.as_deref(),
-        Some("backend_job_cleanup_feature_storage_unavailable")
-    );
-    // The Workspace is healthy, but cannot certify the locked Feature operation.
-    assert!(
-        f.api
-            .store
-            .probe_backend_job_recovery(TEST_WORKSPACE_ID, &blocked)
-            .unwrap()
-    );
-    tokio::time::timeout(
-        std::time::Duration::from_secs(10),
-        f.api
-            .backend_job_recovery
-            .cleanup_storage_settlement
-            .notified(),
-    )
-    .await
-    .expect("source-aware cleanup reconciliation lost its owner after settlement");
-    assert_ne!(
-        current_journal_attempt(&f, &blocked.attempt_id).worker_cleanup_state,
-        Some(BackendJobWorkerCleanupState::Completed)
-    );
-    assert!(
-        f.api
-            .backend_job_recovery
-            .cleanup_owner_ids()
-            .contains(&blocked.attempt_id)
-    );
+    // Journal storage belongs to the receiver, independently of Worker removal.
+    assert!(job_result_consumers::consume(&f.api, &f.request.job_id, &blocked.attempt_id).is_err());
+    let receipt = f
+        .api
+        .config_store
+        .job_result_handling(TEST_WORKSPACE_ID, &f.request.job_id, &blocked.attempt_id)
+        .unwrap()
+        .unwrap();
+    assert_eq!(receipt.state, "failed");
     let original = f
         .api
         .config_store
@@ -1652,7 +1617,15 @@ async fn cleanup_feature_storage_outage_beyond_budget_recovers_without_sweep() {
         .unwrap()
         .unwrap();
     drop(fault);
-    // Only release the original Feature writer lock; do not sweep, reopen or replay.
+    // Retry only the durable receiver obligation, not the immutable execution.
+    job_result_consumers::consume(&f.api, &f.request.job_id, &blocked.attempt_id).unwrap();
+    let receipt = f
+        .api
+        .config_store
+        .job_result_handling(TEST_WORKSPACE_ID, &f.request.job_id, &blocked.attempt_id)
+        .unwrap()
+        .unwrap();
+    assert_eq!(receipt.state, "completed");
     let cleaned = wait_for_backend_job_worker_cleanup(
         &f.api,
         &f.request.job_id,
@@ -2123,8 +2096,8 @@ async fn completion_save_fault_recovers_same_job_from_saved_checkpoint_without_u
     let f = RuntimeFixture::new().await;
     let dispatched = f.dispatch_input();
     let worker = dispatched.attempt.worker.as_ref().unwrap();
-    // Block cleanup independently so completion cannot hide teardown or retire
-    // the immutable body before its recovery is observed.
+    // Block administrative Purge independently. Execution finality and Journal
+    // input retirement must still converge after the exact execution is fenced.
     f.api
         .store
         .update_worker_retention(
@@ -2219,15 +2192,21 @@ async fn completion_save_fault_recovers_same_job_from_saved_checkpoint_without_u
     drop(fault);
     // Only storage recovers. No second accept/retry/admission/recover call:
     // the production owner must resume this exact Job autonomously.
-    let completed = observe_journal_outcome(&f).await;
-    assert_eq!(completed.state, BackendJobState::Finalizing);
+    let completed = tokio::time::timeout(std::time::Duration::from_secs(40), async {
+        loop {
+            let job = current_journal_job(&f);
+            if job.state == BackendJobState::Completed {
+                break job;
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("saved checkpoint did not reach immutable execution completion");
+    assert_eq!(completed.state, BackendJobState::Completed);
     assert_eq!(completed.request.job_id, f.request.job_id);
     assert_eq!(completed.current_attempt, accepted.attempt);
     assert_eq!(completed.input_digest, accepted.input_digest);
-    assert_eq!(
-        completed.load_executable_request().unwrap().input,
-        f.request.input
-    );
     assert_eq!(completed.result, Some(submission.result));
     let ended = current_journal_attempt(&f, &accepted.attempt_id);
     assert_eq!(ended.state, BackendJobAttemptState::Completed);
@@ -2274,15 +2253,26 @@ async fn completion_save_fault_recovers_same_job_from_saved_checkpoint_without_u
         Some(BackendJobWorkerCleanupState::Failed)
     );
     assert!(blocked.worker_cleanup_completed_at.is_none());
-    assert_eq!(
-        current_journal_job(&f).input_disposition,
-        crate::backend_job::JobInputDisposition::Available
-    );
-    assert!(
-        f.api
-            .finish_backend_job_cleanup_retirement(&f.request.job_id, &accepted.attempt_id)
-            .is_err()
-    );
+    // The domain receiver retires the checkpointed body independently of Purge.
+    let retired = tokio::time::timeout(std::time::Duration::from_secs(10), async {
+        loop {
+            let job = current_journal_job(&f);
+            if job.input_disposition == crate::backend_job::JobInputDisposition::Reclaimed {
+                break job;
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("Journal receiver did not retire checkpointed input while Purge was blocked");
+    assert_eq!(retired.state, BackendJobState::Completed);
+    assert_eq!(retired.result, completed.result);
+    assert_eq!(retired.input_digest, completed.input_digest);
+    assert!(retired.load_executable_request().is_err());
+    f.api
+        .finish_backend_job_cleanup_retirement(&f.request.job_id, &accepted.attempt_id)
+        .unwrap();
+    assert_eq!(current_journal_job(&f).result, completed.result);
     assert!(
         session_root(f.dir.path(), worker).exists(),
         "completion does not prove Purge"
@@ -2889,7 +2879,8 @@ async fn journal_profile_name_without_host_job_binding_keeps_normal_archive_poli
 }
 
 #[tokio::test]
-async fn saved_checkpoint_recovery_retains_result_but_finalizes_only_after_cleanup() {
+async fn saved_checkpoint_recovery_finalizes_and_retires_input_despite_administrative_cleanup_failure()
+ {
     for recovery in ["journal", "backend"] {
         let f = RuntimeFixture::new().await;
 
@@ -2938,13 +2929,22 @@ async fn saved_checkpoint_recovery_retains_result_but_finalizes_only_after_clean
         .await;
 
         assert_eq!(blocked.state, BackendJobAttemptState::Completed);
-        let saved = f
-            .api
-            .store
-            .get_backend_job(TEST_WORKSPACE_ID, &f.request.job_id)
-            .unwrap()
-            .unwrap();
-        assert_eq!(saved.state, BackendJobState::Finalizing);
+        // Administrative commit failure must not hold the common outcome or
+        // the Journal receiver's independent retirement hostage.
+        let saved = tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            loop {
+                let job = current_journal_job(&f);
+                if job.state == BackendJobState::Completed
+                    && job.input_disposition == crate::backend_job::JobInputDisposition::Reclaimed
+                {
+                    break job;
+                }
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("execution completion and Journal retirement waited for administrative cleanup");
+        assert_eq!(saved.state, BackendJobState::Completed);
         assert_eq!(saved.current_attempt, dispatched.attempt.attempt);
         assert_eq!(saved.result.as_ref().unwrap()["process_order"], 1);
         assert!(
@@ -2954,9 +2954,13 @@ async fn saved_checkpoint_recovery_retains_result_but_finalizes_only_after_clean
         );
         assert_eq!(
             saved.input_disposition,
-            crate::backend_job::JobInputDisposition::Available,
-            "Job completion cannot retire input before canonical cleanup succeeds"
+            crate::backend_job::JobInputDisposition::Reclaimed,
+            "Journal retirement depends on execution fencing, not administrative cleanup"
         );
+        assert!(saved.load_executable_request().is_err());
+        f.api
+            .require_backend_job_attempt_effects_ended(&blocked)
+            .unwrap();
         let original_removal = f
             .api
             .config_store
@@ -3939,7 +3943,7 @@ async fn subject_removal_failed_job_keeps_unrecorded_input_after_cleanup_without
             .unwrap()
             .unwrap()
             .state,
-        BackendJobState::Finalizing
+        BackendJobState::Failed
     );
     f.api
         .store

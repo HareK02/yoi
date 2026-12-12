@@ -21054,7 +21054,7 @@
         "type": "object"
       },
       "TicketPostEdit": {
-        "description": "A compare-and-swap edit of a real comment post. The host supplies authenticated author.",
+        "description": "A compare-and-swap edit of a real comment post. The Host supplies the authenticated\nstable author identity (User/Subject for conversation posts, otherwise the original\nlegacy identity). Non-initial comments require ownership; initial requirements\nretain the Host's separate item-authoring authorization.",
         "properties": {
           "author": {
             "type": "string"
@@ -27375,7 +27375,7 @@
   "info": {
     "title": "Yoi Server API",
     "version": "0.1.0",
-    "x-yoi-source-digest": "sha256:cac22acea87a58ee19cae4bf3230cc4ac2c7614114a83fb09e07c5088f5dc953"
+    "x-yoi-source-digest": "sha256:e76ef37f94879abc53cd2a58e1fb05c2ea4870d6bdbf678a1ad0e05397ab62d2"
   },
   "openapi": "3.1.0",
   "paths": {

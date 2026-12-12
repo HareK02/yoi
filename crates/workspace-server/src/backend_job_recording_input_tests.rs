@@ -634,7 +634,7 @@ fn child_binding_requires_same_journal_identity_cas_and_finished_previous_owner(
 }
 
 #[test]
-fn host_finish_requires_canonical_child_terminal_outcome_and_all_attempt_cleanup() {
+fn host_finish_requires_canonical_child_execution_not_administrative_cleanup() {
     let store = store();
     reserve(&store, "host");
     child(&store, "child");
@@ -650,17 +650,34 @@ fn host_finish_requires_canonical_child_terminal_outcome_and_all_attempt_cleanup
             .is_err()
     );
     settle_child(&store, "child");
+    // Allocation preclusion is canonical execution evidence even when management
+    // deletion is pending. Do not manufacture a Completed cleanup checkpoint.
     store.with_conn(|conn| { conn.execute("UPDATE backend_job_attempts SET worker_cleanup_state='pending' WHERE workspace_id='w' AND job_id='child'",[])?; Ok(()) }).unwrap();
+    let child_attempt = store
+        .list_backend_job_attempts("w", "child")
+        .unwrap()
+        .pop()
+        .unwrap();
+    assert!(
+        store
+            .has_backend_job_execution_fence("w", &child_attempt)
+            .unwrap()
+    );
+    child(&store, "unfinished-child");
+    store
+        .set_backend_job_recording_child("w", "host", Some("child"), Some("unfinished-child"))
+        .unwrap();
     assert!(
         store
             .finish_backend_job_recording("w", "host", &outcome, NOW)
-            .is_err()
+            .is_err(),
+        "a finished child cannot hide another child's unfinished execution"
     );
+    settle_child(&store, "unfinished-child");
     assert_eq!(
         store.get_backend_job("w", "host").unwrap().unwrap().state,
         BackendJobState::Pending
     );
-    store.with_conn(|conn| { conn.execute("UPDATE backend_job_attempts SET worker_cleanup_state='completed' WHERE workspace_id='w' AND job_id='child'",[])?; Ok(()) }).unwrap();
     let saved = store
         .finish_backend_job_recording("w", "host", &outcome, NOW)
         .unwrap();
@@ -702,6 +719,52 @@ fn host_finish_requires_canonical_child_terminal_outcome_and_all_attempt_cleanup
             .chunks
             .len(),
         2
+    );
+}
+
+#[test]
+fn host_finish_rejects_terminal_child_without_exact_execution_evidence() {
+    let store = store();
+    reserve(&store, "host");
+    let reserved = child(&store, "child");
+    store
+        .set_backend_job_recording_child("w", "host", None, Some("child"))
+        .unwrap();
+    // Claiming dispatch prevents the reserved-only allocation-preclusion proof.
+    // A lost allocation response is terminal failure, not proof that its effects ended.
+    let (claimed, acquired) = store
+        .claim_backend_job_attempt_dispatch("w", "child", &reserved.attempt.attempt_id, NOW)
+        .unwrap();
+    assert!(acquired);
+    let terminal = store
+        .finish_backend_job_attempt(
+            "w",
+            "child",
+            &claimed.attempt.attempt_id,
+            BackendJobAttemptState::Failed,
+            "allocation_response_lost",
+            "Original allocation remains unconfirmed",
+            NOW,
+        )
+        .unwrap();
+    assert!(terminal.state.terminal());
+    assert!(terminal.allocation_precluded_at.is_none());
+    assert!(
+        !store
+            .has_backend_job_execution_fence("w", &terminal)
+            .unwrap()
+    );
+    let outcome = BackendJobRecordingOutcome::Completed {
+        result: serde_json::json!({"recorded":true}),
+    };
+    assert!(
+        store
+            .finish_backend_job_recording("w", "host", &outcome, NOW)
+            .is_err()
+    );
+    assert_eq!(
+        store.get_backend_job("w", "host").unwrap().unwrap().state,
+        BackendJobState::Pending
     );
 }
 

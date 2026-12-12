@@ -473,7 +473,13 @@ fn job_result_facts(
     acceptance: &BackendJobResultAcceptance,
 ) -> crate::store::JobNotificationFacts {
     use crate::store::JobNotificationFacts as F;
-    let content = if acceptance.job.request.purpose == ticket_item_checker::PURPOSE {
+    let content = if acceptance.attempt.state == crate::backend_job::BackendJobAttemptState::Failed
+    {
+        format!(
+            "Backend Job {} attempt {} failed. The immutable execution failure is available to its caller; domain receipts are not replayed and missing results are not success.",
+            acceptance.attempt.job_id, acceptance.attempt.attempt_id
+        )
+    } else if acceptance.job.request.purpose == ticket_item_checker::PURPOSE {
         let input = match ticket_item_checker::parse_input(&acceptance.job.request.input) {
             Ok(input) => input,
             Err(_) => return F::Failed(NotificationFailureCode::InvalidResult),
@@ -519,7 +525,11 @@ pub(super) fn deliver_job_result(api: &WorkspaceApi, acceptance: &BackendJobResu
     use crate::store::JobNotificationFacts;
     // Result acceptance is not whole-Job completion. Recovery callers share the
     // same boundary; the durable notification source is created by finalization.
-    if acceptance.job.state != crate::backend_job::BackendJobState::Completed {
+    if !matches!(
+        acceptance.job.state,
+        crate::backend_job::BackendJobState::Completed
+            | crate::backend_job::BackendJobState::Failed
+    ) {
         return;
     }
     // A recovered/captured result is not delivery authority. Serialize even the

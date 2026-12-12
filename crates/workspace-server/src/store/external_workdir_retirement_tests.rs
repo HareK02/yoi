@@ -730,11 +730,19 @@ mod external_workdir_retirement_contract {
         let conn = Connection::open(&path).unwrap();
         storage_formats::verify_history(&conn, 151).unwrap();
         assert_eq!(grant_evidence(&conn), before);
+        configure_sqlite(&conn).unwrap();
+        external_workdir_retirement::migrate(&conn).unwrap();
+        storage_formats::verify_history(&conn, 152).unwrap();
+        assert_eq!(grant_evidence(&conn), before);
         drop(conn);
         let reopened = SqliteWorkspaceStore::open_for_test(&path).unwrap();
         reopened
             .with_conn(|conn| {
-                storage_formats::verify_history(conn, 152)?;
+                storage_formats::verify_history(conn, LATEST_SCHEMA_VERSION)?;
+                let prefix = conn.prepare("SELECT version,name,applied_at FROM __yoi_schema_migrations WHERE version<=151 ORDER BY version")?
+                    .query_map([], |row| Ok((row.get::<_,i64>(0)?, row.get::<_,String>(1)?, row.get::<_,String>(2)?)))?
+                    .collect::<rusqlite::Result<Vec<_>>>()?;
+                assert_eq!(prefix, history, "latest open preserves the historical receipts and timestamps");
                 assert_eq!(grant_evidence(conn), before);
                 assert_eq!(
                     conn.query_row(
