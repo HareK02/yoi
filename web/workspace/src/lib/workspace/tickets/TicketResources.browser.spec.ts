@@ -37,6 +37,11 @@ test("cancel discards only the row draft; failed permission and transport writes
     await fireEvent.input(view.getByRole("textbox"), { target: { value: "draft" } });
     await fireEvent.click(view.getByRole("button", { name: "Save resource" }));
     await waitFor(() => expect(view.getByRole("alert").textContent).toContain(message));
+    const editor = within(view.getByRole("form", { name: "Edit resource main" }));
+    expect(editor.getByRole("heading", { name: "Edit resource: main" })).toBeTruthy();
+    expect(editor.getByRole("alert")).toBe(view.getByRole("alert"));
+    expect(editor.getByRole("button", { name: "Save resource" })).toBeTruthy();
+    expect(editor.getByRole("button", { name: "Cancel" })).toBeTruthy();
     expect(view.getByRole("textbox")).toHaveProperty("value", "draft");
     expect(view.getByText("docs", { selector: "strong" })).toBeTruthy();
     await fireEvent.click(view.getByRole("button", { name: "Cancel" }));
