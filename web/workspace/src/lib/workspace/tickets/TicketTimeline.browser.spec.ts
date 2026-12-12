@@ -1,5 +1,5 @@
 // @vitest-environment happy-dom
-import { cleanup, fireEvent, render, waitFor } from "@testing-library/svelte";
+import { cleanup, fireEvent, render, waitFor, within } from "@testing-library/svelte";
 import { afterEach, expect, test, vi } from "vitest";
 import { fixtureDetail, fixturePost } from "../home/dashboard.test-fixtures.ts";
 import type {
@@ -7,6 +7,11 @@ import type {
   TicketEventDetail,
 } from "#lib/generated/ticket-api.ts";
 import TicketTimeline from "./TicketTimeline.svelte";
+
+async function editPost(article: HTMLElement) {
+  await fireEvent.click(article.querySelector("header details.ticket-post-actions > summary")!);
+  await fireEvent.click(within(article).getByRole("button", { name: "Edit post" }));
+}
 
 afterEach(() => {
   cleanup();
@@ -47,7 +52,7 @@ test("comments with retained input context are editable conversation, while plan
   expect(view.getByRole("article", { name: "plan" }).textContent).toContain(plan.body);
   expect(view.getByRole("article", { name: "implementation report" }).textContent).toContain(report.body);
   expect(view.queryByText("Assignment answer")).toBeNull();
-  await fireEvent.click(discussion.querySelector("button")!);
+  await editPost(discussion);
   await waitFor(() => expect(view.getByRole("textbox", { name: "Post body" })).toHaveProperty("value", comment.body));
   expect(load).toHaveBeenCalledWith(comment);
   expect(save).not.toHaveBeenCalled();
@@ -60,7 +65,7 @@ const full = async (value: TicketEventDetail) => ({
 });
 
 // 本番component -> 本番HTTP reader/parser -> fixture応答を接続し、range更新後も同じeditorを保持する。
-test("older page, exact reference and edit-response refresh retain order, context and another draft", async () => {
+test("older page, route delivery, permalink reference and edit-response reload retain order and drafts", async () => {
   let oldBody = "Conversation 103";
   const fetcher = vi.fn(async (_path: string, init: RequestInit) => {
     if (_path.endsWith("/conversation-members")) {
@@ -101,18 +106,15 @@ test("older page, exact reference and edit-response refresh retain order, contex
   const latest = view.getAllByRole("article", { name: "Discussion post" }).find(
     (node) => node.textContent?.includes("Conversation 204"),
   )!;
-  await fireEvent.click(latest.querySelector("button")!);
+  await editPost(latest);
   await waitFor(() =>
     expect(view.getByRole("textbox", { name: "Post body" })).toBeTruthy()
   );
   await fireEvent.input(view.getByRole("textbox", { name: "Post body" }), {
     target: { value: "Unsent draft" },
   });
-  await fireEvent.click(view.getByRole("button", { name: "Refresh history" }));
-  await waitFor(() =>
-    expect(fetcher.mock.calls.filter(([path]) => path.endsWith("/show")))
-      .toHaveLength(4)
-  );
+  // Normal route delivery merges the latest page without a bespoke history reload.
+  await view.rerender({ ticket: initial() });
   expect(view.getByRole("textbox", { name: "Post body" })).toHaveProperty(
     "value",
     "Unsent draft",
@@ -121,10 +123,7 @@ test("older page, exact reference and edit-response refresh retain order, contex
     view.container.querySelectorAll(".ticket-history [id]"),
   ).map((node) => node.id);
   expect(new Set(refs).size).toBe(refs.length);
-  await fireEvent.input(view.getByRole("textbox", { name: "Post reference" }), {
-    target: { value: "ticket:3" },
-  });
-  await fireEvent.click(view.getByRole("button", { name: "Open post" }));
+  await view.rerender({ postRef: "ticket:3" });
   await waitFor(() =>
     expect(view.getByRole("region", { name: "Referenced post" })).toBeTruthy()
   );
@@ -143,7 +142,7 @@ test("older page, exact reference and edit-response refresh retain order, contex
   const old = view.getAllByRole("article", { name: "Discussion post" }).find(
     (node) => node.textContent?.includes("Conversation 103"),
   )!;
-  await fireEvent.click(old.querySelector("button")!);
+  await editPost(old);
   await waitFor(() =>
     expect(view.getByRole("textbox", { name: "Post body" })).toBeTruthy()
   );
@@ -179,15 +178,19 @@ test("partial page permission failure is an error, not empty or discarded histor
     load: full,
     save: async () => {},
   });
+  const article = view.getAllByRole("article", { name: "Discussion post" })[0];
+  await editPost(article);
+  await fireEvent.input(view.getByRole("textbox", { name: "Post body" }), { target: { value: "Draft before failed page" } });
   await fireEvent.click(
     view.getByRole("button", { name: "Load earlier history" }),
   );
   await waitFor(() =>
     expect(view.getByRole("alert").textContent).toContain("403")
   );
-  expect(view.getByText("Conversation 203", { selector: ".rich-markdown p" }))
+  expect(view.getByText("Conversation 204", { selector: ".rich-markdown p" }))
     .toBeTruthy();
   expect(view.queryByText("No conversation or activity yet.")).toBeNull();
+  expect(view.getByRole("textbox", { name: "Post body" })).toHaveProperty("value", "Draft before failed page");
   expect(view.getByRole("button", { name: "Load earlier history" }))
     .toHaveProperty("disabled", false);
 });
@@ -274,30 +277,25 @@ test("opening another reference preserves the first referenced editor and never 
     load: async (value) => ({
       ...value,
       sequence: 900,
+      is_initial: false,
       body: `Reference ${value.event_ref}`,
     }),
   });
-  await fireEvent.input(view.getByRole("textbox", { name: "Post reference" }), {
-    target: { value: "ticket:3" },
-  });
-  await fireEvent.click(view.getByRole("button", { name: "Open post" }));
+  await view.rerender({ postRef: "ticket:3" });
   await waitFor(() =>
     expect(
       view.getByText("Reference ticket:3", { selector: ".rich-markdown p" }),
     ).toBeTruthy()
   );
   const first = view.getByRole("region", { name: "Referenced post" });
-  await fireEvent.click(first.querySelector("button")!);
+  await editPost(first);
   await waitFor(() =>
     expect(view.getByRole("textbox", { name: "Post body" })).toBeTruthy()
   );
   await fireEvent.input(view.getByRole("textbox", { name: "Post body" }), {
     target: { value: "Draft on referenced post" },
   });
-  await fireEvent.input(view.getByRole("textbox", { name: "Post reference" }), {
-    target: { value: "ticket:4" },
-  });
-  await fireEvent.click(view.getByRole("button", { name: "Open post" }));
+  await view.rerender({ postRef: "ticket:4" });
   await waitFor(() =>
     expect(
       view.getByText("Reference ticket:4", { selector: ".rich-markdown p" }),
@@ -311,4 +309,18 @@ test("opening another reference preserves the first referenced editor and never 
     view.container.querySelectorAll(".ticket-history .ticket-conversation-post")
       .length,
   ).toBe(2);
+});
+
+test("reply-source navigation still loads an exact post without a reference-entry field", async () => {
+  const source = post(3, "Original reply source");
+  const reply = { ...post(203, "Reply in the loaded range"), attributes: { reply_to: source.event_ref } };
+  const load = vi.fn(async () => source);
+  const view = render(TicketTimeline, { ticket: detail([reply]), path: "/api/ticket", busy: false, load, save: async () => {} });
+  expect(view.queryByRole("textbox", { name: "Post reference" })).toBeNull();
+  expect(view.queryByRole("button", { name: "Refresh history" })).toBeNull();
+  await fireEvent.click(view.getByRole("button", { name: "Read reply source" }));
+  await waitFor(() => expect(view.getByRole("region", { name: "Referenced post" })).toBeTruthy());
+  expect(view.getByText("Original reply source", { selector: ".rich-markdown p" })).toBeTruthy();
+  expect(load).toHaveBeenCalledWith(expect.objectContaining({ event_ref: source.event_ref }));
+  expect(view.container.querySelectorAll(".ticket-history .ticket-conversation-post")).toHaveLength(1);
 });

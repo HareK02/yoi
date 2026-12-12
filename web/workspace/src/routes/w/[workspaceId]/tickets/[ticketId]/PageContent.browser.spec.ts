@@ -56,6 +56,7 @@ async function unknownComment() {
     }),
   );
   const view = render(PageContent, { data: first });
+  await fireEvent.click(view.container.querySelector("header details.ticket-post-actions > summary")!);
   await fireEvent.click(view.getByRole("button", { name: "Reply" }));
   const input = view.getByRole("textbox", { name: "Comment" }) as HTMLTextAreaElement;
   await fireEvent.input(input, { target: { value: "Unknown comment draft @Pro", selectionStart: 26, selectionEnd: 26 } });
@@ -154,6 +155,7 @@ test("same-Ticket route refresh preserves composer and post drafts; a different 
   await fireEvent.input(view.getByRole("textbox", { name: "Comment" }), {
     target: { value: "Composer draft" },
   });
+  await fireEvent.click(view.container.querySelector("header details.ticket-post-actions > summary")!);
   await fireEvent.click(view.getByRole("button", { name: "Edit post" }));
   await waitFor(() =>
     expect(view.getByRole("textbox", { name: "Post body" })).toBeTruthy()
@@ -186,7 +188,7 @@ test("same-Ticket route refresh preserves composer and post drafts; a different 
   expect(view.queryByRole("textbox", { name: "Post body" })).toBeNull();
 });
 
-test("history refresh connects latest Subject handling while preserving comment and title drafts", async () => {
+test("route delivery connects latest Subject handling while preserving comment and title drafts", async () => {
   const { ticket } = conversationFixture();
   const first = {
     ...data(ticket.id, "Conversation context"),
@@ -200,11 +202,7 @@ test("history refresh connects latest Subject handling while preserving comment 
   };
   vi.stubGlobal(
     "fetch",
-    vi.fn(async (path: string) =>
-      path.endsWith("/show")
-        ? Response.json(latest)
-        : new Response(null, { status: 403 })
-    ),
+    vi.fn(async () => new Response(null, { status: 403 })),
   );
   const view = render(PageContent, { data: first });
   await fireEvent.input(view.getByRole("textbox", { name: "Comment" }), {
@@ -214,7 +212,7 @@ test("history refresh connects latest Subject handling while preserving comment 
   await fireEvent.input(view.getByRole("textbox", { name: "Title" }), {
     target: { value: "Local title draft" },
   });
-  await fireEvent.click(view.getByRole("button", { name: "Refresh history" }));
+  await view.rerender({ data: { ...first, ticket: { data: latest, error: null } } });
   await waitFor(() =>
     expect(view.getByText("Self-reported handling: waiting")).toBeTruthy()
   );

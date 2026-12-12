@@ -54,6 +54,7 @@ pub(crate) mod subjektiv_worker_initialization;
 mod ticket_conversation;
 #[path = "ticket_conversation_delivery.rs"]
 mod ticket_conversation_delivery;
+mod ticket_post_edit;
 mod ticket_related_workers;
 mod ticket_user_mentions;
 mod worker_lifecycle_notifications;
@@ -13753,7 +13754,7 @@ impl server_api::ServerApi for ServerApiContractService {
         let Json(mut response) = get_ticket(State(self.workspace_api()?.clone()), AxumPath(id))
             .await
             .map_err(ApiError::into_repository_api_error)?;
-        project_ticket_parent_eligibility(
+        project_ticket_viewer_eligibility(
             self.workspace_api()?,
             &self.workspace_api()?.config.workspace_id,
             &context,
@@ -14751,7 +14752,7 @@ impl server_api::ServerApi for ServerApiContractService {
         )
         .await
         .map_err(ApiError::into_repository_api_error)?;
-        project_ticket_parent_eligibility(
+        project_ticket_viewer_eligibility(
             self.workspace_api()?,
             &workspace_id,
             &context,
@@ -14780,7 +14781,7 @@ impl server_api::ServerApi for ServerApiContractService {
         )
         .await
         .map_err(ApiError::into_repository_api_error)?;
-        project_ticket_parent_eligibility(
+        project_ticket_viewer_eligibility(
             self.workspace_api()?,
             &workspace_id,
             &context,
@@ -14793,13 +14794,20 @@ impl server_api::ServerApi for ServerApiContractService {
 
     async fn ticket_post_get(
         &self,
+        context: server_api::ServerRequestContext,
         workspace_id: String,
         id: String,
         event_ref: String,
     ) -> std::result::Result<server_api::TicketEventDetail, server_api::RepositoryApiError> {
-        scoped_get_ticket_post(self.workspace_api()?.clone(), workspace_id, id, event_ref)
-            .await
-            .map_err(ApiError::into_repository_api_error)
+        scoped_get_ticket_post(
+            self.workspace_api()?.clone(),
+            context,
+            workspace_id,
+            id,
+            event_ref,
+        )
+        .await
+        .map_err(ApiError::into_repository_api_error)
     }
 
     async fn ticket_post_edit(
@@ -14820,7 +14828,7 @@ impl server_api::ServerApi for ServerApiContractService {
         )
         .await
         .map_err(ApiError::into_repository_api_error)?;
-        project_ticket_parent_eligibility(
+        project_ticket_viewer_eligibility(
             self.workspace_api()?,
             &workspace_id,
             &context,
@@ -14848,7 +14856,7 @@ impl server_api::ServerApi for ServerApiContractService {
         )
         .await
         .map_err(ApiError::into_repository_api_error)?;
-        project_ticket_parent_eligibility(
+        project_ticket_viewer_eligibility(
             self.workspace_api()?,
             &workspace_id,
             &context,
@@ -15351,7 +15359,7 @@ impl server_api::ServerApi for ServerApiContractService {
         )
         .await
         .map_err(ApiError::into_repository_api_error)?;
-        project_ticket_parent_eligibility(
+        project_ticket_viewer_eligibility(
             self.workspace_api()?,
             &workspace_id,
             &context,
@@ -15385,7 +15393,7 @@ impl server_api::ServerApi for ServerApiContractService {
         )
         .await
         .map_err(ApiError::into_repository_api_error)?;
-        project_ticket_parent_eligibility(
+        project_ticket_viewer_eligibility(
             self.workspace_api()?,
             &workspace_id,
             &context,
@@ -15414,7 +15422,7 @@ impl server_api::ServerApi for ServerApiContractService {
         )
         .await
         .map_err(ApiError::into_repository_api_error)?;
-        project_ticket_parent_eligibility(
+        project_ticket_viewer_eligibility(
             self.workspace_api()?,
             &workspace_id,
             &context,
@@ -19842,6 +19850,7 @@ fn authenticated_ticket_post_author(
 
 async fn scoped_get_ticket_post(
     api: WorkspaceApi,
+    context: server_api::ServerRequestContext,
     workspace_id: String,
     id: String,
     event_ref: String,
@@ -19869,6 +19878,17 @@ async fn scoped_get_ticket_post(
             let mut detail = crate::authority::ticket_event_detail(sequence, post);
             detail.body = Some(post.body.as_str().to_string());
             detail.body_truncated = false;
+            let headers =
+                contract_request_headers(&context).map_err(|error| Error::Config(error.message))?;
+            let source = authenticated_ticket_worker_source(&headers, &context)?;
+            let editor = ticket_post_edit::Editor::authenticated(
+                &api,
+                Some(&context),
+                source.as_ref(),
+                &ticket.meta.id,
+            )
+            .ok();
+            ticket_post_edit::project(editor.as_ref(), std::iter::once(&mut detail));
             ticket_conversation::project_post(&api, &mut detail);
             crate::authority::project_ticket_post_worker_keys(
                 api.store.as_ref(),
@@ -19910,6 +19930,9 @@ async fn scoped_edit_ticket_post(
                 .iter()
                 .find(|post| post.event_ref == event_ref)
                 .ok_or_else(|| Error::Ticket(ticket::TicketError::NotFound(event_ref.clone())))?;
+            let source = authenticated_ticket_worker_source(&headers, &context)?;
+            ticket_post_edit::Editor::authenticated(&api, Some(&context), source.as_ref(), &id)?
+                .authorize(post)?;
             if crate::authority::ticket_post_body_digest(post.body.as_str())
                 != request.expected_body_digest
             {
@@ -20347,6 +20370,25 @@ fn execute_ticket_rest_operation_on_host(
         let source_context =
             worker_ticket_source_context(api, workspace_id, source, before.as_ref());
         event_attributes.extend(source_context.attributes(operation_kind));
+    }
+    if let TicketBackendOperation::EditPost { edit, .. } = &mut operation {
+        let observed = before
+            .as_ref()
+            .ok_or_else(|| Error::Ticket(ticket::TicketError::NotFound(edit.event_ref.clone())))?;
+        let post = observed
+            .events
+            .iter()
+            .find(|post| post.event_ref == edit.event_ref)
+            .ok_or_else(|| Error::Ticket(ticket::TicketError::NotFound(edit.event_ref.clone())))?;
+        // All transports converge here. Never accept a model/client-supplied editor,
+        // and resolve a Subject only from its authenticated current body.
+        edit.author = ticket_post_edit::Editor::authenticated(
+            api,
+            context,
+            source.as_ref(),
+            &observed.meta.id,
+        )?
+        .authorize(post)?;
     }
     if !event_attributes.is_empty() {
         backend = backend.with_event_attributes(event_attributes);
@@ -22755,7 +22797,7 @@ async fn scoped_ticket_doctor(
 
 type WorkerMutationSource = RuntimeWorkerRef;
 
-async fn project_ticket_parent_eligibility(
+async fn project_ticket_viewer_eligibility(
     api: &WorkspaceApi,
     workspace_id: &str,
     context: &server_api::ServerRequestContext,
@@ -22763,15 +22805,40 @@ async fn project_ticket_parent_eligibility(
 ) -> ApiResult<()> {
     let headers =
         contract_request_headers(context).map_err(|error| Error::Config(error.message))?;
-    if let Some(source) = authenticated_ticket_worker_source(&headers, context)? {
+    let source = authenticated_ticket_worker_source(&headers, context)?;
+    if let Some(source) = source.as_ref() {
         let executor = api.host_executors.host()?;
         let api = api.clone();
         let workspace_id = workspace_id.to_owned();
+        let source = source.clone();
         let link = detail.parent_link.clone();
         executor
             .run(move || authorize_ticket_parent_metadata(&api, &workspace_id, &source, &link))
             .await?;
     }
+    let editor = {
+        let api = api.clone();
+        let context = context.clone();
+        let ticket_id = detail.id.clone();
+        api.host_executors
+            .host()?
+            .run(move || {
+                Ok::<_, ApiError>(
+                    ticket_post_edit::Editor::authenticated(
+                        &api,
+                        Some(&context),
+                        source.as_ref(),
+                        &ticket_id,
+                    )
+                    .ok(),
+                )
+            })
+            .await?
+    };
+    ticket_post_edit::project(
+        editor.as_ref(),
+        std::iter::once(&mut detail.initial_post).chain(detail.events.iter_mut()),
+    );
     detail.action_eligibility.can_set_parent = match context.actor.as_ref() {
         Some(actor) if context.runtime_source.is_none() && context.worker_source.is_none() => {
             require_workspace_member(api, workspace_id, actor)
@@ -64208,7 +64275,7 @@ mod tests {
         input.author = Some("creator".into());
         let reference = backend.create(input).unwrap();
         let mut comment = NewTicketEvent::new(TicketEventKind::Comment, "Discussion");
-        comment.author = Some("commenter".into());
+        comment.author = Some(format!("worker:{}/{}", source.runtime_id, source.worker_id));
         backend
             .add_event(reference.id.clone().into(), comment)
             .unwrap();
@@ -64294,7 +64361,14 @@ mod tests {
         let reference = backend.create(input).unwrap();
         let full_body = "長い comment\n".repeat(4000);
         let mut comment = NewTicketEvent::new(TicketEventKind::Comment, full_body.clone());
-        comment.author = Some("commenter".into());
+        let context = server_request_context(
+            Some(test_browser_request_actor()),
+            None,
+            None,
+            None,
+            &HeaderMap::new(),
+        );
+        comment.author = Some(authenticated_ticket_post_author(&context, None).unwrap());
         backend
             .add_event(reference.id.clone().into(), comment)
             .unwrap();

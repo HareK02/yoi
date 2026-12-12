@@ -341,7 +341,10 @@ function ticket(key: string) {
       }),
     ];
     value.body = value.initial_post.body!;
-    for (const post of [value.initial_post, ...value.events]) post.body_digest = createHash("sha256").update(post.body ?? "").digest("hex");
+    for (const post of [value.initial_post, ...value.events]) {
+      post.body_digest = createHash("sha256").update(post.body ?? "").digest("hex");
+      post.editable = post.is_initial || post.author === "Rin";
+    }
     value.event_count = value.events.length;
     value.event_page = fixturePage(value.events.length);
   }
@@ -898,7 +901,7 @@ Deno.serve({ hostname: "127.0.0.1", port }, async (request) => {
         post.body = body.body;
         post.body_digest = createHash("sha256").update(body.body).digest("hex");
         post.edited_at = "2026-01-04T12:30:00Z";
-        post.edited_by = "Rin";
+        post.edited_by = post.author;
         if (post.is_initial) stored.body = post.body ?? "";
         return Response.json(projectedTicket(key, id));
       }

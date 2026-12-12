@@ -206,7 +206,11 @@ fn post_edits_distinguish_initial_and_discussion_and_preserve_prior_edit_actors(
                     event_ref: original.event_ref.clone(),
                     expected_body: original.body.clone(),
                     body: MarkdownText::new(format!("Private edited post {index}")),
-                    author: format!("post-editor-{index}"),
+                    author: if original.is_initial {
+                        format!("post-editor-{index}")
+                    } else {
+                        original.author.clone().unwrap()
+                    },
                 },
             )
             .unwrap();
@@ -223,10 +227,7 @@ fn post_edits_distinguish_initial_and_discussion_and_preserve_prior_edit_actors(
         );
         assert_eq!((fact.title, fact.body, fact.targets), (false, true, false));
         assert_eq!(fact.source.as_ref(), Some(&original.event_ref));
-        assert_eq!(
-            fact.actor.as_deref(),
-            Some(format!("post-editor-{index}").as_str())
-        );
+        assert_eq!(fact.actor, current.events[index].edited_by);
         assert_eq!(
             current.events[index].edited_at.as_deref(),
             Some(fact.at.as_str())

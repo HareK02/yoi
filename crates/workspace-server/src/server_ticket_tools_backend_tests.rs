@@ -259,7 +259,16 @@ impl TicketSurface {
             });
             fields.insert("observed".into(), observed);
         }
+        if name == "TicketEditPost" {
+            let fields = input.as_object_mut().unwrap();
+            let observed = serde_json::json!({
+                "event_ref": fields.remove("event_ref").unwrap(),
+                "expected_body": fields.remove("expected_body").unwrap(),
+            });
+            fields.insert("observed".into(), observed);
+        }
         let operation = match name {
+            "TicketEditPost" => "edit_post",
             "TicketAssignmentTrackingQuery" => "assignment_tracking_query",
             "TicketAssignmentAnswer" => "assignment_answer",
             "TicketImplementationResult" => "implementation_result",
@@ -298,6 +307,69 @@ fn ticket_client(
 }
 fn context(call: &str) -> ToolExecutionContext {
     ToolExecutionContext::new(call, "ticket-tools-batch", 0)
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn post_edit_tools_and_wip_enforce_authenticated_ownership_and_project_eligibility() {
+    for wip in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let (api, _, identity, source, ticket) = tracking_fixture(dir.path()).await;
+        extend_test_assignment_operations(
+            &api,
+            &ensure_test_assignment_subject(&api),
+            &["ticket.edit_post"],
+        );
+        let client = ticket_client(&api, identity, &source);
+        let surface = TicketSurface::with_access(
+            dir.path(),
+            client.clone(),
+            wip,
+            TicketFeatureAccess::workspace_authoring(),
+        )
+        .await;
+        let backend = browser_ticket_backend(&api).unwrap();
+        let author = format!("worker:{}/{}", source.runtime_id, source.worker_id);
+        let mut own =
+            ticket::NewTicketEvent::new(ticket::TicketEventKind::Comment, "Own Worker comment");
+        own.author = Some(author.clone());
+        backend.add_event(ticket.clone().into(), own).unwrap();
+        let mut other =
+            ticket::NewTicketEvent::new(ticket::TicketEventKind::Comment, "Other Worker comment");
+        other.author = Some("worker:other-runtime/other-worker".into());
+        backend.add_event(ticket.clone().into(), other).unwrap();
+        let before = backend.show(ticket.clone().into()).unwrap();
+        let own = &before.events[1];
+        let other = &before.events[2];
+        for (post, editable) in [(own, true), (other, false)] {
+            let shown = surface
+                .call(
+                    "ShowTicket",
+                    serde_json::json!({"id":ticket,"view":"post","event_ref":post.event_ref}),
+                    context("post-eligibility"),
+                )
+                .await
+                .unwrap();
+            assert_eq!(shown["post"]["editable"], editable);
+        }
+        let error = surface.call("TicketEditPost", serde_json::json!({"ticket":ticket,"event_ref":other.event_ref,"expected_body":other.body.as_str(),"body":"Unauthorized rewrite"}), context("other-edit")).await.unwrap_err();
+        assert!(error.to_string().contains("403"), "{error}");
+        assert_eq!(backend.show(ticket.clone().into()).unwrap(), before);
+        assert!(
+            client
+                .requests
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|(path, status, _)| path.ends_with("/posts") && *status == 403)
+        );
+        surface.call("TicketEditPost", serde_json::json!({"ticket":ticket,"event_ref":own.event_ref,"expected_body":own.body.as_str(),"body":"Authenticated own edit"}), context("own-edit")).await.unwrap();
+        let after = backend.show(ticket.clone().into()).unwrap();
+        assert_eq!(after.events[1].author, own.author);
+        assert_eq!(after.events[1].at, own.at);
+        assert_eq!(after.events[1].edited_by.as_deref(), Some(author.as_str()));
+        assert_eq!(after.events[1].body.as_str(), "Authenticated own edit");
+        assert_eq!(after.events[2], *other);
+    }
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -422,7 +494,7 @@ async fn ticket_public_roundtrip_observed_answer_replays_without_changing_waitin
                     event_ref: events[0].event_ref.clone(),
                     expected_body: events[0].body.clone(),
                     body: ticket::MarkdownText::new("Edited conversation, not another input"),
-                    author: "fixture-editor".into(),
+                    author: events[0].author.clone().unwrap(),
                 },
             )
             .unwrap();

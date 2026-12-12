@@ -110,7 +110,7 @@ pub enum TicketError {
     Locked { path: PathBuf },
     #[error("ticket conflict: {0}")]
     Conflict(String),
-    /// A Host preflight rejection with validated, typed denial evidence.
+    /// A definitive Host authorization or stored-post ownership rejection.
     #[error("ticket Host authorization denied: {0}")]
     AuthorizationDenied(String),
     /// Host preflight failed without definitive denial evidence. Never parse this prose as REST status.
@@ -1754,7 +1754,10 @@ impl TicketDoctorReport {
     }
 }
 
-/// A compare-and-swap edit of a real comment post. The host supplies authenticated author.
+/// A compare-and-swap edit of a real comment post. The Host supplies the authenticated
+/// stable author identity (User/Subject for conversation posts, otherwise the original
+/// legacy identity). Non-initial comments require ownership; initial requirements
+/// retain the Host's separate item-authoring authorization.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct TicketPostEdit {
     pub event_ref: String,
@@ -3157,6 +3160,13 @@ impl TicketBackend for SqliteTicketBackend {
                 .ok_or_else(|| TicketError::NotFound(edit.event_ref.clone()))?;
             if post.kind != TicketEventKind::Comment {
                 return Err(TicketError::Conflict("only comment posts can be edited".into()));
+            }
+            // Initial requirements have separate item-authoring authority. Discussion
+            // comments belong only to their authenticated stable author, even for no-op edits.
+            if !post.is_initial && post.author.as_deref() != Some(edit.author.as_str()) {
+                return Err(TicketError::AuthorizationDenied(
+                    "only the original author may edit a discussion comment".into(),
+                ));
             }
             if post.body != edit.expected_body {
                 return Err(TicketError::Conflict("stale Ticket post body".into()));

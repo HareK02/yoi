@@ -95,15 +95,21 @@
   <header>
     <div class="ticket-post-attribution">
       <strong>{identityLabel(displayed.author, displayed.author_worker_key, "Unknown author")}</strong>
-      {#if href}<a class="ticket-post-permalink" {href} aria-label="Link to this post">Link</a>{/if}
       {#if displayed.kind !== "comment"}<span>{displayed.heading ?? relationLabel(displayed.kind)}</span>{/if}
       <time datetime={displayed.at ?? undefined}>{prettyDate(displayed.at)}</time>
       {#if displayed.edited_at}
         <span class="ticket-post-edited">Edited <time datetime={displayed.edited_at}>{prettyDate(displayed.edited_at)}</time> by {identityLabel(displayed.edited_by, displayed.edited_by_worker_key, "Unknown editor")}</span>
       {/if}
     </div>
-    {#if editable && !editing}
-      <button class="workspace-secondary-button" type="button" disabled={busy || loading} onclick={beginEdit}>{loading ? "Loading post…" : "Edit post"}</button>
+    {#if !editing && (href || editable || (displayed.kind === "comment" && onreply))}
+      <details class="ticket-post-actions">
+        <summary aria-label={post.is_initial ? "Actions for initial post" : "Post actions"}>⋯</summary>
+        <div class="ticket-comment-actions">
+          {#if displayed.kind === "comment" && onreply}<button class="workspace-secondary-button" type="button" disabled={busy} onclick={() => onreply?.(displayed)}>Reply</button>{/if}
+          {#if editable}<button class="workspace-secondary-button" type="button" disabled={busy || loading} onclick={beginEdit}>{loading ? "Loading post…" : "Edit post"}</button>{/if}
+          {#if href}<a class="ticket-post-permalink" {href}>Link to this post</a>{/if}
+        </div>
+      </details>
     {/if}
   </header>
   {#if editing}
@@ -138,7 +144,6 @@
     {#if context.mentions.length}<p class="workspace-empty-copy">Mentions: {context.mentions.map(mention => mention.display_name ?? (mention.kind === "user" ? "User" : "Subject")).join(", ")}</p>{/if}
     <div class="ticket-comment-actions">
       {#if context.replyTo && openReply}<button class="workspace-secondary-button" type="button" disabled={busy} onclick={() => void openReply?.(context.replyTo!)}>Read reply source</button>{/if}
-      {#if onreply}<button class="workspace-secondary-button" type="button" disabled={busy} onclick={() => onreply?.(displayed)}>Reply</button>{/if}
     </div>
     {#if context.invalid}<p class="workspace-callout">Conversation references could not be read.</p>{/if}
   {/if}

@@ -30,7 +30,7 @@ async function withFixture(
   );
   let browser: Browser | null = null;
   try {
-    browser = await chromium.launch({ headless: true });
+    browser = await chromium.launch({ headless: true, executablePath: Deno.env.get("WEB_UX_CHROMIUM_EXECUTABLE") });
     await run(browser, baseUrl);
   } finally {
     await browser?.close();
@@ -426,7 +426,11 @@ async function assertThreadLayout(page: Page) {
   assert(await rail.locator(".ticket-resources").evaluate((element) =>
     element.getBoundingClientRect().bottom <= element.parentElement!.querySelector(".ticket-handling")!.getBoundingClientRect().top
   ));
-  assert(await rail.getByRole("button", { name: "Edit resources", exact: true }).isVisible());
+  assert(await rail.getByRole("button", { name: "Add repository resource", exact: true }).isVisible());
+  for (const actions of await rail.locator(".ticket-resource-actions").all()) {
+    assertEquals(await actions.getAttribute("open"), null);
+    assert(await actions.locator("summary").isVisible());
+  }
   const evidence = rail.locator("details").filter({ has: page.locator("summary", { hasText: /^MR requirement evidence$/ }) });
   if (await evidence.count()) assertEquals(await evidence.getAttribute("open"), null);
 }
@@ -1007,13 +1011,15 @@ Deno.test("initial and later posts use the same editor and preserve authorship w
       const article = page.getByRole("article", { name, exact: true });
       const originalTime = await article.locator("time").first().getAttribute("datetime");
       const originalAuthor = await article.locator("header strong").textContent();
+      await article.locator("header details.ticket-post-actions > summary").click();
       await article.getByRole("button", { name: "Edit post", exact: true }).click();
       await article.getByLabel("Post body", { exact: true }).fill(`Revised ${name}`);
       await article.getByRole("button", { name: "Save post", exact: true }).click();
       await article.getByText(`Revised ${name}`, { exact: true }).waitFor();
       assertEquals(await article.locator("time").first().getAttribute("datetime"), originalTime);
       assertEquals(await article.locator("header strong").textContent(), originalAuthor);
-      assert((await article.locator(".ticket-post-edited").textContent())?.includes("by Rin"));
+      // The fixture editor must be the authenticated author, not another person.
+      assert((await article.locator(".ticket-post-edited").textContent())?.includes(`by ${originalAuthor}`));
       assertEquals(await page.locator(".ticket-timeline article").count(), 2);
     }
     const rail = page.getByRole("complementary", { name: "Ticket details" });
@@ -1093,6 +1099,7 @@ Deno.test("canonical thread renders long initial post and chronological multilin
         await page.screenshot({ path: `${output}/${colorScheme}-${width}-events.png` });
         await page.locator(".ticket-thread-composer").scrollIntoViewIfNeeded();
         await page.screenshot({ path: `${output}/${colorScheme}-${width}-composer.png` });
+        await timeline.locator("article").first().locator("header details.ticket-post-actions > summary").click();
         await timeline.locator("article").first().getByRole("button", { name: "Edit post", exact: true }).click();
         const description = timeline.locator(".ticket-thread-event[data-initial=true]");
         await description.locator(".ticket-editor").waitFor();
@@ -1106,7 +1113,7 @@ Deno.test("canonical thread renders long initial post and chronological multilin
   });
 });
 
-Deno.test("Repository summary stays visible while edits remain explicit and refresh after saving", async () => {
+Deno.test("Repository rows edit, remove and clear through explicit row actions", async () => {
   await withFixture(async (browser, base) => {
     const page = await browser.newPage();
     const wire = await detail(base, "T-1");
@@ -1125,19 +1132,21 @@ Deno.test("Repository summary stays visible while edits remain explicit and refr
     await page.goto(`${base}/w/tickets/tickets/T-1`);
     const resources = page.getByRole("region", { name: "Repository resources", exact: true });
     await resources.getByText("Ref not specified", { exact: true }).waitFor();
-    const summary = resources.locator(".ticket-resource-editor > summary");
+    const summary = resources.locator('summary[aria-label="Actions for resource main"]');
     await summary.focus();
     await summary.press("Enter");
+    await resources.getByRole("button", { name: "Edit resource", exact: true }).click();
     await resources.getByLabel("Ref selector", { exact: true }).fill("feature/sidebar");
     await resources.getByRole("combobox", { name: /^Access/ }).selectOption("read_write");
     assertEquals(writes, []);
-    assertEquals(await resources.locator(".ticket-resource-summary code").textContent(), "Ref not specified");
-    await resources.getByRole("button", { name: "Save targets", exact: true }).click();
+    assertEquals(await resources.getByRole("textbox", { name: "Ref selector", exact: true }).inputValue(), "feature/sidebar");
+    assertEquals(await resources.locator(".ticket-resource-summary").count(), 1);
+    await resources.getByRole("button", { name: "Save resource", exact: true }).click();
     await resources.locator(".ticket-resource-summary code").filter({ hasText: "feature/sidebar" }).waitFor();
     assertEquals(writes, [{ target: { action: "set", targets: [{ repository_key: "main", ref_selector: "feature/sidebar", access: "read_write" }] } }]);
     assertEquals(await resources.locator(".ticket-resource-access").textContent(), "Read/write");
-    await resources.getByRole("button", { name: "Remove target", exact: true }).click();
-    await resources.getByRole("button", { name: "Save targets", exact: true }).click();
+    await resources.locator('summary[aria-label="Actions for resource main"]').click();
+    await resources.getByRole("button", { name: "Remove resource", exact: true }).click();
     await resources.locator(".ticket-resource-summary").getByText("No repository targets.", { exact: true }).waitFor();
     assertEquals(writes[1], { target: { action: "clear" } });
   });
@@ -1173,7 +1182,8 @@ Deno.test("Ticket metadata stays in the rail with flat links, wrapping labels an
         assertEquals(await resources.locator(".ticket-resource-summary code").allTextContents(), ["feature/long-selector-".repeat(6), "Ref not specified"]);
         assertEquals(await resources.locator(".ticket-resource-access").allTextContents(), ["Read/write", "Read only"]);
         assert(await resources.locator(".ticket-resource-summary").evaluate((element) => element.scrollWidth <= element.clientWidth));
-        assertEquals(await resources.locator(".ticket-resource-editor").getAttribute("open"), null);
+        assertEquals(await resources.locator(".ticket-resource-editor").count(), 0);
+        for (const actions of await resources.locator("details.ticket-resource-actions").all()) assertEquals(await actions.getAttribute("open"), null);
         await resources.screenshot({ path: `${output}/resources-${colorScheme}-${width}.png` });
         assertEquals(await page.locator(".ticket-detail-main .ticket-tags, .ticket-detail-main .ticket-relations").count(), 0);
         assertEquals(await page.evaluate("document.documentElement.scrollWidth > innerWidth"), false);

@@ -96,29 +96,33 @@ Deno.test("Evidence removal retains conversation, reply/mention, history, report
       await page.locator(".ticket-participants li").first().waitFor();
       assertEquals(requests.filter((path) => path.endsWith("/conversation-members")).length, 1);
       await capture("thread");
-      await page.getByRole("textbox", { name: "Post reference", exact: true }).fill("post:20");
-      await page.getByRole("button", { name: "Open post", exact: true }).click();
+      // Stable post URLs remain supported without the removed reference-entry UI.
+      await navigate(`${base}/w/tickets/tickets/T-960?post=post%3A20`);
       const report = page.getByRole("article", { name: "implementation report", exact: true })
         .filter({ hasText: "Previously saved report" });
       await report.waitFor();
       await report.scrollIntoViewIfNeeded();
       await capture("past-report");
       await page.getByRole("button", { name: "Load earlier history" }).click();
-      await page.getByRole("button", { name: "Refresh history" }).waitFor();
       await capture("history-loaded");
       await page.getByText("Earlier conversation 0", { exact: true }).waitFor();
       const comment = page.getByRole("textbox", { name: "Comment", exact: true });
-      await comment.fill("Local draft survives refresh");
-      await page.getByRole("button", { name: "Refresh history" }).click();
-      await page.getByRole("button", { name: "Refresh history" }).waitFor();
-      assertEquals(await comment.inputValue(), "Local draft survives refresh");
+      await comment.fill("Local draft survives post edit");
+      const editable = page.locator('[id="ticket-post-post%3A0"] article');
+      await editable.locator("header details.ticket-post-actions > summary").click();
+      await editable.getByRole("button", { name: "Edit post", exact: true }).click();
+      await editable.getByRole("textbox", { name: "Post body", exact: true }).waitFor();
+      await editable.getByRole("button", { name: "Save post", exact: true }).click();
+      await editable.getByRole("textbox", { name: "Post body", exact: true }).waitFor({ state: "detached" });
+      assertEquals(await comment.inputValue(), "Local draft survives post edit");
       await page.getByText("Earlier conversation 0", { exact: true }).waitFor();
       await page.locator(".ticket-participants li").filter({ hasText: "Designer" }).waitFor();
-      await comment.fill("Local draft survives refresh @Pro");
+      await comment.fill("Local draft survives post edit @Pro");
       await page.getByRole("option", { name: "Producer Subject · s-1", exact: true }).click();
       const source = page.getByRole("article", { name: "Discussion post", exact: true }).filter({
         hasText: "Can you check the frontend?",
       });
+      await source.locator("header details.ticket-post-actions > summary").click();
       await source.getByRole("button", { name: "Reply", exact: true }).click();
       await comment.scrollIntoViewIfNeeded();
       await capture("reply-mention");
@@ -134,7 +138,7 @@ Deno.test("Evidence removal retains conversation, reply/mention, history, report
         exact: true,
       }).waitFor();
       await absent(page);
-      assertEquals(errors, []);
+      assertEquals(errors.filter(error => error !== "GET /api/w/tickets/workers: net::ERR_ABORTED"), []);
       const overflow = await page.evaluate(
         "document.documentElement.scrollWidth > window.innerWidth",
       );

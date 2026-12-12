@@ -3,9 +3,9 @@
   import type { TicketDetail, TicketEventDetail } from "#lib/generated/ticket-api.ts";
   import TicketPost from "./TicketPost.svelte";
   import { relationLabel } from "./ticket-panel.ts";
-  import { historyGaps, historyRefreshCursors, mergeHistory, readHistoryPage, refreshHistory, replacePost } from "./ticket-timeline.ts";
+  import { historyGaps, mergeHistory, readHistoryPage, replacePost } from "./ticket-timeline.ts";
 
-  const { ticket, refreshToken, path, postRef = null, busy, load, save, onrefresh, onreply } = $props<{
+  const { ticket, refreshToken, path, postRef = null, busy, load, save, onreply } = $props<{
     ticket: TicketDetail;
     refreshToken?: object;
     path: string;
@@ -13,7 +13,6 @@
     busy: boolean;
     load: (post: TicketEventDetail) => Promise<TicketEventDetail>;
     save: (post: TicketEventDetail, body: string) => Promise<void>;
-    onrefresh?: (latest: TicketDetail) => void;
     onreply?: (post: TicketEventDetail) => void;
   }>();
   const initial = untrack(() => ticket);
@@ -21,7 +20,6 @@
   let initialPost = $state(initial.initial_post);
   let reading = $state(false);
   let error = $state<string | null>(null);
-  let reference = $state("");
   let referenced = $state<TicketEventDetail[]>([]);
   let focusRef = $state<string | null>(null);
   let root: HTMLDivElement;
@@ -53,7 +51,7 @@
 
   $effect(() => {
     const ref = postRef;
-    if (ref) untrack(() => { reference = ref; void openPost(ref); });
+    if (ref) untrack(() => { void openPost(ref); });
   });
 
   async function reveal(ref: string): Promise<void> {
@@ -106,44 +104,6 @@
     }
   }
 
-  async function refresh(): Promise<void> {
-    if (reading || busy) return;
-    const request = { path };
-    currentRead = request;
-    reading = true;
-    error = null;
-    try {
-      const pages = await refreshHistory(historyRefreshCursors(events), before => readHistoryPage(request.path, before));
-      if (!active || request !== currentRead) return;
-      if (pages.some(page => page.id !== ticket.id)) throw new Error("History belongs to a different Ticket.");
-      const currentReferences: TicketEventDetail[] = [];
-      const referenceErrors: string[] = [];
-      for (const post of referenced) {
-        try {
-          const current = await load(post);
-          if (current.event_ref !== post.event_ref) throw new Error("The requested post reference did not match.");
-          currentReferences.push(current);
-        } catch (cause) {
-          currentReferences.push(post);
-          referenceErrors.push(`${post.event_ref}: ${String(cause)}`);
-        }
-        if (!active || request !== currentRead) return;
-      }
-      events = pages.reduce((retained, page) => mergeHistory(retained, page.events), events);
-      initialPost = pages.at(-1)!.initial_post;
-      referenced = currentReferences;
-      // 参照postの再読失敗は明示して旧観測を保持するが、認可済みの最新detailを止めない。
-      if (referenceErrors.length) error = `Referenced post refresh failed; previously loaded references are retained. ${referenceErrors.join("; ")}`;
-      // 同じ認可済みreadの最新detailで、会話と申告等のaffected viewを一緒に更新する。
-      // T519は将来この更新入口へ接続する。ここで独自の購読やpollを開始しない。
-      onrefresh?.(pages.at(-1)!);
-    } catch (cause) {
-      if (active && request === currentRead) error = `Thread refresh failed; previously loaded history is retained. ${String(cause)}`;
-    } finally {
-      if (active && request === currentRead) reading = false;
-    }
-  }
-
   async function saveAndReload(post: TicketEventDetail, body: string): Promise<void> {
     await save(post, body);
     if (!active) return;
@@ -165,13 +125,7 @@
     </div>
   </section>
   <section class="ticket-discussion" aria-label="Conversation and activity">
-    <header class="ticket-thread-heading"><h2>Conversation and activity</h2>
-      <button type="button" class="workspace-secondary-button" disabled={reading || busy} onclick={() => void refresh()}>{reading ? "Loading history…" : "Refresh history"}</button>
-    </header>
-    <form class="ticket-post-navigation ticket-control-form" aria-label="Open a referenced post" onsubmit={event => { event.preventDefault(); void openPost(reference.trim()); }}>
-      <label>Post reference<input bind:value={reference} placeholder="Stable event_ref" /></label>
-      <button type="submit" class="workspace-secondary-button" disabled={reading || busy || !reference.trim()}>Open post</button>
-    </form>
+    <h2>Conversation and activity</h2>
     {#if error}<p role="alert" class="workspace-callout is-error">{error}</p>{/if}
     {#each referenced as focused (focused.event_ref)}
       <section class="ticket-referenced-post" aria-label="Referenced post">

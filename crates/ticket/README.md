@@ -21,8 +21,11 @@ unknown legacy authors remain unknown.
 `TicketBackend::edit_post_with_snapshots` edits a comment by its persisted identity
 and exact expected body, returning the before/after Ticket snapshots atomically for
 host audit and initial-post rescope handling. The host must supply the authenticated
-editor, rather than trusting an author from Web input. Original post author and time
-are retained; `edited_at` and `edited_by` record the edit. System events/judgments
+editor, rather than trusting an author from Web input. Discussion edits require the
+original stable author in the write transaction, including no-ops. User/Subject
+conversation identities are distinct from Worker provenance; initial requirements
+retain separate Host authoring permissions. Original post author and time are retained;
+`edited_at` and `edited_by` record the edit. System events/judgments
 are not editable posts. `edit_item_with_snapshots` still supports title/target and
 initial-body authoring, without generating a discussion message.
 

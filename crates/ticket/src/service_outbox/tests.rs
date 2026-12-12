@@ -128,7 +128,7 @@ fn create_append_edits_and_case_emit_actual_digest_and_exact_domain_identity() {
                 event_ref: post.event_ref.clone(),
                 expected_body: post.body.clone(),
                 body: "Edited private comment".into(),
-                author: "Private editor".into(),
+                author: post.author.clone().unwrap(),
             },
         )
         .unwrap();

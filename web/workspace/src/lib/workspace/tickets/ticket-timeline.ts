@@ -81,31 +81,3 @@ export async function readHistoryPage(
   }
   return response.data;
 }
-
-export function historyRefreshCursors(events: TicketEventDetail[]): number[] {
-  const cursors: number[] = [];
-  // 取得済みの連続区間ごとに再読取りする。大きな未取得gapを暗黙に全取得しない。
-  let end = 0;
-  for (let index = events.length - 1; index >= 0; index--) {
-    const sequence = events[index].sequence;
-    if (
-      end === 0 || sequence < end - 100 ||
-      (index + 1 < events.length && sequence + 1 !== events[index + 1].sequence)
-    ) {
-      end = sequence + 1;
-      cursors.push(end);
-    }
-  }
-  return cursors.reverse();
-}
-
-// 各取得済み境界と最新を再読取りする。部分失敗では呼出元の取得済み表示を置き換えない。
-export async function refreshHistory(
-  boundaries: number[],
-  read: (before: number | null) => Promise<TicketDetail>,
-): Promise<TicketDetail[]> {
-  const pages = [];
-  for (const before of new Set(boundaries)) pages.push(await read(before));
-  pages.push(await read(null));
-  return pages;
-}

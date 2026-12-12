@@ -91,6 +91,7 @@ test("canonical initial post and discussion share markup and editing while all m
   }
   expect(within(rail).getByText("Created by")).toBeTruthy();
   expect(within(rail).getByText("Mika")).toBeTruthy();
+  await fireEvent.click(first.querySelector("summary")!);
   await fireEvent.click(within(first).getByRole("button", { name: "Edit post" }));
   await waitFor(() => expect(within(first).getByRole("textbox", { name: "Post body" })).toBeTruthy());
   expect(within(first).getByRole("textbox", { name: "Post body" })).toHaveProperty("value", ticket.initial_post.body);
@@ -120,7 +121,7 @@ test.each([true, false])("initial=%s edit uses the post identity and observed bo
   const post = isInitial ? ticket.initial_post : ticket.events[0];
   const requests: unknown[] = [];
   let saved = false;
-  const updated = { ...post, body: "Revised post", edited_by: "Rin", edited_at: "2026-10-13T12:00:00Z", body_digest: "e".repeat(64) };
+  const updated = { ...post, body: "Revised post", edited_by: post.author, edited_at: "2026-10-13T12:00:00Z", body_digest: "e".repeat(64) };
   installFetch((path, init) => {
     if (init?.method !== "PATCH") return Response.json(saved ? updated : post);
     requests.push({ path, method: init.method, body: JSON.parse(String(init.body)) });
@@ -129,6 +130,7 @@ test.each([true, false])("initial=%s edit uses the post identity and observed bo
   });
   const view = mount(ticket);
   const article = view.getByRole("article", { name: isInitial ? "Initial post" : "Discussion post" });
+  await fireEvent.click(article.querySelector("summary")!);
   await fireEvent.click(within(article).getByRole("button", { name: "Edit post" }));
   await waitFor(() => expect(within(article).getByRole("textbox", { name: "Post body" })).toBeTruthy());
   await fireEvent.input(within(article).getByRole("textbox", { name: "Post body" }), { target: { value: "Revised post" } });
@@ -137,7 +139,7 @@ test.each([true, false])("initial=%s edit uses the post identity and observed bo
   expect(requests).toEqual([{ path: `${detailPath}/posts/${post.event_ref}`, method: "PATCH", body: { body: "Revised post", expected_body_digest: post.body_digest } }]);
   expect(within(article).getByText(post.author!)).toBeTruthy();
   expect(article.querySelector("time")?.dateTime).toBe(post.at);
-  expect(article.querySelector(".ticket-post-edited")?.textContent).toContain("by Rin");
+  expect(article.querySelector(".ticket-post-edited")?.textContent).toContain(`by ${post.author}`);
   expect(view.container.querySelector(".ticket-timeline")?.textContent).not.toMatch(/Created|Item edit/);
 });
 
@@ -156,6 +158,7 @@ test("truncated initial post uses the full-read route and never saves preview te
   });
   const view = mount(ticket);
   const article = within(view.getByRole("article", { name: "Initial post" }));
+  await fireEvent.click(article.getByText("⋯"));
   await fireEvent.click(article.getByRole("button", { name: "Edit post" }));
   await waitFor(() => expect(article.getByRole("textbox", { name: "Post body" })).toHaveProperty("value", full.body));
   await fireEvent.click(article.getByRole("button", { name: "Save post" }));
@@ -173,6 +176,7 @@ test("HTTP conflict does not append an edit event, overwrite the displayed post,
   });
   const view = mount(ticket);
   const article = within(view.getByRole("article", { name: "Initial post" }));
+  await fireEvent.click(article.getByText("⋯"));
   await fireEvent.click(article.getByRole("button", { name: "Edit post" }));
   await waitFor(() => expect(article.getByRole("textbox", { name: "Post body" })).toBeTruthy());
   await fireEvent.input(article.getByRole("textbox", { name: "Post body" }), { target: { value: "Keep my changes" } });
