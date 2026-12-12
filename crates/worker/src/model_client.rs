@@ -169,6 +169,31 @@ fn build_transport<S: Scheme>(
     ))
 }
 
+// Transport policy follows the resolved endpoint, not a provider alias: inline
+// declarations and catalog refs must obey the same gateway contract.
+fn chat_transport_policy(config: &ModelConfig) -> TransportPolicy {
+    if config
+        .base_url
+        .as_deref()
+        .map(|url| url.trim_end_matches('/'))
+        == Some("https://opencode.ai/inference/go/openai")
+    {
+        TransportPolicy::opencode_go()
+    } else {
+        TransportPolicy::standard()
+    }
+}
+
+fn chat_uses_reasoning_content(config: &ModelConfig) -> bool {
+    matches!(
+        config
+            .base_url
+            .as_deref()
+            .map(|url| url.trim_end_matches('/')),
+        Some("https://opencode.ai/inference/go/openai" | "https://api.commandcode.ai/provider")
+    )
+}
+
 fn build_from_config(config: &ModelConfig) -> Result<Box<dyn LlmClient>, ProviderError> {
     let resolved = resolve_auth(config.scheme, &config.auth)?;
     match config.scheme {
@@ -179,10 +204,10 @@ fn build_from_config(config: &ModelConfig) -> Result<Box<dyn LlmClient>, Provide
             TransportPolicy::standard(),
         ),
         SchemeKind::OpenaiChat => build_transport(
-            OpenAIScheme::new(),
+            OpenAIScheme::new().with_reasoning_content(chat_uses_reasoning_content(config)),
             config,
             resolved,
-            TransportPolicy::standard(),
+            chat_transport_policy(config),
         ),
         SchemeKind::Gemini => build_transport(
             GeminiScheme::new(),
@@ -391,6 +416,36 @@ mod tests {
             "inline ollama config should build: {:?}",
             client.err()
         );
+    }
+
+    #[test]
+    fn subscription_chat_policies_follow_exact_resolved_endpoints() {
+        let mut config = anthropic_config();
+        for endpoint in [
+            "https://opencode.ai/inference/go/openai",
+            "https://opencode.ai/inference/go/openai/",
+        ] {
+            config.base_url = Some(endpoint.into());
+            assert_eq!(
+                chat_transport_policy(&config),
+                TransportPolicy::opencode_go()
+            );
+            assert!(chat_uses_reasoning_content(&config));
+        }
+        config.base_url = Some("https://api.commandcode.ai/provider".into());
+        assert_eq!(chat_transport_policy(&config), TransportPolicy::standard());
+        assert!(chat_uses_reasoning_content(&config));
+        for endpoint in [
+            None,
+            Some("https://opencode.ai/inference/openai/v1"),
+            Some("https://opencode.ai/inference/go/openai.evil"),
+            Some("https://api.openai.com/v1"),
+            Some("http://localhost:1234/v1"),
+        ] {
+            config.base_url = endpoint.map(str::to_string);
+            assert_eq!(chat_transport_policy(&config), TransportPolicy::standard());
+            assert!(!chat_uses_reasoning_content(&config));
+        }
     }
 
     #[test]
