@@ -381,21 +381,54 @@ fn validate_fence(
     let owner = JobHostOwner::try_from(expected)?;
     let host: JobHostOwner = serde_json::from_str(host)
         .map_err(|_| Error::InvalidInput("typed Host drain evidence required".into()))?;
-    let ended: WorkerExecutionTermination = serde_json::from_str(controller).map_err(|_| {
-        Error::InvalidInput("typed Controller termination evidence required".into())
+    #[derive(serde::Deserialize)]
+    #[serde(untagged)]
+    enum ExecutionEvidence {
+        NormalStopped {
+            normal_stopped: bool,
+            worker: RuntimeWorkerRef,
+            observation_token: String,
+            termination: Option<WorkerExecutionTermination>,
+        },
+        Controller(WorkerExecutionTermination),
+    }
+    let evidence: ExecutionEvidence = serde_json::from_str(controller).map_err(|_| {
+        Error::InvalidInput("typed normal-Stopped or Controller evidence required".into())
     })?;
-    if host != owner
-        || ended.scope != WorkerExecutionTerminationScope::Controller
-        || !ended.feature_failures.is_empty()
-        || ended.execution_id.is_nil()
-        || ended.shutdown_command_id.is_none()
-        || ended.worker_ref.worker_id.to_string() != owner.worker.worker_id
-        || !ended
-            .submissions
-            .iter()
-            .any(|submission| submission.submission_request_id == owner.runtime_run_id)
-    {
-        return Err(Error::InvalidInput("Controller/Feature/background and Host drain must confirm the exact owner independently".into()));
+    if host != owner {
+        return Err(Error::InvalidInput(
+            "Host drain must confirm the exact execution owner".into(),
+        ));
+    }
+    match evidence {
+        ExecutionEvidence::NormalStopped {
+            normal_stopped,
+            worker,
+            observation_token,
+            termination,
+        } => {
+            // The private Runtime action validates allocation/binding/token and
+            // holds its operation lock across fence and settlement. Historical
+            // termination is retained provenance, not an additional stop gate.
+            let _provenance = termination;
+            if !normal_stopped || worker != owner.worker || observation_token.trim().is_empty() {
+                return Err(Error::InvalidInput(
+                    "normal-Stopped evidence requires the exact Worker and lifecycle token".into(),
+                ));
+            }
+        }
+        ExecutionEvidence::Controller(ended) => {
+            // Historical Controller receipts independently fence this Worker;
+            // submissions diagnose provenance rather than execution termination.
+            if ended.scope != WorkerExecutionTerminationScope::Controller
+                || !ended.feature_failures.is_empty()
+                || ended.execution_id.is_nil()
+                || ended.shutdown_command_id.is_none()
+                || ended.worker_ref.worker_id.to_string() != owner.worker.worker_id
+            {
+                return Err(Error::InvalidInput("Controller/Feature/background and Host drain must confirm the exact owner independently".into()));
+            }
+        }
     }
     Ok(owner)
 }
@@ -505,6 +538,18 @@ pub(super) fn has_fence(
     validate_fence(expected, &controller, &host).map(|_| true)
 }
 
+/// Common settlement and serialization use execution evidence, not management
+/// cleanup progress. Historical Completed cleanup remains a durable checkpoint.
+pub(super) fn execution_finished(
+    conn: &Connection,
+    workspace: &str,
+    attempt: &BackendJobAttemptRecord,
+) -> Result<bool> {
+    Ok(attempt.state.terminal()
+        && (attempt.worker_cleanup_state == Some(BackendJobWorkerCleanupState::Completed)
+            || has_fence(conn, workspace, attempt)?))
+}
+
 pub(super) fn reconcile_domain_result(
     store: &SqliteWorkspaceStore,
     workspace: &str,
@@ -549,6 +594,16 @@ mod tests {
         SqliteWorkspaceStore,
         BackendJobReservation,
     ) {
+        fixture_with_serialization_key(None)
+    }
+
+    fn fixture_with_serialization_key(
+        key: Option<&str>,
+    ) -> (
+        tempfile::TempDir,
+        SqliteWorkspaceStore,
+        BackendJobReservation,
+    ) {
         let dir = tempfile::tempdir().unwrap();
         let store =
             SqliteWorkspaceStore::open_for_test(&dir.path().join("recovery.sqlite")).unwrap();
@@ -565,7 +620,7 @@ mod tests {
             instruction: "Use saved input".into(),
             profile: "builtin:backend-job".into(),
             grants: Default::default(),
-            serialization_key: None,
+            serialization_key: key.map(str::to_owned),
             source_worker: None,
             notification_target: None,
             limits: crate::backend_job::BackendJobLimits {
@@ -1516,8 +1571,7 @@ mod tests {
     }
 
     #[test]
-    fn finalizing_journal_with_available_input_is_rediscovered_without_claiming_recording_complete()
-    {
+    fn journal_input_retirement_is_independent_of_common_settlement() {
         let (_dir, store, reserved) = fixture();
         let owner = bind_fixture_owner(&store, &reserved);
         // Selection boundary only; SQL cleanup/result rows are not external
@@ -1567,11 +1621,14 @@ mod tests {
                 .has_backend_job_execution_fence("workspace", &selected[0])
                 .unwrap()
         );
-        assert!(
-            store
-                .finalize_backend_job("workspace", &request.job_id, NOW)
-                .is_err(),
-            "completed cleanup alone does not retire successful Journal input"
+        let settled = store
+            .finalize_backend_job("workspace", &request.job_id, NOW)
+            .unwrap();
+        assert_eq!(settled.state, BackendJobState::Completed);
+        assert_eq!(
+            settled.input_disposition,
+            crate::backend_job::JobInputDisposition::Available,
+            "settlement does not discard consumer-owned input"
         );
         store
             .reclaim_backend_job_input(
@@ -1586,8 +1643,8 @@ mod tests {
                 .list_backend_job_worker_cleanups("workspace", None, 100)
                 .unwrap()
                 .len(),
-            1,
-            "input erasure does not certify execution or finalization"
+            0,
+            "settled execution with completed management cleanup needs no common drain"
         );
         assert_eq!(
             store
@@ -1595,7 +1652,7 @@ mod tests {
                 .unwrap()
                 .state,
             BackendJobState::Completed,
-            "saved cleanup completion is not re-fenced after the remaining input responsibility ends"
+            "input retirement does not change the settled execution result"
         );
     }
 
@@ -1675,6 +1732,522 @@ mod tests {
         )
     }
 
+    fn failed_execution_owner(
+        store: &SqliteWorkspaceStore,
+        reserved: &BackendJobReservation,
+    ) -> BackendJobAttemptRecord {
+        let bound = bind_fixture_owner(store, reserved);
+        store.with_conn(|conn| {
+            conn.execute("UPDATE backend_job_attempts SET worker_id='019a4ea8-0000-7000-8000-000000000003' WHERE attempt_id=?1", params![bound.attempt_id])?;
+            Ok(())
+        }).unwrap();
+        store
+            .finish_backend_job_attempt(
+                "workspace",
+                "accepted",
+                &bound.attempt_id,
+                BackendJobAttemptState::Failed,
+                "deadline",
+                "saved timeout result",
+                NOW,
+            )
+            .unwrap()
+    }
+
+    #[test]
+    fn normal_stopped_without_termination_provenance_fences_and_settles_exact_owner() {
+        for provenance in ["missing", "null", "empty-submissions", "historical"] {
+            let (dir, store, reserved) = fixture();
+            let owner = failed_execution_owner(&store, &reserved);
+            let (legacy, host) = evidence(&owner);
+            let mut stopped = serde_json::json!({
+                "normal_stopped":true, "worker":owner.worker,
+                "observation_token":"current-lifecycle-token"
+            });
+            if provenance != "missing" {
+                stopped["termination"] = if provenance == "null" {
+                    serde_json::Value::Null
+                } else {
+                    let mut ended: serde_json::Value = serde_json::from_str(&legacy).unwrap();
+                    ended["submissions"] = serde_json::json!([]);
+                    if provenance == "historical" {
+                        ended["execution_id"] = "00000000-0000-0000-0000-000000000000".into();
+                        ended["shutdown_command_id"] = serde_json::Value::Null;
+                    }
+                    ended
+                };
+            }
+            let controller = stopped.to_string();
+            store
+                .record_backend_job_execution_fence("workspace", &owner, &controller, &host, NOW)
+                .unwrap();
+            assert!(
+                store
+                    .has_backend_job_execution_fence("workspace", &owner)
+                    .unwrap()
+            );
+            let settled = store
+                .finalize_backend_job("workspace", "accepted", NOW)
+                .unwrap();
+            assert_eq!(settled.state, BackendJobState::Failed);
+            let handling = store
+                .job_result_handling("workspace", "accepted", &owner.attempt_id)
+                .unwrap()
+                .unwrap();
+            assert_eq!(handling.state, "pending");
+            store
+                .finish_job_result_handling("workspace", "accepted", &owner.attempt_id, None, NOW)
+                .unwrap();
+            drop(store);
+            let store =
+                SqliteWorkspaceStore::open_for_test(&dir.path().join("recovery.sqlite")).unwrap();
+            assert!(
+                store
+                    .has_backend_job_execution_fence("workspace", &owner)
+                    .unwrap()
+            );
+            assert_eq!(
+                store
+                    .finalize_backend_job("workspace", "accepted", "2026-11-05T00:00:00Z")
+                    .unwrap(),
+                settled
+            );
+            assert_eq!(
+                store
+                    .job_result_handling("workspace", "accepted", &owner.attempt_id)
+                    .unwrap()
+                    .unwrap()
+                    .state,
+                "completed"
+            );
+            store.with_conn(|conn| {
+                let saved: String = conn.query_row("SELECT controller_json FROM backend_job_execution_fences WHERE job_id='accepted'", [], |row| row.get(0))?;
+                assert_eq!(saved, controller);
+                Ok(())
+            }).unwrap();
+        }
+    }
+
+    #[test]
+    fn normal_stopped_rejects_foreign_worker_empty_lifecycle_token_and_false_observation() {
+        let (_dir, store, reserved) = fixture();
+        let owner = failed_execution_owner(&store, &reserved);
+        let (_, host) = evidence(&owner);
+        let valid = serde_json::json!({"normal_stopped":true,"worker":owner.worker,"observation_token":"current-lifecycle-token","termination":null});
+        for field in ["runtime", "worker", "token", "false"] {
+            let mut wrong = valid.clone();
+            match field {
+                "runtime" => wrong["worker"]["runtime_id"] = "different-runtime".into(),
+                "worker" => {
+                    wrong["worker"]["worker_id"] = "019a4ea8-0000-7000-8000-000000000004".into()
+                }
+                "token" => wrong["observation_token"] = "".into(),
+                "false" => wrong["normal_stopped"] = false.into(),
+                _ => unreachable!(),
+            }
+            assert!(
+                store
+                    .record_backend_job_execution_fence(
+                        "workspace",
+                        &owner,
+                        &wrong.to_string(),
+                        &host,
+                        NOW
+                    )
+                    .is_err()
+            );
+            assert!(
+                !store
+                    .has_backend_job_execution_fence("workspace", &owner)
+                    .unwrap()
+            );
+            assert!(
+                store
+                    .finalize_backend_job("workspace", "accepted", NOW)
+                    .is_err()
+            );
+            assert!(
+                store
+                    .job_result_handling("workspace", "accepted", &owner.attempt_id)
+                    .unwrap()
+                    .is_none()
+            );
+        }
+    }
+
+    #[test]
+    fn missing_submission_provenance_settles_failed_execution_before_failed_management_cleanup() {
+        for empty in [true, false] {
+            let (dir, store, reserved) = fixture_with_serialization_key(Some("same-resource"));
+            let failed = failed_execution_owner(&store, &reserved);
+            let mut next_request = reserved.job.request.clone();
+            next_request.job_id = "next-request".into();
+            assert!(
+                store
+                    .finalize_backend_job("workspace", "accepted", NOW)
+                    .is_err()
+            );
+            assert!(
+                store
+                    .reserve_backend_job("workspace", &next_request, NOW)
+                    .unwrap()
+                    .resource_reused
+            );
+            assert!(
+                store
+                    .reserve_backend_job_retry("workspace", "accepted", NOW)
+                    .is_err()
+            );
+
+            let (controller, host) = evidence(&failed);
+            let mut termination: serde_json::Value = serde_json::from_str(&controller).unwrap();
+            if empty {
+                termination["submissions"] = serde_json::json!([]);
+            } else {
+                termination["submissions"][0]["submission_request_id"] = "unrelated-run".into();
+            }
+            let controller = termination.to_string();
+            store
+                .record_backend_job_execution_fence("workspace", &failed, &controller, &host, NOW)
+                .unwrap();
+            let settled = store
+                .finalize_backend_job("workspace", "accepted", NOW)
+                .unwrap();
+            assert_eq!(settled.state, BackendJobState::Failed);
+            assert_eq!(settled.failure_detail, failed.failure_detail);
+            assert_eq!(
+                settled.input_disposition,
+                crate::backend_job::JobInputDisposition::Available
+            );
+            assert_eq!(
+                store
+                    .get_backend_job_attempt("workspace", "accepted", &failed.attempt_id)
+                    .unwrap()
+                    .unwrap(),
+                failed
+            );
+
+            // The same management owner continues after the Job result is final.
+            let history = store
+                .list_backend_job_attempts("workspace", "accepted")
+                .unwrap();
+            let (executing, claimed) = store
+                .claim_backend_job_worker_cleanup_owned("workspace", &history, &failed, NOW)
+                .unwrap();
+            assert!(claimed);
+            let history = store
+                .list_backend_job_attempts("workspace", "accepted")
+                .unwrap();
+            let removal_failed = store
+                .finish_backend_job_worker_cleanup_owned(
+                    "workspace",
+                    &history,
+                    &executing,
+                    BackendJobWorkerCleanupState::Failed,
+                    Some("management_remove_failed"),
+                    Some("retry the same removal operation"),
+                    NOW,
+                )
+                .unwrap();
+            assert_eq!(removal_failed.failure_detail, failed.failure_detail);
+            drop(store);
+
+            let store =
+                SqliteWorkspaceStore::open_for_test(&dir.path().join("recovery.sqlite")).unwrap();
+            assert_eq!(
+                store
+                    .finalize_backend_job("workspace", "accepted", "2026-11-05T00:00:00Z")
+                    .unwrap(),
+                settled
+            );
+            store
+                .record_backend_job_execution_fence(
+                    "workspace",
+                    &removal_failed,
+                    &controller,
+                    &host,
+                    NOW,
+                )
+                .unwrap();
+            store.with_conn(|conn| {
+                let saved: String = conn.query_row("SELECT controller_json FROM backend_job_execution_fences WHERE job_id='accepted'", [], |row| row.get(0))?;
+                assert_eq!(saved, controller, "provenance evidence must remain intact");
+                Ok(())
+            }).unwrap();
+            assert_eq!(
+                store
+                    .list_backend_job_worker_cleanups("workspace", None, 100)
+                    .unwrap(),
+                vec![removal_failed.clone()]
+            );
+            let next = store
+                .reserve_backend_job("workspace", &next_request, NOW)
+                .unwrap();
+            assert!(!next.resource_reused && !next.replayed);
+            assert_eq!(next.job.request.job_id, next_request.job_id);
+            assert!(
+                store
+                    .reserve_backend_job("workspace", &next_request, NOW)
+                    .unwrap()
+                    .replayed
+            );
+            assert!(
+                store
+                    .reserve_backend_job("workspace", &reserved.job.request, NOW)
+                    .unwrap()
+                    .replayed
+            );
+            // Completion of the old removal neither changes nor claims the new Job.
+            let history = store
+                .list_backend_job_attempts("workspace", "accepted")
+                .unwrap();
+            let (executing, claimed) = store
+                .claim_backend_job_worker_cleanup_owned("workspace", &history, &removal_failed, NOW)
+                .unwrap();
+            assert!(claimed);
+            let history = store
+                .list_backend_job_attempts("workspace", "accepted")
+                .unwrap();
+            store
+                .finish_backend_job_worker_cleanup_owned(
+                    "workspace",
+                    &history,
+                    &executing,
+                    BackendJobWorkerCleanupState::Completed,
+                    None,
+                    None,
+                    NOW,
+                )
+                .unwrap();
+            assert_eq!(
+                store
+                    .get_backend_job("workspace", "next-request")
+                    .unwrap()
+                    .unwrap(),
+                next.job
+            );
+            assert_eq!(
+                store
+                    .finalize_backend_job("workspace", "accepted", NOW)
+                    .unwrap(),
+                settled
+            );
+        }
+    }
+
+    #[test]
+    fn retry_preserves_old_management_owner_and_requires_fresh_history_for_its_callback() {
+        let (dir, store, reserved) = fixture_with_serialization_key(Some("same-resource"));
+        let failed = failed_execution_owner(&store, &reserved);
+        let history = store
+            .list_backend_job_attempts("workspace", "accepted")
+            .unwrap();
+        let (executing, claimed) = store
+            .claim_backend_job_worker_cleanup_owned("workspace", &history, &failed, NOW)
+            .unwrap();
+        assert!(claimed);
+        let (controller, host) = evidence(&executing);
+        store
+            .record_backend_job_execution_fence("workspace", &executing, &controller, &host, NOW)
+            .unwrap();
+        store
+            .finalize_backend_job("workspace", "accepted", NOW)
+            .unwrap();
+        let stale_history = store
+            .list_backend_job_attempts("workspace", "accepted")
+            .unwrap();
+        store
+            .finish_job_result_handling("workspace", "accepted", &executing.attempt_id, None, NOW)
+            .unwrap();
+        let receipt = store
+            .job_result_handling("workspace", "accepted", &executing.attempt_id)
+            .unwrap()
+            .unwrap();
+        let retry = store
+            .reserve_backend_job_retry("workspace", "accepted", NOW)
+            .unwrap();
+        // Receiver capture is keyed to the terminal attempt, not current_attempt.
+        store
+            .with_conn(|conn| {
+                backend_job_result_handling::capture(
+                    conn,
+                    "workspace",
+                    "accepted",
+                    &executing.attempt_id,
+                    "2026-11-05T00:00:00Z",
+                )
+            })
+            .unwrap();
+        assert_eq!(
+            store
+                .job_result_handling("workspace", "accepted", &executing.attempt_id)
+                .unwrap()
+                .unwrap(),
+            receipt
+        );
+        assert!(
+            store
+                .job_result_handling("workspace", "accepted", &retry.attempt.attempt_id)
+                .unwrap()
+                .is_none()
+        );
+        assert_eq!(retry.attempt.attempt, 2);
+        assert!(
+            !store
+                .has_backend_job_execution_fence("workspace", &retry.attempt)
+                .unwrap()
+        );
+        assert_eq!(
+            store
+                .list_backend_job_worker_cleanups("workspace", None, 100)
+                .unwrap(),
+            vec![executing.clone()]
+        );
+        drop(store);
+        let store =
+            SqliteWorkspaceStore::open_for_test(&dir.path().join("recovery.sqlite")).unwrap();
+        assert!(
+            store
+                .finish_backend_job_worker_cleanup_owned(
+                    "workspace",
+                    &stale_history,
+                    &executing,
+                    BackendJobWorkerCleanupState::Completed,
+                    None,
+                    None,
+                    NOW
+                )
+                .is_err()
+        );
+        let history = store
+            .list_backend_job_attempts("workspace", "accepted")
+            .unwrap();
+        let mut wrong = executing.clone();
+        wrong.runtime_run_id = Some("different-run".into());
+        assert!(
+            store
+                .finish_backend_job_worker_cleanup_owned(
+                    "workspace",
+                    &history,
+                    &wrong,
+                    BackendJobWorkerCleanupState::Completed,
+                    None,
+                    None,
+                    NOW
+                )
+                .is_err()
+        );
+        store
+            .finish_backend_job_worker_cleanup_owned(
+                "workspace",
+                &history,
+                &executing,
+                BackendJobWorkerCleanupState::Completed,
+                None,
+                None,
+                NOW,
+            )
+            .unwrap();
+        assert_eq!(
+            store
+                .get_backend_job_attempt("workspace", "accepted", &retry.attempt.attempt_id)
+                .unwrap()
+                .unwrap(),
+            retry.attempt
+        );
+        assert_eq!(
+            store
+                .get_backend_job("workspace", "accepted")
+                .unwrap()
+                .unwrap(),
+            retry.job
+        );
+        assert_eq!(
+            store
+                .find_active_backend_job_for_resource("workspace", "same-resource")
+                .unwrap()
+                .unwrap()
+                .current_attempt,
+            2
+        );
+        assert!(
+            store
+                .finalize_backend_job("workspace", "accepted", NOW)
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn completed_result_can_retire_input_with_execution_fenced_and_management_pending() {
+        let (_dir, store, reserved) = fixture();
+        let bound = bind_fixture_owner(&store, &reserved);
+        store.with_conn(|conn| {
+            conn.execute("UPDATE backend_job_attempts SET worker_id='019a4ea8-0000-7000-8000-000000000003' WHERE attempt_id=?1", params![bound.attempt_id])?;
+            Ok(())
+        }).unwrap();
+        let owner = store
+            .get_backend_job_attempt("workspace", "accepted", &bound.attempt_id)
+            .unwrap()
+            .unwrap();
+        let completed = store
+            .reconcile_backend_job_domain_result(
+                "workspace",
+                &owner,
+                &BackendJobResultSubmission {
+                    job_id: owner.job_id.clone(),
+                    attempt_id: owner.attempt_id.clone(),
+                    input_digest: owner.input_digest.clone(),
+                    result: serde_json::json!({"saved":true}),
+                },
+                NOW,
+            )
+            .unwrap();
+        assert!(
+            store
+                .reclaim_backend_job_input(
+                    "workspace",
+                    "accepted",
+                    &reserved.job.input_digest,
+                    crate::backend_job::JobInputRetirementReason::Completed
+                )
+                .is_err()
+        );
+        let (controller, host) = evidence(&completed);
+        store
+            .record_backend_job_execution_fence("workspace", &completed, &controller, &host, NOW)
+            .unwrap();
+        let settled = store
+            .finalize_backend_job("workspace", "accepted", NOW)
+            .unwrap();
+        assert_eq!(settled.state, BackendJobState::Completed);
+        let retired = store
+            .reclaim_backend_job_input(
+                "workspace",
+                "accepted",
+                &reserved.job.input_digest,
+                crate::backend_job::JobInputRetirementReason::Completed,
+            )
+            .unwrap();
+        assert_eq!(
+            retired.input_disposition,
+            crate::backend_job::JobInputDisposition::Reclaimed
+        );
+        assert_eq!(retired.result, settled.result);
+        assert_eq!(
+            store
+                .get_backend_job_attempt("workspace", "accepted", &completed.attempt_id)
+                .unwrap()
+                .unwrap(),
+            completed
+        );
+        assert_eq!(
+            store
+                .list_backend_job_worker_cleanups("workspace", None, 100)
+                .unwrap(),
+            vec![completed]
+        );
+    }
+
     #[test]
     fn fence_requires_typed_independent_exact_owner_evidence_and_survives_only_its_binding() {
         let (dir, store, reserved) = fixture();
@@ -1700,26 +2273,15 @@ mod tests {
                 .record_backend_job_execution_fence("workspace", &owner, &controller, &wrong, NOW)
                 .is_err()
         );
-        let mut wrong_run: serde_json::Value = serde_json::from_str(&controller).unwrap();
-        wrong_run["submissions"][0]["submission_request_id"] = "successor-run".into();
+        let mut wrong_worker: serde_json::Value = serde_json::from_str(&controller).unwrap();
+        wrong_worker["worker_ref"]["worker_id"] = "019a4ea8-0000-7000-8000-000000000004".into();
+        wrong_worker["submissions"] = serde_json::json!([]);
         assert!(
             store
                 .record_backend_job_execution_fence(
                     "workspace",
                     &owner,
-                    &wrong_run.to_string(),
-                    &host,
-                    NOW
-                )
-                .is_err()
-        );
-        wrong_run["submissions"] = serde_json::json!([]);
-        assert!(
-            store
-                .record_backend_job_execution_fence(
-                    "workspace",
-                    &owner,
-                    &wrong_run.to_string(),
+                    &wrong_worker.to_string(),
                     &host,
                     NOW
                 )

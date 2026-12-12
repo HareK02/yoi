@@ -57,6 +57,7 @@
 
 {#snippet editor()}
   <form class="ticket-control-form ticket-resource-editor" aria-label={original ? `Edit resource ${original.repository_key}` : "Add repository resource"} onsubmit={submit}>
+    <h3 class="ticket-resource-editor-title">{original ? `Edit resource: ${original.repository_key}` : "Add repository resource"}</h3>
     <label>Repository
       <select bind:value={draft.repository_key} disabled={busy || pending} required>
         <option value="">Choose repository</option>
@@ -69,8 +70,9 @@
         <option value="read_write">Read and write</option><option value="read_only">Read only</option>
       </select>
     </label>
-    <div class="ticket-comment-actions">
-      <button class="workspace-secondary-button" type="submit" disabled={busy || pending || !valid}>{pending ? "Saving…" : original ? "Save resource" : "Add resource"}</button>
+    {#if error && errorKey === editing}<p class="workspace-callout is-error" role="alert">{error}</p>{/if}
+    <div class="ticket-resource-editor-actions">
+      <button class="workspace-primary-button" type="submit" disabled={busy || pending || !valid}>{pending ? "Saving…" : original ? "Save resource" : "Add resource"}</button>
       <button class="workspace-secondary-button" type="button" disabled={busy || pending} onclick={cancel}>Cancel</button>
     </div>
   </form>
@@ -94,12 +96,12 @@
             </div>
           </details>
         {/if}
-        {#if error && errorKey === target.repository_key}<p class="workspace-callout is-error" role="alert">{error}</p>{/if}
+        {#if error && errorKey === target.repository_key && editing !== target.repository_key}<p class="workspace-callout is-error" role="alert">{error}</p>{/if}
       </li>
     {:else}
       {#if editing !== ""}<li class="workspace-empty-copy">No repository targets.</li>{/if}
     {/each}
-    {#if editing === ""}<li>{@render editor()}{#if error && errorKey === ""}<p class="workspace-callout is-error" role="alert">{error}</p>{/if}</li>{/if}
+    {#if editing === ""}<li>{@render editor()}</li>{/if}
   </ul>
   {#if catalogError}<p class="workspace-callout is-error">Repository catalog unavailable: {catalogError}</p>{/if}
 </section>

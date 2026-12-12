@@ -563,6 +563,71 @@ pub(super) fn validate_result(
     Ok(())
 }
 
+/// Journal owns generation authorization and original-input retirement after it
+/// receives a common immutable execution outcome. Errors stay on the receiver,
+/// never on the execution result or common resource key.
+pub(super) fn receive_execution_result(
+    api: &WorkspaceApi,
+    job: &BackendJobRecord,
+    attempt: &BackendJobAttemptRecord,
+) -> Result<()> {
+    let grant = job
+        .request
+        .grants
+        .subjektiv_journal
+        .as_ref()
+        .ok_or_else(|| Error::InvalidInput("Journal result grant missing".into()))?;
+    let gate = lifecycle_lock(api, &grant.subject_id)?;
+    {
+        let _guard = gate
+            .lock()
+            .map_err(|_| Error::Store("Journal lifecycle lock poisoned".into()))?;
+        let current = api
+            .store
+            .get_backend_job_attempt(api.workspace_id(), &attempt.job_id, &attempt.attempt_id)?
+            .ok_or_else(|| Error::Store("Journal result attempt missing".into()))?;
+        if !execution_released(api, &current)? {
+            return Err(Error::RepositoryConflict(
+                "Journal execution or Host effects remain unconfirmed".into(),
+            ));
+        }
+        close(api, &job.request, &current)?;
+        if current.state == BackendJobAttemptState::Completed
+            && job.current_attempt == current.attempt
+            && job.input_disposition == crate::backend_job::JobInputDisposition::Available
+        {
+            let reason = if backend_job_application::target_not_required(api, &job.request)? {
+                crate::backend_job::JobInputRetirementReason::ExplicitErasure
+            } else {
+                crate::backend_job::JobInputRetirementReason::Completed
+            };
+            api.store.reclaim_backend_job_input(
+                api.workspace_id(),
+                &attempt.job_id,
+                &job.input_digest,
+                reason,
+            )?;
+        }
+    }
+    // Retry belongs to this receiver (or the finite parent), not the common
+    // recovery owner's lifetime. Exact saved input and bounded attempts survive.
+    if job.current_attempt == attempt.attempt {
+        resume_partial_job(api, &attempt.job_id)?;
+    }
+    Ok(())
+}
+
+pub(super) fn execution_released(
+    api: &WorkspaceApi,
+    attempt: &BackendJobAttemptRecord,
+) -> Result<bool> {
+    Ok(attempt.state.terminal()
+        && (attempt.worker_cleanup_state == Some(BackendJobWorkerCleanupState::Completed)
+            || api
+                .store
+                .has_backend_job_execution_fence(api.workspace_id(), attempt)?))
+}
+
 pub(super) fn close(
     api: &WorkspaceApi,
     request: &BackendJobRequest,
@@ -2704,9 +2769,7 @@ pub(super) fn resume_partial_job(api: &WorkspaceApi, job_id: &str) -> Result<boo
                 "Journal continuation attempt identity mismatch".into(),
             ));
         }
-        if !attempt.state.terminal()
-            || attempt.worker_cleanup_state != Some(BackendJobWorkerCleanupState::Completed)
-        {
+        if !execution_released(api, attempt)? {
             return Ok(false);
         }
     }
@@ -2744,15 +2807,17 @@ pub(super) fn require_job_effects_ended(api: &WorkspaceApi, job: &BackendJobReco
     let attempts = api
         .store
         .list_backend_job_attempts(api.workspace_id(), &job.request.job_id)?;
-    if attempts.is_empty()
-        || attempts.iter().any(|attempt| {
-            !attempt.state.terminal()
-                || attempt.worker_cleanup_state != Some(BackendJobWorkerCleanupState::Completed)
-        })
-    {
+    if attempts.is_empty() {
         return Err(Error::RepositoryConflict(
-            "Journal Job cleanup is not complete".into(),
+            "Journal execution history missing".into(),
         ));
+    }
+    for attempt in &attempts {
+        if !execution_released(api, attempt)? {
+            return Err(Error::RepositoryConflict(
+                "Journal execution or Host effects are not complete".into(),
+            ));
+        }
     }
     Ok(())
 }

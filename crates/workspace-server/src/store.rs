@@ -150,6 +150,9 @@ mod backend_job_recovery_store;
 mod backend_job_reference_migration;
 #[path = "backend_job_result_application.rs"]
 mod backend_job_result_application;
+#[path = "backend_job_result_handling.rs"]
+mod backend_job_result_handling;
+pub use backend_job_result_handling::BackendJobResultHandling;
 
 #[path = "storage_formats.rs"]
 mod storage_formats;
@@ -182,7 +185,7 @@ mod passkey_addition_code;
 mod workspace_members;
 use protocol::feature_initialization::FeatureInitializations;
 pub(crate) use workspace_members::require_member;
-const LATEST_SCHEMA_VERSION: i64 = 154;
+const LATEST_SCHEMA_VERSION: i64 = 155;
 #[path = "store/branch_convergence.rs"]
 mod branch_convergence;
 #[path = "store/external_workdir_owner.rs"]
@@ -191,6 +194,8 @@ pub(crate) mod external_workdir_owner;
 pub(crate) mod external_workdir_retirement;
 #[path = "store/feature_worker_launch.rs"]
 mod feature_worker_launch;
+#[path = "store/job_repository_convergence.rs"]
+mod job_repository_convergence;
 #[path = "store/managed_workdirs.rs"]
 pub(crate) mod managed_workdirs;
 #[path = "store/memory_retirement.rs"]
@@ -450,8 +455,13 @@ const MIGRATIONS: &[Migration] = &[
     },
     Migration {
         version: 154,
-        name: repository_unregistration::MIGRATION_NAME,
-        apply: repository_unregistration::migrate,
+        name: backend_job_result_handling::CONVERGENCE_NAME,
+        apply: backend_job_result_handling::converge,
+    },
+    Migration {
+        version: 155,
+        name: job_repository_convergence::MIGRATION_NAME,
+        apply: job_repository_convergence::migrate,
     },
 ];
 
@@ -1963,8 +1973,8 @@ pub trait ControlPlaneStore: Send + Sync + WorkspaceDeletionStore {
         workspace_id: &str,
         journal_id: &str,
     ) -> Result<Option<(BackendJobRecord, BackendJobAttemptRecord)>>;
-    /// Pending Jobs and terminal Jobs with unfinished Worker cleanup
-    /// retain their resource. This is a query, not an independent lock ledger.
+    /// Pending/Finalizing Jobs and terminal Jobs with unfinished execution retain
+    /// their resource. Management removal is separate; this is not a lock ledger.
     fn find_active_backend_job_for_resource(
         &self,
         workspace_id: &str,
@@ -4220,8 +4230,6 @@ impl SqliteWorkspaceStore {
             || job.request.job_id != attempt.job_id
             || job.current_attempt != attempt.attempt
             || job.input_digest != attempt.input_digest
-            || job.state != BackendJobState::Pending
-            || attempt.state.terminal()
             || attempt.attempt_id
                 != crate::backend_job::attempt_id(&job.request.job_id, attempt.attempt)
         {
@@ -4229,9 +4237,20 @@ impl SqliteWorkspaceStore {
                 "allocation lookup requires the exact current Job intent".into(),
             ));
         }
-        job.load_executable_request()?;
+        if job.input_disposition == crate::backend_job::JobInputDisposition::Available {
+            job.load_executable_request()?;
+        }
         let key = crate::backend_job::allocation_key(&attempt.attempt_id);
         self.with_conn(|conn| {
+            let saved_job = read_backend_job(conn, workspace_id, &attempt.job_id)?
+                .ok_or_else(||Error::RepositoryConflict("Original Job identity missing".into()))?;
+            let saved_attempt = read_backend_job_attempt(conn, workspace_id, &attempt.job_id, &attempt.attempt_id)?
+                .ok_or_else(||Error::RepositoryConflict("Original attempt identity missing".into()))?;
+            if saved_job.intent_fingerprint != job.intent_fingerprint || saved_job.input_digest != job.input_digest
+                || saved_job.request.grants != job.request.grants || saved_attempt.worker != attempt.worker
+                || saved_attempt.runtime_run_id != attempt.runtime_run_id || saved_attempt.input_digest != attempt.input_digest {
+                return Err(Error::RepositoryConflict("Original Job allocation binding changed".into()));
+            }
             let saved = conn.query_row("SELECT worker_id,runtime_id,request_fingerprint,create_fingerprint,initialization_binding,state,singleton_key,singleton_generation,feature_initialization_json FROM worker_create_reservations WHERE workspace_id=?1 AND allocation_key=?2",params![workspace_id,key],|row|Ok((row.get::<_,String>(0)?,row.get::<_,String>(1)?,row.get::<_,Option<String>>(2)?,row.get::<_,String>(3)?,row.get::<_,Option<String>>(4)?,row.get::<_,String>(5)?,row.get::<_,Option<String>>(6)?,row.get::<_,Option<i64>>(7)?,row.get::<_,Option<String>>(8)?))).optional()?;
             let Some((worker_id,runtime,request_fingerprint,create_fingerprint,_binding,state,singleton,generation,saved_initialization))=saved else { return Ok(None); };
             if state == "removed" || singleton.is_some() || generation.is_some() {
@@ -8249,8 +8268,8 @@ impl ControlPlaneStore for SqliteWorkspaceStore {
                 let attempt = read_backend_job_attempt(&tx, workspace_id, job_id, &attempt_id(job_id, job.current_attempt))?
                     .ok_or_else(|| Error::Store("Backend Job current attempt missing".into()))?;
                 if !matches!(job.state, BackendJobState::Finalizing | BackendJobState::Completed) || attempt.state != BackendJobAttemptState::Completed
-                    || job.result.is_none() || backend_job_has_unfinished_cleanup(&tx, workspace_id, job_id)?
-                { return Err(Error::InvalidInput("input reclaim requires known completed result and completed Worker cleanup".into())); }
+                    || job.result.is_none() || backend_job_has_unfinished_execution(&tx, workspace_id, job_id)?
+                { return Err(Error::InvalidInput("input reclaim requires known completed result and finished execution".into())); }
             }
             if job.input_disposition != JobInputDisposition::Available
                 && reason != JobInputRetirementReason::ExplicitErasure
@@ -8287,9 +8306,9 @@ impl ControlPlaneStore for SqliteWorkspaceStore {
                         .to_string(),
                 ));
             }
-            if backend_job_has_unfinished_cleanup(&tx, workspace_id, job_id)? {
+            if backend_job_has_unfinished_execution(&tx, workspace_id, job_id)? {
                 return Err(Error::InvalidInput(
-                    "Backend Job retry requires completed Worker cleanup for every prior attempt".into(),
+                    "Backend Job retry requires finished execution for every prior attempt".into(),
                 ));
             }
             if let Some(key) = job.request.resource_key()
@@ -9040,7 +9059,7 @@ impl ControlPlaneStore for SqliteWorkspaceStore {
     ) -> Result<Vec<BackendJobAttemptRecord>> {
         self.with_conn(|conn| {
             let mut statement = conn.prepare(
-                "SELECT a.job_id, a.attempt_id FROM backend_job_attempts a JOIN backend_jobs j USING(workspace_id,job_id) WHERE a.workspace_id = ?1 AND (?3 IS NULL OR (a.job_id,a.attempt_id) > (?3,?4)) AND j.state='finalizing' AND a.state IN ('completed', 'failed') ORDER BY a.job_id, a.attempt_id LIMIT ?2",
+                "SELECT a.job_id, a.attempt_id FROM backend_job_attempts a JOIN backend_jobs j USING(workspace_id,job_id) WHERE a.workspace_id = ?1 AND (?3 IS NULL OR (a.job_id,a.attempt_id) > (?3,?4)) AND (j.state='finalizing' OR a.worker_cleanup_state IS NOT 'completed') AND a.state IN ('completed', 'failed') ORDER BY a.job_id, a.attempt_id LIMIT ?2",
             )?;
             // Immutable identities keep the boundary stable while admitted
             // owners change cleanup state/timestamps. Selection grants no claim.
@@ -13547,17 +13566,17 @@ fn backend_job_deadline(now: &str, timeout_seconds: u32) -> Result<String> {
     Ok((now + chrono::Duration::seconds(i64::from(timeout_seconds))).to_rfc3339())
 }
 
-fn backend_job_has_unfinished_cleanup(
+fn backend_job_has_unfinished_execution(
     conn: &Connection,
     workspace_id: &str,
     job_id: &str,
 ) -> Result<bool> {
-    Ok(conn.query_row(
-        "SELECT EXISTS(SELECT 1 FROM backend_job_attempts WHERE workspace_id = ?1 AND job_id = ?2
-         AND worker_cleanup_state IS NOT 'completed')",
-        params![workspace_id, job_id],
-        |row| row.get(0),
-    )?)
+    for attempt in backend_job_recovery_store::history(conn, workspace_id, job_id)? {
+        if !backend_job_recovery_store::execution_finished(conn, workspace_id, &attempt)? {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 fn read_active_backend_job_for_resource(
@@ -13565,21 +13584,30 @@ fn read_active_backend_job_for_resource(
     workspace_id: &str,
     resource_key: &str,
 ) -> Result<Option<BackendJobRecord>> {
-    // Resource ownership is computed from common Job/attempt authority. Unknown
-    // effects block even after Worker removal; cleanup is not outcome resolution.
-    let id = conn.query_row(
-        "SELECT job.job_id FROM backend_jobs job WHERE job.workspace_id = ?1 AND job.resource_key = ?2
-         AND (job.state IN ('pending','finalizing') OR EXISTS (
-             SELECT 1 FROM backend_job_attempts attempt WHERE attempt.workspace_id = job.workspace_id
-             AND attempt.job_id = job.job_id
-             AND attempt.worker_cleanup_state IS NOT 'completed'))
-         ORDER BY job.created_at, job.job_id LIMIT 1",
-        params![workspace_id, resource_key],
-        |row| row.get::<_, String>(0),
-    ).optional()?;
-    id.map(|id| read_backend_job(conn, workspace_id, &id))
-        .transpose()
-        .map(Option::flatten)
+    // A fence row's presence alone is insufficient: validate the retained exact
+    // binding through the same predicate as settlement/retry. Management removal
+    // may still be pending or failed after execution has ended.
+    let ids = conn
+        .prepare(
+            "SELECT job_id FROM backend_jobs WHERE workspace_id=?1 AND resource_key=?2
+         ORDER BY created_at, job_id",
+        )?
+        .query_map(params![workspace_id, resource_key], |row| {
+            row.get::<_, String>(0)
+        })?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    for id in ids {
+        let job = read_backend_job(conn, workspace_id, &id)?
+            .ok_or_else(|| Error::Store("Backend Job resource owner disappeared".into()))?;
+        if matches!(
+            job.state,
+            BackendJobState::Pending | BackendJobState::Finalizing
+        ) || backend_job_has_unfinished_execution(conn, workspace_id, &id)?
+        {
+            return Ok(Some(job));
+        }
+    }
+    Ok(None)
 }
 
 /// Purge authority comes from the immutable request and exact attempt/Worker/input
@@ -15500,7 +15528,10 @@ fn external_workdir_reconnect_deadline(now: &str) -> Result<String> {
 }
 
 fn create_latest_workspace_schema(conn: &Connection) -> Result<()> {
-    create_workspace_schema_for_ticket(conn, true)
+    create_workspace_schema_for_ticket(conn, true)?;
+    conn.execute_batch(backend_job_result_handling::SCHEMA)?;
+    backend_job_result_handling::install_notification_guard(conn)?;
+    Ok(())
 }
 
 fn create_workspace_schema_for_ticket(conn: &Connection, current_ticket: bool) -> Result<()> {
@@ -18499,6 +18530,8 @@ mod tests {
                 (151, ticket_worker_separation::MIGRATION_NAME),
                 (152, external_workdir_retirement::MIGRATION_NAME),
                 (153, ticket_comment_inputs::MIGRATION_NAME),
+                (154, backend_job_result_handling::CONVERGENCE_NAME),
+                (155, job_repository_convergence::MIGRATION_NAME),
             ]);
             names.sort_by_key(|(v, _)| *v);
             for (version, name) in names.into_iter().filter(|(v, _)| *v > baseline_version) {
@@ -18919,6 +18952,9 @@ mod tests {
         }
         if version >= 153 {
             ticket_comment_inputs::migrate(&conn).unwrap();
+        }
+        if version >= 154 {
+            backend_job_result_handling::converge(&conn).unwrap();
         }
         storage_formats::verify_history(&conn, version).unwrap();
     }
@@ -24052,7 +24088,7 @@ INSERT INTO worker_registry (
             .unwrap();
         if !store
             .with_conn(|conn| {
-                backend_job_has_unfinished_cleanup(conn, "resource-workspace", &cleaned.job_id)
+                backend_job_has_unfinished_execution(conn, "resource-workspace", &cleaned.job_id)
             })
             .unwrap()
         {
@@ -25145,7 +25181,7 @@ INSERT INTO worker_registry (
     }
 
     #[tokio::test]
-    async fn backend_job_all_older_attempt_cleanups_fence_retry_and_resource_release() {
+    async fn backend_job_unfinished_older_execution_fences_retry_and_resource_release() {
         let store = SqliteWorkspaceStore::in_memory_fixture().unwrap();
         seed_resource_job_workspace(&store).await;
         let mut request = resource_job_request("legacy-overlap", "subject-a", "candidate-1");
@@ -25236,17 +25272,17 @@ INSERT INTO worker_registry (
             .accept_backend_job_result("resource-workspace", &worker, &submission, RESOURCE_JOB_NOW)
             .unwrap();
         finish_resource_job_cleanup(&store, &third);
-        // A legacy incomplete older cleanup also fences a completed current Job.
+        // Failed management cleanup does not undo an exact older execution fence.
         store.with_conn(|conn| {
             conn.execute("UPDATE backend_job_attempts SET worker_cleanup_state = 'failed', worker_cleanup_completed_at = NULL WHERE workspace_id = 'resource-workspace' AND attempt_id = ?1", params![first.attempt.attempt_id])?;
             Ok(())
         }).unwrap();
         assert!(
-            store
+            !store
                 .reserve_backend_job("resource-workspace", &followup, RESOURCE_JOB_NOW)
                 .unwrap()
                 .resource_reused,
-            "completed Job and current cleanup must not release an older unremoved Worker"
+            "completed execution must not wait for older management removal"
         );
         finish_resource_job_cleanup(&store, &first);
         assert!(

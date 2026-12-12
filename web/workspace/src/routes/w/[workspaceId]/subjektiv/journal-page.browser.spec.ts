@@ -364,7 +364,7 @@ function sessionsWithJob(job: unknown, unreflected = true) {
 
 test("accepted result and completed attempt do not hide a finalizing Job or unreflected sources", () => {
   render(JournalPage, { data: sessionsWithJob(finalizingJob) } as never);
-  expect(screen.getByText("終了・資源解放処理中（未完了）")).not.toBeNull();
+  expect(screen.getByText("実行終了確認中（未完了）")).not.toBeNull();
   expect(screen.getByText("受理済み（Job完了とは別）")).not.toBeNull();
   expect(screen.getByText("適用済み")).not.toBeNull();
   expect(screen.getByText("記録待ち・未反映の原資料があります。")).not
@@ -378,7 +378,7 @@ test("accepted result and completed attempt do not hide a finalizing Job or unre
 test("failed Job and cleanup diagnoses remain visible without inferring removal of source or producer", () => {
   render(JournalPage, { data: sessionsWithJob(failedJob) } as never);
   expect(screen.getByText("Jobの失敗: 保存された失敗理由")).not.toBeNull();
-  expect(screen.getByText("終了処理の失敗: 保存された失敗理由")).not.toBeNull();
+  expect(screen.getByText("管理資源の削除処理の失敗: 保存された失敗理由")).not.toBeNull();
   expect(screen.getByText("timeout")).not.toBeNull();
   expect(screen.getByText("execution_unconfirmed")).not.toBeNull();
   expect(screen.getByText("利用可能")).not.toBeNull();
@@ -391,10 +391,10 @@ test("failed Job and cleanup diagnoses remain visible without inferring removal 
     .toBeNull();
 });
 
-test("not_required and Job resource completion are not Journal recording success", () => {
+test("not_required and Job execution completion are not Journal recording success", () => {
   render(JournalPage, { data: sessionsWithJob(notRequiredJob) } as never);
   expect(screen.getByText("不要（記録成功を意味しません）")).not.toBeNull();
-  expect(screen.getByText("終了・資源解放済み")).not.toBeNull();
+  expect(screen.getByText("実行完了")).not.toBeNull();
   expect(screen.getByText("回収済み")).not.toBeNull();
   expect(screen.getByText("記録待ち・未反映の原資料があります。")).not
     .toBeNull();

@@ -183,9 +183,15 @@ fn repository_unregister_terminal_operation_history_survives_but_stale_retry_can
 
 #[test]
 fn repository_unregister_migration_preserves_rows_and_rolls_back_on_failure() {
-    let (_dir, store, record) = fixture();
-    store.with_conn(|conn| {
-        conn.execute_batch("DROP TRIGGER repository_retired_identity; DROP TRIGGER workdir_create_repository_insert; DROP TRIGGER workdir_create_repository_retry; DROP TABLE repository_unregistration_receipts; UPDATE __yoi_schema_migrations SET version=153 WHERE version=154;")?;
+    let (dir, current_store, record) = fixture();
+    drop(current_store);
+    let path = dir.path().join("retained153.db");
+    super::super::tests::prepare_retained_schema(&path, 153);
+    let conn = Connection::open(&path).unwrap();
+    configure_sqlite(&conn).unwrap();
+    conn.execute_batch("INSERT INTO accounts(account_id,kind,handle,display_name,created_at,updated_at) VALUES('owner','user','owner','Owner','1','1'); INSERT INTO workspaces(workspace_id,owner_account_id,display_name,state,created_at,updated_at) VALUES('ws','owner','Workspace','active','1','1');").unwrap();
+    conn.execute("INSERT INTO repositories(workspace_id,repository_id,repository_key,kind,provider,uri,source_kind,source_uri,default_ref,source_fingerprint,observed_status,created_at,updated_at) VALUES('ws','registration-one','project','git','git',?1,?2,?1,'develop',?3,'unverified','1','1')", params![record.source.uri,record.source.kind.as_str(),record.source_fingerprint]).unwrap();
+    (|conn: &Connection| -> Result<()> {
         storage_formats::verify_history(conn, 153)?;
         // Force failure after the receipt table DDL, not in preflight validation.
         // This unrelated migration-table trigger collides with the new trigger name.
@@ -198,7 +204,8 @@ fn repository_unregister_migration_preserves_rows_and_rolls_back_on_failure() {
         migrate(conn)?;
         storage_formats::verify_history(conn,154)?;
         Ok(())
-    }).unwrap();
+    })(&conn).unwrap();
+    let store = SqliteWorkspaceStore::from_connection_for_test(conn).unwrap();
     assert_eq!(
         store.get_repository("ws", "registration-one").unwrap(),
         Some(record)
