@@ -427,9 +427,9 @@ async function assertThreadLayout(page: Page) {
     element.getBoundingClientRect().bottom <= element.parentElement!.querySelector(".ticket-handling")!.getBoundingClientRect().top
   ));
   assert(await rail.getByRole("button", { name: "Add repository resource", exact: true }).isVisible());
-  for (const actions of await rail.locator(".ticket-resource-actions").all()) {
-    assertEquals(await actions.getAttribute("open"), null);
-    assert(await actions.locator("summary").isVisible());
+  for (const actions of await rail.locator(".ticket-resource-row-actions").all()) {
+    assertEquals(await actions.getByRole("button").count(), 2);
+    for (const button of await actions.getByRole("button").all()) assert(await button.isVisible());
   }
   const evidence = rail.locator("details").filter({ has: page.locator("summary", { hasText: /^MR requirement evidence$/ }) });
   if (await evidence.count()) assertEquals(await evidence.getAttribute("open"), null);
@@ -1132,10 +1132,9 @@ Deno.test("Repository rows edit, remove and clear through explicit row actions",
     await page.goto(`${base}/w/tickets/tickets/T-1`);
     const resources = page.getByRole("region", { name: "Repository resources", exact: true });
     await resources.getByText("Ref not specified", { exact: true }).waitFor();
-    const summary = resources.locator('summary[aria-label="Actions for resource main"]');
-    await summary.focus();
-    await summary.press("Enter");
-    await resources.getByRole("button", { name: "Edit resource", exact: true }).click();
+    const edit = resources.getByRole("button", { name: "Edit resource main", exact: true });
+    await edit.focus();
+    await edit.press("Enter");
     await resources.getByLabel("Ref selector", { exact: true }).fill("feature/sidebar");
     await resources.getByRole("combobox", { name: /^Access/ }).selectOption("read_write");
     assertEquals(writes, []);
@@ -1145,8 +1144,7 @@ Deno.test("Repository rows edit, remove and clear through explicit row actions",
     await resources.locator(".ticket-resource-summary code").filter({ hasText: "feature/sidebar" }).waitFor();
     assertEquals(writes, [{ target: { action: "set", targets: [{ repository_key: "main", ref_selector: "feature/sidebar", access: "read_write" }] } }]);
     assertEquals(await resources.locator(".ticket-resource-access").textContent(), "Read/write");
-    await resources.locator('summary[aria-label="Actions for resource main"]').click();
-    await resources.getByRole("button", { name: "Remove resource", exact: true }).click();
+    await resources.getByRole("button", { name: "Remove resource main", exact: true }).click();
     await resources.locator(".ticket-resource-summary").getByText("No repository targets.", { exact: true }).waitFor();
     assertEquals(writes[1], { target: { action: "clear" } });
   });
@@ -1183,7 +1181,8 @@ Deno.test("Ticket metadata stays in the rail with flat links, wrapping labels an
         assertEquals(await resources.locator(".ticket-resource-access").allTextContents(), ["Read/write", "Read only"]);
         assert(await resources.locator(".ticket-resource-summary").evaluate((element) => element.scrollWidth <= element.clientWidth));
         assertEquals(await resources.locator(".ticket-resource-editor").count(), 0);
-        for (const actions of await resources.locator("details.ticket-resource-actions").all()) assertEquals(await actions.getAttribute("open"), null);
+        assertEquals(await resources.getByRole("button", { name: /^Edit resource / }).count(), 2);
+        assertEquals(await resources.getByRole("button", { name: /^Remove resource / }).count(), 2);
         await resources.screenshot({ path: `${output}/resources-${colorScheme}-${width}.png` });
         assertEquals(await page.locator(".ticket-detail-main .ticket-tags, .ticket-detail-main .ticket-relations").count(), 0);
         assertEquals(await page.evaluate("document.documentElement.scrollWidth > innerWidth"), false);
