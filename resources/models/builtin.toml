@@ -1,3 +1,22 @@
+# Subscription Chat Completions routes. IDs and context limits were checked
+# against each service's public models endpoint on 2026-12-12.
+# Only basic text and sequential function tools are advertised. Reasoning text
+# is preserved on the wire, but effort controls, vision and structured output
+# are not claimed by these entries.
+[[model]]
+id = "deepseek-v4-pro"
+provider = "opencode-go"
+context_window = 1000000
+max_context_window = 1000000
+capability = { tool_calling = "sequential", structured_output = "none", vision = false, prompt_caching = { kind = "auto" } }
+
+[[model]]
+id = "deepseek/deepseek-v4-flash"
+provider = "command-code"
+context_window = 1000000
+max_context_window = 1000000
+capability = { tool_calling = "sequential", structured_output = "none", vision = false, prompt_caching = { kind = "auto" } }
+
 # Anthropic direct
 [[model]]
 id = "claude-opus-4-8"
