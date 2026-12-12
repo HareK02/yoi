@@ -25,6 +25,7 @@ import type {
   WorkerStatus,
 } from "#lib/generated/protocol.ts";
 import { invocationInput } from "./composer-invocation.ts";
+import { configValueLabel } from "./worker-config.ts";
 import {
   attachAlertInFlightAnchor,
   deduplicateAlertLines,
@@ -2835,6 +2836,17 @@ function applySessionEntry(
           outputTokens: output,
         }, elapsed));
       }
+      break;
+    }
+    case "config_applied": {
+      const key = stringField(value, "key");
+      if (!key) break;
+      projection.lines.push(line(
+        eventId,
+        "status",
+        key === "core.model" ? "Model applied" : `Setting applied · ${key}`,
+        `${configValueLabel(value["previous"])} → ${configValueLabel(value["value"])}`,
+      ));
       break;
     }
     case "run_yielded":

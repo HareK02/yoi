@@ -1,3 +1,5 @@
+mod configuration;
+pub use configuration::{PreparedConfig, PreparedImmediateConfig, TypedConfigOwner};
 #[cfg(test)]
 #[path = "worker_submission_observation_tests.rs"]
 mod submission_observation_tests;
@@ -2615,7 +2617,7 @@ use crate::metadata_lifecycle::{
 pub struct SegmentState {
     location: ArcSwap<SegmentLocation>,
     entries_written: AtomicUsize,
-    append_lock: Mutex<()>,
+    pub(crate) append_lock: Mutex<()>,
     mutation_authority: Arc<crate::subject_release::MutationAuthority>,
     activation_failed: AtomicBool,
 }
@@ -2658,7 +2660,7 @@ impl SegmentState {
         self.entries_written.store(n, Ordering::Release);
     }
 
-    fn ensure_append_allowed(&self) -> Result<(), StoreError> {
+    pub(crate) fn ensure_append_allowed(&self) -> Result<(), StoreError> {
         if self.activation_failed.load(Ordering::Acquire) {
             return Err(StoreError::Io(std::io::Error::other(
                 "Segment activation is incomplete; restore the Worker before accepting more input",
@@ -2667,7 +2669,7 @@ impl SegmentState {
         Ok(())
     }
 
-    fn fail_closed_activation(&self) {
+    pub(crate) fn fail_closed_activation(&self) {
         self.activation_failed.store(true, Ordering::Release);
     }
 
@@ -2807,7 +2809,7 @@ where
         self.append_entry_locked(entry)
     }
 
-    fn append_entry_locked(&self, entry: LogEntry) -> Result<(), StoreError> {
+    pub(crate) fn append_entry_locked(&self, entry: LogEntry) -> Result<(), StoreError> {
         let _admission = self.state.mutation_authority.enter()?;
         self.state.ensure_append_allowed()?;
         let loc = self.state.location();
@@ -4829,6 +4831,11 @@ fn restore_snapshot_value(value: &impl serde::Serialize) -> Result<serde_json::V
 /// Holds a [`Engine`] directly and persists session state via
 /// `session-store` functions after each turn.
 pub struct Worker<C: LlmClient, St: Store> {
+    configuration: crate::configuration::SharedConfiguration,
+    config_owners: HashMap<String, configuration::Prepare<C, St>>,
+    configuration_publisher: Option<Arc<dyn Fn(protocol::Greeting) + Send + Sync>>,
+    following_memory_model:
+        Option<Arc<crate::feature::builtin::memory_lifecycle::SubjektivLifecycleModelService>>,
     manifest: WorkerManifest,
     /// Host-bound once before Feature installation; never inherited by child Workers.
     backend_job: std::sync::OnceLock<Option<crate::BackendJobExecutionBinding>>,
@@ -5300,6 +5307,10 @@ impl<C: LlmClient + 'static, St: Store> Worker<C, St> {
         let scope = SharedScope::new(scope);
         let workdir_sessions = workdir_sessions_from_authority(&filesystem_authority, &scope)?;
         let mut worker = Self {
+            configuration: crate::configuration::SharedConfiguration::default(),
+            config_owners: HashMap::new(),
+            configuration_publisher: None,
+            following_memory_model: None,
             backend_job: std::sync::OnceLock::new(),
             manifest,
             engine: Some(worker),
@@ -5914,6 +5925,9 @@ impl<C: LlmClient + 'static, St: Store> Worker<C, St> {
             self.compact_state = Some(feature.state());
             self.compaction_feature = Some(feature);
         }
+        if let Ok(service) = report.services.service::<crate::feature::builtin::memory_lifecycle::SubjektivLifecycleModelService>(&crate::feature::ServiceId::builtin(crate::feature::builtin::memory_lifecycle::SUBJEKTIV_LIFECYCLE_MODEL_SERVICE_ID)) {
+            self.following_memory_model = Some(service);
+        }
         self.feature_background_tasks = report.background_tasks.clone();
         if let Some(cleanup) = &self.startup_feature_cleanup {
             cleanup.retain(self.feature_background_tasks.clone());
@@ -6094,6 +6108,9 @@ impl<C: LlmClient + 'static, St: Store> Worker<C, St> {
             replacement.push(checkpoint);
         }
         replacement.push(self.protected_input_checkpoint());
+        if let Some(checkpoint) = self.configuration_checkpoint() {
+            replacement.push(checkpoint);
+        }
         self.store
             .create_segment(loc.session_id, loc.segment_id, &replacement)?;
         self.segment_state.set_entries_written(replacement.len());
@@ -6840,7 +6857,21 @@ impl<C: LlmClient + 'static, St: Store> Worker<C, St> {
     where
         St: Clone + 'static,
     {
+        self.prepare_for_run_at_boundary(false).await
+    }
+
+    async fn prepare_for_run_at_boundary(
+        &mut self,
+        apply_configuration: bool,
+    ) -> Result<(), WorkerError>
+    where
+        St: Clone + 'static,
+    {
+        self.segment_state.ensure_append_allowed()?;
         self.materialize_durable_session_head().await?;
+        if apply_configuration {
+            self.apply_pending_configuration()?;
+        }
         let writer = self.log_writer_handle();
         let activity = self.ai_activity_counter.clone();
         self.engine_mut()
@@ -6943,6 +6974,9 @@ impl<C: LlmClient + 'static, St: Store> Worker<C, St> {
             payload: pending.payload,
         });
         replacement.push(self.protected_input_checkpoint());
+        if let Some(checkpoint) = self.configuration_checkpoint() {
+            replacement.push(checkpoint);
+        }
         self.store
             .create_segment(loc.session_id, loc.segment_id, &replacement)?;
         segment_state.set_entries_written(replacement.len());
@@ -7172,7 +7206,7 @@ impl<C: LlmClient + 'static, St: Store> Worker<C, St> {
             state.begin_logical_run();
         }
 
-        self.prepare_for_run().await?;
+        self.prepare_for_run_at_boundary(true).await?;
 
         let rollback_snapshot = self.capture_empty_turn_rollback_snapshot();
 
@@ -7936,12 +7970,22 @@ impl<C: LlmClient + 'static, St: Store> Worker<C, St> {
         self.resume_from(RunResumeSource::Pause).await
     }
 
-    async fn resume_from(&mut self, source: RunResumeSource) -> Result<WorkerRunResult, WorkerError>
+    pub(crate) async fn resume_for_notification(&mut self) -> Result<WorkerRunResult, WorkerError>
     where
         St: Clone + 'static,
     {
         self.ensure_invocation_preparation_complete()?;
         self.prepare_for_run().await?;
+        self.resume_prepared(RunResumeSource::Notification).await
+    }
+
+    async fn resume_from(&mut self, source: RunResumeSource) -> Result<WorkerRunResult, WorkerError>
+    where
+        St: Clone + 'static,
+    {
+        self.ensure_invocation_preparation_complete()?;
+        self.prepare_for_run_at_boundary(source == RunResumeSource::Pause)
+            .await?;
         self.resume_prepared(source).await
     }
 
@@ -8173,6 +8217,9 @@ impl<C: LlmClient + 'static, St: Store> Worker<C, St> {
             initial_entries.push(checkpoint);
         }
         initial_entries.push(self.protected_input_checkpoint());
+        if let Some(checkpoint) = self.configuration_checkpoint() {
+            initial_entries.push(checkpoint);
+        }
         initial_entries.push(LogEntry::Extension {
             ts: segment_log::now_millis(),
             domain: SESSION_PENDING_ACTIVATIONS_EXTENSION_DOMAIN.to_owned(),
@@ -9148,6 +9195,9 @@ impl<C: LlmClient + 'static, St: Store> Worker<C, St> {
             initial_entries.push(checkpoint);
         }
         initial_entries.push(self.protected_input_checkpoint());
+        if let Some(checkpoint) = self.configuration_checkpoint() {
+            initial_entries.push(checkpoint);
+        }
         initial_entries.push(LogEntry::Extension {
             ts: segment_log::now_millis(),
             domain: SESSION_PENDING_ACTIVATIONS_EXTENSION_DOMAIN.to_owned(),
@@ -9504,6 +9554,10 @@ where
             workdir_sessions_from_authority(&common.filesystem_authority, &scope)?;
 
         let worker = Self {
+            configuration: crate::configuration::SharedConfiguration::default(),
+            config_owners: HashMap::new(),
+            configuration_publisher: None,
+            following_memory_model: None,
             backend_job: std::sync::OnceLock::new(),
             manifest,
             engine: Some(worker),
@@ -9569,10 +9623,21 @@ where
             log_writer: None,
             notification_committer: None,
         };
-        worker.finish_pending_construction()
+        worker.finish_pending_construction(Some(common.model_snapshot))
     }
 
-    fn finish_pending_construction(mut self) -> Result<Self, WorkerError> {
+    fn finish_pending_construction(
+        mut self,
+        model_snapshot: Option<manifest::ModelManifest>,
+    ) -> Result<Self, WorkerError> {
+        self.install_model_configuration()?;
+        if let Some(model_snapshot) = model_snapshot {
+            self.configuration.journal.lock().unwrap().recovery.insert(
+                "core.model".into(),
+                serde_json::to_value(&model_snapshot).unwrap(),
+            );
+            self.manifest.model = model_snapshot;
+        }
         self.apply_prune_from_manifest();
         self.write_worker_metadata_pending()
             .map_err(|error| self.construction_failure(error))?;
@@ -9613,6 +9678,10 @@ where
         let worker_metadata_writer = Some(worker_metadata_writer_for_store(&store));
         let worker_metadata_segment_cas = Some(worker_metadata_segment_cas_for_store(&store));
         let worker = Self {
+            configuration: crate::configuration::SharedConfiguration::default(),
+            config_owners: HashMap::new(),
+            configuration_publisher: None,
+            following_memory_model: None,
             backend_job: std::sync::OnceLock::new(),
             manifest,
             engine: Some(engine),
@@ -9681,7 +9750,7 @@ where
             notification_committer: None,
         };
 
-        worker.finish_pending_construction()
+        worker.finish_pending_construction(Some(common.model_snapshot))
     }
 
     /// Restore a Worker by resolving its name-keyed metadata to an active
@@ -10009,8 +10078,24 @@ where
         // sits on disk.
         let raw_entries = store.read_all(session_id, segment_id)?;
         let entries_snapshot = restore_snapshot_value(&raw_entries)?;
+        let configuration = crate::configuration::SharedConfiguration::restore(&raw_entries)
+            .map_err(WorkerError::InvalidState)?;
+        let mut manifest = manifest;
+        if let Some(pinned) = configuration
+            .journal
+            .lock()
+            .unwrap()
+            .recovery
+            .get("core.model")
+        {
+            manifest.model = serde_json::from_value(pinned.clone())
+                .map_err(|_| WorkerError::InvalidState("invalid saved effective model".into()))?;
+        }
         let manifest_snapshot = restore_snapshot_value(&manifest)?;
-        let state = session_store::collect_state(&raw_entries);
+        let mut state = session_store::collect_state(&raw_entries);
+        if let Some(index) = raw_entries.iter().rposition(|entry| matches!(entry, LogEntry::Extension { domain, payload, .. } if domain == crate::configuration::APPLIED_DOMAIN && payload.get("key").and_then(serde_json::Value::as_str) == Some("core.model"))) {
+            state.usage_history = session_store::collect_state(&raw_entries[index + 1..]).usage_history;
+        }
         if state.entries_count == 0 {
             return Err(WorkerError::SegmentEmpty { segment_id });
         }
@@ -10081,6 +10166,10 @@ where
             workdir_sessions_from_authority(&common.filesystem_authority, &scope)?;
 
         let mut worker = Self {
+            configuration: crate::configuration::SharedConfiguration::default(),
+            config_owners: HashMap::new(),
+            configuration_publisher: None,
+            following_memory_model: None,
             backend_job: std::sync::OnceLock::new(),
             manifest,
             engine: Some(worker),
@@ -10151,6 +10240,8 @@ where
             log_writer: None,
             notification_committer: None,
         };
+        worker.configuration = configuration;
+        worker.install_model_configuration()?;
         worker
             .session
             .restore_pending_activations(&state.extensions);
@@ -10875,6 +10966,7 @@ struct WorkerCommon {
     workspace_context: WorkerWorkspaceContext,
     scope: Scope,
     client: Box<dyn LlmClient>,
+    model_snapshot: manifest::ModelManifest,
     prompts: Arc<ArcSwap<PromptCatalog>>,
     system_prompt_template: Option<SystemPromptTemplate>,
     feature_instructions: Vec<FeatureInstructionDeclaration>,
@@ -11035,9 +11127,16 @@ fn prepare_worker_common_from_scope(
     }
     DelegationScope::from_config(&manifest.delegation_scope).map_err(WorkerError::Scope)?;
 
-    let client = match model_client {
-        Some(client) => client,
-        None => crate::model_client::build_client(&manifest.model)?,
+    let (client, model_snapshot) = match model_client {
+        Some(client) => (client, manifest.model.clone()),
+        None => {
+            let resolved = crate::model_client::resolve_execution_model(&manifest.model)
+                .map_err(crate::model_client::ProviderError::ManifestResolve)?;
+            (
+                crate::model_client::build_client_from_config(&resolved)?,
+                crate::model_client::resolved_model_snapshot(&resolved),
+            )
+        }
     };
     let prompts = Arc::new(ArcSwap::from(PromptCatalog::load(loader)?));
     let system_prompt_template = if parse_template {
@@ -11054,6 +11153,7 @@ fn prepare_worker_common_from_scope(
         workspace_context,
         scope,
         client,
+        model_snapshot,
         prompts,
         system_prompt_template,
         feature_instructions: Vec::new(),
@@ -11885,12 +11985,12 @@ status: 200,
     }
 
     #[derive(Clone)]
-    struct PauseResumeClient {
+    pub(super) struct PauseResumeClient {
         calls: Arc<std::sync::atomic::AtomicUsize>,
     }
 
     impl PauseResumeClient {
-        fn new() -> Self {
+        pub(super) fn new() -> Self {
             Self {
                 calls: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
             }
@@ -11958,7 +12058,7 @@ status: 200,
         }
     }
 
-    fn counting_pending_tool(
+    pub(super) fn counting_pending_tool(
         calls: Arc<std::sync::atomic::AtomicUsize>,
     ) -> agen::tool::ToolDefinition {
         Arc::new(move || {
@@ -11975,8 +12075,8 @@ status: 200,
     }
 
     #[derive(Clone)]
-    struct PauseOnceHook {
-        should_pause: Arc<std::sync::atomic::AtomicBool>,
+    pub(super) struct PauseOnceHook {
+        pub(super) should_pause: Arc<std::sync::atomic::AtomicBool>,
     }
 
     #[async_trait::async_trait]
@@ -14560,7 +14660,7 @@ status: 200,
                     std::fs::create_dir_all(pins_dir.join(".aggregate.lock")).unwrap();
                 }
                 let result = if stage == "pending_metadata" {
-                    worker.finish_pending_construction()
+                    worker.finish_pending_construction(None)
                 } else {
                     worker.finish_restored_construction().await
                 };

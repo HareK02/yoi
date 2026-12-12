@@ -25,6 +25,10 @@
         type WorkerConsoleInputRequest,
     } from "#lib/workspace/console/composer-command.ts";
     import { FileCompletions } from "#lib/workspace/console/file-completions.ts";
+    import {
+        WorkerConfigClient, WorkerModelSettings, configValueLabel,
+        type ModelSettingsSnapshot,
+    } from "#lib/workspace/console/worker-config.ts";
     import WorkerRunStatus from "#lib/workspace/console/WorkerRunStatus.svelte";
     import WorkerContextStatus from "#lib/workspace/console/WorkerContextStatus.svelte";
     import { resolveWorkerControlShortcut } from "#lib/workspace/console/worker-control-shortcuts.ts";
@@ -182,7 +186,8 @@
         syncAdmission();
     }
 
-    function retryAdmission() {
+    async function retryAdmission() {
+        if (!(await beforeModelRun())) return;
         const retry = admissions.retry(activeComposerTargetKey);
         if (!retry || protocolState !== "open") return;
         syncAdmission();
@@ -204,6 +209,26 @@
         stage: "session",
     });
     let protocolSubscription: WorkspaceMultiplexerSubscription | null = null;
+    const configClient = new WorkerConfigClient((method) => sendProtocolMethod(method));
+    const modelSettings = new WorkerModelSettings(configClient, (snapshot) => { modelConfig = snapshot; });
+    let modelConfig = $state.raw<ModelSettingsSnapshot>(modelSettings.snapshot());
+    let configRunWaiting = $state(false);
+    const modelChoices = $derived(modelConfig.descriptor?.choices.filter(choice => typeof choice.value === "string") ?? []);
+    const selectedModel = $derived(modelConfig.requested ?? modelConfig.current?.pending ?? modelConfig.current?.effective ?? "");
+
+    async function beforeModelRun(): Promise<boolean> {
+        if (configRunWaiting) return false;
+        configRunWaiting = true;
+        const targetKey = activeComposerTargetKey;
+        try {
+            const ready = await modelSettings.beforeRun();
+            if (targetKey !== activeComposerTargetKey || protocolState !== "open") return false;
+            if (!ready) reportComposerError("Model configuration is not confirmed. Refresh model settings or resolve the failure before sending or continuing.");
+            return ready;
+        } finally {
+            configRunWaiting = false;
+        }
+    }
     let pendingSubmissions = $state<PendingSubmissionsSnapshot>({
 
         notification_count: 0,
@@ -360,7 +385,7 @@
             delivery: "submit",
             workerState,
             protocolOpen: protocolState === "open",
-            sending: sending || rewindApplying,
+            sending: sending || rewindApplying || configRunWaiting,
             hasText: draftHasText,
             hasAttachments: draftHasAttachments,
         }),
@@ -370,7 +395,7 @@
             delivery: "queue",
             workerState,
             protocolOpen: protocolState === "open",
-            sending: sending || rewindApplying,
+            sending: sending || rewindApplying || configRunWaiting,
             hasText: draftHasText,
             hasAttachments: draftHasAttachments,
         }),
@@ -380,7 +405,7 @@
             delivery: "notify",
             workerState,
             protocolOpen: protocolState === "open",
-            sending: sending || rewindApplying,
+            sending: sending || rewindApplying || configRunWaiting,
             hasText: draftHasText,
             hasAttachments: draftHasAttachments,
         }),
@@ -790,6 +815,12 @@
         initialSnapshot?: { token: number; source: ConsoleDisplaySource },
     ) {
         handleProtocolCommandEvent(payload);
+        if (protocolState === "open" && (payload.event === "snapshot" || payload.event === "greeting" ||
+            (payload.event === "config_result" && payload.data.request_id === "" &&
+                payload.data.result.kind === "value" && payload.data.result.state.key === "core.model") ||
+            (payload.event === "session_entry_committed" && payload.data.entry.kind === "config_applied"))) {
+            void modelSettings.refresh();
+        }
         if (payload.event === "rewind_applied") {
             rewindApplying = false;
             rewindEntryId = null;
@@ -958,7 +989,8 @@
         cancellations = next;
     }
 
-    function sendWorkerControl(command: "pause" | "cancel" | "resume") {
+    async function sendWorkerControl(command: "pause" | "cancel" | "resume") {
+        if (command === "resume" && (!(await beforeModelRun()) || !workerPaused)) return;
         if (command === "cancel") {
             void startCancellation();
             return;
@@ -1443,7 +1475,7 @@
             delivery,
             workerState,
             protocolOpen: protocolState === "open",
-            sending: sending || rewindApplying,
+            sending: sending || rewindApplying || configRunWaiting,
             hasText: value.content.trim().length > 0,
             hasAttachments: attachments.length > 0 ||
                 value.segments.some((segment) => segment.kind === "uploaded_file"),
@@ -1466,6 +1498,14 @@
                 return;
             }
             request = { kind: "notify", content: request.content };
+        }
+        if (request.kind !== "register_peer") {
+            if (!(await beforeModelRun())) return;
+            // The Worker can change state while the config response is pending.
+            deliveryState.workerState = workerState;
+            deliveryState.protocolOpen = protocolState === "open";
+            deliveryState.sending = sending || rewindApplying;
+            if (isCommand ? !canSendComposerControl : !canDeliverComposerDraft(deliveryState)) return;
         }
         sending = true;
         try {
@@ -1676,6 +1716,7 @@
                             for (const lane of featureArgumentCompletions.values()) lane.reset();
                             featureArgumentCompletions.clear();
                             protocolState = "open";
+                            void modelSettings.refresh();
                         } else if (
                             frame.frame === "event" &&
                             frame.message.event === "event" &&
@@ -1716,6 +1757,7 @@
                     if (token !== reloadToken) return;
                     protocolState = status === "open" ? "connecting" : status;
                     if (status === "connecting" || status === "open") {
+                        modelSettings.disconnect();
                         showConsoleReconnecting(failure?.message);
                     }
                     if (status === "closed") {
@@ -1743,6 +1785,10 @@
     }
 
     function handleProtocolCommandEvent(event: ProtocolEvent) {
+        if (event.event === "config_result") {
+            configClient.receive(event);
+            return;
+        }
         const acknowledgement = admissions.acknowledge(activeComposerTargetKey, event);
         if (acknowledgement) {
             const { record, accepted, message } = acknowledgement;
@@ -1805,6 +1851,7 @@
     }
 
     function rejectPendingCompletion(error: Error, targetKey = activeComposerTargetKey) {
+        modelSettings.disconnect();
         admissionDisconnected(targetKey);
         rewindEntryId = null;
         rewindApplying = false;
@@ -1949,6 +1996,7 @@
         const target = consoleTarget;
         const targetWorker = data.worker;
         const targetWorkerError = data.workerError;
+        untrack(() => modelSettings.disconnect(true));
         rewindEntryId = null;
         rewindApplying = false;
         workerViewSelectionGeneration += 1;
@@ -2413,6 +2461,24 @@
                     </button>
                 </div>
                 <div class="composer-submit-actions">
+                    {#if modelConfig.descriptor?.writable}
+                        <select
+                            class="composer-model-select"
+                            aria-label="Model for this Worker"
+                            aria-describedby="worker-model-status"
+                            title="Choose the model for this Worker"
+                            value={selectedModel}
+                            disabled={protocolState !== "open" || modelConfig.busy || configRunWaiting || !modelConfig.ready}
+                            onchange={(event) => void modelSettings.select(event.currentTarget.value)}
+                        >
+                            {#if !modelChoices.some(choice => choice.value === selectedModel)}
+                                <option value={configValueLabel(selectedModel)} disabled>{configValueLabel(selectedModel) || "Model unavailable"}</option>
+                            {/if}
+                            {#each modelChoices as choice}
+                                <option value={choice.value as string}>{choice.label}</option>
+                            {/each}
+                        </select>
+                    {/if}
                     {#if workerRunning || workerPaused}
                         <button
                             class="composer-queue-button"
@@ -2483,6 +2549,29 @@
                         {/if}
                     </button>
                 </div>
+            </div>
+            <div id="worker-model-status" class="composer-model-status" role="status">
+                {#if modelConfig.current}
+                    <span>{modelConfig.ready ? "Effective" : "Last observed effective"}: <strong>{configValueLabel(modelConfig.current.effective)}</strong>{modelConfig.descriptor?.writable === false ? " · Read-only" : ""}</span>
+                    {#if modelConfig.current.pending !== null}
+                        <span>Pending: <strong>{configValueLabel(modelConfig.current.pending)}</strong> · {modelConfig.descriptor?.apply_at === "immediate" ? "Awaiting application" : "Next run or pause → continue"}</span>
+                    {/if}
+                    {#if modelConfig.current.failure !== null}
+                        <span class="model-config-error">Model application failed: {modelConfig.current.failure}</span>
+                    {/if}
+                {/if}
+                {#if modelConfig.busy}
+                    <span>{modelConfig.requested ? `Requesting ${modelConfig.requested}…` : "Reading model settings…"}</span>
+                {:else if modelConfig.error}
+                    <span class="model-config-error">{modelConfig.error}</span>
+                {:else if !modelConfig.current}
+                    <span>Model settings unavailable until connected.</span>
+                {:else if modelConfig.current.pending === null && modelConfig.descriptor?.writable && modelConfig.current.failure === null}
+                    <span>{modelConfig.descriptor.apply_at === "run_boundary" ? "Changes apply at the next run or pause → continue." : "Changes apply immediately."}</span>
+                {/if}
+                {#if protocolState === "open" && !modelConfig.busy}
+                    <button type="button" class="model-config-refresh" onclick={() => void modelSettings.refresh()}>Refresh model settings</button>
+                {/if}
             </div>
         </div>
     </form>
@@ -3002,8 +3091,53 @@
         stroke-width: 2;
     }
 
+    .composer-model-select {
+        width: clamp(5rem, 22vw, 16rem);
+        min-width: 0;
+        height: 2.35rem;
+        padding: var(--space-1) var(--space-2);
+        border: 1px solid var(--line-strong);
+        border-radius: var(--radius-soft);
+        background: var(--bg-raised);
+        color: var(--text);
+        font: inherit;
+        font-size: var(--font-size-compact);
+        cursor: pointer;
+        text-overflow: ellipsis;
+    }
+    .composer-model-select:hover:not(:disabled) { background: var(--interactive-hover); }
+    .composer-model-select:disabled { color: var(--text-faint); cursor: default; }
+    .composer-model-select:focus-visible, .model-config-refresh:focus-visible {
+        outline: 2px solid var(--accent);
+        outline-offset: 2px;
+    }
+    .composer-model-status {
+        display: flex;
+        flex-wrap: wrap;
+        gap: var(--space-1) var(--space-3);
+        padding: 0 var(--space-3) var(--space-2);
+        color: var(--text-muted);
+        font-size: var(--font-size-compact);
+        line-height: var(--line-height-compact);
+        overflow-wrap: anywhere;
+    }
+    .composer-model-status strong { color: var(--text); font-weight: 500; }
+    .composer-model-status .model-config-error { color: var(--danger); flex-basis: 100%; }
+    .model-config-refresh {
+        border: 0;
+        padding: 0;
+        background: transparent;
+        color: var(--text-muted);
+        font: inherit;
+        text-decoration: underline;
+        text-underline-offset: 0.15em;
+        cursor: pointer;
+    }
+    .model-config-refresh:hover { color: var(--text-strong); }
+
     .composer-submit-actions {
         display: flex;
+        min-width: 0;
         align-items: center;
         gap: var(--space-2);
     }

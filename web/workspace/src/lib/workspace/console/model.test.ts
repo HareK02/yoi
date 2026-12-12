@@ -26,6 +26,36 @@ declare const Deno: {
   test(name: string, fn: () => void): void;
 };
 
+Deno.test("config application has a stable live/history boundary in both Console modes", () => {
+  const input: SessionSnapshotEntry = { kind: "user_input", segments: [{ kind: "text", content: "Continue with the new model" }], entry_id: "input", timestamp: 1, provenance: "human_input" };
+  const applied: SessionSnapshotEntry = { kind: "config_applied", key: "core.model", previous: "catalog/old", value: "catalog/new", entry_id: "applied", timestamp: 2, provenance: "legacy_unknown" };
+  const answer: SessionSnapshotEntry = { kind: "message", role: "assistant", content: [{ kind: "text", text: "Answer after application" }], entry_id: "answer", timestamp: 3, provenance: "model_output" };
+  const projector = createConsoleProjector();
+  const live = projector.append([input, applied, answer].map((entry, index) => ({ eventId: `commit-${index}`, event: { event: "session_entry_committed", data: { entry } } })));
+  const history = projectSessionHistoryEntries([input, applied, answer], null);
+  for (const mode of ["overview", "normal"] as const) {
+    const merged = projectConsoleLines(mergeCommittedHistoryLines(history, live.lines), mode);
+    assertEquals(merged.map(line => line.entryId), ["input", "applied", "answer"]);
+    assertEquals(merged[1].title, "Model applied");
+    assertEquals(merged[1].body, "catalog/old → catalog/new");
+    assertEquals(projectConsoleLines(history, mode)[1].body, merged[1].body);
+  }
+  const replayed = projector.append([{ eventId: "replayed", event: { event: "session_entry_committed", data: { entry: applied } } }]);
+  assertEquals(replayed.lines.filter(line => line.entryId === "applied").length, 1);
+  // Historical application is not a claim about the current owner's Greeting.
+  assertEquals(replayed.workerMetadata, null);
+});
+
+Deno.test("generic config application renders JSON values as text without treating them as messages", () => {
+  const entries: SessionSnapshotEntry[] = [
+    { kind: "config_applied", key: "feature.fixture", previous: false, value: { count: 2, enabled: true }, entry_id: "feature-applied", timestamp: 1, provenance: "legacy_unknown" },
+  ];
+  const [line] = projectSessionHistoryEntries(entries, null);
+  assertEquals(line.title, "Setting applied · feature.fixture");
+  assertEquals(line.kind, "status");
+  assertEquals(line.body, 'false → {"count":2,"enabled":true}');
+});
+
 Deno.test("restored run stats replace live estimates in both Console modes", () => {
   const answer: SessionSnapshotEntry = {
     kind: "message", role: "assistant", content: [{ kind: "text", text: "answer" }],
