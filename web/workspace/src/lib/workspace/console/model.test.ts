@@ -26,6 +26,36 @@ declare const Deno: {
   test(name: string, fn: () => void): void;
 };
 
+Deno.test("config application has a stable live/history boundary in both Console modes", () => {
+  const input: SessionSnapshotEntry = { kind: "user_input", segments: [{ kind: "text", content: "Continue with the new model" }], entry_id: "input", timestamp: 1, provenance: "human_input" };
+  const applied: SessionSnapshotEntry = { kind: "config_applied", key: "core.model", previous: "catalog/old", value: "catalog/new", entry_id: "applied", timestamp: 2, provenance: "legacy_unknown" };
+  const answer: SessionSnapshotEntry = { kind: "message", role: "assistant", content: [{ kind: "text", text: "Answer after application" }], entry_id: "answer", timestamp: 3, provenance: "model_output" };
+  const projector = createConsoleProjector();
+  const live = projector.append([input, applied, answer].map((entry, index) => ({ eventId: `commit-${index}`, event: { event: "session_entry_committed", data: { entry } } })));
+  const history = projectSessionHistoryEntries([input, applied, answer], null);
+  for (const mode of ["overview", "normal"] as const) {
+    const merged = projectConsoleLines(mergeCommittedHistoryLines(history, live.lines), mode);
+    assertEquals(merged.map(line => line.entryId), ["input", "applied", "answer"]);
+    assertEquals(merged[1].title, "Model applied");
+    assertEquals(merged[1].body, "catalog/old → catalog/new");
+    assertEquals(projectConsoleLines(history, mode)[1].body, merged[1].body);
+  }
+  const replayed = projector.append([{ eventId: "replayed", event: { event: "session_entry_committed", data: { entry: applied } } }]);
+  assertEquals(replayed.lines.filter(line => line.entryId === "applied").length, 1);
+  // Historical application is not a claim about the current owner's Greeting.
+  assertEquals(replayed.workerMetadata, null);
+});
+
+Deno.test("generic config application renders JSON values as text without treating them as messages", () => {
+  const entries: SessionSnapshotEntry[] = [
+    { kind: "config_applied", key: "feature.fixture", previous: false, value: { count: 2, enabled: true }, entry_id: "feature-applied", timestamp: 1, provenance: "legacy_unknown" },
+  ];
+  const [line] = projectSessionHistoryEntries(entries, null);
+  assertEquals(line.title, "Setting applied · feature.fixture");
+  assertEquals(line.kind, "status");
+  assertEquals(line.body, 'false → {"count":2,"enabled":true}');
+});
+
 Deno.test("restored run stats replace live estimates in both Console modes", () => {
   const answer: SessionSnapshotEntry = {
     kind: "message", role: "assistant", content: [{ kind: "text", text: "answer" }],
@@ -4763,4 +4793,30 @@ Deno.test("discovery metadata preserves selected body, inflight and descendant p
   assertEquals(reloaded.internalWorkers[0].console.lines, []);
   assertEquals(consoleWorkerViews(reloaded).map(view => view.sessionId), [null, "child", "nested"]);
   assertEquals(reloaded.internalWorkers[0].console.workerState, null);
+});
+
+Deno.test("live model Greeting updates footer metadata without replacing transcript or Worker state", () => {
+  const snapshot = snapshotEvent("/repo", [
+    { kind: "message", role: "user", content: [{ kind: "text", text: "Keep the conversation" }] },
+  ]) as SnapshotEvent;
+  snapshot.data.greeting = { ...snapshot.data.greeting, model: "old-model", context_window: 200000, context_usage: { tokens: 2400, source: "estimated" } };
+  const applied: SessionSnapshotEntry = { kind: "config_applied", entry_id: "live-model-boundary", timestamp: 2, provenance: "legacy_unknown", key: "core.model", previous: "old-model", value: "new-model" };
+  const prefix: ConsoleEventInput[] = [
+    { eventId: "snapshot", event: snapshot },
+    { eventId: "committed", event: { event: "session_entry_committed", data: { entry: applied } } },
+  ];
+  const before = projectConsole(prefix);
+  const greeting = { ...snapshot.data.greeting, model: "new-model", context_window: 32000, context_usage: { tokens: 1800, source: "estimated" as const } };
+  const projector = createConsoleProjector();
+  projector.append(prefix);
+  const live = projector.append([{ eventId: "model-greeting", event: { event: "greeting", data: { greeting } } }]);
+  assertEquals(live.lines, before.lines);
+  assertEquals(live.workerState, before.workerState);
+  assertEquals(live.tasks, before.tasks);
+  assertEquals(live.workerMetadata, { model: "new-model", reasoning: null, contextWindow: 32000, contextTokens: 1800, contextSource: "estimated" });
+  const reconnected = projectConsole([{ eventId: "reconnect", event: { ...snapshot, data: { ...snapshot.data, greeting } } }]);
+  assertEquals(live.workerMetadata, reconnected.workerMetadata);
+  const measured = projector.append([{ eventId: "new-context", event: { event: "context_usage", data: { usage: { tokens: 2000, source: "measured" } } } }]);
+  assertEquals(measured.workerMetadata?.contextWindow, 32000);
+  assertEquals(measured.workerMetadata?.contextTokens, 2000);
 });

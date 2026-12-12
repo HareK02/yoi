@@ -23,3 +23,26 @@ scheme = "openai_responses"
 auth_hint = { kind = "codex_oauth" }
 default_capability = { tool_calling = "parallel", structured_output = "json_schema", reasoning = "effort", vision = true, prompt_caching = { kind = "auto" } }
 default_context_window = 400000
+
+# Audited 2026-12-12: subscription routes, never substituted for another provider.
+# OpenCode Go additionally requires a stable conversation ID and Yoi user agent;
+# the worker selects that HTTP policy for this exact resolved endpoint.
+[[provider]]
+id = "opencode-go"
+display_name = "OpenCode Go"
+scheme = "openai_chat"
+base_url = "https://opencode.ai/inference/go/openai"
+auth_hint = { kind = "secret_ref", ref = "providers/opencode-go/default" }
+default_capability = { tool_calling = "none", structured_output = "none", vision = false, prompt_caching = { kind = "auto" } }
+default_context_window = 200000
+
+# GOAT/Pro/Max/Team plan credits cover API calls. Command Code Go allowance
+# does not: Go API calls use extra usage only. This is not a Go-plan bypass.
+[[provider]]
+id = "command-code"
+display_name = "Command Code (API-enabled plan)"
+scheme = "openai_chat"
+base_url = "https://api.commandcode.ai/provider"
+auth_hint = { kind = "secret_ref", ref = "providers/command-code/default" }
+default_capability = { tool_calling = "none", structured_output = "none", vision = false, prompt_caching = { kind = "auto" } }
+default_context_window = 200000

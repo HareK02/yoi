@@ -18,12 +18,21 @@ pub struct OpenAIScheme {
     pub model: Option<String>,
     /// Whether to use legacy max_tokens (for Ollama compatibility).
     pub use_legacy_max_tokens: bool,
+    /// Opt in to compatible endpoints that round-trip assistant reasoning_content.
+    pub reasoning_content: bool,
 }
 
 impl OpenAIScheme {
     /// Create a new scheme.
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Preserve reasoning separately from visible content for compatible endpoints.
+    /// Disabled by default for generic OpenAI and Codex callers.
+    pub fn with_reasoning_content(mut self, enabled: bool) -> Self {
+        self.reasoning_content = enabled;
+        self
     }
 
     /// Set whether to use legacy max_tokens.

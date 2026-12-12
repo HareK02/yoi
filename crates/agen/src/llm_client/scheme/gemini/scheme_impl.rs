@@ -43,6 +43,14 @@ impl Scheme for GeminiScheme {
         Ok(self.parse_event(data, state)?.unwrap_or_default())
     }
 
+    fn preserves_unsigned_reasoning(
+        &self,
+        has_summary: bool,
+        _capability: &ModelCapability,
+    ) -> bool {
+        !has_summary
+    }
+
     fn default_capability(&self) -> ModelCapability {
         super::capability::default_capability()
     }
