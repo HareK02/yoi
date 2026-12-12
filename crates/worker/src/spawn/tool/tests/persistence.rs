@@ -218,6 +218,262 @@ impl ParentGeneration {
 }
 
 #[tokio::test]
+async fn spawn_preflight_rejection_leaves_no_durable_name_claim() {
+    tokio::time::timeout(TEST_TIMEOUT, async {
+        for (field, value) in [
+            ("profile", json!("missing-spawn-profile")),
+            ("instruction", json!("missing_spawn_prompt")),
+            ("cwd", json!("../outside")),
+            (
+                "scope",
+                json!([{"target": "../outside", "permission": "write"}]),
+            ),
+            ("scope", json!([{"target": ".", "permission": "read"}])),
+            (
+                "review",
+                json!({"ticket_id": "T1", "merge_request_id": "MR1"}),
+            ),
+        ] {
+            let fixture = PersistenceFixture::new();
+            let parent = fixture.open();
+            let before = std::fs::read(fixture.namespace().join("registry.json")).unwrap();
+            let mut input = json!({
+                "name": "child", "task": FIRST_INPUT,
+                "profile": if field == "review" { "builtin:reviewer" } else { "inherit" },
+                "command": true,
+                "scope": [{"target_workdir": "checkout", "target": ".", "permission": "write"}],
+            });
+            input[field] = value;
+            let error = parent
+                .tool
+                .execute(
+                    &input.to_string(),
+                    agen::tool::ToolExecutionContext::direct()
+                        .with_logical_call_id("rejected-spawn"),
+                )
+                .await
+                .expect_err("invalid preflight must reject the spawn");
+            assert!(!error.to_string().contains("already reserved"));
+            assert_eq!(
+                std::fs::read(fixture.namespace().join("registry.json")).unwrap(),
+                before
+            );
+            assert!(parent.persistence.rows().unwrap().is_empty());
+            assert!(parent.registry.list_internal().is_empty());
+            assert!(!fixture.namespace().join("children").exists());
+            assert_eq!(fixture.calls(), 0);
+            // Prove there is neither a retained disk claim nor a leaked write lease.
+            parent.spawn("corrected-spawn", true).await.unwrap();
+            idle(&parent).await;
+            parent.shutdown().await;
+        }
+    })
+    .await
+    .expect("preflight rejection and correction must finish without polling");
+}
+
+#[tokio::test]
+async fn spawn_scope_conflict_leaves_name_reusable_after_reopen() {
+    tokio::time::timeout(TEST_TIMEOUT, async {
+        let fixture = PersistenceFixture::new();
+        let parent = fixture.open();
+        parent.tool.execute(
+            &json!({"name": "holder", "task": FIRST_INPUT, "profile": "inherit", "command": true,
+                "scope": [{"target_workdir": "checkout", "target": ".", "permission": "write"}]}).to_string(),
+            agen::tool::ToolExecutionContext::direct().with_logical_call_id("scope-holder"),
+        ).await.unwrap();
+        let before = std::fs::read(fixture.namespace().join("registry.json")).unwrap();
+        let children = fixture.child_directories();
+        let error = parent.spawn("conflicting-spawn", true).await.unwrap_err();
+        assert!(error.to_string().contains("overlaps an active child scope"), "{error}");
+        assert_eq!(std::fs::read(fixture.namespace().join("registry.json")).unwrap(), before);
+        assert!(parent.persistence.get("child").unwrap().is_none());
+        assert!(parent.registry.get_internal("child").is_none());
+        assert_eq!(fixture.child_directories(), children);
+        parent.registry.remove_internal("holder").await.unwrap().unwrap();
+        parent.shutdown().await;
+
+        let parent = fixture.open();
+        parent.tool.restore_children().await.unwrap();
+        assert!(parent.persistence.get("child").unwrap().is_none());
+        parent.spawn("new-spawn-after-conflict", true).await.unwrap();
+        idle(&parent).await;
+        let saved = committed(&parent);
+        parent.spawn("new-spawn-after-conflict", true).await.unwrap();
+        idle(&parent).await;
+        assert_eq!(committed(&parent), saved);
+        parent.shutdown().await;
+    }).await.expect("scope rejection must not retain the rejected name across reopen");
+}
+
+#[tokio::test]
+async fn failed_creation_releases_name_without_stopping_or_deleting_operation_evidence() {
+    tokio::time::timeout(TEST_TIMEOUT, async {
+        for checkpoint in [
+            CreationCheckpoint::OperationRecorded,
+            CreationCheckpoint::Materialized,
+        ] {
+            for reopen in [false, true] {
+                let fixture = PersistenceFixture::new();
+                let parent = fixture.open();
+                *parent.tool.creation_fault.lock().unwrap() = Some(checkpoint);
+                assert!(parent.spawn("failed-creation", true).await.is_err());
+                let old = parent.persistence.rows().unwrap().pop().unwrap();
+                assert!(!old.registered && !old.stop_requested);
+                assert!(parent.registry.get_internal("child").is_none());
+                assert_eq!(fixture.calls(), 0);
+                let parent = if reopen {
+                    parent.shutdown().await;
+                    fixture.open()
+                } else {
+                    parent
+                };
+                parent.spawn("replacement-creation", true).await.unwrap();
+                idle(&parent).await;
+                let replacement = parent
+                    .registry
+                    .get_internal("child")
+                    .unwrap()
+                    .durable_id
+                    .unwrap();
+                assert_ne!(replacement, old.id);
+                assert_eq!(parent.persistence.row(old.id).unwrap(), old);
+                assert!(
+                    parent.spawn("failed-creation", true).await.is_err(),
+                    "old replay cannot address the replacement"
+                );
+                assert_eq!(fixture.calls(), 1);
+                parent.shutdown().await;
+
+                let parent = fixture.open();
+                parent.tool.restore_children().await.unwrap();
+                assert_eq!(
+                    parent.registry.get_internal("child").unwrap().durable_id,
+                    Some(replacement)
+                );
+                assert_eq!(parent.persistence.row(old.id).unwrap(), old);
+                assert_eq!(
+                    fixture.calls(),
+                    1,
+                    "observation must not start the old attempt"
+                );
+                parent.shutdown().await;
+            }
+        }
+    })
+    .await
+    .expect("failed creation must release its own reservation");
+}
+
+#[tokio::test]
+async fn cancelled_creation_cleans_scope_and_releases_name_without_a_durable_stop() {
+    tokio::time::timeout(TEST_TIMEOUT, async {
+        for checkpoint in [
+            CreationCheckpoint::OperationRecorded,
+            CreationCheckpoint::Materialized,
+        ] {
+            let fixture = PersistenceFixture::new();
+            let parent = Arc::new(fixture.open());
+            let (reached, ready) = tokio::sync::oneshot::channel();
+            let (_resume, paused) = tokio::sync::oneshot::channel();
+            *parent.tool.creation_pause.lock().unwrap() = Some(CreationPause {
+                checkpoint,
+                reached,
+                resume: paused,
+            });
+            let creation = {
+                let parent = parent.clone();
+                tokio::spawn(async move { parent.spawn("cancelled-creation", true).await })
+            };
+            ready.await.unwrap();
+            let old = parent.persistence.rows().unwrap().pop().unwrap();
+            creation.abort();
+            assert!(creation.await.unwrap_err().is_cancelled());
+            // Parent shutdown is the authoritative drain for cancellation-owned cleanup.
+            parent.registry.shutdown_internal().await.unwrap();
+            assert!(parent.registry.list_internal().is_empty());
+            assert!(!parent.persistence.row(old.id).unwrap().stop_requested);
+            parent.registry.reopen_internal();
+            parent
+                .spawn("replacement-after-cancel", true)
+                .await
+                .unwrap();
+            idle(&parent).await;
+            let replacement = parent
+                .registry
+                .get_internal("child")
+                .unwrap()
+                .durable_id
+                .unwrap();
+            assert_ne!(replacement, old.id);
+            assert_eq!(fixture.calls(), 1);
+            let parent = Arc::try_unwrap(parent).ok().unwrap();
+            parent.shutdown().await;
+            let parent = fixture.open();
+            parent.tool.restore_children().await.unwrap();
+            assert_eq!(
+                parent.registry.get_internal("child").unwrap().durable_id,
+                Some(replacement)
+            );
+            assert_eq!(fixture.calls(), 1);
+            parent.shutdown().await;
+        }
+    })
+    .await
+    .expect("cancelled creation cleanup must drain and permit name reuse");
+}
+
+#[tokio::test]
+async fn initial_delivery_failure_never_stops_a_same_name_replacement() {
+    tokio::time::timeout(TEST_TIMEOUT, async {
+        let fixture = PersistenceFixture::new();
+        let parent = Arc::new(fixture.open());
+        let (reached, ready) = tokio::sync::oneshot::channel();
+        let (resume, paused) = tokio::sync::oneshot::channel();
+        *parent.tool.creation_pause.lock().unwrap() = Some(CreationPause {
+            checkpoint: CreationCheckpoint::Registered,
+            reached,
+            resume: paused,
+        });
+        let first_creation = {
+            let parent = parent.clone();
+            tokio::spawn(async move { parent.spawn("first-creation", true).await })
+        };
+        ready.await.unwrap();
+        let original_session = parent
+            .registry
+            .get_internal("child")
+            .unwrap()
+            .session
+            .session_id_string();
+        parent
+            .registry
+            .remove_internal_exact("child", &original_session)
+            .await
+            .unwrap()
+            .unwrap();
+        parent.spawn("replacement-creation", true).await.unwrap();
+        idle(&parent).await;
+        let replacement = committed(&parent);
+        assert_ne!(replacement.session_id, original_session);
+        resume.send(()).unwrap();
+        assert!(first_creation.await.unwrap().is_err());
+        assert_eq!(committed(&parent), replacement);
+        assert!(
+            !parent
+                .persistence
+                .row(replacement.child_id)
+                .unwrap()
+                .stop_requested
+        );
+        assert_eq!(fixture.calls(), 1);
+        Arc::try_unwrap(parent).ok().unwrap().shutdown().await;
+    })
+    .await
+    .expect("late cleanup must remain qualified to its original Session");
+}
+
+#[tokio::test]
 async fn retained_review_spawn_does_not_reissue_or_reconstruct_receipt_bearing_input() {
     let fixture = PersistenceFixture::new();
     let mut parent = fixture.open();
@@ -429,14 +685,14 @@ async fn creation_checkpoint_reopens_as_same_operation(checkpoint: CreationCheck
             assert_eq!(row.registered, checkpoint == CreationCheckpoint::Registered);
             assert_eq!(
                 row.creation_started,
-                checkpoint != CreationCheckpoint::Reserved
+                checkpoint != CreationCheckpoint::OperationRecorded
             );
             assert_eq!(
                 fixture.calls(),
                 0,
                 "no initial input admitted at the checkpoint"
             );
-            let session = if checkpoint == CreationCheckpoint::Reserved {
+            let session = if checkpoint == CreationCheckpoint::OperationRecorded {
                 assert!(parent.persistence.child_store(row.id, false).is_err());
                 None
             } else {
@@ -464,12 +720,18 @@ async fn creation_checkpoint_reopens_as_same_operation(checkpoint: CreationCheck
             let row = parent.persistence.get("child").unwrap().unwrap();
             assert_eq!((row.id, row.initial_input_id), (identity, input_id.clone()));
             assert_eq!(fixture.calls(), 0);
-            if let Some(session_id) = materialized_session {
+            if checkpoint == CreationCheckpoint::Registered {
                 let record = parent.registry.get_internal("child").unwrap();
-                assert_eq!(record.session.session_id_string(), session_id.to_string());
+                assert_eq!(
+                    record.session.session_id_string(),
+                    materialized_session.unwrap().to_string()
+                );
                 assert_eq!(record.session.status(), WorkerStatus::Idle);
             } else {
-                assert!(parent.registry.get_internal("child").is_none());
+                assert!(
+                    parent.registry.get_internal("child").is_none(),
+                    "unfinished operation must not acquire a control name during restore"
+                );
             }
             parent.shutdown().await;
         }
@@ -658,7 +920,7 @@ async fn allocated_creation_fence_failure_exact_retry_after_reopen_keeps_identit
 
 #[tokio::test]
 async fn reservation_only_exact_replay_creates_original_child_and_input_once() {
-    creation_checkpoint_reopens_as_same_operation(CreationCheckpoint::Reserved).await;
+    creation_checkpoint_reopens_as_same_operation(CreationCheckpoint::OperationRecorded).await;
 }
 
 #[tokio::test]
@@ -704,7 +966,7 @@ async fn unregistered_materialized_child_missing_or_corrupt_is_never_recreated()
                 let retained = parent.persistence.get("child").unwrap().unwrap();
                 assert_eq!(retained.id, row.id);
                 assert_eq!(retained.initial_input_id, row.initial_input_id);
-                assert!(retained.last_error.is_some() && !retained.registered);
+                assert!(!retained.registered && !retained.stop_requested);
                 assert_eq!(parent.persistence.rows().unwrap().len(), 1);
                 assert_eq!(fixture.calls(), 0);
                 if missing {
@@ -764,7 +1026,10 @@ async fn unregistered_checkpoint_revalidates_attachment_and_command_before_admis
             parent.tool.restore_children().await.unwrap();
             let row = parent.persistence.get("child").unwrap().unwrap();
             assert!(!row.registered && row.creation_started);
-            assert!(row.last_error.is_some());
+            assert!(
+                row.last_error.is_none(),
+                "observation does not automatically attempt unfinished creation"
+            );
             assert!(parent.spawn("reauthorized-checkpoint", true).await.is_err());
             assert!(parent.registry.get_internal("child").is_none());
             assert_eq!(fixture.calls(), 0);

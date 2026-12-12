@@ -404,9 +404,16 @@ fn lifecycle_notification_message(
 #[cfg(test)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum CreationCheckpoint {
-    Reserved,
+    OperationRecorded,
     Materialized,
     Registered,
+}
+
+#[cfg(test)]
+struct CreationPause {
+    checkpoint: CreationCheckpoint,
+    reached: tokio::sync::oneshot::Sender<()>,
+    resume: tokio::sync::oneshot::Receiver<()>,
 }
 
 /// Runtime dependencies the `SubWorkerSpawn` tool needs in order to launch a
@@ -442,6 +449,8 @@ pub(crate) struct SubWorkerSpawnTool {
     #[cfg(test)]
     creation_fault: std::sync::Mutex<Option<CreationCheckpoint>>,
     #[cfg(test)]
+    creation_pause: std::sync::Mutex<Option<CreationPause>>,
+    #[cfg(test)]
     installed_child_workspace_client:
         std::sync::Mutex<Option<Arc<dyn crate::worker::WorkspaceClient>>>,
 }
@@ -457,6 +466,25 @@ impl SubWorkerSpawnTool {
             )));
         }
         Ok(())
+    }
+
+    #[cfg(test)]
+    async fn pause_creation_at(&self, checkpoint: CreationCheckpoint) {
+        let pause = {
+            let mut pause = self.creation_pause.lock().unwrap();
+            if pause
+                .as_ref()
+                .is_some_and(|pause| pause.checkpoint == checkpoint)
+            {
+                pause.take()
+            } else {
+                None
+            }
+        };
+        if let Some(pause) = pause {
+            let _ = pause.reached.send(());
+            let _ = pause.resume.await;
+        }
     }
 
     #[cfg(test)]
@@ -496,6 +524,8 @@ impl SubWorkerSpawnTool {
             #[cfg(test)]
             creation_fault: std::sync::Mutex::new(None),
             #[cfg(test)]
+            creation_pause: std::sync::Mutex::new(None),
+            #[cfg(test)]
             installed_child_workspace_client: std::sync::Mutex::new(None),
         }
     }
@@ -505,6 +535,7 @@ impl SubWorkerSpawnTool {
     async fn build_child_record<St>(
         &self,
         child_name: String,
+        durable_id: Option<uuid::Uuid>,
         child_manifest: WorkerManifest,
         child_workspace_context: crate::worker::WorkerWorkspaceContext,
         store: St,
@@ -587,11 +618,10 @@ impl SubWorkerSpawnTool {
         if let InternalSessionRecovery::Failed(error) = &recovery {
             if let Some(persistence) = self.registry.persistence() {
                 let row = persistence
-                    .get(&child_name)
-                    .map_err(|error| ToolError::ExecutionFailed(error.to_string()))?
-                    .ok_or_else(|| {
-                        ToolError::ExecutionFailed("missing child reservation".into())
-                    })?;
+                    .row(durable_id.ok_or_else(|| {
+                        ToolError::ExecutionFailed("missing child identity".into())
+                    })?)
+                    .map_err(|error| ToolError::ExecutionFailed(error.to_string()))?;
                 // Terminal history is observable without materializing Features
                 // or recursively restoring executable descendants. Reuse the
                 // same qualified readers as explicit Stop and failed admission.
@@ -646,9 +676,9 @@ impl SubWorkerSpawnTool {
             .registry
             .persistence()
             .map(|persistence| {
-                let row = persistence
-                    .get(&child_name)?
-                    .ok_or_else(|| std::io::Error::other("missing child reservation"))?;
+                let row = persistence.row(
+                    durable_id.ok_or_else(|| std::io::Error::other("missing child identity"))?,
+                )?;
                 child_registry.bind_persistence(persistence.child(row.id)?);
                 Ok::<_, std::io::Error>((persistence, row))
             })
@@ -886,7 +916,32 @@ impl SubWorkerSpawnTool {
                 }
                 continue;
             }
-            if self.registry.get_internal(&row.name).is_some() {
+            if !row.registered {
+                // An unfinished operation is evidence, not control membership or
+                // a name lease. Only exact operation replay may adopt its child.
+                if row.creation_started
+                    && !self
+                        .registry
+                        .list_observable_internal()
+                        .iter()
+                        .any(|record| record.durable_id == Some(row.id))
+                {
+                    match self.retained_child(&persistence, &row, Some("SubWorker creation was not published; exact operation replay is required to recover it".into())) {
+                        Ok(record) => self.registry.retain_internal_observation(record),
+                        Err(_) => self.publish_unavailable_child(&persistence, &row),
+                    }
+                }
+                continue;
+            }
+            if let Some(existing) = self.registry.get_internal(&row.name) {
+                if existing.durable_id != Some(row.id) {
+                    self.registry.record_sub_worker_restore_diagnostic(
+                        row.id,
+                        &row.name,
+                        "Saved child name is owned by another child identity",
+                    );
+                    continue;
+                }
                 if row.registered {
                     let _ =
                         flush_child_notifications(&persistence, row.id, &self.parent_notifications);
@@ -954,7 +1009,7 @@ impl SubWorkerSpawnTool {
             return Ok(());
         }
         if !row.registered && !row.creation_started {
-            // An unused reservation has no canonical manifest/Session to restore.
+            // An unused operation has no canonical manifest/Session to restore.
             // Only exact spawn replay can resolve its original profile and create it.
             return Ok(());
         }
@@ -1002,7 +1057,7 @@ impl SubWorkerSpawnTool {
         } else {
             None
         };
-        let reservation = self
+        let mut reservation = self
             .registry
             .reserve_internal_name(row.name.clone())
             .map_err(|error| ToolError::ExecutionFailed(error.to_string()))?;
@@ -1016,6 +1071,7 @@ impl SubWorkerSpawnTool {
         let lease = Arc::new(broker.scope(scopes).await.map_err(|error| {
             ToolError::ExecutionFailed(format!("restore delegated Workdir tools: {error}"))
         })?);
+        reservation.own_scope(lease.clone());
         let mut fallback = self.spawner_manifest.clone();
         fallback.worker.name = row.name.clone();
         let context = if let Some((_, _, client)) = &reviewer {
@@ -1030,6 +1086,7 @@ impl SubWorkerSpawnTool {
         let record = match self
             .build_child_record(
                 row.name.clone(),
+                Some(row.id),
                 fallback,
                 context,
                 store,
@@ -1049,6 +1106,7 @@ impl SubWorkerSpawnTool {
                 return Err(error);
             }
         };
+        reservation.own_child(record.clone());
         if let Some((binding, context, _)) = reviewer {
             record.session.bind_reviewer_continuation(
                 binding,
@@ -1056,16 +1114,14 @@ impl SubWorkerSpawnTool {
                 context,
             );
         }
-        if let Err(error) = persistence.mark_registered(row.id) {
-            let _ = record.session.stop().await;
-            let _ = lease.close().await;
-            return Err(ToolError::ExecutionFailed(error.to_string()));
-        }
         let diagnostic = record.session.protocol_snapshot().error;
         reservation
             .commit(record)
             .await
             .map_err(|error| ToolError::ExecutionFailed(error.to_string()))?;
+        persistence.mark_registered(row.id).map_err(|error| {
+            ToolError::ExecutionFailed(format!("record restored child publication: {error}"))
+        })?;
         persistence
             .record_error(row.id, diagnostic)
             .map_err(|error| ToolError::ExecutionFailed(error.to_string()))?;
@@ -1136,7 +1192,7 @@ impl Tool for SubWorkerSpawnTool {
         }
         validate_reviewer_handoff(&input)?;
         let persistence = self.registry.persistence();
-        let durable = if let Some(persistence) = &persistence {
+        let saved_spawn = if persistence.is_some() {
             let operation = ctx.logical_call_id.as_deref().ok_or_else(|| {
                 ToolError::InvalidArgument(
                     "durable SubWorkerSpawn requires the committed logical tool-call identity"
@@ -1147,330 +1203,403 @@ impl Tool for SubWorkerSpawnTool {
                 input: input.clone(),
                 attachments: self.attachment_identities(&input)?,
             };
+            Some((
+                operation,
+                serde_json::to_value(config).expect("saved spawn configuration"),
+            ))
+        } else {
+            None
+        };
+        if let Some(persistence) = &persistence {
+            let (operation, config) = saved_spawn.as_ref().expect("durable spawn configuration");
             let row = persistence
-                .reserve(
-                    operation,
-                    &input.name,
-                    serde_json::to_value(config).expect("saved spawn configuration"),
-                )
+                .find_operation(operation, &input.name, config)
                 .map_err(|error| ToolError::ExecutionFailed(error.to_string()))?;
-            if row.stop_requested {
+            if let Some(row) = row.as_ref().filter(|row| row.stop_requested) {
                 return Ok(spawn_output(format!(
                     "SubWorker {} was explicitly stopped (child={})",
                     row.name, row.id
                 )));
             }
+            if let Some(owner) = persistence
+                .rows()
+                .map_err(|error| ToolError::ExecutionFailed(error.to_string()))?
+                .into_iter()
+                .find(|child| child.registered && !child.stop_requested && child.name == input.name)
+            {
+                if row.as_ref().map(|row| row.id) != Some(owner.id) {
+                    return Err(ToolError::ExecutionFailed(format!(
+                        "SubWorker name belongs to published child {}; an unreadable child is not an unused creation attempt",
+                        owner.id,
+                    )));
+                }
+            }
             self.restore_children().await?;
-            if let Some(existing) = self.registry.get_internal(&input.name) {
-                if existing.durable_id != Some(row.id) {
-                    return Err(ToolError::ExecutionFailed(
-                        "SubWorker name belongs to another saved identity".into(),
-                    ));
+            if let Some(row) = row {
+                if !row.registered
+                    && row.creation_started
+                    && self.registry.get_internal(&input.name).is_none()
+                {
+                    self.restore_child(persistence, &row).await?;
+                    self.registry.clear_sub_worker_restore_diagnostic(row.id);
                 }
-                if let Some(review) = input.review.as_ref() {
-                    // Do not reconstruct receipt-bearing input with a different body or
-                    // reissue authority from a retained spawn. Reconcile the MR instead.
-                    return Ok(reviewer_spawn_output(
-                        format!(
-                            "retained Internal SubWorker {} (child={}); review input not resent",
-                            input.name, row.id
-                        ),
-                        Some(review),
-                        None,
-                    ));
+                if let Some(existing) = self.registry.get_internal(&input.name) {
+                    if existing.durable_id != Some(row.id) {
+                        return Err(ToolError::ExecutionFailed(
+                            "SubWorker name belongs to another saved identity".into(),
+                        ));
+                    }
+                    if !row.registered {
+                        persistence.mark_registered(row.id).map_err(|error| {
+                            ToolError::ExecutionFailed(format!(
+                                "record existing child publication: {error}"
+                            ))
+                        })?;
+                    }
+                    if let Some(review) = input.review.as_ref() {
+                        // Do not reconstruct receipt-bearing input with a different body or
+                        // reissue authority from a retained spawn. Reconcile the MR instead.
+                        return Ok(reviewer_spawn_output(
+                            format!(
+                                "retained Internal SubWorker {} (child={}); review input not resent",
+                                input.name, row.id
+                            ),
+                            Some(review),
+                            None,
+                        ));
+                    }
+                    existing
+                        .session
+                        .send_with_id(row.initial_input_id, input.task)
+                        .await
+                        .map_err(|error| ToolError::ExecutionFailed(error.to_string()))?;
+                    return Ok(spawn_output(format!(
+                        "retained Internal SubWorker {} (child={})",
+                        input.name, row.id
+                    )));
                 }
-                existing
-                    .session
-                    .send_with_id(row.initial_input_id, input.task)
-                    .await
-                    .map_err(|error| ToolError::ExecutionFailed(error.to_string()))?;
-                return Ok(spawn_output(format!(
-                    "retained Internal SubWorker {} (child={})",
-                    input.name, row.id
-                )));
+                if row.registered || row.creation_started {
+                    return Err(ToolError::ExecutionFailed(format!(
+                        "saved child {} is unavailable; inspect restore diagnostic rather than respawn it",
+                        row.id
+                    )));
+                }
             }
-            if row.registered || row.creation_started {
-                return Err(ToolError::ExecutionFailed(format!(
-                    "saved child {} is unavailable; inspect restore diagnostic rather than respawn it",
-                    row.id
-                )));
-            }
-            Some(row)
-        } else {
-            None
-        };
-        #[cfg(test)]
-        self.fail_creation_at(CreationCheckpoint::Reserved)?;
-        let name_reservation = self
+        }
+        let mut name_reservation = self
             .registry
             .reserve_internal_name(input.name.clone())
             .map_err(|error| ToolError::InvalidArgument(error.to_string()))?;
 
-        let workdir_rules = parse_workdir_scope(&input.scope)?;
-        let workdir_tool_broker = require_workdir_tool_broker(self.workdir_tool_broker.as_ref())?;
-        let tool_scopes = routed_workdir_tool_scopes(
-            workdir_tool_broker,
-            input.cwd.as_deref(),
-            workdir_rules,
-            input.command,
-        )?;
-        let workdir_scope = workdir_tool_broker
-            .scope(tool_scopes)
-            .await
-            .map_err(|error| {
-                ToolError::InvalidArgument(format!("scope parent-owned Workdir tools: {error}"))
-            })?;
-        let workdir_scope = Arc::new(workdir_scope);
+        let prepared = async {
+            let workdir_rules = parse_workdir_scope(&input.scope)?;
+            let workdir_tool_broker =
+                require_workdir_tool_broker(self.workdir_tool_broker.as_ref())?;
+            let tool_scopes = routed_workdir_tool_scopes(
+                workdir_tool_broker,
+                input.cwd.as_deref(),
+                workdir_rules,
+                input.command,
+            )?;
+            let spawn_selector =
+                parse_spawn_profile_selector(input.profile.as_deref()).map_err(|msg| {
+                    ToolError::InvalidArgument(format!(
+                        "{msg}{}",
+                        self.available_profiles.error_suffix()
+                    ))
+                })?;
+            let scope_allow = Vec::new();
+            let spawn_config_json = self
+                .build_spawn_config_json(
+                    &input.name,
+                    input.instruction.as_deref(),
+                    &scope_allow,
+                    spawn_selector,
+                )
+                .map_err(|e| ToolError::InvalidArgument(format!("{e}")))?;
 
-        let spawn_selector =
-            parse_spawn_profile_selector(input.profile.as_deref()).map_err(|msg| {
-                ToolError::InvalidArgument(format!(
-                    "{msg}{}",
-                    self.available_profiles.error_suffix()
-                ))
+            let mut child_config: WorkerManifestConfig = serde_json::from_str(&spawn_config_json)
+                .map_err(|error| {
+                ToolError::ExecutionFailed(format!("resolve child manifest: {error}"))
             })?;
-        let scope_allow = Vec::new();
-        let spawn_config_json = self
-            .build_spawn_config_json(
-                &input.name,
-                input.instruction.as_deref(),
-                &scope_allow,
-                spawn_selector,
+            child_config.delegation_scope = ScopeConfig {
+                allow: scope_allow.clone(),
+                deny: Vec::new(),
+            };
+            let mut child_manifest = WorkerManifest::try_from(
+                WorkerManifestConfig::resolution_defaults().merge(child_config),
             )
-            .map_err(|e| ToolError::InvalidArgument(format!("{e}")))?;
-
-        let mut child_config: WorkerManifestConfig = serde_json::from_str(&spawn_config_json)
             .map_err(|error| {
                 ToolError::ExecutionFailed(format!("resolve child manifest: {error}"))
             })?;
-        child_config.delegation_scope = ScopeConfig {
-            allow: scope_allow.clone(),
-            deny: Vec::new(),
-        };
-        let mut child_manifest = WorkerManifest::try_from(
-            WorkerManifestConfig::resolution_defaults().merge(child_config),
-        )
-        .map_err(|error| ToolError::ExecutionFailed(format!("resolve child manifest: {error}")))?;
-        prepare_child_subjektiv_policy(&mut child_manifest).map_err(ToolError::ExecutionFailed)?;
-        // Delegated children stay bound to their scoped session and cannot use
-        // Workspace attachment tools to replace it with parent-level authority.
-        child_manifest.feature.manage_workdir.enabled = false;
-        // Internal children (including Reviewers) have no Backend Drive identity or approved
-        // child scope. Profiles and the parent's current Drive grant cannot delegate it.
-        child_manifest.feature.drive.enabled = false;
-        let reviewer_capability = input.review.as_ref().map(|review| {
-            (
-                review.ticket_id.clone(),
-                review.merge_request_id.clone(),
-                format!(
-                    "{}{}",
-                    uuid::Uuid::now_v7().simple(),
-                    uuid::Uuid::now_v7().simple()
-                ),
+            prepare_child_subjektiv_policy(&mut child_manifest)
+                .map_err(ToolError::ExecutionFailed)?;
+            crate::prompt::system::SystemPromptTemplate::parse(
+                &child_manifest.engine.instruction,
+                self.prompt_loader.clone(),
             )
-        });
-        let mut reviewer_client = None;
-        let child_workspace_context =
-            if let Some((ticket_id, merge_request_id, capability_token)) = &reviewer_capability {
-                let workspace_id =
-                    self.workspace_context
-                        .workspace_id()
-                        .cloned()
-                        .ok_or_else(|| {
-                            ToolError::InvalidArgument(
-                                "reviewer handoff requires Workspace identity".to_string(),
-                            )
-                        })?;
-                let parent_client = self.workspace_context.client_handle();
-                if !parent_client.is_available() {
-                    return Err(ToolError::InvalidArgument(
-                        "reviewer handoff requires Workspace API authority".to_string(),
+            .map_err(|error| {
+                ToolError::InvalidArgument(format!("resolve child instruction: {error}"))
+            })?;
+            // Delegated children stay bound to their scoped session and cannot use
+            // Workspace attachment tools to replace it with parent-level authority.
+            child_manifest.feature.manage_workdir.enabled = false;
+            // Internal children (including Reviewers) have no Backend Drive identity or approved
+            // child scope. Profiles and the parent's current Drive grant cannot delegate it.
+            child_manifest.feature.drive.enabled = false;
+            let reviewer_capability = input.review.as_ref().map(|review| {
+                (
+                    review.ticket_id.clone(),
+                    review.merge_request_id.clone(),
+                    format!(
+                        "{}{}",
+                        uuid::Uuid::now_v7().simple(),
+                        uuid::Uuid::now_v7().simple()
+                    ),
+                )
+            });
+            let mut reviewer_client = None;
+            let child_workspace_context =
+                if let Some((ticket_id, merge_request_id, capability_token)) = &reviewer_capability
+                {
+                    let workspace_id =
+                        self.workspace_context
+                            .workspace_id()
+                            .cloned()
+                            .ok_or_else(|| {
+                                ToolError::InvalidArgument(
+                                    "reviewer handoff requires Workspace identity".to_string(),
+                                )
+                            })?;
+                    let parent_client = self.workspace_context.client_handle();
+                    if !parent_client.is_available() {
+                        return Err(ToolError::InvalidArgument(
+                            "reviewer handoff requires Workspace API authority".to_string(),
+                        ));
+                    }
+                    let child_client = Arc::new(ReviewerChildWorkspaceClient::new(
+                        parent_client.clone(),
+                        ReviewerContext {
+                            ticket_id: ticket_id.clone(),
+                            merge_request_id: merge_request_id.clone(),
+                        },
+                        capability_token.clone(),
                     ));
+                    reviewer_client = Some(child_client.clone());
+                    crate::worker::WorkerWorkspaceContext::with_client(
+                        Some(workspace_id),
+                        child_client,
+                    )
+                } else {
+                    self.workspace_context.clone()
+                };
+            let child_workspace_context = restrict_internal_child_drive(child_workspace_context);
+            // Reviewer and Drive wrappers replace Workspace authority independently.
+            // Reattach only an explicit model supply for this child's descendants;
+            // never inherit the parent's actual engine client or Workspace grants.
+            let child_workspace_context = match &self.internal_client_override {
+                Some(client) => {
+                    child_workspace_context.with_internal_model_client(client.clone_boxed())
                 }
-                let child_client = Arc::new(ReviewerChildWorkspaceClient::new(
-                    parent_client.clone(),
-                    ReviewerContext {
-                        ticket_id: ticket_id.clone(),
-                        merge_request_id: merge_request_id.clone(),
-                    },
-                    capability_token.clone(),
-                ));
-                reviewer_client = Some(child_client.clone());
-                crate::worker::WorkerWorkspaceContext::with_client(Some(workspace_id), child_client)
-            } else {
-                self.workspace_context.clone()
+                None => child_workspace_context,
             };
-        let child_workspace_context = restrict_internal_child_drive(child_workspace_context);
-        // Reviewer and Drive wrappers replace Workspace authority independently.
-        // Reattach only an explicit model supply for this child's descendants;
-        // never inherit the parent's actual engine client or Workspace grants.
-        let child_workspace_context = match &self.internal_client_override {
-            Some(client) => {
-                child_workspace_context.with_internal_model_client(client.clone_boxed())
+            #[cfg(test)]
+            {
+                *self.installed_child_workspace_client.lock().unwrap() =
+                    Some(child_workspace_context.client_handle());
             }
-            None => child_workspace_context,
-        };
-        #[cfg(test)]
-        {
-            *self.installed_child_workspace_client.lock().unwrap() =
-                Some(child_workspace_context.client_handle());
-        }
-        let record = if let (Some(persistence), Some(row)) = (&persistence, &durable) {
-            let store = persistence.child_store(row.id, true).map_err(|error| {
-                ToolError::ExecutionFailed(format!("open reserved child: {error}"))
-            })?;
-            // Fence publication before the Worker can write metadata or a Session.
-            // Allocation alone only makes an empty store. Once this is saved,
-            // exact replay must validate its canonical data, never recreate it.
-            if let Err(error) = persistence.mark_creation_started(row.id) {
-                workdir_scope.close().await.map_err(|close| {
-                    ToolError::ExecutionFailed(format!(
-                        "{error}; close reserved child scope: {close}"
-                    ))
+            // The call-owned guard holds admission and provisional resources.
+            // The ledger records operation identity, never an independent name lease.
+            let workdir_scope = Arc::new(workdir_tool_broker.scope(tool_scopes).await.map_err(
+                |error| {
+                    ToolError::InvalidArgument(format!("scope parent-owned Workdir tools: {error}"))
+                },
+            )?);
+            name_reservation.own_scope(workdir_scope.clone());
+            let durable = if let (Some(persistence), Some((operation, config))) =
+                (&persistence, saved_spawn)
+            {
+                Some(
+                    persistence
+                        .ensure_operation(operation, &input.name, config)
+                        .map_err(|error| ToolError::ExecutionFailed(error.to_string()))?,
+                )
+            } else {
+                None
+            };
+            #[cfg(test)]
+            self.pause_creation_at(CreationCheckpoint::OperationRecorded)
+                .await;
+            #[cfg(test)]
+            self.fail_creation_at(CreationCheckpoint::OperationRecorded)?;
+            let record = if let (Some(persistence), Some(row)) = (&persistence, &durable) {
+                let store = persistence.child_store(row.id, true).map_err(|error| {
+                    ToolError::ExecutionFailed(format!("open reserved child: {error}"))
                 })?;
-                return Err(ToolError::ExecutionFailed(error.to_string()));
-            }
-            self.build_child_record(
-                input.name.clone(),
-                child_manifest,
-                child_workspace_context,
-                store,
-                workdir_scope.clone(),
-                scope_allow,
-                row.registered,
-            )
-            .await?
-        } else {
-            self.build_child_record(
-                input.name.clone(),
-                child_manifest,
-                child_workspace_context,
-                EphemeralSessionStore::default(),
-                workdir_scope.clone(),
-                scope_allow,
-                false,
-            )
-            .await?
-        };
-        let session = record.session.clone();
-        #[cfg(test)]
-        if let Err(error) = self.fail_creation_at(CreationCheckpoint::Materialized) {
-            session.stop().await.map_err(|stop| {
-                ToolError::ExecutionFailed(format!("{error}; stop checkpoint child: {stop}"))
-            })?;
-            workdir_scope.close().await.map_err(|close| {
-                ToolError::ExecutionFailed(format!("{error}; close checkpoint scope: {close}"))
-            })?;
-            return Err(error);
-        }
+                // Fence publication before the Worker can write metadata or a Session.
+                // Allocation alone only makes an empty store. Once this is saved,
+                // exact replay must validate its canonical data, never recreate it.
+                persistence
+                    .mark_creation_started(row.id)
+                    .map_err(|error| ToolError::ExecutionFailed(error.to_string()))?;
+                self.build_child_record(
+                    input.name.clone(),
+                    Some(row.id),
+                    child_manifest,
+                    child_workspace_context,
+                    store,
+                    workdir_scope.clone(),
+                    scope_allow,
+                    row.registered,
+                )
+                .await?
+            } else {
+                self.build_child_record(
+                    input.name.clone(),
+                    None,
+                    child_manifest,
+                    child_workspace_context,
+                    EphemeralSessionStore::default(),
+                    workdir_scope.clone(),
+                    scope_allow,
+                    false,
+                )
+                .await?
+            };
+            name_reservation.own_child(record.clone());
+            let session = record.session.clone();
+            #[cfg(test)]
+            self.pause_creation_at(CreationCheckpoint::Materialized)
+                .await;
+            #[cfg(test)]
+            self.fail_creation_at(CreationCheckpoint::Materialized)?;
 
-        let mut review_receipt = None;
-        if let Some((ticket_id, merge_request_id, capability_token)) = &reviewer_capability {
-            let workspace_id = self.workspace_context.workspace_id().ok_or_else(|| {
-                ToolError::ExecutionFailed("review capability lost Workspace identity".to_string())
-            })?;
-            let child_session_id = session.session_id_string();
-            let child_registration = WorkspaceRequest::json(
-                WorkspaceRequestMethod::Post,
-                format!(
-                    "/api/w/{}/internal/reviewer-child-sessions",
-                    workspace_id.as_str()
-                ),
-                serde_json::json!({"child_session_id": child_session_id}).to_string(),
-            );
-            let child_response = match self.workspace_context.client().execute(child_registration) {
-                Ok(response) => response,
-                Err(_) => {
-                    let _ = session.stop().await;
-                    let _ = workdir_scope.close().await;
+            let mut review_receipt = None;
+            if let Some((ticket_id, merge_request_id, capability_token)) = &reviewer_capability {
+                let workspace_id = self.workspace_context.workspace_id().ok_or_else(|| {
+                    ToolError::ExecutionFailed(
+                        "review capability lost Workspace identity".to_string(),
+                    )
+                })?;
+                let child_session_id = session.session_id_string();
+                let child_registration = WorkspaceRequest::json(
+                    WorkspaceRequestMethod::Post,
+                    format!(
+                        "/api/w/{}/internal/reviewer-child-sessions",
+                        workspace_id.as_str()
+                    ),
+                    serde_json::json!({"child_session_id": child_session_id}).to_string(),
+                );
+                let child_response =
+                    match self.workspace_context.client().execute(child_registration) {
+                        Ok(response) => response,
+                        Err(_) => {
+                            return Err(reviewer_launch_failure(
+                                "child session registration",
+                                None,
+                                false,
+                            ));
+                        }
+                    };
+                if !child_response.is_success() {
                     return Err(reviewer_launch_failure(
                         "child session registration",
-                        None,
+                        Some(&child_response),
                         false,
                     ));
                 }
-            };
-            if !child_response.is_success() {
-                let _ = session.stop().await;
-                let _ = workdir_scope.close().await;
-                return Err(reviewer_launch_failure(
-                    "child session registration",
-                    Some(&child_response),
-                    false,
-                ));
+                let body = serde_json::json!({
+                    "ticket_id": ticket_id,
+                    "child_session_id": child_session_id,
+                    "capability_token": capability_token,
+                });
+                let request = WorkspaceRequest::json(
+                    WorkspaceRequestMethod::Post,
+                    format!(
+                        "/api/w/{}/merge-requests/{}/review-capabilities",
+                        workspace_id.as_str(),
+                        merge_request_id
+                    ),
+                    body.to_string(),
+                );
+                let response = match self.workspace_context.client().execute(request) {
+                    Ok(response) => response,
+                    Err(_) => {
+                        return Err(reviewer_launch_failure(
+                            "request registration transport",
+                            None,
+                            true,
+                        ));
+                    }
+                };
+                review_receipt = match decode_review_request_receipt(&response) {
+                    Ok(receipt) => receipt,
+                    Err(error) => {
+                        return Err(error);
+                    }
+                };
             }
-            let body = serde_json::json!({
-                "ticket_id": ticket_id,
-                "child_session_id": child_session_id,
-                "capability_token": capability_token,
-            });
-            let request = WorkspaceRequest::json(
-                WorkspaceRequestMethod::Post,
-                format!(
-                    "/api/w/{}/merge-requests/{}/review-capabilities",
-                    workspace_id.as_str(),
-                    merge_request_id
-                ),
-                body.to_string(),
-            );
-            let response = match self.workspace_context.client().execute(request) {
-                Ok(response) => response,
-                Err(_) => {
-                    let _ = session.stop().await;
-                    let _ = workdir_scope.close().await;
-                    return Err(reviewer_launch_failure(
-                        "request registration transport",
-                        None,
-                        true,
-                    ));
-                }
-            };
-            review_receipt = match decode_review_request_receipt(&response) {
-                Ok(receipt) => receipt,
-                Err(error) => {
-                    let _ = session.stop().await;
-                    let _ = workdir_scope.close().await;
-                    return Err(error);
-                }
-            };
-        }
 
-        if let Some(client) = reviewer_client {
-            let receipt = review_receipt
-                .as_ref()
-                .ok_or_else(|| reviewer_launch_unknown("missing exact request receipt", None))?;
-            let binding = client
-                .bind_registered_request(&session.session_id_string(), &receipt.request_event_id)
-                .map_err(|_| reviewer_launch_unknown("original request binding", None))?;
-            if let (Some(persistence), Some(row)) = (&persistence, &durable) {
-                persistence
-                    .bind_review(row.id, binding.clone())
-                    .map_err(|_| reviewer_launch_unknown("private binding persistence", None))?;
+            if let Some(client) = reviewer_client {
+                let receipt = review_receipt.as_ref().ok_or_else(|| {
+                    reviewer_launch_unknown("missing exact request receipt", None)
+                })?;
+                let binding = client
+                    .bind_registered_request(
+                        &session.session_id_string(),
+                        &receipt.request_event_id,
+                    )
+                    .map_err(|_| reviewer_launch_unknown("original request binding", None))?;
+                if let (Some(persistence), Some(row)) = (&persistence, &durable) {
+                    persistence
+                        .bind_review(row.id, binding.clone())
+                        .map_err(|_| {
+                            reviewer_launch_unknown("private binding persistence", None)
+                        })?;
+                }
+                let review = input
+                    .review
+                    .as_ref()
+                    .expect("reviewer capability requires review");
+                session.bind_reviewer_continuation(
+                    binding,
+                    self.workspace_context.client_handle(),
+                    ReviewerContext {
+                        ticket_id: review.ticket_id.clone(),
+                        merge_request_id: review.merge_request_id.clone(),
+                    },
+                );
             }
-            let review = input
-                .review
-                .as_ref()
-                .expect("reviewer capability requires review");
-            session.bind_reviewer_continuation(
-                binding,
-                self.workspace_context.client_handle(),
-                ReviewerContext {
-                    ticket_id: review.ticket_id.clone(),
-                    merge_request_id: review.merge_request_id.clone(),
-                },
-            );
-        }
 
-        if let (Some(persistence), Some(row)) = (&persistence, &durable) {
-            persistence
-                .mark_registered(row.id)
-                .map_err(|error| ToolError::ExecutionFailed(error.to_string()))?;
+            Ok::<_, ToolError>((record, review_receipt, durable))
         }
+        .await;
+        let (record, review_receipt, durable) = match prepared {
+            Ok(prepared) => prepared,
+            Err(error) => {
+                name_reservation
+                    .rollback()
+                    .await
+                    .map_err(|cleanup| ToolError::ExecutionFailed(format!("{error}; {cleanup}")))?;
+                return Err(error);
+            }
+        };
+        let session = record.session.clone();
         if let Err(error) = name_reservation.commit(record).await {
             return Err(ToolError::ExecutionFailed(format!(
                 "register Internal Worker session: {error}"
             )));
         }
+        if let (Some(persistence), Some(row)) = (&persistence, &durable) {
+            persistence.mark_registered(row.id).map_err(|error| {
+                ToolError::ExecutionFailed(format!(
+                    "Internal SubWorker {} was created, but recording its publication is unconfirmed: {error}; inspect the existing child rather than launch a replacement",
+                    row.id,
+                ))
+            })?;
+        }
+        #[cfg(test)]
+        self.pause_creation_at(CreationCheckpoint::Registered).await;
         #[cfg(test)]
         self.fail_creation_at(CreationCheckpoint::Registered)?;
         let request_event_id = review_receipt
@@ -1482,7 +1611,10 @@ impl Tool for SubWorkerSpawnTool {
             .unwrap_or_else(protocol::new_submission_request_id);
         if let Err(error) = session.send_with_id(input_id, task).await {
             let _ = session.stop().await;
-            let _ = self.registry.remove_internal(&input.name).await;
+            let _ = self
+                .registry
+                .remove_internal_exact(&input.name, &session.session_id_string())
+                .await;
             return Err(ToolError::ExecutionFailed(format!(
                 "start Internal Worker session: {error}"
             )));

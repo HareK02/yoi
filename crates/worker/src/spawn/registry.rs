@@ -285,10 +285,53 @@ pub(crate) struct InternalSpawnReservation {
     registry: Arc<SpawnedWorkerRegistry>,
     worker_name: String,
     committed: bool,
+    scope: Option<Arc<workdir::WorkdirScopeLeaseSet>>,
+    child: Option<InternalSpawnedWorkerRecord>,
 }
 
 impl InternalSpawnReservation {
+    pub(crate) fn own_scope(&mut self, scope: Arc<workdir::WorkdirScopeLeaseSet>) {
+        self.scope = Some(scope);
+    }
+
+    pub(crate) fn own_child(&mut self, child: InternalSpawnedWorkerRecord) {
+        self.scope = Some(child.workdir_tool_scope.clone());
+        self.child = Some(child);
+    }
+
+    pub(crate) async fn rollback(&mut self) -> io::Result<()> {
+        let mut failures = Vec::new();
+        if let Some(child) = &self.child {
+            if let Err(error) = child.session.stop().await {
+                failures.push(format!("stop unpublished Internal SubWorker: {error}"));
+            }
+            if let Err(error) = Box::pin(child.child_registry.shutdown_internal()).await {
+                failures.push(format!(
+                    "stop unpublished Internal SubWorker descendants: {error}"
+                ));
+            }
+        }
+        if let Some(scope) = &self.scope {
+            if let Err(error) = scope.close().await {
+                failures.push(format!(
+                    "close unpublished Internal SubWorker Workdir tools: {error}"
+                ));
+            }
+        }
+        self.child = None;
+        self.scope = None;
+        if failures.is_empty() {
+            Ok(())
+        } else {
+            self.registry
+                .internal_spawn_cleanup_failed
+                .store(true, Ordering::Release);
+            Err(io::Error::other(failures.join("; ")))
+        }
+    }
+
     pub(crate) async fn commit(mut self, record: InternalSpawnedWorkerRecord) -> io::Result<()> {
+        self.own_child(record.clone());
         let rejection = if record.worker_name != self.worker_name {
             Some(io::Error::new(
                 io::ErrorKind::InvalidInput,
@@ -303,6 +346,14 @@ impl InternalSpawnReservation {
                             "internal SubWorker registry is shutting down",
                         ))
                     } else {
+                        self.registry
+                            .retained_records
+                            .lock()
+                            .unwrap()
+                            .retain(|retained| {
+                                retained.session.session_id_string()
+                                    != record.session.session_id_string()
+                            });
                         records.push(record.clone());
                         None
                     }
@@ -313,31 +364,13 @@ impl InternalSpawnReservation {
             }
         };
         if let Some(error) = rejection {
-            let mut cleanup_failures = Vec::new();
-            if let Err(cleanup) = record.session.stop().await {
-                cleanup_failures.push(format!("stop rejected Internal SubWorker: {cleanup}"));
-            }
-            if let Err(cleanup) = Box::pin(record.child_registry.shutdown_internal()).await {
-                cleanup_failures.push(format!(
-                    "stop rejected Internal SubWorker descendants: {cleanup}"
-                ));
-            }
-            if let Err(cleanup) = record.workdir_tool_scope.close().await {
-                cleanup_failures.push(format!(
-                    "close rejected Internal SubWorker Workdir tools: {cleanup}"
-                ));
-            }
-            if cleanup_failures.is_empty() {
-                return Err(error);
-            }
-            self.registry
-                .internal_spawn_cleanup_failed
-                .store(true, Ordering::Release);
-            return Err(io::Error::other(format!(
-                "{error}; {}",
-                cleanup_failures.join("; ")
-            )));
+            return match self.rollback().await {
+                Ok(()) => Err(error),
+                Err(cleanup) => Err(io::Error::other(format!("{error}; {cleanup}"))),
+            };
         }
+        self.child = None;
+        self.scope = None;
         self.registry.start_protocol_forwarding(record);
         self.committed = true;
         Ok(())
@@ -346,6 +379,23 @@ impl InternalSpawnReservation {
 
 impl Drop for InternalSpawnReservation {
     fn drop(&mut self) {
+        if !self.committed && (self.scope.is_some() || self.child.is_some()) {
+            // Cancellation transfers the unfinished creation, including its name
+            // and pending-spawn count, to cleanup owned by the parent registry.
+            let mut cleanup = Self {
+                registry: self.registry.clone(),
+                worker_name: self.worker_name.clone(),
+                committed: false,
+                scope: self.scope.take(),
+                child: self.child.take(),
+            };
+            tokio::spawn(async move {
+                if let Err(error) = cleanup.rollback().await {
+                    tracing::warn!(%error, "cancelled Internal SubWorker creation cleanup failed");
+                }
+            });
+            return;
+        }
         if !self.committed {
             if let Ok(mut names) = self.registry.internal_names.lock() {
                 names.remove(&self.worker_name);
@@ -701,6 +751,8 @@ impl SpawnedWorkerRegistry {
             registry: Arc::clone(self),
             worker_name,
             committed: false,
+            scope: None,
+            child: None,
         })
     }
 
@@ -2997,6 +3049,42 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn cancelled_creation_keeps_cleanup_owned_until_shutdown_drains_it() {
+        let registry = registry();
+        let (record, _events) =
+            record("cancelled-child", InternalWorkerVisibility::ParentClient).await;
+        let session = record.session.clone();
+        let scope = record.workdir_tool_scope.clone();
+        let (ready, reached) = tokio::sync::oneshot::channel();
+        let creation_registry = registry.clone();
+        let creation = tokio::spawn(async move {
+            let mut reservation = creation_registry
+                .reserve_internal_name("cancelled-child".into())
+                .unwrap();
+            reservation.own_child(record);
+            ready.send(()).unwrap();
+            std::future::pending::<()>().await;
+            drop(reservation);
+        });
+        reached.await.unwrap();
+        creation.abort();
+        assert!(creation.await.unwrap_err().is_cancelled());
+        tokio::time::timeout(Duration::from_secs(5), registry.shutdown_internal())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(session.status(), WorkerStatus::Stopped);
+        assert!(!scope.is_active());
+        assert!(registry.list_internal().is_empty());
+        registry.reopen_internal();
+        drop(
+            registry
+                .reserve_internal_name("cancelled-child".into())
+                .unwrap(),
+        );
+    }
+
+    #[tokio::test]
     async fn rejected_spawn_cleanup_failure_keeps_shutdown_failed_closed() {
         let registry = registry();
         let reservation = registry
@@ -3017,7 +3105,7 @@ mod tests {
         assert!(
             error
                 .to_string()
-                .contains("stop rejected Internal SubWorker")
+                .contains("stop unpublished Internal SubWorker")
         );
         let shutdown_error = shutdown.await.unwrap().unwrap_err();
         assert!(

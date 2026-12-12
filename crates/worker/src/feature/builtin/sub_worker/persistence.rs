@@ -1,13 +1,16 @@
 //! Feature-owned durable identities for Internal SubWorkers.
 //!
 //! Construct one root per external storage and clone/derive views from it. The
-//! shared mutex serializes reads, reservations, publication and child-store
+//! shared mutex serializes reads, operation recording, publication and child-store
 //! acquisition; independently opened roots are not a cross-process lock. An
 //! unexpected disk replacement fails closed instead of overwriting another writer.
 //!
+//! Rows are operation/child evidence, not independent name reservations. The Host
+//! owns live name admission; different operations may retain the same parent/name.
 //! Only spawn configuration and lifecycle intent belong here. Session identity,
 //! active Segment and manifest metadata belong exclusively to the child store.
-//! A successful reservation must precede scope delegation or Session creation.
+//! Spawn preflight and reversible scope admission precede durable recording.
+//! The operation row and creation fence must precede Worker/Session publication.
 
 use std::collections::{HashMap, HashSet};
 use std::io;
@@ -19,7 +22,7 @@ use session_store::WorkerMetadata;
 use session_store::external_storage::{FeatureChildStore, FeatureExternalStorage};
 use uuid::Uuid;
 
-const REGISTRY_VERSION: u32 = 2;
+const REGISTRY_VERSION: u32 = 3;
 
 /// A retained identity, not a Session or a claim that a Worker is running.
 ///
@@ -40,7 +43,7 @@ pub(crate) struct ChildRecord {
     pub(crate) review_binding: Option<crate::worker::ReviewerContinuationBinding>,
     pub(crate) registered: bool,
     /// Allocation may have published child data. Missing/corrupt data after this
-    /// fence is never an unused reservation. Older rows lack that evidence, so
+    /// fence is never an unused identity. Older rows lack that evidence, so
     /// conservatively treat them as already allocated, not safe to recreate.
     #[serde(default = "creation_may_have_started")]
     pub(crate) creation_started: bool,
@@ -154,29 +157,66 @@ impl SubWorkerPersistence {
             .map_err(|_| io::Error::other("SubWorker notification delivery lock poisoned"))
     }
 
-    /// Includes stopped historical identities. Use `get` for the current name.
+    /// Includes stopped historical identities and same-name operation attempts.
     pub(crate) fn rows(&self) -> io::Result<Vec<ChildRecord>> {
         self.lock()?.rows(self.storage.as_ref(), self.parent_id)
     }
 
-    /// Returns only the non-stopped identity currently occupying this name.
+    /// Read a direct child's evidence by UUID, including its explicit stop intent.
+    pub(crate) fn row(&self, id: Uuid) -> io::Result<ChildRecord> {
+        self.lock()?
+            .check_child(self.storage.as_ref(), self.parent_id, id, false)
+    }
+
+    /// Singleton convenience for tests, never a live name-admission decision.
+    #[cfg(test)]
     pub(crate) fn get(&self, name: &str) -> io::Result<Option<ChildRecord>> {
-        Ok(self
+        let mut matches = self
             .rows()?
             .into_iter()
-            .find(|row| row.name == name && !row.stop_requested))
+            .filter(|row| row.name == name && !row.stop_requested);
+        let row = matches.next();
+        if matches.next().is_some() {
+            return Err(invalid(
+                "multiple non-stopped SubWorker rows match this name",
+            ));
+        }
+        Ok(row)
+    }
+
+    /// Inspect exact spawn replay without publishing an operation row.
+    pub(crate) fn find_operation(
+        &self,
+        operation_id: &str,
+        name: &str,
+        spawn_config: &Value,
+    ) -> io::Result<Option<ChildRecord>> {
+        validate_input(operation_id, name)?;
+        let row = self
+            .rows()?
+            .into_iter()
+            .find(|row| row.operation_id == operation_id);
+        if let Some(row) = &row
+            && (row.name != name || row.config != *spawn_config)
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::AlreadyExists,
+                "SubWorker operation key was used with different input",
+            ));
+        }
+        Ok(row)
     }
 
     /// Idempotency is scoped to this parent and binds both name and exact JSON
-    /// configuration. A replay of a stopped operation returns that old identity;
-    /// it never aliases a replacement occupying the same name.
-    pub(crate) fn reserve(
+    /// configuration. Different operation IDs may share a name without stopping
+    /// earlier rows. Replay always returns the original identity, even if stopped.
+    pub(crate) fn ensure_operation(
         &self,
         operation_id: &str,
         name: &str,
         spawn_config: Value,
     ) -> io::Result<ChildRecord> {
-        self.mutate(Mutation::Reserve {
+        self.mutate(Mutation::EnsureOperation {
             operation_id: operation_id.to_owned(),
             name: name.to_owned(),
             config: spawn_config,
@@ -242,7 +282,7 @@ impl SubWorkerPersistence {
         self.mutate(Mutation::MarkRegistered(id)).map(|_| ())
     }
 
-    /// Durable explicit stop intent frees the name, but never deletes its row.
+    /// Retain explicit stop intent without deleting the operation/child evidence.
     /// The Host still owns stopping execution and reclaiming delegated resources.
     pub(crate) fn request_stop(&self, id: Uuid) -> io::Result<()> {
         self.mutate(Mutation::RequestStop(id)).map(|_| ())
@@ -290,8 +330,8 @@ impl SubWorkerPersistence {
                 "potentially published SubWorker store cannot be allocated again",
             ));
         }
-        // Keep the shared lock through acquisition: stop/name reuse cannot race
-        // the validation. This is a store handle, not fresh execution authority.
+        // Keep the shared lock through acquisition so stop cannot race validation.
+        // This is a store handle, not fresh execution authority.
         self.storage
             .child_store(row.id, &row.name, create)
             .map_err(io::Error::other)
@@ -328,7 +368,7 @@ impl RegistryStorage for FeatureExternalStorage {
 
 #[derive(Clone, PartialEq, Eq)]
 enum Mutation {
-    Reserve {
+    EnsureOperation {
         operation_id: String,
         name: String,
         config: Value,
@@ -373,25 +413,31 @@ impl RegistryState {
     fn open(storage: &dyn RegistryStorage) -> io::Result<Self> {
         let (registry, bytes) = match storage.read_registry()? {
             Some(bytes) => {
-                // Owner-locked v1 -> v2 migration retains identity/input/config
-                // byte values. A legacy review has no reconstructable capability.
+                // The storage capability retains the exclusive namespace writer.
+                // Migrate v1/v2 under that owner lock without changing saved
+                // identities/config. Legacy v1 reviews have no saved capability.
                 let value: Value = serde_json::from_slice(&bytes)
                     .map_err(|_| invalid("invalid SubWorker registry"))?;
-                if value.get("version").and_then(Value::as_u64) == Some(1) {
+                let version = value.get("version").and_then(Value::as_u64);
+                if matches!(version, Some(1 | 2)) {
                     let mut migrated = value;
                     migrated["version"] = Value::from(REGISTRY_VERSION);
-                    let rows = migrated
-                        .get_mut("rows")
-                        .and_then(Value::as_array_mut)
-                        .ok_or_else(|| invalid("missing SubWorker rows"))?;
-                    for row in rows {
-                        let row = row
-                            .as_object_mut()
-                            .ok_or_else(|| invalid("invalid SubWorker row"))?;
-                        if row.contains_key("review_binding") {
-                            return Err(invalid("unexpected private binding in legacy registry"));
+                    if version == Some(1) {
+                        let rows = migrated
+                            .get_mut("rows")
+                            .and_then(Value::as_array_mut)
+                            .ok_or_else(|| invalid("missing SubWorker rows"))?;
+                        for row in rows {
+                            let row = row
+                                .as_object_mut()
+                                .ok_or_else(|| invalid("invalid SubWorker row"))?;
+                            if row.contains_key("review_binding") {
+                                return Err(invalid(
+                                    "unexpected private binding in legacy registry",
+                                ));
+                            }
+                            row.insert("review_binding".into(), Value::Null);
                         }
-                        row.insert("review_binding".into(), Value::Null);
                     }
                     let candidate = serde_json::to_vec(&migrated).map_err(io::Error::other)?;
                     let registry = decode(&candidate)?;
@@ -409,7 +455,7 @@ impl RegistryState {
                 };
                 let bytes = encode(&registry)?;
                 // On failure root construction fails. A later open reads the
-                // actual file; no child reservation or side effect exists yet.
+                // actual file; no child operation or side effect exists yet.
                 storage.publish_registry(&bytes)?;
                 (registry, bytes)
             }
@@ -480,7 +526,7 @@ impl RegistryState {
             ));
         }
         if require_active && self.pending.is_some() {
-            // Do not create stores/delegate views while a reservation outcome is
+            // Do not create stores/delegate views while a publication outcome is
             // unresolved, even if the previous file was observed again.
             return Err(pending_error());
         }
@@ -503,7 +549,7 @@ impl RegistryState {
         let retry_unused = self.pending.as_ref().is_some_and(|pending| {
             let (
                 Mutation::MarkCreationStarted(id),
-                Mutation::Reserve {
+                Mutation::EnsureOperation {
                     operation_id,
                     name,
                     config,
@@ -531,7 +577,7 @@ impl RegistryState {
             }
             // Disk still has the exact previous bytes. Retry only the original
             // operation and exact candidate, preserving IDs and secret-bearing
-            // config without producing another key or reservation.
+            // config without producing another key or child identity.
         } else {
             let mut registry = self.registry.clone();
             let (result, changed) = registry.apply(parent_id, &mutation)?;
@@ -606,7 +652,7 @@ impl Registry {
         parent_id: Option<Uuid>,
         mutation: &Mutation,
     ) -> io::Result<(ChildRecord, bool)> {
-        if let Mutation::Reserve {
+        if let Mutation::EnsureOperation {
             operation_id,
             name,
             config,
@@ -625,16 +671,6 @@ impl Registry {
                     ));
                 }
                 return Ok((row.clone(), false));
-            }
-            if self
-                .rows
-                .iter()
-                .any(|row| row.parent_id == parent_id && row.name == *name && !row.stop_requested)
-            {
-                return Err(io::Error::new(
-                    io::ErrorKind::AlreadyExists,
-                    "SubWorker name is already reserved; explicit stop is required for reuse",
-                ));
             }
             let row = ChildRecord {
                 id: Uuid::now_v7(),
@@ -660,7 +696,7 @@ impl Registry {
             | Mutation::RecordError { id, .. }
             | Mutation::MarkNotified { id, .. }
             | Mutation::BindReview { id, .. } => *id,
-            Mutation::Reserve { .. } => unreachable!(),
+            Mutation::EnsureOperation { .. } => unreachable!(),
         };
         // Check scope before taking a mutable reference; UUID possession is not
         // authority to mutate a sibling, ancestor or grandchild.
@@ -701,7 +737,7 @@ impl Registry {
                 validate_source_id(source_id)?;
                 row.last_notified_source = Some(source_id.clone());
             }
-            Mutation::Reserve { .. } => unreachable!(),
+            Mutation::EnsureOperation { .. } => unreachable!(),
         }
         Ok((row.clone(), *row != before))
     }
@@ -712,7 +748,6 @@ impl Registry {
         }
         let mut ids = HashMap::new();
         let mut operations = HashSet::new();
-        let mut active_names = HashSet::new();
         let mut inputs = HashSet::new();
         for row in &self.rows {
             validate_input(&row.operation_id, &row.name)
@@ -722,9 +757,6 @@ impl Registry {
             }
             if !operations.insert((row.parent_id, row.operation_id.as_str())) {
                 return Err(invalid("duplicate scoped SubWorker operation key"));
-            }
-            if !row.stop_requested && !active_names.insert((row.parent_id, row.name.as_str())) {
-                return Err(invalid("duplicate active scoped SubWorker name"));
             }
             if let Some(source) = &row.last_notified_source {
                 validate_source_id(source)
@@ -888,15 +920,15 @@ mod tests {
         })
     }
 
-    fn reservation(operation_id: &str, name: &str) -> Mutation {
-        Mutation::Reserve {
+    fn operation_mutation(operation_id: &str, name: &str) -> Mutation {
+        Mutation::EnsureOperation {
             operation_id: operation_id.to_owned(),
             name: name.to_owned(),
             config: config(),
         }
     }
 
-    fn reserve(
+    fn ensure_operation(
         state: &mut RegistryState,
         disk: &DiskStorage,
         parent: Option<Uuid>,
@@ -904,16 +936,16 @@ mod tests {
         name: &str,
     ) -> ChildRecord {
         state
-            .mutate(disk, parent, reservation(operation, name))
+            .mutate(disk, parent, operation_mutation(operation, name))
             .unwrap()
     }
 
     #[test]
-    fn disk_reserve_reopen_and_exact_idempotency() {
+    fn disk_ensure_operation_reopen_and_exact_idempotency() {
         let disk = DiskStorage::new();
         let mut state = RegistryState::open(&disk).unwrap();
         assert!(decode(&disk.bytes()).unwrap().rows.is_empty());
-        let child = reserve(&mut state, &disk, None, "spawn-1", "reader");
+        let child = ensure_operation(&mut state, &disk, None, "spawn-1", "reader");
         assert!(!child.id.is_nil());
         assert!(!child.initial_input_id.is_empty());
         assert!(!child.registered);
@@ -923,30 +955,29 @@ mod tests {
         let publishes = disk.publishes.get();
         drop(state);
         let mut state = RegistryState::open(&disk).unwrap();
-        assert_eq!(reserve(&mut state, &disk, None, "spawn-1", "reader"), child);
+        assert_eq!(
+            ensure_operation(&mut state, &disk, None, "spawn-1", "reader"),
+            child
+        );
         assert_eq!(disk.bytes(), saved_bytes);
         assert_eq!(disk.publishes.get(), publishes);
         assert_eq!(state.rows(&disk, None).unwrap(), vec![child]);
-        // Reservation does not create Session/manifest/Segment side effects.
+        // Recording an operation does not create Session/manifest/Segment side effects.
         assert_eq!(fs::read_dir(disk.dir.path()).unwrap().count(), 1);
     }
 
     #[test]
-    fn operation_key_binds_name_and_exact_config_and_names_require_stop() {
+    fn operation_key_binds_name_and_exact_config() {
         let disk = DiskStorage::new();
         let mut state = RegistryState::open(&disk).unwrap();
-        reserve(&mut state, &disk, None, "key", "reader");
+        ensure_operation(&mut state, &disk, None, "key", "reader");
         let before = disk.bytes();
-        let changed = Mutation::Reserve {
+        let changed = Mutation::EnsureOperation {
             operation_id: "key".to_owned(),
             name: "reader".to_owned(),
             config: serde_json::json!({"scope": [], "command": true}),
         };
-        for mutation in [
-            changed,
-            reservation("key", "different"),
-            reservation("new-key", "reader"),
-        ] {
+        for mutation in [changed, operation_mutation("key", "different")] {
             assert_eq!(
                 state.mutate(&disk, None, mutation).unwrap_err().kind(),
                 io::ErrorKind::AlreadyExists
@@ -956,10 +987,81 @@ mod tests {
     }
 
     #[test]
+    fn same_name_operations_retain_distinct_evidence_and_exact_replay() {
+        let temp = tempfile::tempdir().unwrap();
+        let storage = Arc::new(FeatureExternalStorage::open(temp.path()).unwrap());
+        let root = SubWorkerPersistence::root(storage.clone()).unwrap();
+        let old = root.ensure_operation("old", "reader", config()).unwrap();
+        root.mark_registered(old.id).unwrap();
+        root.record_error(old.id, Some("saved error".to_owned()))
+            .unwrap();
+        root.mark_notified(old.id, "source:started").unwrap();
+        let old = root.row(old.id).unwrap();
+        let mut new_config = config();
+        new_config["cwd"] = serde_json::json!(".");
+        let new = root
+            .ensure_operation("new", "reader", new_config.clone())
+            .unwrap();
+        assert_ne!(old.id, new.id);
+        assert_ne!(old.initial_input_id, new.initial_input_id);
+        assert!(!old.stop_requested && !new.stop_requested);
+        assert_eq!(root.rows().unwrap(), vec![old.clone(), new.clone()]);
+        assert_eq!(root.row(old.id).unwrap(), old);
+        assert_eq!(root.row(new.id).unwrap(), new);
+        assert_eq!(
+            root.get("reader").unwrap_err().kind(),
+            io::ErrorKind::InvalidData
+        );
+        assert_eq!(root.get("missing").unwrap(), None);
+        assert_eq!(
+            root.find_operation("old", "reader", &config()).unwrap(),
+            Some(old.clone())
+        );
+        assert_eq!(
+            root.find_operation("new", "reader", &new_config).unwrap(),
+            Some(new.clone())
+        );
+        assert_eq!(
+            root.find_operation("absent", "reader", &config()).unwrap(),
+            None
+        );
+        let bytes = storage.read_registry().unwrap().unwrap();
+        for (name, config) in [("other", config()), ("reader", new_config.clone())] {
+            assert_eq!(
+                root.find_operation("old", name, &config)
+                    .unwrap_err()
+                    .kind(),
+                io::ErrorKind::AlreadyExists
+            );
+        }
+        assert_eq!(storage.read_registry().unwrap().unwrap(), bytes);
+        assert!(!temp.path().join("children").exists());
+        drop(root);
+        drop(storage);
+
+        let storage = Arc::new(FeatureExternalStorage::open(temp.path()).unwrap());
+        let root = SubWorkerPersistence::root(storage.clone()).unwrap();
+        assert_eq!(root.rows().unwrap(), vec![old.clone(), new.clone()]);
+        assert_eq!(
+            root.ensure_operation("old", "reader", config()).unwrap(),
+            old
+        );
+        assert_eq!(
+            root.ensure_operation("new", "reader", new_config).unwrap(),
+            new
+        );
+        assert_eq!(storage.read_registry().unwrap().unwrap(), bytes);
+        assert_eq!(
+            root.get("reader").unwrap_err().kind(),
+            io::ErrorKind::InvalidData
+        );
+    }
+
+    #[test]
     fn stop_reuse_retains_old_identity_and_replay_never_redirects() {
         let disk = DiskStorage::new();
         let mut state = RegistryState::open(&disk).unwrap();
-        let old = reserve(&mut state, &disk, None, "old", "reader");
+        let old = ensure_operation(&mut state, &disk, None, "old", "reader");
         state
             .mutate(&disk, None, Mutation::MarkRegistered(old.id))
             .unwrap();
@@ -976,11 +1078,11 @@ mod tests {
         state
             .mutate(&disk, None, Mutation::RequestStop(old.id))
             .unwrap();
-        let new = reserve(&mut state, &disk, None, "new", "reader");
+        let new = ensure_operation(&mut state, &disk, None, "new", "reader");
         assert_ne!(new.id, old.id);
         assert_ne!(new.initial_input_id, old.initial_input_id);
         let mut reopened = RegistryState::open(&disk).unwrap();
-        let replay = reserve(&mut reopened, &disk, None, "old", "reader");
+        let replay = ensure_operation(&mut reopened, &disk, None, "old", "reader");
         assert_eq!(replay.id, old.id);
         assert!(replay.registered && replay.stop_requested);
         assert_eq!(replay.last_error.as_deref(), Some("saved error"));
@@ -1007,12 +1109,12 @@ mod tests {
     fn parent_views_cannot_address_siblings_ancestors_or_grandchildren() {
         let disk = DiskStorage::new();
         let mut state = RegistryState::open(&disk).unwrap();
-        let a = reserve(&mut state, &disk, None, "a", "a");
-        let b = reserve(&mut state, &disk, None, "b", "b");
+        let a = ensure_operation(&mut state, &disk, None, "a", "a");
+        let b = ensure_operation(&mut state, &disk, None, "b", "b");
         state.check_child(&disk, None, a.id, true).unwrap();
         // Same local key/name is independent under different parents.
-        let aa = reserve(&mut state, &disk, Some(a.id), "local-key", "local-name");
-        let ba = reserve(&mut state, &disk, Some(b.id), "local-key", "local-name");
+        let aa = ensure_operation(&mut state, &disk, Some(a.id), "local-key", "local-name");
+        let ba = ensure_operation(&mut state, &disk, Some(b.id), "local-key", "local-name");
         assert_ne!(aa.id, ba.id);
         assert_eq!(state.rows(&disk, Some(a.id)).unwrap(), vec![aa.clone()]);
         assert_eq!(state.rows(&disk, None).unwrap().len(), 2);
@@ -1055,7 +1157,11 @@ mod tests {
         assert!(state.rows(&disk, arbitrary_parent).is_err());
         assert!(
             state
-                .mutate(&disk, arbitrary_parent, reservation("invalid", "invalid"))
+                .mutate(
+                    &disk,
+                    arbitrary_parent,
+                    operation_mutation("invalid", "invalid")
+                )
                 .is_err()
         );
         state
@@ -1066,7 +1172,7 @@ mod tests {
         assert!(state.rows(&disk, Some(aa.id)).is_err());
         assert!(
             state
-                .mutate(&disk, Some(a.id), reservation("late", "late"))
+                .mutate(&disk, Some(a.id), operation_mutation("late", "late"))
                 .is_err()
         );
         assert_eq!(state.rows(&disk, Some(b.id)).unwrap(), vec![ba]);
@@ -1080,7 +1186,7 @@ mod tests {
         disk.failure.set(Failure::BeforeRename);
         assert!(
             state
-                .mutate(&disk, None, reservation("key", "reader"))
+                .mutate(&disk, None, operation_mutation("key", "reader"))
                 .is_err()
         );
         assert_eq!(disk.bytes(), before);
@@ -1091,28 +1197,31 @@ mod tests {
         assert!(state.rows(&disk, None).unwrap().is_empty());
         assert_eq!(
             state
-                .mutate(&disk, None, reservation("other", "reader"))
+                .mutate(&disk, None, operation_mutation("other", "reader"))
                 .unwrap_err()
                 .kind(),
             io::ErrorKind::WouldBlock
         );
         assert_eq!(
             state
-                .mutate(&disk, None, reservation("key", "changed"))
+                .mutate(&disk, None, operation_mutation("key", "changed"))
                 .unwrap_err()
                 .kind(),
             io::ErrorKind::WouldBlock
         );
-        assert_eq!(reserve(&mut state, &disk, None, "key", "reader"), candidate);
+        assert_eq!(
+            ensure_operation(&mut state, &disk, None, "key", "reader"),
+            candidate
+        );
         assert_eq!(disk.bytes(), exact_bytes);
         assert!(state.pending.is_none());
     }
 
     #[test]
-    fn unpublished_creation_fence_only_exact_reserve_reconciles_original_allocation() {
+    fn unpublished_creation_fence_only_exact_operation_reconciles_original_allocation() {
         let disk = DiskStorage::new();
         let mut state = RegistryState::open(&disk).unwrap();
-        let child = reserve(&mut state, &disk, None, "key", "reader");
+        let child = ensure_operation(&mut state, &disk, None, "key", "reader");
         let original = disk.bytes();
         disk.failure.set(Failure::BeforeRename);
         assert!(
@@ -1123,9 +1232,9 @@ mod tests {
         let pending = state.pending.as_ref().unwrap().bytes.clone();
         let publishes = disk.publishes.get();
         for mutation in [
-            reservation("other", "reader"),
-            reservation("key", "changed"),
-            Mutation::Reserve {
+            operation_mutation("other", "reader"),
+            operation_mutation("key", "changed"),
+            Mutation::EnsureOperation {
                 operation_id: "key".into(),
                 name: "reader".into(),
                 config: serde_json::json!({"command": true}),
@@ -1139,12 +1248,15 @@ mod tests {
             assert_eq!(state.pending.as_ref().unwrap().bytes, pending);
             assert_eq!(disk.bytes(), original);
         }
-        assert_eq!(reserve(&mut state, &disk, None, "key", "reader"), child);
+        assert_eq!(
+            ensure_operation(&mut state, &disk, None, "key", "reader"),
+            child
+        );
         assert!(state.pending.is_none());
         assert_eq!(
             disk.publishes.get(),
             publishes,
-            "do not fence an unused scaffold during reserve"
+            "do not fence an unused scaffold during operation replay"
         );
         assert_eq!(disk.bytes(), original);
         state
@@ -1160,14 +1272,17 @@ mod tests {
         disk.failure.set(Failure::AfterRename);
         assert!(
             state
-                .mutate(&disk, None, reservation("key", "reader"))
+                .mutate(&disk, None, operation_mutation("key", "reader"))
                 .is_err()
         );
         assert!(state.registry.rows.is_empty());
         let candidate = state.pending.as_ref().unwrap().result.clone();
         assert_eq!(disk.bytes(), state.pending.as_ref().unwrap().bytes);
         let publishes = disk.publishes.get();
-        assert_eq!(reserve(&mut state, &disk, None, "key", "reader"), candidate);
+        assert_eq!(
+            ensure_operation(&mut state, &disk, None, "key", "reader"),
+            candidate
+        );
         assert_eq!(disk.publishes.get(), publishes);
         assert!(state.pending.is_none());
         let mut reopened = RegistryState::open(&disk).unwrap();
@@ -1178,7 +1293,7 @@ mod tests {
     fn lifecycle_publication_errors_also_rollback_and_reconcile() {
         let disk = DiskStorage::new();
         let mut state = RegistryState::open(&disk).unwrap();
-        let child = reserve(&mut state, &disk, None, "key", "reader");
+        let child = ensure_operation(&mut state, &disk, None, "key", "reader");
         disk.failure.set(Failure::AfterRename);
         assert!(
             state
@@ -1189,7 +1304,7 @@ mod tests {
         // Next operation observes the exact stopped candidate, not old intent.
         assert!(state.rows(&disk, None).unwrap()[0].stop_requested);
         assert!(state.check_child(&disk, None, child.id, true).is_err());
-        let replacement = reserve(&mut state, &disk, None, "replacement", "reader");
+        let replacement = ensure_operation(&mut state, &disk, None, "replacement", "reader");
         assert_ne!(replacement.id, child.id);
     }
 
@@ -1210,7 +1325,7 @@ mod tests {
             assert!(state.rows(&disk, None).is_err());
             assert!(
                 state
-                    .mutate(&disk, None, reservation("key", "reader"))
+                    .mutate(&disk, None, operation_mutation("key", "reader"))
                     .is_err()
             );
             assert_eq!(disk.publishes.get(), publishes);
@@ -1229,7 +1344,7 @@ mod tests {
         disk.failure.set(Failure::AfterRename);
         assert!(
             state
-                .mutate(&disk, None, reservation("key", "reader"))
+                .mutate(&disk, None, operation_mutation("key", "reader"))
                 .is_err()
         );
         let pending = state.pending.as_ref().unwrap().bytes.clone();
@@ -1237,7 +1352,7 @@ mod tests {
         assert!(state.rows(&disk, None).is_err());
         assert!(
             state
-                .mutate(&disk, None, reservation("key", "reader"))
+                .mutate(&disk, None, operation_mutation("key", "reader"))
                 .is_err()
         );
         assert_eq!(state.pending.as_ref().unwrap().bytes, pending);
@@ -1245,10 +1360,10 @@ mod tests {
     }
 
     #[test]
-    fn legacy_rows_without_allocation_evidence_cannot_be_treated_as_unused_reservations() {
+    fn legacy_rows_without_allocation_evidence_cannot_be_treated_as_unused_identities() {
         let disk = DiskStorage::new();
         let mut state = RegistryState::open(&disk).unwrap();
-        let row = reserve(&mut state, &disk, None, "old-operation", "child");
+        let row = ensure_operation(&mut state, &disk, None, "old-operation", "child");
         assert!(!row.creation_started);
         let mut old: Value = serde_json::from_slice(&disk.bytes()).unwrap();
         old["rows"][0]
@@ -1263,77 +1378,131 @@ mod tests {
     }
 
     #[test]
-    fn v1_migration_preserves_identity_and_fences_and_never_invents_review_authority() {
-        let disk = DiskStorage::new();
-        let mut state = RegistryState::open(&disk).unwrap();
-        let root = reserve(&mut state, &disk, None, "original-root", "parent");
-        let child = reserve(
-            &mut state,
-            &disk,
-            Some(root.id),
-            "original-child",
-            "reviewer",
-        );
-        state
-            .mutate(&disk, Some(root.id), Mutation::MarkRegistered(child.id))
-            .unwrap();
-        state
-            .mutate(&disk, Some(root.id), Mutation::RequestStop(child.id))
-            .unwrap();
-        let expected = state.registry.clone();
-        let mut legacy: Value = serde_json::from_slice(&disk.bytes()).unwrap();
-        legacy["version"] = Value::from(1);
-        for row in legacy["rows"].as_array_mut().unwrap() {
-            row.as_object_mut().unwrap().remove("review_binding");
-        }
-        fs::write(disk.path(), serde_json::to_vec(&legacy).unwrap()).unwrap();
-        let migrated = RegistryState::open(&disk).unwrap();
-        assert_eq!(migrated.registry.rows, expected.rows);
-        assert!(
-            migrated
-                .registry
-                .rows
-                .iter()
-                .all(|row| row.review_binding.is_none())
-        );
-        let committed = disk.bytes();
-        let publishes = disk.publishes.get();
-        assert_eq!(decode(&committed).unwrap().rows, expected.rows);
-        assert_eq!(
-            RegistryState::open(&disk).unwrap().registry.rows,
-            expected.rows
-        );
-        assert_eq!(
-            disk.publishes.get(),
-            publishes,
-            "do not republish an applied migration"
-        );
-    }
-
-    #[test]
-    fn v1_migration_publication_failure_preserves_original_or_reopens_committed_candidate() {
-        for failure in [Failure::BeforeRename, Failure::AfterRename] {
+    fn v1_v2_migration_preserves_evidence_and_defaults_missing_creation_fences() {
+        for version in [1, 2] {
             let disk = DiskStorage::new();
             let mut state = RegistryState::open(&disk).unwrap();
-            let expected = reserve(&mut state, &disk, None, "original", "child");
+            let root = ensure_operation(&mut state, &disk, None, "original-root", "parent");
+            let child = ensure_operation(
+                &mut state,
+                &disk,
+                Some(root.id),
+                "original-child",
+                "reviewer",
+            );
+            if version == 2 {
+                let binding = serde_json::from_value(serde_json::json!({
+                    "version": 1,
+                    "workspace_id": "workspace",
+                    "context": {"ticket_id": "ticket", "merge_request_id": "mr"},
+                    "capability_token": "private-test-capability",
+                    "child_session_id": "retained-session",
+                    "request_event_id": "original-request",
+                    "subject_ref": "subject"
+                }))
+                .unwrap();
+                state
+                    .mutate(
+                        &disk,
+                        Some(root.id),
+                        Mutation::BindReview {
+                            id: child.id,
+                            binding,
+                        },
+                    )
+                    .unwrap();
+            }
+            for mutation in [
+                Mutation::MarkRegistered(child.id),
+                Mutation::RecordError {
+                    id: child.id,
+                    error: Some("retained error".to_owned()),
+                },
+                Mutation::MarkNotified {
+                    id: child.id,
+                    source_id: "source:retained".to_owned(),
+                },
+                Mutation::RequestStop(child.id),
+            ] {
+                state.mutate(&disk, Some(root.id), mutation).unwrap();
+            }
+            ensure_operation(&mut state, &disk, Some(root.id), "replacement", "reviewer");
+            let mut expected = state.registry.clone();
+            // Missing evidence is conservative, while explicit false is retained.
+            expected.rows[0].creation_started = true;
             let mut legacy: Value = serde_json::from_slice(&disk.bytes()).unwrap();
-            legacy["version"] = Value::from(1);
+            legacy["version"] = Value::from(version);
             legacy["rows"][0]
                 .as_object_mut()
                 .unwrap()
-                .remove("review_binding");
-            let bytes = serde_json::to_vec(&legacy).unwrap();
-            fs::write(disk.path(), &bytes).unwrap();
-            disk.failure.set(failure);
-            assert!(RegistryState::open(&disk).is_err());
-            if matches!(failure, Failure::BeforeRename) {
-                assert_eq!(disk.bytes(), bytes);
-            } else {
-                assert_eq!(decode(&disk.bytes()).unwrap().rows, vec![expected.clone()]);
+                .remove("creation_started");
+            if version == 1 {
+                for row in legacy["rows"].as_array_mut().unwrap() {
+                    row.as_object_mut().unwrap().remove("review_binding");
+                }
             }
-            let reopened = RegistryState::open(&disk).unwrap();
-            assert_eq!(reopened.registry.rows, vec![expected]);
-            assert!(reopened.registry.rows[0].review_binding.is_none());
+            fs::write(disk.path(), serde_json::to_vec(&legacy).unwrap()).unwrap();
+            drop(state);
+            let mut migrated = RegistryState::open(&disk).unwrap();
+            assert_eq!(migrated.registry.version, REGISTRY_VERSION);
+            assert_eq!(migrated.registry.rows, expected.rows);
+            assert_eq!(
+                ensure_operation(&mut migrated, &disk, None, "original-root", "parent"),
+                expected.rows[0]
+            );
+            assert_eq!(
+                ensure_operation(
+                    &mut migrated,
+                    &disk,
+                    Some(root.id),
+                    "original-child",
+                    "reviewer"
+                ),
+                expected.rows[1]
+            );
+            let committed = disk.bytes();
+            let publishes = disk.publishes.get();
+            assert_eq!(decode(&committed).unwrap().rows, expected.rows);
+            assert_eq!(
+                RegistryState::open(&disk).unwrap().registry.rows,
+                expected.rows
+            );
+            assert_eq!(
+                disk.publishes.get(),
+                publishes,
+                "do not republish an applied migration"
+            );
+        }
+    }
+
+    #[test]
+    fn v1_v2_migration_publication_failure_preserves_original_or_reopens_candidate() {
+        for version in [1, 2] {
+            for failure in [Failure::BeforeRename, Failure::AfterRename] {
+                let disk = DiskStorage::new();
+                let mut state = RegistryState::open(&disk).unwrap();
+                let expected = ensure_operation(&mut state, &disk, None, "original", "child");
+                let mut legacy: Value = serde_json::from_slice(&disk.bytes()).unwrap();
+                legacy["version"] = Value::from(version);
+                if version == 1 {
+                    legacy["rows"][0]
+                        .as_object_mut()
+                        .unwrap()
+                        .remove("review_binding");
+                }
+                let bytes = serde_json::to_vec(&legacy).unwrap();
+                fs::write(disk.path(), &bytes).unwrap();
+                disk.failure.set(failure);
+                assert!(RegistryState::open(&disk).is_err());
+                if matches!(failure, Failure::BeforeRename) {
+                    assert_eq!(disk.bytes(), bytes);
+                } else {
+                    assert_eq!(decode(&disk.bytes()).unwrap().rows, vec![expected.clone()]);
+                }
+                let reopened = RegistryState::open(&disk).unwrap();
+                assert_eq!(reopened.registry.rows, vec![expected]);
+                assert!(reopened.registry.rows[0].review_binding.is_none());
+            }
         }
     }
 
@@ -1341,10 +1510,10 @@ mod tests {
     fn schema_rejects_unknown_versions_fields_missing_links_and_duplicate_identity() {
         let disk = DiskStorage::new();
         let mut state = RegistryState::open(&disk).unwrap();
-        reserve(&mut state, &disk, None, "a", "a");
+        ensure_operation(&mut state, &disk, None, "a", "a");
         let valid: Value = serde_json::from_slice(&disk.bytes()).unwrap();
         for invalid in [
-            serde_json::json!({"version": 3, "rows": []}),
+            serde_json::json!({"version": 4, "rows": []}),
             serde_json::json!({"version": 1}),
             serde_json::json!({"version": 1, "rows": [], "extra": true}),
         ] {
@@ -1365,11 +1534,11 @@ mod tests {
     }
 
     #[test]
-    fn schema_rejects_orphans_cycles_and_duplicate_scoped_keys_and_names() {
+    fn schema_rejects_orphans_cycles_and_duplicate_scoped_keys_and_inputs() {
         let disk = DiskStorage::new();
         let mut state = RegistryState::open(&disk).unwrap();
-        let a = reserve(&mut state, &disk, None, "a", "a");
-        let b = reserve(&mut state, &disk, None, "b", "b");
+        let a = ensure_operation(&mut state, &disk, None, "a", "a");
+        let b = ensure_operation(&mut state, &disk, None, "b", "b");
         let valid = state.registry.clone();
         let mut bad = valid.clone();
         bad.rows[0].parent_id = Some(Uuid::now_v7());
@@ -1385,23 +1554,22 @@ mod tests {
         bad.rows[1].operation_id = bad.rows[0].operation_id.clone();
         assert!(bad.validate().is_err());
         bad = valid.clone();
-        bad.rows[1].name = bad.rows[0].name.clone();
-        assert!(bad.validate().is_err());
-        bad.rows[0].stop_requested = true;
-        assert!(bad.validate().is_ok());
         bad.rows[1].initial_input_id = bad.rows[0].initial_input_id.clone();
         assert!(bad.validate().is_err());
     }
 
     #[test]
-    fn production_storage_clones_serialize_identical_reservations_and_reopen() {
+    fn production_storage_clones_serialize_identical_operations_and_reopen() {
         let temp = tempfile::tempdir().unwrap();
         let storage = Arc::new(FeatureExternalStorage::open(temp.path()).unwrap());
         let root = SubWorkerPersistence::root(storage.clone()).unwrap();
         let threads: Vec<_> = (0..8)
             .map(|_| {
                 let root = root.clone();
-                std::thread::spawn(move || root.reserve("same-key", "reader", config()).unwrap())
+                std::thread::spawn(move || {
+                    root.ensure_operation("same-key", "reader", config())
+                        .unwrap()
+                })
             })
             .collect();
         let children: Vec<_> = threads
@@ -1418,7 +1586,11 @@ mod tests {
         drop(storage);
         let storage = Arc::new(FeatureExternalStorage::open(temp.path()).unwrap());
         let root = SubWorkerPersistence::root(storage.clone()).unwrap();
-        assert_eq!(root.reserve("same-key", "reader", config()).unwrap(), child);
+        assert_eq!(
+            root.ensure_operation("same-key", "reader", config())
+                .unwrap(),
+            child
+        );
         assert_eq!(storage.read_registry().unwrap().unwrap(), bytes);
         root.record_error(child.id, Some("startup failed".to_owned()))
             .unwrap();
@@ -1426,7 +1598,10 @@ mod tests {
         assert_eq!(root.get("reader").unwrap().unwrap().last_error, None);
         fs::write(temp.path().join("registry.json"), b"corrupt").unwrap();
         assert!(root.rows().is_err());
-        assert!(root.reserve("another", "another", config()).is_err());
+        assert!(
+            root.ensure_operation("another", "another", config())
+                .is_err()
+        );
         assert_eq!(
             fs::read(temp.path().join("registry.json")).unwrap(),
             b"corrupt"
@@ -1439,7 +1614,7 @@ mod tests {
         let temp = tempfile::tempdir().unwrap();
         let storage = Arc::new(FeatureExternalStorage::open(temp.path()).unwrap());
         let root = SubWorkerPersistence::root(storage.clone()).unwrap();
-        root.reserve("real", "real", config()).unwrap();
+        root.ensure_operation("real", "real", config()).unwrap();
         let valid = storage.read_registry().unwrap().unwrap();
         drop(root);
         storage
@@ -1467,12 +1642,24 @@ mod tests {
         let temp = tempfile::tempdir().unwrap();
         let storage = Arc::new(FeatureExternalStorage::open(temp.path()).unwrap());
         let root = SubWorkerPersistence::root(storage).unwrap();
-        let a = root.reserve("a", "a", config()).unwrap();
-        let b = root.reserve("b", "b", config()).unwrap();
+        let a = root.ensure_operation("a", "a", config()).unwrap();
+        let b = root.ensure_operation("b", "b", config()).unwrap();
         let a_view = root.child(a.id).unwrap();
-        let grandchild = a_view.reserve("g", "grandchild", config()).unwrap();
+        let grandchild = a_view
+            .ensure_operation("g", "grandchild", config())
+            .unwrap();
         assert_eq!(a_view.rows().unwrap(), vec![grandchild.clone()]);
         assert_eq!(a_view.get("a").unwrap(), None);
+        assert_eq!(root.row(a.id).unwrap(), a);
+        assert_eq!(a_view.row(grandchild.id).unwrap(), grandchild);
+        for result in [
+            root.row(grandchild.id),
+            a_view.row(b.id),
+            a_view.row(a.id),
+            root.row(Uuid::now_v7()),
+        ] {
+            assert_eq!(result.unwrap_err().kind(), io::ErrorKind::PermissionDenied);
+        }
         assert!(root.child(grandchild.id).is_err());
         assert!(a_view.child(b.id).is_err());
         assert!(a_view.child_store(b.id, true).is_err());
@@ -1489,9 +1676,11 @@ mod tests {
         );
         drop(store);
         root.request_stop(a.id).unwrap();
+        assert!(root.row(a.id).unwrap().stop_requested);
+        assert!(a_view.row(grandchild.id).is_err());
         assert!(root.child(a.id).is_err());
-        assert!(a_view.reserve("late", "late", config()).is_err());
-        let replacement = root.reserve("new-a", "a", config()).unwrap();
+        assert!(a_view.ensure_operation("late", "late", config()).is_err());
+        let replacement = root.ensure_operation("new-a", "a", config()).unwrap();
         assert_ne!(replacement.id, a.id);
         assert_eq!(root.get("a").unwrap(), Some(replacement));
         assert!(
@@ -1510,7 +1699,7 @@ mod tests {
         let temp = tempfile::tempdir().unwrap();
         let storage = Arc::new(FeatureExternalStorage::open(temp.path()).unwrap());
         let root = SubWorkerPersistence::root(storage.clone()).unwrap();
-        let old = root.reserve("old", "reader", config()).unwrap();
+        let old = root.ensure_operation("old", "reader", config()).unwrap();
         let store = root.child_store(old.id, true).unwrap();
         let session = session_store::new_session_id();
         let segment = session_store::new_segment_id();
@@ -1523,7 +1712,7 @@ mod tests {
             .unwrap();
         root.mark_registered(old.id).unwrap();
         root.request_stop(old.id).unwrap();
-        let new = root.reserve("new", "reader", config()).unwrap();
+        let new = root.ensure_operation("new", "reader", config()).unwrap();
         let new_store = root.child_store(new.id, true).unwrap();
         assert_eq!(new_store.session_id().unwrap(), None);
         assert_ne!(new.id, old.id);
@@ -1539,7 +1728,10 @@ mod tests {
         assert!(retained.exists(session, segment).unwrap());
         assert!(root.child_store(old.id, true).is_err());
         assert_eq!(root.get("reader").unwrap().unwrap().id, new.id);
-        assert_eq!(root.reserve("old", "reader", config()).unwrap().id, old.id);
+        assert_eq!(
+            root.ensure_operation("old", "reader", config()).unwrap().id,
+            old.id
+        );
         let registry_bytes = fs::read(temp.path().join("registry.json")).unwrap();
         let registry_text = String::from_utf8(registry_bytes).unwrap();
         assert!(!registry_text.contains(&session.to_string()));
@@ -1551,19 +1743,19 @@ mod tests {
         let temp = tempfile::tempdir().unwrap();
         let storage = Arc::new(FeatureExternalStorage::open(temp.path()).unwrap());
         let root = SubWorkerPersistence::root(storage.clone()).unwrap();
-        let old = root.reserve("old", "reader", config()).unwrap();
+        let old = root.ensure_operation("old", "reader", config()).unwrap();
         assert_eq!(old.last_notified_source, None);
         root.mark_notified(old.id, "source:started").unwrap();
         let before = storage.read_registry().unwrap().unwrap();
         root.mark_notified(old.id, "source:started").unwrap();
         assert_eq!(storage.read_registry().unwrap().unwrap(), before);
         root.request_stop(old.id).unwrap();
-        let new = root.reserve("new", "reader", config()).unwrap();
+        let new = root.ensure_operation("new", "reader", config()).unwrap();
         root.mark_notified(old.id, "source:stopped").unwrap();
         assert_eq!(root.get("reader").unwrap().unwrap(), new);
         assert_eq!(new.last_notified_source, None);
         assert_eq!(
-            root.reserve("old", "reader", config())
+            root.ensure_operation("old", "reader", config())
                 .unwrap()
                 .last_notified_source
                 .as_deref(),
@@ -1603,7 +1795,7 @@ mod tests {
         for failure in [Failure::BeforeRename, Failure::AfterRename] {
             let disk = DiskStorage::new();
             let mut state = RegistryState::open(&disk).unwrap();
-            let child = reserve(&mut state, &disk, None, "key", "reader");
+            let child = ensure_operation(&mut state, &disk, None, "key", "reader");
             let mark = Mutation::MarkNotified {
                 id: child.id,
                 source_id: "source:1".to_owned(),
@@ -1649,7 +1841,7 @@ mod tests {
     fn missing_or_invalid_saved_notification_cursors_fail_closed() {
         let disk = DiskStorage::new();
         let mut state = RegistryState::open(&disk).unwrap();
-        reserve(&mut state, &disk, None, "key", "reader");
+        ensure_operation(&mut state, &disk, None, "key", "reader");
         let mut legacy: Value = serde_json::from_slice(&disk.bytes()).unwrap();
         legacy["rows"][0]
             .as_object_mut()
@@ -1679,10 +1871,12 @@ mod tests {
         let temp = tempfile::tempdir().unwrap();
         let storage = Arc::new(FeatureExternalStorage::open(temp.path()).unwrap());
         let root = SubWorkerPersistence::root(storage.clone()).unwrap();
-        let a = root.reserve("a", "a", config()).unwrap();
-        let b = root.reserve("b", "b", config()).unwrap();
+        let a = root.ensure_operation("a", "a", config()).unwrap();
+        let b = root.ensure_operation("b", "b", config()).unwrap();
         let a_view = root.child(a.id).unwrap();
-        let grandchild = a_view.reserve("g", "grandchild", config()).unwrap();
+        let grandchild = a_view
+            .ensure_operation("g", "grandchild", config())
+            .unwrap();
         for result in [
             root.read_child_metadata(grandchild.id),
             a_view.read_child_metadata(b.id),
@@ -1716,7 +1910,7 @@ mod tests {
         assert_eq!(a_view.get("grandchild").unwrap().unwrap().config, config());
         a_view.request_stop(grandchild.id).unwrap();
         let replacement = a_view
-            .reserve("replacement", "grandchild", config())
+            .ensure_operation("replacement", "grandchild", config())
             .unwrap();
         assert_eq!(a_view.read_child_metadata(grandchild.id).unwrap(), metadata);
         assert!(a_view.read_child_metadata(replacement.id).is_err());
@@ -1738,7 +1932,7 @@ mod tests {
         let temp = tempfile::tempdir().unwrap();
         let storage = Arc::new(FeatureExternalStorage::open(temp.path()).unwrap());
         let root = SubWorkerPersistence::root(storage.clone()).unwrap();
-        let child = root.reserve("child", "child", config()).unwrap();
+        let child = root.ensure_operation("child", "child", config()).unwrap();
         let store = root.child_store(child.id, true).unwrap();
         drop(root);
         drop(storage);
