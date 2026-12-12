@@ -528,6 +528,12 @@ impl WorkerInterceptor {
 
 #[async_trait]
 impl Interceptor<SessionHistoryMetadata> for WorkerInterceptor {
+    fn unavailable_tool_message(&self, name: &str) -> String {
+        crate::feature::builtin::ticket::retired_request_diagnostic(name)
+            .map(str::to_owned)
+            .unwrap_or_else(|| format!("Tool not found: {name}"))
+    }
+
     fn logical_tool_call_id(&self, annotation: &SessionHistoryMetadata) -> Option<String> {
         Some(annotation.entry_id.0.clone())
     }
@@ -963,6 +969,10 @@ fn preview(text: &str, limit: usize) -> String {
     }
     text[..end].to_string()
 }
+
+#[cfg(test)]
+#[path = "interceptor_retired_tool_tests.rs"]
+mod retired_tool_tests;
 
 #[cfg(test)]
 mod tests {

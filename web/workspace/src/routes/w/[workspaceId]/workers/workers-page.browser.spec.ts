@@ -502,7 +502,7 @@ test.each([
       removal_operation_id: "canonical-saved-operation",
       ...candidate,
     });
-    const request = vi.fn(async () => Response.json(cleanupPlan));
+    const request = vi.fn(async (_input: RequestInfo | URL) => Response.json(cleanupPlan));
     vi.stubGlobal("fetch", request);
     const item = worker({ availability: "unavailable", pinned: false, ...overrides });
     if (item.availability === "unavailable") expect(canDeleteSidebarWorker(item)).toBe(false);

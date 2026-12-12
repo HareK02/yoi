@@ -112,6 +112,8 @@ async fn ordinary_subject_profile_exposes_coordination_without_execution_or_poli
         "TicketMarkReady",
         "TicketIntakeReady",
         "SpawnTicketWorker",
+        "TicketOrchestratorAssign",
+        "TicketAssignmentAnswer",
     ] {
         assert!(
             !names.iter().any(|name| name == forbidden),
@@ -141,8 +143,6 @@ async fn ordinary_subject_profile_exposes_coordination_without_execution_or_poli
         "TicketRelationRecord",
         "TicketRelationRemove",
         "TicketDependencyCheck",
-        "TicketAssignmentAnswer",
-        "TicketOrchestratorAssign",
         "TicketOrchestratorClear",
         "TicketParentSet",
         "TicketChildrenQuery",

@@ -1588,7 +1588,7 @@ impl<C: LlmClient, S: EngineState, A: Send + Sync> Engine<C, S, A> {
                 )?;
                 batch.synthetic_results.push_back(ToolResult::error(
                     &tool_call.id,
-                    format!("Tool not found: {}", tool_call.name),
+                    self.interceptor.unavailable_tool_message(&tool_call.name),
                 ));
                 batch.dispatched_any = true;
                 continue;
@@ -2139,8 +2139,10 @@ impl<C: LlmClient, S: EngineState, A: Send + Sync> Engine<C, S, A> {
             let call_id = tool_call.id.clone();
             let future: Pin<Box<dyn Future<Output = (String, ToolResult)> + Send>> = match tool {
                 None => {
-                    let result =
-                        ToolResult::error(&call_id, format!("Tool not found: {}", tool_call.name));
+                    let result = ToolResult::error(
+                        &call_id,
+                        self.interceptor.unavailable_tool_message(&tool_call.name),
+                    );
                     Box::pin(async move { (attempt_id, result) })
                 }
                 Some(tool) => {
@@ -4399,6 +4401,10 @@ fn unanswered_tool_call_entries<A>(history: &History<A>) -> Vec<&HistoryEntry<A>
     }
     calls.into_iter().flatten().collect()
 }
+
+#[cfg(test)]
+#[path = "tests/unavailable_tool.rs"]
+mod unavailable_tool_tests;
 
 #[cfg(test)]
 #[path = "tests/tool_call_identity.rs"]

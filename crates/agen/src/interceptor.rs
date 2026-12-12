@@ -408,6 +408,12 @@ pub trait Interceptor<A: Send + Sync = ()>: Send + Sync {
         Ok(PreRequestAction::Continue)
     }
 
+    /// Diagnostic for a tool absent from the ToolServer. This only supplies the
+    /// error text; it cannot register, redirect, or execute the unavailable tool.
+    fn unavailable_tool_message(&self, name: &str) -> String {
+        format!("Tool not found: {name}")
+    }
+
     /// Called before each tool is executed.
     async fn pre_tool_call(
         &self,

@@ -482,7 +482,7 @@ fn concurrent_exact_replay_creates_one_judgment_and_competing_closes_have_one_wi
 }
 
 #[test]
-fn queue_and_readiness_are_routing_audit_and_never_change_case_or_reopen_closed() {
+fn readiness_and_retained_queue_audit_never_change_case_and_new_queue_is_retired() {
     let temp = TempDir::new().unwrap();
     let store = backend(&temp);
     let initial = create(&store);
@@ -499,9 +499,16 @@ fn queue_and_readiness_are_routing_audit_and_never_change_case_or_reopen_closed(
         .unwrap();
     assert_eq!(ready.meta.workflow_state, TicketState::Open);
     assert_eq!(ready.meta.readiness.as_deref(), Some("ready"));
-    store
-        .queue_ready(initial.meta.id.clone().into(), "router")
-        .unwrap();
+    assert!(matches!(
+        store.queue_ready(initial.meta.id.clone().into(), "router"),
+        Err(TicketError::Conflict(message)) if message.contains("retired")
+    ));
+    assert_eq!(store.show(initial.meta.id.clone().into()).unwrap(), ready);
+    // Historical routing input is a deliberate SQL fixture, not a live writer
+    // retained to make pre-retirement tests pass.
+    let conn = Connection::open(store.db_path()).unwrap();
+    conn.execute("UPDATE typed_tickets SET queued_by='router',queued_at='original-time' WHERE workspace_id='workspace' AND ticket_id=?1", [&initial.meta.id]).unwrap();
+    conn.execute("INSERT INTO typed_ticket_events(workspace_id,ticket_id,event_index,kind,author,at,body,event_ref,state_field,reason) SELECT 'workspace',?1,COALESCE(MAX(event_index),-1)+1,'state_changed','router','original-time','Original queue input','retained-queue','routing','queued' FROM typed_ticket_events WHERE workspace_id='workspace' AND ticket_id=?1", [&initial.meta.id]).unwrap();
     let queued = store.show(initial.meta.id.clone().into()).unwrap();
     assert_eq!(queued.meta.workflow_state, TicketState::Open);
     assert_eq!(queued.meta.queued_by.as_deref(), Some("router"));

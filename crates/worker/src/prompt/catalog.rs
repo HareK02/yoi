@@ -792,6 +792,36 @@ mod tests {
         );
     }
 
+    // Assert source ownership at the embedding boundary, not a duplicated prose snapshot.
+    #[test]
+    fn builtin_ticket_conversation_guidance_uses_current_embedded_sources() {
+        let catalog = PromptCatalog::builtins_only().unwrap();
+        for (name, source) in [
+            (
+                "common.tickets",
+                include_str!("../../../../resources/prompts/common/tickets.md"),
+            ),
+            (
+                "role.async_chat",
+                include_str!("../../../../resources/prompts/role/async-chat.md"),
+            ),
+            (
+                "role.orchestrator",
+                include_str!("../../../../resources/prompts/role/orchestrator.md"),
+            ),
+            (
+                "role.ticket_worker",
+                include_str!("../../../../resources/prompts/role/ticket-worker.md"),
+            ),
+        ] {
+            assert_eq!(
+                catalog.projection.templates.get(name).unwrap().trim(),
+                source.trim(),
+                "{name}"
+            );
+        }
+    }
+
     #[test]
     fn queue_attention_prompts_share_sanitized_contract_and_true_truncation() {
         let catalog = PromptCatalog::builtins_only().unwrap();

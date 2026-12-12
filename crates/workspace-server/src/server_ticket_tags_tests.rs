@@ -115,15 +115,11 @@ async fn runtime_tag_mutations_replay_original_receipts_and_preserve_execution_a
     let reference = backend
         .create(ticket::NewTicket::new("Classification is not a decision"))
         .unwrap();
-    // Routing is an immutable receipt on an open case, not a six-state value.
-    let Json(queue) = scoped_queue_ticket_record(
-        State(api.clone()),
-        AxumPath((TEST_WORKSPACE_ID.into(), reference.id.clone())),
-        HeaderMap::new(),
-    )
-    .await
-    .unwrap();
-    assert_eq!(queue.queued_tickets, vec![reference.id.clone()]);
+    // Frozen legacy routing metadata, not admission through a retired API.
+    api.config_store.with_conn(|conn| {
+        conn.execute("UPDATE typed_tickets SET queued_by='legacy-author',queued_at='legacy-time' WHERE workspace_id=?1 AND ticket_id=?2", rusqlite::params![TEST_WORKSPACE_ID, reference.id])?;
+        Ok(())
+    }).unwrap();
     assert_eq!(
         backend
             .show(reference.id.clone().into())

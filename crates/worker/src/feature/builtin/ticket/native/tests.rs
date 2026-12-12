@@ -214,76 +214,43 @@ fn native_entry_inputs_use_allocated_namespace_and_never_subject_argument_ids() 
 }
 
 #[test]
-fn assignment_principal_and_cas_are_declared_compounds_not_opaque_json() {
-    let value = json!({"principal":{"$case":"subject","value":{"subject_id":"subject-a"}},"observed":{"assignment_id":{"$case":"null"}},"operation_id":"assign-1"});
-    let command = converted("orchestrator_assign", value.clone(), Some("T-42"));
+fn conversation_comment_preserves_explicit_recipients_reply_and_retry_identity() {
+    let value = json!({"body":"Continue option A", "operation_key":"comment-1", "reply_to":"observed-post", "mentions":[{"$case":"subject","value":{"subject_id":"subject-a"}},{"$case":"user","value":{"account_id":"user-b"}}]});
     assert_eq!(
-        command,
-        json!({"ticket":"T-42","principal":{"kind":"subject","subject_id":"subject-a"},"expected_assignment_id":null,"operation_id":"assign-1"})
+        converted("comment", value.clone(), Some("T-42")),
+        json!({"ticket":"T-42", "body":"Continue option A", "operation_key":"comment-1", "reply_to":"observed-post", "mentions":[{"kind":"subject","subject_id":"subject-a"},{"kind":"user","account_id":"user-b"}]})
     );
-    for legacy in [
-        json!({"$case":"worker","value":{"runtime_id":"r","worker_id":"w"}}),
-        json!({"$case":"user","value":{"account_id":"a"}}),
-        json!({"$case":"workspace_agent","value":{"agent_key":"workspace-orchestrator"}}),
-    ] {
-        let mut assignment = value.clone();
-        assignment["principal"] = legacy;
+    for field in ["author", "actor", "assignment_id"] {
+        let mut forged = value.clone();
+        forged[field] = json!("forged");
         assert!(
             input(
-                "orchestrator_assign",
-                &arguments(assignment),
+                "comment",
+                &arguments(forged),
                 Some("T-42"),
                 Some("ticket"),
                 "/cases",
-                "/changes",
+                "/changes"
             )
             .is_err()
         );
     }
-    for invalid in [
-        {
-            let mut v = value.clone();
-            v["principal"]["value"]["account_id"] = json!("spoof");
-            v
-        },
-        {
-            let mut v = value.clone();
-            v["principal"] = json!({"$case":"admin"});
-            v
-        },
-        {
-            let mut v = value;
-            v["observed"] = json!({});
-            v
-        },
+    for recipient in [
+        json!({"$case":"worker","value":{"worker_id":"body"}}),
+        json!({"$case":"workspace_agent","value":{"agent_key":"old"}}),
     ] {
+        let mut invalid = value.clone();
+        invalid["mentions"] = json!([recipient]);
         assert!(
             input(
-                "orchestrator_assign",
+                "comment",
                 &arguments(invalid),
                 Some("T-42"),
                 Some("ticket"),
                 "/cases",
-                "/changes",
+                "/changes"
             )
             .is_err()
         );
     }
-    let declaration = contract("orchestrator_assign").declaration(&ReferenceRoots {
-        ticket: "/cases",
-        merge_request: "/changes",
-    });
-    assert!(
-        declaration
-            .parameters
-            .iter()
-            .any(|p| p.name == "principal"
-                && matches!(p.r#type, wip_protocol::TypeExpr::Union { .. }))
-    );
-    assert!(
-        declaration
-            .parameters
-            .iter()
-            .all(|p| !matches!(p.r#type, wip_protocol::TypeExpr::Json))
-    );
 }
