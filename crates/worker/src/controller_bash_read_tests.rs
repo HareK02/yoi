@@ -539,8 +539,7 @@ async fn registered_workdir_sources_preserve_scope_alias_selection_and_edit_read
 }
 
 #[tokio::test]
-async fn inherited_command_only_capability_keeps_read_for_output_but_not_when_features_disable_it()
-{
+async fn attachment_read_does_not_enable_disabled_command_output_or_workdir_read() {
     let root = TempDir::new().unwrap();
     for (filesystem, bash, expected_read) in [
         (true, true, true),
@@ -563,7 +562,7 @@ async fn inherited_command_only_capability_keeps_read_for_output_but_not_when_fe
         .await;
         let server = worker.engine().tool_server_handle();
         server.flush_pending();
-        assert_eq!(server.get_tool("Read").is_some(), expected_read);
+        assert!(server.get_tool("Read").is_some());
         if expected_read {
             let result = output_json(execute(&worker, "Bash", json!({"cwd":"allowed", "command":"printf command-only-evidence", "timeout":10})).await.unwrap());
             assert!(
@@ -583,8 +582,23 @@ async fn inherited_command_only_capability_keeps_read_for_output_but_not_when_fe
                 .await
                 .is_err()
             );
-            assert_eq!(provider.file_operations.load(Ordering::SeqCst), 0);
+        } else {
+            assert_output_read_error(
+                execute(
+                    &worker,
+                    "Read",
+                    json!({"source":{"kind":"bash_output", "output_id":"unavailable", "stream":"stdout"}}),
+                )
+                .await
+                .unwrap_err(),
+            );
+            assert!(
+                execute(&worker, "Read", json!({"file_path":"allowed/legacy.txt"}))
+                    .await
+                    .is_err()
+            );
         }
+        assert_eq!(provider.file_operations.load(Ordering::SeqCst), 0);
         router.close_all().await.unwrap();
     }
 }

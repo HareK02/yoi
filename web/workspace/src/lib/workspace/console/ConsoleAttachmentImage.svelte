@@ -18,14 +18,17 @@
   let previewTrigger: HTMLButtonElement | null = $state(null);
   let closeButton: HTMLButtonElement | null = $state(null);
   let sourceVersion = 0;
+  let loadController: AbortController | null = null;
   let status = $state<"idle" | "loading" | "ready" | "missing" | "expired" | "unauthorized" | "network" | "failed">("idle");
 
   async function load(): Promise<void> {
     if (!url || status === "loading" || status === "ready") return;
     const version = sourceVersion;
+    const controller = new AbortController();
+    loadController = controller;
     status = "loading";
     try {
-      const blob = await loadConsoleAttachment(url);
+      const blob = await loadConsoleAttachment(url, { signal: controller.signal });
       if (version !== sourceVersion) return;
       if (objectUrl) URL.revokeObjectURL(objectUrl);
       objectUrl = URL.createObjectURL(blob);
@@ -33,6 +36,8 @@
     } catch (error) {
       if (version !== sourceVersion) return;
       status = error instanceof ConsoleAttachmentFetchError ? error.kind : "failed";
+    } finally {
+      if (loadController === controller) loadController = null;
     }
   }
 
@@ -76,6 +81,8 @@
     objectUrl = null;
     return () => {
       sourceVersion += 1;
+      loadController?.abort();
+      loadController = null;
       previewDialog?.close();
       if (objectUrl) URL.revokeObjectURL(objectUrl);
     };

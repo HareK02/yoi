@@ -14,6 +14,7 @@ export const finalizingJob: RecordingJobObservation = {
   input_disposition: "available",
   failure: null,
   cleanup_failure: null,
+  result_handling: null,
 };
 export const failedJob: RecordingJobObservation = {
   ...finalizingJob,

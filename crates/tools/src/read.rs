@@ -11,7 +11,7 @@ use crate::error::ToolsError;
 use crate::tracker::Tracker;
 use workdir::{WorkdirPath, WorkdirSessionHandle, WorkdirSessionRouter};
 
-const DESCRIPTION: &str = "Read bounded, line-numbered text. Pass stdout_source or stderr_source returned by Bash unchanged as source to read Worker-owned ephemeral output without a Workdir. Output references expire under retention/quota limits and current parent/child visibility; they are not persistent files or grants. For a Workdir file use source={kind:workdir,target_workdir,file_path}, or legacy target_workdir+file_path. Never mix source with legacy fields. Exactly one attachment permits omitting its alias. Directories cannot be read. Workdir files must be read before Write or Edit. Offset is zero-based; limit counts lines. Output pages cap at 2000 lines and 64 KiB.";
+const DESCRIPTION: &str = "Read bounded, line-numbered text. Pass stdout_source or stderr_source returned by Bash unchanged as source to read Worker-owned ephemeral output without a Workdir. Output references expire under retention/quota limits and current parent/child visibility; they are not persistent files or grants. For a Workdir file use source={kind:workdir,target_workdir,file_path}, or legacy target_workdir+file_path. Never mix source with legacy fields. Exactly one attachment permits omitting its alias. Directories cannot be read. Workdir files must be read before Write or Edit. Offset is zero-based; limit counts lines. Output pages cap at 2000 lines and 64 KiB. For a submitted Session text attachment use source={kind:session_attachment,artifact_id}. No Workdir/copy is required; each use checks current Session input binding and authority. PDF uses embedded text extraction with page labels, not native document input/OCR. PDF source cap is 2 MiB; extracted-text cap is 1 MiB. Parser working memory/time are not bounded by those caps. Retrieval decodes a bounded whole original (up to 10 MiB), independently of this response window.";
 
 const DEFAULT_LIMIT: usize = 2000;
 const PROVIDER_BYTE_LIMIT: usize = 256 * 1024;
@@ -27,6 +27,10 @@ pub enum ReadSource {
         target_workdir: Option<String>,
         /// Text file to read; directories are not supported.
         file_path: String,
+    },
+    SessionAttachment {
+        /// Original referenced by a submitted input in the current Session.
+        artifact_id: String,
     },
     BashOutput {
         output_id: String,
@@ -92,6 +96,7 @@ pub(crate) struct ReadTool {
     router: Arc<WorkdirSessionRouter>,
     tracker: Tracker,
     output: Option<BashOutputView>,
+    attachments: Option<crate::attachment::AttachmentReader>,
 }
 
 #[async_trait]
@@ -104,6 +109,46 @@ impl Tool for ReadTool {
         let params: ReadParams = crate::error::decode_file_input(input_json, "Read")?;
         let (source, read) = params.into_parts();
         match source {
+            ReadSource::SessionAttachment { artifact_id } => {
+                let service = self.attachments.as_ref().ok_or_else(|| {
+                    ToolError::ExecutionFailed(
+                        "Session attachment read service is not provided in this context".into(),
+                    )
+                })?;
+                let content =
+                    crate::attachment::read_attachment_text(service.clone(), artifact_id.clone())
+                        .await?;
+                let (offset, limit) = read.range(DEFAULT_LIMIT);
+                if offset > content.lines().count()
+                    || read.limit == Some(0)
+                    || limit > DEFAULT_LIMIT
+                {
+                    return Err(ToolError::InvalidArgument(
+                        "attachment line range is out of bounds; limit must be 1..=2000".into(),
+                    ));
+                }
+                let window = content
+                    .lines()
+                    .skip(offset)
+                    .take(limit)
+                    .collect::<Vec<_>>()
+                    .join("\n");
+                let rendered = fs_operation::text::render_numbered(
+                    &window,
+                    offset,
+                    content.lines().count(),
+                    offset.saturating_add(limit) < content.lines().count(),
+                    OUTPUT_BYTE_LIMIT,
+                );
+                Ok(ToolOutput {
+                    summary: format!(
+                        "Read {} attachment line(s) from {artifact_id}",
+                        rendered.line_count
+                    ),
+                    content: Some(rendered.body),
+                    attachments: vec![],
+                })
+            }
             ReadSource::BashOutput { output_id, stream } => {
                 let output = self.output.as_ref().ok_or_else(|| {
                     ToolError::ExecutionFailed(
@@ -229,7 +274,7 @@ pub fn read_tool(session: WorkdirSessionHandle, tracker: Tracker) -> ToolDefinit
 }
 
 pub fn routed_read_tool(router: Arc<WorkdirSessionRouter>, tracker: Tracker) -> ToolDefinition {
-    read_definition(router, tracker, None)
+    read_definition(router, tracker, None, None)
 }
 
 pub fn routed_read_tool_with_output(
@@ -237,7 +282,16 @@ pub fn routed_read_tool_with_output(
     tracker: Tracker,
     output: BashOutputView,
 ) -> ToolDefinition {
-    read_definition(router, tracker, Some(output))
+    read_definition(router, tracker, Some(output), None)
+}
+
+pub fn routed_read_tool_with_attachments(
+    router: Arc<WorkdirSessionRouter>,
+    tracker: Tracker,
+    output: Option<BashOutputView>,
+    attachments: crate::attachment::AttachmentReader,
+) -> ToolDefinition {
+    read_definition(router, tracker, output, Some(attachments))
 }
 
 // Provider Tool contracts require an object root with discoverable properties.
@@ -264,6 +318,7 @@ fn read_definition(
     router: Arc<WorkdirSessionRouter>,
     tracker: Tracker,
     output: Option<BashOutputView>,
+    attachments: Option<crate::attachment::AttachmentReader>,
 ) -> ToolDefinition {
     Arc::new(move || {
         let schema_value = input_schema();
@@ -274,6 +329,7 @@ fn read_definition(
             router: router.clone(),
             tracker: tracker.clone(),
             output: output.clone(),
+            attachments: attachments.clone(),
         });
         (meta, crate::workdir_audit::with_receipts(tool))
     })

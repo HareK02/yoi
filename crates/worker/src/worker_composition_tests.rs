@@ -94,8 +94,9 @@ async fn ordinary_subject_profile_exposes_coordination_without_execution_or_poli
         .unwrap();
     let names = controller.handle.shared_state.greeting().tools;
     assert!(names.iter().all(|name| !name.contains("Objective")));
+    // Read can consume Session attachments without filesystem or command grants.
+    assert!(names.iter().any(|name| name == "Read"));
     for forbidden in [
-        "Read",
         "Write",
         "Edit",
         "Glob",

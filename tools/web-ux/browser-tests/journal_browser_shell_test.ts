@@ -8,6 +8,7 @@ import { dirname, fromFileUrl, join } from "@std/path";
 import { chromium, type Locator, type Page } from "playwright";
 import { journalBrowserFixture, journalFixture as fixture } from "./journal_browser_fixture.ts";
 import { failedJob, finalizingJob, notRequiredJob } from "../../../web/workspace/test/journal-recording-fixture.ts";
+import type { RecordingJobObservation } from "../../../web/workspace/src/lib/workspace/memory/journal-api.ts";
 import {
   assertMainOwnsVerticalScroll,
   assertNoPageWideOverflow,
@@ -783,6 +784,49 @@ Deno.test("Journal fixture UI keeps scoped navigation, bounded links and distinc
 
 Deno.test("latest retained recording Job stays distinct from result, source and Journal completion", async () => {
   const output = join(root, "target/t854-web/browser");
+  // 同じ採取経路で、既存browser cacheの実体を明示選択できるようにする。
+  const executablePath = Deno.args.find((arg) => arg.startsWith("--browser-executable="))
+    ?.slice("--browser-executable=".length);
+  let browserVersion: string | null = null;
+  // 共通実行結果・入力・反映は固定し、受信側と管理削除だけを独立に変える。
+  const completedJob: RecordingJobObservation = {
+    ...finalizingJob,
+    state: "completed",
+    cleanup_state: "completed",
+  };
+  const handlingStates = ["pending", "failed", "completed"] as const;
+  const cases: [string, RecordingJobObservation | null][] = [
+    ["finalizing", finalizingJob],
+    ["failed", failedJob],
+    ["not-required", notRequiredJob],
+    ["no-job", null],
+    ...handlingStates.map((state): [string, RecordingJobObservation] => [
+      `receiver-${state}`,
+      {
+        ...completedJob,
+        result_handling: {
+          job_id: completedJob.job_id,
+          attempt_id: completedJob.attempt_id,
+          state,
+          detail: state === "failed"
+            ? "Journal <generation-close> failed; input-retirement remains receiver-owned."
+            : null,
+          updated_at: "2026-12-10T12:00:00Z",
+        },
+      },
+    ]),
+    ["receiver-absent", completedJob],
+    ["admin-cleanup-failed", {
+      ...completedJob,
+      cleanup_state: "failed",
+      cleanup_failure: {
+        state: "known",
+        domain: "cleanup",
+        reason: "worker_removal_failed",
+        explanation: "Administrative removal failed after execution completed.",
+      },
+    }],
+  ];
   await Deno.mkdir(output, { recursive: true });
   const port = await freePort();
   const base = `http://127.0.0.1:${port}`;
@@ -804,9 +848,11 @@ Deno.test("latest retained recording Job stays distinct from result, source and 
   const errors: string[] = [];
   const evidence: unknown[] = [];
   const queries: unknown[] = [];
+  let passed = false;
   try {
     await waitForServer(`${base}/health`);
-    const browser = await chromium.launch({ headless: true });
+    const browser = await chromium.launch({ headless: true, executablePath });
+    browserVersion = browser.version();
     try {
       for (const colorScheme of ["light", "dark"] as const) {
         for (const width of [1440, 768, 390]) {
@@ -827,14 +873,7 @@ Deno.test("latest retained recording Job stays distinct from result, source and 
               errors.push(String(r.failure()?.errorText));
             }
           });
-          for (
-            const [name, job] of [
-              ["finalizing", finalizingJob],
-              ["failed", failedJob],
-              ["not-required", notRequiredJob],
-              ["no-job", null],
-            ] as const
-          ) {
+          for (const [name, job] of cases) {
             await page.route("**/journal-browser", async (route) => {
               const query = route.request().postDataJSON();
               queries.push(query);
@@ -881,7 +920,7 @@ Deno.test("latest retained recording Job stays distinct from result, source and 
             if (name === "finalizing") {
               await page.getByText("受理済み（Job完了とは別）", { exact: true })
                 .waitFor();
-              await page.getByText("終了・資源解放処理中（未完了）", {
+              await page.getByText("実行終了確認中（未完了）", {
                 exact: true,
               }).waitFor();
               assertEquals(
@@ -895,7 +934,7 @@ Deno.test("latest retained recording Job stays distinct from result, source and 
                 .waitFor();
               await page.getByText("利用可能", { exact: true }).waitFor();
             } else if (name === "not-required") {
-              await page.getByText("終了・資源解放済み", { exact: true })
+              await page.getByText("実行完了", { exact: true })
                 .waitFor();
               await page.getByText("不要（記録成功を意味しません）", {
                 exact: true,
@@ -904,12 +943,51 @@ Deno.test("latest retained recording Job stays distinct from result, source and 
                 await page.getByText("適用済み", { exact: true }).count(),
                 0,
               );
-            } else {
+            } else if (name === "no-job") {
               await page.getByText(
                 "保持済みJobの観測はありません。Journalの記録完了を示すものではありません。",
                 { exact: true },
               ).waitFor();
             }
+            const observation = (label: string) => page.locator(".recording-job dl > div")
+              .filter({ has: page.getByText(label, { exact: true }) }).locator("dd");
+            if (job) {
+              const receiverLabels = {
+                pending: "未完了（受信側処理待ち）",
+                failed: "失敗（受信側に残件あり）",
+                completed: "完了（この結果の処理）",
+              };
+              const receiver = observation("受信側の結果処理");
+              const receiverLabel = job.result_handling === null
+                ? "保存された観測なし（完了とはみなしません）"
+                : receiverLabels[job.result_handling.state];
+              // detailを併記しても、状態label自体は独立に保持される。
+              assert((await receiver.innerText()).startsWith(receiverLabel));
+              assertEquals(await receiver.evaluate((el) => el.classList.contains("attention")),
+                job.result_handling?.state === "pending");
+              assertEquals(await receiver.evaluate((el) => el.classList.contains("error")),
+                job.result_handling?.state === "failed");
+              if (job.result_handling?.detail) {
+                await receiver.getByText(job.result_handling.detail, { exact: true }).waitFor();
+                // detailは通常のtextとして描画し、markupとして解釈しない。
+                assertEquals(await receiver.locator("generation-close").count(), 0);
+              }
+              if (name.startsWith("receiver-") || name === "admin-cleanup-failed") {
+                assertEquals(await observation("Job").innerText(), "実行完了");
+                assertEquals(await observation("結果").innerText(), "受理済み（Job完了とは別）");
+                assertEquals(await observation("反映").innerText(), "適用済み");
+                assertEquals(await observation("Job入力").innerText(), "利用可能");
+                assertEquals(await page.getByText("Jobの失敗:", { exact: false }).count(), 0);
+                assertEquals(await observation("管理資源の削除処理").innerText(),
+                  name === "admin-cleanup-failed" ? "失敗" : "完了");
+              }
+              if (name === "admin-cleanup-failed") {
+                await page.getByText("管理資源の削除処理の失敗: 保存された失敗理由", { exact: true })
+                  .waitFor();
+                await page.getByText("worker_removal_failed", { exact: true }).waitFor();
+              }
+            }
+            assertEquals(await page.getByText("終了・資源解放済み", { exact: true }).count(), 0);
             assertEquals(
               await page.locator(".recording-job button").count(),
               0,
@@ -940,10 +1018,23 @@ Deno.test("latest retained recording Job stays distinct from result, source and 
                 status: response?.status(),
                 accessibility: await page.locator("main").ariaSnapshot(),
                 alerts: await page.getByRole("alert").allTextContents(),
+                fixture: job,
+                checks: { pageWideOverflow: "pass", mainOwnsVerticalScroll: "pass", jobButtons: 0 },
+                observations: job ? {
+                  execution: await observation("Job").innerText(),
+                  result: await observation("結果").innerText(),
+                  application: await observation("反映").innerText(),
+                  administrativeCleanup: await observation("管理資源の削除処理").innerText(),
+                  receiver: await observation("受信側の結果処理").innerText(),
+                  input: await observation("Job入力").innerText(),
+                } : null,
               });
             };
             await captureState("top");
             if (job) {
+              await page.locator(".recording-job").scrollIntoViewIfNeeded();
+              await assertNoPageWideOverflow(page);
+              await captureState("job");
               const disclosure = page.locator(".recording-job summary");
               await disclosure.focus();
               await page.keyboard.press("Enter");
@@ -982,7 +1073,8 @@ Deno.test("latest retained recording Job stays distinct from result, source and 
       await browser.close();
     }
     assertEquals(errors, []);
-    assertEquals(queries.length, 24);
+    assertEquals(queries.length, cases.length * 6);
+    passed = true;
   } finally {
     server.kill("SIGTERM");
     await server.status;
@@ -993,6 +1085,9 @@ Deno.test("latest retained recording Job stays distinct from result, source and 
         {
           scenario:
             "synthetic latest retained Job -> production sessions parser and UI",
+          browser: { executablePath, version: browserVersion },
+          result: passed ? "pass" : "fail",
+          cases: cases.map(([name]) => name),
           errors,
           queries,
           evidence,

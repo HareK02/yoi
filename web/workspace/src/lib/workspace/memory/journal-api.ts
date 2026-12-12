@@ -72,6 +72,13 @@ export type RecordingJobObservation = {
   input_disposition: "available" | "reclaimed" | "erased";
   failure: RecordingJobFailure | null;
   cleanup_failure: RecordingJobFailure | null;
+  result_handling: {
+    job_id: string;
+    attempt_id: string;
+    state: "pending" | "failed" | "completed";
+    detail: string | null;
+    updated_at: string;
+  } | null;
 };
 export type JournalPage<T> = { items: T[]; next: string | null };
 export type TextPage = {
@@ -348,6 +355,16 @@ function recordingJob(value: unknown): RecordingJobObservation {
     ]),
     failure: jobNullable(v.failure, recordingFailure),
     cleanup_failure: jobNullable(v.cleanup_failure, recordingFailure),
+    result_handling: jobNullable(v.result_handling, (raw) => {
+      const receipt = object(raw);
+      return {
+        job_id: jobId(receipt.job_id),
+        attempt_id: jobId(receipt.attempt_id),
+        state: choice(receipt.state, ["pending", "failed", "completed"]),
+        detail: jobNullable(receipt.detail, text),
+        updated_at: text(receipt.updated_at),
+      };
+    }),
   };
 }
 function page<T>(value: unknown, parse: (v: unknown) => T): JournalPage<T> {

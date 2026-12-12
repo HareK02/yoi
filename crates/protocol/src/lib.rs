@@ -818,14 +818,16 @@ impl Segment {
                     use std::fmt::Write as _;
                     let _ = write!(
                         out,
-                        "[Attached file {} stored as input artifact {}: {} bytes, {}, {}, created at {} ms, sha256 {}; use SearchInputArtifact and ReadInputArtifact for supported text content]",
+                        "[Attached file {} stored as input artifact {}: {} bytes, {}, {}, created at {} ms, sha256 {}; use Read with source={{kind:session_attachment,artifact_id:\"{}\"}} or ReadInputArtifact/SearchInputArtifact for text and page-labelled embedded PDF text (not OCR); ViewImage with that source, when offered, presents supported image bytes (otherwise image presentation is unavailable); current Session binding/authority required; common file Interface entry /input-attachments/{}]",
                         file.file_name,
                         file.artifact_id,
                         file.byte_len,
                         file.media_type,
                         file.availability.as_str(),
                         file.created_at_ms,
-                        file.sha256
+                        file.sha256,
+                        file.artifact_id,
+                        file.artifact_id
                     );
                 }
                 Segment::FileRef { path } => {

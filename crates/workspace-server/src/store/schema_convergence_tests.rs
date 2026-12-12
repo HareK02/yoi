@@ -238,6 +238,20 @@ mod schema_convergence_contract {
                 version: 152,
                 name: external_workdir_retirement::MIGRATION_NAME.into(),
             });
+            expected.extend([
+                WorkspaceSchemaMigrationStep {
+                    version: 153,
+                    name: ticket_comment_inputs::MIGRATION_NAME.into(),
+                },
+                WorkspaceSchemaMigrationStep {
+                    version: 154,
+                    name: backend_job_result_handling::CONVERGENCE_NAME.into(),
+                },
+                WorkspaceSchemaMigrationStep {
+                    version: 155,
+                    name: job_repository_convergence::MIGRATION_NAME.into(),
+                },
+            ]);
             assert_eq!(plan.migrations, expected);
             assert_eq!(snapshot(&conn), before, "dry-run changed schema{version}");
             // Check this migration's row/table preservation at its own boundary;
