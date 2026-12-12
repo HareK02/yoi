@@ -205,7 +205,7 @@ mod result_application_tests {
         );
         assert!(
             store
-                .with_conn(|conn| backend_job_has_unfinished_cleanup(
+                .with_conn(|conn| backend_job_has_unfinished_execution(
                     conn,
                     WORKSPACE,
                     &before.job_id
@@ -228,7 +228,7 @@ mod result_application_tests {
         );
         assert!(
             store
-                .with_conn(|conn| backend_job_has_unfinished_cleanup(
+                .with_conn(|conn| backend_job_has_unfinished_execution(
                     conn,
                     WORKSPACE,
                     &before.job_id

@@ -332,8 +332,6 @@ impl FailureTail {
         let mut steps = self.migrations();
         steps.retain(|(v, _)| *v <= 141);
         steps.extend(super::branch_convergence::tail(conn, current)?);
-        steps.push((153, super::ticket_comment_inputs::MIGRATION_NAME));
-        steps.push((154, super::repository_unregistration::MIGRATION_NAME));
         Ok(steps)
     }
 
@@ -390,14 +388,22 @@ impl FailureTail {
 }
 
 type Shape = BTreeMap<String, (String, String, Vec<String>)>;
-pub(super) fn current_reference() -> Result<Connection> {
-    reference_for(super::LATEST_SCHEMA_VERSION)
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+enum Variant {
+    Canonical,
+    ResultsFirst153,
+    RepositoryFirst154,
 }
 
-fn reference_for(current: i64) -> Result<Connection> {
+pub(super) fn current_reference() -> Result<Connection> {
+    reference_for(super::LATEST_SCHEMA_VERSION, Variant::Canonical)
+}
+
+fn reference_for(current: i64, variant: Variant) -> Result<Connection> {
     let conn = Connection::open_in_memory()?;
     super::configure_sqlite(&conn)?;
-    if current >= 153 {
+    if current >= 154 || (current == 153 && variant != Variant::ResultsFirst153) {
         ticket::migrate_sqlite_ticket_schema(&conn).map_err(invalid)?;
     } else {
         let tx = conn.unchecked_transaction()?;
@@ -414,15 +420,30 @@ fn reference_for(current: i64) -> Result<Connection> {
     conn.execute_batch("PRAGMA foreign_keys=OFF; PRAGMA legacy_alter_table=ON;")?;
     let tx = conn.unchecked_transaction()?;
     super::create_workspace_schema_for_ticket(&tx, current >= 151)?;
-    super::ticket_worker_separation::verify_workspace_ticket_boundary(&tx, current)?;
+    if current >= 155
+        || (current == 154 && variant != Variant::RepositoryFirst154)
+        || (current == 153 && variant == Variant::ResultsFirst153)
+    {
+        tx.execute_batch(super::backend_job_result_handling::SCHEMA)?;
+        super::backend_job_result_handling::install_notification_guard(&tx)?;
+    }
+    if current < 154 || (current == 154 && variant != Variant::RepositoryFirst154) {
+        tx.execute_batch("DROP TRIGGER repository_retired_identity; DROP TRIGGER workdir_create_repository_insert; DROP TRIGGER workdir_create_repository_retry; DROP TABLE repository_unregistration_receipts;")?;
+    }
+    super::ticket_worker_separation::verify_workspace_ticket_boundary(
+        &tx,
+        if variant == Variant::ResultsFirst153 {
+            152
+        } else {
+            current
+        },
+    )?;
     tx.commit()?;
     Ok(conn)
 }
-fn reference_shape(current: i64) -> Result<Shape> {
-    let conn = reference_for(current)?;
-    if current < 154 {
-        conn.execute_batch("DROP TRIGGER repository_retired_identity; DROP TRIGGER workdir_create_repository_insert; DROP TRIGGER workdir_create_repository_retry; DROP TABLE repository_unregistration_receipts;")?;
-    }
+
+fn reference_shape(current: i64, variant: Variant) -> Result<Shape> {
+    let conn = reference_for(current, variant)?;
     if current < 152 {
         conn.execute_batch("DROP TRIGGER external_workdir_retired_grant_identity; DROP TRIGGER external_workdir_retired_registry_identity; DROP TABLE external_workdir_cleanup_receipts;")?;
     }
@@ -438,14 +459,26 @@ fn reference_shape(current: i64) -> Result<Shape> {
     }
     snapshot(&conn)
 }
-fn expected(current: i64) -> Result<&'static Shape> {
-    static SHAPES: OnceLock<std::result::Result<BTreeMap<i64, Shape>, String>> = OnceLock::new();
+fn expected(current: i64, variant: Variant) -> Result<&'static Shape> {
+    static SHAPES: OnceLock<std::result::Result<BTreeMap<(i64, Variant), Shape>, String>> =
+        OnceLock::new();
     SHAPES
         .get_or_init(|| {
             (|| {
                 let mut shapes = BTreeMap::new();
                 for v in super::OLDEST_SCHEMA_VERSION..=super::LATEST_SCHEMA_VERSION {
-                    shapes.insert(v, reference_shape(v)?);
+                    shapes.insert(
+                        (v, Variant::Canonical),
+                        reference_shape(v, Variant::Canonical)?,
+                    );
+                    let alternate = match v {
+                        153 => Some(Variant::ResultsFirst153),
+                        154 => Some(Variant::RepositoryFirst154),
+                        _ => None,
+                    };
+                    if let Some(alternate) = alternate {
+                        shapes.insert((v, alternate), reference_shape(v, alternate)?);
+                    }
                 }
                 Ok::<_, Error>(shapes)
             })()
@@ -453,11 +486,20 @@ fn expected(current: i64) -> Result<&'static Shape> {
         })
         .as_ref()
         .map_err(invalid)?
-        .get(&current)
+        .get(&(current, variant))
         .ok_or_else(|| invalid("missing supported reference"))
 }
 fn require_current_shape(conn: &Connection, current: i64) -> Result<()> {
-    let expected = expected(current)?;
+    let variant = match current {
+        153 if super::backend_job_result_handling::results_first_history(conn, current)? => {
+            Variant::ResultsFirst153
+        }
+        154 if super::job_repository_convergence::repository_first_history(conn, current)? => {
+            Variant::RepositoryFirst154
+        }
+        _ => Variant::Canonical,
+    };
+    let expected = expected(current, variant)?;
     let actual = snapshot(conn)?;
     verify_assignment_workspace_parents(conn)?;
     let receipts = super::workspace_schema_migration_history(conn)?;
