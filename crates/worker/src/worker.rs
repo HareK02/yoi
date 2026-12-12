@@ -1336,6 +1336,21 @@ pub trait WorkspaceClient: std::fmt::Debug + Send + Sync {
         Ok(authorization.scope)
     }
 
+    /// Attachment source identity is Host-bound separately by the Session service.
+    fn authorize_attachment_read(&self) -> Result<(), WorkspaceClientError> {
+        let workspace_id = self.workspace_id().ok_or_else(|| {
+            WorkspaceClientError::Unavailable(
+                "attachment authority has no Workspace binding".into(),
+            )
+        })?;
+        self.authorize_operation(
+            "attachments.read",
+            &server_api::authorization::PermissionResource::Workspace {
+                workspace_id: workspace_id.into(),
+            },
+        )
+    }
+
     fn authorize_network_operation(
         &self,
         operation: &str,
@@ -1828,6 +1843,23 @@ struct MarkerWorkspaceClient {
 }
 
 impl WorkspaceClient for MarkerWorkspaceClient {
+    fn authorize_attachment_read(&self) -> Result<(), WorkspaceClientError> {
+        if self.workspace_id.is_none() && self.legacy_local_activation {
+            return Ok(());
+        }
+        let workspace_id = self.workspace_id().ok_or_else(|| {
+            WorkspaceClientError::Unavailable(
+                "attachment authority has no Workspace binding".into(),
+            )
+        })?;
+        self.authorize_operation(
+            "attachments.read",
+            &server_api::authorization::PermissionResource::Workspace {
+                workspace_id: workspace_id.into(),
+            },
+        )
+    }
+
     fn workspace_id(&self) -> Option<&str> {
         self.workspace_id.as_deref()
     }
@@ -4027,6 +4059,7 @@ const PROTECTED_INPUTS_DOMAIN: &str = "worker.protected_inputs.v1";
 )]
 #[serde(rename_all = "kebab-case")]
 enum ProtectedInputKind {
+    SessionAttachments,
     SubjectResident,
     Journal,
     JournalStartup,
@@ -4056,6 +4089,7 @@ impl ProtectedInputKind {
 
     fn parse(kind: &str) -> Result<Self, String> {
         match kind {
+            "session-attachments" => Ok(Self::SessionAttachments),
             "subject-resident" => Ok(Self::SubjectResident),
             "journal" => Ok(Self::Journal),
             "journal-startup" => Ok(Self::JournalStartup),
@@ -4068,6 +4102,7 @@ impl ProtectedInputKind {
 
     fn as_str(self) -> &'static str {
         match self {
+            Self::SessionAttachments => "session-attachments",
             Self::SubjectResident => "subject-resident",
             Self::Journal => "journal",
             Self::JournalStartup => "journal-startup",
@@ -4282,6 +4317,20 @@ impl ProtectedInputProvenance {
                 _ => {}
             }
         }
+        if entries.iter().any(|entry| match entry {
+            LogEntry::AnnotatedUserInput { segments, .. } => segments
+                .iter()
+                .any(|s| matches!(s, Segment::UploadedFile { .. })),
+            LogEntry::InputSegmentsCheckpoint { user_segments, .. } => user_segments
+                .iter()
+                .flatten()
+                .any(|s| matches!(s, Segment::UploadedFile { .. })),
+            _ => false,
+        }) {
+            provenance
+                .kinds
+                .insert(ProtectedInputKind::SessionAttachments);
+        }
         // The old manifest is evidence of possible retained initial input, never
         // a permission. Do not use today's replacement config or old grants.
         if !found
@@ -4312,6 +4361,7 @@ pub(crate) struct ProtectedInputSupply {
     // Reconstructed only from the immutable Host execution binding, never from
     // saved provenance. Every use asks the Host for current attempt/origin/policy.
     subject_job: Option<(ProtectedSubjectJobInput, Arc<dyn WorkspaceClient>)>,
+    attachment_authority: Option<Arc<dyn WorkspaceClient>>,
 }
 
 impl ProtectedInputSupply {
@@ -4362,6 +4412,14 @@ impl ProtectedInputSupply {
             }
         }
         for kind in provenance.kinds {
+            if kind == ProtectedInputKind::SessionAttachments {
+                self.attachment_authority
+                    .as_ref()
+                    .ok_or("retained attachment input has no Host authority")?
+                    .authorize_attachment_read()
+                    .map_err(|e| e.to_string())?;
+                continue;
+            }
             if let Some(operation) = kind.job_operation() {
                 let (bound_kind, client) = self.subject_job.as_ref().ok_or_else(|| {
                     format!(
@@ -5412,6 +5470,7 @@ impl<C: LlmClient + 'static, St: Store> Worker<C, St> {
     fn protected_input_supply(&self) -> ProtectedInputSupply {
         ProtectedInputSupply {
             retained: self.protected_inputs.clone(),
+            attachment_authority: Some(self.workspace_client_handle()),
             prompt_source: self.feature_resident_summary_source.clone(),
             context_source: self.session_context_source.clone(),
             subject_job: self
@@ -6293,6 +6352,77 @@ impl<C: LlmClient + 'static, St: Store> Worker<C, St> {
                     location.session_id,
                     location.segment_id,
                 )
+            },
+        )
+    }
+
+    /// Resolve the live committed typed input, not a tool-supplied Session or an
+    /// ID-only store lookup. Rewind/compaction/restore use the same checkpoint replay.
+    pub(crate) fn attachment_reader(&self) -> tools::attachment::AttachmentReader
+    where
+        St: Clone + Send + Sync + 'static,
+    {
+        use tools::attachment::{AttachmentContent, AttachmentReadError as E};
+        let store = self.store.clone();
+        let state = self.segment_state.clone();
+        let authority = self.workspace_client_handle();
+        Arc::new(
+            crate::feature::builtin::attachment_read::BoundAttachmentReader {
+                read: Arc::new(move |id| {
+                    authority.authorize_attachment_read().map_err(|e| {
+                        if e.is_authorization_denial() {
+                            E::PermissionDenied("current Host authority denied".into())
+                        } else {
+                            E::Unavailable("current Host authority could not be verified".into())
+                        }
+                    })?;
+                    let _guard = state
+                        .append_lock
+                        .lock()
+                        .map_err(|_| E::Unavailable("Session append fence".into()))?;
+                    let loc = state.location();
+                    let (entries, _) = store
+                        .read_all_bounded(loc.session_id, loc.segment_id, 64 * 1024 * 1024)
+                        .map_err(|e| match e {
+                            StoreError::ReadLimitExceeded => E::TooLarge,
+                            StoreError::Serde(_) | StoreError::Corrupt { .. } => E::Corrupt,
+                            _ => E::Unavailable("committed Session input cannot be read".into()),
+                        })?;
+                    let file =
+                        crate::feature::builtin::attachment_read::referenced_file(&entries, id)
+                            .ok_or(E::NotReferenced)?;
+                    if file.source_entry_id.is_none() {
+                        return Err(E::NotReferenced);
+                    }
+                    match file.availability {
+                        protocol::UploadedFileAvailability::Available => {}
+                        protocol::UploadedFileAvailability::Unavailable => {
+                            return Err(E::Unavailable("original reference unavailable".into()));
+                        }
+                        protocol::UploadedFileAvailability::IntegrityFailed => {
+                            return Err(E::Corrupt);
+                        }
+                    }
+                    let bytes =
+                        store
+                            .read_uploaded_file(loc.session_id, file)
+                            .map_err(|e| match e {
+                                StoreError::Io(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                                    E::Missing
+                                }
+                                StoreError::ArtifactTooLarge | StoreError::ReadLimitExceeded => {
+                                    E::TooLarge
+                                }
+                                StoreError::ArtifactIntegrityMismatch | StoreError::Serde(_) => {
+                                    E::Corrupt
+                                }
+                                _ => E::Unavailable("original cannot be read".into()),
+                            })?;
+                    Ok(AttachmentContent {
+                        media_type: file.media_type.clone(),
+                        bytes,
+                    })
+                }),
             },
         )
     }
@@ -7181,6 +7311,26 @@ impl<C: LlmClient + 'static, St: Store> Worker<C, St> {
             vec![SessionHistoryEntryId::new()]
         };
         self.materialize_large_pastes(&mut input, &projected_entry_ids, flow_projection.is_some())?;
+        let attachment_input = input
+            .iter()
+            .any(|segment| matches!(segment, Segment::UploadedFile { .. }));
+        if attachment_input {
+            self.workspace_client_handle()
+                .authorize_attachment_read()
+                .map_err(|e| WorkerError::InvalidState(e.to_string()))?;
+            let mut provenance = self
+                .protected_inputs
+                .lock()
+                .expect("protected input provenance poisoned")
+                .clone();
+            provenance
+                .kinds
+                .insert(ProtectedInputKind::SessionAttachments);
+            input_extensions.push(SessionExtension::new(
+                PROTECTED_INPUTS_DOMAIN,
+                serde_json::to_value(provenance).expect("serializable provenance"),
+            ));
+        }
         if let Some(state) = pending_flow_state.as_ref() {
             let payload = serde_json::to_value(state).map_err(|error| {
                 WorkerError::FlowInput(format!("serialize Flow runtime state: {error}"))
@@ -7235,6 +7385,13 @@ impl<C: LlmClient + 'static, St: Store> Worker<C, St> {
                 .map(to_logged_history_entry)
                 .collect(),
         })?;
+        if attachment_input {
+            self.protected_inputs
+                .lock()
+                .expect("protected input provenance poisoned")
+                .kinds
+                .insert(ProtectedInputKind::SessionAttachments);
+        }
         self.finalize_uploaded_segment_bindings(
             &input,
             &projected_entry_ids,
@@ -22002,5 +22159,8 @@ permission = "write"
                 );
             }
         }
+    }
+    mod attachment_read_tests {
+        include!("worker_attachment_read_tests.rs");
     }
 }

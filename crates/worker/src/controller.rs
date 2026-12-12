@@ -1866,20 +1866,6 @@ where
     let tracker = tools::Tracker::new();
     let bash_output = spawned_registry.bash_output();
     {
-        let paste_store = worker.store().clone();
-        let paste_session_id = worker.session_id();
-        worker
-            .engine_mut()
-            .register_tool(crate::paste_artifact_tool::search_input_artifact_tool(
-                paste_store.clone(),
-                paste_session_id,
-            ));
-        worker
-            .engine_mut()
-            .register_tool(crate::paste_artifact_tool::read_input_artifact_tool(
-                paste_store,
-                paste_session_id,
-            ));
         // Keep the alias-routed schemas installed for the Worker lifetime. The
         // attachment set may be empty or mutate after registration, so target
         // resolution and provider capability checks happen per invocation.
@@ -1890,17 +1876,6 @@ where
         use workdir::WorkdirSessionCapability as Capability;
         let mut workdir_tools = Vec::new();
         if feature_config.filesystem.enabled {
-            if supplied(Capability::Read) || feature_config.bash.enabled {
-                workdir_tools.push(if feature_config.bash.enabled {
-                    tools::routed_read_tool_with_output(
-                        workdir_sessions.clone(),
-                        tracker.clone(),
-                        bash_output.clone(),
-                    )
-                } else {
-                    tools::routed_read_tool(workdir_sessions.clone(), tracker.clone())
-                });
-            }
             if feature_config.filesystem_write.enabled {
                 if supplied(Capability::Write) {
                     workdir_tools.push(tools::routed_write_tool(
@@ -1929,11 +1904,6 @@ where
             ));
         }
         worker.engine_mut().register_tools(workdir_tools);
-    }
-    if feature_config.image.enabled && model_supports_image_attachments(&spawner_manifest.model) {
-        worker
-            .engine_mut()
-            .register_tool(tools::routed_view_image_tool(workdir_sessions));
     }
     if feature_config.web.enabled {
         let web = tools::WebTools::new(web_config).with_authorizer(Arc::new(
@@ -1968,8 +1938,25 @@ where
         }
         None => {}
     }
-    feature_registry
-        .add_module(crate::feature::builtin::chat_invocation::AttachmentInvocationFeature);
+    feature_registry.add_module(
+        crate::feature::builtin::chat_invocation::AttachmentInvocationFeature {
+            reader: worker.attachment_reader(),
+        },
+    );
+    feature_registry.add_module(
+        crate::feature::builtin::attachment_read::AttachmentReadConsumers {
+            store: worker.store().clone(),
+            session_id: worker.session_id(),
+            wip: worker.manifest().worker.mode == manifest::WorkerMode::Wip,
+            workdir_read: feature_config.filesystem.enabled,
+            router: workdir_sessions.clone(),
+            tracker: tracker.clone(),
+            bash_output: (feature_config.filesystem.enabled && feature_config.bash.enabled)
+                .then(|| bash_output.clone()),
+            image: feature_config.image.enabled
+                && model_supports_image_attachments(&spawner_manifest.model),
+        },
+    );
     let feature_prompt_contribution =
         crate::feature::builtin::subjektiv_composition::compose(worker, &mut feature_registry)?;
     if sub_worker_enabled && !runtime_worker_enabled {

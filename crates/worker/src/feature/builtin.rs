@@ -20,6 +20,7 @@ pub(crate) fn session_metadata_lifecycles()
     )]
 }
 
+pub mod attachment_read;
 pub mod chat_invocation;
 pub mod drive;
 pub mod flow_transition;

@@ -4,7 +4,7 @@ use std::sync::Arc;
 
 use agen::tool::{Tool, ToolDefinition, ToolError, ToolExecutionContext, ToolMeta, ToolOutput};
 use async_trait::async_trait;
-use protocol::{PasteArtifactAvailability, PasteArtifactMediaType, PasteArtifactRef};
+use protocol::PasteArtifactRef;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use session_store::{SessionId, Store, StoreError};
@@ -16,18 +16,19 @@ const MAX_SNIPPET_CHARS: usize = 300;
 const DEFAULT_READ_BYTES: usize = 8 * 1024;
 const MAX_READ_BYTES: usize = 16 * 1024;
 
-const SEARCH_DESCRIPTION: &str = "Search one large pasted-input artifact owned by the current Worker. Returns bounded matching line snippets; never returns the whole artifact.";
-const READ_DESCRIPTION: &str = "Read a bounded UTF-8 byte range from one large pasted-input artifact owned by the current Worker. Use next_offset for repeated calls instead of requesting the whole artifact.";
+const SEARCH_DESCRIPTION: &str = "Search one large pasted-input or submitted text attachment artifact owned by the current Worker. Returns bounded matching line snippets; never returns the whole artifact. PDF uses page-labelled embedded text extraction, not OCR/native document input (2 MiB source, 1 MiB extracted text; parser heap/time not hard-bounded).";
+const READ_DESCRIPTION: &str = "Read a bounded UTF-8 byte range from one large pasted-input or submitted text attachment artifact owned by the current Worker. Use next_offset for repeated calls instead of requesting the whole artifact. PDF offsets address extracted page-labelled text, not original bytes; extraction is not OCR/native document input (2 MiB source, 1 MiB extracted text; parser heap/time not hard-bounded).";
 
 #[derive(Clone)]
 struct ArtifactAccess<St: Store + Clone> {
     store: St,
     session_id: SessionId,
+    attachments: Option<tools::attachment::AttachmentReader>,
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
 struct SearchInputArtifactInput {
-    /// Opaque artifact id from a large-paste history reference.
+    /// Opaque artifact id from a pasted-input or submitted text attachment reference.
     artifact_id: String,
     /// Literal case-sensitive text to find.
     query: String,
@@ -76,8 +77,17 @@ where
             .max_results
             .unwrap_or(DEFAULT_SEARCH_RESULTS)
             .clamp(1, MAX_SEARCH_RESULTS);
-        let (_, content) =
-            read_artifact_text(&self.access, &input.artifact_id).map_err(tool_store_error)?;
+        let (paste_reference, content) =
+            read_artifact_text(&self.access, &input.artifact_id).await?;
+        if paste_reference.is_none()
+            && input
+                .max_results
+                .is_some_and(|n| n == 0 || n > MAX_SEARCH_RESULTS)
+        {
+            return Err(ToolError::InvalidArgument(
+                "max_results must be 1..=100".into(),
+            ));
+        }
         let mut matches = Vec::new();
         let mut truncated = false;
         let mut byte_offset = 0_u64;
@@ -97,7 +107,7 @@ where
             byte_offset += raw_line.len() as u64;
         }
         json_output(
-            format!("Found {} matching pasted-input line(s).", matches.len()),
+            format!("Found {} matching input-file line(s).", matches.len()),
             &SearchInputArtifactOutput {
                 artifact_id: input.artifact_id,
                 matches,
@@ -109,7 +119,7 @@ where
 
 #[derive(Debug, Deserialize, JsonSchema)]
 struct ReadInputArtifactInput {
-    /// Opaque artifact id from a large-paste history reference.
+    /// Opaque artifact id from a pasted-input or submitted text attachment reference.
     artifact_id: String,
     /// UTF-8 byte offset to start reading. Defaults to 0 and must be a character boundary.
     offset: Option<u64>,
@@ -148,8 +158,17 @@ where
             .max_bytes
             .unwrap_or(DEFAULT_READ_BYTES)
             .clamp(4, MAX_READ_BYTES);
-        let (_, content) =
-            read_artifact_text(&self.access, &input.artifact_id).map_err(tool_store_error)?;
+        let (paste_reference, content) =
+            read_artifact_text(&self.access, &input.artifact_id).await?;
+        if paste_reference.is_none()
+            && input
+                .max_bytes
+                .is_some_and(|n| !(4..=MAX_READ_BYTES).contains(&n))
+        {
+            return Err(ToolError::InvalidArgument(
+                "max_bytes must be 4..=16384".into(),
+            ));
+        }
         let offset = usize::try_from(offset).map_err(|_| {
             ToolError::InvalidArgument("offset exceeds the artifact size".to_string())
         })?;
@@ -167,7 +186,7 @@ where
         let truncated = next_offset.is_some();
 
         json_output(
-            format!("Read {} pasted-input byte(s).", output.len()),
+            format!("Read {} input-file byte(s).", output.len()),
             &ReadInputArtifactOutput {
                 artifact_id: input.artifact_id,
                 offset: offset as u64,
@@ -179,7 +198,11 @@ where
     }
 }
 
-pub(crate) fn search_input_artifact_tool<St>(store: St, session_id: SessionId) -> ToolDefinition
+pub(crate) fn search_input_artifact_tool_with_attachments<St>(
+    store: St,
+    session_id: SessionId,
+    attachments: tools::attachment::AttachmentReader,
+) -> ToolDefinition
 where
     St: Store + Clone + Send + Sync + 'static,
 {
@@ -193,13 +216,18 @@ where
             access: ArtifactAccess {
                 store: store.clone(),
                 session_id,
+                attachments: Some(attachments.clone()),
             },
         });
         (meta, tool)
     })
 }
 
-pub(crate) fn read_input_artifact_tool<St>(store: St, session_id: SessionId) -> ToolDefinition
+pub(crate) fn read_input_artifact_tool_with_attachments<St>(
+    store: St,
+    session_id: SessionId,
+    attachments: tools::attachment::AttachmentReader,
+) -> ToolDefinition
 where
     St: Store + Clone + Send + Sync + 'static,
 {
@@ -213,6 +241,7 @@ where
             access: ArtifactAccess {
                 store: store.clone(),
                 session_id,
+                attachments: Some(attachments.clone()),
             },
         });
         (meta, tool)
@@ -229,44 +258,26 @@ fn json_output(summary: String, value: &impl Serialize) -> Result<ToolOutput, To
     })
 }
 
-fn read_artifact_text<St: Store + Clone>(
+async fn read_artifact_text<St: Store + Clone>(
     access: &ArtifactAccess<St>,
     artifact_id: &str,
-) -> Result<(PasteArtifactRef, String), StoreError> {
+) -> Result<(Option<PasteArtifactRef>, String), ToolError> {
     match access
         .store
         .read_paste_artifact(access.session_id, artifact_id)
     {
-        Ok(result) => Ok(result),
-        Err(paste_error) => {
-            let (file, bytes) = match access
-                .store
-                .read_uploaded_file_by_id(access.session_id, artifact_id)
-            {
-                Ok(result) => result,
-                Err(_) => return Err(paste_error),
-            };
-            let content =
-                String::from_utf8(bytes).map_err(|_| StoreError::ArtifactIntegrityMismatch)?;
-            let char_count =
-                u64::try_from(content.chars().count()).map_err(|_| StoreError::ArtifactTooLarge)?;
-            let line_count =
-                u64::try_from(content.lines().count()).map_err(|_| StoreError::ArtifactTooLarge)?;
+        Ok((reference, content)) => Ok((Some(reference), content)),
+        Err(StoreError::PasteArtifactNotFound(_)) => {
+            let service = access.attachments.as_ref().ok_or_else(|| {
+                ToolError::ExecutionFailed("Session attachment read service is not provided".into())
+            })?;
             Ok((
-                PasteArtifactRef {
-                    artifact_id: file.artifact_id,
-                    created_at_ms: file.created_at_ms,
-                    media_type: PasteArtifactMediaType::TextPlainUtf8,
-                    availability: PasteArtifactAvailability::Available,
-                    byte_len: file.byte_len,
-                    char_count,
-                    line_count,
-                    sha256: file.sha256,
-                    source_entry_id: file.source_entry_id.unwrap_or_default(),
-                },
-                content,
+                None,
+                tools::attachment::read_attachment_text(service.clone(), artifact_id.into())
+                    .await?,
             ))
         }
+        Err(error) => Err(tool_store_error(error)),
     }
 }
 
@@ -300,66 +311,6 @@ mod tests {
     use super::*;
 
     #[tokio::test]
-    async fn read_input_artifact_reads_uploaded_text_but_rejects_binary_content() {
-        let temp = tempfile::TempDir::new().unwrap();
-        let store = FsStore::new(temp.path()).unwrap();
-        let owner = new_session_id();
-        let text = store
-            .write_uploaded_file(
-                owner,
-                "notes.md",
-                "text/markdown",
-                b"alpha\nbeta",
-                session_store::UploadedFileLimits::default(),
-            )
-            .unwrap();
-        let read = ReadInputArtifactTool {
-            access: ArtifactAccess {
-                store: store.clone(),
-                session_id: owner,
-            },
-        };
-        let output = read
-            .execute(
-                &serde_json::json!({
-                    "artifact_id": text.artifact_id,
-                    "offset": 0,
-                    "max_bytes": 64
-                })
-                .to_string(),
-                ToolExecutionContext::default(),
-            )
-            .await
-            .unwrap();
-        let output: serde_json::Value =
-            serde_json::from_str(output.content.as_deref().unwrap()).unwrap();
-        assert_eq!(output["content"], "alpha\nbeta");
-
-        let binary = store
-            .write_uploaded_file(
-                owner,
-                "image.png",
-                "image/png",
-                b"\x89PNG\r\n\x1a\nbody",
-                session_store::UploadedFileLimits::default(),
-            )
-            .unwrap();
-        let error = read
-            .execute(
-                &serde_json::json!({
-                    "artifact_id": binary.artifact_id,
-                    "offset": 0,
-                    "max_bytes": 64
-                })
-                .to_string(),
-                ToolExecutionContext::default(),
-            )
-            .await
-            .unwrap_err();
-        assert!(error.to_string().contains("unavailable"));
-    }
-
-    #[tokio::test]
     async fn search_and_read_are_bounded_and_owner_scoped() {
         let temp = tempfile::TempDir::new().unwrap();
         let store = FsStore::new(temp.path()).unwrap();
@@ -377,6 +328,7 @@ mod tests {
             access: ArtifactAccess {
                 store: store.clone(),
                 session_id: owner,
+                attachments: None,
             },
         };
         let searched = search
@@ -400,6 +352,7 @@ mod tests {
             access: ArtifactAccess {
                 store: store.clone(),
                 session_id: owner,
+                attachments: None,
             },
         };
         let read_output = read
@@ -424,6 +377,7 @@ mod tests {
             access: ArtifactAccess {
                 store,
                 session_id: other,
+                attachments: None,
             },
         };
         let error = foreign
@@ -438,6 +392,6 @@ mod tests {
             )
             .await
             .unwrap_err();
-        assert!(error.to_string().contains("paste artifact not found"));
+        assert!(error.to_string().contains("not provided"));
     }
 }

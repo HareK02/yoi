@@ -4788,3 +4788,6 @@ async fn pause_after_assistant_token_does_not_rollback() {
         "token-visible turn must keep its UserInput entry: {history:?}"
     );
 }
+
+#[path = "controller/attachment_tests.rs"]
+mod controller_attachment_tests;

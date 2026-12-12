@@ -39,16 +39,25 @@ pub fn attach_invocation_descriptor() -> FeatureInvocationDescriptor {
     }
 }
 
-pub struct AttachmentInvocationFeature;
+pub struct AttachmentInvocationFeature {
+    pub reader: tools::attachment::AttachmentReader,
+}
 
 impl FeatureModule for AttachmentInvocationFeature {
     fn descriptor(&self) -> FeatureDescriptor {
         FeatureDescriptor::builtin(ATTACH_FEATURE_ID, "Attachments")
             .with_description("Client-local attachment staging and typed uploaded-file input")
             .with_chat_invocation(attach_invocation_descriptor())
+            .with_provided_service(super::attachment_read::declaration())
     }
 
     fn install(&self, context: &mut FeatureInstallContext<'_>) -> Result<(), FeatureInstallError> {
+        context
+            .services()
+            .provide::<dyn tools::attachment::AttachmentReadService>(
+                super::attachment_read::declaration(),
+                self.reader.clone(),
+            )?;
         context.chat_invocations().register(
             attach_invocation_descriptor(),
             AttachmentMustBeStagedByClient,
