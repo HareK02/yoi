@@ -3,6 +3,9 @@
 //! resolution, input binding and tools are real. No Workdir is attached or copied.
 //! Runs as a child of `controller_test` with its isolated restore environment.
 
+#[path = "attachment_tests/import_tests.rs"]
+mod import_tests;
+
 use super::*;
 use agen::tool::Attachment;
 use serde_json::{Value, json};
@@ -73,12 +76,14 @@ impl LlmClient for AttachmentClient {
         let mut captured = self.captured.lock().unwrap();
         let index = captured.len();
         let events = if let Some(step) = self.steps.get(index) {
-            let id = delivered_artifact_id(&request, step.file_name);
             let mut arguments = step.arguments.clone();
-            if matches!(step.name, "Read" | "ViewImage") {
-                arguments["source"] = json!({"kind": "session_attachment", "artifact_id": id});
-            } else {
-                arguments["artifact_id"] = json!(id);
+            if !step.file_name.is_empty() {
+                let id = delivered_artifact_id(&request, step.file_name);
+                if matches!(step.name, "Read" | "ViewImage") {
+                    arguments["source"] = json!({"kind": "session_attachment", "artifact_id": id});
+                } else {
+                    arguments["artifact_id"] = json!(id);
+                }
             }
             vec![
                 LlmEvent::tool_use_start(0, format!("attachment-{index}"), step.name),
