@@ -884,17 +884,39 @@ async fn render_content(
 }
 
 async fn extract_pdf_document(bytes: Vec<u8>) -> Result<PdfDocument, ToolError> {
-    let pages =
-        tokio::task::spawn_blocking(move || pdf_extract::extract_text_from_mem_by_pages(&bytes))
-            .await
-            .map_err(|err| {
-                ToolError::ExecutionFailed(format!("PDF text extraction task failed: {err}"))
-            })?
-            .map_err(|err| {
-                ToolError::ExecutionFailed(format!("PDF text extraction failed: {err}"))
-            })?;
+    tokio::task::spawn_blocking(move || extract_pdf_document_sync(&bytes))
+        .await
+        .map_err(|err| {
+            ToolError::ExecutionFailed(format!("PDF text extraction task failed: {err}"))
+        })?
+}
 
+fn extract_pdf_document_sync(bytes: &[u8]) -> Result<PdfDocument, ToolError> {
+    let pages = pdf_extract::extract_text_from_mem_by_pages(bytes)
+        .map_err(|err| ToolError::ExecutionFailed(format!("PDF text extraction failed: {err}")))?;
     Ok(render_pdf_pages(pages))
+}
+
+// Shared with Session originals: source and returned-text caps do not bound the
+// PDF parser's decompressed streams, fonts, operations, or working heap. No OCR.
+pub(crate) fn attachment_pdf_text(
+    bytes: &[u8],
+) -> Result<String, crate::attachment::AttachmentReadError> {
+    use crate::attachment::AttachmentReadError as E;
+    if bytes.len() > 2 * 1024 * 1024 {
+        return Err(E::TooLarge);
+    }
+    let document = extract_pdf_document_sync(bytes).map_err(|_| E::Corrupt)?;
+    if !document.metadata.readable {
+        return Err(E::NoReadableText);
+    }
+    if document.text.len() > 1024 * 1024 {
+        return Err(E::TooLarge);
+    }
+    Ok(format!(
+        "[PDF embedded text; pdf_text_by_pages; {} pages; no OCR or native document input]\n{}",
+        document.metadata.pages, document.text
+    ))
 }
 
 fn render_pdf_pages(pages: Vec<String>) -> PdfDocument {
@@ -2772,5 +2794,27 @@ mod tests {
             .await
             .unwrap_err();
         assert!(err.to_string().contains("Content-Length"));
+    }
+    #[test]
+    fn attachment_pdf_extracts_embedded_pages_and_distinguishes_unreadable_corrupt_and_large_sources()
+     {
+        use crate::attachment::AttachmentReadError as E;
+        let bytes = two_page_pdf("First embedded text", "Second embedded text");
+        let text = attachment_pdf_text(&bytes).unwrap();
+        assert!(text.contains("## Page 1") && text.contains("## Page 2"));
+        assert!(text.contains("First embedded text") && text.contains("Second embedded text"));
+        assert!(text.contains("no OCR"));
+        assert!(matches!(
+            attachment_pdf_text(&two_page_pdf("", "")),
+            Err(E::NoReadableText)
+        ));
+        assert!(matches!(
+            attachment_pdf_text(b"%PDF-not a document"),
+            Err(E::Corrupt)
+        ));
+        assert!(matches!(
+            attachment_pdf_text(&vec![0; 2 * 1024 * 1024 + 1]),
+            Err(E::TooLarge)
+        ));
     }
 }

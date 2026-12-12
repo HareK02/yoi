@@ -15,6 +15,7 @@ pub fn builtin_permission_registry(
     for declaration in [
         &builtin::manage_workdir::permission_declaration::FILESYSTEM,
         &builtin::bash::permission_declaration::DECLARATION,
+        &builtin::attachment_read::permission_declaration::DECLARATION,
         &builtin::manage_workdir::permission_declaration::DECLARATION,
         &builtin::manage_worker::permission_declaration::DECLARATION,
         &builtin::ticket::permission_declaration::DECLARATION,

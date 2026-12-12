@@ -1,5 +1,6 @@
 use std::{
     fs,
+    io::{ErrorKind, Read},
     path::Path,
     time::{SystemTime, UNIX_EPOCH},
 };
@@ -24,6 +25,37 @@ pub const DEFAULT_MAX_FILES_PER_SUBMISSION: usize = 8;
 pub const DEFAULT_MAX_SESSION_UPLOADED_FILES: u64 = 256;
 const MAX_FILE_NAME_CHARS: usize = 255;
 const MAX_MEDIA_TYPE_BYTES: usize = 127;
+const MAX_UPLOADED_FILE_BASE64_BYTES: usize =
+    (DEFAULT_MAX_UPLOADED_FILE_BYTES as usize).div_ceil(3) * 4;
+// Keep the JSON/base64 layout, with bounded room for escaped metadata and context.
+const MAX_UPLOADED_FILE_RECORD_BYTES: usize = MAX_UPLOADED_FILE_BASE64_BYTES + 64 * 1024;
+
+fn read_uploaded_file_record(path: &Path) -> Result<Vec<u8>> {
+    // Take bounds actual reads even if the file grows; never allocate from its metadata length.
+    let mut reader = fs::File::open(path)?.take(MAX_UPLOADED_FILE_RECORD_BYTES as u64 + 1);
+    let mut bytes = Vec::new();
+    let mut chunk = [0_u8; 8192];
+    loop {
+        let read = match reader.read(&mut chunk) {
+            Ok(0) => return Ok(bytes),
+            Ok(read) => read,
+            Err(error) if error.kind() == ErrorKind::Interrupted => continue,
+            Err(error) => return Err(error.into()),
+        };
+        let len = bytes.len() + read;
+        if len > MAX_UPLOADED_FILE_RECORD_BYTES {
+            return Err(StoreError::ArtifactTooLarge);
+        }
+        if len > bytes.capacity() {
+            let capacity = len
+                .max(bytes.capacity() * 2)
+                .min(MAX_UPLOADED_FILE_RECORD_BYTES);
+            bytes.reserve_exact(capacity - bytes.len());
+        }
+        bytes.extend_from_slice(&chunk[..read]);
+    }
+}
+
 fn validate_pending_owner_id(owner_id: &str) -> Result<()> {
     if owner_id.is_empty() || owner_id.len() > 256 {
         return Err(StoreError::ArtifactIntegrityMismatch);
@@ -201,7 +233,8 @@ pub(crate) fn stored_uploaded_file_usage(dir: &Path) -> Result<(u64, u64)> {
         {
             continue;
         }
-        let stored: StoredUploadedFile = serde_json::from_slice(&fs::read(&path)?)?;
+        let stored: StoredUploadedFile =
+            serde_json::from_slice(&read_uploaded_file_record(&path)?)?;
         bytes = bytes
             .checked_add(stored.byte_len)
             .ok_or(StoreError::ArtifactQuotaExceeded)?;
@@ -248,7 +281,8 @@ pub(crate) fn write_uploaded_file(
         {
             continue;
         }
-        let stored: StoredUploadedFile = serde_json::from_slice(&fs::read(&path)?)?;
+        let stored: StoredUploadedFile =
+            serde_json::from_slice(&read_uploaded_file_record(&path)?)?;
         let same_context = context.is_some() && stored.upload_context.as_ref() == context;
         let same_uncommitted_name = stored.source_entry_id.is_none()
             && normalized_file_name(&stored.file_name) == normalized_name;
@@ -325,15 +359,42 @@ pub(crate) fn read_uploaded_file_by_id(
     artifact_id: &str,
 ) -> Result<(UploadedFileRef, Vec<u8>)> {
     let stored: StoredUploadedFile =
-        serde_json::from_slice(&fs::read(record_path(dir, artifact_id)?)?)?;
-    let content = BASE64
-        .decode(&stored.content_base64)
-        .map_err(|_| StoreError::ArtifactIntegrityMismatch)?;
-    if u64::try_from(content.len()).ok() != Some(stored.byte_len)
-        || digest(&content) != stored.sha256
+        serde_json::from_slice(&read_uploaded_file_record(&record_path(dir, artifact_id)?)?)
+            .map_err(|_| StoreError::ArtifactIntegrityMismatch)?;
+    if stored.byte_len > DEFAULT_MAX_UPLOADED_FILE_BYTES
+        || stored.content_base64.len() > MAX_UPLOADED_FILE_BASE64_BYTES
     {
+        return Err(StoreError::ArtifactTooLarge);
+    }
+    let encoded = stored.content_base64.as_bytes();
+    if encoded.len() % 4 != 0 {
         return Err(StoreError::ArtifactIntegrityMismatch);
     }
+    let padding = encoded
+        .iter()
+        .rev()
+        .take_while(|&&byte| byte == b'=')
+        .count();
+    if padding > 2 {
+        return Err(StoreError::ArtifactIntegrityMismatch);
+    }
+    let decoded_len = encoded.len() / 4 * 3 - padding;
+    if decoded_len as u64 > DEFAULT_MAX_UPLOADED_FILE_BYTES {
+        return Err(StoreError::ArtifactTooLarge);
+    }
+    if decoded_len as u64 != stored.byte_len {
+        return Err(StoreError::ArtifactIntegrityMismatch);
+    }
+    validate_media_type(&stored.media_type).map_err(|_| StoreError::ArtifactIntegrityMismatch)?;
+    let mut content = vec![0; decoded_len];
+    let written = BASE64
+        .decode_slice(encoded, &mut content)
+        .map_err(|_| StoreError::ArtifactIntegrityMismatch)?;
+    if written != decoded_len || digest(&content) != stored.sha256 {
+        return Err(StoreError::ArtifactIntegrityMismatch);
+    }
+    validate_content(&stored.media_type, &content)
+        .map_err(|_| StoreError::ArtifactIntegrityMismatch)?;
     let reference = UploadedFileRef {
         artifact_id: artifact_id.to_owned(),
         file_name: stored.file_name,
@@ -349,7 +410,7 @@ pub(crate) fn read_uploaded_file_by_id(
 
 pub(crate) fn uploaded_file_has_pending_owner(dir: &Path, artifact_id: &str) -> Result<bool> {
     let path = record_path(dir, artifact_id)?;
-    let stored: StoredUploadedFile = serde_json::from_slice(&fs::read(path)?)?;
+    let stored: StoredUploadedFile = serde_json::from_slice(&read_uploaded_file_record(&path)?)?;
     Ok(stored.pending_owner_id.is_some())
 }
 
@@ -380,7 +441,8 @@ pub(crate) fn clear_uploaded_file_binding(
         .open(dir.join(".aggregate.lock"))?;
     FileExt::lock_exclusive(&aggregate_lock)?;
     let path = record_path(dir, artifact_id)?;
-    let mut stored: StoredUploadedFile = serde_json::from_slice(&fs::read(&path)?)?;
+    let mut stored: StoredUploadedFile =
+        serde_json::from_slice(&read_uploaded_file_record(&path)?)?;
     if stored.source_entry_id.as_deref() != Some(expected_source_entry_id) {
         return Err(StoreError::ArtifactIntegrityMismatch);
     }
@@ -407,7 +469,8 @@ pub(crate) fn pin_uploaded_file(
         .open(dir.join(".aggregate.lock"))?;
     FileExt::lock_exclusive(&aggregate_lock)?;
     let path = record_path(dir, &reference.artifact_id)?;
-    let mut stored: StoredUploadedFile = serde_json::from_slice(&fs::read(&path)?)?;
+    let mut stored: StoredUploadedFile =
+        serde_json::from_slice(&read_uploaded_file_record(&path)?)?;
     if stored.file_name != reference.file_name
         || stored.media_type != reference.media_type
         || stored.created_at_ms != reference.created_at_ms
@@ -446,7 +509,8 @@ pub(crate) fn release_uploaded_file_pin(
         .open(dir.join(".aggregate.lock"))?;
     FileExt::lock_exclusive(&aggregate_lock)?;
     let path = record_path(dir, artifact_id)?;
-    let mut stored: StoredUploadedFile = serde_json::from_slice(&fs::read(&path)?)?;
+    let mut stored: StoredUploadedFile =
+        serde_json::from_slice(&read_uploaded_file_record(&path)?)?;
     if stored.pending_owner_id.as_deref() != Some(owner_id) {
         return Err(StoreError::ArtifactIntegrityMismatch);
     }
@@ -469,7 +533,8 @@ pub(crate) fn finalize_uploaded_file_binding(
         .open(dir.join(".aggregate.lock"))?;
     FileExt::lock_exclusive(&aggregate_lock)?;
     let path = record_path(dir, artifact_id)?;
-    let mut stored: StoredUploadedFile = serde_json::from_slice(&fs::read(&path)?)?;
+    let mut stored: StoredUploadedFile =
+        serde_json::from_slice(&read_uploaded_file_record(&path)?)?;
     if stored.source_entry_id.as_deref() != Some(source_entry_id) {
         return Err(StoreError::ArtifactIntegrityMismatch);
     }
@@ -507,7 +572,8 @@ pub(crate) fn bind_uploaded_file(
         return Err(StoreError::ArtifactIntegrityMismatch);
     }
     let path = record_path(dir, &reference.artifact_id)?;
-    let mut stored: StoredUploadedFile = serde_json::from_slice(&fs::read(&path)?)?;
+    let mut stored: StoredUploadedFile =
+        serde_json::from_slice(&read_uploaded_file_record(&path)?)?;
     if stored.source_entry_id.is_some() {
         return Err(StoreError::ArtifactAlreadyCommitted);
     }
@@ -560,14 +626,15 @@ pub(crate) fn copy_committed_uploaded_files(source_dir: &Path, target_dir: &Path
         if !name.ends_with(".file.json") {
             continue;
         }
-        let bytes = fs::read(&path)?;
+        let bytes = read_uploaded_file_record(&path)?;
         let stored: StoredUploadedFile = serde_json::from_slice(&bytes)?;
         if stored.source_entry_id.is_none() {
             continue;
         }
         let target = target_dir.join(name);
         if target.exists() {
-            let existing: StoredUploadedFile = serde_json::from_slice(&fs::read(&target)?)?;
+            let existing: StoredUploadedFile =
+                serde_json::from_slice(&read_uploaded_file_record(&target)?)?;
             if existing.sha256 != stored.sha256
                 || existing.file_name != stored.file_name
                 || existing.source_entry_id != stored.source_entry_id
@@ -604,7 +671,8 @@ pub(crate) fn reconcile_uploaded_file_pins(dir: &Path, live_owner_ids: &[String]
         let Some(artifact_id) = file_name.strip_suffix(".file.json") else {
             continue;
         };
-        let mut stored: StoredUploadedFile = serde_json::from_slice(&fs::read(&path)?)?;
+        let mut stored: StoredUploadedFile =
+            serde_json::from_slice(&read_uploaded_file_record(&path)?)?;
         let Some(owner_id) = stored.pending_owner_id.as_deref() else {
             continue;
         };
@@ -639,7 +707,8 @@ pub(crate) fn delete_uncommitted_uploaded_files(dir: &Path) -> Result<u64> {
         {
             continue;
         }
-        let stored: StoredUploadedFile = serde_json::from_slice(&fs::read(&path)?)?;
+        let stored: StoredUploadedFile =
+            serde_json::from_slice(&read_uploaded_file_record(&path)?)?;
         if stored.source_entry_id.is_none() && stored.pending_owner_id.is_none() {
             fs::remove_file(path)?;
             removed = removed
@@ -659,10 +728,10 @@ pub(crate) fn delete_uploaded_file(dir: &Path, artifact_id: &str) -> Result<bool
         .open(dir.join(".aggregate.lock"))?;
     FileExt::lock_exclusive(&aggregate_lock)?;
     let path = record_path(dir, artifact_id)?;
-    let stored = match fs::read(&path) {
+    let stored = match read_uploaded_file_record(&path) {
         Ok(bytes) => serde_json::from_slice::<StoredUploadedFile>(&bytes)?,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(false),
-        Err(error) => return Err(error.into()),
+        Err(StoreError::Io(error)) if error.kind() == ErrorKind::NotFound => return Ok(false),
+        Err(error) => return Err(error),
     };
     if stored.source_entry_id.is_some() || stored.pending_owner_id.is_some() {
         return Err(StoreError::ArtifactAlreadyCommitted);
@@ -671,5 +740,140 @@ pub(crate) fn delete_uploaded_file(dir: &Path, artifact_id: &str) -> Result<bool
         Ok(()) => Ok(true),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
         Err(error) => Err(error.into()),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn stored_text(content: &[u8]) -> StoredUploadedFile {
+        StoredUploadedFile {
+            file_name: "notes.txt".into(),
+            media_type: "text/plain".into(),
+            created_at_ms: 1,
+            byte_len: content.len() as u64,
+            sha256: digest(content),
+            source_entry_id: None,
+            pending_owner_id: None,
+            upload_context: None,
+            content_base64: BASE64.encode(content),
+        }
+    }
+
+    fn save_record(dir: &Path, id: &str, stored: &StoredUploadedFile) {
+        fs::write(
+            record_path(dir, id).unwrap(),
+            serde_json::to_vec(stored).unwrap(),
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn oversized_disk_record_is_rejected_before_json_parsing() {
+        let dir = tempfile::tempdir().unwrap();
+        let id = Uuid::now_v7().to_string();
+        let path = record_path(dir.path(), &id).unwrap();
+        fs::File::create(path)
+            .unwrap()
+            .set_len(MAX_UPLOADED_FILE_RECORD_BYTES as u64 + 1)
+            .unwrap();
+        assert!(matches!(
+            read_uploaded_file_by_id(dir.path(), &id),
+            Err(StoreError::ArtifactTooLarge)
+        ));
+        assert!(matches!(
+            uploaded_file_has_pending_owner(dir.path(), &id),
+            Err(StoreError::ArtifactTooLarge)
+        ));
+    }
+
+    #[test]
+    fn oversized_declared_or_encoded_payload_is_rejected() {
+        let dir = tempfile::tempdir().unwrap();
+        let id = Uuid::now_v7().to_string();
+        let mut stored = stored_text(b"x");
+        stored.byte_len = DEFAULT_MAX_UPLOADED_FILE_BYTES + 1;
+        save_record(dir.path(), &id, &stored);
+        assert!(matches!(
+            read_uploaded_file_by_id(dir.path(), &id),
+            Err(StoreError::ArtifactTooLarge)
+        ));
+
+        // The first two oversized lengths have the same encoded length as the maximum.
+        // A forged small byte_len must not bypass the decoded-size check.
+        for extra in [1, 2, 3] {
+            stored.byte_len = 1;
+            stored.content_base64 =
+                BASE64.encode(vec![b'x'; DEFAULT_MAX_UPLOADED_FILE_BYTES as usize + extra]);
+            save_record(dir.path(), &id, &stored);
+            assert!(
+                matches!(
+                    read_uploaded_file_by_id(dir.path(), &id),
+                    Err(StoreError::ArtifactTooLarge)
+                ),
+                "extra bytes: {extra}"
+            );
+        }
+    }
+
+    #[test]
+    fn invalid_stored_payload_is_an_integrity_error() {
+        let dir = tempfile::tempdir().unwrap();
+        let id = Uuid::now_v7().to_string();
+        for case in [
+            "base64",
+            "padding",
+            "trailing_bits",
+            "length",
+            "digest",
+            "media",
+            "signature",
+            "empty",
+        ] {
+            let mut stored = stored_text(b"x");
+            match case {
+                "base64" => stored.content_base64 = "!!!!".into(),
+                "padding" => stored.content_base64 = "====".into(),
+                "trailing_bits" => stored.content_base64 = "eB==".into(),
+                "length" => stored.byte_len = 2,
+                "digest" => stored.sha256 = digest(b"y"),
+                "media" => stored.media_type = "application/octet-stream".into(),
+                "signature" => stored.media_type = "image/png".into(),
+                "empty" => stored = stored_text(b""),
+                _ => unreachable!(),
+            }
+            save_record(dir.path(), &id, &stored);
+            assert!(
+                matches!(
+                    read_uploaded_file_by_id(dir.path(), &id),
+                    Err(StoreError::ArtifactIntegrityMismatch)
+                ),
+                "case: {case}"
+            );
+        }
+        fs::write(record_path(dir.path(), &id).unwrap(), b"not json").unwrap();
+        assert!(matches!(
+            read_uploaded_file_by_id(dir.path(), &id),
+            Err(StoreError::ArtifactIntegrityMismatch)
+        ));
+    }
+
+    #[test]
+    fn maximum_uploaded_file_and_base64_padding_round_trip() {
+        let dir = tempfile::tempdir().unwrap();
+        for len in [1, 2, 3, DEFAULT_MAX_UPLOADED_FILE_BYTES as usize] {
+            let content = vec![b'x'; len];
+            let reference = write_uploaded_file(
+                dir.path(),
+                &format!("notes-{len}.txt"),
+                "text/plain",
+                &content,
+                None,
+                UploadedFileLimits::default(),
+            )
+            .unwrap();
+            assert_eq!(read_uploaded_file(dir.path(), &reference).unwrap(), content);
+        }
     }
 }

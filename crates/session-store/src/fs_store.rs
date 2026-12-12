@@ -653,6 +653,7 @@ impl Store for FsStore {
         session_id: SessionId,
         reference: &UploadedFileRef,
     ) -> Result<Vec<u8>, StoreError> {
+        let _retention = self.retention().lock_live(session_id)?;
         read_uploaded_file(&self.paste_artifact_dir(session_id), reference)
     }
 
@@ -661,6 +662,7 @@ impl Store for FsStore {
         session_id: SessionId,
         artifact_id: &str,
     ) -> Result<(UploadedFileRef, Vec<u8>), StoreError> {
+        let _retention = self.retention().lock_live(session_id)?;
         read_uploaded_file_by_id(&self.paste_artifact_dir(session_id), artifact_id)
     }
 
