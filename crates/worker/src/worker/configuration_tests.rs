@@ -109,12 +109,12 @@ impl<St: Store + Clone + 'static> TypedConfigOwner<Box<dyn LlmClient>, St> for F
         })
     }
 }
-fn set(id: &str, revision: u64, value: serde_json::Value) -> Method {
+fn set(id: &str, state_sequence: u64, value: serde_json::Value) -> Method {
     Method::ConfigSet {
         request_id: id.into(),
         key: "feature.fixture.threshold".into(),
         value,
-        expected_revision: revision,
+        expected_state_sequence: state_sequence,
     }
 }
 fn response<St: Store + Clone + 'static>(
@@ -204,7 +204,7 @@ async fn feature_owner_common_admission_conflicts_prepare_and_reopen() {
     ));
     worker.apply_pending_configuration().unwrap();
     assert_eq!(actual.load(AtomicOrdering::SeqCst), 2);
-    assert_eq!(state(&worker).revision, 2);
+    assert_eq!(state(&worker).state_sequence, 2);
     let entries = store
         .read_all(worker.session_id(), worker.segment_id())
         .unwrap();
@@ -229,6 +229,23 @@ async fn feature_owner_common_admission_conflicts_prepare_and_reopen() {
         })
         .unwrap();
     assert_eq!(reopened_actual.load(AtomicOrdering::SeqCst), 2);
+    assert_eq!(
+        response(
+            &reopened,
+            set("select", 0, json!({"count":2,"enabled":true}))
+        ),
+        accepted
+    );
+    assert!(matches!(
+        response(
+            &reopened,
+            set("select", 2, json!({"count":2,"enabled":true}))
+        ),
+        ConfigResponse::Rejected {
+            code: ConfigErrorCode::RequestConflict,
+            ..
+        }
+    ));
     assert_eq!(
         state(&reopened).effective,
         json!({"count":2,"enabled":true})
@@ -404,7 +421,7 @@ async fn main_model_switch_waits_for_explicit_run_and_commits_before_http_and_re
         .unwrap();
     let config = worker.config_handle();
     hook.set(Box::new(move ||{
-        let event=config.handle(&Method::ConfigSet {request_id:"while-running".into(),key:"core.model".into(),expected_revision:0,value:json!("fixture/new")}).unwrap();
+        let event=config.handle(&Method::ConfigSet {request_id:"while-running".into(),key:"core.model".into(),expected_state_sequence:0,value:json!("fixture/new")}).unwrap();
         assert!(matches!(event,Event::ConfigResult {result:ConfigResponse::Value {state},..} if state.effective=="initial" && state.pending==Some(json!("fixture/new"))));
     }) as Box<dyn Fn()+Send+Sync>).ok().unwrap();
     worker.run_text("first old-client run").await.unwrap();

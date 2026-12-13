@@ -192,7 +192,7 @@ impl ModelConfig {
             (Request::Get { selection }, ConfigResponse::Value { state })
                 if state.key == MODEL_KEY =>
             {
-                let revision = state.revision;
+                let state_sequence = state.state_sequence;
                 self.observe(state);
                 if let Some(reference) = selection {
                     if self
@@ -207,7 +207,7 @@ impl ModelConfig {
                         request_id: request_id.clone(),
                         key: MODEL_KEY.into(),
                         value: reference.into(),
-                        expected_revision: revision,
+                        expected_state_sequence: state_sequence,
                     };
                     self.requests.insert(
                         request_id,
@@ -231,7 +231,7 @@ impl ModelConfig {
             }
             (Request::Set { .. }, ConfigResponse::Value { state }) if state.key == MODEL_KEY => {
                 self.reconciliation_required = true;
-                // A replayed Set receipt can describe an earlier revision. The
+                // A replayed Set receipt can describe an earlier state sequence. The
                 // subsequent Get, not that receipt, refreshes current pending.
                 let request_id = self.track(if self.reconciliation_required {
                     Request::Reconcile
@@ -268,7 +268,7 @@ impl ModelConfig {
         if self
             .state
             .as_ref()
-            .is_none_or(|current| current.revision <= state.revision)
+            .is_none_or(|current| current.state_sequence <= state.state_sequence)
         {
             self.state = Some(state);
         }
@@ -323,10 +323,10 @@ mod tests {
         }
     }
 
-    fn state(revision: u64, pending: Option<&str>) -> ConfigState {
+    fn state(state_sequence: u64, pending: Option<&str>) -> ConfigState {
         ConfigState {
             key: MODEL_KEY.into(),
-            revision,
+            state_sequence,
             effective: json!("catalog/old"),
             pending: pending.map(|reference| json!(reference)),
             failure: None,
@@ -387,11 +387,11 @@ mod tests {
     }
 
     #[test]
-    fn set_uses_authoritative_revision_without_optimistic_effective_change() {
+    fn set_uses_authoritative_state_sequence_without_optimistic_effective_change() {
         let mut model = ModelConfig::default();
         let set = begin_set(&mut model);
         assert!(
-            matches!(&set, Method::ConfigSet { key, expected_revision: 7, value, .. } if key == MODEL_KEY && value == "catalog/new")
+            matches!(&set, Method::ConfigSet { key, expected_state_sequence: 7, value, .. } if key == MODEL_KEY && value == "catalog/new")
         );
         assert_eq!(model.state.as_ref().unwrap().effective, "catalog/old");
         assert_eq!(model.state.as_ref().unwrap().pending, None);
@@ -459,7 +459,7 @@ mod tests {
         );
         assert!(model.blocks_run());
         assert_eq!(
-            model.state.as_ref().unwrap().revision,
+            model.state.as_ref().unwrap().state_sequence,
             9,
             "historical receipt cannot overwrite newer Get"
         );
@@ -494,7 +494,7 @@ mod tests {
                 state: state(7, None),
             },
         );
-        assert_eq!(model.state.as_ref().unwrap().revision, 9);
+        assert_eq!(model.state.as_ref().unwrap().state_sequence, 9);
         assert!(
             model.blocks_run(),
             "pre-acceptance read cannot settle reconciliation"
@@ -515,7 +515,7 @@ mod tests {
                 state: state(8, Some("catalog/new")),
             },
         );
-        assert_eq!(model.state.as_ref().unwrap().revision, 10);
+        assert_eq!(model.state.as_ref().unwrap().state_sequence, 10);
     }
 
     #[test]

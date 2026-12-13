@@ -1,6 +1,8 @@
 //! Common setting admission is serialized with boundary application by one mutex.
 //! The Session extension is the durable checkpoint, not an independent UI ledger.
 
+mod storage;
+
 use crate::worker::LogWriterHandle;
 use protocol::{ConfigDescriptor, ConfigErrorCode, ConfigResponse, ConfigState, Method};
 use serde::{Deserialize, Serialize};
@@ -29,6 +31,7 @@ pub(crate) struct Definition {
 }
 #[derive(Clone, Default, Serialize, Deserialize)]
 pub(crate) struct Journal {
+    #[serde(with = "storage::states")]
     pub states: BTreeMap<String, ConfigState>,
     pub recovery: BTreeMap<String, Value>,
     receipts: BTreeMap<String, Receipt>,
@@ -37,7 +40,9 @@ pub(crate) struct Journal {
 struct Receipt {
     key: String,
     value: Value,
-    expected_revision: u64,
+    #[serde(rename = "expected_revision")]
+    expected_state_sequence: u64,
+    #[serde(with = "storage::ResponseV1")]
     response: ConfigResponse,
 }
 #[derive(Clone, Default)]
@@ -128,10 +133,10 @@ impl<St: Store + Clone> ConfigHandle<St> {
                 request_id,
                 key,
                 value,
-                expected_revision,
+                expected_state_sequence,
             } => (
                 request_id,
-                self.set(request_id, key, value, *expected_revision),
+                self.set(request_id, key, value, *expected_state_sequence),
             ),
             _ => return None,
         };
@@ -145,7 +150,7 @@ impl<St: Store + Clone> ConfigHandle<St> {
         request_id: &str,
         key: &str,
         value: &Value,
-        expected_revision: u64,
+        expected_state_sequence: u64,
     ) -> ConfigResponse {
         if request_id.is_empty()
             || request_id.len() > 256
@@ -167,7 +172,7 @@ impl<St: Store + Clone> ConfigHandle<St> {
         if let Some(receipt) = journal.receipts.get(request_id) {
             return if receipt.key == key
                 && receipt.value == *value
-                && receipt.expected_revision == expected_revision
+                && receipt.expected_state_sequence == expected_state_sequence
             {
                 receipt.response.clone()
             } else {
@@ -190,10 +195,10 @@ impl<St: Store + Clone> ConfigHandle<St> {
         let Some(current) = journal.states.get(key) else {
             return rejected(ConfigErrorCode::Unavailable, "setting owner unavailable");
         };
-        if current.revision != expected_revision {
+        if current.state_sequence != expected_state_sequence {
             return rejected(
                 ConfigErrorCode::Conflict,
-                "setting revision changed; reread before changing selection",
+                "setting state sequence changed; reread before changing selection",
             );
         }
         if journal.receipts.len() >= MAX_RECEIPTS {
@@ -204,10 +209,13 @@ impl<St: Store + Clone> ConfigHandle<St> {
         }
         let mut candidate = journal.clone();
         let state = candidate.states.get_mut(key).unwrap();
-        let Some(revision) = state.revision.checked_add(1) else {
-            return rejected(ConfigErrorCode::Unavailable, "setting revision exhausted");
+        let Some(state_sequence) = state.state_sequence.checked_add(1) else {
+            return rejected(
+                ConfigErrorCode::Unavailable,
+                "setting state sequence exhausted",
+            );
         };
-        state.revision = revision;
+        state.state_sequence = state_sequence;
         state.pending = (state.effective != *value).then(|| value.clone());
         state.failure = None;
         let mut immediate = None;
@@ -234,7 +242,7 @@ impl<St: Store + Clone> ConfigHandle<St> {
             Receipt {
                 key: key.to_string(),
                 value: value.clone(),
-                expected_revision,
+                expected_state_sequence,
                 response: response.clone(),
             },
         );

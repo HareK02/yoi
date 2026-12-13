@@ -23,7 +23,7 @@ const descriptor: ConfigDescriptor = {
 };
 const initial: ConfigState = {
   key: "core.model",
-  revision: 0,
+  state_sequence: 0,
   effective: "catalog/first",
   pending: null,
   failure: null,
@@ -91,13 +91,13 @@ Deno.test("correlated list/get and a successful write gate run without optimisti
     request_id: method.params.request_id,
     key: "core.model",
     value: "catalog/second",
-    expected_revision: 0,
+    expected_state_sequence: 0,
   });
   f.reply(method, {
     kind: "value",
-    state: { ...initial, revision: 1, pending: "catalog/second" },
+    state: { ...initial, state_sequence: 1, pending: "catalog/second" },
   });
-  await f.reconcile({ ...initial, revision: 1, pending: "catalog/second" });
+  await f.reconcile({ ...initial, state_sequence: 1, pending: "catalog/second" });
   await setting;
   await run;
   equal(continued, true);
@@ -149,10 +149,10 @@ Deno.test("lost config replies block runs and late/old-connection replies cannot
   match(f.model.snapshot().error!, /unknown/);
   f.reply(lost, {
     kind: "value",
-    state: { ...initial, revision: 1, pending: "catalog/second" },
+    state: { ...initial, state_sequence: 1, pending: "catalog/second" },
   });
   equal(f.model.snapshot().current, initial);
-  const reconnected = { ...initial, revision: 2, effective: "catalog/second" };
+  const reconnected = { ...initial, state_sequence: 2, effective: "catalog/second" };
   await f.read(reconnected);
   equal(f.model.snapshot().current, reconnected);
   equal(await f.model.beforeRun(), true);
@@ -164,7 +164,7 @@ Deno.test("lost config replies block runs and late/old-connection replies cannot
   const newRead = f.read(initial);
   f.reply(old, {
     kind: "value",
-    state: { ...initial, revision: 3, pending: "catalog/first" },
+    state: { ...initial, state_sequence: 3, pending: "catalog/first" },
   });
   await next;
   equal(await waiting, false);
@@ -172,11 +172,11 @@ Deno.test("lost config replies block runs and late/old-connection replies cannot
   equal(f.model.snapshot().current, initial);
 });
 
-Deno.test("reselection uses accepted revision and choosing effective requests pending cancellation, not application", async () => {
+Deno.test("reselection uses accepted state_sequence and choosing effective requests pending cancellation, not application", async () => {
   const f = fixture();
   await f.read();
   for (
-    const [value, revision, pending] of [[
+    const [value, state_sequence, pending] of [[
       "catalog/second",
       0,
       "catalog/second",
@@ -186,20 +186,20 @@ Deno.test("reselection uses accepted revision and choosing effective requests pe
     await Promise.resolve();
     const method = f.sent.at(-1)!;
     ok(method.method === "config_set");
-    equal(method.params.expected_revision, revision);
+    equal(method.params.expected_state_sequence, state_sequence);
     equal(method.params.value, value);
     f.reply(method, {
       kind: "value",
-      state: { ...initial, revision: revision + 1, pending },
+      state: { ...initial, state_sequence: state_sequence + 1, pending },
     });
-    await f.reconcile({ ...initial, revision: revision + 1, pending });
+    await f.reconcile({ ...initial, state_sequence: state_sequence + 1, pending });
     await setting;
     equal(f.model.snapshot().current?.effective, "catalog/first");
     equal(f.model.snapshot().current?.pending, pending);
   }
 });
 
-Deno.test("read-only/catalog restrictions prevent local writes; owner failures and unsafe revisions block runs", async () => {
+Deno.test("read-only/catalog restrictions prevent local writes; owner failures and unsafe state sequences block runs", async () => {
   const f = fixture();
   await f.read(initial, false);
   const length = f.sent.length;
@@ -215,9 +215,9 @@ Deno.test("read-only/catalog restrictions prevent local writes; owner failures a
   equal(f.model.snapshot().current?.effective, "catalog/first");
   await f.read({ ...initial, failure: "" });
   equal(await f.model.beforeRun(), false);
-  await f.read({ ...initial, revision: Number.MAX_SAFE_INTEGER + 1 });
+  await f.read({ ...initial, state_sequence: Number.MAX_SAFE_INTEGER + 1 });
   equal(await f.model.beforeRun(), false);
-  match(f.model.snapshot().error!, /revision/);
+  match(f.model.snapshot().error!, /state sequence/);
 });
 
 Deno.test("a committed change during a write triggers a fresh read before continuing", async () => {
@@ -230,15 +230,15 @@ Deno.test("a committed change during a write triggers a fresh read before contin
   const run = f.model.beforeRun();
   f.reply(writing, {
     kind: "value",
-    state: { ...initial, revision: 1, pending: "catalog/second" },
+    state: { ...initial, state_sequence: 1, pending: "catalog/second" },
   });
-  await f.reconcile({ ...initial, revision: 1, pending: "catalog/second" });
+  await f.reconcile({ ...initial, state_sequence: 1, pending: "catalog/second" });
   await setting;
   // The event-triggered read follows the write and must settle before a run.
   await Promise.resolve();
   f.reply(f.sent.at(-1)!, {
     kind: "value",
-    state: { ...initial, revision: 2, effective: "catalog/second" },
+    state: { ...initial, state_sequence: 2, effective: "catalog/second" },
   });
   f.reply(f.sent.at(-2)!, { kind: "listed", settings: [descriptor] });
   equal(await run, true);
@@ -248,7 +248,7 @@ Deno.test("a committed change during a write triggers a fresh read before contin
 
 Deno.test("an old acceptance receipt cannot replace newer state or release a run before a fresh get", async () => {
   const f = fixture();
-  await f.read({ ...initial, revision: 4 });
+  await f.read({ ...initial, state_sequence: 4 });
   const setting = f.model.select("catalog/second");
   let ready: boolean | undefined;
   const run = f.model.beforeRun().then((value) => {
@@ -257,15 +257,15 @@ Deno.test("an old acceptance receipt cannot replace newer state or release a run
   await Promise.resolve();
   f.reply(f.sent.at(-1)!, {
     kind: "value",
-    state: { ...initial, revision: 1, pending: "catalog/second" },
+    state: { ...initial, state_sequence: 1, pending: "catalog/second" },
   });
   await Promise.resolve();
-  equal(f.model.snapshot().current?.revision, 4);
+  equal(f.model.snapshot().current?.state_sequence, 4);
   equal(ready, undefined);
-  await f.reconcile({ ...initial, revision: 5, effective: "catalog/second" });
+  await f.reconcile({ ...initial, state_sequence: 5, effective: "catalog/second" });
   await setting;
   await run;
   equal(ready, true);
-  equal(f.model.snapshot().current?.revision, 5);
+  equal(f.model.snapshot().current?.state_sequence, 5);
   equal(f.model.snapshot().current?.effective, "catalog/second");
 });

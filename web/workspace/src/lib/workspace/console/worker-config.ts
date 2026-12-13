@@ -89,7 +89,7 @@ export function configValueLabel(value: unknown): string {
   return typeof value === "string" ? value : JSON.stringify(value) ?? "Unknown";
 }
 
-/** Runtime owns effective/pending/revision. Local state only records in-flight intent. */
+/** Runtime owns effective/pending/state_sequence. Local state only records in-flight intent. */
 export class WorkerModelSettings {
   #snapshot: ModelSettingsSnapshot = {
     descriptor: null,
@@ -188,7 +188,7 @@ export class WorkerModelSettings {
           request_id: crypto.randomUUID(),
           key: MODEL_CONFIG_KEY,
           value,
-          expected_revision: current.revision,
+          expected_state_sequence: current.state_sequence,
         },
       });
       if (!isCurrent()) return;
@@ -230,17 +230,17 @@ export class WorkerModelSettings {
 
   #acceptState(state: ConfigState, descriptor: ConfigDescriptor): void {
     if (
-      state.key !== MODEL_CONFIG_KEY || !Number.isSafeInteger(state.revision) ||
-      state.revision < 0 || typeof state.effective !== "string" ||
+      state.key !== MODEL_CONFIG_KEY || !Number.isSafeInteger(state.state_sequence) ||
+      state.state_sequence < 0 || typeof state.effective !== "string" ||
       (state.pending !== null && typeof state.pending !== "string")
     ) {
       throw new Error(
-        "Unsupported model state or revision. Refresh model settings before sending or continuing.",
+        "Unsupported model state or state sequence. Refresh model settings before sending or continuing.",
       );
     }
-    // A delayed older reply must not move a known revision backwards.
+    // A delayed older reply must not move a known state sequence backwards.
     if (
-      this.#snapshot.current && state.revision < this.#snapshot.current.revision
+      this.#snapshot.current && state.state_sequence < this.#snapshot.current.state_sequence
     ) {
       throw new Error(
         "Stale model state. Refresh model settings before sending or continuing.",

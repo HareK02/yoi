@@ -65,7 +65,7 @@ Deno.test("Worker model settings in the actual isolated Console", async () => {
               "catalog/team/models/second-with-a-long-public-catalog-reference";
             let config: ConfigState = {
               key: "core.model",
-              revision: 0,
+              state_sequence: 0,
               effective: first,
               pending: null,
               failure: null,
@@ -194,7 +194,7 @@ Deno.test("Worker model settings in the actual isolated Console", async () => {
                 if (typeof config.pending !== "string") return;
                 const entry = {
                   ...applied[0],
-                  entry_id: `config-live-${config.revision}`,
+                  entry_id: `config-live-${config.state_sequence}`,
                   timestamp: Date.now(),
                   previous: String(config.effective),
                   value: config.pending,
@@ -202,7 +202,7 @@ Deno.test("Worker model settings in the actual isolated Console", async () => {
                 applied.push(entry);
                 config = {
                   ...config,
-                  revision: config.revision + 1,
+                  state_sequence: config.state_sequence + 1,
                   effective: config.pending,
                   pending: null,
                   failure: null,
@@ -243,8 +243,8 @@ Deno.test("Worker model settings in the actual isolated Console", async () => {
                 } else if (method.method === "config_set") {
                   assertEquals(method.params.key, "core.model");
                   assertEquals(
-                    method.params.expected_revision,
-                    config.revision,
+                    method.params.expected_state_sequence,
+                    config.state_sequence,
                   );
                   assert([first, second].includes(method.params.value));
                   const respond = () => {
@@ -259,7 +259,7 @@ Deno.test("Worker model settings in the actual isolated Console", async () => {
                     } else {
                       config = {
                         ...config,
-                        revision: config.revision + 1,
+                        state_sequence: config.state_sequence + 1,
                         pending: method.params.value === config.effective
                           ? null
                           : method.params.value,
@@ -442,7 +442,7 @@ Deno.test("Worker model settings in the actual isolated Console", async () => {
               // A failed boundary may have no ConfigApplied event or snapshot.
               config = {
                 ...config,
-                revision: config.revision + 1,
+                state_sequence: config.state_sequence + 1,
                 failure: "Unsolicited preparation failure",
               };
               emit({
@@ -458,7 +458,7 @@ Deno.test("Worker model settings in the actual isolated Console", async () => {
               await capture("unsolicited-failure");
               config = {
                 ...config,
-                revision: config.revision + 1,
+                state_sequence: config.state_sequence + 1,
                 failure: null,
               };
               emit({

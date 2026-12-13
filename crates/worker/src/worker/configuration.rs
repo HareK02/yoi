@@ -127,7 +127,7 @@ impl<C: LlmClient + 'static, St: Store + Clone + 'static> Worker<C, St> {
             .entry(key.clone())
             .or_insert_with(|| protocol::ConfigState {
                 key: key.clone(),
-                revision: 0,
+                state_sequence: 0,
                 effective: serde_json::to_value(owner.initial_value()).unwrap(),
                 pending: None,
                 failure: None,
@@ -213,10 +213,9 @@ impl<C: LlmClient + 'static, St: Store + Clone + 'static> Worker<C, St> {
             let previous = std::mem::replace(&mut state.effective, value.clone());
             state.pending = None;
             state.failure = None;
-            state.revision = state
-                .revision
-                .checked_add(1)
-                .ok_or_else(|| WorkerError::InvalidState("setting revision exhausted".into()))?;
+            state.state_sequence = state.state_sequence.checked_add(1).ok_or_else(|| {
+                WorkerError::InvalidState("setting state sequence exhausted".into())
+            })?;
             candidate.recovery.insert(key.clone(), prepared.recovery);
             writer.append_entry_locked(LogEntry::Extension {
                 ts: session_store::segment_log::now_millis(), domain: configuration::APPLIED_DOMAIN.into(),
