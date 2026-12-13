@@ -211,6 +211,7 @@ try {
         await page.getByText(/Disconnected|Connecting notifications/).waitFor();
         await captureState("disconnected");
       }
+      await control({ resumeSockets: true, quiet: true });
       await page.waitForFunction(
         () => document.querySelectorAll(".notification-panel li").length >= 45,
         { timeout: 15000 },

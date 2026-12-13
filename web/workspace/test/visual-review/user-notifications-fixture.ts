@@ -12,6 +12,8 @@ let changes: string[] = [];
 let failed = false;
 let hold: Promise<void> | null = null;
 let release: (() => void) | null = null;
+let socketBarrier: Promise<void> | null = null;
+let resumeSockets: (() => void) | null = null;
 const sockets = new Map<WebSocket, Set<string>>();
 function add(count: number) {
   for (let n = 0; n < count; ++n) {
@@ -74,7 +76,15 @@ Deno.serve({ hostname: "127.0.0.1", port }, async (request) => {
       hold = null;
       release = null;
     }
+    if (command.resumeSockets) {
+      resumeSockets?.();
+      socketBarrier = null;
+      resumeSockets = null;
+    }
     if (command.disconnect) {
+      socketBarrier = new Promise((resolve) => {
+        resumeSockets = resolve;
+      });
       for (const socket of sockets.keys()) {
         socket.close(1012, "Synthetic restart");
       }
@@ -97,12 +107,16 @@ Deno.serve({ hostname: "127.0.0.1", port }, async (request) => {
     sockets.set(socket, ids);
     let sequence = 0;
     socket.onclose = () => sockets.delete(socket);
-    socket.onmessage = (event) => {
+    socket.onmessage = async (event) => {
       const frame = JSON.parse(String(event.data));
       if (frame.message?.method === "subscribe_events") {
         const selector = frame.message.params.selector,
           id = `notifications-fixture-${++sequence}`;
-        if (selector.topic === "user_notifications") ids.add(id);
+        if (selector.topic === "user_notifications") {
+          await socketBarrier;
+          if (socket.readyState !== WebSocket.OPEN) return;
+          ids.add(id);
+        }
         socket.send(JSON.stringify({
           protocol_version: 2,
           frame: "response",
