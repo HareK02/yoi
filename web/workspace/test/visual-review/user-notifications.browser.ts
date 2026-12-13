@@ -213,7 +213,7 @@ try {
       }
       await control({ resumeSockets: true, quiet: true });
       await page.waitForFunction(
-        () => document.querySelectorAll(".notification-panel li").length >= 45,
+        () => document.querySelectorAll(".notification-panel li").length === 48,
         { timeout: 15000 },
       );
       if (writes.length !== 1) {
@@ -237,14 +237,25 @@ try {
           hasText: "Notifications could not be loaded",
         }).waitFor();
         await captureState("failed");
-        await control({ failed: false, quiet: true });
-        await page.getByRole("button", {
-          name: "Retry notifications",
-          exact: true,
-        }).click();
+        await control({ failed: false, quiet: width !== 390 });
+        if (width !== 390) {
+          await page.getByRole("button", {
+            name: "Retry notifications",
+            exact: true,
+          }).click();
+        }
         await page.waitForFunction(() =>
-          document.querySelectorAll(".notification-panel li").length > 0
+          document.querySelectorAll(".notification-panel li").length === 48 &&
+          !document.querySelector('.notification-panel [role="alert"]')
         );
+        if (
+          writes.length !== 1 ||
+          await page.getByText("Unread", { exact: true }).count() !== 47
+        ) {
+          throw new Error(
+            "Recovery lost unread history or acknowledged human reads",
+          );
+        }
       }
       if ((width === 1440 || width === 390) && colorScheme === "light") {
         await page.getByRole("button", {

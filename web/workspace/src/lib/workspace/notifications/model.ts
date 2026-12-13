@@ -45,6 +45,9 @@ export class NotificationController {
     reading: null,
   };
   #sync: string | null = null;
+  #recoverySync: string | null = null;
+  #restoreIds: Set<string> | null = null;
+  #restoreCursor: string | null = null;
   #abort = new AbortController();
   #generation = 0;
   #disposed = false;
@@ -76,22 +79,38 @@ export class NotificationController {
     });
   }
 
-  disconnected(): void {
+  #clearProjection(patch: Partial<NotificationState>): void {
     ++this.#generation;
     this.#abort.abort();
     this.#abort = new AbortController();
     this.#initialized = false;
     this.#pending = false;
     this.#history = false;
-    // 失効や切断中は保護された参照を表示しない。本人に束縛した変更cursorだけを
-    // 通常の再接続まで保持し、account/workspace切替ではcontrollerごと破棄する。
+    // 内容は保持せず、再認可して復元する範囲のidentityだけを残す。破棄した
+    // deltaを飛ばさないよう起点へ戻し、履歴の復元も1回5pageに制限する。
+    this.#restoreIds = new Set([
+      ...(this.#restoreIds ?? []),
+      ...this.state.items.map((item) => item.id),
+    ]);
+    this.#restoreCursor = null;
+    this.#sync = this.#recoverySync;
     this.#publish({
       items: [],
-      connected: false,
       loading: false,
       nextCursor: null,
       reading: null,
+      catchupPending: this.#recoverySync !== null || this.#restoreIds.size > 0,
+      ...patch,
     });
+  }
+
+  #failed(message: string): void {
+    this.#clearProjection({ error: message });
+  }
+
+  disconnected(): void {
+    // account/workspace切替ではcontrollerごと破棄する。
+    this.#clearProjection({ connected: false });
   }
 
   subscribed(): void {
@@ -126,11 +145,14 @@ export class NotificationController {
           if (!this.#initialized || this.#history) {
             this.#history = false;
             const count = Math.max(20, this.state.items.length);
-            let cursor: string | undefined;
-            let items: UserNotification[] = [];
+            let cursor: string | undefined = this.#restoreCursor ?? undefined;
+            let items: UserNotification[] = cursor ? this.state.items : [];
             let page: NotificationPage;
             let firstSync: string | undefined;
             let historyPages = 0;
+            const remaining = new Set(
+              this.#restoreIds ?? this.state.items.map((item) => item.id),
+            );
             // 明示的に開くときだけ表示範囲の現在可視性も再確認する。
             // pollingや保存previewの保持で失効した対象を表示し続けない。
             do {
@@ -139,11 +161,28 @@ export class NotificationController {
               firstSync ??= page.sync_cursor;
               ++historyPages;
               items = [...items, ...page.items];
+              for (const item of page.items) remaining.delete(item.id);
+              if (page.next_cursor === cursor) {
+                throw new Error("Notification history cursor did not advance");
+              }
               cursor = page.next_cursor ?? undefined;
-            } while (cursor && items.length < count && historyPages < 5);
+            } while (
+              cursor && (items.length < count || remaining.size > 0) &&
+              historyPages < 5
+            );
             if (generation !== this.#generation || this.#disposed) continue;
             this.#publish({ items, nextCursor: page!.next_cursor });
+            this.#recoverySync ??= firstSync!;
             this.#sync ??= firstSync!;
+            if (cursor && remaining.size > 0) {
+              this.#restoreIds = remaining;
+              this.#restoreCursor = cursor;
+              this.#initialized = false;
+              this.#publish({ catchupPending: true, nextCursor: null });
+              continue;
+            }
+            this.#restoreIds = null;
+            this.#restoreCursor = null;
             this.#initialized = true;
           }
           // 適用済みのpageだけcursorを進める。長い切断後も一度に最大5pageとし、
@@ -155,18 +194,19 @@ export class NotificationController {
             this.#merge(page.items, page.removed_ids);
             this.#sync = page.next_cursor ?? page.sync_cursor;
             this.#publish({ catchupPending: page.next_cursor !== null });
-            if (!page.next_cursor) break;
+            if (!page.next_cursor) {
+              this.#recoverySync = this.#sync;
+              break;
+            }
             if (page.next_cursor === after) {
               throw new Error("Notification cursor did not advance");
             }
           }
         } catch {
           if (generation === this.#generation && !this.#disposed) {
-            this.#publish({
-              items: [],
-              error:
-                "Notifications could not be loaded. Retry to check current access.",
-            });
+            this.#failed(
+              "Notifications could not be loaded. Retry to check current access.",
+            );
           }
         } finally {
           if (generation === this.#generation) {
@@ -200,10 +240,7 @@ export class NotificationController {
       this.#publish({ nextCursor: page.next_cursor });
     } catch {
       if (generation === this.#generation) {
-        this.#publish({
-          items: [],
-          error: "Older notifications could not be loaded.",
-        });
+        this.#failed("Older notifications could not be loaded.");
       }
     } finally {
       if (generation === this.#generation) this.#publish({ loading: false });
@@ -224,11 +261,9 @@ export class NotificationController {
       this.#merge([item]);
     } catch {
       if (generation === this.#generation) {
-        this.#publish({
-          items: [],
-          error:
-            "Read status could not be confirmed. Retry notifications to check saved state.",
-        });
+        this.#failed(
+          "Read status could not be confirmed. Retry notifications to check saved state.",
+        );
       }
     } finally {
       if (generation === this.#generation) this.#publish({ reading: null });

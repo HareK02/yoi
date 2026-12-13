@@ -335,3 +335,150 @@ Deno.test("filtered history is page-bounded and preserves the first snapshot wat
   );
   h.controller.dispose();
 });
+
+// HTTP応答境界の障害でcontrollerの復元を確認する。実保存・認証・socket配送は
+// Serverの結合targetが担当し、このfixtureでは代替しない。
+class RecoveryFeed implements NotificationGateway {
+  rows: UserNotification[] = [];
+  failPage: ((query: { cursor?: string; after?: string }) => boolean) | null =
+    null;
+  failRead = false;
+
+  page(query: { cursor?: string; after?: string }): Promise<NotificationPage> {
+    if (this.failPage?.(query)) {
+      this.failPage = null;
+      return Promise.reject(new Error("Transient HTTP failure"));
+    }
+    const sync = String(Math.max(0, ...this.rows.map((row) => Number(row.id))));
+    const after = query.after;
+    const cursor = query.cursor;
+    const rows = this.rows.filter((row) =>
+      after !== undefined
+        ? Number(row.id) > Number(after)
+        : cursor === undefined || Number(row.id) < Number(cursor)
+    ).sort((a, b) =>
+      after !== undefined
+        ? Number(a.id) - Number(b.id)
+        : Number(b.id) - Number(a.id)
+    );
+    const items = rows.slice(0, 20);
+    return Promise.resolve(page(
+      items,
+      sync,
+      rows.length > 20 ? items[items.length - 1].id : null,
+    ));
+  }
+
+  read(id: string): Promise<UserNotification> {
+    if (this.failRead) {
+      this.failRead = false;
+      return Promise.reject(new Error("Read outcome unknown"));
+    }
+    return Promise.resolve(item(Number(id), "read"));
+  }
+}
+
+Deno.test("failed projection replays a discarded successful catch-up page on Retry or WS invalidation", async () => {
+  for (const retry of ["open", "invalidate"] as const) {
+    const feed = new RecoveryFeed();
+    const h = harness(feed);
+    await h.settle(() => h.controller.subscribed());
+    h.controller.disconnected();
+    feed.rows = Array.from({ length: 70 }, (_, n) => item(n + 1));
+    feed.failPage = (query) => query.after === "20";
+    await h.settle(() => h.controller.subscribed());
+    assert(h.controller.state.error !== null);
+    assert(h.controller.state.items.length === 0);
+    await h.settle(() => h.controller[retry]());
+    assert(h.controller.state.error === null);
+    assert(!h.controller.state.catchupPending);
+    const ids = new Set(h.controller.state.items.map((row) => row.id));
+    assert(ids.size === 70 && feed.rows.every((row) => ids.has(row.id)), retry);
+    assert(h.controller.state.items.every((row) => row.read_at === null));
+    h.controller.dispose();
+  }
+});
+
+Deno.test("failed projection revalidates known unread rows before an empty or small WS delta declares success", async () => {
+  for (const additional of [false, true]) {
+    const feed = new RecoveryFeed();
+    feed.rows = [item(20)];
+    const h = harness(feed);
+    await h.settle(() => h.controller.subscribed());
+    feed.failPage = (query) => query.after !== undefined;
+    await h.settle(() => h.controller.invalidate());
+    assert(
+      h.controller.state.error !== null &&
+        h.controller.state.items.length === 0,
+    );
+    if (additional) feed.rows.push(item(21));
+    await h.settle(() => h.controller.invalidate());
+    assert(h.controller.state.error === null);
+    assert(
+      h.controller.state.items.some((row) =>
+        row.id === "20" && row.read_at === null
+      ),
+    );
+    assert(Number(h.controller.state.items.length) === (additional ? 2 : 1));
+    h.controller.dispose();
+  }
+});
+
+Deno.test("projection reset restores explored history in bounded steps and drops newly invisible rows", async () => {
+  for (const reset of ["read", "older", "disconnect", "reopen"] as const) {
+    const feed = new RecoveryFeed();
+    feed.rows = Array.from({ length: 90 }, (_, n) => item(n + 1));
+    const h = harness(feed);
+    await h.settle(() => h.controller.subscribed());
+    await h.controller.older();
+    await h.controller.older();
+    await h.controller.older();
+    assert(h.controller.state.items.length === 80);
+    if (reset === "read") {
+      feed.failRead = true;
+      await h.controller.markRead("11");
+    } else if (reset === "older") {
+      feed.failPage = (query) => query.cursor !== undefined;
+      await h.controller.older();
+    } else if (reset === "disconnect") {
+      h.controller.disconnected();
+    }
+    if (reset === "read" || reset === "older") {
+      assert(h.controller.state.error !== null);
+    }
+    if (reset !== "reopen") {
+      assert(Number(h.controller.state.items.length) === 0);
+    }
+    feed.rows = Array.from({ length: 210 }, (_, n) => item(n + 1)).filter((
+      row,
+    ) => row.id !== "17");
+    await h.settle(() =>
+      reset === "disconnect" ? h.controller.subscribed() : h.controller.open()
+    );
+    assert(
+      h.controller.state.catchupPending,
+      "Large history restoration must not claim completion",
+    );
+    assert(Number(h.controller.state.items.length) <= 100);
+    assert(
+      h.controller.state.nextCursor === null,
+      "History continuation belongs to recovery until revalidation finishes",
+    );
+    assert(!h.controller.state.items.some((row) => row.id === "17"));
+    for (let step = 0; step < 4 && h.controller.state.catchupPending; ++step) {
+      await h.settle(() => h.controller.invalidate());
+    }
+    assert(!h.controller.state.catchupPending);
+    assert(h.controller.state.error === null);
+    const ids = new Set(h.controller.state.items.map((row) => row.id));
+    assert(
+      ids.size === 209 && feed.rows.every((row) => ids.has(row.id)),
+      reset,
+    );
+    assert(
+      !ids.has("17"),
+      "Previously visible references must be reauthorized",
+    );
+    h.controller.dispose();
+  }
+});
