@@ -87,8 +87,8 @@
           </li>
         {/each}
       </ul>
-      {#if view.catchupPending}
-        <p role="status">More changes are waiting to be loaded.</p>
+      {#if view.catchupPending && !view.error}
+        <p role="status">Notification recovery is incomplete.</p>
         <button type="button" disabled={view.loading || !view.connected} onclick={() => controller?.invalidate()}>Continue recovery</button>
       {/if}
       {#if view.nextCursor}
