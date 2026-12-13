@@ -162,6 +162,46 @@ pub(crate) async fn serve_workspace_subscription<S>(
                             .expect("generated Workspace subscription id is valid");
                             next_subscription_id = next_subscription_id.saturating_add(1);
                             match selector {
+                                EventSubscriptionSelector::UserNotifications => {
+                                    let account = match &context {
+                                        WorkerOperationContext::Browser {
+                                            source:
+                                                protocol::AuthenticatedInputSource::Account {
+                                                    account_id,
+                                                },
+                                            ..
+                                        } => Some(account_id.clone()),
+                                        _ => None,
+                                    };
+                                    if let Some(account) = account {
+                                        // Install receiver before the subscribed barrier. HTTP after
+                                        // that barrier closes initial-read and reconnect races.
+                                        let changes = api.user_notification_changes.subscribe();
+                                        let task = tokio::spawn(run_user_notifications(
+                                            account,
+                                            changes,
+                                            request_id,
+                                            subscription_id.clone(),
+                                            control_outbound.clone(),
+                                        ));
+                                        subscriptions.insert(
+                                            subscription_id,
+                                            ActiveSubscription {
+                                                task: SubscriptionTask(task),
+                                                methods: None,
+                                            },
+                                        );
+                                    } else {
+                                        let _ = send_rejected(
+                                            &control_outbound,
+                                            request_id,
+                                            SubscriptionRejectionCode::UnsupportedSelector,
+                                            "Personal notifications require an authenticated User"
+                                                .into(),
+                                        )
+                                        .await;
+                                    }
+                                }
                                 EventSubscriptionSelector::WorkspaceWorkers => {
                                     let task = tokio::spawn(run_workspace_workers(
                                         api.clone(),
@@ -1105,4 +1145,96 @@ mod tests {
             }
         ));
     }
+}
+
+async fn run_user_notifications(
+    account: String,
+    mut changes: tokio::sync::broadcast::Receiver<String>,
+    request_id: protocol::subscription::SubscriptionRequestId,
+    subscription_id: SubscriptionId,
+    outbound: mpsc::Sender<WsMessage>,
+) {
+    if send_frame(
+        &outbound,
+        SubscriptionFrame::new(SubscriptionFramePayload::Response(
+            SubscriptionResponse::Subscribed {
+                request_id,
+                subscription_id: subscription_id.clone(),
+                selector: EventSubscriptionSelector::UserNotifications,
+                snapshot: SubscriptionSnapshot::UserNotifications,
+            },
+        )),
+    )
+    .await
+    .is_err()
+    {
+        return;
+    }
+    loop {
+        match changes.recv().await {
+            Ok(recipient) if recipient == account => {
+                if send_event(
+                    &outbound,
+                    &subscription_id,
+                    SubscriptionEventPayload::UserNotificationsChanged,
+                )
+                .await
+                .is_err()
+                {
+                    return;
+                }
+            }
+            Ok(_) => (),
+            Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
+                let _ = send_frame(&outbound, SubscriptionFrame::new(SubscriptionFramePayload::Event(SubscriptionEvent::SubscriptionClosed {
+                    subscription_id, code: SubscriptionTerminationCode::Lagged,
+                    message: "Personal notification invalidations lagged; resubscribe and catch up over HTTP".into(),
+                }))).await;
+                return;
+            }
+            Err(tokio::sync::broadcast::error::RecvError::Closed) => return,
+        }
+    }
+}
+
+#[cfg(test)]
+#[tokio::test]
+async fn user_notifications_lag_terminates_and_requires_http_catchup() {
+    let (changes, receiver) = tokio::sync::broadcast::channel(1);
+    changes.send("account".to_string()).unwrap();
+    changes.send("account".to_string()).unwrap();
+    let (outbound, mut frames) = mpsc::channel(4);
+    run_user_notifications(
+        "account".into(),
+        receiver,
+        protocol::subscription::SubscriptionRequestId::new("lag-test").unwrap(),
+        SubscriptionId::new("lagged").unwrap(),
+        outbound,
+    )
+    .await;
+    let initial = frames.recv().await.unwrap();
+    let WsMessage::Text(initial) = initial else {
+        panic!("subscribed frame")
+    };
+    let initial: SubscriptionFrame = serde_json::from_str(&initial).unwrap();
+    initial.validate().unwrap();
+    assert!(matches!(
+        initial.payload,
+        SubscriptionFramePayload::Response(SubscriptionResponse::Subscribed {
+            snapshot: SubscriptionSnapshot::UserNotifications,
+            ..
+        })
+    ));
+    let WsMessage::Text(closed) = frames.recv().await.unwrap() else {
+        panic!("lag frame")
+    };
+    let closed: SubscriptionFrame = serde_json::from_str(&closed).unwrap();
+    closed.validate().unwrap();
+    assert!(matches!(
+        closed.payload,
+        SubscriptionFramePayload::Event(SubscriptionEvent::SubscriptionClosed {
+            code: SubscriptionTerminationCode::Lagged,
+            ..
+        })
+    ));
 }

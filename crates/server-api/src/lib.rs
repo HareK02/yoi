@@ -689,6 +689,10 @@ impl_openapi_schema!(
     TicketIntakeSummaryRequest,
     TicketListHttpQuery,
     TicketListResponse,
+    UserNotificationsQuery,
+    UserNotificationTarget,
+    UserNotification,
+    UserNotificationsResponse,
     TicketMentionsQuery,
     TicketMentionEntry,
     TicketMentionsResponse,
@@ -3986,6 +3990,22 @@ pub trait ServerApi {
         #[path] working_directory_id: String,
         #[body] request: WorkingDirectoryRemovalRequest,
     ) -> Result<WorkingDirectoryRemovalResponse, WorkdirManagementApiError>;
+    #[get("/api/w/{workspace_id}/user-notifications", status = 200, error_status = 400, additional_error_statuses = [401, 403, 404, 500], bearer_auth = true, browser_auth = true)]
+    async fn user_notifications(
+        &self,
+        #[extension] context: ServerRequestContext,
+        #[path] workspace_id: String,
+        #[query] query: UserNotificationsQuery,
+    ) -> Result<UserNotificationsResponse, RepositoryApiError>;
+
+    #[post("/api/w/{workspace_id}/user-notifications/{notification_id}/read", status = 200, error_status = 400, additional_error_statuses = [401, 403, 404, 500], bearer_auth = true, browser_auth = true)]
+    async fn user_notification_read(
+        &self,
+        #[extension] context: ServerRequestContext,
+        #[path] workspace_id: String,
+        #[path] notification_id: String,
+    ) -> Result<UserNotification, RepositoryApiError>;
+
     #[get("/api/w/{workspace_id}/ticket-mentions", status = 200, error_status = 400, additional_error_statuses = [401, 403, 404, 500], bearer_auth = true, browser_auth = true)]
     async fn ticket_mentions(
         &self,
@@ -8687,6 +8707,51 @@ pub struct TicketListItemSummary {
         ts(type = "TicketLegacyWorkflowSnapshot | null")
     )]
     pub legacy_handoff: Option<ticket::TicketLegacyWorkflowSnapshot>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct UserNotificationsQuery {
+    #[schemars(range(min = 1, max = 100))]
+    pub limit: Option<usize>,
+    /// Older history cursor, exclusive with `after`.
+    pub cursor: Option<String>,
+    /// Change cursor. Follow response next_cursor as `after` until exhausted.
+    pub after: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, JsonSchema)]
+#[cfg_attr(feature = "typescript", derive(ts_rs::TS))]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+pub enum UserNotificationTarget {
+    TicketPost {
+        ticket_ref: String,
+        event_ref: String,
+    },
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, JsonSchema)]
+#[cfg_attr(feature = "typescript", derive(ts_rs::TS))]
+#[serde(deny_unknown_fields)]
+pub struct UserNotification {
+    pub id: String,
+    pub at: String,
+    pub read_at: Option<String>,
+    pub target: UserNotificationTarget,
+}
+
+/// HTTP is authoritative; WS carries invalidations only. Initial/history items
+/// are newest-first; `after` pages are ascending changes, deduplicated by item id.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, JsonSchema)]
+#[cfg_attr(feature = "typescript", derive(ts_rs::TS))]
+#[serde(deny_unknown_fields)]
+pub struct UserNotificationsResponse {
+    pub workspace_id: String,
+    pub items: Vec<UserNotification>,
+    pub removed_ids: Vec<String>,
+    pub next_cursor: Option<String>,
+    /// Snapshot watermark (or last scanned change for a nonterminal after page).
+    pub sync_cursor: String,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq, JsonSchema)]

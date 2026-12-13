@@ -9,6 +9,7 @@
   import { onMount, setContext } from 'svelte';
   import { browserSession, type SessionSnapshot } from '#lib/workspace/auth/session-state.ts';
   import { MediaQuery } from 'svelte/reactivity';
+  import NotificationBell from '#lib/workspace/notifications/NotificationBell.svelte';
   import WorkspaceAlerts from '#lib/workspace/alerts/WorkspaceAlerts.svelte';
   import { dismissWorkspaceAlert, pushWorkspaceAlert } from '#lib/workspace/alerts/store.ts';
   import Bevel from '#lib/workspace/ui/Bevel.svelte';
@@ -31,7 +32,8 @@
   let { children, data }: LayoutProps = $props();
   import { isAuthPage } from '#lib/workspace/auth/routes.ts';
   let session = $state<SessionSnapshot>(browserSession.snapshot);
-  onMount(() => browserSession.subscribe((snapshot) => { session = snapshot; }));
+  let sessionGeneration = $state(browserSession.authenticationGeneration);
+  onMount(() => browserSession.subscribe((snapshot) => { session = snapshot; sessionGeneration = browserSession.authenticationGeneration; }));
   const authenticated = $derived(session.kind === 'ready' && session.value.session.kind === 'authenticated');
   // 公開トップのSidebarはログイン確認済みの場合だけ表示する。
   const standalone = $derived((page.url.pathname === '/' && !authenticated) || page.url.pathname === '/dashboard' || isAuthPage(page.url.pathname) || page.url.pathname.startsWith('/hosting/'));
@@ -137,6 +139,11 @@
   </SidebarFrame>
   <Bevel as="div" class="app-shell__topbar-bevel" top={false} right={false} left={false} fill>
     <header class="app-shell__topbar">
+      {#if authenticated && page.params.workspaceId}
+        {#key `${page.params.workspaceId}:${sessionGeneration}`}
+          <NotificationBell workspaceId={page.params.workspaceId} />
+        {/key}
+      {/if}
       <div class="app-shell__topbar-location">
         {#if header}{@render header()}{/if}
       </div>

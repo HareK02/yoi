@@ -236,6 +236,20 @@ fn capture_inner(conn: &Connection, event: &SqliteTicketMutationEvent) -> Result
                 )
             }
         };
+        if let TicketConversationPrincipal::User { account_id } = principal {
+            crate::user_notifications::capture(
+                conn,
+                &event.workspace_id,
+                account_id,
+                "ticket_user_mention",
+                &input_event_id,
+                &crate::user_notifications::Target::TicketPost {
+                    ticket_id: post.ticket_id.clone(),
+                    event_ref: post.post_ref.clone(),
+                },
+                &post.at,
+            )?;
+        }
         let facts = json(&serde_json::json!({
             "principal_kind":kind, "principal_id":id,
             "runtime_id":null,"worker_id":null,"status":null,

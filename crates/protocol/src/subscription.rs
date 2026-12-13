@@ -298,6 +298,8 @@ pub enum EventSubscriptionSelector {
     WorkspaceWorkers,
     /// Typed extension point for the later Workdir subscription slice.
     WorkspaceWorkdirs,
+    /// Authenticated personal feed invalidations, never a client-selected account.
+    UserNotifications,
 }
 
 impl EventSubscriptionSelector {
@@ -318,7 +320,10 @@ impl EventSubscriptionSelector {
                 }
                 Ok(())
             }
-            Self::RuntimeWorkers | Self::WorkspaceWorkers | Self::WorkspaceWorkdirs => Ok(()),
+            Self::RuntimeWorkers
+            | Self::WorkspaceWorkers
+            | Self::WorkspaceWorkdirs
+            | Self::UserNotifications => Ok(()),
         }
     }
 
@@ -330,7 +335,7 @@ impl EventSubscriptionSelector {
                 worker_id: selected,
                 ..
             } => selected == worker_id,
-            Self::WorkspaceWorkdirs => false,
+            Self::WorkspaceWorkdirs | Self::UserNotifications => false,
         }
     }
 }
@@ -883,6 +888,7 @@ impl WorkspaceSubscriptionWorkdir {
 #[cfg_attr(feature = "json-schema", derive(schemars::JsonSchema))]
 #[serde(tag = "topic", content = "data", rename_all = "snake_case")]
 pub enum SubscriptionSnapshot {
+    UserNotifications,
     Workers {
         workers: Vec<SubscriptionWorker>,
     },
@@ -900,6 +906,7 @@ impl SubscriptionSnapshot {
     /// Consumers must also validate_for_selector against that retained selector.
     pub fn validate(&self) -> Result<(), SubscriptionValidationError> {
         match self {
+            Self::UserNotifications => Ok(()),
             Self::Workers { workers } => validate_workers(workers),
             Self::WorkerProtocol { worker_id, .. } => worker_id.validate(),
             Self::WorkspaceWorkdirs { workdirs } => {
@@ -917,6 +924,7 @@ impl SubscriptionSnapshot {
     ) -> Result<(), SubscriptionValidationError> {
         selector.validate()?;
         match (selector, self) {
+            (EventSubscriptionSelector::UserNotifications, Self::UserNotifications) => Ok(()),
             (
                 EventSubscriptionSelector::RuntimeWorkers
                 | EventSubscriptionSelector::WorkspaceWorkers,
@@ -972,6 +980,8 @@ impl SubscriptionSnapshot {
 #[cfg_attr(feature = "json-schema", derive(schemars::JsonSchema))]
 #[serde(tag = "event", content = "data", rename_all = "snake_case")]
 pub enum SubscriptionEventPayload {
+    /// A hint to catch up over HTTP, not notification content or a read receipt.
+    UserNotificationsChanged,
     WorkerUpserted {
         worker: SubscriptionWorker,
     },
@@ -995,6 +1005,7 @@ pub enum SubscriptionEventPayload {
 impl SubscriptionEventPayload {
     pub fn validate(&self) -> Result<(), SubscriptionValidationError> {
         match self {
+            Self::UserNotificationsChanged => Ok(()),
             Self::WorkerUpserted { worker } => worker.validate(),
             Self::WorkerRemoved {
                 worker_id,
@@ -1021,6 +1032,9 @@ impl SubscriptionEventPayload {
         selector.validate()?;
         self.validate()?;
         match (selector, self) {
+            (EventSubscriptionSelector::UserNotifications, Self::UserNotificationsChanged) => {
+                Ok(())
+            }
             (
                 EventSubscriptionSelector::RuntimeWorkers
                 | EventSubscriptionSelector::WorkspaceWorkers,
@@ -1595,6 +1609,43 @@ mod tests {
         }
         assert!(
             serde_json::from_value::<SubscriptionWorkerState>(serde_json::json!("cancelled"))
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn personal_notifications_wire_is_invalidation_only_and_rejects_worker_routing() {
+        let selector: EventSubscriptionSelector =
+            serde_json::from_value(serde_json::json!({"topic":"user_notifications"})).unwrap();
+        let snapshot: SubscriptionSnapshot =
+            serde_json::from_value(serde_json::json!({"topic":"user_notifications"})).unwrap();
+        let payload: SubscriptionEventPayload =
+            serde_json::from_value(serde_json::json!({"event":"user_notifications_changed"}))
+                .unwrap();
+        snapshot.validate_for_selector(&selector).unwrap();
+        payload.validate_for_selector(&selector).unwrap();
+        assert_eq!(
+            serde_json::to_value(&selector).unwrap(),
+            serde_json::json!({"topic":"user_notifications"})
+        );
+        assert_eq!(
+            serde_json::to_value(&snapshot).unwrap(),
+            serde_json::json!({"topic":"user_notifications"})
+        );
+        assert_eq!(
+            serde_json::to_value(&payload).unwrap(),
+            serde_json::json!({"event":"user_notifications_changed"})
+        );
+        for worker_selector in [
+            EventSubscriptionSelector::WorkspaceWorkers,
+            EventSubscriptionSelector::WorkspaceWorkdirs,
+        ] {
+            assert!(snapshot.validate_for_selector(&worker_selector).is_err());
+            assert!(payload.validate_for_selector(&worker_selector).is_err());
+        }
+        assert!(
+            SubscriptionSnapshot::Workers { workers: vec![] }
+                .validate_for_selector(&selector)
                 .is_err()
         );
     }

@@ -57,6 +57,7 @@ pub mod subjektiv;
 #[cfg(test)]
 mod ticket_browse_performance_tests;
 mod ticket_item_checker;
+mod user_notifications;
 pub mod workdir_cleanup_failure;
 pub mod workdir_create_operations;
 mod workdir_inventory_failure;
