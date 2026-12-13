@@ -11487,7 +11487,7 @@ impl api_macros::reqwest::HttpClientError for WorkerRemoveApiError {
     fn decode_error(
         response: &api_macros::reqwest::ReceivedResponse,
     ) -> Result<Self, api_macros::reqwest::ClientFailure> {
-        use api_macros::reqwest::{ClientFailure, DecodeKind, HttpClientError};
+        use api_macros::reqwest::{ClientFailure, DecodeKind};
         let media = response
             .content_type()?
             .split(';')
