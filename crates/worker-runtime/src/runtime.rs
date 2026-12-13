@@ -1883,6 +1883,7 @@ impl Runtime {
             selector,
             EventSubscriptionSelector::WorkerProtocol { .. }
                 | EventSubscriptionSelector::WorkspaceWorkers
+                | EventSubscriptionSelector::UserNotifications
                 | EventSubscriptionSelector::WorkspaceWorkdirs
         ) {
             return Err(RuntimeError::InvalidRequest(
@@ -7998,6 +7999,7 @@ impl RuntimeState {
             }
             EventSubscriptionSelector::WorkerProtocol { .. }
             | EventSubscriptionSelector::WorkspaceWorkers
+            | EventSubscriptionSelector::UserNotifications
             | EventSubscriptionSelector::WorkspaceWorkdirs => {
                 return Err(RuntimeError::InvalidRequest(
                     "selector is not produced by the Runtime lifecycle subscription".to_string(),
@@ -8129,6 +8131,7 @@ impl RuntimeState {
                 }
                 EventSubscriptionSelector::WorkerProtocol { .. }
                 | EventSubscriptionSelector::WorkspaceWorkers
+                | EventSubscriptionSelector::UserNotifications
                 | EventSubscriptionSelector::WorkspaceWorkdirs => false,
             };
             if !selected {

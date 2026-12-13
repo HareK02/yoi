@@ -477,3 +477,18 @@ Deno.test('generated validator accepts common config results, unsolicited state 
     { event: 'config_result', data: { result: { kind: 'value', state } } },
   ]) assert(!decode(frame(invalid)).ok, 'invalid config result accepted');
 });
+
+Deno.test('personal notification snapshots and invalidations route only to the personal selector', () => {
+  const selector: EventSubscriptionSelector = { topic: 'user_notifications' };
+  const snapshot = decode(subscribedFrame({ selector, snapshot: { topic: 'user_notifications' } }));
+  assert(snapshot.ok, 'personal subscribed barrier must decode');
+  assert(subscriptionFrameMatchesSelector(snapshot.value, selector), 'personal barrier was not routed');
+  assert(!subscriptionFrameMatchesSelector(snapshot.value, { topic: 'workspace_workers' }), 'personal barrier crossed into Worker projection');
+  const event = decode({ protocol_version: 2, frame: 'event', message: { event: 'event', data: {
+    subscription_id: 'subscription-1', payload: { event: 'user_notifications_changed' },
+  } } });
+  assert(event.ok, 'personal invalidation must decode');
+  assert(subscriptionFrameMatchesSelector(event.value, selector), 'personal invalidation was not routed');
+  assert(!subscriptionFrameMatchesSelector(event.value, { topic: 'workspace_workers' }), 'personal invalidation crossed into Worker projection');
+  assert(!decode(subscribedFrame({ selector, snapshot: { topic: 'workers', data: { workers: [] } } })).ok, 'Worker snapshot accepted for personal selector');
+});

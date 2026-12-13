@@ -291,6 +291,9 @@ function snapshotMatchesSelector(
   selector: EventSubscriptionSelector,
 ): boolean {
   if (!validateSelector(selector)) return false;
+  if (selector.topic === 'user_notifications') {
+    return snapshot.topic === 'user_notifications';
+  }
   if (selector.topic === 'runtime_workers' || selector.topic === 'workspace_workers') {
     return snapshot.topic === 'workers' && validateWorkers(snapshot.data.workers);
   }
@@ -313,6 +316,8 @@ function snapshotMatchesSelector(
 
 function validateEventPayload(payload: SubscriptionEventPayload): boolean {
   switch (payload.event) {
+    case 'user_notifications_changed':
+      return true;
     case 'worker_upserted':
       return validateWorker(payload.data.worker);
     case 'worker_removed':
@@ -334,6 +339,9 @@ function eventPayloadMatchesSelector(
   payload: SubscriptionEventPayload,
   selector: EventSubscriptionSelector,
 ): boolean {
+  if (selector.topic === 'user_notifications') {
+    return payload.event === 'user_notifications_changed';
+  }
   if (selector.topic === 'runtime_workers' || selector.topic === 'workspace_workers') {
     return payload.event === 'worker_upserted' || payload.event === 'worker_removed';
   }

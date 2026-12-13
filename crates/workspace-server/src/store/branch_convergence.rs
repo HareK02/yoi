@@ -79,5 +79,6 @@ pub(super) fn tail(conn: &Connection, current: i64) -> Result<Vec<(i64, &'static
         },
     ));
     tail.push((155, job_repository_convergence::MIGRATION_NAME));
+    tail.push((156, crate::user_notifications::MIGRATION_NAME));
     Ok(tail)
 }

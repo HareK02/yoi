@@ -728,6 +728,22 @@ fn validate_ticket_browser_operations(
         },
         OperationContract {
             error: "RepositoryApiError",
+            path: "/api/w/{workspace_id}/user-notifications",
+            method: "get",
+            operation_id: "user_notifications",
+            request: None,
+            successes: &[("200", "UserNotificationsResponse")],
+        },
+        OperationContract {
+            error: "RepositoryApiError",
+            path: "/api/w/{workspace_id}/user-notifications/{notification_id}/read",
+            method: "post",
+            operation_id: "user_notification_read",
+            request: None,
+            successes: &[("200", "UserNotification")],
+        },
+        OperationContract {
+            error: "RepositoryApiError",
             path: "/api/w/{workspace_id}/ticket-mentions",
             method: "get",
             operation_id: "ticket_mentions",
@@ -2490,6 +2506,41 @@ mod tests {
             TICKET_BROWSER_TYPESCRIPT,
             "regenerate with `cargo run -q -p server-api --example generate_ticket_api_types`",
         );
+    }
+
+    #[test]
+    fn ticket_browser_generator_exposes_personal_notification_contract() {
+        let output = generate_ticket_browser_typescript(OPENAPI).unwrap();
+        for name in [
+            "UserNotification",
+            "UserNotificationTarget",
+            "UserNotificationsResponse",
+        ] {
+            assert!(
+                output.contains(&format!("export type {name} =")),
+                "missing {name}"
+            );
+        }
+        let item = output
+            .lines()
+            .find(|line| line.starts_with("export type UserNotification ="))
+            .unwrap();
+        assert!(item.contains("id: string"));
+        assert!(item.contains("target: UserNotificationTarget"));
+        assert!(item.contains("read_at?: string | null"));
+        let page = output
+            .lines()
+            .find(|line| line.starts_with("export type UserNotificationsResponse ="))
+            .unwrap();
+        for field in [
+            "items: Array<UserNotification>",
+            "removed_ids: Array<string>",
+            "sync_cursor: string",
+            "next_cursor?: string | null",
+        ] {
+            assert!(page.contains(field), "missing {field}: {page}");
+        }
+        assert!(output.contains("kind: \"ticket_post\""));
     }
 
     #[test]

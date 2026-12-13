@@ -58,6 +58,7 @@ mod ticket_conversation_delivery;
 mod ticket_post_edit;
 mod ticket_related_workers;
 mod ticket_user_mentions;
+mod user_notifications;
 mod worker_lifecycle_notifications;
 mod worker_management;
 pub(crate) use launch_policy_registry::sync_launch_policy_permissions;
@@ -2394,6 +2395,7 @@ pub struct WorkspaceApi {
     observation_proxy: BackendObservationProxy,
     runtime_subscription_broker: RuntimeSubscriptionBroker,
     chat_changes: tokio::sync::broadcast::Sender<String>,
+    pub(crate) user_notification_changes: tokio::sync::broadcast::Sender<String>,
     pub(crate) worker_projection: Arc<crate::worker_projection::WorkerProjectionService>,
     resource_broker: BackendResourceBroker,
     workdir_sessions: Arc<Mutex<WorkdirSessionRegistry>>,
@@ -5613,6 +5615,7 @@ impl WorkspaceApi {
             observation_proxy,
             runtime_subscription_broker,
             chat_changes: tokio::sync::broadcast::channel(128).0,
+            user_notification_changes: tokio::sync::broadcast::channel(128).0,
             worker_projection,
             resource_broker,
             workdir_sessions: Arc::new(Mutex::new(WorkdirSessionRegistry::default())),
@@ -8875,6 +8878,12 @@ fn generated_workspace_contract_router(service: ServerApiContractService) -> Rou
         .merge(server_api::server_api_axum::ticket_list_alias(
             service.clone(),
         ))
+        .merge(server_api::server_api_axum::user_notifications(
+            service.clone(),
+        ))
+        .merge(server_api::server_api_axum::user_notification_read(
+            service.clone(),
+        ))
         .merge(server_api::server_api_axum::ticket_mentions(
             service.clone(),
         ))
@@ -10465,6 +10474,34 @@ impl server_api::ServerApi for ServerApiContractService {
                 Vec::new(),
             )
         })
+    }
+
+    async fn user_notifications(
+        &self,
+        context: server_api::ServerRequestContext,
+        workspace_id: String,
+        query: server_api::UserNotificationsQuery,
+    ) -> std::result::Result<server_api::UserNotificationsResponse, server_api::RepositoryApiError>
+    {
+        user_notifications::list(self.workspace_api()?, context, workspace_id, query)
+            .await
+            .map_err(ApiError::into_repository_api_error)
+    }
+
+    async fn user_notification_read(
+        &self,
+        context: server_api::ServerRequestContext,
+        workspace_id: String,
+        notification_id: String,
+    ) -> std::result::Result<server_api::UserNotification, server_api::RepositoryApiError> {
+        user_notifications::read(
+            self.workspace_api()?,
+            context,
+            workspace_id,
+            notification_id,
+        )
+        .await
+        .map_err(ApiError::into_repository_api_error)
     }
 
     async fn ticket_mentions(

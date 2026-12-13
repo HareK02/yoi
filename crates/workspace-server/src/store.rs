@@ -185,7 +185,7 @@ mod passkey_addition_code;
 mod workspace_members;
 use protocol::feature_initialization::FeatureInitializations;
 pub(crate) use workspace_members::require_member;
-const LATEST_SCHEMA_VERSION: i64 = 155;
+const LATEST_SCHEMA_VERSION: i64 = 156;
 #[path = "store/branch_convergence.rs"]
 mod branch_convergence;
 #[path = "store/external_workdir_owner.rs"]
@@ -462,6 +462,11 @@ const MIGRATIONS: &[Migration] = &[
         version: 155,
         name: job_repository_convergence::MIGRATION_NAME,
         apply: job_repository_convergence::migrate,
+    },
+    Migration {
+        version: 156,
+        name: crate::user_notifications::MIGRATION_NAME,
+        apply: crate::user_notifications::migrate,
     },
 ];
 
@@ -15545,6 +15550,7 @@ fn create_workspace_schema_for_ticket(conn: &Connection, current_ticket: bool) -
     if current_ticket {
         managed_workdirs::migrate_managed_workdir_operations(conn)?;
     }
+    conn.execute_batch(crate::user_notifications::SCHEMA)?;
     conn.execute_batch(objective_retirement::SCHEMA)?;
     conn.execute_batch(external_workdir_owner::SCHEMA)?;
     conn.execute_batch(external_workdir_retirement::SCHEMA)?;
@@ -18532,6 +18538,7 @@ mod tests {
                 (153, ticket_comment_inputs::MIGRATION_NAME),
                 (154, backend_job_result_handling::CONVERGENCE_NAME),
                 (155, job_repository_convergence::MIGRATION_NAME),
+                (156, crate::user_notifications::MIGRATION_NAME),
             ]);
             names.sort_by_key(|(v, _)| *v);
             for (version, name) in names.into_iter().filter(|(v, _)| *v > baseline_version) {

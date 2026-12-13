@@ -9,7 +9,6 @@
   import SubjectsNavSection from './SubjectsNavSection.svelte';
   import MergeRequestsNavSection from './MergeRequestsNavSection.svelte';
   import TicketsNavSection from './TicketsNavSection.svelte';
-  import UserMentionsNavSection from './UserMentionsNavSection.svelte';
   import WorkersNavSection from './WorkersNavSection.svelte';
   import DriveNavSection from './DriveNavSection.svelte';
   import type { WorkspaceResponse } from './types';
@@ -87,8 +86,5 @@
       <SubjectsNavSection {currentPath} {workspaceId} />
       <WorkersNavSection {currentPath} {workspaceId} />
     </nav>
-  {/if}
-  {#if workspace}
-    <UserMentionsNavSection {workspaceId} />
   {/if}
 </div>

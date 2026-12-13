@@ -189,7 +189,7 @@ async fn signed_subjects_and_multiple_users_reply_on_one_ticket_without_assignme
         StatusCode::OK,
     )
     .await;
-    let feed_path = format!("/api/w/{TEST_WORKSPACE_ID}/ticket-mentions");
+    let feed_path = format!("/api/w/{TEST_WORKSPACE_ID}/user-notifications");
     let owner_feed_body = response_body(
         &api,
         human(&owner_token, "GET", &feed_path, Value::Null),
@@ -214,8 +214,12 @@ async fn signed_subjects_and_multiple_users_reply_on_one_ticket_without_assignme
         1,
         "mixed mentions notify User independently of Subject Runtime dispatch"
     );
-    assert_eq!(member_feed["items"][0]["event_ref"], post["event_ref"]);
-    assert_eq!(owner_feed["items"][0]["event_ref"], last);
+    assert_eq!(member_feed["items"][0]["target"]["kind"], "ticket_post");
+    assert_eq!(
+        member_feed["items"][0]["target"]["event_ref"],
+        post["event_ref"]
+    );
+    assert_eq!(owner_feed["items"][0]["target"]["event_ref"], last);
     let owner_page = response(
         &api,
         human(

@@ -134,6 +134,11 @@ pub(super) fn append_on_host(
     if inserted.load(std::sync::atomic::Ordering::Relaxed) {
         // Saved post and source already committed. Delivery failure does not undo
         // publication, and replay must not interpret missing ACK as resend authority.
+        for principal in &receipt.mentions {
+            if let TicketConversationPrincipal::User { account_id } = principal {
+                let _ = api.user_notification_changes.send(account_id.clone());
+            }
+        }
         ticket_conversation_delivery::dispatch_post(api, &receipt);
     }
     Ok(receipt)

@@ -420,6 +420,9 @@ fn reference_for(current: i64, variant: Variant) -> Result<Connection> {
     conn.execute_batch("PRAGMA foreign_keys=OFF; PRAGMA legacy_alter_table=ON;")?;
     let tx = conn.unchecked_transaction()?;
     super::create_workspace_schema_for_ticket(&tx, current >= 151)?;
+    if current < 156 {
+        tx.execute_batch("DROP TRIGGER user_notification_created; DROP TRIGGER user_notification_read_changed; DROP TRIGGER user_notification_identity_immutable; DROP TABLE user_notification_changes; DROP TABLE user_notifications;")?;
+    }
     if current >= 155
         || (current == 154 && variant != Variant::RepositoryFirst154)
         || (current == 153 && variant == Variant::ResultsFirst153)

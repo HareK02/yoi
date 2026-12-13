@@ -7,9 +7,9 @@ import {
   parseConversationCommentReceipt,
 } from "#lib/workspace/api/ticket-conversation.ts";
 import {
-  mentionPostHref,
-  parseTicketMentions,
-} from "#lib/workspace/sidebar/user-mentions.ts";
+  notificationHref,
+  parseNotificationPage,
+} from "#lib/workspace/notifications/api.ts";
 
 // 通常Rust testの成功ログをstdinで受ける。bodyは隔離DBの認可済みrouter応答の
 // 生文字列であり、欠落したfeedをfixture JSONや既定値で補完しない。
@@ -33,8 +33,8 @@ export function assertConversationResponses(wire: Record<string, unknown>) {
   const detail = parseTicketDetail(body(wire, "detail"));
   const members = parseConversationCandidates(body(wire, "members"));
   const receipt = parseConversationCommentReceipt(body(wire, "receipt"));
-  const ownerFeed = parseTicketMentions(body(wire, "owner_feed"));
-  const memberFeed = parseTicketMentions(body(wire, "member_feed"));
+  const ownerFeed = parseNotificationPage(body(wire, "owner_feed"));
+  const memberFeed = parseNotificationPage(body(wire, "member_feed"));
   assert(receipt.ticket_id === detail.id, "Receipt/Ticket mismatch");
   assert(receipt.reply_to === wire.expected_reply_to, "Reply context lost");
   const post = detail.events.find((event) =>
@@ -91,26 +91,31 @@ export function assertConversationResponses(wire: Record<string, unknown>) {
     "Missing mixed User/Subject notification",
   );
   assert(
-    memberFeed.items[0].event_ref === wire.expected_member_notice &&
-      ownerFeed.items[0].event_ref === wire.expected_reply_to,
+    memberFeed.items[0].target.event_ref === wire.expected_member_notice &&
+      ownerFeed.items[0].target.event_ref === wire.expected_reply_to,
     "Personal feed does not retain addressed source posts",
   );
-  const ownerRefs = new Set(ownerFeed.items.map((item) => item.event_ref));
+  const ownerRefs = new Set(
+    ownerFeed.items.map((item) => item.target.event_ref),
+  );
   assert(
-    memberFeed.items.every((item) => !ownerRefs.has(item.event_ref)),
+    memberFeed.items.every((item) => !ownerRefs.has(item.target.event_ref)),
     "One User received the other User's personal notification",
   );
   for (const feed of [ownerFeed, memberFeed]) {
     assert(feed.workspace_id === wire.workspace_id, "Feed Workspace mismatch");
     assert(feed.next_cursor === null, "Unexpected incomplete fixture feed");
     for (const item of feed.items) {
-      assert(item.ticket_ref === detail.resource_key, "Feed Ticket mismatch");
+      assert(
+        item.target.ticket_ref === detail.resource_key,
+        "Feed Ticket mismatch",
+      );
       const href = new URL(
-        mentionPostHref(wire.workspace_id, item.ticket_ref, item.event_ref),
+        notificationHref(wire.workspace_id, item),
         "https://fixture.invalid",
       );
       assert(
-        href.searchParams.get("post") === item.event_ref,
+        href.searchParams.get("post") === item.target.event_ref,
         "Post link lost",
       );
     }
@@ -119,15 +124,39 @@ export function assertConversationResponses(wire: Record<string, unknown>) {
 
 if (import.meta.main) {
   const log = await new Response(Deno.stdin.readable).text();
-  const marker = "T947_CONVERSATION_CONTRACT=";
+  const marker = log.includes("USER_NOTIFICATION_HTTP_CONTRACT=")
+    ? "USER_NOTIFICATION_HTTP_CONTRACT="
+    : "T947_CONVERSATION_CONTRACT=";
   const records = log.split("\n").filter((line) => line.includes(marker));
   assert(
     records.length === 1,
     "Expected exactly one actual HTTP fixture record",
   );
   const line = records[0];
-  assertConversationResponses(
-    JSON.parse(line.slice(line.indexOf(marker) + marker.length)),
+  const wire = JSON.parse(line.slice(line.indexOf(marker) + marker.length));
+  if (marker === "USER_NOTIFICATION_HTTP_CONTRACT=") {
+    const feed = parseNotificationPage(wire.feed);
+    assert(
+      feed.workspace_id === wire.workspace_id && feed.items.length === 1,
+      "Actual personal feed missing",
+    );
+    const item = feed.items[0];
+    assert(
+      item.target.event_ref === wire.post.event_ref,
+      "Saved notification and fetched post differ",
+    );
+    const href = new URL(
+      notificationHref(wire.workspace_id, item),
+      "https://fixture.invalid",
+    );
+    assert(
+      href.searchParams.get("post") === wire.post.event_ref,
+      "Production notification navigation lost the post",
+    );
+  } else {
+    assertConversationResponses(wire);
+  }
+  console.log(
+    "real conversation/notification HTTP bodies → production Web parsers passed",
   );
-  console.log("real conversation HTTP bodies → production Web parsers passed");
 }
