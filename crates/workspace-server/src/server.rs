@@ -2511,6 +2511,31 @@ impl From<Error> for WorkerRemovalFailure {
 }
 
 impl WorkerRemovalFailure {
+    // Only plan/prepare refusals prove this attempt has not dispatched retention.
+    // The generic mapper is also used after Runtime execution/metadata commit.
+    fn before_retention_response(
+        error: crate::retention::WorkerRetentionError,
+    ) -> std::result::Result<worker::WorkspaceResponse, Self> {
+        use crate::retention::{WorkerRemovalBlocker as B, WorkerRetentionError as E};
+        use protocol::control_failure::RuntimeControlCause as C;
+        match error {
+            E::Blocked(blockers) if !blockers.is_empty() => {
+                let cause = if blockers.iter().all(|b| matches!(b, B::Hold)) {
+                    C::RemovalHeld
+                } else if blockers
+                    .iter()
+                    .all(|b| matches!(b, B::PendingTicketClaim { .. }))
+                {
+                    C::RemovalTicketClaimPending
+                } else {
+                    C::RemovalBlocked
+                };
+                Ok(worker_remove_control_response(cause))
+            }
+            error => Self::retention_response(error),
+        }
+    }
+
     fn retention_response(
         error: crate::retention::WorkerRetentionError,
     ) -> std::result::Result<worker::WorkspaceResponse, Self> {
@@ -2956,10 +2981,8 @@ impl WorkerRemovalService {
             worker_id: target_worker_id.to_string(),
         };
         if source.runtime_id == target_runtime_id && source.worker_id == target_worker_id {
-            return Ok(worker_remove_error_response(
-                StatusCode::CONFLICT,
-                "self_removal_forbidden",
-                "The current Orchestrator cannot remove itself",
+            return Ok(worker_remove_control_response(
+                protocol::control_failure::RuntimeControlCause::RemovalSelfForbidden,
             ));
         }
         let controller = RuntimeWorkerRef::new(&source.runtime_id, &source.worker_id);
@@ -3224,7 +3247,7 @@ impl WorkerRemovalService {
                     &prepared.plan.input_fingerprint,
                 ) {
                     Ok(prepared) => prepared,
-                    Err(error) => return WorkerRemovalFailure::retention_response(error),
+                    Err(error) => return WorkerRemovalFailure::before_retention_response(error),
                 }
             } else {
                 prepared
@@ -3305,10 +3328,8 @@ impl WorkerRemovalService {
             }
         };
         if !worker.state.eq_ignore_ascii_case("stopped") {
-            return Ok(worker_remove_error_response(
-                StatusCode::CONFLICT,
-                "worker_not_stopped",
-                "Worker must be stopped before removal",
+            return Ok(worker_remove_control_response(
+                protocol::control_failure::RuntimeControlCause::RemovalNotStopped,
             ));
         }
 
@@ -3349,7 +3370,7 @@ impl WorkerRemovalService {
             self.store.plan_worker_removal(&request, &inventory)
         } {
             Ok(plan) => plan,
-            Err(error) => return WorkerRemovalFailure::retention_response(error),
+            Err(error) => return WorkerRemovalFailure::before_retention_response(error),
         };
         // A Blocked diagnostic plan cannot pass prepare and has no Runtime child.
         // Keep continuity pinned for every executable/uncertain child, not a Hold.
@@ -3367,7 +3388,7 @@ impl WorkerRemovalService {
             &plan.input_fingerprint,
         ) {
             Ok(prepared) => prepared,
-            Err(error) => return WorkerRemovalFailure::retention_response(error),
+            Err(error) => return WorkerRemovalFailure::before_retention_response(error),
         };
 
         if let Some(parent_operation_id) = parent_workspace_deletion_operation_id {
@@ -3504,6 +3525,10 @@ impl WorkerRemovalService {
 
 mod workspace_admission;
 use workspace_admission::WorkspaceAdmission;
+
+#[cfg(test)]
+#[path = "server/worker_remove_tool_test.rs"]
+mod worker_remove_tool_test;
 
 #[derive(Clone)]
 pub struct WorkspaceServerApi {
@@ -29112,6 +29137,18 @@ fn worker_remove_success_response(worker: &RuntimeWorkerRef) -> worker::Workspac
     }
 }
 
+fn worker_remove_control_response(
+    cause: protocol::control_failure::RuntimeControlCause,
+) -> worker::WorkspaceResponse {
+    let response = server_api::control_failure::control_problem(cause)
+        .expect("closed Worker removal cause fits the control budget");
+    worker::WorkspaceResponse {
+        content_type: Some(response.content_type.into()),
+        status: response.status,
+        body: String::from_utf8(response.body.to_vec()).expect("problem JSON is UTF-8"),
+    }
+}
+
 fn worker_remove_error_response(
     status: StatusCode,
     code: &str,
@@ -29204,10 +29241,8 @@ fn worker_retention_error_response(
                 "Worker removal state changed; retry the operation",
             )
         }
-        crate::retention::WorkerRetentionError::Blocked(_) => worker_remove_error_response(
-            StatusCode::CONFLICT,
-            "worker_removal_blocked",
-            "Worker removal is blocked by unfinished Ticket work, hold, or retention policy",
+        crate::retention::WorkerRetentionError::Blocked(_) => worker_remove_control_response(
+            protocol::control_failure::RuntimeControlCause::RemovalBlocked,
         ),
         crate::retention::WorkerRetentionError::Invalid(_) => worker_remove_error_response(
             StatusCode::BAD_REQUEST,
@@ -29323,8 +29358,35 @@ async fn worker_remove_contract(
             )
         });
     }
+    Err(worker_remove_api_error(&response))
+}
+
+fn worker_remove_api_error(
+    response: &worker::WorkspaceResponse,
+) -> server_api::WorkerRemoveApiError {
+    if let error_contract::DecodeFailure::Known(failure) =
+        error_contract::problem::decode_problem_details::<
+            protocol::control_failure::RuntimeControlCause,
+        >(
+            response.body.as_bytes(),
+            response.status,
+            response.content_type.as_deref().unwrap_or(""),
+            &server_api::control_failure::ControlBoundary,
+            error_contract::Budget::new(16384, 16384),
+        )
+    {
+        let cause = *failure.facts().cause();
+        return server_api::WorkerRemoveApiError::new(
+            response.status,
+            None,
+            Some(cause.reason().into()),
+            Some(cause.explanation().into()),
+            None,
+        )
+        .with_control(cause);
+    }
     let body: serde_json::Value = serde_json::from_str(&response.body).unwrap_or_default();
-    Err(server_api::WorkerRemoveApiError::new(
+    server_api::WorkerRemoveApiError::new(
         response.status,
         body.get("error")
             .and_then(serde_json::Value::as_str)
@@ -29338,7 +29400,7 @@ async fn worker_remove_contract(
         body.get("diagnostics")
             .cloned()
             .and_then(|value| serde_json::from_value(value).ok()),
-    ))
+    )
 }
 
 async fn scoped_get_workspace_worker(
@@ -66207,6 +66269,14 @@ mod tests {
             &source.worker_id,
             dispatcher,
         );
+        let self_refused = forwarder
+            .execute_worker_remove(&source.runtime_id, &source.worker_id, "must retain caller")
+            .unwrap();
+        assert_eq!(self_refused.status, 409);
+        worker_remove_tool_test::assert_rejection(self_refused.clone(), "self_removal_forbidden")
+            .await;
+        let remote_self = worker_remove_tool_test::remote(self_refused).await.unwrap();
+        worker_remove_tool_test::assert_rejection(remote_self, "self_removal_forbidden").await;
         let running = forwarder
             .execute_worker_remove(
                 &target.runtime_id,
@@ -66262,10 +66332,44 @@ mod tests {
             .execute_worker_remove(&target.runtime_id, &target_key, "must retain pinned Worker")
             .unwrap();
         assert_eq!(pinned.status, StatusCode::CONFLICT.as_u16());
-        assert!(pinned.body.contains("worker_removal_blocked"));
+        assert!(pinned.body.contains("removal_held"));
+        worker_remove_tool_test::assert_rejection(pinned.clone(), "removal_held").await;
+        let remote = worker_remove_tool_test::remote(pinned).await.unwrap();
+        assert_eq!(remote.status, 409);
+        assert_eq!(
+            remote.content_type.as_deref(),
+            Some("application/problem+json")
+        );
+        worker_remove_tool_test::assert_rejection(remote, "removal_held").await;
+        assert!(api.runtime.worker(&target).is_ok());
+        assert!(worker_root.join("session/session.json").exists());
         handle
             .set_pinned(&WorkerOperationContext::Backend, false)
             .await
+            .unwrap();
+
+        // A real pending resource claim (not Ticket involvement) still fences removal.
+        let ticket = browser_ticket_backend(&api)
+            .unwrap()
+            .create(ticket::NewTicket::new("private-canary Ticket claim"))
+            .unwrap();
+        api.config_store.with_conn(|conn| {
+            conn.execute("INSERT INTO ticket_assignment_operations(workspace_id,operation_id,action,ticket_id,runtime_id,worker_id,created_at,request_fingerprint,claim_state) VALUES(?1,'private-canary-claim','assign',?4,?2,?3,'fixture-time','fixture-intent','pending')", rusqlite::params![TEST_WORKSPACE_ID, target.runtime_id, target.worker_id, ticket.id])?;
+            Ok(())
+        }).unwrap();
+        let claimed = forwarder
+            .execute_worker_remove(&target.runtime_id, &target_key, "must retain pending claim")
+            .unwrap();
+        assert_eq!(claimed.status, 409);
+        worker_remove_tool_test::assert_rejection(claimed, "removal_ticket_claim_pending").await;
+        assert!(api.runtime.worker(&target).is_ok());
+        assert!(worker_root.join("session/session.json").exists());
+        api.store
+            .fail_ticket_assignment_operation(
+                TEST_WORKSPACE_ID,
+                "private-canary-claim",
+                "fixture reconciled without Runtime effects",
+            )
             .unwrap();
 
         // A resource key must be normalized by common reception after its exact

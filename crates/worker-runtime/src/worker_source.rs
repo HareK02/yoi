@@ -332,14 +332,23 @@ fn execute_remote_worker_remove_http_blocking(
     ));
     match result {
         Ok(response) => Ok(WorkspaceResponse {
-            content_type: None,
-            status: 200,
+            content_type: Some("application/json".into()),
+            status: api_macros::HttpSuccess::status_code(&response),
             body: serde_json::to_string(&response)
                 .map_err(|error| RuntimeWorkerMutationForwardError::Transport(error.to_string()))?,
         }),
         Err(server_api::client_support::ClientError::Public { status, error }) => {
+            if let Some(response) = api_macros::HttpError::custom_response(&error) {
+                return Ok(WorkspaceResponse {
+                    content_type: Some(response.content_type.into()),
+                    status: response.status,
+                    body: String::from_utf8(response.body.to_vec()).map_err(|error| {
+                        RuntimeWorkerMutationForwardError::Transport(error.to_string())
+                    })?,
+                });
+            }
             Ok(WorkspaceResponse {
-                content_type: None,
+                content_type: Some("application/json".into()),
                 status: status.as_u16(),
                 body: serde_json::to_string(&error).map_err(|error| {
                     RuntimeWorkerMutationForwardError::Transport(error.to_string())

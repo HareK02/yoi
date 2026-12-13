@@ -2574,6 +2574,8 @@ pub trait ServerApi {
         alternate_status = 202,
         error_status = 400,
         additional_error_statuses = [401, 403, 404, 409, 500, 503],
+        client_error_hook = true,
+        additional_error_content_types = ["application/problem+json"],
         openapi = false,
     )]
     async fn workspace_worker_remove(
@@ -11487,6 +11489,10 @@ pub struct WorkerRemoveApiError {
     pub message: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub diagnostics: Option<Vec<Diagnostic>>,
+    /// Only an owner-selected or boundary-validated cause can publish a problem.
+    #[serde(skip)]
+    #[schemars(skip)]
+    control: Option<protocol::control_failure::RuntimeControlCause>,
     #[serde(skip, default = "default_repository_error_status")]
     #[schemars(skip)]
     status: u16,
@@ -11505,8 +11511,18 @@ impl WorkerRemoveApiError {
             code,
             message,
             diagnostics,
+            control: None,
             status,
         }
+    }
+
+    pub fn with_control(mut self, cause: protocol::control_failure::RuntimeControlCause) -> Self {
+        self.control = Some(cause);
+        self
+    }
+
+    pub fn control_cause(&self) -> Option<protocol::control_failure::RuntimeControlCause> {
+        self.control
     }
 }
 
@@ -11524,8 +11540,44 @@ impl std::fmt::Display for WorkerRemoveApiError {
 
 impl std::error::Error for WorkerRemoveApiError {}
 impl api_macros::HttpError for WorkerRemoveApiError {
+    fn custom_response(&self) -> Option<api_macros::HttpErrorResponse> {
+        self.control
+            .and_then(|cause| control_failure::control_problem(cause).ok())
+    }
     fn status_code(&self) -> u16 {
         self.status
+    }
+}
+impl api_macros::reqwest::HttpClientError for WorkerRemoveApiError {
+    fn decode_error(
+        response: &api_macros::reqwest::ReceivedResponse,
+    ) -> Result<Self, api_macros::reqwest::ClientFailure> {
+        use api_macros::reqwest::{ClientFailure, DecodeKind};
+        let media = response
+            .content_type()?
+            .split(';')
+            .next()
+            .unwrap_or("")
+            .trim();
+        if media.eq_ignore_ascii_case(error_contract::problem::PROBLEM_CONTENT_TYPE) {
+            let error = runtime_api::RuntimeApiError::decode_error(response)?;
+            let cause = error
+                .control_cause()
+                .ok_or(ClientFailure::UnsupportedErrorResponse {
+                    status: response.status().as_u16(),
+                })?;
+            return Ok(Self::new(
+                response.status().as_u16(),
+                None,
+                Some(cause.reason().into()),
+                Some(cause.explanation().into()),
+                None,
+            )
+            .with_control(cause));
+        }
+        let mut error: Self = response.decode_json(DecodeKind::PublicError)?;
+        error.status = response.status().as_u16();
+        Ok(error)
     }
 }
 impl api_macros::HttpRequestError for WorkerRemoveApiError {
