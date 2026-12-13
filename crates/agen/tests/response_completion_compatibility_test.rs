@@ -1,3 +1,6 @@
+#[path = "response_completion/chat_tools.rs"]
+mod chat_tools;
+
 #[path = "response_completion/overload.rs"]
 mod overload;
 

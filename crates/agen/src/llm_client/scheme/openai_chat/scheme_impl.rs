@@ -14,10 +14,13 @@ use crate::llm_client::{
 
 use super::OpenAIScheme;
 
-/// Request-local reasoning scopes, closed before visible text or tools.
+/// Request-local completion and reasoning scopes.
 #[derive(Default)]
 pub struct OpenAIStreamState {
     thinking: std::collections::BTreeSet<usize>,
+    pub(super) tools: std::collections::BTreeMap<usize, std::collections::BTreeSet<usize>>,
+    pub(super) finished_choices: std::collections::BTreeSet<usize>,
+    done: bool,
 }
 
 fn thinking_stop(index: usize) -> Event {
@@ -60,14 +63,21 @@ impl Scheme for OpenAIScheme {
         data: &str,
         state: &mut Self::State,
     ) -> Result<Vec<Event>, ClientError> {
-        // `data: [DONE]` is a terminal marker.
+        if state.done {
+            return Ok(Vec::new());
+        }
+        // DONE ends the transport, but cannot prove that unfinished calls completed.
         if data.trim() == "[DONE]" {
+            state.done = true;
+            state.tools.clear();
             return Ok(std::mem::take(&mut state.thinking)
                 .into_iter()
                 .map(thinking_stop)
                 .collect());
         }
-        let events = self.parse_event(data)?.unwrap_or_default();
+        let events = self
+            .parse_event_with_state(data, state)?
+            .unwrap_or_default();
         if !self.reasoning_content {
             return Ok(events);
         }
