@@ -82,18 +82,27 @@ impl ControllerInput {
 }
 
 pub(crate) struct ControllerReceiver {
+    configuration: Option<Arc<dyn Fn(&Method) -> Option<Event> + Send + Sync>>,
     rx: mpsc::Receiver<ControllerMessage>,
     shared_state: WorkerStateOwner,
     events: broadcast::Sender<Event>,
 }
 
 impl ControllerReceiver {
+    pub(crate) fn with_configuration(
+        mut self,
+        configuration: impl Fn(&Method) -> Option<Event> + Send + Sync + 'static,
+    ) -> Self {
+        self.configuration = Some(Arc::new(configuration));
+        self
+    }
     pub(crate) fn new(
         rx: mpsc::Receiver<ControllerMessage>,
         shared_state: WorkerStateOwner,
         events: broadcast::Sender<Event>,
     ) -> Self {
         Self {
+            configuration: None,
             rx,
             shared_state,
             events,
@@ -145,6 +154,14 @@ impl ControllerReceiver {
                     (command_method(kind, envelope), Some(reply), true)
                 }
             };
+            if let Some(event) = self
+                .configuration
+                .as_ref()
+                .and_then(|handle| handle(&method))
+            {
+                let _ = self.events.send(event);
+                continue;
+            }
             let Some((envelope, kind)) = command_identity(&method) else {
                 return Some(ControllerInput::protocol(method));
             };

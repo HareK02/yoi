@@ -28,8 +28,8 @@ async fn ticket_inspect_contract_drives_query_read_and_comment_without_tool_sche
             },
             crate::worker::WorkspaceResponse {
                 content_type: None,
-                status: 204,
-                body: String::new(),
+                status: 200,
+                body: json!({"ticket_id":"T-42","event_ref":"new-comment","operation_key":"comment-1","author":{"kind":"user","account_id":"author"},"body":"Confirmed requirement","mentions":[{"kind":"subject","subject_id":"subject-a"},{"kind":"user","account_id":"user-b"}],"reply_to":"observed-post","at":"now"}).to_string(),
             },
         ])
         .with_authorizations([
@@ -106,9 +106,11 @@ async fn ticket_inspect_contract_drives_query_read_and_comment_without_tool_sche
     assert!(signature.contains("operation read\n"));
     assert!(signature.contains("page?"));
     assert!(signature.contains("operation comment\n"));
-    assert!(signature.contains("operation orchestrator_assign\n"));
+    assert!(!signature.contains("operation orchestrator_assign\n"));
     assert!(signature.contains("operation assignment_tracking_query\n"));
-    assert!(signature.contains("operation assignment_answer\n"));
+    assert!(!signature.contains("operation assignment_answer\n"));
+    assert!(!signature.contains("operation queue\n"));
+    assert!(!signature.contains("operation queue_ready\n"));
     assert!(!signature.contains("operation record_orchestration_plan\n"));
     assert!(!signature.contains("operation query_orchestration_plans\n"));
     assert!(signature.contains("body: string"));
@@ -131,13 +133,29 @@ async fn ticket_inspect_contract_drives_query_read_and_comment_without_tool_sche
     runtime
         .invoke(
             path.into(),
-            reference,
+            reference.clone(),
             "comment".into(),
-            json!({"body":"Confirmed requirement"}),
+            json!({"body":"Confirmed requirement","operation_key":"comment-1","reply_to":"observed-post","mentions":[{"$case":"subject","value":{"subject_id":"subject-a"}},{"$case":"user","value":{"account_id":"user-b"}}]}),
             ToolExecutionContext::direct(),
         )
         .await
         .unwrap();
+    for retired in ["orchestrator_assign", "assignment_answer", "queue", "queue_ready"] {
+        let error = runtime
+            .invoke(
+                path.into(),
+                reference.clone(),
+                retired.into(),
+                json!({}),
+                ToolExecutionContext::direct(),
+            )
+            .await
+            .unwrap_err();
+        assert!(
+            error.to_string().contains("ticket_request_surface_retired"),
+            "{error}"
+        );
+    }
     client.assert_authorizations_consumed();
     let requests = client.requests();
     assert_eq!(requests.len(), 3);
@@ -146,7 +164,19 @@ async fn ticket_inspect_contract_drives_query_read_and_comment_without_tool_sche
     assert_eq!(query["limit"], 3);
     let read: Json = serde_json::from_str(requests[1].body.as_deref().unwrap()).unwrap();
     assert_eq!(read["event_limit"], 2);
-    assert!(requests[2].path.ends_with("/tickets/T-42/thread-events"));
+    assert!(
+        requests[2]
+            .path
+            .ends_with("/tickets/T-42/conversation-comments")
+    );
+    let comment: Json = serde_json::from_str(requests[2].body.as_deref().unwrap()).unwrap();
+    assert_eq!(comment["operation_key"], "comment-1");
+    assert_eq!(comment["reply_to"], "observed-post");
+    assert_eq!(
+        comment["mentions"],
+        json!([{"kind":"subject","subject_id":"subject-a"},{"kind":"user","account_id":"user-b"}])
+    );
+    assert!(comment.get("author").is_none());
 }
 
 #[test]

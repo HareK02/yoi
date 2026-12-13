@@ -397,6 +397,21 @@ pub fn live_log_entry_event(entry: LogEntry) -> Option<Event> {
                 .map(|entry| entry.entry_id.clone());
             Some(Event::UserMessage { entry_id, segments })
         }
+        LogEntry::Extension {
+            ts,
+            domain,
+            payload,
+        } if domain == crate::configuration::APPLIED_DOMAIN => {
+            let entry = LogEntry::Extension {
+                ts,
+                domain,
+                payload,
+            };
+            session_store::public_snapshot::project_current_session_snapshot(&[entry])
+                .entries
+                .pop()
+                .map(|entry| Event::SessionEntryCommitted { entry })
+        }
         entry @ (LogEntry::AnnotatedAssistantItem { .. }
         | LogEntry::AnnotatedToolResult { .. }
         | LogEntry::ToolResultCorrected { .. }

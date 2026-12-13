@@ -612,6 +612,107 @@ mod tests {
     }
 
     #[test]
+    fn builtin_subscription_models_resolve_exact_routes_and_supported_capabilities() {
+        use agen::llm_client::capability::ToolCallingSupport;
+
+        let providers = load_builtin_providers().unwrap();
+        let models = load_builtin_models().unwrap();
+        for (provider, model_id, base_url, secret_ref) in [
+            (
+                "opencode-go",
+                "deepseek-v4-pro",
+                "https://opencode.ai/inference/go/openai",
+                "providers/opencode-go/default",
+            ),
+            (
+                "command-code",
+                "deepseek/deepseek-v4-flash",
+                "https://api.commandcode.ai/provider",
+                "providers/command-code/default",
+            ),
+        ] {
+            let manifest: ModelManifest =
+                toml::from_str(&format!("ref = \"{provider}/{model_id}\"")).unwrap();
+            let config = resolve_with_catalogs(&manifest, &providers, &models).unwrap();
+            assert_eq!(config.scheme, SchemeKind::OpenaiChat, "{provider}");
+            assert_eq!(config.model_id, model_id, "{provider}");
+            assert_eq!(config.base_url.as_deref(), Some(base_url), "{provider}");
+            assert_eq!(
+                config.auth,
+                AuthRef::SecretRef {
+                    ref_: secret_ref.into()
+                },
+                "{provider}"
+            );
+            assert_eq!(config.context_window, 1_000_000, "{provider}");
+            assert_eq!(config.max_context_window, Some(1_000_000), "{provider}");
+            assert_eq!(
+                config.capability,
+                Some(ModelCapability {
+                    tool_calling: ToolCallingSupport::Sequential,
+                    ..ModelCapability::minimal()
+                }),
+                "{provider}"
+            );
+
+            let other_providers: Vec<_> = providers
+                .iter()
+                .filter(|entry| entry.id != provider)
+                .cloned()
+                .collect();
+            assert!(matches!(
+                resolve_with_catalogs(&manifest, &other_providers, &models),
+                Err(ResolveError::UnknownProvider(id)) if id == provider
+            ));
+        }
+    }
+
+    #[test]
+    fn builtin_subscription_unknown_models_keep_minimal_defaults_without_provider_substitution() {
+        let providers = load_builtin_providers().unwrap();
+        let models = load_builtin_models().unwrap();
+        for (provider, other_model_id, base_url, secret_ref) in [
+            (
+                "opencode-go",
+                "deepseek/deepseek-v4-flash",
+                "https://opencode.ai/inference/go/openai",
+                "providers/opencode-go/default",
+            ),
+            (
+                "command-code",
+                "deepseek-v4-pro",
+                "https://api.commandcode.ai/provider",
+                "providers/command-code/default",
+            ),
+        ] {
+            for model_id in ["unsupported/model", other_model_id] {
+                let manifest = ModelManifest {
+                    ref_: Some(format!("{provider}/{model_id}")),
+                    ..Default::default()
+                };
+                let config = resolve_with_catalogs(&manifest, &providers, &models).unwrap();
+                assert_eq!(config.model_id, model_id, "{provider}");
+                assert_eq!(config.scheme, SchemeKind::OpenaiChat, "{provider}");
+                assert_eq!(config.base_url.as_deref(), Some(base_url), "{provider}");
+                assert_eq!(
+                    config.auth,
+                    AuthRef::SecretRef {
+                        ref_: secret_ref.into()
+                    },
+                    "{provider}"
+                );
+                assert_eq!(
+                    config.capability,
+                    Some(ModelCapability::minimal()),
+                    "{provider}"
+                );
+                assert_eq!(config.context_window, 200_000, "{provider}");
+                assert_eq!(config.max_context_window, None, "{provider}");
+            }
+        }
+    }
+
+    #[test]
     fn user_catalogs_can_explicitly_supply_openrouter_over_chat() {
         let dir = tempfile::tempdir().unwrap();
         let provider_path = dir.path().join("providers.toml");
@@ -681,7 +782,7 @@ context_window = 32000
     }
 
     #[test]
-    fn builtin_codex_catalog_replaces_gpt_6_sol_with_6_1_and_keeps_astra_and_luna() {
+    fn builtin_codex_catalog_preserves_explicit_models_and_caps_latest_astra() {
         let models = load_builtin_models().unwrap();
         let providers = load_builtin_providers().unwrap();
         assert!(
@@ -690,7 +791,7 @@ context_window = 32000
                 .any(|model| model.provider == "codex-oauth" && model.id == "gpt-6-sol")
         );
 
-        for model_id in ["gpt-6.1-sol", "gpt-6-astra", "gpt-6-luna"] {
+        for model_id in ["gpt-6.3-astra", "gpt-6.1-sol", "gpt-6-astra", "gpt-6-luna"] {
             let model = models
                 .iter()
                 .find(|model| model.provider == "codex-oauth" && model.id == model_id)

@@ -1,12 +1,9 @@
 import type {
-  SetTicketRoleAssignmentRequest,
-  TicketAssignmentAnswer,
   TicketAssignmentAnswerReceipt,
   TicketAssignmentDiagnosticsPage,
   TicketAssignmentsPage,
   TicketAssignmentTrackingHistoryPage,
   TicketAssignmentTrackingProjection,
-  TicketDetail,
   WorkspaceTag,
 } from "#lib/generated/ticket-api.ts";
 import { workspaceApiPath } from "./http.ts";
@@ -98,46 +95,6 @@ export function observeOperation(
     ...(body === undefined ? {} : { body: JSON.stringify(body) }),
   });
 }
-export function assignmentOperation(
-  workspaceId: string,
-  ticketId: string,
-  observed: Pick<TicketDetail, "assignments">,
-  operationId: string,
-  clear = false,
-  principal?: Extract<
-    SetTicketRoleAssignmentRequest["principal"],
-    { kind: "subject" }
-  >,
-): ObservedOperation {
-  const current = observed.assignments.find((row) =>
-    row.role === "orchestrator"
-  );
-  const path = workspaceApiPath(
-    workspaceId,
-    `/tickets/${encodeURIComponent(ticketId)}/assignments/orchestrator`,
-  );
-  if (clear) {
-    if (!current) throw new Error("No observed current assignment to release");
-    return observeOperation(
-      `${path}?${new URLSearchParams({
-        operation_id: operationId,
-        assignment_id: current.assignment_id,
-      })}`,
-      "DELETE",
-    );
-  }
-  if (
-    !principal || principal.kind !== "subject" || !principal.subject_id.trim()
-  ) {
-    throw new Error("Select a Subject for the new assignment");
-  }
-  const request: SetTicketRoleAssignmentRequest = {
-    operation_id: operationId,
-    expected_assignment_id: current?.assignment_id ?? null,
-    principal,
-  };
-  return observeOperation(path, "PUT", request);
-}
 export function operationError(error: unknown): string {
   const text = error instanceof Error ? error.message : String(error);
   if (/\(409\)/.test(text)) {
@@ -208,33 +165,6 @@ export function parseAnswerReceipt(
     input_event_id: text(item.input_event_id),
     event_index: item.event_index as number,
   };
-}
-export function answerOperation(
-  workspaceId: string,
-  ticketId: string,
-  observed: TicketAssignmentTrackingProjection,
-  body: string,
-  operationKey: string,
-): ObservedOperation {
-  if (
-    observed.principal.kind !== "subject" || !observed.current ||
-    !observed.last_event_id || !observed.tracking ||
-    observed.tracking.status === "done"
-  ) throw new Error("Read actionable current assignment before answering");
-  const request: TicketAssignmentAnswer = {
-    assignment_id: observed.assignment_id,
-    expected_last_event_id: observed.last_event_id,
-    body,
-    operation_key: operationKey,
-  };
-  return observeOperation(
-    workspaceApiPath(
-      workspaceId,
-      `/tickets/${encodeURIComponent(ticketId)}/assignment-answer`,
-    ),
-    "POST",
-    request,
-  );
 }
 export function parseAssignmentDiagnostics(
   value: unknown,

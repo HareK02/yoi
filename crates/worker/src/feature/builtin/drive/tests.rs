@@ -11,6 +11,8 @@ mod registered_failure_contract;
 #[derive(Debug)]
 struct Client {
     auth_denied: std::sync::atomic::AtomicBool,
+    read_only: std::sync::atomic::AtomicBool,
+    write_authorization_response: Mutex<Option<WorkspaceResponse>>,
     denied_resource: Mutex<Option<server_api::authorization::PermissionResource>>,
     authorizations: Mutex<Vec<server_api::authorization::OperationAuthorizationRequest>>,
     responses: Mutex<VecDeque<Result<WorkspaceResponse, WorkspaceClientError>>>,
@@ -21,6 +23,8 @@ impl Client {
     fn new(responses: Vec<WorkspaceResponse>) -> Arc<Self> {
         Arc::new(Self {
             auth_denied: std::sync::atomic::AtomicBool::new(false),
+            read_only: std::sync::atomic::AtomicBool::new(false),
+            write_authorization_response: Mutex::new(None),
             denied_resource: Mutex::new(None),
             authorizations: Mutex::new(Vec::new()),
             responses: Mutex::new(responses.into_iter().map(Ok).collect()),
@@ -47,13 +51,39 @@ impl WorkspaceClient for Client {
             let input: server_api::authorization::OperationAuthorizationRequest =
                 serde_json::from_str(request.body.as_deref().unwrap()).unwrap();
             self.authorizations.lock().unwrap().push(input.clone());
-            if self.auth_denied.load(std::sync::atomic::Ordering::SeqCst)
+            let writing = matches!(
+                input.operation.as_str(),
+                "drive.create_folder"
+                    | "drive.create_text"
+                    | "drive.update_text"
+                    | "drive.delete"
+                    | "drive.relocate"
+                    | "drive.upload"
+            );
+            if writing {
+                if let Some(response) = self.write_authorization_response.lock().unwrap().as_ref() {
+                    return Ok(response.clone());
+                }
+            }
+            if (writing && self.read_only.load(std::sync::atomic::Ordering::SeqCst))
+                || self.auth_denied.load(std::sync::atomic::Ordering::SeqCst)
                 || self.denied_resource.lock().unwrap().as_ref() == Some(&input.resource)
             {
+                use workdir::authorization::{
+                    HostAuthorizationClassification as C, HostAuthorizationFailure as F,
+                    HostAuthorizationReason as R,
+                };
+                let mut error = server_api::RepositoryApiError::new(
+                    403,
+                    "Authorization",
+                    "Host denied",
+                    vec![],
+                );
+                error.authorization = Some(F::local(C::Denied, R::HostDenied));
                 return Ok(WorkspaceResponse {
                     content_type: Some("application/json".into()),
                     status: 403,
-                    body: "{}".into(),
+                    body: serde_json::to_string(&error).unwrap(),
                 });
             }
             return Ok(WorkspaceResponse {
@@ -549,7 +579,7 @@ async fn drive_native_entry_is_directly_resolvable_but_never_indexable_and_binds
             .flat_map(|op| &op.parameters)
             .any(|parameter| parameter.name == "expected_mutation_id")
     );
-    assert_eq!(client.requests.lock().unwrap().len(), 2);
+    assert_eq!(client.requests.lock().unwrap().len(), 1);
 }
 
 #[derive(Debug)]
@@ -745,6 +775,9 @@ async fn drive_common_text_reads_use_bounded_complete_source_and_literal_window_
         response(&read),
         response(&read),
     ]);
+    client
+        .read_only
+        .store(true, std::sync::atomic::Ordering::SeqCst);
     let feature = feature(client.clone());
     let publication = wip::DriveProvider::new(feature)
         .publication(&entry_path(&entry.entry))
@@ -878,7 +911,11 @@ async fn drive_common_text_refuses_truncated_mismatched_stale_and_denied_reads()
         };
         assert_eq!(actual, expected, "{case}");
         let requests = client.requests.lock().unwrap();
-        assert_eq!(requests.len(), 3, "{case}: no retries");
+        assert_eq!(
+            requests.len(),
+            2,
+            "{case}: metadata and one read, no retries"
+        );
         assert!(
             requests
                 .iter()
@@ -918,11 +955,11 @@ async fn drive_common_text_rejects_oversized_source_before_read_and_remount_chan
     assert!(
         matches!(result, Err(crate::wip::WipOperationError::Protocol(error)) if error.code == wip_protocol::ProtocolErrorCode::ResourceLimitExceeded)
     );
-    assert_eq!(client.requests.lock().unwrap().len(), 4);
+    assert_eq!(client.requests.lock().unwrap().len(), 2);
 }
 
 #[tokio::test]
-async fn drive_read_only_capability_omits_file_and_folder_mutation_contracts() {
+async fn drive_read_only_execution_omits_file_and_folder_mutation_contracts() {
     use crate::file_operation::Contract;
     use crate::wip::WipSubtreeProvider;
     for (kind, root) in [
@@ -941,6 +978,9 @@ async fn drive_read_only_capability_omits_file_and_folder_mutation_contracts() {
             entry_path(&entry.entry)
         };
         let client = Client::new(vec![response(entry.clone())]);
+        client
+            .read_only
+            .store(true, std::sync::atomic::Ordering::SeqCst);
         let projection = wip::DriveProvider::new(feature(client.clone()))
             .publication(&path)
             .await
@@ -981,47 +1021,56 @@ async fn drive_read_only_capability_omits_file_and_folder_mutation_contracts() {
             matches!(result, Err(crate::wip::WipOperationError::Protocol(error)) if error.code == wip_protocol::ProtocolErrorCode::OperationNotFound)
         );
         let requests = client.requests.lock().unwrap();
-        assert_eq!(requests.len(), 2);
-        assert_eq!(requests[1].path, "/api/w/workspace/drive/capabilities");
         assert_eq!(
-            requests[1].method,
-            crate::worker::WorkspaceRequestMethod::Get
+            requests.len(),
+            1,
+            "no mutation or aggregate capability dispatch"
         );
-        assert!(requests[1].body.is_none());
+        assert!(!client.authorizations.lock().unwrap().is_empty());
     }
 }
 
 #[tokio::test]
-async fn drive_capability_failure_never_publishes_an_assumed_write_ceiling() {
+async fn drive_publication_fails_closed_on_unknown_individual_write_authorization() {
     use crate::wip::WipSubtreeProvider;
     for (status, body) in [
         (403, "denied"),
         (500, "unavailable"),
-        (200, "{}"),
-        (200, "{\"write\":true,\"grant_id\":\"spoof\"}"),
+        (200, "not-json"),
+        (
+            200,
+            r#"{"scope":{"kind":"workspace","workspace_id":"foreign"}}"#,
+        ),
     ] {
         let entry = entry("2", "3");
         let client = Client::new(vec![response(entry.clone())]);
-        *client.capabilities.lock().unwrap() = WorkspaceResponse {
+        *client.write_authorization_response.lock().unwrap() = Some(WorkspaceResponse {
             content_type: Some("application/json".into()),
             status,
             body: body.into(),
-        };
+        });
         let result = wip::DriveProvider::new(feature(client.clone()))
             .publication(&entry_path(&entry.entry))
             .await;
-        assert!(!matches!(result, Ok(Some(_))), "{status}: {body}");
-        assert_eq!(client.requests.lock().unwrap().len(), 2);
+        assert!(result.is_err(), "{status}: {body}");
+        assert_eq!(client.requests.lock().unwrap().len(), 1);
+        assert!(
+            client
+                .authorizations
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|r| r.operation == "drive.update_text")
+        );
     }
 }
 
 #[tokio::test]
-async fn drive_common_mutation_publication_uses_provider_capability() {
+async fn drive_common_mutation_publication_uses_current_execution_permission() {
     use crate::file_operation::Contract;
     use crate::wip::WipSubtreeProvider;
     let entry = entry("2", "3");
     let client = Client::new(vec![response(entry.clone())]);
-    *client.capabilities.lock().unwrap() = response(DriveCapabilities { write: true });
     let feature = feature(client);
     let projection = wip::DriveProvider::new(feature)
         .publication(&entry_path(&entry.entry))

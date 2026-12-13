@@ -74,6 +74,16 @@ pub trait LlmClient: Send + Sync {
         ToolCallCompletionSupport::ResponseComplete
     }
 
+    /// Check a complete request before adopting this client at a host-owned boundary.
+    ///
+    /// This is local validation, not a provider call or an assurance of inference
+    /// success. Implementations must reject history they would silently discard
+    /// and assess capabilities and context limits without old-model measurements.
+    /// Unknown client implementations fail closed.
+    fn validate_request_for_client_change(&self, _request: &Request) -> Result<(), String> {
+        Err("client does not support model-change compatibility validation".to_string())
+    }
+
     /// Validate configuration and return warnings for unsupported options.
     ///
     /// # Arguments
@@ -109,6 +119,10 @@ impl LlmClient for Box<dyn LlmClient> {
 
     fn tool_call_completion_support(&self) -> ToolCallCompletionSupport {
         (**self).tool_call_completion_support()
+    }
+
+    fn validate_request_for_client_change(&self, request: &Request) -> Result<(), String> {
+        (**self).validate_request_for_client_change(request)
     }
 
     fn validate_config(&self, config: &RequestConfig) -> Vec<ConfigWarning> {

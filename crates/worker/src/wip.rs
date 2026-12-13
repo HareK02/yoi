@@ -2460,7 +2460,21 @@ impl WipRuntime {
             &descriptor,
             self.wire_limits,
         )
-        .map_err(ToolError::InvalidArgument)?;
+        .map_err(|message| {
+            let unavailable = !descriptor
+                .operations
+                .iter()
+                .any(|entry| entry.name == operation);
+            let details = &descriptor.documentation.details;
+            ToolError::InvalidArgument(if unavailable && !details.is_empty() {
+                format!(
+                    "{message}; {}",
+                    details.chars().take(1024).collect::<String>()
+                )
+            } else {
+                message
+            })
+        })?;
         let prepared = {
             let mut state = self.state.lock().unwrap_or_else(|error| error.into_inner());
             let session = state.session.clone();

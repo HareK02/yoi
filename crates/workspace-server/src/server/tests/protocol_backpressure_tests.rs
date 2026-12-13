@@ -334,6 +334,44 @@ async fn browser_method_queue_overflow_fails_fast_and_does_not_pin_session_clean
 }
 
 #[tokio::test]
+async fn config_set_uses_current_browser_worker_control_authorization_before_admission() {
+    let workspace = tempfile::tempdir().unwrap();
+    let (api, _) = test_api_with_recording_backend(workspace.path()).await;
+    let identity = spawn_ticket_check_source(&api, "config-control");
+    let worker = WorkspaceWorker::resolve(&api, &identity.runtime_id, &identity.worker_id).unwrap();
+    let (context, token_hash) = backpressure_browser_context(&api).await;
+    let (connection, mut receiver) = undrained_protocol_connection().await;
+    let sender =
+        WorkspaceWorkerMethodSender::new(worker, connection.methods, connection.termination);
+    let _events = connection.events;
+    let method = protocol::Method::ConfigSet {
+        request_id: "same-config-request".into(),
+        key: "core.model".into(),
+        value: serde_json::json!("catalog/model"),
+        expected_revision: 42,
+    };
+    sender.send(&context, method.clone()).await.unwrap();
+    assert_eq!(
+        serde_json::to_value(receiver.try_recv().unwrap()).unwrap(),
+        serde_json::to_value(&method).unwrap(),
+        "authorized admission must preserve CAS and stable request identity",
+    );
+    assert!(
+        api.store
+            .revoke_browser_session(&token_hash, &now_registry_timestamp())
+            .unwrap()
+    );
+    assert!(matches!(
+        sender.send(&context, method).await,
+        Err(Error::WorkspacePermissionDenied(_))
+    ));
+    assert!(
+        receiver.try_recv().is_err(),
+        "a prior connection and request ID do not preserve authority after revocation"
+    );
+}
+
+#[tokio::test]
 async fn revoked_browser_credentials_reject_before_method_overflow_admission() {
     let workspace = tempfile::tempdir().unwrap();
     let (api, execution) = test_api_with_recording_backend(workspace.path()).await;

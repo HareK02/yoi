@@ -1,9 +1,5 @@
-# Worker Drive grants
+# 旧Worker Drive grantの監査履歴
 
-既存Workers画面内のDrive grant管理を担当する。Worker一覧と管理permissionは親画面のBackend projectionを使い、独自のWorker registryやProfile編集機能は持たない。
+旧grantを現在の認可と誤認させないため、Workers画面では履歴だけを扱う。発行は提供せず、記録を取消済みにしても共通execution grantやpolicyは変わらない。現在のDrive認可は共通execution／delegationで判断し、ProfileのTool公開とは分離する。
 
-- `WorkerDriveGrants.svelte`: Worker選択、grant表示、作成と取消しの状態管理。
-- `api.ts`: 認証済みgrant APIと応答検査。
-- `WorkerDriveGrants.browser.spec.ts`: 実componentを使うHTTP fixture検証。
-
-変更時はcomponentとAPI境界のfixture検証を保ち、Worker catalogの所有者をこのcomponentへ移さない。
+Workerの識別と管理permissionは親画面のBackend projectionを使う。履歴の有無から現在の許可を推測せず、独自のWorker registryや権限発行経路を持たない。監査変更の結果不明も成功や再試行可能と解釈せず、明示的な再取得まで変更を止める。

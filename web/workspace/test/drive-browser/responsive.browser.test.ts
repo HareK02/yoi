@@ -6,7 +6,7 @@ import { dirname, fromFileUrl, join } from "@std/path";
 import { chromium } from "playwright";
 const root = join(dirname(fromFileUrl(import.meta.url)), "../../../..");
 const auditId = Deno.args[1] ?? "verified";
-Deno.test("production Drive and Workers constrain page overflow and expose keyboard grant controls at every viewport", async () => {
+Deno.test("production Drive and Workers constrain page overflow and expose keyboard audit controls at every viewport", async () => {
   const listener = Deno.listen({ hostname: "127.0.0.1", port: 0 });
   const port = (listener.addr as Deno.NetAddr).port;
   listener.close();
@@ -37,7 +37,10 @@ Deno.test("production Drive and Workers constrain page overflow and expose keybo
       if (Date.now() > deadline) throw new Error("fixture failed startup");
       await new Promise((resolve) => setTimeout(resolve, 30));
     }
-    const browser = await chromium.launch({ headless: true });
+    const browser = await chromium.launch({
+      headless: true,
+      executablePath: Deno.env.get("WEB_UX_CHROMIUM_EXECUTABLE"),
+    });
     try {
       for (const colorScheme of ["light", "dark"] as const) {
         for (const width of [1440, 768, 390, 320]) {
@@ -89,16 +92,19 @@ Deno.test("production Drive and Workers constrain page overflow and expose keybo
                   name: "Worker",
                   exact: true,
                 }).selectOption({
-                  label: "Documentation Worker · fixture-runtime / fixture-worker-a",
+                  label:
+                    "Documentation Worker · fixture-runtime / fixture-worker-a",
                 });
                 await page.getByRole("button", {
-                  name: "Add Drive grant",
-                  exact: true,
-                }).click();
-                await page.getByRole("combobox", {
-                  name: "Access",
-                  exact: true,
+                  name: "Mark legacy grant 1 revoked",
                 }).waitFor();
+                assertEquals(
+                  await page.getByRole("button", {
+                    name: "Add Drive grant",
+                    exact: true,
+                  }).count(),
+                  0,
+                );
                 await page.getByRole("button", {
                   name: "Refresh grants",
                   exact: true,
@@ -114,9 +120,15 @@ Deno.test("production Drive and Workers constrain page overflow and expose keybo
                   JSON.stringify(focus),
                 );
               }
-              if (workspace === "workers-error" && width === 320 && colorScheme === "dark") {
+              if (
+                workspace === "workers-error" && width === 320 &&
+                colorScheme === "dark"
+              ) {
                 await page.screenshot({
-                  path: join(root, `web/workspace/.svelte-kit/t724/workers-error-${auditId}.png`),
+                  path: join(
+                    root,
+                    `web/workspace/.svelte-kit/t724/workers-error-${auditId}.png`,
+                  ),
                   fullPage: false,
                 });
               }
@@ -137,7 +149,8 @@ Deno.test("production Drive and Workers constrain page overflow and expose keybo
                     naturalHeight: raster.naturalHeight,
                     renderedWidth: raster.getBoundingClientRect().width,
                     renderedHeight: raster.getBoundingClientRect().height,
-                    availableWidth: raster.parentElement!.getBoundingClientRect().width,
+                    availableWidth:
+                      raster.parentElement!.getBoundingClientRect().width,
                     heightLimit: innerHeight * 0.6,
                   }
                   : null;
@@ -150,7 +163,9 @@ Deno.test("production Drive and Workers constrain page overflow and expose keybo
                   documentScrollY: scrollY,
                   mainScrollTop: main.scrollTop,
                   mainTop: main.getBoundingClientRect().top,
-                  firstHeadingTop: main.querySelector("h1")?.getBoundingClientRect().top ?? null,
+                  firstHeadingTop:
+                    main.querySelector("h1")?.getBoundingClientRect().top ??
+                      null,
                   grantsWidth: grants?.getBoundingClientRect().width ?? null,
                   boundedTables,
                 };
@@ -173,16 +188,22 @@ Deno.test("production Drive and Workers constrain page overflow and expose keybo
               if (surface === "drive/5") {
                 const image = geometry.image;
                 assert(image !== null);
-                assertEquals([image.naturalWidth, image.naturalHeight], [1200, 800]);
+                assertEquals([image.naturalWidth, image.naturalHeight], [
+                  1200,
+                  800,
+                ]);
                 assert(image.renderedWidth > 100 && image.renderedHeight > 100);
                 assert(image.renderedWidth <= image.availableWidth + 1);
                 assert(image.renderedHeight <= image.heightLimit + 1);
-                assert(Math.abs(image.renderedWidth / image.renderedHeight - 1.5) < 0.02);
+                assert(
+                  Math.abs(image.renderedWidth / image.renderedHeight - 1.5) <
+                    0.02,
+                );
               }
               if (workspace === "home-member" && surface === "workers") {
                 assertEquals(
                   await page.getByRole("region", {
-                    name: "Worker Drive grants",
+                    name: "Legacy Worker Drive grant history",
                   }).count(),
                   0,
                 );

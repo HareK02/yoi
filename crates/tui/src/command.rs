@@ -53,6 +53,7 @@ pub struct CommandEnvironment {
 pub struct CommandExecution {
     pub method: Option<Method>,
     pub open_rewind_picker: bool,
+    pub model_command: Option<crate::model_config::ModelCommand>,
     pub diagnostics: Vec<CommandDiagnostic>,
     pub exit_command_mode: bool,
     pub clear_input: bool,
@@ -62,6 +63,7 @@ impl CommandExecution {
     pub fn diagnostic(message: impl Into<String>) -> Self {
         Self {
             open_rewind_picker: false,
+            model_command: None,
             method: None,
             diagnostics: vec![CommandDiagnostic::new(message)],
             exit_command_mode: false,
@@ -72,6 +74,7 @@ impl CommandExecution {
     pub fn notice(message: impl Into<String>) -> Self {
         Self {
             open_rewind_picker: false,
+            model_command: None,
             method: None,
             diagnostics: vec![CommandDiagnostic::new(message)],
             exit_command_mode: true,
@@ -167,6 +170,15 @@ impl CommandRegistry {
             argument_parser: peer_args,
             can_execute: peer_available,
             executor: peer_command,
+        });
+        registry.register(CommandSpec {
+            name: "model",
+            aliases: &[],
+            usage: "model [ref]",
+            description: "Show current/pending model and Runtime choices, or select for the next run boundary.",
+            argument_parser: model_args,
+            can_execute: model_available,
+            executor: model_command,
         });
         registry
     }
@@ -325,6 +337,45 @@ fn peer_args(raw: &str) -> Result<CommandArgs, CommandDiagnostic> {
     }
 }
 
+fn model_args(raw: &str) -> Result<CommandArgs, CommandDiagnostic> {
+    let args = CommandArgs::parse_whitespace(raw);
+    if args.argv().len() <= 1 {
+        Ok(args)
+    } else {
+        Err(CommandDiagnostic::new(
+            "Invalid arguments. Usage: model [ref]",
+        ))
+    }
+}
+
+fn model_available(environment: &CommandEnvironment) -> Result<(), CommandDiagnostic> {
+    if environment.connected {
+        Ok(())
+    } else {
+        Err(CommandDiagnostic::new(
+            "Cannot read or change model: not connected to a Worker.",
+        ))
+    }
+}
+
+fn model_command(invocation: CommandInvocation<'_>) -> CommandExecution {
+    let model_command = invocation
+        .args
+        .argv()
+        .first()
+        .map_or(crate::model_config::ModelCommand::Show, |reference| {
+            crate::model_config::ModelCommand::Select(reference.clone())
+        });
+    CommandExecution {
+        method: None,
+        open_rewind_picker: false,
+        model_command: Some(model_command),
+        diagnostics: Vec::new(),
+        exit_command_mode: true,
+        clear_input: true,
+    }
+}
+
 fn compact_available(environment: &CommandEnvironment) -> Result<(), CommandDiagnostic> {
     if !environment.connected {
         return Err(CommandDiagnostic::new(
@@ -415,6 +466,7 @@ fn compact_command(invocation: CommandInvocation<'_>) -> CommandExecution {
     let _ = invocation.args.raw();
     CommandExecution {
         open_rewind_picker: false,
+        model_command: None,
         method: Some(Method::Compact {
             command: protocol::WorkerCommandEnvelope::new(0),
         }),
@@ -430,6 +482,7 @@ fn rewind_command(invocation: CommandInvocation<'_>) -> CommandExecution {
     let _ = invocation.args.raw();
     CommandExecution {
         open_rewind_picker: true,
+        model_command: None,
         method: None,
         diagnostics: vec![CommandDiagnostic::new("rewind picker requested")],
         exit_command_mode: true,
@@ -443,6 +496,7 @@ fn peer_command(invocation: CommandInvocation<'_>) -> CommandExecution {
     let name = invocation.args.argv()[0].clone();
     CommandExecution {
         open_rewind_picker: false,
+        model_command: None,
         method: Some(Method::RegisterPeer { name: name.clone() }),
         diagnostics: vec![CommandDiagnostic::new(format!(
             "peer metadata registration requested with `{name}`"

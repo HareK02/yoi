@@ -44,6 +44,12 @@ fn transport(status: u16, body: Value) -> Arc<Transport> {
     })
 }
 pub(super) fn cases() -> Vec<(PublicAssignmentKind, Value, Value)> {
+    legacy_cases()
+        .into_iter()
+        .filter(|(kind, _, _)| !is_retired(kind.name()))
+        .collect()
+}
+fn legacy_cases() -> Vec<(PublicAssignmentKind, Value, Value)> {
     vec![
         (
             PublicAssignmentKind::Assign,
@@ -166,36 +172,11 @@ async fn public_assignment_schemas_require_observations_and_exclude_model_actor_
     }
 }
 #[tokio::test]
-async fn new_assignment_rejects_retained_legacy_principals_before_transport() {
-    for principal in [
-        json!({"kind":"workspace_agent", "agent_key":"workspace-orchestrator"}),
-        json!({"kind":"user", "account_id":"owner"}),
-        json!({"kind":"worker", "runtime_id":"r", "worker_id":"old-body"}),
-    ] {
-        let client = transport(200, json!({}));
-        let (_, tool) = definition(client.clone(), PublicAssignmentKind::Assign)();
-        let input = json!({"ticket":"T-743", "principal":principal,
-            "expected_assignment_id":null, "operation_id":"legacy-is-not-new-authority"});
-        assert!(matches!(
-            tool.execute(&input.to_string(), ToolExecutionContext::direct())
-                .await,
-            Err(ToolError::InvalidArgument(_))
-        ));
-        assert!(client.requests.lock().unwrap().is_empty());
-    }
-}
-
-#[tokio::test]
-async fn assign_reissue_and_clear_forward_observed_identity_and_exact_retry_without_new_key() {
-    for (kind, mut input, response) in cases().into_iter().filter(|(kind, _, _)| {
-        matches!(
-            kind,
-            PublicAssignmentKind::Assign | PublicAssignmentKind::Clear
-        )
-    }) {
-        if matches!(kind, PublicAssignmentKind::Assign) {
-            input["expected_assignment_id"] = json!("previous-done");
-        }
+async fn retained_clear_forwards_observed_identity_and_exact_retry_without_new_key() {
+    for (kind, input, response) in cases()
+        .into_iter()
+        .filter(|(kind, _, _)| matches!(kind, PublicAssignmentKind::Clear))
+    {
         let client = transport(200, response);
         let (_, tool) = definition(client.clone(), kind)();
         for _ in 0..2 {
@@ -212,17 +193,6 @@ async fn assign_reissue_and_clear_forward_observed_identity_and_exact_retry_with
                 .starts_with("/api/w/workspace/tickets/T-743/assignments/orchestrator")
         );
         match kind {
-            PublicAssignmentKind::Assign => {
-                assert_eq!(requests[0].method, WorkspaceRequestMethod::Put);
-                let body: Value =
-                    serde_json::from_str(requests[0].body.as_deref().unwrap()).unwrap();
-                assert_eq!(body["expected_assignment_id"], "previous-done");
-                assert_eq!(body["operation_id"], input["operation_id"]);
-                assert_eq!(body["principal"], input["principal"]);
-                assert!(body.get("actor").is_none());
-                assert!(body.get("orchestrator_assignment_id").is_none());
-                assert_eq!(body["workdir_bindings"], json!([]));
-            }
             PublicAssignmentKind::Clear => {
                 assert_eq!(requests[0].method, WorkspaceRequestMethod::Delete);
                 assert!(requests[0].path.contains("assignment_id=delegation"));
@@ -235,7 +205,10 @@ async fn assign_reissue_and_clear_forward_observed_identity_and_exact_retry_with
 }
 #[tokio::test]
 async fn implementation_result_schema_exposes_only_report_facts_and_rejects_forged_fields() {
-    let (kind, input, response) = cases().remove(4);
+    let (kind, input, response) = cases()
+        .into_iter()
+        .find(|(kind, _, _)| matches!(kind, PublicAssignmentKind::ImplementationResult))
+        .unwrap();
     let client = transport(200, response);
     let (meta, tool) = definition(client.clone(), kind)();
     let properties = meta.input_schema["properties"].as_object().unwrap();
@@ -283,7 +256,10 @@ async fn implementation_result_schema_exposes_only_report_facts_and_rejects_forg
 
 #[tokio::test]
 async fn implementation_result_transport_key_uses_only_trusted_invocation_identity() {
-    let (kind, input, response) = cases().remove(4);
+    let (kind, input, response) = cases()
+        .into_iter()
+        .find(|(kind, _, _)| matches!(kind, PublicAssignmentKind::ImplementationResult))
+        .unwrap();
     let client = transport(200, response);
     let (_, tool) = definition(client.clone(), kind)();
     for ctx in [
@@ -316,7 +292,10 @@ async fn implementation_result_transport_key_uses_only_trusted_invocation_identi
 
 #[tokio::test]
 async fn implementation_result_missing_or_invalid_context_fails_before_dispatch() {
-    let (kind, input, response) = cases().remove(4);
+    let (kind, input, response) = cases()
+        .into_iter()
+        .find(|(kind, _, _)| matches!(kind, PublicAssignmentKind::ImplementationResult))
+        .unwrap();
     let client = transport(200, response);
     let (_, tool) = definition(client.clone(), kind)();
     for call_id in [
@@ -349,7 +328,10 @@ async fn implementation_result_missing_or_invalid_context_fails_before_dispatch(
 
 #[tokio::test]
 async fn implementation_result_validates_report_body_ticket_kind_and_optional_mr() {
-    let (kind, input, response) = cases().remove(4);
+    let (kind, input, response) = cases()
+        .into_iter()
+        .find(|(kind, _, _)| matches!(kind, PublicAssignmentKind::ImplementationResult))
+        .unwrap();
     let client = transport(200, response);
     let (meta, tool) = definition(client.clone(), kind)();
     let schema = jsonschema::validator_for(&meta.input_schema).unwrap();
@@ -419,36 +401,6 @@ async fn implementation_result_validates_report_body_ticket_kind_and_optional_mr
     assert_eq!(client.requests.lock().unwrap().len(), 3);
 }
 
-#[tokio::test]
-async fn continuing_answer_forwards_same_assignment_event_cas_and_saved_receipt() {
-    let (kind, input, response) = cases()
-        .into_iter()
-        .find(|(kind, _, _)| matches!(kind, PublicAssignmentKind::Answer))
-        .unwrap();
-    let client = transport(200, response.clone());
-    let (_, tool) = definition(client.clone(), kind)();
-    for _ in 0..2 {
-        let output = tool
-            .execute(&input.to_string(), ToolExecutionContext::direct())
-            .await
-            .unwrap();
-        assert_eq!(
-            serde_json::from_str::<Value>(output.content.as_deref().unwrap()).unwrap(),
-            response
-        );
-    }
-    let requests = client.requests.lock().unwrap();
-    assert_eq!(requests[0], requests[1]);
-    assert_eq!(
-        requests[0].path,
-        "/workspaces/workspace/tickets/T-743/assignment-answer"
-    );
-    let body: Value = serde_json::from_str(requests[0].body.as_deref().unwrap()).unwrap();
-    let mut expected = input;
-    expected.as_object_mut().unwrap().remove("ticket");
-    assert_eq!(body, expected);
-    assert!(body.get("tracking").is_none());
-}
 #[tokio::test]
 async fn assignment_pages_forward_independent_encoded_cursors_and_reject_unbounded_input() {
     for (kind, input, response) in cases().into_iter().filter(|(kind, _, _)| {
@@ -554,7 +506,10 @@ async fn public_assignment_rejections_and_unknown_outcomes_never_auto_retry_or_r
 }
 #[tokio::test]
 async fn diagnostics_strip_undeclared_content_and_preserve_unknown_processing() {
-    let (kind, input, mut response) = cases().remove(3);
+    let (kind, input, mut response) = cases()
+        .into_iter()
+        .find(|(kind, _, _)| matches!(kind, PublicAssignmentKind::Diagnostics))
+        .unwrap();
     response["rendered_content"] = json!("must not reach model");
     response["authentication_binding_id"] = json!("must not reach model");
     response["inputs"] = json!([{"input_event_id":"ticket-event:7", "delivery_id":null, "notification":"not_reserved", "acceptance_outcome_unknown":true, "rendered_content":"hidden"}]);
@@ -685,7 +640,6 @@ fn resolved_builtin_profiles_expose_assignment_capabilities_without_repo_or_mr_p
         let config = resolved.manifest.feature.ticket;
         assert!(config.enabled, "{profile}");
         let delegates = config.authoring || config.workflow;
-        let answers = delegates;
         let reports = config.workflow;
         let access = TicketFeatureAccess {
             authoring: config.authoring,
@@ -697,7 +651,7 @@ fn resolved_builtin_profiles_expose_assignment_capabilities_without_repo_or_mr_p
         let names = access.tool_names();
         assert_eq!(
             names.contains(&"TicketOrchestratorAssign"),
-            delegates,
+            false,
             "{profile}"
         );
         assert_eq!(
@@ -707,7 +661,7 @@ fn resolved_builtin_profiles_expose_assignment_capabilities_without_repo_or_mr_p
         );
         assert_eq!(
             names.contains(&"TicketAssignmentAnswer"),
-            answers,
+            false,
             "{profile}"
         );
         assert_eq!(
@@ -733,41 +687,11 @@ fn resolved_builtin_profiles_expose_assignment_capabilities_without_repo_or_mr_p
 }
 
 #[tokio::test]
-async fn invalid_answer_body_and_assignment_identities_fail_before_dispatch() {
-    let (kind, input, response) = cases().pop().unwrap();
-    let client = transport(200, response);
-    let (_, tool) = definition(client.clone(), kind)();
-    for body in [
-        String::new(),
-        " ".into(),
-        "x".repeat(16385),
-        "text\0hidden".into(),
-    ] {
-        let mut invalid = input.clone();
-        invalid["body"] = json!(body);
-        assert!(matches!(
-            tool.execute(&invalid.to_string(), ToolExecutionContext::direct())
-                .await,
-            Err(ToolError::InvalidArgument(_))
-        ));
-    }
-    for field in ["assignment_id", "expected_last_event_id", "operation_key"] {
-        for value in [String::new(), "x\n".into(), "x".repeat(1025)] {
-            let mut invalid = input.clone();
-            invalid[field] = json!(value);
-            assert!(matches!(
-                tool.execute(&invalid.to_string(), ToolExecutionContext::direct())
-                    .await,
-                Err(ToolError::InvalidArgument(_))
-            ));
-        }
-    }
-    assert!(client.requests.lock().unwrap().is_empty());
-}
-
-#[tokio::test]
 async fn implementation_result_wip_and_native_dispatch_preserve_trusted_call_context() {
-    let (kind, input, response) = cases().remove(4);
+    let (kind, input, response) = cases()
+        .into_iter()
+        .find(|(kind, _, _)| matches!(kind, PublicAssignmentKind::ImplementationResult))
+        .unwrap();
     let client = transport(200, response);
     let (_, direct_tool) = definition(client.clone(), kind)();
     direct_tool
@@ -913,7 +837,7 @@ async fn assignment_wip_binds_ticket_preserves_cas_and_respects_feature_access()
         );
         assert_eq!(client.requests.lock().unwrap().len(), 1);
     }
-    let (_, input, response) = cases().pop().unwrap();
+    let (_, input, response) = legacy_cases().pop().unwrap();
     let client = transport(200, response);
     let tools = native_ticket_tools(client.clone(), TicketFeatureAccess::read_only()).unwrap();
     let denied = TicketItemWipHandler {
@@ -953,4 +877,35 @@ async fn assignment_wip_binds_ticket_preserves_cas_and_respects_feature_access()
 fn retired_worker_assignment_has_no_model_tool_or_native_operation() {
     assert!(!TOOL_NAMES.contains(&"TicketWorkerAssign"));
     assert!(super::super::native_ticket_operation("TicketWorkerAssign").is_none());
+}
+
+// Stale pinned prompts/clients must fail before authorization/HTTP, not post an
+// inferred-recipient comment or replay an old request as new work.
+#[tokio::test]
+async fn retired_requests_are_explicit_and_never_dispatch_or_redirect() {
+    for (kind, input, _) in legacy_cases()
+        .into_iter()
+        .filter(|(kind, _, _)| is_retired(kind.name()))
+    {
+        let client = transport(200, json!({}));
+        let (_, tool) = definition(client.clone(), kind)();
+        for body in [input.to_string(), "{}".into()] {
+            let error = tool
+                .execute(&body, ToolExecutionContext::direct())
+                .await
+                .unwrap_err();
+            assert!(error.to_string().contains("ticket_request_surface_retired"));
+        }
+        let error = execute_native_value(
+            client.clone(),
+            kind.name(),
+            input,
+            ToolExecutionContext::direct(),
+        )
+        .await
+        .unwrap()
+        .unwrap_err();
+        assert!(error.to_string().contains("ticket_request_surface_retired"));
+        assert!(client.requests.lock().unwrap().is_empty());
+    }
 }

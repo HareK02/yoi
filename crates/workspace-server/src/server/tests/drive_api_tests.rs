@@ -308,6 +308,60 @@ async fn drive_binary_upload_download_enforce_digest_size_and_safe_active_media_
     );
 }
 
+pub(super) fn drive_authorization(
+    write: bool,
+) -> server_api::launch_policy::WorkerCreationAuthorization {
+    let mut keys = vec![
+        "drive.capabilities",
+        "drive.root",
+        "drive.search",
+        "drive.metadata",
+        "drive.list",
+        "drive.read_text",
+        "drive.read_chunk",
+        "drive.request_status",
+    ];
+    if write {
+        keys.extend([
+            "drive.create_folder",
+            "drive.create_text",
+            "drive.update_text",
+            "drive.delete",
+            "drive.relocate",
+            "drive.upload",
+        ]);
+    }
+    test_worker_operation_authorization(&[
+        ("drive", &keys),
+        ("filesystem", &["filesystem.read", "filesystem.write"]),
+    ])
+}
+pub(super) fn revoke_drive_worker(api: &WorkspaceApi, worker: &RuntimeWorkerRef) {
+    let grant = api
+        .config_store
+        .core_worker_execution_grant(api.workspace_id(), &worker.runtime_id, &worker.worker_id)
+        .unwrap()
+        .unwrap();
+    let owner = api
+        .config_store
+        .with_conn(|c| {
+            Ok(c.query_row(
+                "SELECT owner_account_id FROM workspaces WHERE workspace_id=?1",
+                [api.workspace_id()],
+                |r| r.get::<_, String>(0),
+            )?)
+        })
+        .unwrap();
+    api.config_store
+        .revoke_core_worker_execution_grant(
+            api.workspace_id(),
+            &owner,
+            &grant.grant_id,
+            &uuid::Uuid::now_v7().to_string(),
+        )
+        .unwrap();
+}
+
 async fn workers(api: &WorkspaceApi) -> (WorkdirlessFixtureRuntime, Vec<RuntimeWorkerRef>) {
     register_test_runtime(api, WorkdirlessFixtureRuntime::RUNTIME_ID).await;
     let runtime = WorkdirlessFixtureRuntime::default();
@@ -326,28 +380,7 @@ async fn workers(api: &WorkspaceApi) -> (WorkdirlessFixtureRuntime, Vec<RuntimeW
                 workdir_attachments: vec![],
                 feature_connections: Default::default(),
                 control_operation_id: Some(uuid::Uuid::now_v7().to_string()),
-                authorization: test_worker_operation_authorization(&[
-                    (
-                        "drive",
-                        &[
-                            "drive.capabilities",
-                            "drive.root",
-                            "drive.search",
-                            "drive.metadata",
-                            "drive.list",
-                            "drive.read_text",
-                            "drive.read_chunk",
-                            "drive.create_folder",
-                            "drive.create_text",
-                            "drive.update_text",
-                            "drive.delete",
-                            "drive.relocate",
-                            "drive.upload",
-                            "drive.request_status",
-                        ],
-                    ),
-                    ("filesystem", &["filesystem.read", "filesystem.write"]),
-                ]),
+                authorization: drive_authorization(name == "Drive writer"),
             }),
         )
         .await
@@ -407,13 +440,12 @@ async fn drive_two_workers_and_non_owner_use_grants_without_workdir_or_profile_a
         "GET",
         &get,
         None,
-        StatusCode::FORBIDDEN,
+        StatusCode::OK,
     )
     .await;
     user_call(&api,&member,"POST",&format!("{}/grants",base()),Some(json!({"runtime_id":workers[0].runtime_id,"worker_id":workers[0].worker_id,"access":"read_write"})),StatusCode::FORBIDDEN).await;
-    let mut grants = vec![];
     for (worker, access) in workers.iter().zip(["read_only", "read_write"]) {
-        grants.push(user_call(&api,&owner,"POST",&format!("{}/grants",base()),Some(json!({"runtime_id":worker.runtime_id,"worker_id":worker.worker_id,"access":access})),StatusCode::OK).await);
+        user_call(&api,&owner,"POST",&format!("{}/grants",base()),Some(json!({"runtime_id":worker.runtime_id,"worker_id":worker.worker_id,"access":access})),StatusCode::BAD_REQUEST).await;
         assert!(
             api.store
                 .list_worker_workdir_links(TEST_WORKSPACE_ID, worker)
@@ -494,19 +526,7 @@ async fn drive_two_workers_and_non_owner_use_grants_without_workdir_or_profile_a
         StatusCode::UNAUTHORIZED,
     )
     .await;
-    user_call(
-        &api,
-        &owner,
-        "DELETE",
-        &format!(
-            "{}/grants/{}",
-            base(),
-            grants[1]["grant_id"].as_str().unwrap()
-        ),
-        None,
-        StatusCode::OK,
-    )
-    .await;
+    revoke_drive_worker(&api, &workers[1]);
     signed(
         &api,
         &identity,
@@ -1017,12 +1037,10 @@ async fn drive_verified_upload_revoked_during_reception_cannot_commit_or_replay(
     let owner = seed_test_owner_api_token(&api, TEST_WORKSPACE_ID);
     let root = root_id(&api, &owner).await;
     let (_runtime, workers) = workers(&api).await;
-    let identity = RuntimeIdentityMaterial::generate(&workers[0].runtime_id).unwrap();
-    configure_runtime_request_auth(&mut api, &identity, &workers[0].runtime_id);
-    let grant=user_call(&api,&owner,"POST",&format!("{}/grants",base()),Some(json!({"runtime_id":workers[0].runtime_id,"worker_id":workers[0].worker_id,"access":"read_write"})),StatusCode::OK).await;
-    let store = api.store.clone();
-    let grant_id = grant["grant_id"].as_str().unwrap().to_owned();
-    let account = format!("account-{TEST_WORKSPACE_ID}");
+    let identity = RuntimeIdentityMaterial::generate(&workers[1].runtime_id).unwrap();
+    configure_runtime_request_auth(&mut api, &identity, &workers[1].runtime_id);
+    let effect_api = api.clone();
+    let effect_worker = workers[1].clone();
     let bytes = b"publish only while granted";
     let path = upload_url(
         "revoked-in-flight",
@@ -1031,11 +1049,12 @@ async fn drive_verified_upload_revoked_during_reception_cannot_commit_or_replay(
         "text/plain",
         bytes,
     );
+    let reception_reached = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let reception_observer = reception_reached.clone();
     let body = Body::from_stream(futures::stream::once(async move {
         // This frame is polled after the HTTP adapter's early authorization.
-        store
-            .revoke_workspace_drive_grant(TEST_WORKSPACE_ID, &grant_id, &account)
-            .unwrap();
+        revoke_drive_worker(&effect_api, &effect_worker);
+        reception_observer.store(true, std::sync::atomic::Ordering::SeqCst);
         Ok::<_, std::io::Error>(axum::body::Bytes::from_static(bytes))
     }));
     // Exercise the authorized HTTP boundary after the separately tested signed
@@ -1044,9 +1063,9 @@ async fn drive_verified_upload_revoked_during_reception_cannot_commit_or_replay(
         .layer(Extension(
             crate::worker_source::VerifiedRuntimeRequestSource {
                 token_id_hash: None,
-                runtime_id: workers[0].runtime_id.clone(),
-                worker_id: Some(workers[0].worker_id.clone()),
-                authentication_binding_id: "fixture-binding".into(),
+                runtime_id: workers[1].runtime_id.clone(),
+                worker_id: Some(workers[1].worker_id.clone()),
+                authentication_binding_id: "binding-test".into(),
             },
         ));
     let response = app
@@ -1062,6 +1081,10 @@ async fn drive_verified_upload_revoked_during_reception_cannot_commit_or_replay(
     assert_eq!(
         response_json(response, StatusCode::FORBIDDEN).await["yoi_failure"]["details"]["code"],
         "denied"
+    );
+    assert!(
+        reception_reached.load(std::sync::atomic::Ordering::SeqCst),
+        "must reach post-admission revocation, not deny on stale Runtime proof"
     );
     let status = user_call(
         &api,
@@ -1134,11 +1157,10 @@ async fn drive_read_entrypoints_use_current_grants_and_cannot_fallback_to_browse
             "GET",
             path,
             None,
-            StatusCode::FORBIDDEN,
+            StatusCode::OK,
         )
         .await;
     }
-    let grant=user_call(&api,&owner,"POST",&format!("{}/grants",base()),Some(json!({"runtime_id":workers[0].runtime_id,"worker_id":workers[0].worker_id,"access":"read_only"})),StatusCode::OK).await;
     let response = build_router(api.clone())
         .oneshot(runtime_source_request(
             &identity,
@@ -1153,15 +1175,7 @@ async fn drive_read_entrypoints_use_current_grants_and_cannot_fallback_to_browse
         response_json(response, StatusCode::FORBIDDEN).await["yoi_failure"]["details"]["code"],
         "denied"
     );
-    user_call(
-        &api,
-        &owner,
-        "DELETE",
-        &format!("{}/grants/{}", base(), grant["grant_id"].as_str().unwrap()),
-        None,
-        StatusCode::OK,
-    )
-    .await;
+    revoke_drive_worker(&api, &workers[0]);
     for path in &routes {
         signed(
             &api,
@@ -1361,12 +1375,11 @@ async fn drive_capabilities_expose_only_authenticated_current_caller_ceiling() {
         StatusCode::FORBIDDEN,
     )
     .await;
-    let mut grants = vec![];
     for (worker, access, write) in [
         (&workers[0], "read_only", false),
         (&workers[1], "read_write", true),
     ] {
-        grants.push(user_call(&api,&owner,"POST",&format!("{}/grants",base()),Some(json!({"runtime_id":worker.runtime_id,"worker_id":worker.worker_id,"access":access})),StatusCode::OK).await);
+        user_call(&api,&owner,"POST",&format!("{}/grants",base()),Some(json!({"runtime_id":worker.runtime_id,"worker_id":worker.worker_id,"access":access})),StatusCode::BAD_REQUEST).await;
         assert_eq!(
             signed(
                 &api,
@@ -1414,16 +1427,8 @@ async fn drive_capabilities_expose_only_authenticated_current_caller_ceiling() {
         StatusCode::UNAUTHORIZED,
     )
     .await;
-    for (worker, grant) in workers.iter().zip(&grants) {
-        user_call(
-            &api,
-            &owner,
-            "DELETE",
-            &format!("{}/grants/{}", base(), grant["grant_id"].as_str().unwrap()),
-            None,
-            StatusCode::OK,
-        )
-        .await;
+    for worker in &workers {
+        revoke_drive_worker(&api, worker);
         signed(
             &api,
             &identity,

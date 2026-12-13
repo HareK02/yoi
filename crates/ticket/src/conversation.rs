@@ -6,6 +6,9 @@
 use super::*;
 
 #[cfg(test)]
+#[path = "conversation_retirement_tests.rs"]
+mod retirement_tests;
+#[cfg(test)]
 #[path = "conversation_tests.rs"]
 mod tests;
 

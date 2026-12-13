@@ -80,6 +80,25 @@ pub trait Scheme: Clone + Send + Sync + 'static {
     /// to the higher-level client construction layer, not the scheme.
     fn default_capability(&self) -> ModelCapability;
 
+    /// Output budget known locally, including any scheme-owned default.
+    /// A zero value means no local output bound is known; providers may still
+    /// apply their own defaults or reject an oversized generation later.
+    fn output_token_reserve(&self, request: &Request) -> u64 {
+        u64::from(request.config.max_tokens.unwrap_or_default())
+    }
+
+    /// Whether unsigned reasoning text survives this scheme's request projection.
+    ///
+    /// Some schemes preserve the text but drop summaries; others require native
+    /// signed thinking blocks. Unknown schemes must not claim portability.
+    fn preserves_unsigned_reasoning(
+        &self,
+        _has_summary: bool,
+        _capability: &ModelCapability,
+    ) -> bool {
+        false
+    }
+
     /// Strongest safe completion boundary for streamed tool calls.
     fn tool_call_completion_support(&self) -> ToolCallCompletionSupport {
         ToolCallCompletionSupport::ResponseComplete

@@ -720,6 +720,7 @@ enum PendingRun {
         invoke_kind: protocol::InvokeKind,
     },
     Resume,
+    ResumeForNotification,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1283,6 +1284,12 @@ impl WorkerController {
         if let Some(fs_for_view) = fs_for_view.as_ref() {
             shared_state.set_fs_view(crate::fs_view::WorkerFsView::new(fs_for_view.clone()));
         }
+        let configuration_state = shared_state.clone();
+        let configuration_events = working_event_tx.clone();
+        worker.set_configuration_publisher(move |greeting| {
+            configuration_state.update_greeting(greeting.clone());
+            let _ = configuration_events.send(Event::Greeting { greeting });
+        });
         let artifact_store: Arc<dyn Store> = Arc::new(worker.store().clone());
         let session_id = worker.session_id();
         let pending_activations = worker.pending_activation_state();
@@ -1355,10 +1362,12 @@ impl WorkerController {
             observed_sessions,
             &handle.in_flight,
         ));
+        let configuration = worker.config_handle();
         Ok(InitializedWorkerController {
             worker,
             handle,
-            method_rx: ControllerReceiver::new(method_rx, shared_state.clone(), working_event_tx),
+            method_rx: ControllerReceiver::new(method_rx, shared_state.clone(), working_event_tx)
+                .with_configuration(move |method| configuration.handle(method)),
             #[cfg(test)]
             drop_next_submission_reply,
             shared_state,
@@ -1948,6 +1957,13 @@ where
                 && model_supports_image_attachments(&spawner_manifest.model),
         },
     );
+    if feature_config.filesystem.enabled && feature_config.filesystem_write.enabled {
+        feature_registry.add_module(
+            crate::feature::builtin::attachment_import::AttachmentImportFeature {
+                router: workdir_sessions.clone(),
+            },
+        );
+    }
     let feature_prompt_contribution =
         crate::feature::builtin::subjektiv_composition::compose(worker, &mut feature_registry)?;
     if sub_worker_enabled && !runtime_worker_enabled {
@@ -2639,7 +2655,9 @@ async fn controller_loop<C, St>(
             worker.clear_in_flight_events();
             let finished_submission_request_id = match &run {
                 PendingRun::Submit(submission) => Some(submission.submission_request_id.clone()),
-                PendingRun::RunForNotification { .. } | PendingRun::Resume => None,
+                PendingRun::RunForNotification { .. }
+                | PendingRun::Resume
+                | PendingRun::ResumeForNotification => None,
             };
             let user_input_submit = matches!(&run, PendingRun::Submit(_));
             if !user_input_submit {
@@ -2690,6 +2708,24 @@ async fn controller_loop<C, St>(
                     drive_turn(
                         observe_controller_turn(
                             worker.run_for_notification(invoke_kind),
+                            observer.as_ref(),
+                            None,
+                        ),
+                        &mut method_rx,
+                        &working_event_tx,
+                        &cancel_tx,
+                        &pause_tx,
+                        &shared_state,
+                        None,
+                        &notify_buffer,
+                        &pending_submissions,
+                    )
+                    .await
+                }
+                PendingRun::ResumeForNotification => {
+                    drive_turn(
+                        observe_controller_turn(
+                            worker.resume_for_notification(),
                             observer.as_ref(),
                             None,
                         ),
@@ -3054,7 +3090,7 @@ async fn controller_loop<C, St>(
                 ) && shared_state.catalog_status() == WorkerStatus::Paused
                     && prompt_projection_retry.is_none()
                 {
-                    pending = Some(PendingRun::Resume);
+                    pending = Some(PendingRun::ResumeForNotification);
                 }
             }
 
@@ -3077,7 +3113,7 @@ async fn controller_loop<C, St>(
                 ) && shared_state.catalog_status() == WorkerStatus::Paused
                     && prompt_projection_retry.is_none()
                 {
-                    pending = Some(PendingRun::Resume);
+                    pending = Some(PendingRun::ResumeForNotification);
                 }
             }
 
@@ -3429,6 +3465,7 @@ async fn controller_loop<C, St>(
 
             // ListCompletions is handled by the Host protocol adapter (direct
             // response). If it reaches the controller, ignore it.
+            Method::ConfigList { .. } | Method::ConfigGet { .. } | Method::ConfigSet { .. } => {}
             Method::ListCompletions { .. } => {}
 
             Method::WorkerEvent(event) => {
@@ -3950,6 +3987,7 @@ where
                             pending: pending_submissions.snapshot(),
                         });
                     }
+                    Some(Method::ConfigList { .. } | Method::ConfigGet { .. } | Method::ConfigSet { .. }) => {}
                     Some(Method::ListCompletions { .. }) => {}
                     Some(Method::ListWorkers | Method::RestoreWorker { .. } | Method::RegisterPeer { .. }) => {
                         let _ = working_event_tx.send(Event::Error {
@@ -4046,7 +4084,7 @@ where
     let manifest = worker.manifest();
     // `build_client` already succeeded with this manifest, so catalog resolution
     // must also succeed. Fall back to "unknown" on failure as a precaution.
-    let resolved = manifest::model_catalog::resolve_model_manifest(&manifest.model).ok();
+    let resolved = crate::model_client::resolve_execution_model(&manifest.model).ok();
     let context_window = resolved
         .as_ref()
         .map(|cfg| cfg.context_window)

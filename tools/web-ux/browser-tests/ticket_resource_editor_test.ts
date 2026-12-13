@@ -27,7 +27,10 @@ Deno.test("Resource editor keeps fields, errors and actions within one row acros
   let browser: Awaited<ReturnType<typeof chromium.launch>> | null = null;
   try {
     browser = await chromium.launch({ headless: true, executablePath: Deno.env.get("WEB_UX_CHROMIUM_EXECUTABLE") });
-    for (const theme of ["light", "dark"] as const) for (const width of [1440, 768, 390]) {
+    const conditions = Deno.args.includes("representative")
+      ? [["light", 1440], ["dark", 390]] as const
+      : (["light", "dark"] as const).flatMap(theme => [1440, 768, 390].map(width => [theme, width] as const));
+    for (const [theme, width] of conditions) {
       await fetch(`${base}/fixture-control`, { method: "POST", body: JSON.stringify({ reset: true }) });
       await fetch(`${base}/api/w/tickets/tickets/T-2`, { method: "PATCH", body: JSON.stringify({ target: { action: "set", targets } }) });
       const context = await browser.newContext({ viewport: { width, height: 900 }, colorScheme: theme, hasTouch: width === 390, reducedMotion: "reduce" });
@@ -51,21 +54,30 @@ Deno.test("Resource editor keeps fields, errors and actions within one row acros
       const capture = async (state: string) => {
         await resources.scrollIntoViewIfNeeded();
         const image = `${theme}-${width}-${state}.png`;
+        const pageImage = image.replace(".png", "-page.png");
+        const pageBytes = await page.screenshot({ path: output + pageImage, fullPage: true });
+        const pageSha256 = [...new Uint8Array(await crypto.subtle.digest("SHA-256", new Uint8Array(pageBytes)))].map(v => v.toString(16).padStart(2, "0")).join("");
         const bytes = await resources.screenshot({ path: output + image });
         const sha256 = [...new Uint8Array(await crypto.subtle.digest("SHA-256", new Uint8Array(bytes)))].map(v => v.toString(16).padStart(2, "0")).join("");
         const computed = await resources.evaluate(el => [...el.querySelectorAll("form, input, select, button, [role=alert]")].map(node => {
           const css = el.ownerDocument.defaultView!.getComputedStyle(node), box = node.getBoundingClientRect();
-          return { tag: node.tagName, text: node.textContent?.slice(0, 100), borderRadius: css.borderRadius, border: css.border, background: css.backgroundColor, color: css.color, padding: css.padding, width: box.width, height: box.height, x: box.x, y: box.y };
+          return { tag: node.tagName, name: node.getAttribute("aria-label"), text: node.textContent?.slice(0, 100), borderRadius: css.borderRadius, border: css.border, background: css.backgroundColor, color: css.color, padding: css.padding, width: box.width, height: box.height, x: box.x, y: box.y };
         }));
         const overflow = await page.evaluate("document.documentElement.scrollWidth > innerWidth");
-        captures.push({ image, sha256, theme, width, state, route: page.url(), documentStatus: response?.status(), overflow, computed, ...structuredClone(errors), snapshot: await resources.ariaSnapshot() });
+        captures.push({ image, sha256, pageImage, pageSha256, theme, width, state, route: page.url(), documentStatus: response?.status(), overflow, computed, ...structuredClone(errors), snapshot: await resources.ariaSnapshot() });
         assertEquals(overflow, false);
       };
       const open = async (key: string) => {
-        const trigger = row(key).locator("summary");
-        if (width === 390) await trigger.tap();
-        else { await trigger.focus(); await trigger.press("Enter"); }
-        await row(key).getByRole("button", { name: "Edit resource", exact: true }).click();
+        if (before) {
+          const trigger = row(key).locator("summary");
+          if (width === 390) await trigger.tap();
+          else { await trigger.focus(); await trigger.press("Enter"); }
+          await row(key).getByRole("button", { name: "Edit resource", exact: true }).click();
+        } else {
+          const trigger = row(key).getByRole("button", { name: `Edit resource ${key}`, exact: true });
+          if (width === 390) await trigger.tap();
+          else { await trigger.focus(); await trigger.press("Enter"); }
+        }
       };
       await capture("reading");
       await open(longKey);
@@ -76,11 +88,25 @@ Deno.test("Resource editor keeps fields, errors and actions within one row acros
       if (!before) {
         assertEquals(await form.getByRole("heading", { name: `Edit resource: ${longKey}` }).count(), 1);
         assertEquals(await form.evaluate(el => el.ownerDocument.defaultView!.getComputedStyle(el).borderRadius), "8px");
-        await form.getByRole("combobox", { name: "Access", exact: true }).focus();
+        const save = form.getByRole("button", { name: "Save resource", exact: true });
+        const cancel = form.getByRole("button", { name: "Cancel", exact: true });
+        const repository = form.getByRole("combobox", { name: "Repository", exact: true });
+        assertEquals((await save.boundingBox())!.y + (await save.boundingBox())!.height <= (await repository.boundingBox())!.y, true);
+        await save.focus();
+        await resources.getByRole("tooltip", { name: "Save resource", exact: true }).waitFor();
+        await page.keyboard.press("Escape");
+        assertEquals(await save.evaluate(el => el === el.ownerDocument.activeElement), true);
         await page.keyboard.press("Tab");
-        assertEquals(await form.getByRole("button", { name: "Save resource", exact: true }).evaluate(el => el === el.ownerDocument.activeElement), true);
+        assertEquals(await cancel.evaluate(el => el === el.ownerDocument.activeElement), true);
         await page.keyboard.press("Tab");
-        assertEquals(await form.getByRole("button", { name: "Cancel", exact: true }).evaluate(el => el === el.ownerDocument.activeElement), true);
+        assertEquals(await repository.evaluate(el => el === el.ownerDocument.activeElement), true);
+        for (const control of await resources.locator("button, input, select").all()) {
+          assertEquals(await control.evaluate(el => el.ownerDocument.defaultView!.getComputedStyle(el).borderRadius), "8px");
+          if (await control.evaluate(el => el.tagName === "BUTTON")) {
+            assertEquals(await control.textContent(), "");
+            assertEquals((await control.boundingBox())!.width >= 44 && (await control.boundingBox())!.height >= 44, true);
+          }
+        }
       }
       await form.getByRole("button", { name: "Cancel", exact: true }).click();
       assertEquals(await row(longKey).getByText(targets[1].ref_selector!, { exact: true }).count(), 1);
@@ -101,6 +127,7 @@ Deno.test("Resource editor keeps fields, errors and actions within one row acros
       await form.getByRole("button", { name: "Save resource", exact: true }).click();
       await form.getByRole("button", { name: "Saving…", exact: true }).waitFor();
       assertEquals(await form.getByRole("button", { name: "Cancel", exact: true }).isDisabled(), true);
+      if (!before) assertEquals(await form.getByRole("status").textContent(), "Saving…");
       await capture("saving");
       release();
       await resources.getByRole("alert").waitFor();
@@ -123,12 +150,20 @@ Deno.test("Resource editor keeps fields, errors and actions within one row acros
       assertEquals(await form.getByRole("button", { name: "Add resource", exact: true }).isDisabled(), true);
       await form.getByRole("combobox", { name: "Repository", exact: true }).selectOption("extra");
       await form.getByRole("textbox").fill("work/new");
+      if (!before) {
+        assertEquals(await resources.locator("li").first().getByRole("form").count(), 1);
+        const add = form.getByRole("button", { name: "Add resource", exact: true });
+        const repository = form.getByRole("combobox", { name: "Repository", exact: true });
+        assertEquals((await add.boundingBox())!.y + (await add.boundingBox())!.height <= (await repository.boundingBox())!.y, true);
+      }
       await capture("add");
       await form.getByRole("button", { name: "Add resource", exact: true }).click();
       await row("extra").waitFor();
       assertEquals((await stored()).targets, [...editedTargets, { repository_key: "extra", ref_selector: "work/new", access: "read_only" }]);
-      if (width === 390) await row("extra").locator("summary").tap(); else await row("extra").locator("summary").click();
-      await row("extra").getByRole("button", { name: "Remove resource", exact: true }).click();
+      if (before) {
+        if (width === 390) await row("extra").locator("summary").tap(); else await row("extra").locator("summary").click();
+      }
+      await row("extra").getByRole("button", { name: before ? "Remove resource" : "Remove resource extra", exact: true }).click();
       await row("extra").waitFor({ state: "detached" });
       assertEquals((await stored()).targets, editedTargets);
       await page.waitForLoadState("networkidle");
