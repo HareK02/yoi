@@ -116,5 +116,62 @@ mod tests {
             )
             .is_err()
         );
+        let original_response = receipt.response.clone();
+        drop(journal);
+
+        // Drive the production admission path from this independently frozen
+        // checkpoint, not a new-format round trip. Replay must precede current
+        // CAS/owner lookup, return the original response and never append.
+        use crate::configuration::ConfigHandle;
+        use crate::segment_log_sink::SegmentLogSink;
+        use crate::worker::{LogWriterHandle, SegmentState};
+        use protocol::{ConfigErrorCode, ConfigResponse, Event, Method};
+        use session_store::{SegmentId, SessionId, Store};
+        let root = tempfile::tempdir().unwrap();
+        let store = session_store::FsStore::new(root.path()).unwrap();
+        let handle = ConfigHandle {
+            shared: restored.clone(),
+            writer: LogWriterHandle {
+                store: store.clone(),
+                state: SegmentState::new(SessionId::now_v7(), SegmentId::now_v7(), 0),
+                sink: SegmentLogSink::new(),
+                in_flight: None,
+            },
+        };
+        let request = Method::ConfigSet {
+            request_id: "write".into(),
+            key: "core.model".into(),
+            value: json!("catalog/new"),
+            expected_state_sequence: 7,
+        };
+        assert!(
+            matches!(handle.handle(&request), Some(Event::ConfigResult {request_id, result}) if request_id == "write" && result == original_response)
+        );
+        for (key, value, expected_state_sequence) in [
+            ("core.model", json!("catalog/new"), 9),
+            ("core.model", json!("catalog/other"), 7),
+            ("feature.other.value", json!("catalog/new"), 7),
+        ] {
+            assert!(matches!(
+                handle.handle(&Method::ConfigSet {
+                    request_id: "write".into(),
+                    key: key.into(),
+                    value,
+                    expected_state_sequence,
+                }),
+                Some(Event::ConfigResult {
+                    result: ConfigResponse::Rejected {
+                        code: ConfigErrorCode::RequestConflict,
+                        ..
+                    },
+                    ..
+                })
+            ));
+        }
+        assert_eq!(
+            serde_json::to_value(&*restored.journal.lock().unwrap()).unwrap(),
+            saved
+        );
+        assert!(store.list_sessions().unwrap().is_empty());
     }
 }
