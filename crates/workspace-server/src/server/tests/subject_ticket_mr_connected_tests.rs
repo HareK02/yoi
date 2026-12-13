@@ -13,6 +13,9 @@
 //! evidence with authority refusals.
 //! Approval wakes production publication against the Coder's isolated temp clone.
 //! No Subject completion call or model-side target push drives the positive path.
+#[path = "../../../../../tests/support/notice_checkpoint.rs"]
+mod notice_checkpoint;
+
 use super::*;
 use std::time::Duration;
 
@@ -2072,6 +2075,23 @@ async fn full_mr_run(
                             if notifications(&snapshot.snapshot).iter().any(|n| n.contains(&notice)) { break; }
                         }
                     }).await;
+                    if delivered.is_err() {
+                        use notice_checkpoint::{ReadSnapshot, Role, project_checkpoint, project_worker};
+                        let checkpoints = [(Role::Subject, &owner_worker), (Role::MrWorker, &coder)].map(|(role, target)| {
+                            let retained = h.factory.retained_session_snapshot(
+                                &worker_runtime::identity::WorkerRef::try_from(target).unwrap(),
+                            );
+                            match retained {
+                                Ok(retained) => project_worker(&notice, role, &target.worker_id, ReadSnapshot::Available {
+                                    session_id: &retained.identity.session_id,
+                                    segment_id: &retained.identity.segment_id,
+                                    snapshot: &retained.snapshot,
+                                }),
+                                Err(_) => project_worker(&notice, role, &target.worker_id, ReadSnapshot::Failed),
+                            }
+                        });
+                        eprintln!("{}{}", notice_checkpoint::PREFIX, serde_json::to_string(&project_checkpoint(&notice, checkpoints)).unwrap());
+                    }
                     assert!(delivered.is_ok(), "publication problem notification missing: {:?}", h.api.store.notification_diagnostics(TEST_WORKSPACE_ID, &server_api::NotificationDiagnosticsQuery { source_event_id: Some(notice.clone()), ..Default::default() }).unwrap());
                     let path = format!("/api/w/{TEST_WORKSPACE_ID}/merge-requests/{mr_id}/complete");
                     let completion = json!({"operation_id":"manual-completion", "expected_owner_operation_id":value["mr"]["worker_assignment"]["operation_id"], "approval_event_id":event(&value["mr"],"review")["event_id"], "expected_source_ref":source});
