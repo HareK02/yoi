@@ -348,7 +348,7 @@ async fn config_set_uses_current_browser_worker_control_authorization_before_adm
         request_id: "same-config-request".into(),
         key: "core.model".into(),
         value: serde_json::json!("catalog/model"),
-        expected_revision: 42,
+        expected_state_sequence: 42,
     };
     sender.send(&context, method.clone()).await.unwrap();
     assert_eq!(

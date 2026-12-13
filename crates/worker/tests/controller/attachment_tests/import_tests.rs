@@ -230,7 +230,7 @@ async fn model_pending_cancel_and_restore_preserve_attachment_import_composition
             request_id: "combined-select".into(),
             key: descriptor.key.clone(),
             value: alternative.value.clone(),
-            expected_revision: state.revision,
+            expected_state_sequence: state.state_sequence,
         },
     )
     .await
@@ -245,7 +245,7 @@ async fn model_pending_cancel_and_restore_preserve_attachment_import_composition
             request_id: "combined-cancel".into(),
             key: descriptor.key.clone(),
             value: state.effective.clone(),
-            expected_revision: pending.revision,
+            expected_state_sequence: pending.state_sequence,
         },
     )
     .await

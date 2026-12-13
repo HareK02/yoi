@@ -6878,7 +6878,7 @@ mod ws_tests {
                 request_id: "settings-write".into(),
                 key: "core.model".into(),
                 value: serde_json::json!("catalog/new"),
-                expected_revision: 19,
+                expected_state_sequence: 19,
             },
         ];
         for method in &methods {
@@ -6928,7 +6928,7 @@ mod ws_tests {
             result: protocol::ConfigResponse::Value {
                 state: protocol::ConfigState {
                     key: "core.model".into(),
-                    revision: 20,
+                    state_sequence: 20,
                     effective: serde_json::json!("catalog/old"),
                     pending: Some(serde_json::json!("catalog/new")),
                     failure: None,

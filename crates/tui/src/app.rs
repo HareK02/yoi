@@ -7111,7 +7111,7 @@ mod model_config_ui_tests {
         assert!(app.submit_input().is_none());
         let Method::ConfigSet {
             request_id,
-            expected_revision,
+            expected_state_sequence,
             value,
             ..
         } = app
@@ -7120,7 +7120,7 @@ mod model_config_ui_tests {
                 result: ConfigResponse::Value {
                     state: ConfigState {
                         key,
-                        revision: 11,
+                        state_sequence: 11,
                         effective: json!("catalog/old"),
                         pending: None,
                         failure: None,
@@ -7131,7 +7131,7 @@ mod model_config_ui_tests {
         else {
             panic!("model uses common set");
         };
-        assert_eq!(expected_revision, 11);
+        assert_eq!(expected_state_sequence, 11);
         assert_eq!(value, "catalog/new");
         assert!(app.submit_input().is_none());
         let Some(Method::ConfigGet { request_id, .. }) =
@@ -7140,7 +7140,7 @@ mod model_config_ui_tests {
                 result: ConfigResponse::Value {
                     state: ConfigState {
                         key: "core.model".into(),
-                        revision: 12,
+                        state_sequence: 12,
                         effective: json!("catalog/old"),
                         pending: Some(json!("catalog/new")),
                         failure: None,
@@ -7156,7 +7156,7 @@ mod model_config_ui_tests {
             result: ConfigResponse::Value {
                 state: ConfigState {
                     key: "core.model".into(),
-                    revision: 12,
+                    state_sequence: 12,
                     effective: json!("catalog/old"),
                     pending: Some(json!("catalog/new")),
                     failure: None,
