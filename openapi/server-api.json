@@ -12469,6 +12469,7 @@
               "stop_terminated_cleanup_failed",
               "create_request_conflict",
               "spawn_workdir_missing",
+              "removal_self_forbidden",
               "removal_held",
               "removal_ticket_claim_pending",
               "removal_blocked",
@@ -13599,6 +13600,7 @@
           "stop_terminated_cleanup_failed",
           "create_request_conflict",
           "spawn_workdir_missing",
+          "removal_self_forbidden",
           "removal_held",
           "removal_ticket_claim_pending",
           "removal_blocked",
@@ -23027,6 +23029,7 @@
               "stop_terminated_cleanup_failed",
               "create_request_conflict",
               "spawn_workdir_missing",
+              "removal_self_forbidden",
               "removal_held",
               "removal_ticket_claim_pending",
               "removal_blocked",
@@ -27388,7 +27391,7 @@
   "info": {
     "title": "Yoi Server API",
     "version": "0.1.0",
-    "x-yoi-source-digest": "sha256:acaf9c5685d763aacdd97e0535af59622d0f30f0c72d3188275480308e9691bd"
+    "x-yoi-source-digest": "sha256:4fe65631caff0bb8d658f3487e97557f6cdd55f2c0099dc0988d8534cd4b1ba1"
   },
   "openapi": "3.1.0",
   "paths": {
