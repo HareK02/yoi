@@ -3,7 +3,7 @@ description = "Shared base configuration for Yoi Worker profiles.";
 scope = "workspace_write";
 
 model = {
-    ref = "codex-oauth/gpt-6.1-sol";
+    ref = "codex-oauth/gpt-6.3-astra";
 };
 
 session = {

@@ -681,7 +681,7 @@ context_window = 32000
     }
 
     #[test]
-    fn builtin_codex_catalog_replaces_gpt_6_sol_with_6_1_and_keeps_astra_and_luna() {
+    fn builtin_codex_catalog_preserves_explicit_models_and_caps_latest_astra() {
         let models = load_builtin_models().unwrap();
         let providers = load_builtin_providers().unwrap();
         assert!(
@@ -690,7 +690,7 @@ context_window = 32000
                 .any(|model| model.provider == "codex-oauth" && model.id == "gpt-6-sol")
         );
 
-        for model_id in ["gpt-6.1-sol", "gpt-6-astra", "gpt-6-luna"] {
+        for model_id in ["gpt-6.3-astra", "gpt-6.1-sol", "gpt-6-astra", "gpt-6-luna"] {
             let model = models
                 .iter()
                 .find(|model| model.provider == "codex-oauth" && model.id == model_id)

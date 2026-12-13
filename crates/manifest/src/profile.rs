@@ -1352,6 +1352,89 @@ mod tests {
     }
 
     #[test]
+    fn builtin_default_and_primary_roles_resolve_latest_codex_without_changing_auxiliary_models() {
+        let tmp = TempDir::new().unwrap();
+        let registry = ProfileDiscovery::with_sources(None, None)
+            .discover()
+            .unwrap();
+        let resolver = ProfileResolver::new().with_workspace_base(tmp.path());
+        let providers = crate::model_catalog::load_builtin_providers().unwrap();
+        let models = crate::model_catalog::load_builtin_models().unwrap();
+        for selector in std::iter::once(ProfileSelector::Default).chain(
+            [
+                "coder",
+                "reviewer",
+                "standalone",
+                "async-chat",
+                "companion",
+                "ticket-worker",
+            ]
+            .map(|name| ProfileSelector::source_named(ProfileRegistrySource::Builtin, name)),
+        ) {
+            let resolved = resolver
+                .resolve_from_registry(
+                    &selector,
+                    &registry,
+                    ProfileResolveOptions::with_worker_name("new-worker"),
+                )
+                .unwrap();
+            let config = crate::model_catalog::resolve_with_catalogs(
+                &resolved.manifest.model,
+                &providers,
+                &models,
+            )
+            .unwrap();
+            assert_eq!(config.model_id, "gpt-6.3-astra", "{selector:?}");
+            assert_eq!(config.auth, AuthRef::CodexOAuth);
+            assert_eq!(config.scheme, SchemeKind::OpenaiResponses);
+            assert_eq!(config.context_window, 272_000);
+            assert_eq!(
+                resolved.manifest.engine.reasoning,
+                Some(ReasoningControl::Effort(ReasoningEffort::High))
+            );
+            let compaction = resolved.manifest.compaction.unwrap();
+            assert_eq!(
+                compaction.model.unwrap().ref_.as_deref(),
+                Some("codex-oauth/gpt-6-luna")
+            );
+            assert!(compaction.request_threshold.unwrap() < config.context_window);
+        }
+    }
+
+    #[test]
+    fn saved_profile_and_manifest_model_selections_do_not_follow_builtin_default() {
+        let tmp = TempDir::new().unwrap();
+        let path = write_profile(
+            tmp.path(),
+            "saved.toml",
+            "[model]\nref = \"codex-oauth/gpt-6.1-sol\"\n",
+        );
+        let before = std::fs::read(&path).unwrap();
+        let resolved = ProfileResolver::new()
+            .with_workspace_base(tmp.path())
+            .resolve(
+                &ProfileSelector::path(&path),
+                ProfileResolveOptions::with_worker_name("saved-worker"),
+            )
+            .unwrap();
+        let bytes = serde_json::to_vec(&resolved.manifest).unwrap();
+        let restored: WorkerManifest = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(
+            restored.model.ref_.as_deref(),
+            Some("codex-oauth/gpt-6.1-sol")
+        );
+        let config = crate::model_catalog::resolve_with_catalogs(
+            &restored.model,
+            &crate::model_catalog::load_builtin_providers().unwrap(),
+            &crate::model_catalog::load_builtin_models().unwrap(),
+        )
+        .unwrap();
+        assert_eq!(config.model_id, "gpt-6.1-sol");
+        assert_eq!(config.auth, AuthRef::CodexOAuth);
+        assert_eq!(std::fs::read(&path).unwrap(), before);
+    }
+
+    #[test]
     fn builtin_drive_activation_is_workspace_role_specific_and_excludes_jobs() {
         // Production DCDL imports are the policy boundary: changing the shared
         // base must not accidentally activate Drive in a read-only Job/Reviewer.
