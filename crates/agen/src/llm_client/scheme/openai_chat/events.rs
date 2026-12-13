@@ -62,11 +62,17 @@ pub(crate) struct ChunkUsage {
 }
 
 impl OpenAIScheme {
-    /// Parse SSE data and convert it to Event.
-    ///
-    /// The OpenAI API does not explicitly send BlockStart events.
-    /// The Timeline layer handles implicit BlockStart.
+    /// Decode an isolated chunk. Streaming callers must use `Scheme::parse_sse`
+    /// so response-local call indices survive across chunks.
     pub fn parse_event(&self, data: &str) -> Result<Option<Vec<Event>>, ClientError> {
+        self.parse_event_with_state(data, &mut Default::default())
+    }
+
+    pub(super) fn parse_event_with_state(
+        &self,
+        data: &str,
+        state: &mut super::scheme_impl::OpenAIStreamState,
+    ) -> Result<Option<Vec<Event>>, ClientError> {
         if data == "[DONE]" {
             return Ok(None);
         }
@@ -93,6 +99,9 @@ impl OpenAIScheme {
         }
 
         for choice in chunk.choices {
+            if state.finished_choices.contains(&choice.index) {
+                continue;
+            }
             if self.reasoning_content {
                 if let Some(text) = choice
                     .delta
@@ -117,6 +126,11 @@ impl OpenAIScheme {
                 for tool_call in tool_calls {
                     // Start of tool call (has ID)
                     if let Some(id) = tool_call.id {
+                        state
+                            .tools
+                            .entry(choice.index)
+                            .or_default()
+                            .insert(tool_call.index);
                         let name = tool_call
                             .function
                             .as_ref()
@@ -148,10 +162,14 @@ impl OpenAIScheme {
                 let is_tool_finish =
                     finish_reason == "tool_calls" || finish_reason == "function_call";
 
+                state.finished_choices.insert(choice.index);
+                let tools = state.tools.remove(&choice.index).unwrap_or_default();
                 if is_tool_finish {
-                    // Tool call ended.
-                    // Note: OpenAI does not specify which tool ended, so the
-                    // Timeline layer must handle this appropriately.
+                    // Chat confirms all calls together at the choice's tool finish,
+                    // not when an argument happens to parse or the transport ends.
+                    // Capability remains ResponseComplete: Engine still runs the
+                    // whole-response policy gate before dispatching these calls.
+                    events.extend(tools.into_iter().map(Event::tool_use_stop));
                 } else {
                     // Text ended.
                     events.push(Event::text_block_stop(choice.index, stop_reason));
@@ -193,6 +211,7 @@ mod tests {
                 .unwrap()
                 .is_empty()
         );
+        let mut state = Default::default();
         scheme.parse_sse("", data, &mut state).unwrap();
         assert!(
             matches!(&scheme.parse_sse("", "[DONE]", &mut state).unwrap()[0], Event::BlockStop(s) if s.block_type == BlockType::Thinking)
