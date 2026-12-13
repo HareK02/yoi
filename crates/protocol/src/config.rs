@@ -67,7 +67,11 @@ pub enum ConfigApplyAt {
 #[cfg_attr(feature = "json-schema", derive(schemars::JsonSchema))]
 pub struct ConfigState {
     pub key: String,
-    pub revision: u64,
+    // Per-key ordering of accepted selections and successful applications, owned
+    // by the Session checkpoint. Not a model-use count or an authority token.
+    // Failures retain the selection's sequence; equal sequences can differ in
+    // failure detail. Clients reconcile receipts with Get, never as fresh state.
+    pub state_sequence: u64,
     #[cfg_attr(feature = "typescript", ts(type = "unknown"))]
     pub effective: serde_json::Value,
     #[cfg_attr(feature = "typescript", ts(type = "unknown | null"))]
@@ -91,7 +95,7 @@ mod tests {
             ),
             (
                 "config_set",
-                json!({"request_id":"write","key":"feature.fixture","value":{"enabled":true,"count":2,"items":[null,"value"]},"expected_revision":7}),
+                json!({"request_id":"write","key":"feature.fixture","value":{"enabled":true,"count":2,"items":[null,"value"]},"expected_state_sequence":7}),
             ),
         ] {
             let wire = json!({"method":method,"params":params});
@@ -100,8 +104,8 @@ mod tests {
         }
         for params in [
             json!({"request_id":"write","key":"core.model","value":"catalog/model"}),
-            json!({"request_id":"write","key":"core.model","value":"catalog/model","expected_revision":-1}),
-            json!({"request_id":"write","key":"core.model","value":"catalog/model","expected_revision":0,"source":{"kind":"account","account_id":"forged"}}),
+            json!({"request_id":"write","key":"core.model","value":"catalog/model","expected_state_sequence":-1}),
+            json!({"request_id":"write","key":"core.model","value":"catalog/model","expected_state_sequence":0,"source":{"kind":"account","account_id":"forged"}}),
         ] {
             assert!(
                 serde_json::from_value::<Method>(json!({"method":"config_set","params":params}))
@@ -114,8 +118,8 @@ mod tests {
     fn settings_responses_preserve_correlation_metadata_and_public_state() {
         for result in [
             json!({"kind":"listed","settings":[{"key":"feature.fixture","owner":"feature","value_schema":{"type":"object"},"writable":true,"apply_at":"immediate","choices":[{"label":"Example","value":{"count":2}}]}]}),
-            json!({"kind":"value","state":{"key":"core.model","revision":3,"effective":"catalog/old","pending":"catalog/new","failure":"preparation failed"}}),
-            json!({"kind":"value","state":{"key":"core.model","revision":4,"effective":"catalog/new","pending":null,"failure":null}}),
+            json!({"kind":"value","state":{"key":"core.model","state_sequence":3,"effective":"catalog/old","pending":"catalog/new","failure":"preparation failed"}}),
+            json!({"kind":"value","state":{"key":"core.model","state_sequence":4,"effective":"catalog/new","pending":null,"failure":null}}),
         ] {
             let wire = json!({"event":"config_result","data":{"request_id":"opaque-request","result":result}});
             let decoded: Event = serde_json::from_value(wire.clone()).unwrap();
@@ -139,7 +143,7 @@ mod tests {
     #[test]
     fn unsolicited_state_and_notification_resume_round_trip() {
         let wire = json!({"event":"config_result","data":{"request_id":"","result":{
-            "kind":"value","state":{"key":"core.model","revision":4,"effective":"catalog/old","pending":"catalog/new","failure":"preparation failed"}
+            "kind":"value","state":{"key":"core.model","state_sequence":4,"effective":"catalog/old","pending":"catalog/new","failure":"preparation failed"}
         }}});
         let decoded: Event = serde_json::from_value(wire.clone()).unwrap();
         assert_eq!(serde_json::to_value(decoded).unwrap(), wire);

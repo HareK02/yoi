@@ -2386,7 +2386,7 @@ mod tests {
         };
         let state = ConfigState {
             key: "core.model".into(),
-            revision: 5,
+            state_sequence: 5,
             effective: serde_json::json!("catalog/old"),
             pending: None,
             failure: None,
@@ -2413,7 +2413,7 @@ mod tests {
             .await
             .unwrap();
         let Method::ConfigGet { request_id, .. } = next_method(&mut peer).await else {
-            panic!("selection reads revision");
+            panic!("selection reads state sequence");
         };
         handle_console_event(
             &mut app,
@@ -2430,14 +2430,14 @@ mod tests {
         let Method::ConfigSet {
             request_id,
             value,
-            expected_revision,
+            expected_state_sequence,
             ..
         } = next_method(&mut peer).await
         else {
             panic!("selection uses shared set");
         };
         assert_eq!(value, "catalog/custom");
-        assert_eq!(expected_revision, 5);
+        assert_eq!(expected_state_sequence, 5);
         let resume = Method::Resume {
             command: protocol::WorkerCommandEnvelope::new(123),
         };
@@ -2445,7 +2445,7 @@ mod tests {
             .await
             .unwrap();
         let mut accepted = state;
-        accepted.revision = 6;
+        accepted.state_sequence = 6;
         accepted.pending = Some(serde_json::json!("catalog/custom"));
         handle_console_event(
             &mut app,

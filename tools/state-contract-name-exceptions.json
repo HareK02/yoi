@@ -594,5 +594,31 @@
         "count": 1
       }
     ]
+  },
+  {
+    "path": "crates/worker/src/configuration.rs",
+    "kind": "saved_data",
+    "reason": "T-975 Ticket投稿:1で認められた3箇所のうちprivate Receiptのv1保存入力key属性1行。T-959公開済みworker.configuration.v1の同request exact replay/異入力拒否を保持する。live ConfigSet/schema/generatedは新しいexpected_state_sequenceのみを要求し旧wire aliasなし。StateV1固定旧checkpointと実admission経路のreplay、reopen後replayで検証する。",
+    "lines": [
+      {
+        "sha256": "c01d2954d66dc3772e7099f43ed53ebb4a5e4c687744358bf7a23f5fc4409475",
+        "count": 1
+      }
+    ]
+  },
+  {
+    "path": "crates/worker/src/configuration/storage.rs",
+    "kind": "saved_data",
+    "reason": "T-975 Ticket投稿:1の限定判断。公開済みv1 Session checkpoint内のstate/元receiptを復元するprivate StateV1の保存key属性1行と独立固定旧checkpoint fixture1行だけを保持する。effective/pending/failure/recovery/元receiptと再保存形式を維持し、通常API・変数・generatedを例外化しない。削除は既存Session restore/replayを破壊し、改定migrationでも旧入力key/fixtureは必要になるため、v1保存codecを独立させた。",
+    "lines": [
+      {
+        "sha256": "39d1e108e0ca0565e38b4a9fbb59ed320bd70cf84f33883c479751694b6934c5",
+        "count": 1
+      },
+      {
+        "sha256": "8d7361549f1e57a7de23157fecdbfd8b5d62c6828cce73c4f0d6fdf07f2c172f",
+        "count": 1
+      }
+    ]
   }
 ]

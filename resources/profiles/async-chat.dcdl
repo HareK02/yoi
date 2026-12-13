@@ -2,7 +2,7 @@
     slug = "async-chat";
     description = "Connected Subject conversation and Ticket conversation coordination through bounded background Workers; operations require current policy and domain authority.";
     # Omitted scope and delegation_scope resolve to no filesystem authority.
-    model = { ref = "codex-oauth/gpt-6.1-sol"; };
+    model = { ref = "codex-oauth/gpt-6.3-astra"; };
     engine = { instruction = "role.async_chat"; reasoning = "high"; };
     session = { record_event_trace = true; };
     # Share context management without inheriting base filesystem scope or Features.

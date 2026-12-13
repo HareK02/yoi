@@ -48,13 +48,19 @@ provider = "ollama-local"
 context_window = 256000
 
 # Codex OAuth (ChatGPT backend via Responses API)
-# Codex CLI's model catalog exposes these coding models with a 272k effective
-# context window on this route, even when public API docs advertise larger
-# model-family windows.
-# Codex currently caps the ChatGPT-backed route at 272k even though the public
-# GPT-6 family and GPT-5.6 Sol advertise a 1.05M context window. Keep both values
-# so resolution and compaction use the effective backend limit without losing
-# each underlying model capability.
+# Use route-specific context budgets rather than public API family windows.
+# Existing entries retain their configured budgets for explicit selections.
+# https://learn.chatgpt.com/docs/models (checked 2026-12-12) lists 272k as
+# Astra's default Codex context; larger contexts require an explicit opt-in.
+# Keep that conservative client cap, not the API's 1.05M, for normal Workers.
+# https://developers.openai.com/api/docs/models/gpt-6.3-astra
+[[model]]
+id = "gpt-6.3-astra"
+provider = "codex-oauth"
+context_window = 1050000
+max_context_window = 272000
+capability = { tool_calling = "parallel", structured_output = "json_schema", reasoning = "effort", vision = true, prompt_caching = { kind = "auto" } }
+
 [[model]]
 id = "gpt-6-astra"
 provider = "codex-oauth"

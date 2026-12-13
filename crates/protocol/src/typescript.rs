@@ -655,7 +655,7 @@ mod tests {
         for fragment in [
             "effective: unknown",
             "pending: unknown | null",
-            "revision: number",
+            "state_sequence: number",
         ] {
             assert!(state.contains(fragment), "{state}");
         }

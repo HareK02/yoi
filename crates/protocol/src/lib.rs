@@ -392,7 +392,10 @@ pub enum Method {
         key: String,
         #[cfg_attr(feature = "typescript", ts(type = "unknown"))]
         value: serde_json::Value,
-        expected_revision: u64,
+        // Compare the last observed per-key selection/application sequence under
+        // the same lock as admission. Exact replay includes this original input,
+        // but precedes CAS and returns the original receipt, not current state.
+        expected_state_sequence: u64,
     },
     /// Durably accept typed input for immediate activation or the session FIFO.
     /// Running or Paused Workers queue Submit for a later turn; use Notify for
