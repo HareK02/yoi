@@ -117,7 +117,7 @@ pub(super) fn scan_targets(
     limit: usize,
 ) -> Result<Vec<WorkerLifecycleScan>> {
     store.with_conn_mut(|conn| {
-        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let tx = crate::store::notification_scan::begin(conn)?;
         // A retained grant identifies the recipient relationship, not a readable
         // activity source. The catalog/projection owns source availability. Keep
         // cursors and captured notices while absent; a later observation resumes
@@ -203,7 +203,7 @@ pub(super) fn pending(
     limit: usize,
 ) -> Result<Vec<WorkerLifecycleNotification>> {
     store.with_conn_mut(|conn| {
-        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let tx = crate::store::notification_scan::begin(conn)?;
         let rows = tx.prepare("SELECT s.facts_json FROM notification_sources s JOIN notification_decisions d ON d.source_sequence=s.sequence WHERE s.workspace_id=?1 AND s.role='worker_lifecycle' AND d.disposition='deliver' AND NOT EXISTS(SELECT 1 FROM notification_acknowledgements a WHERE a.workspace_id=?1 AND a.delivery_id=d.delivery_id) ORDER BY d.last_offered,s.sequence LIMIT ?2")?
             .query_map(params![workspace,limit.clamp(1,100) as i64],|r|r.get::<_,String>(0))?.collect::<rusqlite::Result<Vec<_>>>()?;
         let tick: i64 = tx.query_row("SELECT COALESCE(MAX(last_offered),0)+1 FROM notification_decisions WHERE workspace_id=?1",[workspace],|r|r.get(0))?;

@@ -137,7 +137,7 @@ pub(in crate::store) fn pending(
     limit: usize,
 ) -> Result<Vec<JobNotificationSource>> {
     store.with_conn_mut(|conn| {
-        let tx=conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let tx=crate::store::notification_scan::begin(conn)?;
         let rows = tx.prepare("SELECT s.facts_json,s.sequence FROM notification_sources s LEFT JOIN notification_decisions d ON d.source_sequence=s.sequence LEFT JOIN notification_source_offers o ON o.source_sequence=s.sequence WHERE s.workspace_id=?1 AND s.role='backend_job' AND (d.source_sequence IS NULL OR d.disposition='deliver') AND NOT EXISTS(SELECT 1 FROM notification_acknowledgements a WHERE a.workspace_id=?1 AND a.delivery_id=s.input_event_id) ORDER BY COALESCE(o.last_offered,0),s.sequence LIMIT ?2")?
             .query_map(params![workspace,limit.clamp(1,100) as i64],|r|Ok((r.get::<_,String>(0)?,r.get::<_,i64>(1)?)))?
             .collect::<rusqlite::Result<Vec<_>>>()?;

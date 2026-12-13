@@ -891,7 +891,7 @@ pub(super) fn list_workers(
             "Notification limit must be 1..100".into(),
         ));
     }
-    store.with_conn_mut(|conn| {let tx=conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    store.with_conn_mut(|conn| {let tx=crate::store::notification_scan::begin(conn)?;
         let mut result=Vec::new();
         for (ticket_id,assignment_id,input_event_id,delivery_id) in pending_sources(&tx,workspace,"worker",limit)? {
             let (runtime,worker,merge_request_id):(String,String,Option<String>)=tx.query_row("SELECT json_extract(s.facts_json,'$.runtime_id'),json_extract(s.facts_json,'$.worker_id'),json_extract(s.facts_json,'$.merge_request_id') FROM notification_sources s JOIN notification_decisions d ON d.source_sequence=s.sequence WHERE d.workspace_id=?1 AND d.delivery_id=?2",params![workspace,delivery_id],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?)))?;

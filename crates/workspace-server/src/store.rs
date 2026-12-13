@@ -109,6 +109,8 @@ mod assignment_delivery;
 mod notification_diagnostics;
 #[path = "notification_routing.rs"]
 mod notification_routing;
+#[path = "notification_scan.rs"]
+mod notification_scan;
 #[path = "worker_lifecycle_notifications.rs"]
 mod worker_lifecycle_notifications;
 pub use notification_routing::{
@@ -10063,7 +10065,7 @@ impl ControlPlaneStore for SqliteWorkspaceStore {
             ));
         }
         self.with_conn_mut(|conn| {
-            let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            let tx = crate::store::notification_scan::begin(conn)?;
             let result = assignment_delivery::list_in_tx(&tx, workspace_id, limit, None)?;
             tx.commit()?;
             Ok(result)
@@ -10076,7 +10078,7 @@ impl ControlPlaneStore for SqliteWorkspaceStore {
         limit: usize,
     ) -> Result<Vec<TicketAssignmentDelivery>> {
         self.with_conn_mut(|conn| {
-            let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            let tx = crate::store::notification_scan::begin(conn)?;
             let result =
                 assignment_delivery::list_in_tx(&tx, workspace_id, limit, Some(subject_id))?;
             tx.commit()?;
@@ -16649,6 +16651,7 @@ mod tests {
     include!("backend_job_result_application_tests.rs");
     include!("job_notification_tests.rs");
     include!("worker_lifecycle_notification_tests.rs");
+    include!("notification_scan_regression_tests.rs");
     include!("implementation_result_tests.rs");
 
     #[test]
