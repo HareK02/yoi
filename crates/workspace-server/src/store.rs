@@ -2733,6 +2733,16 @@ pub trait ControlPlaneStore: Send + Sync + WorkspaceDeletionStore {
         allow_reassign: bool,
         source: &TicketOrchestratorAssignmentSourceContext,
     ) -> Result<TicketRoleAssignmentRecord>;
+    #[cfg(test)]
+    fn seed_legacy_subject_assignment(
+        &self,
+        record: &TicketRoleAssignmentRecord,
+        expected_assignment_id: Option<&str>,
+        event_id: &str,
+        operation_id: &str,
+        allow_reassign: bool,
+        source: &TicketOrchestratorAssignmentSourceContext,
+    ) -> Result<TicketRoleAssignmentRecord>;
     fn clear_current_ticket_orchestrator_assignment(
         &self,
         workspace_id: &str,
@@ -2745,6 +2755,7 @@ pub trait ControlPlaneStore: Send + Sync + WorkspaceDeletionStore {
         reason: Option<&str>,
         source: &TicketOrchestratorAssignmentSourceContext,
     ) -> Result<bool>;
+    #[cfg(test)]
     fn set_current_ticket_role_assignment(
         &self,
         record: &TicketRoleAssignmentRecord,
@@ -10411,6 +10422,7 @@ impl ControlPlaneStore for SqliteWorkspaceStore {
         })
     }
 
+    #[cfg(test)]
     fn set_current_ticket_role_assignment(
         &self,
         record: &TicketRoleAssignmentRecord,
@@ -10426,6 +10438,7 @@ impl ControlPlaneStore for SqliteWorkspaceStore {
             operation_id,
             allow_reassign,
             None,
+            false,
         )
     }
 
@@ -10445,8 +10458,31 @@ impl ControlPlaneStore for SqliteWorkspaceStore {
             operation_id,
             allow_reassign,
             Some(source),
+            true,
         )
     }
+
+    #[cfg(test)]
+    fn seed_legacy_subject_assignment(
+        &self,
+        record: &TicketRoleAssignmentRecord,
+        expected_assignment_id: Option<&str>,
+        event_id: &str,
+        operation_id: &str,
+        allow_reassign: bool,
+        source: &TicketOrchestratorAssignmentSourceContext,
+    ) -> Result<TicketRoleAssignmentRecord> {
+        SqliteWorkspaceStore::seed_legacy_subject_assignment(
+            self,
+            record,
+            expected_assignment_id,
+            event_id,
+            operation_id,
+            allow_reassign,
+            source,
+        )
+    }
+
     fn clear_current_ticket_orchestrator_assignment(
         &self,
         workspace_id: &str,
@@ -14305,6 +14341,27 @@ impl SqliteWorkspaceStore {
         })
     }
 
+    #[cfg(test)]
+    pub(crate) fn seed_legacy_subject_assignment(
+        &self,
+        record: &TicketRoleAssignmentRecord,
+        expected_assignment_id: Option<&str>,
+        event_id: &str,
+        operation_id: &str,
+        allow_reassign: bool,
+        source: &TicketOrchestratorAssignmentSourceContext,
+    ) -> Result<TicketRoleAssignmentRecord> {
+        self.set_ticket_role_assignment_with_source(
+            record,
+            expected_assignment_id,
+            event_id,
+            operation_id,
+            allow_reassign,
+            Some(source),
+            false,
+        )
+    }
+
     fn set_ticket_role_assignment_with_source(
         &self,
         record: &TicketRoleAssignmentRecord,
@@ -14313,6 +14370,7 @@ impl SqliteWorkspaceStore {
         operation_id: &str,
         allow_reassign: bool,
         source: Option<&TicketOrchestratorAssignmentSourceContext>,
+        replay_only: bool,
     ) -> Result<TicketRoleAssignmentRecord> {
         if source.is_some() && record.role != TicketAssignmentRole::Orchestrator {
             return Err(Error::TicketAssignmentConflict(
@@ -14405,9 +14463,17 @@ impl SqliteWorkspaceStore {
                 return Ok(persisted);
             }
 
-            // Delegation has no Runtime/resource occupancy. It can invalidate
-            // an in-flight startup fence; existing actual Worker/claim resource
-            // exclusion is checked independently at the next work admission.
+            // Source-aware callers are the public legacy Assign API. Keep its
+            // exact receipt above, but never manufacture new responsibility or
+            // infer a conversation recipient from an obsolete assignment intent.
+            if replay_only && record.role == TicketAssignmentRole::Orchestrator {
+                return Err(Error::TicketAssignmentConflict(
+                    "Ticket Assign is retired for new requests; use an ordinary comment with explicit typed mentions. Existing operation IDs are replay-only".into(),
+                ));
+            }
+
+            // Legacy fixture/import writes have no Runtime/resource occupancy.
+            // Existing actual Worker/claim exclusion remains independent.
             if record.role != TicketAssignmentRole::Orchestrator {
                 ensure_no_competing_ticket_claim(&tx, &record.workspace_id, &record.ticket_id,
                     record.principal.worker().as_ref(), operation_id)?;

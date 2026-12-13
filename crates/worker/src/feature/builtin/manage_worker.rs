@@ -6,6 +6,10 @@ pub(crate) mod permission_declaration;
 #[path = "manage_worker_startup_tests.rs"]
 mod startup_tests;
 
+#[cfg(test)]
+#[path = "manage_worker_remove_tests.rs"]
+mod remove_tests;
+
 use std::sync::Arc;
 
 use agen::tool::{Tool, ToolDefinition, ToolError, ToolExecutionContext, ToolMeta, ToolOutput};
@@ -1082,7 +1086,7 @@ impl WorkerOperation {
                 "Restore a stopped Backend/Runtime Worker session in the current Workspace. Supply expected_observation_token from a fresh WorkerDetails observation; a conflict requires refreshing and deliberate new intent. New requests default to the durable Tool call ID. For explicit recovery of an unknown/pending outcome, supply the reported request_id and the original token unchanged; never create a new intent or automatically retry."
             }
             Self::Remove => {
-                "Remove an eligible stopped, non-internal Worker with no unfinished Ticket work. Terminal Ticket responsibility is retained and does not require unassignment. Conclusion, stopping, retention/removal, attachment release, and Workdir deletion are separate decisions. Removal releases attachments but preserves Workdir materialization. Supply a bounded reason; Backend validation and retention are authoritative. HTTP 202 / removed:false is a saved removal intent, not deletion: waiting or held retains the Worker, history and writer. Inspect operation_id, phase and typed cause in the result and current Worker observation; do not force discard, infer completion, or create a new removal intent to retry."
+                "Remove an eligible stopped, non-internal Worker. Ticket involvement alone does not block removal; active resource claims and retention holds remain authoritative. Terminal Ticket responsibility is retained and does not require unassignment. Conclusion, stopping, retention/removal, attachment release, and Workdir deletion are separate decisions. Removal releases attachments but preserves Workdir materialization. Supply a bounded reason; Backend validation and retention are authoritative. HTTP 202 / removed:false is a saved removal intent, not deletion: waiting or held retains the Worker, history and writer. Inspect operation_id, phase and typed cause in the result and current Worker observation; do not force discard, infer completion, or create a new removal intent to retry."
             }
         }
     }
@@ -1716,7 +1720,15 @@ fn tool_output(
             Some(cause) => cause,
             None => C::ResultUnavailable,
         };
-        let boundary = if operation == WorkerOperation::Spawn && cause == C::SpawnWorkdirMissing {
+        let boundary = if (operation == WorkerOperation::Spawn && cause == C::SpawnWorkdirMissing)
+            || (operation == WorkerOperation::Remove
+                && matches!(
+                    cause,
+                    C::RemovalSelfForbidden
+                        | C::RemovalHeld
+                        | C::RemovalTicketClaimPending
+                        | C::RemovalNotStopped
+                )) {
             B::Execution
         } else {
             B::Observation
@@ -2240,13 +2252,23 @@ mod tests {
             if request.path.ends_with("/authorization/check") {
                 let auth = serde_json::from_str(request.body.as_deref().unwrap()).unwrap();
                 self.authorizations.lock().unwrap().push(auth);
+                if self.denied.load(std::sync::atomic::Ordering::SeqCst) {
+                    use workdir::authorization::{
+                        HostAuthorizationClassification as C, HostAuthorizationFailure as F,
+                        HostAuthorizationReason as R,
+                    };
+                    let mut error =
+                        server_api::RepositoryApiError::new(403, "denied", "denied", Vec::new());
+                    error.authorization = Some(F::local(C::Denied, R::HostDenied));
+                    return Ok(WorkspaceResponse {
+                        content_type: Some("application/json".into()),
+                        status: 403,
+                        body: serde_json::to_string(&error).unwrap(),
+                    });
+                }
                 return Ok(WorkspaceResponse {
-                    content_type: None,
-                    status: if self.denied.load(std::sync::atomic::Ordering::SeqCst) {
-                        403
-                    } else {
-                        200
-                    },
+                    content_type: Some("application/json".into()),
+                    status: 200,
                     body: r#"{"scope":null}"#.into(),
                 });
             }

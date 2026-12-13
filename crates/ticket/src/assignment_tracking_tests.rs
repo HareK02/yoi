@@ -501,7 +501,7 @@ fn schema_verification_does_not_normalize_away_case_sensitive_authority_literals
 }
 
 #[test]
-fn assignment_answer_commits_one_audited_input_and_exact_receipt_without_tracking_mutation() {
+fn retired_assignment_answer_replays_original_receipt_without_appending_or_rewriting_history() {
     let conn = db();
     assign(&conn, "a", "assigned-a");
     let answer = TicketAssignmentAnswer {
@@ -520,8 +520,27 @@ fn assignment_answer_commits_one_audited_input_and_exact_receipt_without_trackin
             .unwrap();
         result
     };
-    let result = apply(&answer).unwrap();
-    assert_eq!(result.input_event_id, "ticket-event:0");
+    // Intentional historical SQL fixture, not a current-authority bypass in the
+    // product API: retired writers must not manufacture new legacy requests.
+    let result = TicketAssignmentAnswerReceipt {
+        assignment_id: "a".into(),
+        input_event_id: "ticket-event:0".into(),
+        event_index: 0,
+    };
+    let input_json =
+        serde_json::to_string(&serde_json::json!({"kind":"assignment_answer", "answer":answer}))
+            .unwrap();
+    let source_json = serde_json::to_string(
+        &serde_json::json!({"kind":"assignment_answer", "source":source, "actor":"human"}),
+    )
+    .unwrap();
+    let result_json = serde_json::to_string(&result).unwrap();
+    conn.execute_batch("BEGIN IMMEDIATE").unwrap();
+    conn.execute("INSERT INTO typed_ticket_events(workspace_id,ticket_id,event_index,kind,author,at,heading,body,event_ref) VALUES('w','t',0,'comment','human','original-time','Comment',?1,'t:0')", [&answer.body]).unwrap();
+    conn.execute("INSERT INTO typed_ticket_assignment_comment_inputs(workspace_id,ticket_id,event_index,assignment_id,body) VALUES('w','t',0,'a',?1)", [&answer.body]).unwrap();
+    conn.execute("INSERT INTO typed_ticket_event_attributes VALUES('w','t',0,'orchestrator_assignment_id','a')", []).unwrap();
+    conn.execute("INSERT INTO typed_ticket_assignment_tracking_operations(workspace_id,operation_key,ticket_id,input_json,source_context_json,result_json) VALUES('w','answer-a','t',?1,?2,?3)", params![input_json,source_json,result_json]).unwrap();
+    conn.execute_batch("COMMIT").unwrap();
     assert_eq!(apply(&answer).unwrap(), result);
     assert_eq!(
         conn.query_row(
@@ -557,6 +576,96 @@ fn assignment_answer_commits_one_audited_input_and_exact_receipt_without_trackin
     assert_eq!(apply(&answer).unwrap(), result);
     altered.operation_key = "fresh-stale".into();
     assert!(apply(&altered).is_err());
+    // Receipt access still binds the exact Ticket, input, actor and source even
+    // after responsibility changes; it is not authorization for new work.
+    for (ticket, changed_source, actor) in [
+        ("other-ticket", source.clone(), "human"),
+        (
+            "t",
+            serde_json::json!({"kind":"account","account_id":"other","user_id":"human"}),
+            "human",
+        ),
+        ("t", source.clone(), "another-human"),
+    ] {
+        assert!(matches!(
+            sqlite_answer_ticket_assignment_in_transaction(
+                &conn,
+                "w",
+                ticket,
+                &answer,
+                &changed_source,
+                actor
+            ),
+            Err(TicketError::OperationFingerprintMismatch { .. })
+        ));
+    }
+    let retained: (String, String, String) = conn.query_row(
+        "SELECT input_json,source_context_json,result_json FROM typed_ticket_assignment_tracking_operations WHERE workspace_id='w' AND operation_key='answer-a'",
+        [], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+    ).unwrap();
+    assert_eq!(retained, (input_json, source_json, result_json));
+    assert_eq!(
+        conn.query_row(
+            "SELECT count(*) FROM typed_ticket_assignment_comment_inputs",
+            [],
+            |r| r.get::<_, i64>(0)
+        )
+        .unwrap(),
+        1
+    );
+    assert_eq!(
+        conn.query_row("SELECT count(*) FROM typed_ticket_events", [], |r| r
+            .get::<_, i64>(0))
+            .unwrap(),
+        1
+    );
+}
+
+#[test]
+fn retired_assignment_answer_rejects_fresh_valid_input_even_for_current_waiting_assignment() {
+    let conn = db();
+    assign(&conn, "a", "assigned-a");
+    let before = sqlite_ticket_assignment_tracking(&conn, "w", "t", "a").unwrap();
+    let answer = TicketAssignmentAnswer {
+        assignment_id: "a".into(),
+        expected_last_event_id: "assigned-a".into(),
+        operation_key: "fresh-valid".into(),
+        body: "Continue using ordinary conversation instead".into(),
+    };
+    conn.execute_batch("BEGIN IMMEDIATE").unwrap();
+    assert!(matches!(
+        sqlite_answer_ticket_assignment_in_transaction(&conn, "w", "t", &answer, &serde_json::json!({"kind":"account"}), "human"),
+        Err(TicketError::Conflict(message)) if message.contains("retired")
+    ));
+    // Even a caller committing after rejection cannot retain partial input.
+    conn.execute_batch("COMMIT").unwrap();
+    assert_eq!(
+        sqlite_ticket_assignment_tracking(&conn, "w", "t", "a").unwrap(),
+        before
+    );
+    for table in [
+        "typed_ticket_events",
+        "typed_ticket_assignment_comment_inputs",
+        "typed_ticket_assignment_tracking_operations",
+        "typed_ticket_service_outbox",
+    ] {
+        assert_eq!(
+            conn.query_row(&format!("SELECT count(*) FROM {table}"), [], |r| r
+                .get::<_, i64>(0))
+                .unwrap(),
+            0,
+            "{table}"
+        );
+    }
+    assert_eq!(
+        conn.query_row(
+            "SELECT updated_at FROM typed_tickets WHERE workspace_id='w' AND ticket_id='t'",
+            [],
+            |r| r.get::<_, Option<String>>(0)
+        )
+        .unwrap(),
+        None
+    );
 }
 
 #[test]

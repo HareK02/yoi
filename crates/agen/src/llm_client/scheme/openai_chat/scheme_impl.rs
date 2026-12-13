@@ -7,15 +7,33 @@ use crate::llm_client::{
     auth::AuthRequirement,
     capability::ModelCapability,
     client::ConfigWarning,
-    event::Event,
+    event::{BlockStop, BlockType, DeltaContent, Event},
     scheme::Scheme,
     types::{Request, RequestConfig},
 };
 
 use super::OpenAIScheme;
 
+/// Request-local completion and reasoning scopes.
+#[derive(Default)]
+pub struct OpenAIStreamState {
+    thinking: std::collections::BTreeSet<usize>,
+    pub(super) tools: std::collections::BTreeMap<usize, std::collections::BTreeSet<usize>>,
+    pub(super) finished_choices: std::collections::BTreeSet<usize>,
+    done: bool,
+}
+
+fn thinking_stop(index: usize) -> Event {
+    Event::BlockStop(BlockStop {
+        index,
+        block_type: BlockType::Thinking,
+        stop_reason: None,
+        reasoning: Some(Default::default()),
+    })
+}
+
 impl Scheme for OpenAIScheme {
-    type State = ();
+    type State = OpenAIStreamState;
 
     fn default_base_url(&self) -> &'static str {
         "https://api.openai.com"
@@ -43,13 +61,56 @@ impl Scheme for OpenAIScheme {
         &self,
         _event_type: &str,
         data: &str,
-        _state: &mut Self::State,
+        state: &mut Self::State,
     ) -> Result<Vec<Event>, ClientError> {
-        // `data: [DONE]` is a terminal marker.
-        if data.trim() == "[DONE]" {
+        if state.done {
             return Ok(Vec::new());
         }
-        Ok(self.parse_event(data)?.unwrap_or_default())
+        // DONE ends the transport, but cannot prove that unfinished calls completed.
+        if data.trim() == "[DONE]" {
+            state.done = true;
+            state.tools.clear();
+            return Ok(std::mem::take(&mut state.thinking)
+                .into_iter()
+                .map(thinking_stop)
+                .collect());
+        }
+        let events = self
+            .parse_event_with_state(data, state)?
+            .unwrap_or_default();
+        if !self.reasoning_content {
+            return Ok(events);
+        }
+        let mut output = Vec::new();
+        for event in events {
+            if let Event::BlockDelta(delta) = &event {
+                if matches!(delta.delta, DeltaContent::Thinking(_)) {
+                    state.thinking.insert(delta.index);
+                } else {
+                    output.extend(
+                        std::mem::take(&mut state.thinking)
+                            .into_iter()
+                            .map(thinking_stop),
+                    );
+                }
+            } else if matches!(event, Event::BlockStart(_) | Event::BlockStop(_)) {
+                output.extend(
+                    std::mem::take(&mut state.thinking)
+                        .into_iter()
+                        .map(thinking_stop),
+                );
+            }
+            output.push(event);
+        }
+        Ok(output)
+    }
+
+    fn preserves_unsigned_reasoning(
+        &self,
+        has_summary: bool,
+        _capability: &ModelCapability,
+    ) -> bool {
+        !has_summary
     }
 
     fn default_capability(&self) -> ModelCapability {

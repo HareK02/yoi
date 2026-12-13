@@ -1,9 +1,21 @@
-//! Authorizes Drive operations against current grants in the connected Server DB.
+//! Drive effects use common execution authority, never legacy Drive grants.
 //!
 //! Checks before upload body reception only admit the request; handles retain no authority.
 //! Each operation's metadata transaction rechecks Worker liveness, unrevoked grants, and write
 //! permission. Human requests also check current User/Account and active Workspace. Incomplete
 //! or contradictory Worker/Runtime sources do not fall back to Account authority.
+//!
+//! Legacy Drive grant rows remain listable/revocable for audit, but neither they
+//! nor Profile activation authorize access, and no replacement grant is inferred.
+//! Current Subject execution and frozen Worker issuance ceilings remain separate
+//! from delegation. Account-root Workers keep their common provenance.
+//!
+//! Subject effects reserve native authority before Drive/attached Host admission;
+//! independent query-only owners avoid inverse connection-mutex acquisition.
+//! Standard shared-set holders see live read/delegation contributions, including
+//! exclusions. Empty/custom assignments and frozen issued keys are not rewritten.
+//! New async-chat resolution exposes Drive; restore retains its saved manifest,
+//! so an existing body saved with Drive disabled stays disabled.
 use super::*;
 use rusqlite::params;
 use server_api::{
@@ -60,6 +72,7 @@ pub(super) async fn authorized_drive(
     context: &ServerRequestContext,
     workspace_id: &str,
     write: bool,
+    requests: Vec<server_api::authorization::OperationAuthorizationRequest>,
 ) -> DriveResult<workspace_drive::Drive> {
     validate_workspace_scope(api, workspace_id).map_err(pre_error)?;
     let workspace = workspace_id.to_owned();
@@ -76,16 +89,111 @@ pub(super) async fn authorized_drive(
         }) {
             return Err(fail(DriveApiErrorCode::Denied));
         }
-        let drive = api.drive().await.map_err(pre_error)?;
-        drive.with_authorizer(move |conn, write| {
+        let source = context
+            .runtime_source
+            .clone()
+            .ok_or_else(|| fail(DriveApiErrorCode::Denied))?;
+        // Drive's attached IMMEDIATE transaction fences Host policy, lineage,
+        // bindings and ownership through the effect/commit. Nested checks use an
+        // independent query-only connection: the ordinary mutex may be held by
+        // a writer waiting for that same reservation.
+        let reader = Arc::new(
+            api.config_store
+                .transaction_query_reader()
+                .map_err(pre_error)?,
+        );
+        // Immutable core provenance selects the additional native reservation;
+        // this is not an allow verdict. Account-root Workers need no Subject DB.
+        let native =
+            if subject_authorization::has_subject_authority(api, &worker).map_err(pre_error)? {
+                Some(
+                    api.feature_storage
+                        .open(&api.subjektiv_registration)
+                        .map_err(Error::from)
+                        .map_err(pre_error)?,
+                )
+            } else {
+                None
+            };
+        let subjects = native
+            .as_ref()
+            .map(|native| {
+                let database = native
+                    .query_reader()
+                    .map_err(Error::from)
+                    .map_err(pre_error)?;
+                crate::subjektiv::SubjektivStore::from_database(database)
+                    .map_err(subjektiv_store_error)
+                    .map_err(pre_error)
+            })
+            .transpose()?;
+        let mut authority_api = api.clone();
+        authority_api.config_store = reader.clone();
+        authority_api.store = reader;
+        authority_api.subject_authority_store = subjects;
+        // Keep nested refreshes off the shared registry mutex. The live Host
+        // catalog is fenced below; each check rebuilds this private projection.
+        authority_api.permission_registry = Arc::new(RwLock::new(
+            api.permission_registry
+                .read()
+                .map_err(|_| fail(DriveApiErrorCode::StorageUnavailable))?
+                .clone(),
+        ));
+        let drive = api
+            .drive()
+            .await
+            .map_err(pre_error)?
+            .with_authority_fence(move || {
+                Ok(native
+                    .as_ref()
+                    .map(|native| native.writer_fence())
+                    .transpose()?)
+            });
+        drive.with_authorizer(move |conn, checking_write| {
             if !crate::store::drive_worker_is_live(conn, true, &workspace, &worker)? {
                 return Err(workspace_drive::Error::Denied);
             }
-            let granted: bool = conn.query_row("SELECT EXISTS(SELECT 1 FROM yoi_workspace_authority.workspace_drive_grants
-                WHERE workspace_id=?1 AND runtime_id=?2 AND worker_id=?3 AND revoked=0 AND (?4=0 OR access='read_write'))",
-                params![workspace,worker.runtime_id,worker.worker_id,write],|row|row.get(0))?;
-            if !granted { return Err(workspace_drive::Error::Denied); }
-            Ok(())
+            let authorize = || -> ApiResult<()> {
+                authority_api.config_store.with_conn(|connection| {
+                    crate::SqliteWorkspaceStore::require_authenticated_subject_request(
+                        connection, &workspace, &source, &worker,
+                    )
+                })?;
+                for request in &requests {
+                    subject_authorization::authorize(&authority_api, &worker, request)?;
+                }
+                // A conservative Workspace-wide capability projection, never
+                // an execution grant or a union with Subject delegation.
+                if checking_write && !write {
+                    for operation in [
+                        "drive.create_folder",
+                        "drive.create_text",
+                        "drive.update_text",
+                        "drive.delete",
+                        "drive.relocate",
+                        "drive.upload",
+                    ] {
+                        subject_authorization::authorize(
+                            &authority_api,
+                            &worker,
+                            &server_api::authorization::OperationAuthorizationRequest {
+                                operation: operation.into(),
+                                resource:
+                                    server_api::authorization::PermissionResource::Workspace {
+                                        workspace_id: workspace.clone(),
+                                    },
+                            },
+                        )?;
+                    }
+                }
+                Ok(())
+            };
+            authorize().map_err(|error| match error.error {
+                Error::WorkspacePermissionDenied(_) => workspace_drive::Error::Denied,
+                error => workspace_drive::Error::Storage(
+                    feature_storage::FeatureStorageError::operation(error.to_string()),
+                ),
+            })
         })
     } else {
         let actor = browser_actor(context)?;
@@ -139,42 +247,10 @@ pub(super) async fn create_grant(
     require_workspace_owner(api, workspace_id, actor, "Drive grants")
         .await
         .map_err(pre_error)?;
-    for identity in [&request.runtime_id, &request.worker_id] {
-        if identity.is_empty() || identity.len() > 256 || identity.chars().any(char::is_control) {
-            return Err(fail(DriveApiErrorCode::Invalid));
-        }
-    }
-    let worker = RuntimeWorkerRef::new(&request.runtime_id, &request.worker_id);
-    let operation_api = api.clone();
-    let summary = api
-        .host_executors
-        .host()
-        .map_err(pre_error)?
-        .run(move || Ok::<_, Error>(operation_api.runtime.worker(&worker)))
-        .await
-        .map_err(pre_error)?
-        .map_err(|_| fail(DriveApiErrorCode::NotFound))?;
-    if summary.workspace.workspace_id.as_deref() != Some(workspace_id) {
-        return Err(fail(DriveApiErrorCode::Denied));
-    }
-    let grant = DriveGrantResponse {
-        grant_id: String::new(),
-        workspace_id: workspace_id.into(),
-        runtime_id: request.runtime_id,
-        worker_id: request.worker_id,
-        access: request.access,
-        revoked: false,
-        created_by: actor.account_id.clone(),
-        created_at: String::new(),
-        revoked_by: None,
-        revoked_at: None,
-    };
-    let store = api.store.clone();
-    api.store
-        .db_executor()
-        .run(move || store.create_workspace_drive_grant(&grant))
-        .await
-        .map_err(mutation_error)
+    let _ = request;
+    // Retain historical list/revoke for audit, but issue no inert legacy grants.
+    // Neither retained rows nor their read/write bit can mint common authority.
+    Err(fail(DriveApiErrorCode::Invalid))
 }
 
 pub(super) async fn revoke_grant(

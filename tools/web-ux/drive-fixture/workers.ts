@@ -33,7 +33,12 @@ export function workerCatalog(workspaceId: string): WorkerListResponse {
         workspace: { workspace_id: workspaceId, visibility: "workspace", identity: workspaceId },
         availability: "observed",
         state: "idle",
-        worker_state: { last_command_id: 0, state: { kind: "idle" } },
+        worker_state: {
+          state_sequence: 1,
+          last_command_id: 0,
+          flow: { kind: "none" },
+          state: { kind: "idle" },
+        },
         pinned: false,
         retention_state: "active",
         implementation: { kind: "builtin", display_hint: "fixture" },

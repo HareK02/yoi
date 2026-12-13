@@ -121,15 +121,6 @@ fn principal() -> Shape {
         ],
     )
 }
-fn assignment_principal() -> Shape {
-    union(
-        "kind",
-        vec![case(
-            "subject",
-            Some(record(vec![p("subject_id", true, Shape::String)])),
-        )],
-    )
-}
 fn reason() -> Shape {
     // An externally tagged domain enum is encoded by this single native union definition.
     Shape::ExternalUnion {
@@ -368,8 +359,29 @@ pub(super) fn contract(op: &str) -> Contract {
         ),
         "comment" => (
             "comment",
-            "Append Markdown discussion to this Ticket; this is not a fenced assignment answer or result notification.",
-            vec![p("body", true, Shape::String)],
+            "Post ordinary discussion, a new request or continuation with explicit stable User/Subject mentions and an observed reply_to post. operation_key is required for mentions/replies; retain the full input/key on uncertain outcome. Host authenticates the author and checks recipient/post access. Participation grants neither execution rights nor work obligations; no recipient is inferred from legacy assignment.",
+            vec![
+                p("body", true, Shape::String),
+                p("operation_key", false, Shape::String),
+                p("reply_to", false, Shape::String),
+                p(
+                    "mentions",
+                    false,
+                    list(union(
+                        "kind",
+                        vec![
+                            case(
+                                "subject",
+                                Some(record(vec![p("subject_id", true, Shape::String)])),
+                            ),
+                            case(
+                                "user",
+                                Some(record(vec![p("account_id", true, Shape::String)])),
+                            ),
+                        ],
+                    )),
+                ),
+            ],
         ),
         "case_update" => (
             "case_update",
@@ -447,24 +459,6 @@ pub(super) fn contract(op: &str) -> Contract {
             "Read retained involvement records, not Worker liveness or execution authority.",
             vec![page("cursor", "limit")],
         ),
-        "orchestrator_assign" => (
-            "orchestrator_assign",
-            "Delegate or explicitly reissue responsibility; no Worker starts. Observed null means unassigned, not unknown. Exact retries retain operation identity and full input.",
-            vec![
-                p("principal", true, assignment_principal()),
-                group(
-                    "observed",
-                    true,
-                    vec![rename(
-                        "assignment_id",
-                        "expected_assignment_id",
-                        true,
-                        nullable(Shape::String),
-                    )],
-                ),
-                p("operation_id", true, Shape::String),
-            ],
-        ),
         "orchestrator_clear" => (
             "orchestrator_clear",
             "Release exactly the observed delegation, not Worker lifecycle or handling completion.",
@@ -512,15 +506,6 @@ pub(super) fn contract(op: &str) -> Contract {
                         p("result", false, nullable(Shape::String)),
                     ]),
                 ),
-            ],
-        ),
-        "assignment_answer" => (
-            "assignment_answer",
-            "Continue the same waiting/inprogress assignment with fenced input, not automatic inprogress. Done needs explicit reissue.",
-            vec![
-                assignment_observation(),
-                p("operation_key", true, Shape::String),
-                p("body", true, Shape::String),
             ],
         ),
         "assignment_diagnostics" => (

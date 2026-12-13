@@ -14,7 +14,7 @@ macro_rules! control_causes {
         #[serde(rename_all = "snake_case")]
         #[cfg_attr(feature = "json-schema", derive(schemars::JsonSchema))]
         #[cfg_attr(feature = "typescript", derive(ts_rs::TS))]
-        pub enum RuntimeControlCause { $($variant),+ }
+        pub enum RuntimeControlCause { $(#[serde(rename = $reason)] $variant),+ }
 
         impl RuntimeControlCause {
             pub const ALL: &'static [Self] = &[$(Self::$variant),+];
@@ -73,6 +73,11 @@ control_causes! {
     StopTerminatedCleanupFailed => ("stop_terminated_cleanup_failed", Dependency, "The execution scope terminated, but resource-owner cleanup failed. Remaining resources require cleanup, not another execution shutdown."),
     CreateRequestConflict => ("create_request_conflict", Conflict, "The Worker create identity is already bound to different request input; reconcile the original request."),
     SpawnWorkdirMissing => ("spawn_workdir_missing", InvalidInput, "A requested Workdir is not registered in this Workspace. This attempt was rejected before Worker/attachment reservation and before a Runtime create request. This does not establish the outcome of earlier attempts; do not guess a replacement Workdir or retry as a fresh operation."),
+    RemovalSelfForbidden => ("self_removal_forbidden", Conflict, "Worker removal was refused because the caller cannot remove itself. This attempt stopped before retention execution; no deletion is confirmed and earlier operations are not ruled out."),
+    RemovalHeld => ("removal_held", Conflict, "Worker removal was refused because a hold protects retained resources. This attempt stopped before retention execution; no deletion is confirmed and earlier operations are not ruled out."),
+    RemovalTicketClaimPending => ("removal_ticket_claim_pending", Conflict, "Worker removal was refused because a pending Ticket claim protects an active operation. This attempt stopped before retention execution; no deletion is confirmed and earlier operations are not ruled out."),
+    RemovalBlocked => ("removal_blocked", Conflict, "Worker removal was refused by retained removal blockers. This rejection does not establish the retention execution stage or the outcome of earlier effects; reconcile the saved removal operation."),
+    RemovalNotStopped => ("worker_not_stopped", Conflict, "Worker removal was refused because the Worker is not stopped. This attempt stopped before retention execution; no deletion is confirmed and earlier operations are not ruled out."),
     InvalidRequest => ("invalid_request", InvalidInput, "The Runtime request does not satisfy its input contract."),
     WorkspaceBindingMismatch => ("workspace_binding_mismatch", Authorization, "The Workspace binding does not match the Runtime owner."),
     ConfigurationUnavailable => ("configuration_unavailable", Dependency, "The required Runtime configuration is missing, invalid, or unsupported."),
@@ -278,6 +283,9 @@ mod tests {
 
     #[test]
     fn all_control_causes_use_the_same_safe_contract_for_every_audience() {
+        for cause in RuntimeControlCause::ALL {
+            assert_eq!(serde_json::to_value(cause).unwrap(), cause.reason());
+        }
         roundtrip::<error_contract::Browser>();
         roundtrip::<error_contract::Tool>();
         roundtrip::<error_contract::InternalTransfer>();

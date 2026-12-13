@@ -157,7 +157,6 @@ struct Fixture {
     owner: String,
     clients: Vec<Arc<RouterClient>>,
     features: Vec<DriveFeature>,
-    grants: Vec<String>,
     _temp: tempfile::TempDir,
 }
 impl Fixture {
@@ -196,7 +195,7 @@ impl Fixture {
             WorkdirlessFixtureRuntime::RUNTIME_ID
         };
         let mut workers = Vec::new();
-        for name in ["Drive first", "Drive second"] {
+        for (name, access) in ["Drive first", "Drive second"].into_iter().zip(access) {
             let Json(created) = create_workspace_worker_as_owner(
                 State(api.clone()),
                 HeaderMap::new(),
@@ -209,28 +208,9 @@ impl Fixture {
                     workdir_attachments: vec![],
                     feature_connections: Default::default(),
                     control_operation_id: Some(uuid::Uuid::now_v7().to_string()),
-                    authorization: test_worker_operation_authorization(&[
-                        (
-                            "drive",
-                            &[
-                                "drive.capabilities",
-                                "drive.root",
-                                "drive.search",
-                                "drive.metadata",
-                                "drive.list",
-                                "drive.read_text",
-                                "drive.read_chunk",
-                                "drive.create_folder",
-                                "drive.create_text",
-                                "drive.update_text",
-                                "drive.delete",
-                                "drive.relocate",
-                                "drive.upload",
-                                "drive.request_status",
-                            ],
-                        ),
-                        ("filesystem", &["filesystem.read", "filesystem.write"]),
-                    ]),
+                    authorization: super::drive_api_tests::drive_authorization(
+                        access == "read_write",
+                    ),
                 }),
             )
             .await
@@ -239,17 +219,13 @@ impl Fixture {
         }
         let identity = Arc::new(RuntimeIdentityMaterial::generate(&workers[0].runtime_id).unwrap());
         configure_runtime_request_auth(&mut api, &identity, &workers[0].runtime_id);
-        let mut grants = Vec::new();
-        for (worker, access) in workers.iter().zip(access) {
+        for worker in &workers {
             assert!(
                 api.store
                     .list_worker_workdir_links(TEST_WORKSPACE_ID, worker)
                     .unwrap()
                     .is_empty()
             );
-            let grant = owner_call(&api, &owner, "POST", &format!("{}/grants", base()),
-                Some(json!({"runtime_id":worker.runtime_id,"worker_id":worker.worker_id,"access":access}))).await;
-            grants.push(grant["grant_id"].as_str().unwrap().into());
         }
         assert!(!temp.path().join(".git").exists());
         let clients: Vec<_> = workers
@@ -277,7 +253,6 @@ impl Fixture {
             owner,
             clients,
             features,
-            grants,
             _temp: temp,
         }
     }
@@ -370,14 +345,7 @@ impl Fixture {
         DriveFeature::new(self.clients[worker].clone(), router)
     }
     async fn revoke(&self, worker: usize) {
-        owner_call(
-            &self.api,
-            &self.owner,
-            "DELETE",
-            &format!("{}/grants/{}", base(), self.grants[worker]),
-            None,
-        )
-        .await;
+        super::drive_api_tests::revoke_drive_worker(&self.api, &self.clients[worker].worker);
     }
 }
 fn base() -> String {
@@ -823,28 +791,7 @@ async fn worker_removal_preserves_drive_reference_for_explicitly_granted_replace
             workdir_attachments: vec![],
             feature_connections: Default::default(),
             control_operation_id: Some(uuid::Uuid::now_v7().to_string()),
-            authorization: test_worker_operation_authorization(&[
-                (
-                    "drive",
-                    &[
-                        "drive.capabilities",
-                        "drive.root",
-                        "drive.search",
-                        "drive.metadata",
-                        "drive.list",
-                        "drive.read_text",
-                        "drive.read_chunk",
-                        "drive.create_folder",
-                        "drive.create_text",
-                        "drive.update_text",
-                        "drive.delete",
-                        "drive.relocate",
-                        "drive.upload",
-                        "drive.request_status",
-                    ],
-                ),
-                ("filesystem", &["filesystem.read", "filesystem.write"]),
-            ]),
+            authorization: super::drive_api_tests::drive_authorization(false),
         }),
     )
     .await
@@ -860,8 +807,6 @@ async fn worker_removal_preserves_drive_reference_for_explicitly_granted_replace
         requests: Mutex::new(vec![]),
     });
     let replacement = DriveFeature::new(client.clone(), Arc::new(WorkdirSessionRouter::default()));
-    denied(tool(&replacement, "DriveRead", json!({"entry":id})).await);
-    owner_call(&f.api, &f.owner, "POST", &format!("{}/grants", base()), Some(json!({"runtime_id":client.worker.runtime_id,"worker_id":client.worker.worker_id,"access":"read_only"}))).await;
     let read = value(
         tool(&replacement, "DriveRead", json!({"entry":id}))
             .await
@@ -2039,34 +1984,13 @@ async fn common_file_inspect_invoke_crosses_drive_and_checkout_without_transferr
         )["text"],
         "saved\n"
     );
-    // A capability query is not a grant: drop the writer to readonly after the common write was cached.
+    // Cached interfaces cannot survive common grant revocation.
     f.revoke(0).await;
-    owner_call(&f.api,&f.owner,"POST",&format!("{}/grants",base()),Some(json!({"runtime_id":f.clients[0].worker.runtime_id,"worker_id":f.clients[0].worker.worker_id,"access":"read_only"}))).await;
     assert!(native_tool(&tools,"Invoke",json!({"path":path,"interface":file_write_reference(&drive),"operation":"write","arguments":{"content":"lost"}})).await.is_err());
-    let refreshed = value(
+    assert!(
         native_tool(&tools, "Inspect", json!({"path":path,"refresh":true}))
             .await
-            .unwrap(),
-    );
-    assert!(
-        !refreshed["interfaces"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .any(|i| i["reference"]["name"] == "yoi.file/write-text/v1")
-    );
-    let common_read = json!({"scope":"/","name":"yoi.file/read-lines/v1"});
-    assert_eq!(
-        value(
-            native_tool(
-                &tools,
-                "Invoke",
-                json!({"path":path,"interface":common_read,"operation":"read","arguments":{}})
-            )
-            .await
-            .unwrap()
-        )["content"],
-        "     1\tsaved\n"
+            .is_err()
     );
     assert_eq!(
         value(

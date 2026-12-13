@@ -160,6 +160,10 @@ impl SegmentLogSink {
     /// `true` for entry kinds that the IPC layer forwards to clients
     /// as a typed live event.
     fn is_live_relevant(entry: &LogEntry) -> bool {
+        if matches!(entry, LogEntry::Extension { domain, .. } if domain == crate::configuration::APPLIED_DOMAIN)
+        {
+            return true;
+        }
         matches!(
             entry,
             LogEntry::AnnotatedSegmentStart { .. }

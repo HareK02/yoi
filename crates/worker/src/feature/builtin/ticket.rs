@@ -43,6 +43,11 @@
 pub(crate) mod permission_declaration;
 
 mod assignment_public;
+
+/// Diagnostic only: does not publish a Tool, select recipients, or execute a request.
+pub(crate) fn retired_request_diagnostic(name: &str) -> Option<&'static str> {
+    assignment_public::is_retired(name).then_some(assignment_public::RETIRED_MESSAGE)
+}
 mod assignment_tracking;
 #[cfg(test)]
 mod authorization_mapping_tests;
@@ -844,11 +849,9 @@ const WORKSPACE_AUTHORING_TOOL_NAMES: &[&str] = &[
     "TicketTagsSet",
     "TicketAssignmentTrackingQuery",
     "TicketAssignmentTrackingHistory",
-    "TicketOrchestratorAssign",
     "TicketOrchestratorClear",
     "TicketAssignmentsQuery",
     "TicketAssignmentDiagnostics",
-    "TicketAssignmentAnswer",
     "TicketImplementationResult",
     "TicketImplementationResultQuery",
     "TicketRelatedWorkerAdd",
@@ -875,11 +878,9 @@ const WORKFLOW_TOOL_NAMES: &[&str] = &[
     "TicketAssignmentTrackingQuery",
     "TicketAssignmentTrackingHistory",
     "TicketAssignmentTrackingUpdate",
-    "TicketOrchestratorAssign",
     "TicketOrchestratorClear",
     "TicketAssignmentsQuery",
     "TicketAssignmentDiagnostics",
-    "TicketAssignmentAnswer",
     "TicketImplementationResult",
     "TicketImplementationResultQuery",
     "TicketRelatedWorkerAdd",
@@ -1966,12 +1967,6 @@ fn native_ticket_operation(tool_name: &str) -> Option<NativeTicketOperation> {
             identity_field: Some("ticket"),
             mutating: false,
         },
-        "TicketOrchestratorAssign" => NativeTicketOperation {
-            operation: "orchestrator_assign",
-            surface: NativeTicketSurface::Item,
-            identity_field: Some("ticket"),
-            mutating: true,
-        },
         "TicketOrchestratorClear" => NativeTicketOperation {
             operation: "orchestrator_clear",
             surface: NativeTicketSurface::Item,
@@ -2007,12 +2002,6 @@ fn native_ticket_operation(tool_name: &str) -> Option<NativeTicketOperation> {
             surface: NativeTicketSurface::Item,
             identity_field: Some("ticket"),
             mutating: false,
-        },
-        "TicketAssignmentAnswer" => NativeTicketOperation {
-            operation: "assignment_answer",
-            surface: NativeTicketSurface::Item,
-            identity_field: Some("ticket"),
-            mutating: true,
         },
         "TicketAssignmentTrackingQuery" => NativeTicketOperation {
             operation: "assignment_tracking_query",
@@ -2256,7 +2245,10 @@ pub fn mount_workspace_http_ticket_wip(
         &item_tools,
         &roots,
         "Read and operate on the Ticket bound to this object route",
-        "The subject Ticket identity comes exclusively from the target route. Separate relation and dependency targets remain explicit operation inputs.",
+        &format!(
+            "The subject Ticket identity comes exclusively from the target route. Separate relation and dependency targets remain explicit operation inputs. {}",
+            assignment_public::RETIRED_MESSAGE
+        ),
     )?;
     registry.mount_dynamic(WipDynamicMount {
         collection_route: collection_route.clone(),
@@ -2298,6 +2290,12 @@ impl WipOperationHandler for TicketCollectionWipHandler {
         arguments: &BTreeMap<String, WipValue>,
         context: WipCallContext,
     ) -> Result<WipOperationOutput, WipOperationError> {
+        if assignment_public::is_retired(operation) {
+            return Err(WipOperationError::Protocol(ProtocolError {
+                code: ProtocolErrorCode::OperationNotFound,
+                message: assignment_public::RETIRED_MESSAGE.into(),
+            }));
+        }
         let tool = self.tools.get(operation).ok_or_else(operation_not_found)?;
         let input = native::input(
             operation,
@@ -2382,6 +2380,12 @@ impl WipOperationHandler for TicketItemWipHandler {
         arguments: &BTreeMap<String, WipValue>,
         context: WipCallContext,
     ) -> Result<WipOperationOutput, WipOperationError> {
+        if assignment_public::is_retired(operation) {
+            return Err(WipOperationError::Protocol(ProtocolError {
+                code: ProtocolErrorCode::OperationNotFound,
+                message: assignment_public::RETIRED_MESSAGE.into(),
+            }));
+        }
         let tool = self.tools.get(operation).ok_or_else(operation_not_found)?;
         let input = native::input(
             operation,
@@ -4271,7 +4275,7 @@ mod tests {
         assert!(orchestration_tools.contains(&"TicketDependencyCheck"));
         assert!(orchestration_tools.contains(&"TicketRelationRecord"));
         assert!(orchestration_tools.contains(&"TicketAssignmentTrackingQuery"));
-        assert!(orchestration_tools.contains(&"TicketAssignmentAnswer"));
+        assert!(!orchestration_tools.contains(&"TicketAssignmentAnswer"));
         assert!(!orchestration_tools.contains(&"TicketOrchestrationPlanRecord"));
         assert!(!orchestration_tools.contains(&"TicketOrchestrationPlanQuery"));
         assert!(!orchestration_tools.contains(&"TicketEditItem"));
@@ -4304,9 +4308,14 @@ mod tests {
             crate::worker::TestWorkspaceHttpClient::new("workspace", "http://unused"),
         );
         let retired = [
+            "TicketOrchestratorAssign",
+            "TicketAssignmentAnswer",
             "TicketMarkReady",
             "TicketIntakeReady",
             "TicketQueue",
+            "QueueReady",
+            "queue",
+            "queue_ready",
             "TicketWorkflowState",
             "CompleteTicket",
             "TicketClose",

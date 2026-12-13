@@ -107,6 +107,7 @@
 
 <div class="mention-composer">
   <label>Comment<textarea bind:this={input} value={value} rows="5" required {disabled}
+    placeholder={enabled ? "Write a comment. Use @ to mention Users or Subjects." : "Write a record."}
     aria-autocomplete={enabled ? "list" : "none"} aria-haspopup={enabled ? "listbox" : undefined}
     aria-controls={query ? listId : undefined} aria-activedescendant={query && matches.length ? `${listId}-${Math.min(active, matches.length - 1)}` : undefined}
     onbeforeinput={beforeInput} oninput={onInput} onkeydown={keydown} onkeyup={(event) => { if (["ArrowLeft", "ArrowRight", "Home", "End"].includes(event.key)) moveCaret(); }} onclick={moveCaret}

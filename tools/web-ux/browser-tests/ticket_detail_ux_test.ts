@@ -103,16 +103,14 @@ Deno.test("Ticket detail tasks: inline mentions, participants, resource editing,
           assertEquals(await input.inputValue(), "");
 
           const resources = page.getByRole("region", { name: "Repository resources", exact: true });
-          await resources.locator('summary[aria-label="Actions for resource main"]').click();
-          await resources.getByRole("button", { name: "Edit resource", exact: true }).click();
+          await resources.getByRole("button", { name: "Edit resource main", exact: true }).click();
           await resources.getByRole("textbox", { name: "Ref selector", exact: true }).fill("work/ux-draft");
           assertEquals(await resources.locator(".ticket-resource-summary").count(), 1);
           assertEquals(await resources.getByRole("textbox", { name: "Ref selector", exact: true }).count(), 1);
           await capture(page, width, theme, "resources", errors, documentStatus);
           await resources.getByRole("button", { name: "Cancel", exact: true }).click();
           await resources.getByText("develop", { exact: true }).waitFor();
-          await resources.locator('summary[aria-label="Actions for resource main"]').click();
-          await resources.getByRole("button", { name: "Edit resource", exact: true }).click();
+          await resources.getByRole("button", { name: "Edit resource main", exact: true }).click();
           await resources.getByRole("textbox", { name: "Ref selector", exact: true }).fill("work/ux-verified");
           await resources.getByRole("button", { name: "Save resource", exact: true }).click();
           await resources.getByText("work/ux-verified", { exact: true }).waitFor();
@@ -158,8 +156,7 @@ Deno.test("Ticket detail tasks: inline mentions, participants, resource editing,
           const priorReads = childrenReads;
           const hierarchyRefreshed = page.waitForResponse((response) => new URL(response.url()).pathname.endsWith("/children"));
           // Saving this row delivers a current Ticket without a separate history reload.
-          await resources.locator('summary[aria-label="Actions for resource main"]').click();
-          await resources.getByRole("button", { name: "Edit resource", exact: true }).click();
+          await resources.getByRole("button", { name: "Edit resource main", exact: true }).click();
           await resources.getByRole("button", { name: "Save resource", exact: true }).click();
           await hierarchyRefreshed;
           await hierarchy.getByRole("link", { name: /T-13 Updated child/ }).waitFor();

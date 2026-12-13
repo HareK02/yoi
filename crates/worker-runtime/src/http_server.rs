@@ -6858,6 +6858,91 @@ mod ws_tests {
     }
 
     #[tokio::test]
+    async fn protocol_ws_settings_preserve_request_cas_and_correlated_response() {
+        let (_runtime, backend, worker_ref, url) = spawn_runtime_server().await;
+        assert!(
+            connect_async(url.as_str()).await.is_err(),
+            "settings use the authenticated Worker protocol, not an unprotected route"
+        );
+        let (mut stream, _) = connect_async(authed_ws_request(&url)).await.unwrap();
+        let _ = next_frame(&mut stream).await;
+        let methods = [
+            protocol::Method::ConfigList {
+                request_id: "settings-list".into(),
+            },
+            protocol::Method::ConfigGet {
+                request_id: "settings-read".into(),
+                key: "core.model".into(),
+            },
+            protocol::Method::ConfigSet {
+                request_id: "settings-write".into(),
+                key: "core.model".into(),
+                value: serde_json::json!("catalog/new"),
+                expected_state_sequence: 19,
+            },
+        ];
+        for method in &methods {
+            stream
+                .send(Message::Text(serde_json::to_string(method).unwrap().into()))
+                .await
+                .unwrap();
+        }
+        stream
+            .send(Message::Text(
+                serde_json::to_string(&protocol::Method::ListCompletions {
+                    kind: protocol::CompletionKind::Feature,
+                    prefix: String::new(),
+                    request_id: Some("settings-barrier".into()),
+                    context: None,
+                })
+                .unwrap()
+                .into(),
+            ))
+            .await
+            .unwrap();
+        assert!(
+            matches!(next_frame(&mut stream).await, protocol::Event::Completions { request_id: Some(id), .. } if id == "settings-barrier")
+        );
+        let execution = backend
+            .executions
+            .lock()
+            .unwrap()
+            .get(&worker_ref)
+            .unwrap()
+            .clone();
+        for expected in methods {
+            let actual = execution
+                .controller
+                .lock()
+                .unwrap()
+                .commands
+                .try_recv()
+                .unwrap();
+            assert_eq!(
+                serde_json::to_value(actual).unwrap(),
+                serde_json::to_value(expected).unwrap()
+            );
+        }
+        let response = protocol::Event::ConfigResult {
+            request_id: "settings-write".into(),
+            result: protocol::ConfigResponse::Value {
+                state: protocol::ConfigState {
+                    key: "core.model".into(),
+                    state_sequence: 20,
+                    effective: serde_json::json!("catalog/old"),
+                    pending: Some(serde_json::json!("catalog/new")),
+                    failure: None,
+                },
+            },
+        };
+        backend.publish(&worker_ref, response.clone());
+        assert_eq!(
+            serde_json::to_value(next_frame(&mut stream).await).unwrap(),
+            serde_json::to_value(response).unwrap()
+        );
+    }
+
+    #[tokio::test]
     async fn protocol_ws_connected_dispatch_preserves_transport_source_and_completion_reply() {
         let (_runtime, backend, worker_ref, url) = spawn_runtime_server().await;
         let mut request = authed_ws_request(&url);

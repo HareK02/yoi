@@ -1289,10 +1289,21 @@ async fn drive_and_config_preflight_keep_live_authority_owned_and_report_overloa
                     .status
             }
             "drive" => api_macros::HttpError::status_code(
-                &drive_grants::authorized_drive(api, context, WORKSPACE, false)
-                    .await
-                    .err()
-                    .unwrap(),
+                &drive_grants::authorized_drive(
+                    api,
+                    context,
+                    WORKSPACE,
+                    false,
+                    vec![server_api::authorization::OperationAuthorizationRequest {
+                        operation: "drive.root".into(),
+                        resource: server_api::authorization::PermissionResource::Workspace {
+                            workspace_id: WORKSPACE.into(),
+                        },
+                    }],
+                )
+                .await
+                .err()
+                .unwrap(),
             ),
             "grant" => api_macros::HttpError::status_code(
                 &drive_grants::create_grant(
@@ -1312,7 +1323,7 @@ async fn drive_and_config_preflight_keep_live_authority_owned_and_report_overloa
             _ => unreachable!(),
         }
     }
-    for operation in ["config", "drive", "grant"] {
+    for operation in ["config", "drive"] {
         let fixture = fixture().await;
         let mut reply = HeldRuntimeReply::new();
         install_remote_fixture(

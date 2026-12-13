@@ -91,6 +91,12 @@ pub fn generated_protocol_types() -> String {
     push_decl::<AlertLevel>(&cfg, &mut output);
     push_decl::<AlertPosition>(&cfg, &mut output);
     push_decl::<AlertSource>(&cfg, &mut output);
+    push_decl::<crate::ConfigApplyAt>(&cfg, &mut output);
+    push_decl::<crate::ConfigChoice>(&cfg, &mut output);
+    push_decl::<crate::ConfigDescriptor>(&cfg, &mut output);
+    push_decl::<crate::ConfigErrorCode>(&cfg, &mut output);
+    push_decl::<crate::ConfigState>(&cfg, &mut output);
+    push_decl::<crate::ConfigResponse>(&cfg, &mut output);
     push_decl::<CompletionKind>(&cfg, &mut output);
     push_decl::<CompletionContext>(&cfg, &mut output);
     push_decl::<FeatureInvocationIdentity>(&cfg, &mut output);
@@ -640,6 +646,24 @@ mod tests {
         assert!(!generated.contains("repository_id?:"), "{generated}");
         assert!(!generated.contains("repository_id:"), "{generated}");
         assert!(generated.contains("repository_key"), "{generated}");
+    }
+
+    #[test]
+    fn settings_typescript_values_are_unknown_and_use_shared_response_types() {
+        let cfg = Config::new().with_large_int("number");
+        let state = crate::ConfigState::decl(&cfg);
+        for fragment in [
+            "effective: unknown",
+            "pending: unknown | null",
+            "state_sequence: number",
+        ] {
+            assert!(state.contains(fragment), "{state}");
+        }
+        assert!(crate::ConfigDescriptor::decl(&cfg).contains("value_schema: unknown"));
+        assert!(crate::ConfigChoice::decl(&cfg).contains("value: unknown"));
+        assert!(Method::decl(&cfg).contains("value: unknown"));
+        assert!(Event::decl(&cfg).contains("result: ConfigResponse"));
+        assert!(SessionSnapshotEntryData::decl(&cfg).contains("previous: unknown, value: unknown"));
     }
 
     #[test]

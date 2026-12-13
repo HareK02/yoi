@@ -294,6 +294,41 @@ mod tests {
     }
 
     #[test]
+    fn latest_codex_choice_generates_a_resolvable_profile_without_changing_auth_route() {
+        let providers = catalog::load_builtin_providers()
+            .unwrap()
+            .into_iter()
+            .map(|provider| (provider.id.clone(), provider))
+            .collect();
+        let models = catalog::load_builtin_models().unwrap();
+        let choice = models
+            .iter()
+            .find(|model| model.provider == "codex-oauth" && model.id == "gpt-6.3-astra")
+            .cloned()
+            .and_then(|model| choice_from_model(model, &providers))
+            .unwrap();
+        assert_eq!(choice.auth_hint, AuthHint::CodexOAuth);
+        let dir = tempfile::tempdir().unwrap();
+        let written = write_default_profile_config(dir.path(), &choice.model_ref).unwrap();
+        let resolved = manifest::ProfileResolver::new()
+            .with_workspace_base(dir.path())
+            .resolve(
+                &manifest::ProfileSelector::path(written.profile_path),
+                manifest::ProfileResolveOptions::with_worker_name("setup-model"),
+            )
+            .unwrap();
+        let config = catalog::resolve_with_catalogs(
+            &resolved.manifest.model,
+            &catalog::load_builtin_providers().unwrap(),
+            &models,
+        )
+        .unwrap();
+        assert_eq!(config.model_id, "gpt-6.3-astra");
+        assert_eq!(config.auth, manifest::AuthRef::CodexOAuth);
+        assert_eq!(config.context_window, 272_000);
+    }
+
+    #[test]
     fn write_default_profile_config_preserves_other_profile_entries() {
         let dir = tempfile::tempdir().unwrap();
         std::fs::write(

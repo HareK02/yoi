@@ -1,7 +1,11 @@
 #![doc = include_str!("../README.md")]
 
 pub mod background_failure;
+pub mod config;
 pub mod control_failure;
+pub use config::{
+    ConfigApplyAt, ConfigChoice, ConfigDescriptor, ConfigErrorCode, ConfigResponse, ConfigState,
+};
 pub mod feature_initialization;
 pub mod flow_observation;
 pub mod identity;
@@ -376,6 +380,23 @@ impl From<WorkerStatus> for WorkerStateSnapshot {
     deny_unknown_fields
 )]
 pub enum Method {
+    ConfigList {
+        request_id: String,
+    },
+    ConfigGet {
+        request_id: String,
+        key: String,
+    },
+    ConfigSet {
+        request_id: String,
+        key: String,
+        #[cfg_attr(feature = "typescript", ts(type = "unknown"))]
+        value: serde_json::Value,
+        // Compare the last observed per-key selection/application sequence under
+        // the same lock as admission. Exact replay includes this original input,
+        // but precedes CAS and returns the original receipt, not current state.
+        expected_state_sequence: u64,
+    },
     /// Durably accept typed input for immediate activation or the session FIFO.
     /// Running or Paused Workers queue Submit for a later turn; use Notify for
     /// advisory information to incorporate into work already in progress.
@@ -1155,6 +1176,7 @@ pub enum RunYieldReason {
 pub enum RunResumeSource {
     Compaction,
     Pause,
+    Notification,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -1171,6 +1193,13 @@ pub enum RunFailureKind {
 #[cfg_attr(feature = "json-schema", derive(schemars::JsonSchema))]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum SessionSnapshotEntryData {
+    ConfigApplied {
+        key: String,
+        #[cfg_attr(feature = "typescript", ts(type = "unknown"))]
+        previous: serde_json::Value,
+        #[cfg_attr(feature = "typescript", ts(type = "unknown"))]
+        value: serde_json::Value,
+    },
     UserInput {
         segments: Vec<Segment>,
     },
@@ -1277,6 +1306,13 @@ pub struct SessionToolAttachment {
 #[cfg_attr(feature = "json-schema", derive(schemars::JsonSchema))]
 #[serde(tag = "event", content = "data", rename_all = "snake_case")]
 pub enum Event {
+    Greeting {
+        greeting: Greeting,
+    },
+    ConfigResult {
+        request_id: String,
+        result: ConfigResponse,
+    },
     /// Durable Submit acceptance. A `Queued` receipt follows the durable FIFO
     /// checkpoint. A `Started` receipt follows the pending activation checkpoint;
     /// the corresponding [`Event::UserMessage`] marks the later history commit.

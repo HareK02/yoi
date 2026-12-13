@@ -1,0 +1,913 @@
+use super::*;
+use crate::worker::*;
+use protocol::{ConfigApplyAt, ConfigDescriptor, ConfigErrorCode, ConfigResponse, Event, Method};
+use serde::{Deserialize, Serialize};
+use serde_json::json;
+use std::sync::atomic::{AtomicU64, Ordering as AtomicOrdering};
+
+#[derive(Clone)]
+struct EmptyClient;
+#[async_trait::async_trait]
+impl LlmClient for EmptyClient {
+    fn clone_boxed(&self) -> Box<dyn LlmClient> {
+        Box::new(self.clone())
+    }
+    fn validate_request_for_client_change(
+        &self,
+        _: &agen::llm_client::Request,
+    ) -> Result<(), String> {
+        Ok(())
+    }
+    async fn stream(
+        &self,
+        _: agen::llm_client::Request,
+    ) -> Result<agen::llm_client::client::ResponseStream, agen::llm_client::ClientError> {
+        Ok(Box::pin(futures::stream::empty()))
+    }
+}
+fn manifest() -> WorkerManifest {
+    WorkerManifest::from_toml("[worker]\nname='config-fixture'\n[model]\nscheme='openai_chat'\nmodel_id='initial'\nauth={kind='none'}\ncontext_window=20000\n[engine]\ninstruction=''\n[scope]\n").unwrap()
+}
+async fn make_worker<St: Store + Clone + 'static>(store: St) -> Worker<Box<dyn LlmClient>, St> {
+    let engine = Engine::<Box<dyn LlmClient>, Mutable, SessionHistoryMetadata>::new_annotated(
+        Box::new(EmptyClient),
+    );
+    let mut worker = Worker::new(
+        manifest(),
+        engine,
+        store,
+        WorkerWorkspaceContext::no_workspace(),
+        WorkerFilesystemAuthority::None,
+        Scope::empty(),
+    )
+    .await
+    .unwrap();
+    worker.engine_mut().set_system_prompt("fixture instruction");
+    worker.engine_mut().set_system_prompt("fixture instruction");
+    worker.materialize_durable_session_head().await.unwrap();
+    worker
+}
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Threshold {
+    count: u64,
+    enabled: bool,
+}
+struct FeatureOwner {
+    actual: Arc<AtomicU64>,
+    boundary: ConfigApplyAt,
+    writable: bool,
+}
+impl<St: Store + Clone + 'static> TypedConfigOwner<Box<dyn LlmClient>, St> for FeatureOwner {
+    type Value = Threshold;
+    fn descriptor(&self) -> ConfigDescriptor {
+        ConfigDescriptor {
+            key: "feature.fixture.threshold".into(),
+            owner: "fixture".into(),
+            value_schema: json!({"type":"object","required":["count","enabled"]}),
+            writable: self.writable,
+            apply_at: self.boundary,
+            choices: vec![],
+        }
+    }
+    fn initial_value(&self) -> Threshold {
+        Threshold {
+            count: self.actual.load(AtomicOrdering::SeqCst),
+            enabled: true,
+        }
+    }
+    fn validate(&self, value: &Threshold) -> Result<(), String> {
+        if value.count <= 10 {
+            Ok(())
+        } else {
+            Err("count exceeds limit".into())
+        }
+    }
+    fn prepare(
+        &self,
+        _: &Worker<Box<dyn LlmClient>, St>,
+        value: Threshold,
+    ) -> Result<PreparedConfig<Box<dyn LlmClient>, St>, String> {
+        if value.count == 9 {
+            return Err("fixture preparation rejected".into());
+        }
+        let actual = self.actual.clone();
+        Ok(PreparedConfig {
+            recovery: json!(value),
+            apply: Box::new(move |_| {
+                actual.store(value.count, AtomicOrdering::SeqCst);
+            }),
+        })
+    }
+    fn prepare_immediate(&self, value: Threshold) -> Result<PreparedImmediateConfig, String> {
+        let actual = self.actual.clone();
+        Ok(PreparedImmediateConfig {
+            recovery: json!(value),
+            apply: Box::new(move || {
+                actual.store(value.count, AtomicOrdering::SeqCst);
+            }),
+        })
+    }
+}
+fn set(id: &str, state_sequence: u64, value: serde_json::Value) -> Method {
+    Method::ConfigSet {
+        request_id: id.into(),
+        key: "feature.fixture.threshold".into(),
+        value,
+        expected_state_sequence: state_sequence,
+    }
+}
+fn response<St: Store + Clone + 'static>(
+    worker: &Worker<Box<dyn LlmClient>, St>,
+    method: Method,
+) -> ConfigResponse {
+    match worker.config_handle().handle(&method).unwrap() {
+        Event::ConfigResult { result, .. } => result,
+        _ => unreachable!(),
+    }
+}
+fn state<St: Store + Clone + 'static>(
+    worker: &Worker<Box<dyn LlmClient>, St>,
+) -> protocol::ConfigState {
+    match response(
+        worker,
+        Method::ConfigGet {
+            request_id: "read".into(),
+            key: "feature.fixture.threshold".into(),
+        },
+    ) {
+        ConfigResponse::Value { state } => state,
+        other => panic!("{other:?}"),
+    }
+}
+
+// The fixture is a real typed Feature owner, not a model-key branch. Disk
+// checkpoint/reopen and the owner's actual runtime value are both observed.
+#[tokio::test]
+async fn feature_owner_common_admission_conflicts_prepare_and_reopen() {
+    let root = tempfile::tempdir().unwrap();
+    let store = session_store::FsStore::new(root.path()).unwrap();
+    let mut worker = make_worker(store.clone()).await;
+    let actual = Arc::new(AtomicU64::new(1));
+    worker
+        .register_config_owner(FeatureOwner {
+            actual: actual.clone(),
+            boundary: ConfigApplyAt::RunBoundary,
+            writable: true,
+        })
+        .unwrap();
+    assert!(
+        matches!(response(&worker,Method::ConfigList {request_id:"list".into()}),ConfigResponse::Listed {settings} if settings[0].owner=="fixture")
+    );
+    assert!(matches!(
+        response(
+            &worker,
+            set("bad-type", 0, json!({"count":"two","enabled":true}))
+        ),
+        ConfigResponse::Rejected {
+            code: ConfigErrorCode::InvalidValue,
+            ..
+        }
+    ));
+    assert!(matches!(
+        response(
+            &worker,
+            set("bad-range", 0, json!({"count":11,"enabled":true}))
+        ),
+        ConfigResponse::Rejected {
+            code: ConfigErrorCode::InvalidValue,
+            ..
+        }
+    ));
+    let accepted = response(&worker, set("select", 0, json!({"count":2,"enabled":true})));
+    assert!(
+        matches!(&accepted,ConfigResponse::Value {state} if state.effective["count"]==1 && state.pending.as_ref().unwrap()["count"]==2)
+    );
+    assert_eq!(actual.load(AtomicOrdering::SeqCst), 1);
+    assert_eq!(
+        response(&worker, set("select", 0, json!({"count":2,"enabled":true}))),
+        accepted
+    );
+    assert!(matches!(
+        response(&worker, set("select", 0, json!({"count":3,"enabled":true}))),
+        ConfigResponse::Rejected {
+            code: ConfigErrorCode::RequestConflict,
+            ..
+        }
+    ));
+    assert!(matches!(
+        response(&worker, set("stale", 0, json!({"count":3,"enabled":true}))),
+        ConfigResponse::Rejected {
+            code: ConfigErrorCode::Conflict,
+            ..
+        }
+    ));
+    worker.apply_pending_configuration().unwrap();
+    assert_eq!(actual.load(AtomicOrdering::SeqCst), 2);
+    assert_eq!(state(&worker).state_sequence, 2);
+    let entries = store
+        .read_all(worker.session_id(), worker.segment_id())
+        .unwrap();
+    let applied=entries.iter().find(|entry| matches!(entry,LogEntry::Extension {domain,..} if domain==crate::configuration::APPLIED_DOMAIN)).unwrap().clone();
+    let snapshot = session_store::public_snapshot::project_current_session_snapshot(&entries);
+    let live = session_store::public_snapshot::project_current_session_snapshot(&[applied]);
+    assert_eq!(snapshot.entries.last(), live.entries.last());
+    let restored = crate::configuration::SharedConfiguration::restore(&entries).unwrap();
+    assert_eq!(
+        restored.journal.lock().unwrap().states["feature.fixture.threshold"],
+        state(&worker)
+    );
+    let mut reopened =
+        make_worker(session_store::FsStore::new(root.path().join("reopen")).unwrap()).await;
+    reopened.configuration = restored;
+    let reopened_actual = Arc::new(AtomicU64::new(0));
+    reopened
+        .register_config_owner(FeatureOwner {
+            actual: reopened_actual.clone(),
+            boundary: ConfigApplyAt::RunBoundary,
+            writable: true,
+        })
+        .unwrap();
+    assert_eq!(reopened_actual.load(AtomicOrdering::SeqCst), 2);
+    assert_eq!(
+        response(
+            &reopened,
+            set("select", 0, json!({"count":2,"enabled":true}))
+        ),
+        accepted
+    );
+    assert!(matches!(
+        response(
+            &reopened,
+            set("select", 2, json!({"count":2,"enabled":true}))
+        ),
+        ConfigResponse::Rejected {
+            code: ConfigErrorCode::RequestConflict,
+            ..
+        }
+    ));
+    assert_eq!(
+        state(&reopened).effective,
+        json!({"count":2,"enabled":true})
+    );
+}
+
+#[tokio::test]
+async fn owner_immediate_readonly_unknown_cancel_and_preparation_failure() {
+    let root = tempfile::tempdir().unwrap();
+    let store = session_store::FsStore::new(root.path()).unwrap();
+    let mut worker = make_worker(store.clone()).await;
+    let actual = Arc::new(AtomicU64::new(1));
+    worker
+        .register_config_owner(FeatureOwner {
+            actual: actual.clone(),
+            boundary: ConfigApplyAt::Immediate,
+            writable: true,
+        })
+        .unwrap();
+    assert!(
+        matches!(response(&worker,set("immediate",0,json!({"count":2,"enabled":false}))),ConfigResponse::Value {state} if state.pending.is_none() && state.effective["count"]==2)
+    );
+    assert_eq!(actual.load(AtomicOrdering::SeqCst), 2);
+    assert!(
+        worker
+            .register_config_owner(FeatureOwner {
+                actual: actual.clone(),
+                boundary: ConfigApplyAt::RunBoundary,
+                writable: true
+            })
+            .is_err()
+    );
+    assert!(matches!(
+        response(
+            &worker,
+            Method::ConfigGet {
+                request_id: "unknown".into(),
+                key: "core.permissions".into()
+            }
+        ),
+        ConfigResponse::Rejected {
+            code: ConfigErrorCode::UnknownKey,
+            ..
+        }
+    ));
+    let mut second =
+        make_worker(session_store::FsStore::new(root.path().join("other")).unwrap()).await;
+    second
+        .register_config_owner(FeatureOwner {
+            actual: actual.clone(),
+            boundary: ConfigApplyAt::RunBoundary,
+            writable: false,
+        })
+        .unwrap();
+    assert!(matches!(
+        response(
+            &second,
+            set("readonly", 0, json!({"count":4,"enabled":true}))
+        ),
+        ConfigResponse::Rejected {
+            code: ConfigErrorCode::ReadOnly,
+            ..
+        }
+    ));
+    second
+        .configuration
+        .definitions
+        .lock()
+        .unwrap()
+        .get_mut("feature.fixture.threshold")
+        .unwrap()
+        .descriptor
+        .writable = true;
+    response(
+        &second,
+        set("prepare-fail", 0, json!({"count":9,"enabled":true})),
+    );
+    assert!(second.apply_pending_configuration().is_err());
+    assert!(state(&second).failure.is_some());
+    assert_eq!(state(&second).effective["count"], 2);
+    response(&second, set("cancel", 1, json!({"count":2,"enabled":true})));
+    assert!(state(&second).pending.is_none());
+    assert!(state(&second).failure.is_none());
+}
+
+#[derive(Clone)]
+struct OnRequestClient {
+    calls: Arc<AtomicU64>,
+    hook: Arc<std::sync::OnceLock<Box<dyn Fn() + Send + Sync>>>,
+}
+#[async_trait::async_trait]
+impl LlmClient for OnRequestClient {
+    fn clone_boxed(&self) -> Box<dyn LlmClient> {
+        Box::new(self.clone())
+    }
+    async fn stream(
+        &self,
+        _: agen::llm_client::Request,
+    ) -> Result<agen::llm_client::client::ResponseStream, agen::llm_client::ClientError> {
+        self.calls.fetch_add(1, AtomicOrdering::SeqCst);
+        (self.hook.get().unwrap())();
+        Ok(Box::pin(futures::stream::empty()))
+    }
+}
+
+// Common ConfigSet admission during the old client's actual request, automatic
+// Notify execution, explicit new Run, HTTP wire generation, and full Worker
+// restore all share the production owner/commit path. Only endpoints are fake.
+#[tokio::test]
+async fn main_model_switch_waits_for_explicit_run_and_commits_before_http_and_restore() {
+    use axum::{Json, Router, extract::State, routing::post};
+    use protocol::ConfigChoice;
+    let root = tempfile::tempdir().unwrap();
+    let store = session_store::CombinedStore::new(
+        session_store::FsStore::new(root.path().join("sessions")).unwrap(),
+        session_store::FsWorkerStore::new(root.path().join("workers")).unwrap(),
+    );
+    let calls = Arc::new(AtomicU64::new(0));
+    let hook = Arc::new(std::sync::OnceLock::new());
+    let engine = Engine::<Box<dyn LlmClient>, Mutable, SessionHistoryMetadata>::new_annotated(
+        Box::new(OnRequestClient {
+            calls: calls.clone(),
+            hook: hook.clone(),
+        }),
+    );
+    let mut worker = Worker::new(
+        manifest(),
+        engine,
+        store.clone(),
+        WorkerWorkspaceContext::no_workspace(),
+        WorkerFilesystemAuthority::None,
+        Scope::empty(),
+    )
+    .await
+    .unwrap();
+    worker.engine_mut().set_system_prompt("fixture instruction");
+    worker.materialize_durable_session_head().await.unwrap();
+    let session = worker.session_id();
+    let segment = worker.segment_id();
+    let requests = Arc::new(AtomicU64::new(0));
+    let server_state = (store.clone(), session, segment, requests.clone());
+    let app=Router::new().route("/v1/chat/completions",post(|State((store,session,segment,calls)):State<(session_store::CombinedStore<session_store::FsStore,session_store::FsWorkerStore>,SessionId,SegmentId,Arc<AtomicU64>)>,Json(body):Json<serde_json::Value>|async move {
+        let entries=store.read_all(session,segment).unwrap();
+        assert!(entries.iter().any(|entry|matches!(entry,LogEntry::Extension {domain,payload,..} if domain==crate::configuration::APPLIED_DOMAIN && payload["key"]=="core.model" && payload["value"]=="fixture/new")));
+        assert_eq!(body["model"],"fixture-new");
+        calls.fetch_add(1,AtomicOrdering::SeqCst);
+        ([ ("content-type","text/event-stream") ],concat!(
+            "data: {\"id\":\"response-1\",\"object\":\"chat.completion.chunk\",\"created\":0,\"model\":\"fixture-new\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"done\"}}]}\n\n",
+            "data: {\"id\":\"response-1\",\"object\":\"chat.completion.chunk\",\"created\":0,\"model\":\"fixture-new\",\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n",
+            "data: [DONE]\n\n"))
+    })).with_state(server_state);
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    let new_model = manifest::ModelManifest {
+        scheme: Some(manifest::SchemeKind::OpenaiChat),
+        model_id: Some("fixture-new".into()),
+        base_url: Some(format!("http://{address}")),
+        auth: Some(manifest::AuthRef::None),
+        context_window: Some(20000),
+        ..Default::default()
+    };
+    worker
+        .register_config_owner(MainModelOwner {
+            initial: "initial".into(),
+            initial_model: worker.manifest.model.clone(),
+            models: std::collections::BTreeMap::from([("fixture/new".into(), new_model)]),
+            choices: vec![ConfigChoice {
+                label: "fixture/new".into(),
+                value: json!("fixture/new"),
+            }],
+        })
+        .unwrap();
+    let config = worker.config_handle();
+    hook.set(Box::new(move ||{
+        let event=config.handle(&Method::ConfigSet {request_id:"while-running".into(),key:"core.model".into(),expected_state_sequence:0,value:json!("fixture/new")}).unwrap();
+        assert!(matches!(event,Event::ConfigResult {result:ConfigResponse::Value {state},..} if state.effective=="initial" && state.pending==Some(json!("fixture/new"))));
+    }) as Box<dyn Fn()+Send+Sync>).ok().unwrap();
+    worker.run_text("first old-client run").await.unwrap();
+    assert_eq!(requests.load(AtomicOrdering::SeqCst), 0);
+    worker
+        .run_for_notification(protocol::InvokeKind::Notify)
+        .await
+        .unwrap();
+    assert_eq!(calls.load(AtomicOrdering::SeqCst), 2);
+    assert_eq!(requests.load(AtomicOrdering::SeqCst), 0);
+    assert_eq!(worker.manifest.model.model_id.as_deref(), Some("initial"));
+    worker.run_text("explicit new run").await.unwrap();
+    assert_eq!(requests.load(AtomicOrdering::SeqCst), 1);
+    assert_eq!(calls.load(AtomicOrdering::SeqCst), 2);
+    assert_eq!(
+        worker.manifest.model.model_id.as_deref(),
+        Some("fixture-new")
+    );
+    assert_eq!(worker.manifest.model.context_window, Some(20000));
+    let original = manifest();
+    drop(worker);
+    let mut restored = Worker::<Box<dyn LlmClient>, _>::restore_from_manifest_with_context(
+        session,
+        segment,
+        original,
+        store.clone(),
+        crate::PromptCatalogSource::builtins_only(),
+        WorkerWorkspaceContext::no_workspace(),
+        WorkerFilesystemAuthority::None,
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        restored.manifest.model.model_id.as_deref(),
+        Some("fixture-new")
+    );
+    assert_eq!(
+        restored.configuration.journal.lock().unwrap().states["core.model"].effective,
+        json!("fixture/new")
+    );
+    restored.run_text("restored pinned client").await.unwrap();
+    assert_eq!(requests.load(AtomicOrdering::SeqCst), 2);
+    let entries = store.read_all(session, segment).unwrap();
+    assert_eq!(entries.iter().filter(|entry|matches!(entry,LogEntry::Extension {domain,..} if domain==crate::configuration::APPLIED_DOMAIN)).count(),1);
+    server.abort();
+}
+
+#[derive(Clone)]
+struct FaultStore {
+    inner: session_store::FsStore,
+    fail: Arc<AtomicU64>,
+}
+impl Store for FaultStore {
+    fn append(
+        &self,
+        s: SessionId,
+        g: SegmentId,
+        e: &LogEntry,
+    ) -> Result<(), session_store::StoreError> {
+        let mode = if matches!(e,LogEntry::Extension {domain,..} if domain==crate::configuration::DOMAIN || domain==crate::configuration::APPLIED_DOMAIN)
+        {
+            self.fail.swap(0, AtomicOrdering::SeqCst)
+        } else {
+            0
+        };
+        if mode == 1 {
+            return Err(std::io::Error::other("fixture before commit").into());
+        }
+        self.inner.append(s, g, e)?;
+        if mode == 2 {
+            return Err(std::io::Error::other("fixture after commit").into());
+        }
+        Ok(())
+    }
+    fn read_all(
+        &self,
+        s: SessionId,
+        g: SegmentId,
+    ) -> Result<Vec<LogEntry>, session_store::StoreError> {
+        self.inner.read_all(s, g)
+    }
+    fn list_sessions(&self) -> Result<Vec<SessionId>, session_store::StoreError> {
+        self.inner.list_sessions()
+    }
+    fn list_segments(&self, s: SessionId) -> Result<Vec<SegmentId>, session_store::StoreError> {
+        self.inner.list_segments(s)
+    }
+    fn lookup_session_of(
+        &self,
+        g: SegmentId,
+    ) -> Result<Option<SessionId>, session_store::StoreError> {
+        self.inner.lookup_session_of(g)
+    }
+    fn create_segment(
+        &self,
+        s: SessionId,
+        g: SegmentId,
+        e: &[LogEntry],
+    ) -> Result<(), session_store::StoreError> {
+        self.inner.create_segment(s, g, e)
+    }
+    fn exists(&self, s: SessionId, g: SegmentId) -> Result<bool, session_store::StoreError> {
+        self.inner.exists(s, g)
+    }
+    fn read_entry_count(
+        &self,
+        s: SessionId,
+        g: SegmentId,
+    ) -> Result<usize, session_store::StoreError> {
+        self.inner.read_entry_count(s, g)
+    }
+    fn append_trace(
+        &self,
+        s: SessionId,
+        g: SegmentId,
+        e: &session_store::TraceEntry,
+    ) -> Result<(), session_store::StoreError> {
+        self.inner.append_trace(s, g, e)
+    }
+}
+
+#[tokio::test]
+async fn before_and_after_commit_errors_fence_effects_until_reopen() {
+    for during_apply in [false, true] {
+        for mode in [1, 2] {
+            let root = tempfile::tempdir().unwrap();
+            let store = FaultStore {
+                inner: session_store::FsStore::new(root.path()).unwrap(),
+                fail: Arc::new(AtomicU64::new(0)),
+            };
+            let mut worker = make_worker(store.clone()).await;
+            let actual = Arc::new(AtomicU64::new(1));
+            worker
+                .register_config_owner(FeatureOwner {
+                    actual: actual.clone(),
+                    boundary: ConfigApplyAt::RunBoundary,
+                    writable: true,
+                })
+                .unwrap();
+            if during_apply {
+                response(
+                    &worker,
+                    set("selection", 0, json!({"count":2,"enabled":true})),
+                );
+                store.fail.store(mode, AtomicOrdering::SeqCst);
+                assert!(worker.apply_pending_configuration().is_err());
+            } else {
+                store.fail.store(mode, AtomicOrdering::SeqCst);
+                assert!(matches!(
+                    response(
+                        &worker,
+                        set("selection", 0, json!({"count":2,"enabled":true}))
+                    ),
+                    ConfigResponse::Rejected {
+                        code: ConfigErrorCode::PersistenceFailed,
+                        ..
+                    }
+                ));
+            }
+            assert_eq!(actual.load(AtomicOrdering::SeqCst), 1);
+            assert!(worker.segment_state.ensure_append_allowed().is_err());
+            assert!(matches!(
+                response(
+                    &worker,
+                    set("different-request", 0, json!({"count":3,"enabled":true}))
+                ),
+                ConfigResponse::Rejected {
+                    code: ConfigErrorCode::Unavailable,
+                    ..
+                }
+            ));
+            assert!(
+                worker
+                    .run_text("must not call a changed client")
+                    .await
+                    .is_err()
+            );
+            let entries = store
+                .read_all(worker.session_id(), worker.segment_id())
+                .unwrap();
+            let restored = crate::configuration::SharedConfiguration::restore(&entries).unwrap();
+            if during_apply || mode == 2 {
+                let saved =
+                    restored.journal.lock().unwrap().states["feature.fixture.threshold"].clone();
+                assert_eq!(
+                    saved.effective["count"],
+                    if during_apply && mode == 2 { 2 } else { 1 }
+                );
+            }
+            let mut reopened =
+                make_worker(session_store::FsStore::new(root.path().join("reopen")).unwrap()).await;
+            reopened.configuration = restored;
+            let live = Arc::new(AtomicU64::new(1));
+            reopened
+                .register_config_owner(FeatureOwner {
+                    actual: live.clone(),
+                    boundary: ConfigApplyAt::RunBoundary,
+                    writable: true,
+                })
+                .unwrap();
+            if during_apply && mode == 2 {
+                assert_eq!(live.load(AtomicOrdering::SeqCst), 2);
+            }
+            if during_apply || mode == 2 {
+                reopened.apply_pending_configuration().unwrap();
+                assert_eq!(live.load(AtomicOrdering::SeqCst), 2);
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn controller_config_ack_precedes_subsequent_submit_application() {
+    let root = tempfile::tempdir().unwrap();
+    let store = session_store::CombinedStore::new(
+        session_store::FsStore::new(root.path().join("sessions")).unwrap(),
+        session_store::FsWorkerStore::new(root.path().join("workers")).unwrap(),
+    );
+    let mut worker = make_worker(store).await;
+    let actual = Arc::new(AtomicU64::new(1));
+    worker
+        .register_config_owner(FeatureOwner {
+            actual: actual.clone(),
+            boundary: ConfigApplyAt::RunBoundary,
+            writable: true,
+        })
+        .unwrap();
+    let (handle, shutdown, task) = crate::WorkerController::spawn_owned(worker, root.path())
+        .await
+        .unwrap();
+    let mut streams = crate::ipc::protocol_session::subscribe_worker_protocol_session(&handle);
+    handle
+        .send(set(
+            "through-protocol",
+            0,
+            json!({"count":2,"enabled":true}),
+        ))
+        .await
+        .unwrap();
+    tokio::time::timeout(Duration::from_secs(5),async {
+        loop { if let Event::ConfigResult {request_id,result}=streams.events.recv().await.unwrap() {
+            if request_id=="through-protocol" {assert!(matches!(result,ConfigResponse::Value {state} if state.pending.is_some() && state.effective["count"]==1));break;}
+        }}
+    }).await.unwrap();
+    assert_eq!(actual.load(AtomicOrdering::SeqCst), 1);
+    handle
+        .send(Method::Submit {
+            submission_request_id: "after-setting".into(),
+            input: vec![protocol::Segment::text("execute")],
+        })
+        .await
+        .unwrap();
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            if actual.load(AtomicOrdering::SeqCst) == 2 {
+                break;
+            }
+            let _ = streams.events.recv().await.unwrap();
+        }
+    })
+    .await
+    .unwrap();
+    assert!(handle.committed_entries().iter().any(|entry|matches!(entry,LogEntry::Extension {domain,..} if domain==crate::configuration::APPLIED_DOMAIN)));
+    handle
+        .send(Method::Shutdown {
+            command: protocol::WorkerCommandEnvelope::new(1),
+        })
+        .await
+        .unwrap();
+    let _ = tokio::time::timeout(Duration::from_secs(5), shutdown)
+        .await
+        .unwrap();
+    task.await.unwrap();
+}
+
+#[tokio::test]
+async fn pause_continue_applies_but_notification_continuation_does_not() {
+    for explicit in [false, true] {
+        let root = tempfile::tempdir().unwrap();
+        let store = session_store::FsStore::new(root.path()).unwrap();
+        let mut engine =
+            Engine::<Box<dyn LlmClient>, Mutable, SessionHistoryMetadata>::new_annotated(Box::new(
+                crate::worker::build_summary_prompt_tests::PauseResumeClient::new(),
+            ));
+        let tool_calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        engine.register_tool(
+            crate::worker::build_summary_prompt_tests::counting_pending_tool(tool_calls.clone()),
+        );
+        let mut worker = Worker::new(
+            manifest(),
+            engine,
+            store.clone(),
+            WorkerWorkspaceContext::no_workspace(),
+            WorkerFilesystemAuthority::None,
+            Scope::empty(),
+        )
+        .await
+        .unwrap();
+        let actual = Arc::new(AtomicU64::new(1));
+        worker
+            .register_config_owner(FeatureOwner {
+                actual: actual.clone(),
+                boundary: ConfigApplyAt::RunBoundary,
+                writable: true,
+            })
+            .unwrap();
+        worker.add_pre_tool_call_hook(crate::worker::build_summary_prompt_tests::PauseOnceHook {
+            should_pause: Arc::new(std::sync::atomic::AtomicBool::new(true)),
+        });
+        let result = tokio::time::timeout(Duration::from_secs(5), worker.run_text("pause fixture"))
+            .await
+            .unwrap();
+        assert!(matches!(result.unwrap(), WorkerRunResult::Paused));
+        response(&worker, set("paused", 0, json!({"count":2,"enabled":true})));
+        if explicit {
+            worker.resume().await.unwrap();
+        } else {
+            worker.resume_for_notification().await.unwrap();
+        }
+        assert_eq!(
+            actual.load(AtomicOrdering::SeqCst),
+            if explicit { 2 } else { 1 }
+        );
+        assert_eq!(tool_calls.load(AtomicOrdering::SeqCst), 1);
+        let entries = store
+            .read_all(worker.session_id(), worker.segment_id())
+            .unwrap();
+        assert!(entries.iter().any(|entry|matches!(entry,LogEntry::RunResumed {source,..} if *source==if explicit {protocol::RunResumeSource::Pause}else{protocol::RunResumeSource::Notification})));
+    }
+}
+
+struct NamedOwner {
+    owner: String,
+    key: String,
+}
+impl<St: Store + Clone + 'static> TypedConfigOwner<Box<dyn LlmClient>, St> for NamedOwner {
+    type Value = u64;
+    fn descriptor(&self) -> ConfigDescriptor {
+        ConfigDescriptor {
+            key: self.key.clone(),
+            owner: self.owner.clone(),
+            value_schema: json!({"type":"integer"}),
+            writable: true,
+            apply_at: ConfigApplyAt::RunBoundary,
+            choices: vec![],
+        }
+    }
+    fn initial_value(&self) -> u64 {
+        0
+    }
+    fn validate(&self, _: &u64) -> Result<(), String> {
+        Ok(())
+    }
+    fn prepare(
+        &self,
+        _: &Worker<Box<dyn LlmClient>, St>,
+        value: u64,
+    ) -> Result<PreparedConfig<Box<dyn LlmClient>, St>, String> {
+        Ok(PreparedConfig {
+            recovery: json!(value),
+            apply: Box::new(|_| {}),
+        })
+    }
+}
+#[tokio::test]
+async fn owner_registration_rejects_noncanonical_or_ambiguous_names() {
+    let root = tempfile::tempdir().unwrap();
+    let mut worker = make_worker(session_store::FsStore::new(root.path()).unwrap()).await;
+    for (owner, key) in [
+        ("fixture.part", "feature.fixture.part.value"),
+        ("Fixture", "feature.Fixture.value"),
+        ("fixture", "feature.fixture.Value"),
+        ("fixture", "feature.fixture."),
+        ("fixture", "feature.fixture..value"),
+        ("fixture", "feature.fixture.value "),
+        ("fixture", "core.value"),
+    ] {
+        assert!(
+            worker
+                .register_config_owner(NamedOwner {
+                    owner: owner.into(),
+                    key: key.into()
+                })
+                .is_err(),
+            "{owner}: {key}"
+        );
+    }
+    let owner = || NamedOwner {
+        owner: "fixture".into(),
+        key: "feature.fixture.nested.value".into(),
+    };
+    worker.register_config_owner(owner()).unwrap();
+    assert!(worker.register_config_owner(owner()).is_err());
+}
+
+#[tokio::test]
+async fn controller_preparation_failure_publishes_durable_authoritative_state_without_applied_history()
+ {
+    let root = tempfile::tempdir().unwrap();
+    let store = session_store::CombinedStore::new(
+        session_store::FsStore::new(root.path().join("sessions")).unwrap(),
+        session_store::FsWorkerStore::new(root.path().join("workers")).unwrap(),
+    );
+    let mut worker = make_worker(store.clone()).await;
+    let actual = Arc::new(AtomicU64::new(1));
+    worker
+        .register_config_owner(FeatureOwner {
+            actual: actual.clone(),
+            boundary: ConfigApplyAt::RunBoundary,
+            writable: true,
+        })
+        .unwrap();
+    let session = worker.session_id();
+    let segment = worker.segment_id();
+    let (handle, shutdown, task) = crate::WorkerController::spawn_owned(worker, root.path())
+        .await
+        .unwrap();
+    let mut streams = crate::ipc::protocol_session::subscribe_worker_protocol_session(&handle);
+    handle
+        .send(set("prepare-failure", 0, json!({"count":9,"enabled":true})))
+        .await
+        .unwrap();
+    handle
+        .send(Method::Submit {
+            submission_request_id: "fail-boundary".into(),
+            input: vec![protocol::Segment::text("execute")],
+        })
+        .await
+        .unwrap();
+    let published = tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            if let Event::ConfigResult {
+                request_id,
+                result: ConfigResponse::Value { state },
+            } = streams.events.recv().await.unwrap()
+            {
+                if request_id.is_empty() && state.failure.is_some() {
+                    break state;
+                }
+            }
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(actual.load(AtomicOrdering::SeqCst), 1);
+    assert_eq!(published.effective["count"], 1);
+    assert_eq!(published.pending.as_ref().unwrap()["count"], 9);
+    let entries = store.read_all(session, segment).unwrap();
+    assert!(!entries.iter().any(|entry| matches!(entry, LogEntry::Extension {domain,..} if domain==crate::configuration::APPLIED_DOMAIN)));
+    let restored = crate::configuration::SharedConfiguration::restore(&entries).unwrap();
+    assert_eq!(
+        restored.journal.lock().unwrap().states["feature.fixture.threshold"],
+        published
+    );
+    handle
+        .send(Method::ConfigGet {
+            request_id: "reread-failure".into(),
+            key: "feature.fixture.threshold".into(),
+        })
+        .await
+        .unwrap();
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            if let Event::ConfigResult {
+                request_id,
+                result: ConfigResponse::Value { state },
+            } = streams.events.recv().await.unwrap()
+            {
+                if request_id == "reread-failure" {
+                    assert_eq!(state, published);
+                    break;
+                }
+            }
+        }
+    })
+    .await
+    .unwrap();
+    handle
+        .send(Method::Shutdown {
+            command: protocol::WorkerCommandEnvelope::new(1),
+        })
+        .await
+        .unwrap();
+    tokio::time::timeout(Duration::from_secs(5), shutdown)
+        .await
+        .unwrap()
+        .unwrap();
+    task.await.unwrap();
+}

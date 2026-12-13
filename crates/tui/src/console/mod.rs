@@ -1069,6 +1069,10 @@ async fn handle_console_event<T: Socket>(
 ) -> Result<(), Box<dyn std::error::Error>> {
     match event {
         ConsoleEvent::Parent(Some(event)) => {
+            let refresh_model = matches!(event, Event::Snapshot { .. } | Event::Greeting { .. });
+            if matches!(event, Event::Error { .. }) {
+                app.model_config_delivery_failed();
+            }
             if matches!(event, Event::Snapshot { .. }) {
                 // Reconnect rebuilds the selected body from its own snapshot,
                 // never from the parent's discovery-only metadata.
@@ -1082,6 +1086,10 @@ async fn handle_console_event<T: Socket>(
             if let Some(method) = app.handle_worker_event(event) {
                 send_console_method(app, client, &method).await?;
             }
+            if refresh_model {
+                let method = app.refresh_model_config();
+                send_console_method(app, client, &method).await?;
+            }
             client.sync_internal_worker(app);
         }
         ConsoleEvent::Parent(None) => {
@@ -1090,6 +1098,7 @@ async fn handle_console_event<T: Socket>(
             }
             app.cancel_completion();
             app.connected = false;
+            app.model_config_delivery_failed();
             app.mark_orphan_compacts_incomplete();
             app.push_error("Connection lost");
         }
@@ -1163,7 +1172,7 @@ async fn run_loop<T: Socket>(
             &mut upload_rx,
             app.connected,
             client.next_console_event(),
-            app.running || app.selected_worker_view().running,
+            app.running || app.selected_worker_view().running || app.model_config_needs_tick(),
             animation_tick.tick(),
         )
         .await
@@ -1173,7 +1182,7 @@ async fn run_loop<T: Socket>(
             }
             LoopInput::Upload(result) => client.finish_upload(app, result).await,
             LoopInput::Worker(event) => handle_console_event(app, client, event?).await?,
-            LoopInput::Tick => {}
+            LoopInput::Tick => app.expire_model_config(),
         }
 
         terminal.draw(|f| ui::draw(f, app))?;
@@ -1231,6 +1240,17 @@ async fn send_console_method<T: Socket>(
     client: &mut ConsoleConnection<T>,
     method: &Method,
 ) -> Result<(), Box<dyn std::error::Error>> {
+    if matches!(
+        method,
+        Method::Submit { .. }
+            | Method::Notify { .. }
+            | Method::Resume { .. }
+            | Method::ContinuePending { .. }
+    ) && app.model_config_blocks_run()
+    {
+        app.restore_unsent_run(method);
+        return Ok(());
+    }
     if let Method::ListCompletions {
         kind: protocol::CompletionKind::FeatureArgument,
         prefix,
@@ -1267,6 +1287,14 @@ async fn send_console_method<T: Socket>(
             if input.iter().any(|segment| matches!(segment, Segment::UploadedFile { .. }))
     );
     if let Err(error) = client.send(method).await {
+        if matches!(
+            method,
+            Method::ConfigList { .. } | Method::ConfigGet { .. } | Method::ConfigSet { .. }
+        ) {
+            app.model_config_delivery_failed();
+            app.push_error(format!("Settings delivery failed: {error}. The outcome may be unknown; no new change was retried automatically."));
+            return Ok(());
+        }
         if matches!(method, Method::Submit { .. } | Method::Notify { .. }) {
             app.restore_unsent_run(method);
             app.push_error(format!(
@@ -2284,6 +2312,177 @@ mod tests {
         fn try_next(&mut self) -> Result<Option<String>, Self::Error> {
             Ok(None)
         }
+    }
+
+    #[tokio::test]
+    async fn model_connect_and_command_use_correlated_transport_before_resume() {
+        async fn next_method(peer: &mut client::transport::in_process::Peer) -> Method {
+            let frame = tokio::time::timeout(Duration::from_secs(2), peer.next())
+                .await
+                .expect("settings method timeout")
+                .expect("client connection closed");
+            protocol::stream::decode_method(&frame).unwrap()
+        }
+        use protocol::{
+            ConfigApplyAt, ConfigChoice, ConfigDescriptor, ConfigResponse, ConfigState,
+        };
+        let (socket, mut peer) = client::transport::in_process::Socket::pair();
+        let mut connection = ConsoleConnection {
+            client: Client::new(socket),
+            standalone_host: None,
+            backend_target: None,
+            staged_uploads: HashMap::new(),
+            typed_submissions: HashMap::new(),
+            active_uploads: 0,
+            internal_worker: None,
+            poll_internal_worker_first: false,
+        };
+        let mut app = App::new("test".into());
+        app.connected = true;
+        handle_console_event(
+            &mut app,
+            &mut connection,
+            ConsoleEvent::Parent(Some(Event::Snapshot {
+                session: protocol::SessionSnapshot {
+                    entries: vec![],
+                    pending_submissions: Default::default(),
+                },
+                greeting: test_greeting(),
+                state: protocol::WorkerStateSnapshot::initial(),
+                in_flight: Default::default(),
+                internal_workers: vec![],
+                sub_worker_restore_diagnostics: vec![],
+            })),
+        )
+        .await
+        .unwrap();
+        let Method::ConfigList { request_id } = next_method(&mut peer).await else {
+            panic!("connect discovers settings");
+        };
+        handle_console_event(
+            &mut app,
+            &mut connection,
+            ConsoleEvent::Parent(Some(Event::ConfigResult {
+                request_id,
+                result: ConfigResponse::Listed {
+                    settings: vec![ConfigDescriptor {
+                        key: "core.model".into(),
+                        owner: "core".into(),
+                        value_schema: serde_json::json!({"type":"string"}),
+                        writable: true,
+                        apply_at: ConfigApplyAt::RunBoundary,
+                        choices: vec![ConfigChoice {
+                            label: "Runtime custom".into(),
+                            value: serde_json::json!("catalog/custom"),
+                        }],
+                    }],
+                },
+            })),
+        )
+        .await
+        .unwrap();
+        let Method::ConfigGet { request_id, .. } = next_method(&mut peer).await else {
+            panic!("connect reads current state");
+        };
+        let state = ConfigState {
+            key: "core.model".into(),
+            state_sequence: 5,
+            effective: serde_json::json!("catalog/old"),
+            pending: None,
+            failure: None,
+        };
+        handle_console_event(
+            &mut app,
+            &mut connection,
+            ConsoleEvent::Parent(Some(Event::ConfigResult {
+                request_id,
+                result: ConfigResponse::Value {
+                    state: state.clone(),
+                },
+            })),
+        )
+        .await
+        .unwrap();
+        app.set_worker_status(WorkerStatus::Paused);
+        handle_key(&mut app, key(KeyCode::Char(':')));
+        for c in "model catalog/custom".chars() {
+            handle_key(&mut app, key(KeyCode::Char(c)));
+        }
+        let method = handle_key(&mut app, key(KeyCode::Enter)).unwrap();
+        send_console_method(&mut app, &mut connection, &method)
+            .await
+            .unwrap();
+        let Method::ConfigGet { request_id, .. } = next_method(&mut peer).await else {
+            panic!("selection reads state sequence");
+        };
+        handle_console_event(
+            &mut app,
+            &mut connection,
+            ConsoleEvent::Parent(Some(Event::ConfigResult {
+                request_id,
+                result: ConfigResponse::Value {
+                    state: state.clone(),
+                },
+            })),
+        )
+        .await
+        .unwrap();
+        let Method::ConfigSet {
+            request_id,
+            value,
+            expected_state_sequence,
+            ..
+        } = next_method(&mut peer).await
+        else {
+            panic!("selection uses shared set");
+        };
+        assert_eq!(value, "catalog/custom");
+        assert_eq!(expected_state_sequence, 5);
+        let resume = Method::Resume {
+            command: protocol::WorkerCommandEnvelope::new(123),
+        };
+        send_console_method(&mut app, &mut connection, &resume)
+            .await
+            .unwrap();
+        let mut accepted = state;
+        accepted.state_sequence = 6;
+        accepted.pending = Some(serde_json::json!("catalog/custom"));
+        handle_console_event(
+            &mut app,
+            &mut connection,
+            ConsoleEvent::Parent(Some(Event::ConfigResult {
+                request_id,
+                result: ConfigResponse::Value {
+                    state: accepted.clone(),
+                },
+            })),
+        )
+        .await
+        .unwrap();
+        let Method::ConfigGet { request_id, .. } = next_method(&mut peer).await else {
+            panic!("unconfirmed config must not let Resume reach transport");
+        };
+        assert!(
+            app.model_config_blocks_run(),
+            "Get reconciliation is still required after acceptance"
+        );
+        handle_console_event(
+            &mut app,
+            &mut connection,
+            ConsoleEvent::Parent(Some(Event::ConfigResult {
+                request_id,
+                result: ConfigResponse::Value { state: accepted },
+            })),
+        )
+        .await
+        .unwrap();
+        send_console_method(&mut app, &mut connection, &resume)
+            .await
+            .unwrap();
+        assert!(matches!(
+            next_method(&mut peer).await,
+            Method::Resume { .. }
+        ));
     }
 
     // Component coverage: real key routing, App admission, Console transport glue,

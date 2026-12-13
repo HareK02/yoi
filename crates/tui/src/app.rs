@@ -387,6 +387,8 @@ pub struct App {
     /// just-restored display.
     rewind_refresh_fence: bool,
     greeting: Option<protocol::Greeting>,
+    model_config: crate::model_config::ModelConfig,
+    config_applied_entries: std::collections::HashSet<String>,
     /// In-TUI mirror of the Worker's session task store, reconstructed
     /// directly from observed `TaskCreate` / `TaskUpdate` tool calls and
     /// `[Session TaskStore snapshot]` system messages — no protocol
@@ -470,6 +472,8 @@ impl App {
             rewind_entries: Vec::new(),
             rewind_refresh_fence: false,
             greeting: None,
+            model_config: crate::model_config::ModelConfig::default(),
+            config_applied_entries: std::collections::HashSet::new(),
             task_store: TaskStore::new(),
             text_selection: TextSelectionState::default(),
             task_pane_open: false,
@@ -1301,6 +1305,9 @@ impl App {
     }
 
     pub fn submit_input(&mut self) -> Option<Method> {
+        if self.model_config_blocks_run() {
+            return None;
+        }
         if let Some(method) = self.pending_delivery(false) {
             return method;
         }
@@ -1335,6 +1342,9 @@ impl App {
     }
 
     pub fn submit_notify_input(&mut self) -> Option<Method> {
+        if self.model_config_blocks_run() {
+            return None;
+        }
         if let Some(method) = self.pending_delivery(true) {
             return method;
         }
@@ -1781,6 +1791,33 @@ impl App {
         }
 
         match event {
+            Event::Greeting { greeting } => {
+                self.context_window = greeting.context_window;
+                let context_usage = greeting.context_usage.or_else(|| {
+                    (greeting.context_window > 0).then_some(protocol::ContextUsage {
+                        tokens: greeting.context_tokens,
+                        source: protocol::ContextTokenSource::Estimated,
+                    })
+                });
+                self.session_context_tokens =
+                    context_usage.map(|usage| usage.tokens).unwrap_or_default();
+                self.session_context_source = context_usage.map(|usage| usage.source);
+                self.greeting = Some(greeting.clone());
+                if let Some(block) = self
+                    .blocks
+                    .iter_mut()
+                    .find(|block| matches!(block, Block::Greeting(_)))
+                {
+                    *block = Block::Greeting(greeting);
+                }
+            }
+            Event::ConfigResult { request_id, result } => {
+                let (method, message) = self.model_config.response(&request_id, result);
+                if let Some(message) = message {
+                    self.push_command_diagnostic(message);
+                }
+                return method;
+            }
             Event::SubmissionAccepted {
                 submission_request_id,
                 ..
@@ -1841,11 +1878,17 @@ impl App {
                 }
                 self.assistant_streaming = false;
             }
-            Event::SessionEntryCommitted { entry } => {
-                if let protocol::SessionSnapshotEntryData::RunError { message, .. } = entry.data {
-                    self.push_durable_run_error(message);
+            Event::SessionEntryCommitted { entry } => match entry.data {
+                protocol::SessionSnapshotEntryData::RunError { message, .. } => {
+                    self.push_durable_run_error(message)
                 }
-            }
+                protocol::SessionSnapshotEntryData::ConfigApplied {
+                    key,
+                    previous,
+                    value,
+                } => self.push_config_applied(&entry.entry_id, &key, &previous, &value),
+                _ => {}
+            },
             Event::SystemItem { item, .. } => {
                 self.apply_system_item(&item);
                 self.assistant_streaming = false;
@@ -2875,6 +2918,15 @@ impl App {
             self.input_mode = CommandInputMode::Composer;
             self.command_completion_selected = None;
         }
+        if let Some(command) = result.model_command {
+            return match self.model_config.command(command) {
+                Ok(method) => Some(method),
+                Err(message) => {
+                    self.push_command_diagnostic(message);
+                    None
+                }
+            };
+        }
         let mut method = result.method;
         if let Some(Method::Compact { .. }) = method {
             method = Some(Method::Compact {
@@ -2885,6 +2937,62 @@ impl App {
             return self.request_rewind_picker();
         }
         method
+    }
+
+    pub fn refresh_model_config(&mut self) -> Method {
+        self.model_config.refresh()
+    }
+
+    pub fn model_config_needs_tick(&self) -> bool {
+        self.model_config.has_deadline()
+    }
+
+    pub fn expire_model_config(&mut self) {
+        if self.model_config.expire(Instant::now()) {
+            self.push_error("Model settings response timed out; outcome is unknown. Retry :model with the same reference for an unconfirmed change, or :model to reload a read.");
+        }
+    }
+
+    pub fn model_config_delivery_failed(&mut self) {
+        if self.model_config.delivery_failed() {
+            self.push_error("Model change confirmation is unknown. Retry :model with the same reference to reconcile before starting another run.");
+        }
+    }
+
+    pub fn model_config_blocks_run(&mut self) -> bool {
+        if self.model_config.blocks_run() {
+            self.push_error("Wait for the model settings response before sending or continuing. If delivery failed, retry :model with the same reference.");
+            true
+        } else if self
+            .model_config
+            .state
+            .as_ref()
+            .is_some_and(|state| state.failure.is_some())
+        {
+            self.push_error("Model preparation failed. Use :model to inspect or select another model before sending or continuing.");
+            true
+        } else {
+            false
+        }
+    }
+
+    fn push_config_applied(
+        &mut self,
+        entry_id: &str,
+        key: &str,
+        previous: &serde_json::Value,
+        value: &serde_json::Value,
+    ) {
+        if !self.config_applied_entries.insert(entry_id.to_owned()) {
+            return;
+        }
+        self.blocks.push(Block::SystemMessage {
+            text: format!(
+                "Configuration applied: {key}: {} → {}",
+                crate::model_config::display_value(previous),
+                crate::model_config::display_value(value)
+            ),
+        });
     }
 
     fn push_command_diagnostic(&mut self, message: impl Into<String>) {
@@ -3315,6 +3423,7 @@ impl App {
     ) {
         self.cancel_completion_requests();
         self.run_error_messages.clear();
+        self.config_applied_entries.clear();
         self.turn_index = 0;
         self.blocks.clear();
         self.cache = FileCache::new();
@@ -3329,6 +3438,13 @@ impl App {
         for entry in &session.entries {
             use protocol::{SessionContentPart, SessionMessageRole, SessionSnapshotEntryData};
             match &entry.data {
+                SessionSnapshotEntryData::ConfigApplied {
+                    key,
+                    previous,
+                    value,
+                } => {
+                    self.push_config_applied(&entry.entry_id, key, previous, value);
+                }
                 SessionSnapshotEntryData::UserInput { segments } => {
                     self.rewind_entries.push(RewindEntry {
                         entry_id: entry.entry_id.clone(),
@@ -6963,5 +7079,137 @@ mod completion_correlation_tests {
         assert!(app.completion.as_ref().unwrap().entries.is_empty());
         app.handle_worker_event(reply(&request, "current"));
         assert_eq!(app.completion.as_ref().unwrap().entries[0].value, "current");
+    }
+}
+
+#[cfg(test)]
+mod model_config_ui_tests {
+    use super::*;
+    use protocol::{
+        ConfigResponse, ConfigState, SessionEntryProvenance, SessionSnapshotEntry,
+        SessionSnapshotEntryData,
+    };
+    use serde_json::json;
+
+    fn command(app: &mut App, text: &str) -> Option<Method> {
+        app.enter_command_mode();
+        app.command_input.insert_str(text);
+        app.submit_command()
+    }
+
+    #[test]
+    fn model_command_while_running_uses_shared_cas_route_and_waits_before_input() {
+        let mut app = App::new("test".into());
+        app.connected = true;
+        app.running = true;
+        app.input.insert_str("keep this draft");
+        let Method::ConfigGet { request_id, key } = command(&mut app, "model catalog/new").unwrap()
+        else {
+            panic!("model uses common read");
+        };
+        assert_eq!(key, "core.model");
+        assert!(app.submit_input().is_none());
+        let Method::ConfigSet {
+            request_id,
+            expected_state_sequence,
+            value,
+            ..
+        } = app
+            .handle_worker_event(Event::ConfigResult {
+                request_id,
+                result: ConfigResponse::Value {
+                    state: ConfigState {
+                        key,
+                        state_sequence: 11,
+                        effective: json!("catalog/old"),
+                        pending: None,
+                        failure: None,
+                    },
+                },
+            })
+            .unwrap()
+        else {
+            panic!("model uses common set");
+        };
+        assert_eq!(expected_state_sequence, 11);
+        assert_eq!(value, "catalog/new");
+        assert!(app.submit_input().is_none());
+        let Some(Method::ConfigGet { request_id, .. }) =
+            app.handle_worker_event(Event::ConfigResult {
+                request_id,
+                result: ConfigResponse::Value {
+                    state: ConfigState {
+                        key: "core.model".into(),
+                        state_sequence: 12,
+                        effective: json!("catalog/old"),
+                        pending: Some(json!("catalog/new")),
+                        failure: None,
+                    },
+                },
+            })
+        else {
+            panic!("accepted write needs fresh read");
+        };
+        assert!(app.submit_input().is_none());
+        app.handle_worker_event(Event::ConfigResult {
+            request_id,
+            result: ConfigResponse::Value {
+                state: ConfigState {
+                    key: "core.model".into(),
+                    state_sequence: 12,
+                    effective: json!("catalog/old"),
+                    pending: Some(json!("catalog/new")),
+                    failure: None,
+                },
+            },
+        });
+        assert!(matches!(app.submit_input(), Some(Method::Submit { .. })));
+        assert!(app.blocks.iter().any(|block| matches!(block, Block::Alert { message, .. } if message.contains("Model current: catalog/old; pending: catalog/new"))));
+    }
+
+    #[test]
+    fn applied_entry_has_same_live_and_restored_position_and_is_deduplicated() {
+        let entry = SessionSnapshotEntry {
+            entry_id: "applied-entry".into(),
+            timestamp: 1,
+            provenance: SessionEntryProvenance::BackendInstruction,
+            derived_from: Vec::new(),
+            use_policy: None,
+            data: SessionSnapshotEntryData::ConfigApplied {
+                key: "core.model".into(),
+                previous: json!("catalog/old"),
+                value: json!("catalog/new"),
+            },
+        };
+        let mut app = App::new("test".into());
+        for _ in 0..2 {
+            app.handle_worker_event(Event::SessionEntryCommitted {
+                entry: entry.clone(),
+            });
+        }
+        let messages = |app: &App| {
+            app.blocks
+                .iter()
+                .filter_map(|block| match block {
+                    Block::SystemMessage { text } => Some(text.clone()),
+                    _ => None,
+                })
+                .collect::<Vec<_>>()
+        };
+        let live = messages(&app);
+        assert_eq!(
+            live,
+            ["Configuration applied: core.model: catalog/old → catalog/new"]
+        );
+        app.restore_session(
+            &protocol::SessionSnapshot {
+                entries: vec![entry.clone()],
+                pending_submissions: Default::default(),
+            },
+            None,
+        );
+        assert_eq!(messages(&app), live);
+        app.handle_worker_event(Event::SessionEntryCommitted { entry });
+        assert_eq!(messages(&app), live);
     }
 }

@@ -12,6 +12,7 @@ mod edit;
 mod file_target;
 mod glob;
 mod grep;
+mod import_attachment;
 mod read;
 mod routing;
 mod search_target;
@@ -27,6 +28,7 @@ pub use edit::{edit_tool, routed_edit_tool};
 pub use error::ToolsError;
 pub use glob::{glob_tool, routed_glob_tool};
 pub use grep::{grep_tool, routed_grep_tool};
+pub use import_attachment::import_attachment_tool;
 pub use read::{
     ReadSource, read_tool, routed_read_tool, routed_read_tool_with_attachments,
     routed_read_tool_with_output,

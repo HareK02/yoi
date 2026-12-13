@@ -171,6 +171,14 @@ impl ToolServerHandle {
         Ok(())
     }
 
+    pub(crate) fn has_pending(&self) -> bool {
+        !self
+            .pending
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .is_empty()
+    }
+
     /// Build deterministic tool definitions sorted by tool name.
     pub fn tool_definitions_sorted(&self) -> Vec<LlmToolDefinition> {
         let guard = self.tools.lock().unwrap_or_else(|e| e.into_inner());

@@ -16,6 +16,8 @@ mod chat_delegation_connected;
 mod chat_tests;
 #[path = "core_worker_connected_tests.rs"]
 mod core_worker_connected;
+#[path = "drive_common_authorization_tests.rs"]
+mod drive_common_authorization;
 #[path = "external_spawn_connected_tests.rs"]
 mod external_spawn_connected;
 #[path = "journal_native_authority_tests.rs"]
