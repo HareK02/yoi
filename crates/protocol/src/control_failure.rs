@@ -14,7 +14,7 @@ macro_rules! control_causes {
         #[serde(rename_all = "snake_case")]
         #[cfg_attr(feature = "json-schema", derive(schemars::JsonSchema))]
         #[cfg_attr(feature = "typescript", derive(ts_rs::TS))]
-        pub enum RuntimeControlCause { $($variant),+ }
+        pub enum RuntimeControlCause { $(#[serde(rename = $reason)] $variant),+ }
 
         impl RuntimeControlCause {
             pub const ALL: &'static [Self] = &[$(Self::$variant),+];
@@ -283,6 +283,9 @@ mod tests {
 
     #[test]
     fn all_control_causes_use_the_same_safe_contract_for_every_audience() {
+        for cause in RuntimeControlCause::ALL {
+            assert_eq!(serde_json::to_value(cause).unwrap(), cause.reason());
+        }
         roundtrip::<error_contract::Browser>();
         roundtrip::<error_contract::Tool>();
         roundtrip::<error_contract::InternalTransfer>();
