@@ -734,26 +734,16 @@ async fn model_alias_reuse_rejects_old_attachment_and_content_observations() {
         "coordinate reuse is not observation reuse"
     );
     let before = f.client.content_read_checks.load(Ordering::SeqCst);
-    let observed_before = f.client.content_observations.load(Ordering::SeqCst);
+    let observations_before = f.client.content_observations.load(Ordering::SeqCst);
     let reads_before = f.client.content_reads.load(Ordering::SeqCst);
     assert!(f.execute("Invoke", old_read).await.is_err());
-    // Host may reobserve current metadata (and authorize that observation) before comparing
-    // the old generation validator. That is not dispatch of the stale content operation.
-    let observations = f.client.content_observations.load(Ordering::SeqCst) - observed_before;
-    let checks = f.client.content_read_checks.load(Ordering::SeqCst) - before;
+    assert_eq!(f.client.content_read_checks.load(Ordering::SeqCst), before);
     assert_eq!(
-        checks, observations,
-        "only metadata observation authorizes a read"
+        f.client.content_observations.load(Ordering::SeqCst),
+        observations_before,
+        "stale lifetime must reject before checkout_observe entry"
     );
-    assert!(observations > 0, "the Host rechecks the live projection");
-    assert_eq!(
-        f.client.content_reads.load(Ordering::SeqCst),
-        reads_before,
-        "stale lifetime must not dispatch any content read"
-    );
-    eprintln!(
-        "stale lifetime: authorization_checks={checks}, observations={observations}, content_dispatches=0"
-    );
+    assert_eq!(f.client.content_reads.load(Ordering::SeqCst), reads_before);
     assert!(f.execute("Invoke", old_detach).await.is_err());
     assert_eq!(f.client.catalog.state.lock().unwrap().attachments.len(), 1);
     assert!(
@@ -821,9 +811,61 @@ async fn model_content_entry_never_grants_read_or_write_authority() {
     }
     let (read, _) = f.request(&files[0], "read", json!({})).await;
     f.client.content_denied.store(true, Ordering::SeqCst);
+    let checks_before = f.client.content_read_checks.load(Ordering::SeqCst);
+    let reads_before = f.client.content_reads.load(Ordering::SeqCst);
     assert!(
         f.execute("Invoke", read).await.is_err(),
         "current authority is rechecked"
+    );
+    assert!(f.client.content_read_checks.load(Ordering::SeqCst) > checks_before);
+    assert_eq!(f.client.content_reads.load(Ordering::SeqCst), reads_before);
+    f.client.content_denied.store(false, Ordering::SeqCst);
+    let (read, _) = f.invoke(&files[0], "read", json!({})).await;
+    assert_eq!(
+        f.client.content_reads.load(Ordering::SeqCst),
+        reads_before + 1
+    );
+    assert!(
+        read["content"]
+            .as_str()
+            .unwrap()
+            .contains("isolated content")
+    );
+}
+
+#[tokio::test]
+async fn model_same_generation_content_change_rejects_old_validator_until_refresh() {
+    let f = Fixture::new(true, false);
+    let (_, _, entries) = create_and_attach(&f).await;
+    let checkout = selected(&entries, "/checkouts");
+    let (_, files) = f.invoke(&checkout, "list", json!({})).await;
+    let (old_read, _) = f.request(&files[0], "read", json!({})).await;
+    // Change file state, not the attachment lifetime. A different length avoids timestamp granularity.
+    let changed = "changed content in the same attachment\n";
+    std::fs::write(f._directory.path().join("sample.txt"), changed).unwrap();
+    let checks_before = f.client.content_read_checks.load(Ordering::SeqCst);
+    let observations_before = f.client.content_observations.load(Ordering::SeqCst);
+    let reads_before = f.client.content_reads.load(Ordering::SeqCst);
+    assert!(f.execute("Invoke", old_read).await.is_err());
+    assert!(f.client.content_read_checks.load(Ordering::SeqCst) > checks_before);
+    assert!(
+        f.client.content_observations.load(Ordering::SeqCst) > observations_before,
+        "same lifetime must still reach live observation before full-validator rejection"
+    );
+    assert_eq!(f.client.content_reads.load(Ordering::SeqCst), reads_before);
+    f.execute("Inspect", json!({"path":files[0], "refresh":true}))
+        .await
+        .unwrap();
+    let (read, _) = f.invoke(&files[0], "read", json!({})).await;
+    assert_eq!(
+        f.client.content_reads.load(Ordering::SeqCst),
+        reads_before + 1
+    );
+    assert!(
+        read["content"]
+            .as_str()
+            .unwrap()
+            .contains(changed.trim_end())
     );
 }
 

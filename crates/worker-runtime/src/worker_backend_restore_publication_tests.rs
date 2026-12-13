@@ -576,6 +576,49 @@ mod publication {
         // Only a fresh request from a fresh observation may create a replacement.
         let replacement_request = runtime.test_restore_request(&worker_ref);
         assert_ne!(replacement_request.request_id, request.request_id);
+        // Admission may return before activation finishes. Hold this replacement
+        // at the real activation boundary, then observe its autonomous owner and
+        // durable receipt rather than requiring completion within the call budget.
+        let (replacement_release, replacement_entered) = activation_gate(&fixture, true);
+        let replacing = runtime
+            .restore_worker_operation_scoped(scope, &worker_ref, replacement_request.clone())
+            .unwrap();
+        assert_eq!(
+            replacing.state,
+            server_api::WorkerRestoreState::ReconciliationRequired
+        );
+        let replacement_started = replacement_entered.recv_timeout(WAIT).unwrap();
+        assert_ne!(replacement_started.operation_id, started.operation_id);
+        let replacement_operation = durable_operation(&runtime, &worker_ref).unwrap();
+        assert_eq!(
+            replacement_operation.operation_id,
+            replacement_started.operation_id
+        );
+        assert_eq!(
+            replacement_operation.commit,
+            crate::runtime::RestoreCommitFact::Committed
+        );
+        let pending_record = runtime
+            .test_runtime_store()
+            .read_worker_record(&worker_ref)
+            .unwrap();
+        let pending_guard = serde_json::to_value(&pending_record.restore_guard).unwrap();
+        assert!(pending_guard["owners"][&replacement_request.request_id]["receipt"].is_null());
+        assert_eq!(pending_guard["owners"][&request.request_id], superseded);
+        assert!(fixture.backend.workers.lock().unwrap().is_empty());
+        replacement_release.release();
+        runtime.test_wait_restore_continuation(&worker_ref, replacement_started.operation_id, WAIT);
+        let settled_record = runtime
+            .test_runtime_store()
+            .read_worker_record(&worker_ref)
+            .unwrap();
+        let settled_guard = serde_json::to_value(&settled_record.restore_guard).unwrap();
+        assert_eq!(
+            settled_guard["owners"][&replacement_request.request_id]["receipt"]["state"],
+            "accepted"
+        );
+        // Only read the now-terminal receipt; this is not a new Restore intent
+        // or a caller-driven retry that makes an unfinished activation progress.
         let accepted = runtime
             .restore_worker_operation_scoped(scope, &worker_ref, replacement_request)
             .unwrap();

@@ -204,6 +204,109 @@ fn provider(router: Arc<WorkdirSessionRouter>) -> Arc<Provider> {
 }
 
 #[tokio::test]
+async fn call_lifetime_rejects_missing_malformed_and_foreign_stamps_before_observation() {
+    let dir = TempDir::new().unwrap();
+    std::fs::write(dir.path().join("file.txt"), "same").unwrap();
+    let router = Arc::new(WorkdirSessionRouter::new());
+    let alias = WorkdirAttachmentAlias::new("main").unwrap();
+    let hooked = HookedSession::new(&dir);
+    router.attach(alias.clone(), hooked.clone()).unwrap();
+    let p = provider(router.clone());
+    let path = "/checkouts/main/file.txt";
+    let valid = p
+        .node(path)
+        .await
+        .unwrap()
+        .unwrap()
+        .object
+        .validator
+        .unwrap();
+    let mut malformed = valid.clone();
+    malformed[0] ^= 1;
+    let mut forged = valid.clone();
+    forged[VALIDATOR_FORMAT.len()] ^= 1;
+    let mut extra = valid.clone();
+    extra.push(0);
+    hooked.on_next_observe(|_| panic!("stale admission reached the provider"));
+    for validator in [
+        None,
+        Some(Vec::new()),
+        Some(vec![0; DIGEST_LEN]),
+        Some(valid[..valid.len() - 1].to_vec()),
+        Some(extra),
+        Some(malformed),
+        Some(forged),
+    ] {
+        let result = p
+            .publication_for_call(&wip_protocol::Target {
+                path: path.into(),
+                validator,
+            })
+            .await;
+        assert!(matches!(result, Err(e) if e.code == ProtocolErrorCode::ValidatorMismatch));
+    }
+    for foreign_path in ["/checkouts/main/other.txt", "/checkouts/other/file.txt"] {
+        if foreign_path.contains("/other/") {
+            router
+                .attach(
+                    WorkdirAttachmentAlias::new("other").unwrap(),
+                    HookedSession::new(&dir),
+                )
+                .unwrap();
+        }
+        assert!(matches!(p.publication_for_call(&wip_protocol::Target {
+            path: foreign_path.into(), validator: Some(valid.clone()),
+        }).await, Err(e) if e.code == ProtocolErrorCode::ValidatorMismatch));
+    }
+    let mut restored = provider(router.clone());
+    Arc::get_mut(&mut restored).unwrap().incarnation = "restored-mount".into();
+    assert!(
+        matches!(restored.publication_for_call(&wip_protocol::Target {
+        path: path.into(), validator: Some(valid.clone()),
+    }).await, Err(e) if e.code == ProtocolErrorCode::ValidatorMismatch)
+    );
+    // Reuse the exact same Workdir/inode/content, not merely an equal file.
+    router.revoke_absent(&[], |_| Ok(())).unwrap();
+    router.attach(alias, hooked.clone()).unwrap();
+    assert!(matches!(p.publication_for_call(&wip_protocol::Target {
+        path: path.into(), validator: Some(valid),
+    }).await, Err(e) if e.code == ProtocolErrorCode::ValidatorMismatch));
+    assert!(hooked.observe_hook.lock().unwrap().take().is_some());
+    let fresh = p.node(path).await.unwrap().unwrap().object.validator;
+    assert!(
+        p.publication_for_call(&wip_protocol::Target {
+            path: path.into(),
+            validator: fresh,
+        })
+        .await
+        .unwrap()
+        .is_some()
+    );
+}
+
+#[tokio::test]
+async fn replacement_during_call_observation_never_observes_or_publishes_replacement() {
+    let dir = TempDir::new().unwrap();
+    std::fs::write(dir.path().join("file.txt"), "same").unwrap();
+    let router = Arc::new(WorkdirSessionRouter::new());
+    let alias = WorkdirAttachmentAlias::new("main").unwrap();
+    let hooked = HookedSession::new(&dir);
+    router.attach(alias.clone(), hooked.clone()).unwrap();
+    let p = provider(router.clone());
+    let path = "/checkouts/main/file.txt";
+    let validator = p.node(path).await.unwrap().unwrap().object.validator;
+    let replacement = HookedSession::new(&dir);
+    replacement.on_next_observe(|_| panic!("call followed a replaced alias"));
+    hooked.on_next_observe(move |_| {
+        router.revoke_absent(&[], |_| Ok(())).unwrap();
+        router.attach(alias, replacement).unwrap();
+    });
+    assert!(matches!(p.publication_for_call(&wip_protocol::Target {
+        path: path.into(), validator,
+    }).await, Err(e) if e.code == ProtocolErrorCode::ValidatorMismatch));
+}
+
+#[tokio::test]
 async fn checkout_wip_file_operations_share_core_and_keep_prior_read_boundary() {
     let dir = TempDir::new().unwrap();
     std::fs::write(dir.path().join("text.txt"), "旧 旧\n").unwrap();

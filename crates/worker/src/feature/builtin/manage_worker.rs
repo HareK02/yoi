@@ -2252,25 +2252,14 @@ mod tests {
             if request.path.ends_with("/authorization/check") {
                 let auth = serde_json::from_str(request.body.as_deref().unwrap()).unwrap();
                 self.authorizations.lock().unwrap().push(auth);
-                if self.denied.load(std::sync::atomic::Ordering::SeqCst) {
-                    use workdir::authorization::{
-                        HostAuthorizationClassification as C, HostAuthorizationFailure as F,
-                        HostAuthorizationReason as R,
-                    };
-                    let mut error =
-                        server_api::RepositoryApiError::new(403, "denied", "denied", Vec::new());
-                    error.authorization = Some(F::local(C::Denied, R::HostDenied));
-                    return Ok(WorkspaceResponse {
-                        content_type: Some("application/json".into()),
-                        status: 403,
-                        body: serde_json::to_string(&error).unwrap(),
-                    });
-                }
-                return Ok(WorkspaceResponse {
-                    content_type: Some("application/json".into()),
-                    status: 200,
-                    body: r#"{"scope":null}"#.into(),
-                });
+                return Ok(crate::worker::test_host_authorization_response(
+                    if self.denied.load(std::sync::atomic::Ordering::SeqCst) {
+                        403
+                    } else {
+                        200
+                    },
+                    r#"{"scope":null}"#.into(),
+                ));
             }
             if request.path.ends_with("/authorization/bound-check") {
                 let auth = serde_json::from_str(request.body.as_deref().unwrap()).unwrap();

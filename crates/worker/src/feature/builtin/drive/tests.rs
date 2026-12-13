@@ -69,22 +69,10 @@ impl WorkspaceClient for Client {
                 || self.auth_denied.load(std::sync::atomic::Ordering::SeqCst)
                 || self.denied_resource.lock().unwrap().as_ref() == Some(&input.resource)
             {
-                use workdir::authorization::{
-                    HostAuthorizationClassification as C, HostAuthorizationFailure as F,
-                    HostAuthorizationReason as R,
-                };
-                let mut error = server_api::RepositoryApiError::new(
+                return Ok(crate::worker::test_host_authorization_response(
                     403,
-                    "Authorization",
-                    "Host denied",
-                    vec![],
-                );
-                error.authorization = Some(F::local(C::Denied, R::HostDenied));
-                return Ok(WorkspaceResponse {
-                    content_type: Some("application/json".into()),
-                    status: 403,
-                    body: serde_json::to_string(&error).unwrap(),
-                });
+                    String::new(),
+                ));
             }
             return Ok(WorkspaceResponse {
                 content_type: Some("application/json".into()),

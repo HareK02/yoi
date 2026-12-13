@@ -49,6 +49,7 @@ pub(crate) fn retired_request_diagnostic(name: &str) -> Option<&'static str> {
     assignment_public::is_retired(name).then_some(assignment_public::RETIRED_MESSAGE)
 }
 mod assignment_tracking;
+mod authorization_attempt;
 #[cfg(test)]
 mod authorization_mapping_tests;
 mod native;
@@ -2434,6 +2435,20 @@ async fn execute_native_ticket_tool(
     input: Value,
     context: WipCallContext,
 ) -> Result<Value, WipOperationError> {
+    let attempt = authorization_attempt::Attempt::new(tool.client.clone());
+    let scoped = NativeTicketTool {
+        name: tool.name.clone(),
+        client: attempt.clone(),
+        projection: tool.projection,
+    };
+    attempt.finish(execute_native_ticket_tool_inner(&scoped, input, context).await)
+}
+
+async fn execute_native_ticket_tool_inner(
+    tool: &NativeTicketTool,
+    input: Value,
+    context: WipCallContext,
+) -> Result<Value, WipOperationError> {
     if let Some(value) = parent_links::execute_value(tool.client.clone(), &tool.name, input.clone())
     {
         return value.map_err(map_ticket_tool_error);
@@ -2752,7 +2767,8 @@ fn map_ticket_tool_error(error: ToolError) -> WipOperationError {
                 .and_then(|(_, tail)| tail.split(|c: char| c == ':' || c.is_whitespace()).next())
                 .and_then(|status| status.parse::<u16>().ok());
             match status {
-                Some(401 | 403) => protocol_failure(ProtocolErrorCode::PermissionDenied, message),
+                // Only the call-local typed Host receipt can attest an authorization denial.
+                Some(401 | 403) => WipOperationError::OutcomeUnknown(message),
                 Some(404) => protocol_failure(ProtocolErrorCode::NotFound, message),
                 Some(400 | 409 | 422) => protocol_failure(
                     ProtocolErrorCode::InvalidArguments,
@@ -2952,6 +2968,24 @@ pub fn ticket_tools_feature(
 
 #[cfg(test)]
 mod tests {
+    mod authorization_attempt_tests {
+        include!("ticket/authorization_attempt_tests.rs");
+    }
+
+    fn native_status_matches(
+        error: WipOperationError,
+        status: u16,
+        code: ProtocolErrorCode,
+    ) -> bool {
+        match error {
+            WipOperationError::OutcomeUnknown(_) => matches!(status, 401 | 403),
+            WipOperationError::Protocol(ProtocolError { code: actual, .. }) => {
+                !matches!(status, 401 | 403) && actual == code
+            }
+            _ => false,
+        }
+    }
+
     use super::*;
     use crate::feature::{FeatureRegistryBuilder, FeatureRuntimeKind};
     use crate::hook::HookRegistryBuilder;
@@ -3063,9 +3097,11 @@ mod tests {
             assert!(text.contains("Verified actor is required"), "{text}");
             assert!(text.contains("ticket_actor_required"), "{text}");
             assert!(!text.contains("provider-private-detail"));
-            assert!(
-                matches!(map_ticket_tool_error(error), WipOperationError::Protocol(ProtocolError {code: actual, ..}) if actual == code)
-            );
+            assert!(native_status_matches(
+                map_ticket_tool_error(error),
+                status,
+                code
+            ));
 
             // Unit-returning mutations and read tools share the same formatter.
             let error = WorkspaceHttpTicketBackend::request_unit(
@@ -3101,9 +3137,13 @@ mod tests {
             )
             .await
             .unwrap_err();
-            assert!(
-                matches!(error, WipOperationError::Protocol(ProtocolError {code: actual, ref message}) if actual == code && message.contains("Verified actor is required"))
-            );
+            assert!(match &error {
+                WipOperationError::Protocol(ProtocolError { message, .. })
+                | WipOperationError::OutcomeUnknown(message) =>
+                    message.contains("Verified actor is required"),
+                _ => false,
+            });
+            assert!(native_status_matches(error, status, code));
         }
     }
 
@@ -3703,9 +3743,7 @@ mod tests {
             )
             .await
             .expect_err("Backend rejection must be preserved");
-            assert!(
-                matches!(error, WipOperationError::Protocol(ProtocolError { code: actual, .. }) if actual == code)
-            );
+            assert!(native_status_matches(error, status, code));
             assert_eq!(client.requests.lock().unwrap().len(), 1);
         }
     }
@@ -4091,17 +4129,18 @@ mod tests {
             (404, ProtocolErrorCode::NotFound),
             (409, ProtocolErrorCode::InvalidArguments),
         ] {
-            assert!(matches!(
+            assert!(native_status_matches(
                 map_ticket_tool_error(ToolError::ExecutionFailed(format!(
                     "ticket REST API request failed with HTTP status {status}"
                 ))),
-                WipOperationError::Protocol(ProtocolError { code: actual, .. }) if actual == code
+                status,
+                code
             ));
         }
         // Assignment tools use a separate adapter but share this WIP classifier.
         assert!(matches!(
             map_ticket_tool_error(ToolError::ExecutionFailed("Assignment request failed with HTTP status 403: denied; HTTP status 409 is unrelated".into())),
-            WipOperationError::Protocol(ProtocolError { code: ProtocolErrorCode::PermissionDenied, .. })
+            WipOperationError::OutcomeUnknown(_)
         ));
         assert!(matches!(
             map_ticket_tool_error(ToolError::ExecutionFailed("Assignment tracking request failed with HTTP status 409: stale; HTTP status 403 is unrelated".into())),
@@ -4193,7 +4232,7 @@ mod tests {
         assert_eq!(workflow_names, WORKFLOW_TOOL_NAMES);
         assert_eq!(
             TicketFeatureAccess::review().tool_names(),
-            READ_ONLY_TOOL_NAMES
+            EXPECTED_READ_ONLY_TOOL_NAMES
         );
         assert!(tool_names.contains(&"QueryTicket"));
         assert!(tool_names.contains(&"ShowTicket"));
@@ -4223,14 +4262,14 @@ mod tests {
         let feature = workspace_feature(TicketFeatureAccess::read_only());
         let descriptor = feature.descriptor();
         assert_eq!(feature.access(), TicketFeatureAccess::read_only());
-        assert_eq!(descriptor.tools.len(), READ_ONLY_TOOL_NAMES.len());
+        assert_eq!(descriptor.tools.len(), EXPECTED_READ_ONLY_TOOL_NAMES.len());
         assert_eq!(
             descriptor
                 .tools
                 .iter()
                 .map(|tool| tool.name.as_str())
                 .collect::<Vec<_>>(),
-            READ_ONLY_TOOL_NAMES
+            EXPECTED_READ_ONLY_TOOL_NAMES
         );
     }
 
@@ -4379,13 +4418,16 @@ mod tests {
             .with_module(workspace_feature(TicketFeatureAccess::read_only()))
             .install_into_pending(&mut pending_tools, &mut hooks);
 
-        assert_eq!(pending_tools.len(), READ_ONLY_TOOL_NAMES.len());
-        assert_eq!(report.reports[0].installed_tools, READ_ONLY_TOOL_NAMES);
+        assert_eq!(pending_tools.len(), EXPECTED_READ_ONLY_TOOL_NAMES.len());
+        assert_eq!(
+            report.reports[0].installed_tools,
+            EXPECTED_READ_ONLY_TOOL_NAMES
+        );
         let pending_names = pending_tools
             .iter()
             .map(|definition| definition().0.name)
             .collect::<Vec<_>>();
-        assert_eq!(pending_names, READ_ONLY_TOOL_NAMES);
+        assert_eq!(pending_names, EXPECTED_READ_ONLY_TOOL_NAMES);
         for name in ticket::tool::TICKET_MUTATING_TOOL_NAMES {
             assert!(
                 !report.reports[0]
@@ -4778,6 +4820,12 @@ mod tests {
                 assert_eq!(request.path, "/api/w/workspace/tickets");
             }
             self.requests.lock().unwrap().push(request);
+            if authorization && !permitted {
+                return Ok(crate::worker::test_host_authorization_response(
+                    403,
+                    String::new(),
+                ));
+            }
             Ok(crate::worker::WorkspaceResponse {
                 content_type: Some("application/json".into()),
                 status: if authorization {
@@ -4891,7 +4939,12 @@ mod tests {
                                     message,
                                     ..
                                 }) => message,
-                                _ => panic!("a definitive denial is not outcome-unknown"),
+                                WipOperationError::OutcomeUnknown(message)
+                                    if allowed && backend_status == 403 =>
+                                {
+                                    message
+                                }
+                                _ => panic!("a pre-dispatch typed denial is not outcome-unknown"),
                             })
                     }
                 };
@@ -5182,17 +5235,10 @@ mod tests {
                     .iter()
                     .find(|permission| permission.covers(&needed))
                     .map(|permission| permission.resource.clone());
-                return Ok(crate::worker::WorkspaceResponse {
-                    content_type: Some("application/json".into()),
-                    status: if scope.is_some() { 200 } else { 403 },
-                    body: scope
-                        .map(|scope| json!({"scope":scope}).to_string())
-                        .unwrap_or_else(|| {
-                            assignment_tracking::authorization_tests::denial_body(
-                                "operation or resource is not granted",
-                            )
-                        }),
-                });
+                return Ok(crate::worker::test_host_authorization_response(
+                    if scope.is_some() { 200 } else { 403 },
+                    json!({"scope":scope}).to_string(),
+                ));
             }
             assert_eq!(
                 request.path, "/api/w/workspace/tickets",
@@ -5712,17 +5758,10 @@ mod tests {
                 } else {
                     calls >= 2 && operation == "ticket.relation.record"
                 };
-                return Ok(crate::worker::WorkspaceResponse {
-                    content_type: Some("application/json".into()),
-                    status: if revoked { 403 } else { 200 },
-                    body: if revoked {
-                        assignment_tracking::authorization_tests::denial_body(
-                            "permission revoked during operation",
-                        )
-                    } else {
-                        "{}".into()
-                    },
-                });
+                return Ok(crate::worker::test_host_authorization_response(
+                    if revoked { 403 } else { 200 },
+                    "{}".into(),
+                ));
             }
             assert!(if self.case {
                 request.path.ends_with("/case")

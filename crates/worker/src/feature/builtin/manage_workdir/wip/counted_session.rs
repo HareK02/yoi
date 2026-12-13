@@ -1,4 +1,5 @@
-//! Count actual content execution separately from live observation/authorization checks.
+//! Count checkout observation and read execution entries separately from live authorization.
+//! This wrapper surrounds the authorized Local session; entries do not prove metadata or byte access.
 use super::ContentClient;
 use std::sync::{Arc, atomic::Ordering};
 use workdir::*;

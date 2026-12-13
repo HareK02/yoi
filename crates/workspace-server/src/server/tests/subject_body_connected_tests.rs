@@ -277,6 +277,251 @@ async fn body_idle(
     .expect("Controller must publish Idle after the scripted model turn");
 }
 
+// The model's input/evaluation signal precedes EndTurn, not Runtime completion.
+// Keep the real Controller and signed admission path; gate only model output.
+#[derive(Clone)]
+struct EarlyCompletionModel {
+    inputs: ModelInputRecorder,
+    evaluated: tokio::sync::mpsc::Sender<()>,
+    release: Arc<tokio::sync::Semaphore>,
+}
+
+struct ReleaseBodyModel(Arc<tokio::sync::Semaphore>);
+
+impl Drop for ReleaseBodyModel {
+    fn drop(&mut self) {
+        self.0.add_permits(1);
+    }
+}
+
+#[async_trait::async_trait]
+impl agen::llm_client::LlmClient for EarlyCompletionModel {
+    fn clone_boxed(&self) -> Box<dyn agen::llm_client::LlmClient> {
+        Box::new(self.clone())
+    }
+
+    async fn stream(
+        &self,
+        request: agen::llm_client::Request,
+    ) -> std::result::Result<agen::llm_client::client::ResponseStream, agen::llm_client::ClientError>
+    {
+        use agen::llm_client::event::{Event, StopReason};
+        use futures::StreamExt;
+        self.inputs.record(&request);
+        self.evaluated.try_send(()).unwrap();
+        let release = self.release.clone();
+        Ok(Box::pin(
+            futures::stream::once(async move {
+                tokio::time::timeout(DEADLINE, release.acquire())
+                    .await
+                    .expect("test must release the model stream")
+                    .unwrap()
+                    .forget();
+                Ok(Event::text_block_start(0))
+            })
+            .chain(futures::stream::iter([
+                Ok(Event::text_delta(
+                    0,
+                    "early evaluation is not Run completion",
+                )),
+                Ok(Event::text_block_stop(0, Some(StopReason::EndTurn))),
+            ])),
+        ))
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 6)]
+async fn body_model_signal_before_run_completion_does_not_keep_stop_token_current() {
+    let (evaluated, mut evaluation) = tokio::sync::mpsc::channel(1);
+    let release = Arc::new(tokio::sync::Semaphore::new(0));
+    let model_release = release.clone();
+    let mut f = ConnectedBody::with_model(move |inputs| EarlyCompletionModel {
+        inputs,
+        evaluated,
+        release: model_release,
+    })
+    .await;
+    // Drop before the harness on panic as well as on the causal release below.
+    let gate = ReleaseBodyModel(release);
+    let subject = f.subject("early-completion-subject").await;
+    super::chat_tests::adopt_chat_defaults(&f.connected.api, &f.connected.owner).await;
+    let conversation = f
+        .ok(
+            "POST",
+            &format!("/api/w/{TEST_WORKSPACE_ID}/chat/conversations"),
+            json!({"operation_id":"early-completion-conversation","subject_id":subject}),
+        )
+        .await;
+    f.mutate(&subject, "/start", absent_start("early-completion-start"))
+        .await;
+    let started = f.read(&subject).await;
+    let worker = started["current"]["worker_id"].as_str().unwrap().to_owned();
+    let source = RuntimeWorkerRef::new(CONNECTED_RUNTIME, &worker);
+    let mut events = f.connected.runtime.subscribe_worker_observation().unwrap();
+    let fence = lifecycle_notification::lifecycle_input_fence(&f, &source);
+    let sent = f
+        .ok(
+            "POST",
+            &format!(
+                "/api/w/{TEST_WORKSPACE_ID}/chat/conversations/{}/messages",
+                conversation["id"].as_str().unwrap()
+            ),
+            json!({"operation_id":"early-completion-message","text":"EARLY_COMPLETION_SIGNAL"}),
+        )
+        .await;
+    assert_eq!(sent["delivery"]["state"], "accepted");
+    tokio::time::timeout(DEADLINE, evaluation.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    let inputs = f.inputs.since(0);
+    assert_eq!(
+        inputs.len(),
+        1,
+        "only the controlled message activates the model"
+    );
+    assert!(inputs[0].text().contains("EARLY_COMPLETION_SIGNAL"));
+    // This chat ingress is Notify, not Submit: correlate its canonical input and
+    // completed invocation rather than waiting for an unrelated Submit identity.
+    // One real authenticated GET while the Run is held before EndTurn.
+    let observed = f.read(&subject).await;
+    assert_eq!(observed["current"], started["current"]);
+    assert_eq!(observed["observation"]["worker"]["state"], "running");
+    let before_sequence = observed["observation"]["worker"]["worker_state"]["state_sequence"]
+        .as_u64()
+        .unwrap();
+    let stop = intent("early-completion-old-token-stop", &observed);
+    drop(gate);
+    lifecycle_notification::lifecycle_input_completed(
+        &mut f,
+        &mut events,
+        &source,
+        "EARLY_COMPLETION_SIGNAL",
+        fence,
+        protocol::InvokeKind::Notify,
+    )
+    .await;
+    let settled = f.read(&subject).await;
+    assert_eq!(settled["current"], observed["current"]);
+    assert_eq!(settled["observation"]["worker"]["state"], "idle");
+    assert!(
+        settled["observation"]["worker"]["worker_state"]["state_sequence"]
+            .as_u64()
+            .unwrap()
+            > before_sequence
+    );
+    assert_ne!(
+        settled["observation"]["worker"]["restore_observation_token"],
+        stop["expected_observation_token"]
+    );
+    let sources = session_store::worker_sources::WorkerSessionSources::new(
+        &f.connected.runtime_root,
+        session_store::worker_sources::WorkerSessionOwner {
+            workspace_id: TEST_WORKSPACE_ID.into(),
+            worker_id: worker.clone(),
+        },
+    )
+    .unwrap();
+    let retained_state = || {
+        let store = open_subjektiv_store(&f.connected.api).unwrap();
+        let owner = f
+            .connected
+            .api
+            .store
+            .require_current_worker_singleton_owner(TEST_WORKSPACE_ID, &source)
+            .unwrap()
+            .unwrap();
+        let attributions = store.subject_session_attributions(&subject).unwrap();
+        assert_eq!(attributions.len(), 1, "one canonical Session writer");
+        assert_eq!(attributions[0].runtime_id, CONNECTED_RUNTIME);
+        assert_eq!(attributions[0].worker_id, worker);
+        let writers: Vec<_> = attributions
+            .iter()
+            .map(|attr| {
+                let host =
+                    subjektiv::journal::JournalHostContext::validated_session(&store, attr.clone())
+                        .unwrap();
+                let binding = host.writer_binding_id().expect("active canonical writer");
+                assert!(
+                    store
+                        .journal_writer_active(&subjektiv::journal::JournalWriterBinding {
+                            subject_id: subject.clone(),
+                            runtime_id: attr.runtime_id.clone(),
+                            worker_id: attr.worker_id.clone(),
+                            binding_id: binding.into(),
+                        })
+                        .unwrap()
+                );
+                binding.to_owned()
+            })
+            .collect();
+        assert!(!sources.release_fence_path().try_exists().unwrap());
+        assert!(!sources.freeze_path().try_exists().unwrap());
+        json!({"owner":subject_body::reference(&owner), "attributions":attributions,
+            "writers":writers, "retained":sources.retained_bindings().unwrap(),
+            "links":f.connected.api.store.list_worker_workdir_links(TEST_WORKSPACE_ID, &source).unwrap()})
+    };
+    let before = retained_state();
+    let session_name = format!("worker-runtime-{worker}");
+    let root = f.connected.runtime_root.join("workers").join(&worker);
+    let history =
+        session_store::read_retained_session_snapshot(&root, &session_name, 2 * 1024 * 1024)
+            .unwrap();
+    assert_eq!(
+        before["attributions"][0]["session_id"],
+        history.identity.session_id
+    );
+    // Exactly one Stop, using the unchanged old token and request ID. Never retry to green.
+    let (status, rejected) = f
+        .request(
+            "POST",
+            &format!("{}/stop", body_path(&subject)),
+            stop.clone(),
+        )
+        .await;
+    assert_eq!(status, StatusCode::CONFLICT, "{rejected}");
+    assert_failed_request(
+        &rejected,
+        &subject,
+        "early-completion-old-token-stop",
+        "not_accepted",
+    );
+    assert_eq!(
+        rejected["message"],
+        "Worker lifecycle observation is stale; this request was not accepted"
+    );
+    let outcome = f.mutate(&subject, "/stop/outcome", stop).await;
+    assert_eq!(
+        outcome["outcome"], "not_found",
+        "no admitted Stop receipt: {outcome}"
+    );
+    let after = f.read(&subject).await;
+    assert_eq!(after["current"], observed["current"]);
+    assert_eq!(after["observation"]["worker"]["state"], "idle");
+    assert_eq!(
+        retained_state(),
+        before,
+        "rejection must not release ownership, writer or links"
+    );
+    let after_history =
+        session_store::read_retained_session_snapshot(&root, &session_name, 2 * 1024 * 1024)
+            .unwrap();
+    assert_eq!(
+        after_history.identity.session_id,
+        history.identity.session_id
+    );
+    assert_eq!(
+        serde_json::to_value(&after_history.snapshot).unwrap(),
+        serde_json::to_value(&history.snapshot).unwrap()
+    );
+    assert_eq!(
+        f.worker_count(),
+        1,
+        "rejection does not stop or remove the body"
+    );
+    assert_eq!(f.inputs.len(), 1, "no replacement activation or retry");
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 6)]
 async fn body_same_request_concurrent_start_stop_outcome_and_restore_preserve_subject_data() {
     let mut f = ConnectedBody::new().await;

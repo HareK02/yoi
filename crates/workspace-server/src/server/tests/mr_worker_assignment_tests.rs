@@ -554,23 +554,28 @@ async fn mr_query_http_checks_collection_and_item_permissions_and_authenticated_
 }
 
 #[tokio::test]
-async fn publication_authority_reads_current_policy_while_catalog_owner_is_occupied() {
-    // Real Host SQLite and current Subject policy; Git/Runtime publication is
-    // covered by the connected MR cases. No cached authorization may survive
-    // policy replacement or reenter a connection waiting for the MR writer.
+async fn completion_authority_reads_current_policy_while_catalog_owner_is_occupied() {
+    // Real Host SQLite and current Subject policy. Both publication and manual
+    // completion must recheck their own keys, without caching a previous verdict
+    // or reentering an ordinary owner while the completion writer is held.
     let f = Fixture::new().await;
-    for allowed in [true, false] {
-        f.adopt_policy(
-            if allowed {
-                r#"{ namespaces = [{ namespace = "merge_request"; keys = ["merge_request.publish"]; }]; }"#
-            } else {
-                "{}"
-            },
-            "{}",
-        )
-        .await;
+    for keys in [
+        vec![
+            "merge_request.publish",
+            "merge_request.read",
+            "merge_request.complete",
+        ],
+        vec!["merge_request.read"],
+        vec![],
+        vec!["merge_request.complete"],
+    ] {
+        let policy = format!(
+            "{{ namespaces = [{{ namespace = \"merge_request\"; keys = {}; }}]; }}",
+            serde_json::to_string(&keys).unwrap()
+        );
+        f.adopt_policy(&policy, "{}").await;
         let mut connection = rusqlite::Connection::open(&f.api.config.database_path).unwrap();
-        mr_publication::with_validation_authority(&f.api, |authority| {
+        mr_publication::with_completion_authority(&f.api, &f.source, |authority| {
             let writer = connection
                 .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
                 .unwrap();
@@ -591,12 +596,22 @@ async fn publication_authority_reads_current_policy_while_catalog_owner_is_occup
                 ready_rx
                     .recv_timeout(std::time::Duration::from_secs(5))
                     .unwrap();
-                let result = require_mr_operation(
-                    authority,
-                    &f.source,
-                    "publication-reader-boundary",
+                let results = [
                     "merge_request.publish",
-                );
+                    "merge_request.read",
+                    "merge_request.complete",
+                ]
+                .map(|operation| {
+                    (
+                        operation,
+                        require_mr_operation(
+                            authority,
+                            &f.source,
+                            "publication-reader-boundary",
+                            operation,
+                        ),
+                    )
+                });
                 let query_only = authority.config_store.with_conn(|conn| {
                     conn.query_row("PRAGMA query_only", [], |row| row.get::<_, i64>(0))
                         .map_err(Error::from)
@@ -607,11 +622,13 @@ async fn publication_authority_reads_current_policy_while_catalog_owner_is_occup
                     released && held_until_release,
                     "validation reentered the occupied catalog"
                 );
-                assert_eq!(
-                    result.is_ok(),
-                    allowed,
-                    "current policy must be reread: {result:?}"
-                );
+                for (operation, result) in results {
+                    assert_eq!(
+                        result.is_ok(),
+                        keys.contains(&operation),
+                        "current policy must be reread for {operation}: {result:?}"
+                    );
+                }
                 assert_eq!(
                     query_only.unwrap(),
                     1,

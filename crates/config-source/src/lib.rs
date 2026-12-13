@@ -542,7 +542,6 @@ impl ConfigTreeChange {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ts_rs::TS)]
 #[serde(tag = "kind", rename_all = "snake_case")]
-#[ts(export)]
 pub enum ConfigProjectionValidator {
     StaticTemplateCatalog {
         namespace: String,
@@ -552,7 +551,6 @@ pub enum ConfigProjectionValidator {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ts_rs::TS)]
-#[ts(export)]
 pub struct ConfigSchemaContribution {
     pub provider_id: String,
     pub namespace: String,
@@ -646,7 +644,6 @@ impl ConfigSchemaContribution {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ts_rs::TS)]
-#[ts(export)]
 pub struct WorkspaceConfigSchemaBundle {
     pub contributions: Vec<ConfigSchemaContribution>,
     pub source: String,
@@ -869,7 +866,6 @@ pub struct ConfigDiagnostic {
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, ts_rs::TS)]
-#[ts(export)]
 pub struct EvaluatedProjection {
     pub entrypoint: VirtualPath,
     #[ts(type = "unknown")]
@@ -2323,7 +2319,6 @@ pub enum ConfigTreeError {
 mod tests {
     use super::*;
     use pretty_assertions::assert_eq;
-    use ts_rs::TS;
 
     #[test]
     fn toolchain_contract_rejects_any_decodal_version_change() {
@@ -2334,31 +2329,6 @@ mod tests {
             changed.decodal_version = version.into();
             assert!(changed.validate().is_err(), "{version}");
         }
-    }
-
-    #[test]
-    fn exports_typescript_contract() {
-        let output = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("../../web/workspace/src/lib/workspace/config-source/generated/types");
-        std::fs::create_dir_all(&output).unwrap();
-        macro_rules! export {
-            ($type:ty) => {
-                <$type>::export_all(&ts_rs::Config::default().with_out_dir(&output)).unwrap();
-            };
-        }
-        export!(VirtualPath);
-        export!(ConfigContentType);
-        export!(ConfigEntry);
-        export!(ConfigTreeSnapshot);
-        export!(ConfigTreeChange);
-        export!(ConfigSchemaContribution);
-        export!(WorkspaceConfigSchemaBundle);
-        export!(ToolchainContract);
-        export!(ConfigSpan);
-        export!(ConfigDiagnosticLabel);
-        export!(ConfigDiagnostic);
-        export!(EvaluatedProjection);
-        export!(EvaluationResult);
     }
 
     fn path(value: &str) -> VirtualPath {

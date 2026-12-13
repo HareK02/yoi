@@ -886,15 +886,14 @@ mod tests {
                     request.target,
                     server_api::authorization::BoundAuthorizationTarget::Subject {}
                 ));
-                return Ok(WorkspaceResponse {
-                    content_type: None,
-                    status: if self.scope_allowed.load(std::sync::atomic::Ordering::SeqCst) {
+                return Ok(crate::worker::test_host_authorization_response(
+                    if self.scope_allowed.load(std::sync::atomic::Ordering::SeqCst) {
                         200
                     } else {
                         403
                     },
-                    body: "{}".into(),
-                });
+                    "{}".into(),
+                ));
             }
             self.paths.lock().unwrap().push(request.path.clone());
             assert!(request.path.ends_with("/subjektiv/memory"));
@@ -1313,7 +1312,7 @@ permission = "write"
             Err(error) => error,
             Ok(_) => panic!("required resident fetch must fail startup"),
         };
-        assert!(error.contains("403"));
+        assert!(error.contains("host_authorization_denied"), "{error}");
         assert_eq!(client.paths.lock().unwrap().clone(), Vec::<String>::new());
     }
 

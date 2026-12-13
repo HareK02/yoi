@@ -46,8 +46,11 @@ impl WorkspaceClient for ParentFilesystemAuthority {
         {
             Ok(Some(resource.clone()))
         } else {
-            Err(WorkspaceClientError::Request(
-                "parent direct authority denied".into(),
+            Err(WorkspaceClientError::AuthorizationFailed(
+                workdir::authorization::HostAuthorizationFailure::local(
+                    workdir::authorization::HostAuthorizationClassification::Denied,
+                    workdir::authorization::HostAuthorizationReason::HostDenied,
+                ),
             ))
         }
     }
@@ -101,10 +104,9 @@ async fn parent_feature_off_child_feature_on_uses_live_parent_direct_authority()
         })
         .await
         .unwrap_err();
-    assert!(
-        denied
-            .to_string()
-            .contains("parent direct authority denied")
+    assert_eq!(
+        denied.host_authorization().unwrap().classification,
+        workdir::authorization::HostAuthorizationClassification::Denied
     );
     fixture
         .registry

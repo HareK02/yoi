@@ -2,4 +2,12 @@
 import type { VirtualPath } from "./VirtualPath";
 import type { WorkspaceConfigSchemaBundle } from "./WorkspaceConfigSchemaBundle";
 
-export type ToolchainContract = { contract_version: number, decodal_version: string, schema_version: number, entrypoints: Array<VirtualPath>, import_policy_version: number, schema_bundle: WorkspaceConfigSchemaBundle, fingerprint: string, };
+export type ToolchainContract = {
+  contract_version: number;
+  decodal_version: string;
+  schema_version: number;
+  entrypoints: Array<VirtualPath>;
+  import_policy_version: number;
+  schema_bundle: WorkspaceConfigSchemaBundle;
+  fingerprint: string;
+};

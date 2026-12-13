@@ -730,6 +730,40 @@ impl WorkspaceResponse {
     }
 }
 
+#[cfg(test)]
+pub(crate) fn test_host_authorization_response(
+    status: u16,
+    success_body: String,
+) -> WorkspaceResponse {
+    use workdir::authorization::{
+        HostAuthorizationClassification as C, HostAuthorizationFailure as F,
+        HostAuthorizationReason as R,
+    };
+    let body = if status == 200 {
+        success_body
+    } else {
+        let (classification, reason) = match status {
+            401 | 403 => (C::Denied, R::HostDenied),
+            503 => (C::Unavailable, R::HostUnavailable),
+            500 => (C::RequestFailed, R::RequestFailed),
+            _ => panic!("unsupported authority fixture status: {status}"),
+        };
+        let mut error = server_api::RepositoryApiError::new(
+            status,
+            "authorization",
+            "Host authorization failed",
+            vec![],
+        );
+        error.authorization = Some(F::local(classification, reason));
+        serde_json::to_string(&error).unwrap()
+    };
+    WorkspaceResponse {
+        status,
+        content_type: Some("application/json".into()),
+        body,
+    }
+}
+
 #[derive(Debug, thiserror::Error)]
 pub enum WorkspaceClientError {
     #[error(transparent)]

@@ -69,15 +69,10 @@ impl WorkspaceClient for AuthorizedClient {
                 .iter()
                 .any(|grant| grant.covers(&requested));
             self.authorizations.lock().unwrap().push(auth);
-            return Ok(WorkspaceResponse {
-                content_type: Some("application/json".into()),
-                status: if allowed { 200 } else { 403 },
-                body: if allowed {
-                    json!({"scope": requested.resource}).to_string()
-                } else {
-                    denial_body("not granted")
-                },
-            });
+            return Ok(crate::worker::test_host_authorization_response(
+                if allowed { 200 } else { 403 },
+                json!({"scope": requested.resource}).to_string(),
+            ));
         }
         self.requests.lock().unwrap().push(request);
         Ok(WorkspaceResponse {

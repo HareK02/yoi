@@ -60,6 +60,7 @@ const WORKSPACE_DELETION_PURGE_TABLES: &[&str] = &[
     "worker_launch_policies",
     "external_workdir_connection_observations",
     "external_workdir_grants",
+    "external_workdir_cleanup_receipts",
     "flow_source_contents",
     "flow_sources",
     "merge_request_source_observations",
@@ -1214,9 +1215,11 @@ mod tests {
             "workspace_members",
             "workspace_membership_changes",
             "workspace_membership_operations",
+            "external_workdir_cleanup_receipts",
         ];
         // Schema-valid payloads exercise the real purge/FK boundary, not enrollment
-        // admission or Job execution. The current-child link closes the recording cycle.
+        // admission, Job execution or external cleanup. Retired receipts have no live
+        // registrations. The current-child link closes the recording cycle.
         store.with_conn(|conn| {
             conn.execute("INSERT INTO accounts(account_id,kind,handle,display_name,created_at,updated_at) VALUES('member','user','member','Member','1','1')", [])?;
             for (workspace, clock) in [("workspace-a", 2000000000_i64), ("workspace-b", 2100000000_i64)] {
@@ -1234,6 +1237,7 @@ mod tests {
                 conn.execute("INSERT INTO workspace_members VALUES(?1,'member','membership')", [workspace])?;
                 conn.execute("INSERT INTO workspace_membership_changes VALUES(?1,'membership')", [workspace])?;
                 conn.execute("INSERT INTO workspace_membership_operations VALUES(?1,'membership','owner','{}','{}','1')", [workspace])?;
+                conn.execute("INSERT INTO external_workdir_cleanup_receipts(workspace_id,grant_id,workdir_id,created_by,cleanup_document,response_json,connection_history_json,retired_at) VALUES(?1,'retired-grant','retired-workdir','owner','{}','{}','[]','1')", [workspace])?;
             }
             assert_eq!(conn.query_row("SELECT COUNT(*) FROM pragma_foreign_key_check", [], |row| row.get::<_,i64>(0))?, 0);
             Ok(())

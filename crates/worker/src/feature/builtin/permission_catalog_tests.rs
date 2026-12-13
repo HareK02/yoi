@@ -186,6 +186,7 @@ const WORK_COORDINATION_KEYS: &[&str] = &[
     "worker.stop",
     "worker.restore",
     "worker.remove",
+    "worker.workdir_connections",
     "workdir.read",
     "workdir.list",
     "workdir.attachment.list",
@@ -225,6 +226,8 @@ const WORK_COORDINATION_KEYS: &[&str] = &[
     "ticket.assignment.query",
     "ticket.assignment.history",
     "ticket.assignment.diagnostics",
+    "ticket.related_worker.read",
+    "ticket.related_worker.add",
     "ticket.implementation_result.write",
     "ticket.implementation_result.read",
 ];

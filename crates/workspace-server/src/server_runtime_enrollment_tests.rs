@@ -189,7 +189,9 @@ async fn enrollment_public_proof_routes_never_grant_pending_or_rejected_requests
     let mut long = request.clone();
     long.expires_at_unix = long.issued_at_unix + 301;
     invalid.push(resign_enrollment(&runtime, long));
-    for offset in [-3601, 31] {
+    // Store tests own the exact +30/+31 boundary with a fixed clock. Keep this
+    // HTTP input invalid throughout the bounded suite, not just at construction.
+    for offset in [-3601, 600] {
         let mut bad = request.clone();
         bad.intent.requested_at =
             chrono::DateTime::from_timestamp(Utc::now().timestamp() + offset, 0)
@@ -203,8 +205,9 @@ async fn enrollment_public_proof_routes_never_grant_pending_or_rejected_requests
     let mut padded = request.clone();
     padded.signature.push('=');
     invalid.push(padded);
-    for bad in invalid {
+    for (invalid_index, bad) in invalid.into_iter().enumerate() {
         for path in [&submit, &status_path] {
+            let dispatched_at = Utc::now().timestamp();
             let (status, response) = enrollment_http(
                 &app,
                 Method::POST,
@@ -213,7 +216,16 @@ async fn enrollment_public_proof_routes_never_grant_pending_or_rejected_requests
                 serde_json::to_value(&bad).unwrap(),
             )
             .await;
-            assert!(status.is_client_error(), "{response}");
+            assert!(
+                status.is_client_error(),
+                "invalid_index={invalid_index} path={path} status={status} requested_at={} dispatched_at_unix={dispatched_at} response_at_unix={} requested_ahead_at_dispatch_seconds={} response={response}",
+                bad.intent.requested_at,
+                Utc::now().timestamp(),
+                chrono::DateTime::parse_from_rfc3339(&bad.intent.requested_at)
+                    .unwrap()
+                    .timestamp()
+                    - dispatched_at,
+            );
         }
     }
     assert!(

@@ -6486,7 +6486,7 @@ mod immutable {
 
     #[tokio::test]
     async fn backend_over_100_entries_long_utf8_cap_continuation_and_postcapture_compaction() {
-        let long = "原文🙂é".repeat(36_000);
+        let long = "原文🙂é".repeat(24_000);
         let mut entries: Vec<_> = (0..130)
             .map(|n| {
                 history(

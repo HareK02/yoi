@@ -214,20 +214,7 @@ impl WorkspaceClient for Router {
                 }
             });
             return Ok(if status != 200 {
-                use workdir::authorization::{
-                    HostAuthorizationClassification as C, HostAuthorizationFailure as F,
-                    HostAuthorizationReason as R,
-                };
-                let diagnostic = match status {
-                    401 | 403 => F::local(C::Denied, R::HostDenied),
-                    503 => F::local(C::Unavailable, R::HostUnavailable),
-                    _ => F::local(C::RequestFailed, R::RequestFailed),
-                };
-                WorkspaceResponse {
-                    content_type: Some("application/json".into()),
-                    status,
-                    body: serde_json::json!({"error":"authorization", "message":"Host authorization failed", "authorization":diagnostic}).to_string(),
-                }
+                crate::worker::test_host_authorization_response(status, String::new())
             } else {
                 let resource = scope
                     .flatten()

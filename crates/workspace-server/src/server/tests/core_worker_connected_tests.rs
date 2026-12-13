@@ -93,6 +93,24 @@ async fn account_default_runs_standard_profile_without_subject_provider_and_empt
             .is_none()
     );
     assert!(!subject_authorization::has_subject_authority(api, &worker).unwrap());
+    // Completion must not add a Subject-storage dependency to an Account root.
+    // The callback still uses the live checker; classification is not permission.
+    let can_read = mr_publication::with_completion_authority(api, &worker, |authority| {
+        subject_authorization::authorize_scope(
+            authority,
+            &worker,
+            &server_api::authorization::OperationAuthorizationRequest {
+                operation: "filesystem.read".into(),
+                resource: server_api::authorization::PermissionResource::Workdir {
+                    working_directory_id: workdir_id.into(),
+                    path: "README.md".into(),
+                    recursive: false,
+                },
+            },
+        )
+    })
+    .expect("Account completion authority is independent of the unavailable Subject provider");
+    assert!(can_read.is_some());
     let plugin_identity = subject_authorization::plugin_execution_identity(api, &worker).unwrap();
     assert_eq!(
         plugin_identity.principal_id,

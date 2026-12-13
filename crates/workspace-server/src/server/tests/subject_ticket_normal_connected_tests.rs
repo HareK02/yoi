@@ -19,6 +19,22 @@ struct NormalModel {
     evaluated: tokio::sync::mpsc::Sender<Value>,
     overlap: Arc<tokio::sync::Barrier>,
     seen: Arc<Mutex<std::collections::BTreeSet<String>>>,
+    stop_boundary: Arc<EvaluationStopBoundary>,
+}
+
+// Evaluation is a business result, not Controller teardown. Hold the selected
+// final model response so this scenario explicitly exercises Stop on an active
+// body, without racing its EndTurn or relying on an incidental Idle interval.
+struct EvaluationStopBoundary {
+    ticket: Mutex<Option<String>>,
+    entered: tokio::sync::Notify,
+    release: tokio::sync::Semaphore,
+}
+struct ReleaseEvaluation(Arc<EvaluationStopBoundary>);
+impl Drop for ReleaseEvaluation {
+    fn drop(&mut self) {
+        self.0.release.close();
+    }
 }
 fn marker(request: &agen::llm_client::Request, prefix: &str) -> Option<Value> {
     request
@@ -389,6 +405,13 @@ impl NormalModel {
                 .send(json!({"ticket":ticket,"result_id":result_id,"recovered":recover}))
                 .await
                 .unwrap();
+            let hold =
+                !recover && self.stop_boundary.ticket.lock().unwrap().as_deref() == Some(ticket);
+            if hold {
+                self.stop_boundary.entered.notify_one();
+                // Real Stop cancels this model future; RAII releases it on failure.
+                let _release = self.stop_boundary.release.acquire().await;
+            }
         }
         done()
     }
@@ -568,13 +591,20 @@ async fn ordinary_two_subjects_builtin_coders_edit_validate_save_evaluate_and_tr
     crate::restore_test_environment::require_restore_test_environment();
     let (edited, mut edits) = tokio::sync::mpsc::channel(4);
     let (evaluated, mut evaluations) = tokio::sync::mpsc::channel(8);
+    let stop_boundary = Arc::new(EvaluationStopBoundary {
+        ticket: Mutex::new(None),
+        entered: tokio::sync::Notify::new(),
+        release: tokio::sync::Semaphore::new(0),
+    });
     let h = ConnectedWorkerHarness::start(NormalModel {
         edited,
         evaluated,
         overlap: Arc::new(tokio::sync::Barrier::new(2)),
         seen: Default::default(),
+        stop_boundary: stop_boundary.clone(),
     })
     .await;
+    let _release_evaluation = ReleaseEvaluation(stop_boundary.clone());
     h.api
         .runtime
         .unregister_if_idle(EMBEDDED_WORKER_RUNTIME_ID, 100)
@@ -716,6 +746,7 @@ async fn ordinary_two_subjects_builtin_coders_edit_validate_save_evaluate_and_tr
             body,
         ));
     }
+    *stop_boundary.ticket.lock().unwrap() = Some(cases[0].0["ticket"].as_str().unwrap().to_owned());
     for (index, (input, conversation, _, _)) in cases.iter().enumerate() {
         send(
             &h,
@@ -842,7 +873,32 @@ async fn ordinary_two_subjects_builtin_coders_edit_validate_save_evaluate_and_tr
     let subject = input["subject"].as_str().unwrap();
     let ticket = input["ticket"].as_str().unwrap();
     let before_policy = subjects.current_subject_policy(subject).unwrap();
+    tokio::time::timeout(LIMIT, stop_boundary.entered.notified())
+        .await
+        .expect("alpha evaluation reached the held pre-EndTurn boundary");
+    let worker = worker_runtime::identity::WorkerRef::try_from(&RuntimeWorkerRef::new(
+        CONNECTED_RUNTIME,
+        cases[0].3["current"]["worker_id"].as_str().unwrap(),
+    ))
+    .unwrap();
+    let held_state = || match h.runtime.worker_observation_snapshot(&worker).unwrap() {
+        protocol::Event::Snapshot { state, .. } => state,
+        other => panic!("expected authoritative Controller snapshot: {other:?}"),
+    };
+    let held = held_state();
+    assert_eq!(
+        held.state,
+        protocol::WorkerState::Busy(protocol::WorkerBusyState::Run(
+            protocol::WorkerRunState::Running
+        )),
+        "evaluation must not be mistaken for Controller completion"
+    );
     let observed = ok(&h, "GET", &body_path(subject), Value::Null).await;
+    assert_eq!(
+        held_state().state_sequence,
+        held.state_sequence,
+        "the held model turn must keep this GET/Stop schedule stable"
+    );
     let stop = json!({"request_id":"ordinary-stop","expected_current":observed["current"],
         "expected_observation_token":observed["observation"]["worker"]["restore_observation_token"]});
     let stopped = ok(

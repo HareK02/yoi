@@ -115,6 +115,7 @@ fn assert_rejection(
     result: Result<WipOperationOutput, WipOperationError>,
     rejection: Rejection,
     surface: &str,
+    has_dispatch_receipt: bool,
 ) {
     match (rejection == Rejection::Denied, result) {
         (
@@ -124,7 +125,14 @@ fn assert_rejection(
                 ..
             })),
         ) => {}
-        (false, Err(WipOperationError::OutcomeUnknown(_))) => {}
+        (
+            false,
+            Err(WipOperationError::Protocol(ProtocolError {
+                code: ProtocolErrorCode::Internal,
+                ..
+            })),
+        ) if has_dispatch_receipt => {}
+        (false, Err(WipOperationError::OutcomeUnknown(_))) if !has_dispatch_receipt => {}
         (_, Err(WipOperationError::Protocol(error))) => {
             panic!("{rejection:?}/{surface}: wrong protocol settlement {error:?}")
         }
@@ -184,6 +192,7 @@ async fn native_and_legacy_authorization_channels_do_not_parse_status_prose() {
                 collection.call(operation, &args(input), context()).await,
                 rejection,
                 operation,
+                true,
             );
         }
         let item = TicketItemWipHandler {
@@ -213,6 +222,7 @@ async fn native_and_legacy_authorization_channels_do_not_parse_status_prose() {
                 item.call(operation, &args(input), context()).await,
                 rejection,
                 operation,
+                true,
             );
         }
         // Also cover direct legacy domain adapters without relying on the WIP path to select them.
@@ -222,7 +232,7 @@ async fn native_and_legacy_authorization_channels_do_not_parse_status_prose() {
                 .unwrap_err(),
         ] {
             let mapped = map_ticket_tool_error(ticket::tool::backend_error("legacy", error));
-            assert_rejection(Err(mapped), rejection, "legacy domain");
+            assert_rejection(Err(mapped), rejection, "legacy domain", false);
         }
         assert!(
             client.checks.load(Ordering::SeqCst) >= 9,

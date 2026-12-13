@@ -443,6 +443,10 @@ mod objective_retirement_contract {
                     version: 151,
                     name: ticket_worker_separation::MIGRATION_NAME.into()
                 },
+                WorkspaceSchemaMigrationStep {
+                    version: 152,
+                    name: external_workdir_retirement::MIGRATION_NAME.into()
+                },
             ]
         );
         drop(conn);
@@ -710,6 +714,10 @@ mod objective_retirement_contract {
                 WorkspaceSchemaMigrationStep {
                     version: 151,
                     name: ticket_worker_separation::MIGRATION_NAME.into()
+                },
+                WorkspaceSchemaMigrationStep {
+                    version: 152,
+                    name: external_workdir_retirement::MIGRATION_NAME.into()
                 },
             ]
         );
