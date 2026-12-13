@@ -249,10 +249,14 @@ pub(super) fn answer(
     store.with_conn_mut(|conn| {
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
         require_assignment_source(&tx,workspace_id,source)?;
-        // Replay retains its saved result after assignment replacement; new input
-        // must still be admitted by the exact current operational delegation.
+        // Existing immutable input/receipt is replayable, but a new continuation
+        // belongs to conversation and must name its recipients explicitly.
         let replay: bool = tx.query_row("SELECT EXISTS(SELECT 1 FROM typed_ticket_assignment_tracking_operations WHERE workspace_id=?1 AND operation_key=?2)",params![workspace_id,input.operation_key],|r| r.get(0))?;
-        if !replay { assignment_delivery::require_current(&tx,workspace_id,ticket_id,&input.assignment_id)?; }
+        if !replay {
+            return Err(Error::TicketAssignmentConflict(
+                "Ticket AssignmentAnswer is retired for new input; use an ordinary comment with explicit typed mentions. Existing operation keys are replay-only".into(),
+            ));
+        }
         let source = serde_json::to_value(source).map_err(|e| Error::Store(e.to_string()))?;
         let result = ticket::sqlite_answer_ticket_assignment_in_transaction(&tx,workspace_id,ticket_id,input,&source,actor).map_err(|e| Error::TicketAssignmentConflict(e.to_string()))?;
         tx.commit()?;

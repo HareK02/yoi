@@ -89,10 +89,7 @@ async fn assert_configured_surface(access: TicketFeatureAccess, reads_coordinati
         names.contains("TicketAssignmentTrackingUpdate"),
         access.workflow
     );
-    assert_eq!(
-        names.contains("TicketAssignmentAnswer"),
-        access.authoring || access.workflow
-    );
+    assert_eq!(names.contains("TicketAssignmentAnswer"), false);
 
     let handler = TicketItemWipHandler {
         tools: operation_map(

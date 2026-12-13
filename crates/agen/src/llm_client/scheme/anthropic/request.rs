@@ -14,6 +14,8 @@ use crate::llm_client::{
 
 use super::AnthropicScheme;
 
+pub(super) const DEFAULT_MAX_TOKENS: u32 = 4096;
+
 fn is_false(value: &bool) -> bool {
     !*value
 }
@@ -217,7 +219,7 @@ impl AnthropicScheme {
 
         AnthropicRequest {
             model: model.to_string(),
-            max_tokens: request.config.max_tokens.unwrap_or(4096),
+            max_tokens: request.config.max_tokens.unwrap_or(DEFAULT_MAX_TOKENS),
             system: request.system_prompt.clone(),
             messages,
             tools,

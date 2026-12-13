@@ -1,4 +1,5 @@
-/** content accessとは別のowner管理API。browserのsame-origin認証を使う。
+/** 旧grantのowner監査API。現在のDriveアクセスは共通execution認可で判断する。
+ * browserのsame-origin認証を使い、取消しも監査記録だけを変更する。
  * grant一覧は全pageの順序・重複・Workspace一致を検査し、不完全な結果を正常一覧にしない。
  * 変更応答は要求identityと結果状態を照合し、通信断や不正な成功応答はunknownにする。
  */
@@ -124,8 +125,7 @@ export async function listDriveGrants(
   const grants: DriveGrantResponse[] = [];
   let after: string | null = null;
   const ids = new Set<string>();
-  // Fetch every page before claiming that a Worker has no active grant. Bound
-  // malformed/cyclic cursors and unexpectedly large collections, never truncate.
+  // 全pageを確認してから履歴が空と判断し、不正cursorや過大な一覧を切り捨てない。
   for (let page = 0; page < 100; page++) {
     const query = new URLSearchParams({ limit: "200" });
     if (after !== null) query.set("after", after);

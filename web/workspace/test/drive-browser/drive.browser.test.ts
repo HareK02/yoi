@@ -9,8 +9,7 @@ const ready = (page: Page) =>
   page.locator('[data-drive-ready="true"]').waitFor();
 const button = (page: Page, name: string) =>
   page.getByRole("button", { name, exact: true });
-const draft = (page: Page) =>
-  page.getByRole("textbox", { name: /^Draft$/ });
+const draft = (page: Page) => page.getByRole("textbox", { name: /^Draft$/ });
 const preview = (page: Page) =>
   page.getByRole("article", { name: "Current saved content" });
 function gate() {
@@ -81,7 +80,10 @@ async function harness(
       }
       await new Promise((resolve) => setTimeout(resolve, 30));
     }
-    const browser = await chromium.launch({ headless: true });
+    const browser = await chromium.launch({
+      headless: true,
+      executablePath: Deno.env.get("WEB_UX_CHROMIUM_EXECUTABLE"),
+    });
     try {
       await run(origin, browser);
     } finally {
@@ -431,7 +433,11 @@ Deno.test("production Drive delayed old save and status preserve destination dra
         ["3", pinnedWrites[0].requestId],
         ["4", pinnedWrites[1].requestId],
       ]);
-      assert(pinnedWrites.every((x) => typeof x.requestId === "string" && x.requestId.length > 0));
+      assert(
+        pinnedWrites.every((x) =>
+          typeof x.requestId === "string" && x.requestId.length > 0
+        ),
+      );
       assertEquals(new Set(pinnedWrites.map((x) => x.requestId)).size, 4);
     } finally {
       release.release();
@@ -756,7 +762,7 @@ Deno.test("production Drive denial empty pages truncation unsafe content and ima
     }
   }));
 
-Deno.test("production Workers owner grants use the authoritative catalog while members have no grant controls", () =>
+Deno.test("production Workers expose audit-only legacy grants without issuance and hide them from members", () =>
   harness(async (origin, browser) => {
     const page = await browser.newPage();
     const errors: string[] = [];
@@ -767,40 +773,33 @@ Deno.test("production Workers owner grants use the authoritative catalog while m
         .selectOption({
           label: "Documentation Worker · fixture-runtime / fixture-worker-a",
         });
-      await button(page, "Add Drive grant").waitFor();
-      await button(page, "Add Drive grant").click();
-      await button(page, "Create Drive grant").click();
-      const grants = page.getByRole("region", { name: "Worker Drive grants" });
-      await grants.getByText("Read only", { exact: true }).waitFor();
-      await page.getByRole("button", { name: /^Revoke Drive grant/ }).click();
-      await grants.getByText("No active Drive grants for this Worker.", {
-        exact: true,
-      }).waitFor();
-      await button(page, "Add Drive grant").click();
-      await page.getByRole("combobox", { name: "Access", exact: true })
-        .selectOption("read_write");
-      await button(page, "Create Drive grant").click();
-      await grants.getByText("Read and write", { exact: true }).waitFor();
-      await page.getByRole("button", { name: /^Revoke Drive grant/ }).click();
-      await grants.getByText("No active Drive grants for this Worker.", {
-        exact: true,
-      }).waitFor();
+      const grants = page.getByRole("region", {
+        name: "Legacy Worker Drive grant history",
+      });
+      await grants.getByText("Historical: Read and write", { exact: true })
+        .waitFor();
+      assertEquals(await button(page, "Add Drive grant").count(), 0);
+      assertEquals(await button(page, "Create Drive grant").count(), 0);
+      await page.getByRole("button", { name: "Mark legacy grant 1 revoked" })
+        .click();
+      await grants.getByText(
+        "Legacy record marked revoked. Current Drive access is unchanged.",
+        { exact: true },
+      ).waitFor();
+      await grants.getByText(/Grant 1 · Marked revoked/).waitFor();
       const mutations = (await logs(origin)).filter((event) =>
         event.path.startsWith("/grants") && event.method !== "GET"
       );
       assertEquals(
         mutations.map((event) => [event.workspace, event.method, event.path]),
-        [
-          ["home-owner", "POST", "/grants"],
-          ["home-owner", "DELETE", "/grants/1"],
-          ["home-owner", "POST", "/grants"],
-          ["home-owner", "DELETE", "/grants/2"],
-        ],
+        [["home-owner", "DELETE", "/grants/1"]],
       );
       await page.goto(`${origin}/w/home-member/workers`);
       await page.locator(".workers-table tbody tr").first().waitFor();
       assertEquals(
-        await page.getByRole("region", { name: "Worker Drive grants" }).count(),
+        await page.getByRole("region", {
+          name: "Legacy Worker Drive grant history",
+        }).count(),
         0,
       );
       assertEquals(await button(page, "Add Drive grant").count(), 0);

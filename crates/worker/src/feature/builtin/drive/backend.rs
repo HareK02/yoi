@@ -107,6 +107,27 @@ impl DriveBackend {
                 }
             })
     }
+    /// Publication observes one operation on its concrete entry/creation parent.
+    /// This is not a lease; execution repeats authorization and Backend CAS checks.
+    pub(super) async fn publication_allows(
+        &self,
+        operation: &'static str,
+        entry: &DriveEntryRef,
+    ) -> Result<bool, DriveError> {
+        let resource = self.entry_resource(entry)?;
+        let backend = self.clone();
+        tokio::time::timeout(
+            self.deadline,
+            tokio::task::spawn_blocking(move || match backend.authorize(operation, resource) {
+                Ok(()) => Ok(true),
+                Err(DriveError::Authorization { denied: true, .. }) => Ok(false),
+                Err(error) => Err(error),
+            }),
+        )
+        .await
+        .map_err(|_| DriveError::Unavailable)?
+        .map_err(|_| DriveError::Unavailable)?
+    }
     fn workspace_resource(&self) -> Result<PermissionResource, DriveError> {
         Ok(PermissionResource::Workspace {
             workspace_id: self.workspace()?.into(),

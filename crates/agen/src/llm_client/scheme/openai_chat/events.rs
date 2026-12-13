@@ -33,6 +33,7 @@ pub(crate) struct ChunkChoice {
 pub(crate) struct ChunkDelta {
     pub role: Option<String>,
     pub content: Option<String>,
+    pub reasoning_content: Option<String>,
     pub tool_calls: Option<Vec<ChunkToolCall>>,
 }
 
@@ -92,6 +93,18 @@ impl OpenAIScheme {
         }
 
         for choice in chunk.choices {
+            if self.reasoning_content {
+                if let Some(text) = choice
+                    .delta
+                    .reasoning_content
+                    .filter(|text| !text.is_empty())
+                {
+                    events.push(Event::BlockDelta(crate::llm_client::event::BlockDelta {
+                        index: choice.index,
+                        delta: crate::llm_client::event::DeltaContent::Thinking(text),
+                    }));
+                }
+            }
             // Text Content Delta
             if let Some(content) = choice.delta.content {
                 // Emit only deltas because the OpenAI API sends no BlockStart.
@@ -158,6 +171,33 @@ impl OpenAIScheme {
 mod tests {
     use super::*;
     use crate::llm_client::event::DeltaContent;
+
+    #[test]
+    fn reasoning_content_is_opt_in_and_closes_before_tools() {
+        use crate::llm_client::{event::BlockType, scheme::Scheme};
+        let data = r#"{"id":"synthetic","object":"chat.completion.chunk","created":0,"model":"model","choices":[{"index":0,"delta":{"reasoning_content":"plan"},"finish_reason":null}]}"#;
+        assert!(OpenAIScheme::new().parse_event(data).unwrap().is_none());
+        let scheme = OpenAIScheme::new().with_reasoning_content(true);
+        let mut state = Default::default();
+        let events = scheme.parse_sse("", data, &mut state).unwrap();
+        assert!(
+            matches!(&events[0], Event::BlockDelta(d) if matches!(&d.delta, DeltaContent::Thinking(t) if t == "plan"))
+        );
+        let tool = r#"{"id":"synthetic","object":"chat.completion.chunk","created":0,"model":"model","choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"id":"c1","function":{"name":"lookup","arguments":"{}"}}]},"finish_reason":null}]}"#;
+        let events = scheme.parse_sse("", tool, &mut state).unwrap();
+        assert!(matches!(&events[0], Event::BlockStop(s) if s.block_type == BlockType::Thinking));
+        assert!(matches!(&events[1], Event::BlockStart(s) if s.block_type == BlockType::ToolUse));
+        assert!(
+            scheme
+                .parse_sse("", "[DONE]", &mut state)
+                .unwrap()
+                .is_empty()
+        );
+        scheme.parse_sse("", data, &mut state).unwrap();
+        assert!(
+            matches!(&scheme.parse_sse("", "[DONE]", &mut state).unwrap()[0], Event::BlockStop(s) if s.block_type == BlockType::Thinking)
+        );
+    }
 
     #[test]
     fn test_parse_text_delta() {

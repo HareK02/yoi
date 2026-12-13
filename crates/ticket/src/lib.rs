@@ -1183,6 +1183,7 @@ pub struct TicketDependencyCheck {
     pub ticket: TicketSummary,
     pub blockers: Vec<TicketRelationBlocker>,
     pub queue_guard: TicketQueueGuard,
+    /// Retained wire field; empty because queue admission is retired.
     pub queue_tickets: Vec<String>,
     pub recommended_action: TicketWorkspaceNextAction,
 }
@@ -1485,15 +1486,25 @@ pub fn project_ticket_workspace_item(
     projection
 }
 
+/// Compatibility projection for retired queue admission. Dependency diagnostics
+/// remain context; neither an open case nor an overlay revives this writer.
 pub fn ticket_queue_guard(
-    summary: &TicketSummary,
+    _summary: &TicketSummary,
     relation_blockers: &[TicketRelationBlocker],
     _orchestration_overlay: Option<&TicketWorkspaceStateOverlay>,
 ) -> TicketQueueGuard {
+    let retirement = "Queue admission is retired; use ordinary conversation comments";
     TicketQueueGuard {
-        can_queue_for_orchestrator: summary.workflow_state == TicketState::Open,
-        reason: Some(if summary.workflow_state == TicketState::Open { "Queue submits only the explicitly requested open case; dependencies are diagnostic context" } else { "Closed case must be explicitly reopened before queueing" }.to_owned()),
-        blocked_reason: (!relation_blockers.is_empty()).then(|| format_relation_blockers(relation_blockers)),
+        can_queue_for_orchestrator: false,
+        reason: Some(retirement.to_owned()),
+        blocked_reason: Some(if relation_blockers.is_empty() {
+            retirement.to_owned()
+        } else {
+            format!(
+                "{retirement}; dependency context: {}",
+                format_relation_blockers(relation_blockers)
+            )
+        }),
     }
 }
 
@@ -1509,7 +1520,7 @@ fn derive_ticket_workspace_projection(
         visible_state: summary.workflow_state.to_string(),
         visible_overlay: None,
         disabled_reason: (summary.workflow_state == TicketState::Closed)
-            .then(|| "Closed case; reopen explicitly before queueing".to_owned()),
+            .then(|| "Closed case".to_owned()),
         key_hint: None,
         blocked_reason: (!relation_blockers.is_empty())
             .then(|| format_relation_blockers(relation_blockers)),
@@ -3436,7 +3447,8 @@ impl TicketBackend for SqliteTicketBackend {
             summary.tags = ticket.tags;
             let mut projection = project_ticket_workspace_item(&summary, &blockers, None);
             projection.queue_guard = ticket_queue_guard(&summary, &blockers, None);
-            let queue_tickets = vec![ticket_id];
+            // Retain the DTO field for historical consumers, not queue candidates.
+            let queue_tickets = Vec::new();
             Ok(TicketDependencyCheck {
                 ticket: summary,
                 blockers,
@@ -3708,50 +3720,12 @@ impl TicketBackend for SqliteTicketBackend {
         })
     }
 
-    fn queue_ready(&self, id: TicketIdOrSlug, queued_by: &str) -> Result<TicketQueueOutcome> {
-        validate_required_event_value("queued_by", queued_by)?;
-        self.with_write(|conn| {
-            let requested_ticket = self.resolve_ticket_id(conn, id)?;
-            self.require_active_source_assignment(conn, &requested_ticket)?;
-            let previous = self.load_ticket(conn, &requested_ticket)?;
-            if previous.meta.workflow_state == TicketState::Closed { return Err(TicketError::Conflict("queue requires an open case; reopen explicitly with update_case".into())); }
-            let mut attributes = BTreeMap::from([
-                ("queue_root_ticket".to_owned(), requested_ticket.clone()),
-                ("queued_by".to_owned(), queued_by.to_owned()),
-            ]);
-            if let Some(json) = self.event_attributes.get("queue_orchestrator_assignments") {
-                let assignments = serde_json::from_str::<BTreeMap<String, String>>(json)
-                    .map_err(|error| TicketError::Conflict(format!("invalid Queue assignment fence: {error}")))?;
-                if assignments.len() != 1 || assignments.get(&requested_ticket).is_none_or(|value| value.trim().is_empty()) {
-                    return Err(TicketError::Conflict("Queue assignment must name only the explicit Ticket".to_owned()));
-                }
-                attributes.insert("orchestrator_assignment_id".to_owned(), assignments[&requested_ticket].clone());
-            }
-            let at = now_utc();
-            attributes.insert("queued_at".to_owned(), at.clone());
-            conn.execute(
-                "UPDATE typed_tickets SET queued_by = ?3, queued_at = ?4, updated_at = ?4 WHERE workspace_id = ?1 AND ticket_id = ?2",
-                params![self.workspace_id, requested_ticket, queued_by, at],
-            ).map_err(sqlite_err)?;
-            self.insert_event(conn, &requested_ticket, &TicketEvent { sent_input: None, event_ref: String::new(), is_initial: false, edited_at: None, edited_by: None,
-                kind: TicketEventKind::StateChanged,
-                author: Some(queued_by.to_owned()),
-                at: Some(at),
-                status: Some("open".to_owned()),
-                from: Some(previous.meta.workflow_state.to_string()),
-                to: Some(previous.meta.workflow_state.to_string()),
-                reason: Some("queued".to_owned()),
-                state_field: Some("routing".to_owned()),
-                heading: Some(TicketEventKind::StateChanged.heading()),
-                body: MarkdownText::new(format!("Queued for Orchestrator by {queued_by}.")),
-                references: Vec::new(),
-                attributes,
-            })?;
-            Ok(TicketQueueOutcome {
-                queued_tickets: vec![requested_ticket.clone()],
-                requested_ticket,
-            })
-        })
+    fn queue_ready(&self, _id: TicketIdOrSlug, _queued_by: &str) -> Result<TicketQueueOutcome> {
+        // Retain the legacy operation shape and historical queued inputs, not a
+        // second admission path. There is no keyed QueueReady receipt to replay.
+        Err(TicketError::Conflict(
+            "Ticket queue admission is retired; use an ordinary conversation comment".into(),
+        ))
     }
 
     fn add_ticket_relation(
@@ -4547,7 +4521,7 @@ mod tests {
         let mut summary = summary;
         summary.id = "root".to_string();
         assert!(
-            project_ticket_workspace_item(&summary, &blockers, None)
+            !project_ticket_workspace_item(&summary, &blockers, None)
                 .queue_guard
                 .can_queue_for_orchestrator
         );
@@ -4569,7 +4543,7 @@ mod tests {
             TicketWorkspaceActionPriority::Background
         );
         assert_eq!(projection.next_action, None);
-        assert!(projection.queue_guard.can_queue_for_orchestrator);
+        assert!(!projection.queue_guard.can_queue_for_orchestrator);
         assert!(projection.disabled_reason.is_none());
     }
 
@@ -4581,21 +4555,43 @@ mod tests {
 
         assert_eq!(projection.kind, TicketWorkspaceRowKind::Ticket);
         assert_eq!(projection.next_action, None);
-        assert!(projection.queue_guard.can_queue_for_orchestrator);
+        assert!(!projection.queue_guard.can_queue_for_orchestrator);
         assert!(projection.blocked_reason.is_some());
         assert!(projection.disabled_reason.is_none());
     }
 
     #[test]
-    fn explicit_queue_guard_remains_separate_from_case_projection() {
+    fn retired_queue_guard_preserves_case_and_dependency_context() {
         let summary = summary_with_state(TicketState::Open);
         let blockers = [blocker_with_state(TicketState::Open)];
         let projection = project_ticket_workspace_item(&summary, &blockers, None);
 
         assert_eq!(projection.next_action, None);
-        assert!(projection.queue_guard.can_queue_for_orchestrator);
+        assert!(!projection.queue_guard.can_queue_for_orchestrator);
         assert!(projection.blocked_reason.is_some());
         assert!(projection.key_hint.is_none());
+        assert_eq!(
+            projection.blocked_reason.as_deref(),
+            Some(format_relation_blockers(&blockers).as_str())
+        );
+        for state in [TicketState::Open, TicketState::Closed] {
+            let summary = summary_with_state(state);
+            for context in [&[][..], &blockers[..]] {
+                let guard = ticket_queue_guard(&summary, context, None);
+                assert!(!guard.can_queue_for_orchestrator);
+                assert!(guard.reason.as_deref().unwrap().contains("retired"));
+                assert!(guard.blocked_reason.as_deref().unwrap().contains("retired"));
+                if !context.is_empty() {
+                    assert!(
+                        guard
+                            .blocked_reason
+                            .as_deref()
+                            .unwrap()
+                            .contains(&format_relation_blockers(context))
+                    );
+                }
+            }
+        }
     }
 
     #[test]
@@ -4609,7 +4605,7 @@ mod tests {
         assert_eq!(projection.kind, TicketWorkspaceRowKind::Ticket);
         assert_eq!(projection.next_action, None);
         assert!(projection.visible_overlay.is_some());
-        assert!(projection.queue_guard.can_queue_for_orchestrator);
+        assert!(!projection.queue_guard.can_queue_for_orchestrator);
         let closed =
             project_ticket_workspace_item(&summary_with_state(TicketState::Closed), &[], None);
         assert!(!closed.queue_guard.can_queue_for_orchestrator);
@@ -4716,8 +4712,8 @@ mod tests {
         let check = backend
             .dependency_check(TicketIdOrSlug::Id(root.id))
             .unwrap();
-        assert!(check.queue_guard.can_queue_for_orchestrator);
-        assert_eq!(check.queue_tickets, vec![check.ticket.id.clone()]);
+        assert!(!check.queue_guard.can_queue_for_orchestrator);
+        assert!(check.queue_tickets.is_empty());
         assert!(check.blockers.iter().any(|blocker| {
             blocker.blocking_ticket == leaf.id && blocker.blocking_state == TicketState::Open
         }));
@@ -4738,32 +4734,26 @@ mod tests {
             blocker.blocking_ticket == leaf.id && blocker.blocking_state == TicketState::Open
         }));
         assert!(
-            project_ticket_workspace_item(&item.summary, &item.relation_blockers, None)
+            !project_ticket_workspace_item(&item.summary, &item.relation_blockers, None)
                 .queue_guard
                 .can_queue_for_orchestrator
         );
     }
 
     #[test]
-    fn queue_does_not_require_target_authority() {
+    fn dependency_read_does_not_require_target_authority() {
         let tmp = TempDir::new().unwrap();
         let backend =
             SqliteTicketBackend::open(tmp.path().join("tickets.db"), "workspace-test").unwrap();
         let ticket = backend.create(NewTicket::new("No Git or targets")).unwrap();
         let check = backend.dependency_check(ticket.id.clone().into()).unwrap();
-        assert!(check.queue_guard.can_queue_for_orchestrator);
-        assert_eq!(check.queue_tickets, vec![ticket.id.clone()]);
-        assert_eq!(
-            backend
-                .queue_ready(ticket.id.clone().into(), "actor")
-                .unwrap()
-                .queued_tickets,
-            vec![ticket.id]
-        );
+        assert!(!check.queue_guard.can_queue_for_orchestrator);
+        assert!(check.queue_tickets.is_empty());
+        assert_eq!(backend.show(ticket.id.into()).unwrap().meta.queued_at, None);
     }
 
     #[test]
-    fn sqlite_queue_ignores_cycle_behind_done_dependency() {
+    fn dependency_read_ignores_cycle_behind_closed_dependency() {
         let temp = TempDir::new().unwrap();
         let backend = SqliteTicketBackend::open(temp.path().join("tickets.db"), "workspace-test")
             .unwrap()
@@ -4793,10 +4783,8 @@ mod tests {
                 .unwrap();
         }
 
-        let outcome = backend
-            .queue_ready(TicketIdOrSlug::Id(root.id.clone()), "orchestrator")
-            .unwrap();
-        assert_eq!(outcome.queued_tickets, vec![root.id.clone()]);
+        let check = backend.dependency_check(root.id.clone().into()).unwrap();
+        assert!(check.queue_tickets.is_empty());
         assert_eq!(
             backend
                 .show(TicketIdOrSlug::Id(root.id))
@@ -4816,7 +4804,7 @@ mod tests {
     }
 
     #[test]
-    fn sqlite_queue_cycle_diagnostic_queues_only_explicit_ticket() {
+    fn dependency_cycle_diagnostic_reads_only_explicit_ticket_without_routing() {
         let temp = TempDir::new().unwrap();
         let backend = SqliteTicketBackend::open(temp.path().join("tickets.db"), "workspace-test")
             .unwrap()
@@ -4854,7 +4842,7 @@ mod tests {
         let check = backend
             .dependency_check(TicketIdOrSlug::Id(first.id.clone()))
             .unwrap();
-        assert!(check.queue_guard.can_queue_for_orchestrator);
+        assert!(!check.queue_guard.can_queue_for_orchestrator);
         assert!(
             check
                 .queue_guard
@@ -4876,14 +4864,19 @@ mod tests {
             .find(|item| item.summary.id == check.ticket.id)
             .unwrap();
         assert!(
-            project_ticket_workspace_item(&item.summary, &item.relation_blockers, None)
+            !project_ticket_workspace_item(&item.summary, &item.relation_blockers, None)
                 .queue_guard
                 .can_queue_for_orchestrator
         );
-        let outcome = backend
-            .queue_ready(first.id.clone().into(), "orchestrator")
-            .unwrap();
-        assert_eq!(outcome.queued_tickets, vec![first.id.clone()]);
+        assert!(check.queue_tickets.is_empty());
+        assert_eq!(
+            backend
+                .show(first.id.clone().into())
+                .unwrap()
+                .meta
+                .queued_at,
+            None
+        );
         assert_eq!(
             backend.show(first.id.into()).unwrap().meta.workflow_state,
             TicketState::Open
@@ -4901,7 +4894,7 @@ mod tests {
     }
 
     #[test]
-    fn sqlite_queue_ignores_dependency_targets() {
+    fn dependency_read_ignores_dependency_targets_without_routing() {
         let temp = TempDir::new().unwrap();
         let backend = SqliteTicketBackend::open(temp.path().join("tickets.db"), "workspace-test")
             .unwrap()
@@ -4929,11 +4922,12 @@ mod tests {
         let check = backend
             .dependency_check(TicketIdOrSlug::Id(root.id.clone()))
             .unwrap();
-        assert!(check.queue_guard.can_queue_for_orchestrator);
-        let outcome = backend
-            .queue_ready(root.id.clone().into(), "orchestrator")
-            .unwrap();
-        assert_eq!(outcome.queued_tickets, vec![root.id.clone()]);
+        assert!(!check.queue_guard.can_queue_for_orchestrator);
+        assert!(check.queue_tickets.is_empty());
+        assert_eq!(
+            backend.show(root.id.clone().into()).unwrap().meta.queued_at,
+            None
+        );
         assert_eq!(
             backend.show(root.id.into()).unwrap().meta.workflow_state,
             TicketState::Open
@@ -4951,7 +4945,7 @@ mod tests {
     }
 
     #[test]
-    fn sqlite_queue_queues_only_explicit_ticket_not_ready_dependency() {
+    fn readiness_and_dependency_read_leave_related_tickets_unqueued() {
         let tmp = TempDir::new().unwrap();
         let backend = SqliteTicketBackend::open(tmp.path().join("workspace.db"), "workspace-test")
             .unwrap()
@@ -5005,14 +4999,10 @@ mod tests {
                 .count(),
             1
         );
-        let outcome = backend
-            .queue_ready(
-                TicketIdOrSlug::Id(implementation.id.clone()),
-                "orchestrator",
-            )
+        let check = backend
+            .dependency_check(implementation.id.clone().into())
             .unwrap();
-        assert_eq!(outcome.requested_ticket, implementation.id);
-        assert_eq!(outcome.queued_tickets, vec![implementation.id.clone()]);
+        assert!(check.queue_tickets.is_empty());
         let queued = backend
             .show(TicketIdOrSlug::Id(implementation.id.clone()))
             .unwrap();
@@ -5021,7 +5011,7 @@ mod tests {
             .unwrap();
         assert_eq!(queued.meta.workflow_state, TicketState::Open);
         assert_eq!(queued_dependency.meta.workflow_state, TicketState::Open);
-        assert_eq!(queued.meta.queued_by.as_deref(), Some("orchestrator"));
+        assert_eq!(queued.meta.queued_by, None);
         assert_eq!(queued.relations.blockers.len(), 1);
         assert_eq!(queued.relations.blockers[0].blocking_ticket, dependency.id);
     }
@@ -5553,49 +5543,47 @@ mod tests {
     }
 
     #[test]
-    fn queue_assignment_fence_names_only_the_explicit_ticket() {
+    fn retired_queue_rejects_dispatch_and_direct_calls_without_mutation_even_with_assignment_context()
+     {
         let tmp = TempDir::new().unwrap();
         let backend = backend(&tmp);
         let (reference, ticket) = backend
-            .create_with_snapshot(NewTicket::new("Queue fence"))
+            .create_with_snapshot(NewTicket::new("Queue retired"))
             .unwrap();
-        let other = backend.create(NewTicket::new("Other")).unwrap();
-        let assignments = BTreeMap::from([
-            (reference.id.clone(), "assignment".to_owned()),
-            (other.id, "other-assignment".to_owned()),
-        ]);
-        let fenced = backend.clone().with_event_attributes(BTreeMap::from([(
-            "queue_orchestrator_assignments".to_owned(),
-            serde_json::to_string(&assignments).unwrap(),
-        )]));
-        assert!(
-            fenced
-                .queue_ready(reference.id.clone().into(), "actor")
-                .is_err()
-        );
-        assert_eq!(backend.show(reference.id.clone().into()).unwrap(), ticket);
+        let conn = backend.open_connection().unwrap();
+        let outbox_before: i64 = conn
+            .query_row(
+                "SELECT count(*) FROM typed_ticket_service_outbox WHERE workspace_id=?1",
+                [&backend.workspace_id],
+                |r| r.get(0),
+            )
+            .unwrap();
         let assignments = BTreeMap::from([(reference.id.clone(), "assignment".to_owned())]);
-        let fenced = backend.with_event_attributes(BTreeMap::from([(
-            "queue_orchestrator_assignments".to_owned(),
+        let fenced = backend.clone().with_event_attributes(BTreeMap::from([(
+            "queue_orchestrator_assignments".into(),
             serde_json::to_string(&assignments).unwrap(),
         )]));
+        for store in [&backend, &fenced] {
+            assert!(
+                matches!(store.queue_ready(reference.id.clone().into(), "actor"),
+                Err(TicketError::Conflict(message)) if message.contains("retired"))
+            );
+            assert!(
+                matches!(execute_ticket_backend_operation(store, TicketBackendOperation::QueueReady {
+                id: reference.id.clone().into(), queued_by: "actor".into(),
+            }), Err(TicketError::Conflict(message)) if message.contains("retired"))
+            );
+            assert_eq!(store.show(reference.id.clone().into()).unwrap(), ticket);
+        }
         assert_eq!(
-            fenced
-                .queue_ready(reference.id.clone().into(), "actor")
-                .unwrap()
-                .queued_tickets,
-            vec![reference.id.clone()]
-        );
-        let current = fenced.show(reference.id.into()).unwrap();
-        assert_eq!(
-            current
-                .events
-                .last()
-                .unwrap()
-                .attributes
-                .get("orchestrator_assignment_id")
-                .map(String::as_str),
-            Some("assignment")
+            conn.query_row(
+                "SELECT count(*) FROM typed_ticket_service_outbox WHERE workspace_id=?1",
+                [&backend.workspace_id],
+                |r| r.get::<_, i64>(0)
+            )
+            .unwrap(),
+            outbox_before,
+            "retired queue creates no notification source"
         );
     }
 
@@ -5834,7 +5822,7 @@ mod tests {
     }
 
     #[test]
-    fn queue_gate_allows_ready_ticket_when_blocking_relation_is_already_queued_or_inprogress() {
+    fn dependency_read_retains_open_dependency_and_incoming_blocker_context() {
         let tmp = TempDir::new().unwrap();
         let backend = backend(&tmp);
         let mut waiter_input = NewTicket::new("Ready After Queued Dependency");
@@ -5856,12 +5844,11 @@ mod tests {
             )
             .unwrap();
 
-        backend
-            .queue_ready(TicketIdOrSlug::Id(waiter.id.clone()), "test")
-            .unwrap();
+        let check = backend.dependency_check(waiter.id.clone().into()).unwrap();
+        assert!(check.queue_tickets.is_empty());
         let queued = backend.show(TicketIdOrSlug::Id(waiter.id.clone())).unwrap();
         assert_eq!(queued.meta.workflow_state, TicketState::Open);
-        assert_eq!(queued.meta.queued_by.as_deref(), Some("test"));
+        assert_eq!(queued.meta.queued_by, None);
 
         let mut incoming_input = NewTicket::new("Ready After Inprogress Blocker");
         incoming_input.workflow_state = Some(TicketState::Open);
@@ -5882,9 +5869,10 @@ mod tests {
             )
             .unwrap();
 
-        backend
-            .queue_ready(TicketIdOrSlug::Id(incoming.id.clone()), "test")
+        let check = backend
+            .dependency_check(incoming.id.clone().into())
             .unwrap();
+        assert!(check.queue_tickets.is_empty());
         let queued_incoming = backend
             .show(TicketIdOrSlug::Id(incoming.id.clone()))
             .unwrap();
@@ -5892,7 +5880,7 @@ mod tests {
     }
 
     #[test]
-    fn queue_retains_planning_dependency_and_incoming_blocker_diagnostics() {
+    fn dependency_read_preserves_planning_and_incoming_blocker_diagnostics() {
         let tmp = TempDir::new().unwrap();
         let backend = backend(&tmp);
         let mut blocked_input = NewTicket::new("Blocked Ready");
@@ -5910,10 +5898,8 @@ mod tests {
                 },
             )
             .unwrap();
-        let outcome = backend
-            .queue_ready(TicketIdOrSlug::Id(blocked.id.clone()), "test")
-            .unwrap();
-        assert_eq!(outcome.queued_tickets.len(), 1);
+        let check = backend.dependency_check(blocked.id.clone().into()).unwrap();
+        assert!(check.queue_tickets.is_empty());
         let unchanged = backend
             .show(TicketIdOrSlug::Id(blocked.id.clone()))
             .unwrap();
@@ -5939,10 +5925,10 @@ mod tests {
                 },
             )
             .unwrap();
-        let outcome = backend
-            .queue_ready(TicketIdOrSlug::Id(incoming.id.clone()), "test")
+        let check = backend
+            .dependency_check(incoming.id.clone().into())
             .unwrap();
-        assert_eq!(outcome.queued_tickets.len(), 1);
+        assert!(check.queue_tickets.is_empty());
         let unchanged_incoming = backend
             .show(TicketIdOrSlug::Id(incoming.id.clone()))
             .unwrap();

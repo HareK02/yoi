@@ -1,6 +1,9 @@
 // Real Worker/FsStore input resolution and real consumer installation. The Host
 // authorization transport is replaced only to control current allow/revoke; these
 // tests do not claim Backend policy or signed HTTP coverage.
+#[path = "worker_attachment_read_tests/import_tests.rs"]
+mod import_tests;
+
 use super::*;
 use crate::feature::builtin::{attachment_read::*, chat_invocation::AttachmentInvocationFeature};
 use tools::attachment::AttachmentReadError as E;

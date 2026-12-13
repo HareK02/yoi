@@ -133,8 +133,7 @@ Records one typed state_changed event and leaves the case open. `reason` is opti
 const INTAKE_READY_DESCRIPTION: &str = "Record a bounded intake summary and mark an open Ticket ready for routing. \
 The backend applies the same optional catalog targets validation as TicketMarkReady and commits the summary, \
 state_changed event, effective targets, and routing readiness update atomically.";
-const QUEUE_DESCRIPTION: &str = "Queue only the explicitly requested Ticket for Orchestrator routing through the typed \
-Ticket backend, when the case is open, regardless of dependencies. Dependency diagnostics are retained; no dependencies are auto-queued.";
+const QUEUE_DESCRIPTION: &str = "Retired legacy queue admission. New requests use TicketComment with ordinary conversation mentions/replies. Existing queued input and history remain retained; this operation rejects without creating new work.";
 const CASE_UPDATE_DESCRIPTION: &str = "Close, reopen or correct a Ticket closure judgment with typed reasons and content/state/observed-closure-key CAS. Exact input replay does not duplicate history. No Repository/MR prerequisite. Other reasons must be nonblank, NUL-free and at most 1024 UTF-8 bytes. Reopening never revives released work identities.";
 const RELATION_RECORD_DESCRIPTION: &str = "Record a forward typed Ticket-to-Ticket relation as durable \
 project-level metadata. Supported kinds are depends_on, blocks, related, supersedes, and duplicate_of; \
@@ -146,8 +145,7 @@ const RELATION_QUERY_DESCRIPTION: &str = "Query durable typed Ticket relation me
 is provided, both outgoing records owned by it and incoming forward records that target it are returned.";
 const DOCTOR_DESCRIPTION: &str = "Run typed Ticket backend consistency checks and return bounded \
 diagnostics through the typed backend without shelling out to external commands.";
-const DEPENDENCY_CHECK_DESCRIPTION: &str = "Return a structured Ticket dependency / queue readiness \
-check through the typed Ticket backend. This read-only guard does not queue or transition the Ticket.";
+const DEPENDENCY_CHECK_DESCRIPTION: &str = "Return read-only Ticket dependency diagnostics. Legacy queue eligibility is always false with a retirement reason and no queue candidates; this read does not create requests or transition the Ticket.";
 
 fn base_tool_description(name: &str) -> &'static str {
     match name {
@@ -1602,13 +1600,8 @@ fn execute_ticket_dependency_check(
         .map_err(|error| backend_error("TicketDependencyCheck", error))?;
     Ok(command_result(
         format!(
-            "Ticket {} dependency check: {}",
+            "Ticket {} dependency diagnostics (queue admission retired)",
             params.ticket,
-            if check.queue_guard.can_queue_for_orchestrator {
-                "queueable"
-            } else {
-                "not queueable"
-            }
         ),
         check,
     ))
@@ -2488,8 +2481,18 @@ mod tests {
         );
         assert_eq!(
             dependency_output.summary,
-            format!("Ticket {id} dependency check: queueable")
+            format!("Ticket {id} dependency diagnostics (queue admission retired)")
         );
+        assert!(!check.queue_guard.can_queue_for_orchestrator);
+        assert!(
+            check
+                .queue_guard
+                .blocked_reason
+                .as_deref()
+                .unwrap()
+                .contains("retired")
+        );
+        assert!(check.queue_tickets.is_empty());
         for (operation, input) in [
             ("TicketDependencyCheck", json!({"ticket":id})),
             ("ShowTicket", json!({"id":id})),
@@ -2930,6 +2933,24 @@ mod tests {
             ToolError::Internal(message)
                 if message.contains("outcome unknown after mutation")
         ));
+    }
+
+    #[tokio::test]
+    async fn retired_queue_tool_rejects_without_mutating_ticket() {
+        let temp = TempDir::new().unwrap();
+        let backend = backend(&temp);
+        let reference = backend.create(NewTicket::new("Retired queue")).unwrap();
+        let before = backend.show(reference.id.clone().into()).unwrap();
+        let error = execute_ticket_command_value(
+            backend.clone().into(),
+            "TicketQueue",
+            json!({"ticket":reference.id}),
+            Default::default(),
+        )
+        .await
+        .unwrap_err();
+        assert!(error.to_string().contains("retired"));
+        assert_eq!(backend.show(reference.id.into()).unwrap(), before);
     }
 
     #[test]

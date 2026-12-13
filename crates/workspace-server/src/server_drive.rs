@@ -6,10 +6,54 @@
 //! prove the mutation was uncommitted.
 use super::*;
 use futures::StreamExt;
+use server_api::authorization::{OperationAuthorizationRequest, PermissionResource};
 use server_api::*;
 use sha2::{Digest, Sha256};
 use workspace_drive::failure::{DriveFailure, DriveFailureOperation};
 use workspace_drive::{Drive, Mutation, NodeId};
+
+fn workspace_permission(workspace: &str, operation: &str) -> OperationAuthorizationRequest {
+    OperationAuthorizationRequest {
+        operation: operation.into(),
+        resource: PermissionResource::Workspace {
+            workspace_id: workspace.into(),
+        },
+    }
+}
+fn entry_permission(workspace: &str, id: &str, operation: &str) -> OperationAuthorizationRequest {
+    OperationAuthorizationRequest {
+        operation: operation.into(),
+        resource: PermissionResource::DriveEntry {
+            workspace_id: workspace.into(),
+            node_id: id.into(),
+        },
+    }
+}
+fn mutation_permissions(mutation: &DriveMutation) -> Vec<OperationAuthorizationRequest> {
+    let (operation, target, destination) = match mutation {
+        DriveMutation::CreateFolder { parent, .. } => ("drive.create_folder", parent, None),
+        DriveMutation::CreateText { parent, .. } => ("drive.create_text", parent, None),
+        DriveMutation::UpdateText { id, .. } => ("drive.update_text", id, None),
+        DriveMutation::Delete { id, .. } => ("drive.delete", id, None),
+        DriveMutation::Relocate { id, parent, .. } => ("drive.relocate", id, Some(parent)),
+    };
+    std::iter::once(target)
+        .chain(destination)
+        .map(|entry| entry_permission(&entry.workspace_id, &entry.node_id, operation))
+        .collect()
+}
+fn upload_permissions(query: &DriveUploadQuery) -> DriveResult<Vec<OperationAuthorizationRequest>> {
+    let id = match query.operation {
+        DriveUploadOperation::Create => query.parent_id.as_deref(),
+        DriveUploadOperation::Update => query.id.as_deref(),
+    }
+    .ok_or_else(|| failure(400))?;
+    Ok(vec![entry_permission(
+        &query.entry_workspace_id,
+        id,
+        "drive.upload",
+    )])
+}
 
 fn mutation_actor(context: &ServerRequestContext) -> DriveResult<String> {
     if let Some(source) = &context.runtime_source {
@@ -266,7 +310,14 @@ pub(super) async fn root(
     context: &ServerRequestContext,
     workspace: &str,
 ) -> DriveResult<DriveEntry> {
-    let drive = drive_grants::authorized_drive(api, context, workspace, false).await?;
+    let drive = drive_grants::authorized_drive(
+        api,
+        context,
+        workspace,
+        false,
+        vec![workspace_permission(workspace, "drive.root")],
+    )
+    .await?;
     blocking(DriveFailureOperation::Root, false, move || drive.root())
         .await
         .map(public_node)
@@ -278,7 +329,14 @@ pub(super) async fn capabilities(
     context: &ServerRequestContext,
     workspace: &str,
 ) -> DriveResult<DriveCapabilities> {
-    let drive = drive_grants::authorized_drive(api, context, workspace, false).await?;
+    let drive = drive_grants::authorized_drive(
+        api,
+        context,
+        workspace,
+        false,
+        vec![workspace_permission(workspace, "drive.capabilities")],
+    )
+    .await?;
     let write = blocking(
         DriveFailureOperation::CheckAuthorized,
         false,
@@ -300,7 +358,18 @@ pub(super) async fn metadata(
     workspace: &str,
     query: DriveEntryQuery,
 ) -> DriveResult<DriveEntry> {
-    let drive = drive_grants::authorized_drive(api, context, workspace, false).await?;
+    let drive = drive_grants::authorized_drive(
+        api,
+        context,
+        workspace,
+        false,
+        vec![entry_permission(
+            &query.entry_workspace_id,
+            &query.id,
+            "drive.metadata",
+        )],
+    )
+    .await?;
     let id = scoped_id(workspace, &query.entry_workspace_id, &query.id)?;
     blocking(DriveFailureOperation::Metadata, false, move || {
         drive.metadata(id)
@@ -314,7 +383,18 @@ pub(super) async fn list(
     workspace: &str,
     query: DriveListQuery,
 ) -> DriveResult<DriveListResponse> {
-    let drive = drive_grants::authorized_drive(api, context, workspace, false).await?;
+    let drive = drive_grants::authorized_drive(
+        api,
+        context,
+        workspace,
+        false,
+        vec![entry_permission(
+            &query.entry_workspace_id,
+            &query.id,
+            "drive.list",
+        )],
+    )
+    .await?;
     let id = scoped_id(workspace, &query.entry_workspace_id, &query.id)?;
     let after = after(workspace, query.after)?;
     let limit = limit(query.limit, workspace_drive::MAX_PAGE)?;
@@ -333,7 +413,14 @@ pub(super) async fn search(
     workspace: &str,
     query: DriveSearchQuery,
 ) -> DriveResult<DriveListResponse> {
-    let drive = drive_grants::authorized_drive(api, context, workspace, false).await?;
+    let drive = drive_grants::authorized_drive(
+        api,
+        context,
+        workspace,
+        false,
+        vec![workspace_permission(workspace, "drive.search")],
+    )
+    .await?;
     let after = after(workspace, query.after)?;
     let limit = limit(query.limit, workspace_drive::MAX_SEARCH_NODES)?;
     let page = blocking(DriveFailureOperation::Search, false, move || {
@@ -351,7 +438,18 @@ pub(super) async fn read_text(
     workspace: &str,
     query: DriveReadTextQuery,
 ) -> DriveResult<DriveReadTextResponse> {
-    let drive = drive_grants::authorized_drive(api, context, workspace, false).await?;
+    let drive = drive_grants::authorized_drive(
+        api,
+        context,
+        workspace,
+        false,
+        vec![entry_permission(
+            &query.entry_workspace_id,
+            &query.id,
+            "drive.read_text",
+        )],
+    )
+    .await?;
     let id = scoped_id(workspace, &query.entry_workspace_id, &query.id)?;
     let max = query.max_bytes as usize;
     if max == 0 || max > DRIVE_TEXT_MAX_BYTES {
@@ -382,7 +480,18 @@ pub(super) async fn read_chunk(
     workspace: &str,
     query: DriveReadChunkQuery,
 ) -> DriveResult<BinaryBody> {
-    let drive = drive_grants::authorized_drive(api, context, workspace, false).await?;
+    let drive = drive_grants::authorized_drive(
+        api,
+        context,
+        workspace,
+        false,
+        vec![entry_permission(
+            &query.entry_workspace_id,
+            &query.id,
+            "drive.read_chunk",
+        )],
+    )
+    .await?;
     let id = scoped_id(workspace, &query.entry_workspace_id, &query.id)?;
     let last_mutation_id = last_mutation_id(&query.expected_mutation_id)?;
     if query.length == 0 || query.length > DRIVE_CHUNK_MAX_BYTES {
@@ -465,7 +574,14 @@ pub(super) async fn mutate(
     workspace: &str,
     request: DriveMutationRequest,
 ) -> DriveResult<DriveMutationResponse> {
-    let drive = drive_grants::authorized_drive(api, context, workspace, true).await?;
+    let drive = drive_grants::authorized_drive(
+        api,
+        context,
+        workspace,
+        true,
+        mutation_permissions(&request.mutation),
+    )
+    .await?;
     let actor = mutation_actor(context)?;
     let operation = mutation(workspace, request.mutation)?;
     let request_id = request.request_id.clone();
@@ -519,7 +635,9 @@ pub(super) async fn upload(
     query: DriveUploadQuery,
     body: BinaryBody,
 ) -> DriveResult<DriveMutationResponse> {
-    let drive = drive_grants::authorized_drive(api, context, workspace, true).await?;
+    let drive =
+        drive_grants::authorized_drive(api, context, workspace, true, upload_permissions(&query)?)
+            .await?;
     let actor = mutation_actor(context)?;
     let bytes = receive(
         axum::body::Body::from(body.into_bytes()),
@@ -551,7 +669,20 @@ pub(super) async fn request_status(
     workspace: &str,
     request_id: String,
 ) -> DriveResult<DriveRequestStatusResponse> {
-    let drive = drive_grants::authorized_drive(api, context, workspace, false).await?;
+    let drive = drive_grants::authorized_drive(
+        api,
+        context,
+        workspace,
+        false,
+        vec![OperationAuthorizationRequest {
+            operation: "drive.request_status".into(),
+            resource: PermissionResource::DriveRequest {
+                workspace_id: workspace.into(),
+                request_id: request_id.clone(),
+            },
+        }],
+    )
+    .await?;
     let id = request_id.clone();
     let status = blocking(DriveFailureOperation::RequestStatus, false, move || {
         drive.request_status(&id)
@@ -579,7 +710,17 @@ async fn select_download(
     workspace: &str,
     query: DriveDownloadQuery,
 ) -> DriveResult<(Drive, workspace_drive::Node)> {
-    let drive = drive_grants::authorized_drive(api, context, workspace, false).await?;
+    let drive = drive_grants::authorized_drive(
+        api,
+        context,
+        workspace,
+        false,
+        vec![
+            entry_permission(&query.entry_workspace_id, &query.id, "drive.metadata"),
+            entry_permission(&query.entry_workspace_id, &query.id, "drive.read_chunk"),
+        ],
+    )
+    .await?;
     let id = scoped_id(workspace, &query.entry_workspace_id, &query.id)?;
     let for_node = drive.clone();
     let node = blocking(DriveFailureOperation::Metadata, false, move || {
@@ -724,9 +865,16 @@ async fn streaming_upload(
 ) -> Response {
     let result = async {
         let api = service.workspace_api().map_err(|_| failure(404))?;
-        let drive = drive_grants::authorized_drive(api, &context, &workspace, true).await?;
-        let actor = mutation_actor(&context)?;
         let Query(query) = query.map_err(|_| failure(400))?;
+        let drive = drive_grants::authorized_drive(
+            api,
+            &context,
+            &workspace,
+            true,
+            upload_permissions(&query)?,
+        )
+        .await?;
+        let actor = mutation_actor(&context)?;
         // Reject malformed metadata, foreign refs and over-limit declarations before reading.
         upload_mutation(&workspace, &query, Vec::new())?;
         if query.size as usize > workspace_drive::MAX_FILE_BYTES {

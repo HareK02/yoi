@@ -220,6 +220,13 @@ impl WorkerStateOwner {
         self.flow_transition_enabled.store(true, Ordering::Release);
     }
 
+    pub(crate) fn update_greeting(&self, greeting: protocol::Greeting) {
+        *self
+            .greeting
+            .write()
+            .expect("worker greeting lock poisoned") = greeting;
+    }
+
     pub(crate) fn update_context_usage(
         &self,
         tokens: Option<u64>,

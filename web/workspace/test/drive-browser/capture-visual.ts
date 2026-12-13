@@ -38,8 +38,11 @@ for (const scheme of ["light", "dark"]) {
     routes.push({
       id: `workers-${state}`,
       label: `Workers ${state}`,
-      path: state === "error" ? "/w/workers-error/workers" : `/w/home-${state}/workers`,
-      goal: "Compare the existing Worker management surface with identical authoritative catalogs.",
+      path: state === "error"
+        ? "/w/workers-error/workers"
+        : `/w/home-${state}/workers`,
+      goal:
+        "Compare the existing Worker management surface with identical authoritative catalogs.",
       dataState:
         `Shared Home ${state} identity; representative Worker list (empty or 503 when requested). Owner controls follow workspace permission projection.`,
       ready: {
@@ -58,23 +61,41 @@ for (const scheme of ["light", "dark"]) {
       id: "drive-form-observation",
       label: "Pinned rename and replace form observations",
       path: "/w/home-owner/drive/3",
-      goal: "Show the form's locked read observation and explicit destination/file controls.",
+      goal:
+        "Show the form's locked read observation and explicit destination/file controls.",
       dataState:
         "Initial committed request read from fixture metadata; no mutation is sent by these capture interactions.",
-      ready: { kind: "selector", selector: '.drive-page[data-drive-ready="true"]' },
+      ready: {
+        kind: "selector",
+        selector: '.drive-page[data-drive-ready="true"]',
+      },
       capturePoints: [
         {
           id: "rename",
           label: "Rename / move pinned observation",
           fullPage: true,
           interaction: [
-            { action: "click", selector: '.drive-menu > summary[aria-label="More actions"]' },
-            { action: "click", selector: '.drive-toolbar button:has-text("Rename / move")' },
+            {
+              action: "click",
+              selector: '.drive-menu > summary[aria-label="More actions"]',
+            },
+            {
+              action: "click",
+              selector: '.drive-toolbar button:has-text("Rename / move")',
+            },
             {
               action: "wait",
-              ready: { kind: "selector", selector: '.drive-form:has-text("Changes by another writer will not be overwritten.")' },
+              ready: {
+                kind: "selector",
+                selector:
+                  '.drive-form:has-text("Changes by another writer will not be overwritten.")',
+              },
             },
-            { action: "press", selector: ".drive-form input:not([inputmode])", key: "Shift" },
+            {
+              action: "press",
+              selector: ".drive-form input:not([inputmode])",
+              key: "Shift",
+            },
           ],
         },
         {
@@ -82,130 +103,65 @@ for (const scheme of ["light", "dark"]) {
           label: "Replace file pinned observation",
           fullPage: true,
           interaction: [
-            { action: "click", selector: '.drive-form button:has-text("Cancel form")' },
-            { action: "click", selector: '.drive-menu > summary[aria-label="More actions"]' },
-            { action: "click", selector: '.drive-toolbar button:has-text("Replace file")' },
+            {
+              action: "click",
+              selector: '.drive-form button:has-text("Cancel form")',
+            },
+            {
+              action: "click",
+              selector: '.drive-menu > summary[aria-label="More actions"]',
+            },
+            {
+              action: "click",
+              selector: '.drive-toolbar button:has-text("Replace file")',
+            },
             {
               action: "wait",
-              ready: { kind: "selector", selector: '.drive-form:has-text("Changes by another writer will not be overwritten.")' },
+              ready: {
+                kind: "selector",
+                selector:
+                  '.drive-form:has-text("Changes by another writer will not be overwritten.")',
+              },
             },
-            { action: "press", selector: ".drive-form input[type=file]", key: "Shift" },
+            {
+              action: "press",
+              selector: ".drive-form input[type=file]",
+              key: "Shift",
+            },
           ],
         },
       ],
     });
     routes.push({
       id: "worker-grants-owner",
-      label: "Owner Worker Drive grant lifecycle",
+      label: "Owner legacy Drive grant audit",
       path: "/w/home-owner/workers",
       goal:
-        "Use the authoritative Worker catalog to grant read-only/read-write access and revoke it without conflating Profile enablement.",
+        "Inspect retained audit records without presenting them as effective access or offering legacy issuance.",
       dataState:
-        "Representative REST catalog and matching protocol snapshot; in-memory grant API, not actual Backend.",
+        "Synthetic retained audit record and authoritative fixture Worker catalog; not Backend authority.",
       ready: { kind: "selector", selector: ".drive-grants select" },
-      capturePoints: [
-        {
-          id: "selected",
-          label: "Selected Worker without grants",
-          fullPage: true,
-          interaction: [
-            {
-              action: "press",
-              selector: ".drive-grants .worker-select select",
-              key: "ArrowDown",
-            },
-            {
-              action: "press",
-              selector: ".drive-grants .worker-select select",
-              key: "Enter",
-            },
-            {
-              action: "wait",
-              ready: {
-                kind: "selector",
-                selector: '.drive-grants button:has-text("Add Drive grant")',
-              },
-            },
-          ],
-        },
-        {
-          id: "read-only",
-          label: "Read-only grant",
-          fullPage: true,
-          interaction: [
-            {
-              action: "click",
-              selector: '.drive-grants button:has-text("Add Drive grant")',
-            },
-            { action: "click", selector: ".drive-grants button[type=submit]" },
-            {
-              action: "wait",
-              ready: {
-                kind: "selector",
-                selector: '.drive-grants strong:has-text("Read only")',
-              },
-            },
-          ],
-        },
-        {
-          id: "read-write",
-          label: "Read-write grant after explicit revoke",
-          fullPage: true,
-          interaction: [
-            {
-              action: "click",
-              selector: '.drive-grants button[aria-label^="Revoke Drive grant"]',
-            },
-            {
-              action: "wait",
-              ready: {
-                kind: "selector",
-                selector: '.drive-grants:has-text("No active Drive grants for this Worker.")',
-              },
-            },
-            {
-              action: "click",
-              selector: '.drive-grants button:has-text("Add Drive grant")',
-            },
-            {
-              action: "press",
-              selector: ".drive-grants form select",
-              key: "ArrowDown",
-            },
-            {
-              action: "press",
-              selector: ".drive-grants form select",
-              key: "Enter",
-            },
-            { action: "click", selector: ".drive-grants button[type=submit]" },
-            {
-              action: "wait",
-              ready: {
-                kind: "selector",
-                selector: '.drive-grants strong:has-text("Read and write")',
-              },
-            },
-          ],
-        },
-        {
-          id: "revoked",
-          label: "Grant revoked",
-          fullPage: true,
-          interaction: [
-            {
-              action: "click",
-              selector: '.drive-grants button[aria-label^="Revoke Drive grant"]',
-            },
-            {
-              action: "wait",
-              ready: {
-                kind: "selector",
-                selector: '.drive-grants:has-text("No active Drive grants for this Worker.")',
-              },
-            },
-          ],
-        },
-      ],
+      capturePoints: [{
+        id: "historical",
+        label: "Selected Worker audit history",
+        fullPage: true,
+        interaction: [
+          {
+            action: "press",
+            selector: ".drive-grants .worker-select select",
+            key: "ArrowDown",
+          },
+          {
+            action: "press",
+            selector: ".drive-grants .worker-select select",
+            key: "Enter",
+          },
+          {
+            action: "wait",
+            ready: { kind: "selector", selector: ".drive-grants .grant-list" },
+          },
+        ],
+      }],
     });
     for (
       const [state, workspace, nodeId] of [
@@ -227,7 +183,8 @@ for (const scheme of ["light", "dark"]) {
         path: `/w/${workspace}/drive${nodeId}`,
         goal:
           "Review real production Drive layout, bounded safe preview and distinct failure states.",
-        dataState: `In-memory Drive API ${state}, explicitly NOT actual Backend.`,
+        dataState:
+          `In-memory Drive API ${state}, explicitly NOT actual Backend.`,
         ready: {
           kind: "selector",
           selector: state === "image-error"
@@ -246,7 +203,7 @@ for (const scheme of ["light", "dark"]) {
               label: "Member after typed write denial",
               fullPage: true,
               interaction: [
-                { action: "click", selector: '.drive-create-menu > summary' },
+                { action: "click", selector: ".drive-create-menu > summary" },
                 {
                   action: "click",
                   selector: '.drive-page button:has-text("New folder")',
@@ -264,7 +221,8 @@ for (const scheme of ["light", "dark"]) {
                   action: "wait",
                   ready: {
                     kind: "selector",
-                    selector: '.drive-dialog:has-text("Read only / access denied by Backend")',
+                    selector:
+                      '.drive-dialog:has-text("Read only / access denied by Backend")',
                   },
                 },
                 {

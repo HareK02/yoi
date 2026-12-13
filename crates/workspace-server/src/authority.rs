@@ -648,13 +648,11 @@ impl SqliteWorkspaceAuthority {
             can_set_parent: false,
             // Case openness is not readiness. These are explicit operations;
             // occupancy remains an independent resource constraint.
-            // Delegation neither occupies nor transfers existing Worker work.
-            // A fresh operation explicitly delegates/reissues even to the same
-            // principal. Expected-assignment CAS (when supplied) and source
-            // authority are checked by the mutation, not by Ticket phase.
-            can_assign_orchestrator: true,
+            // Legacy delegation remains readable/releasable. New requests and
+            // continuation are ordinary conversation, not assignment mutations.
+            can_assign_orchestrator: false,
             can_unassign_orchestrator: has_orchestrator,
-            can_queue: ticket.meta.workflow_state == TicketState::Open,
+            can_queue: false,
             // Worker creation, input and connections belong to Worker management.
             can_start_manual_worker: false,
             queue_tickets: dependency_check.queue_tickets.clone(),
@@ -2852,7 +2850,7 @@ VALUES ('workspace-test', 'ticket', 4);
         assert_eq!(ticket_by_key.id, tickets.items[0].id);
 
         let ticket = authority.ticket("00000000001J2").unwrap();
-        assert!(ticket.action_eligibility.can_queue);
+        assert!(!ticket.action_eligibility.can_queue);
         assert!(ticket.action_eligibility.blockers.is_empty());
         assert!(ticket.body.contains("Ticket body"));
         assert!(ticket.body_truncated);

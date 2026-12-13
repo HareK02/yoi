@@ -19243,14 +19243,24 @@ async fn apply_set_ticket_assignment(
                             source,
                         )
                     } else {
-                        // Only the cfg(test) direct-handler adapter lacks a Backend source.
-                        store.set_current_ticket_role_assignment(
-                            &record,
-                            expected_assignment_id.as_deref(),
-                            &new_id("tasev"),
-                            &operation_id,
-                            expected_assignment_id.is_some(),
-                        )
+                        // Historical fixtures use the old writer; production has
+                        // no unauthenticated assignment/import admission path.
+                        #[cfg(test)]
+                        {
+                            store.set_current_ticket_role_assignment(
+                                &record,
+                                expected_assignment_id.as_deref(),
+                                &new_id("tasev"),
+                                &operation_id,
+                                expected_assignment_id.is_some(),
+                            )
+                        }
+                        #[cfg(not(test))]
+                        {
+                            Err(Error::WorkspacePermissionDenied(
+                                "Legacy assignment replay requires an authenticated source".into(),
+                            ))
+                        }
                     }?;
                     // Dispatch from the accepted SQL owner after commit, even
                     // when its waiter has gone. The response still observes the
@@ -20340,41 +20350,9 @@ fn execute_ticket_rest_operation_on_host(
         event_attributes.insert("source_user_id".into(), actor.user_id.clone());
     }
     if matches!(operation, TicketBackendOperation::QueueReady { .. }) {
-        let ticket = before.as_ref().ok_or_else(|| {
-            Error::TicketAssignmentConflict(
-                "Queue requires an existing Ticket with an active Orchestrator assignment"
-                    .to_string(),
-            )
-        })?;
-        let mut assignment_ids = BTreeMap::new();
-        if let Some(assignment) =
-            active_orchestrator_assignment(api, workspace_id, &ticket.meta.id)?
-        {
-            assignment_ids.insert(ticket.meta.id.clone(), assignment.assignment_id);
-        }
-        let assignment_json = serde_json::to_string(&assignment_ids).map_err(|error| {
-            Error::Config(format!("failed to encode Queue assignment fence: {error}"))
-        })?;
-        let operation_id = new_id("tqueue");
-        let fingerprint = Sha256::digest(format!(
-            "ticket-queue:v2\0{workspace_id}\0{}\0{}\0{assignment_json}",
-            ticket.meta.id,
-            ticket.meta.workflow_state.as_str(),
-        ))
-        .iter()
-        .map(|byte| format!("{byte:02x}"))
-        .collect::<String>();
-        if !assignment_ids.is_empty() {
-            event_attributes.insert("queue_orchestrator_assignments".into(), assignment_json);
-        }
-        event_attributes.extend([
-            (
-                "routing_principal".to_string(),
-                "workspace-orchestrator".to_string(),
-            ),
-            ("routing_operation_id".to_string(), operation_id),
-            ("routing_request_fingerprint".to_string(), fingerprint),
-        ]);
+        return Err(Error::TicketAssignmentConflict(
+            "Ticket Queue is retired for new requests; use an ordinary comment with explicit typed mentions. Retained queued input is unchanged".into(),
+        ).into());
     }
     if let Some(source) = source.as_ref() {
         bind_worker_ticket_operation_source(source, &mut operation);
@@ -38598,7 +38576,10 @@ pub(crate) fn authorize_browser_worker_method(
         | protocol::Method::WorkerEvent(_) => {
             Err("authenticated Worker input source is server-owned")
         }
-        other @ (protocol::Method::ListPendingSubmissions
+        other @ (protocol::Method::ConfigList { .. }
+        | protocol::Method::ConfigGet { .. }
+        | protocol::Method::ConfigSet { .. }
+        | protocol::Method::ListPendingSubmissions
         | protocol::Method::CancelPendingSubmission { .. }
         | protocol::Method::ClearPendingSubmissions { .. }
         | protocol::Method::ContinuePending { .. }
@@ -62205,8 +62186,8 @@ mod tests {
                     .any(|assignment| assignment.assignment_id == old_orchestrator_id)
             );
             assert!(
-                detail.action_eligibility.can_assign_orchestrator,
-                "retained responsibility alone is not an active assignment: state={state}"
+                !detail.action_eligibility.can_assign_orchestrator,
+                "new delegation admission is retired: state={state}"
             );
             let Json(assignments) = scoped_list_ticket_assignments(State(api.clone()), path())
                 .await
@@ -62352,7 +62333,7 @@ mod tests {
         )
         .await
         .unwrap();
-        assert!(detail.action_eligibility.can_queue);
+        assert!(!detail.action_eligibility.can_queue);
         assert!(detail.related_workers.items.iter().any(|related|
                 matches!(&related.record.provenance, ticket::TicketRelatedWorkerProvenance::LegacyAssignment { assignment_id, .. } if assignment_id == "old-coder")
             ));
@@ -62362,20 +62343,13 @@ mod tests {
             HeaderMap::new(),
         )
         .await
-        .unwrap();
+        .unwrap_err();
         let queued = browser_ticket_backend(&api)
             .unwrap()
             .show(TicketIdOrSlug::Id(ticket.id.clone()))
             .unwrap();
         assert_eq!(queued.meta.workflow_state, TicketState::Open);
-        assert_eq!(
-            queued
-                .events
-                .iter()
-                .rev()
-                .find_map(|event| event.attributes.get("orchestrator_assignment_id")),
-            Some(&fresh_id)
-        );
+        assert!(queued.meta.queued_at.is_none());
         let inputs = execution.take_inputs();
         assert_eq!(inputs.len(), 1);
         assert_eq!(inputs[0].0.worker_id.to_string(), orchestrator.worker_id);
@@ -63067,7 +63041,7 @@ mod tests {
                 .iter()
                 .any(|blocker| blocker.contains("Orchestrator and manual Worker"))
         );
-        assert!(detail.action_eligibility.can_assign_orchestrator);
+        assert!(!detail.action_eligibility.can_assign_orchestrator);
         assert!(!detail.action_eligibility.can_start_manual_worker);
 
         let stale = scoped_clear_ticket_assignment(
@@ -63616,56 +63590,29 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn explicit_queue_without_assets_or_assignment_records_only_requested_work() {
+    async fn retired_queue_rejects_with_and_without_legacy_assignment_without_writes() {
         let dir = tempfile::tempdir().unwrap();
         let api = test_api(dir.path()).await;
         let backend = browser_ticket_backend(&api).unwrap();
-        let ticket = backend
-            .create(ticket::NewTicket::new("Queue research"))
-            .unwrap();
-        let Json(outcome) = scoped_queue_ticket_record(
-            State(api.clone()),
-            AxumPath((TEST_WORKSPACE_ID.into(), ticket.id.clone())),
-            HeaderMap::new(),
-        )
-        .await
-        .unwrap();
-        assert_eq!(outcome.queued_tickets, vec![ticket.id.clone()]);
-        let queued = backend.show(ticket.id.clone().into()).unwrap();
-        assert_eq!(queued.meta.workflow_state, TicketState::Open);
-        assert!(
-            !queued
-                .events
-                .last()
-                .unwrap()
-                .attributes
-                .contains_key("orchestrator_assignment_id")
-        );
-        assert!(
-            api.store
-                .get_current_ticket_worker_assignment(TEST_WORKSPACE_ID, &ticket.id)
-                .unwrap()
-                .is_none()
-        );
-        // If an explicit routing identity exists, retain its fence for later claim.
-        let mut input = ticket::NewTicket::new("Fenced request");
-        input.workflow_state = Some(TicketState::Open);
-        let fenced = backend.create(input).unwrap();
-        assign_test_orchestrator(&api, &fenced.id);
-        let _ = scoped_queue_ticket_record(
-            State(api),
-            AxumPath((TEST_WORKSPACE_ID.into(), fenced.id.clone())),
-            HeaderMap::new(),
-        )
-        .await
-        .unwrap();
-        let queued = backend.show(fenced.id.clone().into()).unwrap();
-        let event = queued.events.last().unwrap();
-        assert_eq!(
-            event.attributes.get("orchestrator_assignment_id"),
-            Some(&format!("orchestrator-{}", fenced.id))
-        );
-        assert!(event.attributes.contains_key("routing_operation_id"));
+        for assigned in [false, true] {
+            let ticket = backend
+                .create(ticket::NewTicket::new("Retired queue"))
+                .unwrap();
+            if assigned {
+                assign_test_orchestrator(&api, &ticket.id);
+            }
+            let before = backend.show(ticket.id.clone().into()).unwrap();
+            let error = scoped_queue_ticket_record(
+                State(api.clone()),
+                AxumPath((TEST_WORKSPACE_ID.into(), ticket.id.clone())),
+                HeaderMap::new(),
+            )
+            .await
+            .unwrap_err()
+            .into_response();
+            assert_eq!(error.status(), StatusCode::CONFLICT);
+            assert_eq!(backend.show(ticket.id.into()).unwrap(), before);
+        }
     }
 
     #[tokio::test]
@@ -63699,7 +63646,7 @@ mod tests {
                 .unwrap();
         }
 
-        let outcome = execute_ticket_rest_operation(
+        let error = execute_ticket_rest_operation(
             &api,
             TEST_WORKSPACE_ID,
             HeaderMap::new(),
@@ -63709,11 +63656,9 @@ mod tests {
             },
         )
         .await
-        .unwrap();
-        let TicketBackendOperationResult::QueueOutcome(outcome) = outcome else {
-            panic!("queue result")
-        };
-        assert_eq!(outcome.queued_tickets, vec![first.id.clone()]);
+        .unwrap_err()
+        .into_response();
+        assert_eq!(error.status(), StatusCode::CONFLICT);
         assert_eq!(
             backend.show(second.id.into()).unwrap().meta.workflow_state,
             TicketState::Open
@@ -63756,16 +63701,17 @@ mod tests {
         assign_test_orchestrator(&api, &dependency.id);
 
         let Json(detail) = browser_ticket_detail(&api, &root.id).unwrap();
-        assert!(detail.action_eligibility.can_queue);
+        assert!(!detail.action_eligibility.can_queue);
         assert!(detail.action_eligibility.blockers.is_empty());
-        let Json(outcome) = scoped_queue_ticket_record(
+        let error = scoped_queue_ticket_record(
             State(api.clone()),
             AxumPath((TEST_WORKSPACE_ID.to_string(), root.id.clone())),
             HeaderMap::new(),
         )
         .await
-        .unwrap();
-        assert_eq!(outcome.queued_tickets, vec![root.id.clone()]);
+        .unwrap_err()
+        .into_response();
+        assert_eq!(error.status(), StatusCode::CONFLICT);
         assert_eq!(
             backend.show(root.id.into()).unwrap().meta.workflow_state,
             TicketState::Open
@@ -64625,7 +64571,7 @@ mod tests {
             .await
             .unwrap();
         assert!(
-            ready_detail.action_eligibility.can_queue,
+            !ready_detail.action_eligibility.can_queue,
             "Queue blockers: {:?}",
             ready_detail.action_eligibility.blockers
         );
@@ -64633,25 +64579,22 @@ mod tests {
         assert_eq!(ready_detail.relations.blockers.len(), 1);
         assert_eq!(ready_detail.relations.blockers[0].reason_kind, "depends_on");
 
-        let Json(queue_outcome) = scoped_queue_ticket(
+        let error = scoped_queue_ticket(
             State(api.clone()),
             HeaderMap::new(),
             AxumPath(path()),
             Json(server_api::BrowserQueueTicketRequest {}),
         )
         .await
-        .unwrap();
-        assert_eq!(queue_outcome.requested_ticket, ticket_id);
-        assert_eq!(queue_outcome.queued_tickets.len(), 1);
-        assert!(!queue_outcome.queued_tickets.contains(&related_ticket_id));
-        assert!(queue_outcome.queued_tickets.contains(&ticket_id));
-        let Json(queued) = scoped_get_ticket(State(api.clone()), AxumPath(path()))
+        .unwrap_err()
+        .into_response();
+        assert_eq!(error.status(), StatusCode::CONFLICT);
+        let Json(unchanged) = scoped_get_ticket(State(api.clone()), AxumPath(path()))
             .await
             .unwrap();
-        assert_eq!(queued.state.as_str(), "open");
-        assert_eq!(queued.queued_by.as_deref(), Some("workspace-web"));
-        assert_eq!(queued.relations.blockers.len(), 1);
-        assert_eq!(queued.relations.blockers[0].reason_kind, "depends_on");
+        assert_eq!(unchanged.state.as_str(), "open");
+        assert!(unchanged.queued_by.is_none());
+        assert_eq!(unchanged.relations.blockers.len(), 1);
         let before = browser_ticket_backend(&api)
             .unwrap()
             .show(ticket_id.clone().into())

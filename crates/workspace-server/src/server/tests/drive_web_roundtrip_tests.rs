@@ -183,10 +183,9 @@ impl RealDriveFixture {
                             workdir_attachments: vec![],
                             feature_connections: Default::default(),
                             control_operation_id: Some(uuid::Uuid::now_v7().to_string()),
-                            authorization:
-                                server_api::launch_policy::WorkerCreationAuthorization::Assignment {
-                                    assignment: None,
-                                },
+                            authorization: super::drive_api_tests::drive_authorization(
+                                access == "read_write",
+                            ),
                         })
                         .unwrap(),
                     ),
@@ -214,8 +213,6 @@ impl RealDriveFixture {
                     .unwrap()
                     .is_empty()
             );
-            self.user(reqwest::Method::POST, &format!("{}/grants", self.base()),
-                Some(json!({"runtime_id":worker.runtime_id,"worker_id":worker.worker_id,"access":access})), StatusCode::OK).await;
             workers.push(worker);
         }
         (identity, workers)
@@ -315,31 +312,7 @@ impl RealDriveFixture {
         assert_eq!(read["text"], "# Worker artifact\n");
         // Revocation is observed by the next signed HTTP request, including one
         // carrying the owner's bearer token (runtime identity has precedence).
-        let grants = self
-            .user(
-                reqwest::Method::GET,
-                &format!("{}/grants", self.base()),
-                None,
-                StatusCode::OK,
-            )
-            .await;
-        let grant = grants["grants"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .find(|grant| grant["worker_id"] == workers[0].worker_id)
-            .unwrap();
-        self.user(
-            reqwest::Method::DELETE,
-            &format!(
-                "{}/grants/{}",
-                self.base(),
-                grant["grant_id"].as_str().unwrap()
-            ),
-            None,
-            StatusCode::OK,
-        )
-        .await;
+        super::drive_api_tests::revoke_drive_worker(&self.api, &workers[0]);
         let revoked = self
             .worker(
                 &identity,

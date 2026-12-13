@@ -52,6 +52,14 @@ impl Scheme for OpenAIResponsesScheme {
         super::events::parse_sse(event_type, data, state)
     }
 
+    fn preserves_unsigned_reasoning(
+        &self,
+        _has_summary: bool,
+        capability: &ModelCapability,
+    ) -> bool {
+        capability.reasoning.is_some()
+    }
+
     fn default_capability(&self) -> ModelCapability {
         super::capability::default_capability()
     }

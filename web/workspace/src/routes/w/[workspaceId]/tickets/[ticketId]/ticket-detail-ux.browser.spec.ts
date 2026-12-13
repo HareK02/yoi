@@ -77,11 +77,7 @@ test("resource row edit retains other rows, failed drafts, and cancel restores s
   const region = view.getByRole("region", { name: "Repository resources" });
   const resources = within(region);
   expect(resources.getByText("develop")).toBeTruthy();
-  const menu = region.querySelector<HTMLDetailsElement>("details.ticket-resource-actions")!;
-  expect(menu.open).toBe(false);
-  expect(menu.querySelector("summary")?.getAttribute("aria-label")).toBe("Actions for resource main");
-  await fireEvent.click(menu.querySelector("summary")!);
-  await fireEvent.click(within(menu).getByRole("button", { name: "Edit resource" }));
+  await fireEvent.click(resources.getByRole("button", { name: "Edit resource main" }));
   expect(resources.getByText("published", { selector: "code" })).toBeTruthy();
   expect(resources.getAllByRole("textbox", { name: "Ref selector" })).toHaveLength(1);
   await fireEvent.input(resources.getByRole("textbox", { name: "Ref selector" }), { target: { value: "work/ux" } });
@@ -95,9 +91,7 @@ test("resource row edit retains other rows, failed drafts, and cancel restores s
   await fireEvent.click(resources.getByRole("button", { name: "Cancel" }));
   expect(resources.getByText("develop", { selector: "code" })).toBeTruthy();
   expect(resources.getByText("published", { selector: "code" })).toBeTruthy();
-  const currentMenu = region.querySelector("details.ticket-resource-actions")!;
-  await fireEvent.click(currentMenu.querySelector("summary")!);
-  await fireEvent.click(within(currentMenu as HTMLElement).getByRole("button", { name: "Edit resource" }));
+  await fireEvent.click(resources.getByRole("button", { name: "Edit resource main" }));
   expect(resources.getByRole("textbox", { name: "Ref selector" })).toHaveProperty("value", "develop");
 });
 
@@ -135,13 +129,42 @@ test("cancelling a resource add keeps existing rows; row removal and final clear
   // by ticket_followup_ux_test.ts in Chromium. happyDOM does not reliably apply
   // repeated select changes through Svelte's select binding.
   for (const [key, expected] of [["main", [docs]], ["docs", []]] as const) {
-    const summary = region.querySelector(`summary[aria-label="Actions for resource ${key}"]`)!;
-    await fireEvent.click(summary);
-    await fireEvent.click(within(summary.parentElement!).getByRole("button", { name: "Remove resource" }));
-    await waitFor(() => expect(region.querySelector(`summary[aria-label="Actions for resource ${key}"]`)).toBeNull());
+    await fireEvent.click(resources.getByRole("button", { name: `Remove resource ${key}` }));
+    await waitFor(() => expect(resources.queryByRole("button", { name: `Remove resource ${key}` })).toBeNull());
     expect(writes.at(-1)).toEqual({ target: expected.length ? { action: "set", targets: expected } : { action: "clear" } });
   }
   expect(resources.getByText("No repository targets.")).toBeTruthy();
   expect(resources.queryByRole("button", { name: "Save targets" })).toBeNull();
   expect(resources.queryByRole("button", { name: "Edit resources" })).toBeNull();
+});
+
+test("reply to a legacy post never infers its author; two explicit Subjects share the ordinary comment request", async () => {
+  const source = data();
+  source.ticket.data.initial_post.author = "legacy:unmapped-worker";
+  const writes: Record<string, unknown>[] = [];
+  install((path, init) => {
+    if (path.endsWith("/conversation-candidates")) return Response.json({ candidates: [
+      { kind: "subject", subject_id: "a", display_name: "Research" },
+      { kind: "subject", subject_id: "b", display_name: "Design" },
+    ], next_cursor: null });
+    if (path.endsWith("/conversation-comments")) { writes.push(JSON.parse(String(init?.body))); throw new Error("Lost response"); }
+    return new Response(null, { status: 403 });
+  });
+  const view = render(PageContent, { data: source });
+  await fireEvent.click(view.getByRole("button", { name: "Reply" }));
+  expect(view.getByText(/To notify someone, select them with @/)).toBeTruthy();
+  expect(view.queryByRole("list", { name: "Mentions" })).toBeNull();
+  const input = view.getByRole("textbox", { name: "Comment" });
+  await fireEvent.input(input, { target: { value: "@Research", selectionStart: 9, selectionEnd: 9 } });
+  await fireEvent.focus(input);
+  await waitFor(() => expect(view.getByRole("option", { name: "Research Subject · a" })).toBeTruthy());
+  await fireEvent.keyDown(input, { key: "Enter" });
+  await fireEvent.input(input, { target: { value: "@Research @Design", selectionStart: 17, selectionEnd: 17 } });
+  await waitFor(() => expect(view.getByRole("option", { name: "Design Subject · b" })).toBeTruthy());
+  await fireEvent.keyDown(input, { key: "Enter" });
+  expect(view.getByRole("list", { name: "Mentions" }).children).toHaveLength(2);
+  await fireEvent.click(view.getByRole("button", { name: "Add comment" }));
+  await waitFor(() => expect(writes).toHaveLength(1));
+  expect(writes[0]).toMatchObject({ mentions: [{ kind: "subject", subject_id: "a" }, { kind: "subject", subject_id: "b" }], reply_to: source.ticket.data.initial_post.event_ref });
+  expect(writes[0]).not.toHaveProperty("assignment_id");
 });

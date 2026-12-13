@@ -472,6 +472,7 @@
           {#if replyTo}
             <div class="ticket-reply-context">
               <p>Replying to <a href={`?post=${encodeURIComponent(replyTo.event_ref)}`}>{replyTo.author ?? "comment"} · {prettyDate(replyTo.at)}</a></p>
+              <p class="workspace-empty-copy">Reply links this post. To notify someone, select them with @ in your comment.</p>
               <p class="workspace-empty-copy">{(replyTo.body ?? "").slice(0, 200)}{(replyTo.body?.length ?? 0) > 200 ? "…" : ""}</p>
               <button class="workspace-secondary-button" type="button" disabled={busy !== null || commentOperation !== null} onclick={() => { replyTo = null; }}>Cancel reply</button>
             </div>
@@ -542,7 +543,7 @@
       <BevelLine decorative />
       {#each ticket.action_eligibility.blockers as blocker}<p class="workspace-callout">{blocker}</p>{/each}
       {#key JSON.stringify([data.workspaceId, ticket.id])}
-        <TicketHandling workspaceId={data.workspaceId} {ticket} refresh={refreshOperationTicket} />
+        <TicketHandling workspaceId={data.workspaceId} {ticket} />
         <BevelLine decorative />
         <TicketTags workspaceId={data.workspaceId} {ticket} refresh={refreshOperationTicket} />
       {/key}

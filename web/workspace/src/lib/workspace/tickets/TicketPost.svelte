@@ -105,7 +105,7 @@
       <details class="ticket-post-actions">
         <summary aria-label={post.is_initial ? "Actions for initial post" : "Post actions"}>⋯</summary>
         <div class="ticket-comment-actions">
-          {#if displayed.kind === "comment" && onreply}<button class="workspace-secondary-button" type="button" disabled={busy} onclick={() => onreply?.(displayed)}>Reply</button>{/if}
+          {#if displayed.kind === "comment" && onreply}<button class="workspace-secondary-button" type="button" disabled={busy} onclick={(event) => { event.currentTarget.closest("details")?.removeAttribute("open"); onreply?.(displayed); }}>Reply</button>{/if}
           {#if editable}<button class="workspace-secondary-button" type="button" disabled={busy || loading} onclick={beginEdit}>{loading ? "Loading post…" : "Edit post"}</button>{/if}
           {#if href}<a class="ticket-post-permalink" {href}>Link to this post</a>{/if}
         </div>

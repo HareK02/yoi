@@ -143,7 +143,7 @@ pub(crate) const DECLARATION: BuiltinPermissionDeclaration = BuiltinPermissionDe
         },
         BuiltinPermissionOperation {
             key: "ticket.queue",
-            description: "Use the existing authorized Ticket queue route; does not bypass actor restrictions.",
+            description: "Retained legacy Ticket queue operation identity only; QueueReady/new queue requests are retired and create no assignment or execution authority.",
             sets: &["implementer", "companion"],
         },
         BuiltinPermissionOperation {
@@ -163,7 +163,7 @@ pub(crate) const DECLARATION: BuiltinPermissionDeclaration = BuiltinPermissionDe
         },
         BuiltinPermissionOperation {
             key: "ticket.assignment.assign",
-            description: "Assign to an authorized Subject; current body, Ticket targets and execution grants are checked separately. Assignment does not start a Worker.",
+            description: "Legacy assignment exact replay only; new requests use comments. Existing source/current-body authorization remains required and no execution authority is granted.",
             sets: &["implementer", "companion", "work-coordination"],
         },
         BuiltinPermissionOperation {
@@ -178,7 +178,7 @@ pub(crate) const DECLARATION: BuiltinPermissionDeclaration = BuiltinPermissionDe
         },
         BuiltinPermissionOperation {
             key: "ticket.assignment.answer",
-            description: "Append fenced continuing input to the current assignment; not a new assignment.",
+            description: "Legacy continuing-input exact replay only; new continuation uses comments. Existing source, recipient and replay authorization remains required.",
             sets: &["implementer", "companion", "work-coordination"],
         },
         BuiltinPermissionOperation {

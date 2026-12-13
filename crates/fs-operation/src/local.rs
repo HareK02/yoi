@@ -357,9 +357,14 @@ pub fn run_write(
         if metadata.is_dir() {
             return Err(FsError::IsDirectory(PathBuf::from(logical.as_str())));
         }
-        let bytes = read_mutation_preimage(&logical, &path, &target, metadata, access)?;
-        let actual = hash_bytes(&bytes);
-        if request.expected_hash != Some(actual) {
+        // Create-new collisions need no preimage allocation. Replacement hashes
+        // are streamed so an ordinary local provider with no size ceiling does
+        // not allocate the whole destination just to compare its digest.
+        let Some(expected) = request.expected_hash else {
+            return Err(FsError::Conflict(logical.as_str().to_string()));
+        };
+        let actual = hash_mutation_preimage(&logical, &path, &target, metadata, access)?;
+        if expected != actual {
             return Err(FsError::Conflict(logical.as_str().to_string()));
         }
         access
@@ -684,6 +689,44 @@ fn map_text_error(logical: &FsPath, error: crate::text::TextError) -> FsError {
         TextError::Overflow => "edited content size overflowed".to_string(),
     };
     FsError::InvalidArgument(message)
+}
+
+fn hash_mutation_preimage(
+    logical: &FsPath,
+    path: &Path,
+    target: &Path,
+    metadata: std::fs::Metadata,
+    access: &dyn FsAccessPolicy,
+) -> Result<ContentHash, FsError> {
+    if let Some(limit) = access.max_write_bytes()
+        && metadata.len() > limit as u64
+    {
+        return Err(FsError::InvalidArgument(format!(
+            "{} exceeds provider write limit {limit}",
+            logical.as_str()
+        )));
+    }
+    let mut file = access
+        .open_read_file(path, target)
+        .map_err(|error| map_io(logical, error))?;
+    let mut buffer = [0; READ_BUFFER_BYTES];
+    let mut total = 0_usize;
+    let mut hasher = Sha256::new();
+    loop {
+        access
+            .check_cancelled()
+            .map_err(|error| map_io(logical, error))?;
+        let read = file
+            .read(&mut buffer)
+            .map_err(|error| map_io(logical, error))?;
+        if read == 0 {
+            break;
+        }
+        total = total.saturating_add(read);
+        enforce_write_bound(logical, total, access)?;
+        hasher.update(&buffer[..read]);
+    }
+    Ok(hasher.finalize().into())
 }
 
 fn read_mutation_preimage(
@@ -1123,5 +1166,90 @@ mod text_policy_tests {
             matches!(error, FsError::InvalidArgument(message) if message == "large exceeds provider write limit 2")
         );
         assert!(!root.join("large").exists());
+    }
+}
+
+#[cfg(test)]
+mod write_preimage_tests {
+    use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering as AtomicOrdering};
+
+    struct Access {
+        root: PathBuf,
+        opened: AtomicUsize,
+        checks: AtomicUsize,
+        limit: Option<usize>,
+        grow_on_open: bool,
+    }
+    impl FsAccessPolicy for Access {
+        fn is_readable(&self, path: &Path) -> bool {
+            path.starts_with(&self.root)
+        }
+        fn is_writable(&self, path: &Path) -> bool {
+            path.starts_with(&self.root)
+        }
+        fn max_write_bytes(&self) -> Option<usize> {
+            self.limit
+        }
+        fn check_cancelled(&self) -> std::io::Result<()> {
+            self.checks.fetch_add(1, AtomicOrdering::SeqCst);
+            Ok(())
+        }
+        fn open_read_file(&self, _: &Path, target: &Path) -> std::io::Result<fs::File> {
+            self.opened.fetch_add(1, AtomicOrdering::SeqCst);
+            if self.grow_on_open {
+                fs::write(target, vec![b'g'; self.limit.unwrap() + 1])?;
+            }
+            fs::File::open(target)
+        }
+    }
+    fn access(root: &Path) -> Access {
+        Access {
+            root: root.to_path_buf(),
+            opened: AtomicUsize::new(0),
+            checks: AtomicUsize::new(0),
+            limit: None,
+            grow_on_open: false,
+        }
+    }
+    fn write(expected_hash: Option<ContentHash>) -> WriteRequest {
+        WriteRequest {
+            path: FsPath::new("existing").unwrap(),
+            content: b"new".to_vec(),
+            expected_hash,
+        }
+    }
+    #[test]
+    fn create_new_collision_does_not_open_or_allocate_the_preimage() {
+        let dir = tempfile::tempdir().unwrap();
+        fs::write(dir.path().join("existing"), b"untouched").unwrap();
+        let access = access(dir.path());
+        assert!(matches!(
+            run_write(dir.path(), write(None), &access),
+            Err(FsError::Conflict(_))
+        ));
+        assert_eq!(access.opened.load(AtomicOrdering::SeqCst), 0);
+        assert_eq!(fs::read(dir.path().join("existing")).unwrap(), b"untouched");
+    }
+    #[test]
+    fn replacement_streams_the_complete_preimage_and_fences_growth_at_the_provider_limit() {
+        let dir = tempfile::tempdir().unwrap();
+        let bytes = vec![0xff; READ_BUFFER_BYTES * 3 + 7];
+        fs::write(dir.path().join("existing"), &bytes).unwrap();
+        let access = access(dir.path());
+        run_write(dir.path(), write(Some(hash_bytes(&bytes))), &access).unwrap();
+        assert!(access.checks.load(AtomicOrdering::SeqCst) >= 5);
+        assert_eq!(fs::read(dir.path().join("existing")).unwrap(), b"new");
+        let mut access = access;
+        access.limit = Some(READ_BUFFER_BYTES);
+        access.grow_on_open = true;
+        assert!(matches!(
+            run_write(dir.path(), write(Some(hash_bytes(b"new"))), &access),
+            Err(FsError::InvalidArgument(_))
+        ));
+        assert_eq!(
+            fs::read(dir.path().join("existing")).unwrap(),
+            vec![b'g'; READ_BUFFER_BYTES + 1]
+        );
     }
 }
