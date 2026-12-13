@@ -16,7 +16,8 @@ impl ApiBoundary<RuntimeControlCause> for ControlBoundary {
             | C::RequestEncodingFailed
             | C::UnsupportedOperation => S::BadRequest,
             C::AuthorizationFailed | C::WorkspaceBindingMismatch => S::Forbidden,
-            C::RemovalHeld
+            C::RemovalSelfForbidden
+            | C::RemovalHeld
             | C::RemovalTicketClaimPending
             | C::RemovalBlocked
             | C::RemovalNotStopped

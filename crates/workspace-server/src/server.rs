@@ -2979,10 +2979,8 @@ impl WorkerRemovalService {
             worker_id: target_worker_id.to_string(),
         };
         if source.runtime_id == target_runtime_id && source.worker_id == target_worker_id {
-            return Ok(worker_remove_error_response(
-                StatusCode::CONFLICT,
-                "self_removal_forbidden",
-                "The current Orchestrator cannot remove itself",
+            return Ok(worker_remove_control_response(
+                protocol::control_failure::RuntimeControlCause::RemovalSelfForbidden,
             ));
         }
         let controller = RuntimeWorkerRef::new(&source.runtime_id, &source.worker_id);
@@ -66234,6 +66232,14 @@ mod tests {
             &source.worker_id,
             dispatcher,
         );
+        let self_refused = forwarder
+            .execute_worker_remove(&source.runtime_id, &source.worker_id, "must retain caller")
+            .unwrap();
+        assert_eq!(self_refused.status, 409);
+        worker_remove_tool_test::assert_rejection(self_refused.clone(), "self_removal_forbidden")
+            .await;
+        let remote_self = worker_remove_tool_test::remote(self_refused).await.unwrap();
+        worker_remove_tool_test::assert_rejection(remote_self, "self_removal_forbidden").await;
         let running = forwarder
             .execute_worker_remove(
                 &target.runtime_id,

@@ -1724,7 +1724,10 @@ fn tool_output(
             || (operation == WorkerOperation::Remove
                 && matches!(
                     cause,
-                    C::RemovalHeld | C::RemovalTicketClaimPending | C::RemovalNotStopped
+                    C::RemovalSelfForbidden
+                        | C::RemovalHeld
+                        | C::RemovalTicketClaimPending
+                        | C::RemovalNotStopped
                 )) {
             B::Execution
         } else {

@@ -15,6 +15,7 @@ fn report(response: WorkspaceResponse) -> serde_json::Value {
 #[test]
 fn removal_causes_do_not_invent_the_execution_stage() {
     for (cause, boundary) in [
+        (C::RemovalSelfForbidden, "execution"),
         (C::RemovalHeld, "execution"),
         (C::RemovalTicketClaimPending, "execution"),
         (C::RemovalNotStopped, "execution"),
