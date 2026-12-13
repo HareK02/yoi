@@ -1,7 +1,7 @@
 import "./default.dcdl" // {
     slug = "standalone";
     description = "Standalone Yoi coding profile.";
-    model = { ref = "codex-oauth/gpt-6.1-sol"; };
+    model = { ref = "codex-oauth/gpt-6.3-astra"; };
     feature = { drive = { enabled = false; }; };
     scope = {
         intent = "workspace_write";

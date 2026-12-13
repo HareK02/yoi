@@ -170,6 +170,14 @@ fn build_transport<S: Scheme>(
     ))
 }
 
+fn responses_scheme(config: &ModelConfig) -> OpenAIResponsesScheme {
+    // The ChatGPT backend rejects output/sampling controls accepted by the API.
+    let send_to_official = !matches!(config.auth, AuthRef::CodexOAuth);
+    OpenAIResponsesScheme::new()
+        .with_send_max_output_tokens(send_to_official)
+        .with_send_sampling_params(send_to_official)
+}
+
 pub(crate) fn resolve_execution_model(
     manifest: &ModelManifest,
 ) -> Result<ModelConfig, catalog::ResolveError> {
@@ -253,12 +261,7 @@ fn build_from_config(config: &ModelConfig) -> Result<Box<dyn LlmClient>, Provide
             TransportPolicy::standard(),
         ),
         SchemeKind::OpenaiResponses => {
-            // The ChatGPT backend (codex-oauth) rejects `max_output_tokens`,
-            // `temperature`, and `top_p` with HTTP 400; omit them on that path.
-            let send_to_official = !matches!(config.auth, AuthRef::CodexOAuth);
-            let scheme = OpenAIResponsesScheme::new()
-                .with_send_max_output_tokens(send_to_official)
-                .with_send_sampling_params(send_to_official);
+            let scheme = responses_scheme(config);
             let policy = if matches!(config.auth, AuthRef::CodexOAuth) {
                 TransportPolicy::openai_compatible_zstd()
             } else {
@@ -289,6 +292,102 @@ mod tests {
     use serial_test::serial;
     use std::io::Write;
     use std::path::{Path, PathBuf};
+
+    #[test]
+    fn builtin_default_resolves_to_codex_request_with_tools_images_and_route_policy() {
+        use agen::llm_client::{Item, Request, RequestConfig, ToolDefinition};
+        use agen::tool::{Attachment, ImageAttachment};
+        use manifest::{ProfileDiscovery, ProfileResolveOptions, ProfileResolver, ProfileSelector};
+
+        let dir = tempfile::tempdir().unwrap();
+        let registry = ProfileDiscovery::with_sources(None, None)
+            .discover()
+            .unwrap();
+        let manifest = ProfileResolver::new()
+            .with_workspace_base(dir.path())
+            .resolve_from_registry(
+                &ProfileSelector::Default,
+                &registry,
+                ProfileResolveOptions::with_worker_name("default-model"),
+            )
+            .unwrap()
+            .manifest;
+        let config = catalog::resolve_with_catalogs(
+            &manifest.model,
+            &catalog::load_builtin_providers().unwrap(),
+            &catalog::load_builtin_models().unwrap(),
+        )
+        .unwrap();
+        assert_eq!(config.auth, AuthRef::CodexOAuth);
+        assert_eq!(config.scheme, SchemeKind::OpenaiResponses);
+        assert_eq!(config.context_window, 272_000);
+        let scheme = responses_scheme(&config);
+        assert_eq!(
+            format!(
+                "{}{}",
+                effective_base_url(&scheme, &config),
+                scheme.path(&config.model_id)
+            ),
+            "https://chatgpt.com/backend-api/codex/responses"
+        );
+        let request = Request::new()
+            .user("inspect fixture")
+            .tool(ToolDefinition::new("inspect"))
+            .item(Item::tool_call("call-fixture", "inspect", "{}"))
+            .item(Item::tool_result_item_with_attachments(
+                "call-fixture",
+                "fixture image",
+                None,
+                false,
+                vec![Attachment::Image(ImageAttachment::new(
+                    "image/png",
+                    Arc::<[u8]>::from(&b"fixture"[..]),
+                ))],
+            ));
+        let request = Request {
+            config: RequestConfig {
+                reasoning: manifest.engine.reasoning,
+                max_tokens: Some(128_000),
+                temperature: Some(0.5),
+                top_p: Some(0.9),
+                ..Default::default()
+            },
+            ..request
+        };
+        let body = scheme.build_request_body(
+            &config.model_id,
+            &request,
+            config.capability.as_ref().unwrap(),
+        );
+        assert_eq!(body["model"], "gpt-6.3-astra");
+        assert_eq!(body["reasoning"]["effort"], "high");
+        assert_eq!(body["tools"][0]["name"], "inspect");
+        assert_eq!(body["parallel_tool_calls"], true);
+        assert_eq!(body["input"][1]["type"], "function_call");
+        assert_eq!(body["input"][2]["call_id"], "call-fixture");
+        assert_eq!(body["input"][2]["output"][1]["type"], "input_image");
+        assert_eq!(body["store"], false);
+        assert_eq!(body["include"][0], "reasoning.encrypted_content");
+        for field in ["max_output_tokens", "temperature", "top_p"] {
+            assert!(body.get(field).is_none(), "OAuth must omit {field}");
+        }
+        // API-key policy remains distinct; this never resolves or reads credentials.
+        let api_config = ModelConfig {
+            auth: AuthRef::ApiKey { file: None },
+            ..config
+        };
+        let api_scheme = responses_scheme(&api_config);
+        assert_eq!(
+            effective_base_url(&api_scheme, &api_config),
+            "https://api.openai.com/v1"
+        );
+        let api_body = api_scheme.build_request_body(
+            &api_config.model_id,
+            &request,
+            api_config.capability.as_ref().unwrap(),
+        );
+        assert_eq!(api_body["max_output_tokens"], 128_000);
+    }
 
     struct TestSecrets(std::collections::BTreeMap<String, String>);
 
