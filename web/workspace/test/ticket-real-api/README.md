@@ -1,6 +1,6 @@
 # Ticket実応答のWeb適合
 
-`server_ticket_web_roundtrip_tests.rs` が、一時SQLiteと本番routerのHTTP bodyをUTF-8文字列のまま `roundtrip.ts` へ渡す。Webの本番parser・Answer operation・handling summaryを使い、旧done結果、caseのclose/reopen履歴、明示再依頼後の新waiting、retained release、ページ継続、現在のAnswer receiptを確認する。期待する状態と結果はfixtureの操作意図で与え、動的ID/eventは保存正本で別に観測する。応答JSONの再構成や値の補完はしない。
+`conversation.ts` は一時SQLiteと本番routerから得たHTTP応答をWebの本番parserで読む。通常コメントで明示した宛先と個人通知を照合し、投稿と通知を区別する。旧lifecycle fixture（`roundtrip.ts`）の担当期間やAnswerは過去の契約用であり、現在の依頼・返信手順や成功の証拠ではない。
 
 ## 実行選択
 
@@ -16,4 +16,4 @@ root taskはServerの通常lib targetから `ticket_web_roundtrip_tests` を `--
 
 一時DBはRAII、子Denoは `kill_on_drop` とstdin書込みを含むwatchdogで隔離・回収する。認証情報やDBパスは子へ渡さず、子のstdout/stderrを失敗診断へ残す。通信transport自体はRust router内であり、Denoは実HTTP bodyの消費者である。browserのfetch・DOMまでつなぐ製品E2Eとは称さない。
 
-局所描画・操作は `TicketHandling.browser.spec.ts` の通常component suiteが担当する。こちらは手書きfetch fixtureで履歴選択中も現在のCASへAnswerすること等を確認するため、実Backend適合とは区別する。実session配送・復旧は既存Server delivery suiteに委ね、このbridgeではRuntime実行境界をrecordingに置き換える。
+候補の選択や本文編集は `MentionComposer.browser.spec.ts` の局所試験と区別する。HTTP応答の適合だけでは、実際の通知配送、モデルの処理、依頼の完了は確認できない。

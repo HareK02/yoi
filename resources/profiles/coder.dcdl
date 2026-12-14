@@ -1,6 +1,6 @@
 import "./base.dcdl" // {
     slug = "coder";
-    description = "Bounded code implementation for a Ticket request's Subject; Profile selection confers no assignee/body authority. Optional Git/MR review recipe and no universal Ticket conclusion gate.";
+    description = "Bounded code implementation for a Ticket request's Subject; Profile selection confers no Subject body authority. Optional Git/MR review recipe and no universal Ticket conclusion gate.";
     scope = "workspace_write";
     model = { ref = "codex-oauth/gpt-6.3-astra"; };
     engine = {

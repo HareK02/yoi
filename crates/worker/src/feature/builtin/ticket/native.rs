@@ -359,7 +359,7 @@ pub(super) fn contract(op: &str) -> Contract {
         ),
         "comment" => (
             "comment",
-            "Post ordinary discussion, a new request or continuation with explicit stable User/Subject mentions and an observed reply_to post. operation_key is required for mentions/replies; retain the full input/key on uncertain outcome. Host authenticates the author and checks recipient/post access. Participation grants neither execution rights nor work obligations; no recipient is inferred from legacy assignment.",
+            "Post ordinary discussion, a new request or continuation. Only explicit stable User/Subject mentions select recipients; @text and reply_to do not. For optional reply_to use a post event_ref observed on this Ticket. Mentions or replies require operation_key; retain the full input/key on uncertain outcome. Host authenticates the author and checks recipient/post access. Participation grants neither execution rights nor work obligations. A receipt does not prove delivery, processing or completion.",
             vec![
                 p("body", true, Shape::String),
                 p("operation_key", false, Shape::String),
