@@ -551,7 +551,7 @@ mod external_workdir_retirement_contract {
         let store = SqliteWorkspaceStore::open_for_test(&path).unwrap();
         store
             .with_conn(|conn| {
-                storage_formats::verify_history(conn, 152)?;
+                storage_formats::verify_history(conn, LATEST_SCHEMA_VERSION)?;
                 assert_eq!(grant_evidence(conn), before);
                 assert_eq!(
                     conn.query_row(
