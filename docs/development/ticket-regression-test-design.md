@@ -1,8 +1,10 @@
-# Ticketの接続回帰テスト設計
+# Ticketの接続回帰テスト設計（T-744当時の記録）
 
-T-744の設計判断。公開入口で観測した値を次の操作へ渡せることを優先し、保存・配送の既存保証を一巡E2Eで再実装しない。一般則は[テスト設計](rust-testing-strategy.md)・[検証](validation.md)に従う。
+以下のAssign・Answer・担当期間・履歴保持は旧契約であり、現行の操作や保持要件ではない。[現在の依頼](work-items.md)の回帰では、明示した宛先と返信先の保存、宛先を指定しない返信、編集・同一操作の再送で通知を増やさないことを区別して検証する。
 
-以下の提案・未確認・試行値は設計時点の記録であり、現在の実装完了を表さない。恒久化したTools/WIP適合は `crates/workspace-server/src/server_ticket_tools_backend_tests.rs`、Web bytes適合の実行選択と代替境界は [Ticket実応答のWeb適合](../../web/workspace/test/ticket-real-api/README.md) が所有する。lifecycleと移行後公開readは下記の既存suite内で強化し、実session配送のsuiteは重複させない。
+当時の設計判断：公開入口で観測した値を次の操作へ渡せることを優先し、保存・配送の既存保証を一巡E2Eで再実装しない。一般則は[テスト設計](rust-testing-strategy.md)・[検証](validation.md)に従う。
+
+以下の提案・未確認・試行値は設計時点の記録であり、現在の実装完了を表さない。当時のTools/WIP適合は `crates/workspace-server/src/server_ticket_tools_backend_tests.rs`、Web bytes適合の実行選択と代替境界は [Ticket実応答のWeb適合](../../web/workspace/test/ticket-real-api/README.md) が所有する。lifecycleと移行後公開readは下記の既存suite内で強化し、実session配送のsuiteは重複させない。
 
 ## 対象sourceと判断の前提
 
@@ -43,7 +45,7 @@ T-744の設計判断。公開入口で観測した値を次の操作へ渡せる
 | `WEB/api/ticket-operations.test.ts` / `waiting answers carry the same assignment and observed event without status or Assign mutation`、`retained assignment page preserves result and release rather than rewriting handling to done`                                                                                              | Answer inputの同一ID/event、done/null観測を拒否、releaseとhandlingの分離。`api/ticket-browser.test.ts` の `Ticket Browser keeps self-reported delegation independent of case and Worker state` と `tags named ready and closed coexist with case judgment and retained reopen history without inferring state` はparserの値保持。手書きAPI fixtureでありBackend適合ではない                                                                                                                                           |
 | `WEB/tickets/ticket-operations.browser.spec.ts` / `an answer response loss keeps exact assignment/event/key/body for retry even when observed responsibility changes`、`a done reissue persists before a failed refresh and does not pretend delivery or execution succeeded`                                                       | happy-dom上でfetchをfake、再render後もexact bytes維持、保存済み＋refresh失敗を配送成功と表示しない。`TicketHandling.browser.spec.ts` の `answer save keeps handling unchanged and refreshes history without diagnostics reads` はwaiting維持。**実HTTP/認証/Backend適合・実browserの証拠ではない**                                                                                                                                                                                                                    |
 
-## 必要な変更の具体形
+## 当時の変更案
 
 ### A: 公開readの観測をそのままAnswerへ渡す（P1）
 

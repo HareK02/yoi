@@ -4,22 +4,6 @@
 
 use super::*;
 
-async fn assigned_fixture() -> ManualCoderAssignmentFixture {
-    let fixture = manual_worker_assignment_fixture().await;
-    let _ = scoped_set_ticket_assignment(
-        State(fixture.api.clone()),
-        AxumPath((
-            TEST_WORKSPACE_ID.into(),
-            fixture.ticket_id.clone(),
-            "worker".into(),
-        )),
-        Json(manual_worker_assignment_request(&fixture, "bind-workdirs")),
-    )
-    .await
-    .unwrap();
-    fixture
-}
-
 async fn show_worker(
     api: &WorkspaceApi,
     worker: &RuntimeWorkerRef,
@@ -41,7 +25,7 @@ async fn show_worker(
 #[tokio::test]
 async fn target_edits_preserve_independent_worker_connections_and_input() {
     for clear_targets in [false, true] {
-        let fixture = assigned_fixture().await;
+        let fixture = attached_worker_fixture().await;
         let before_links = fixture
             .api
             .store
@@ -129,14 +113,6 @@ async fn target_edits_preserve_independent_worker_connections_and_input() {
             before_links, after_links,
             "projection must not rewrite attachment grants"
         );
-        assert!(
-            fixture
-                .api
-                .store
-                .get_active_ticket_worker_assignment(TEST_WORKSPACE_ID, &fixture.ticket_id)
-                .unwrap()
-                .is_some()
-        );
 
         let result =
             WorkspaceWorker::resolve_async(&fixture.api, &shown.runtime_id, &shown.worker_id)
@@ -193,7 +169,7 @@ async fn worker_detail_is_independent_of_the_list_limit() {
 
 #[tokio::test]
 async fn unrelated_projection_errors_do_not_block_worker_detail_or_become_grants() {
-    let fixture = assigned_fixture().await;
+    let fixture = attached_worker_fixture().await;
     let Json(before) = show_worker(&fixture.api, &fixture.worker).await.unwrap();
     let links = fixture
         .api

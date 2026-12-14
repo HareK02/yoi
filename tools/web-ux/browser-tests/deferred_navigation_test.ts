@@ -45,7 +45,7 @@ async function withFixture(run: (browser: Browser, base: string) => Promise<void
 }
 
 async function bounded<T>(promise: Promise<T>): Promise<T> {
-  let timer: number | undefined;
+  let timer: ReturnType<typeof setTimeout> | undefined;
   try {
     return await Promise.race([
       promise,
@@ -200,7 +200,7 @@ async function search(page: Page, query: string) {
 }
 const queryPattern = "**/api/w/tickets/tickets/browse";
 
-Deno.test("immediate navigation: Orchestrator -> Tickets -> detail before responses, visual matrix", async () => {
+Deno.test("immediate navigation: Ticket detail -> Tickets -> detail before responses, visual matrix", async () => {
   await withFixture(async (browser, base) => {
     for (const colorScheme of ["light", "dark"] as const) {
       for (const width of [1440, 768, 390, 320]) {
@@ -213,13 +213,13 @@ Deno.test("immediate navigation: Orchestrator -> Tickets -> detail before respon
           const page = await context.newPage();
           const errors: string[] = [];
           page.on("pageerror", (error) => errors.push(String(error)));
-          await page.goto(`${base}/w/tickets/orchestrator`);
-          await page.locator(".orchestrator-assignment").first().waitFor();
+          await page.goto(`${base}/w/tickets/tickets/T-1`);
+          await page.locator(".ticket-thread-composer").first().waitFor();
           const listGate = await responseGate(page, queryPattern);
           try {
             await clickTickets(page);
             await loading(page, listGate, listPath, /^Tickets$/);
-            assertEquals(await page.locator(".orchestrator-assignment").count(), 0);
+            assertEquals(await page.locator(".ticket-thread-composer").count(), 0);
             await capture(page, `${colorScheme}-${width}-tickets-gated`, listGate);
             listGate.release();
             await rows(page);
@@ -232,10 +232,7 @@ Deno.test("immediate navigation: Orchestrator -> Tickets -> detail before respon
             await page.locator(`a.ticket-list-row[href="${detailPath}"]`).click();
             await loading(page, detailGate, detailPath, /^Ticket$/);
             assertEquals(await page.locator("a.ticket-list-row").count(), 0);
-            assertEquals(
-              await page.getByRole("button", { name: "Release assignment", exact: true }).count(),
-              0,
-            );
+            assertEquals(await page.locator(".ticket-thread-composer").count(), 0);
             await capture(page, `${colorScheme}-${width}-detail-gated`, detailGate);
             detailGate.release();
             await page.getByRole("heading", { name: "Read-only investigation", exact: true })
@@ -371,10 +368,10 @@ Deno.test("immediate navigation: slow workspace switch clears old identity and p
     await page.goto(`${base}${detailPath}`);
     await page.getByRole("heading", { name: "Read-only investigation", exact: true }).waitFor();
     await page.getByText("Old privileged workspace", { exact: true }).first().waitFor();
-    await page.getByRole("button", { name: "Change responsible Subject", exact: true }).click();
-    assert(
-      await page.getByRole("button", { name: "Release assignment", exact: true }).isVisible(),
-    );
+    const initial = page.getByRole("article", { name: "Initial post", exact: true });
+    await initial.locator(".ticket-post-actions > summary").click();
+    const edit = initial.getByRole("button", { name: "Edit post", exact: true, includeHidden: true });
+    assert(await edit.isVisible());
     // route.fetch bypasses other Playwright handlers: transform this held response too.
     const gate = await responseGate(
       page,
@@ -388,10 +385,7 @@ Deno.test("immediate navigation: slow workspace switch clears old identity and p
       await navigate(page, target);
       await loading(page, gate, target, /^Workspace$/);
       assertEquals(await page.getByText("Old privileged workspace", { exact: true }).count(), 0);
-      assertEquals(
-        await page.getByRole("button", { name: "Release assignment", exact: true }).count(),
-        0,
-      );
+      assertEquals(await edit.count(), 0);
       assertEquals(
         await page.locator('a[href="/w/tickets/settings"], a[href="/w/tickets"]').count(),
         0,
@@ -400,10 +394,8 @@ Deno.test("immediate navigation: slow workspace switch clears old identity and p
       gate.release();
       await page.getByRole("heading", { name: "Read-only investigation", exact: true }).waitFor();
       await page.getByText("New read-only workspace", { exact: true }).first().waitFor();
-      assertEquals(
-        await page.getByRole("button", { name: "Release assignment", exact: true }).count(),
-        0,
-      );
+      await initial.locator(".ticket-post-actions > summary").click();
+      assertEquals(await edit.count(), 0);
       await capture(page, "workspace-switch-resolved");
     } finally {
       await gate.dispose();
@@ -450,8 +442,8 @@ Deno.test("immediate navigation: cold load and unrelated global catalog response
 Deno.test("immediate navigation: failed read stays at destination and gated Retry recovers", async () => {
   await withFixture(async (browser, base) => {
     const page = await browser.newPage();
-    await page.goto(`${base}/w/tickets/orchestrator`);
-    await page.locator(".orchestrator-assignment").first().waitFor();
+    await page.goto(`${base}/w/tickets/tickets/T-1`);
+    await page.locator(".ticket-thread-composer").first().waitFor();
     const failure = await responseGate(page, queryPattern, () => true, {
       status: 503,
       contentType: "application/json",

@@ -16,10 +16,7 @@ struct ModelTicketQueryItem {
     state: ticket::TicketState,
     closure_operation_key: Option<String>,
     current_closure: Option<Value>,
-    legacy_handoff: Option<ticket::TicketLegacyWorkflowSnapshot>,
-    assignment_tracking: Vec<ModelAssignmentTracking>,
     tags: Vec<ticket::WorkspaceTag>,
-    readiness: Option<String>,
     priority: Option<String>,
     created_at: Option<String>,
     updated_at: Option<String>,
@@ -56,38 +53,18 @@ pub(super) struct ModelTicketDetail {
     state: ticket::TicketState,
     closure_operation_key: Option<String>,
     current_closure: Option<Value>,
-    legacy_handoff: Option<ticket::TicketLegacyWorkflowSnapshot>,
-    assignment_tracking: Vec<ModelAssignmentTracking>,
     tags: Vec<ticket::WorkspaceTag>,
-    readiness: Option<String>,
     priority: Option<String>,
     created_at: Option<String>,
     updated_at: Option<String>,
     closure_history: Vec<Value>,
     thread: Vec<ModelTicketEvent>,
     relations: ModelTicketRelations,
-    assignments: Vec<ModelAssignment>,
     related_workers: ModelRelatedWorkers,
     implementation_reports: Vec<ModelEvidenceEvent>,
     merge_requests: Vec<ModelMergeRequest>,
     evidence: Option<ModelTicketEvidence>,
-    actions: Option<ModelTicketActions>,
     event_page: Option<ModelEventPage>,
-}
-
-#[derive(Debug, Serialize)]
-struct ModelAssignmentTracking {
-    assignment_id: String,
-    role: String,
-    principal: ticket::TicketAssignmentPrincipalSnapshot,
-    assigned_by: String,
-    assigned_at: String,
-    release: Option<ticket::TicketAssignmentRelease>,
-    current: bool,
-    tracking: Option<ticket::TicketAssignmentTracking>,
-    last_event_id: Option<String>,
-    updated_at: Option<String>,
-    migration_diagnostic: Option<String>,
 }
 
 #[derive(Debug, Serialize)]
@@ -113,8 +90,6 @@ struct ModelTicketTagChange {
 
 #[derive(Debug, Serialize)]
 struct ModelTicketEvent {
-    #[serde(skip_serializing_if = "Option::is_none")]
-    sent_input: Option<server_api::TicketSentInputDetail>,
     #[serde(skip_serializing_if = "Option::is_none")]
     tag_changes: Option<ModelTicketTagChange>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -187,13 +162,6 @@ struct ModelNotice {
 }
 
 #[derive(Debug, Serialize)]
-struct ModelAssignment {
-    role: String,
-    principal: String,
-    assigned_at: String,
-}
-
-#[derive(Debug, Serialize)]
 struct ModelEvidenceEvent {
     sequence: usize,
     kind: String,
@@ -229,14 +197,6 @@ struct ModelTicketEvidence {
     unresolved_request_changes: bool,
     complete_for_integration: bool,
     missing: Vec<String>,
-}
-
-#[derive(Debug, Serialize)]
-struct ModelTicketActions {
-    can_assign_orchestrator: bool,
-    can_unassign_orchestrator: bool,
-    can_queue: bool,
-    can_start_manual_worker: bool,
 }
 
 #[derive(Debug, Serialize)]
@@ -292,10 +252,7 @@ fn project_ticket_query_item(value: &Value) -> Result<ModelTicketQueryItem, Stri
         state: typed_field(item, "state")?,
         closure_operation_key: typed_field(item, "closure_operation_key")?,
         current_closure: project_current_closure(item)?,
-        legacy_handoff: typed_field(item, "legacy_handoff")?,
-        assignment_tracking: project_assignment_tracking(item)?,
         tags: project_tags(item)?,
-        readiness: optional_string(item, "readiness")?,
         priority: optional_string(item, "priority")?,
         created_at: optional_string(item, "created_at")?,
         updated_at: optional_string(item, "updated_at")?,
@@ -323,12 +280,6 @@ pub(super) fn project_ticket_status(value: Value) -> Result<Value, String> {
     let closure_key: Option<String> = typed_field(root, "closure_operation_key")?;
     let closure: Option<ticket::TicketClosureJudgment> = typed_field(root, "current_closure")?;
     let targets: Vec<ModelTicketTarget> = typed_field(root, "targets")?;
-    let tracking = project_assignment_tracking(root)?.into_iter().map(|row| json!({
-        "assignment_id": row.assignment_id, "role": row.role, "principal": row.principal,
-        "assigned_by": row.assigned_by, "assigned_at": row.assigned_at, "current": row.current,
-        "status": row.tracking.map(|tracking| tracking.status),
-        "last_event_id": row.last_event_id, "updated_at": row.updated_at,
-    })).collect::<Vec<_>>();
     let merges = array_field(root, "merge_requests")?
         .iter()
         .map(|value| {
@@ -352,14 +303,11 @@ pub(super) fn project_ticket_status(value: Value) -> Result<Value, String> {
         "state": state, "closure_operation_key": closure_key,
         "current_closure": closure.map(|j| json!({"operation_key": j.operation_key, "reason": j.reason, "author": j.author, "at": j.at})),
         "targets": targets, "tags": project_tags(root)?,
-        "readiness": optional_string(root, "readiness")?,
         "priority": optional_string(root, "priority")?,
         "updated_at": optional_string(root, "updated_at")?,
-        "assignment_tracking": tracking,
         "related_workers": project_related_workers(root.get("related_workers").cloned().ok_or("Ticket response is missing related_workers")?)?,
         "merge_requests": merges,
         "evidence": root.get("evidence").map(project_evidence).transpose()?,
-        "actions": root.get("action_eligibility").filter(|value| !value.is_null()).map(project_actions).transpose()?,
         "latest_event_ref": latest_event_ref,
     }))
 }
@@ -396,11 +344,6 @@ pub(super) fn project_ticket_detail(value: Value) -> Result<ModelTicketDetail, S
             .cloned()
             .ok_or("Ticket detail response is missing related_workers")?,
     )?;
-    let assignments = array_field(root, "assignments")?
-        .iter()
-        .map(|assignment| project_assignment(assignment, &related_workers.items))
-        .collect::<Result<Vec<_>, _>>()?;
-
     Ok(ModelTicketDetail {
         migration_origin: serde_json::from_value(
             root.get("migration_origin").cloned().unwrap_or(Value::Null),
@@ -419,7 +362,6 @@ pub(super) fn project_ticket_detail(value: Value) -> Result<ModelTicketDetail, S
         state: typed_field(root, "state")?,
         closure_operation_key: typed_field(root, "closure_operation_key")?,
         current_closure: project_current_closure(root)?,
-        legacy_handoff: typed_field(root, "legacy_handoff")?,
         closure_history: typed_field::<Vec<ticket::TicketCaseHistoryEntry>>(
             root,
             "closure_history",
@@ -427,9 +369,7 @@ pub(super) fn project_ticket_detail(value: Value) -> Result<ModelTicketDetail, S
         .into_iter()
         .map(closure_metadata)
         .collect::<Result<Vec<_>, _>>()?,
-        assignment_tracking: project_assignment_tracking(root)?,
         tags: project_tags(root)?,
-        readiness: optional_string(root, "readiness")?,
         priority: optional_string(root, "priority")?,
         created_at: optional_string(root, "created_at")?,
         updated_at: optional_string(root, "updated_at")?,
@@ -439,7 +379,6 @@ pub(super) fn project_ticket_detail(value: Value) -> Result<ModelTicketDetail, S
             .map(project_ticket_event)
             .collect::<Result<Vec<_>, _>>()?,
         relations: project_relations(root.get("relations"))?,
-        assignments,
         related_workers,
         implementation_reports: array_field(root, "implementation_reports")?
             .iter()
@@ -450,11 +389,6 @@ pub(super) fn project_ticket_detail(value: Value) -> Result<ModelTicketDetail, S
             .map(project_merge_request)
             .collect::<Result<Vec<_>, _>>()?,
         evidence: root.get("evidence").map(project_evidence).transpose()?,
-        actions: root
-            .get("action_eligibility")
-            .filter(|value| !value.is_null())
-            .map(project_actions)
-            .transpose()?,
         event_page: root
             .get("event_page")
             .filter(|value| !value.is_null())
@@ -560,8 +494,6 @@ fn project_ticket_event(value: &Value) -> Result<ModelTicketEvent, String> {
         })
         .transpose()?;
     Ok(ModelTicketEvent {
-        sent_input: serde_json::from_value(event.get("sent_input").cloned().unwrap_or(Value::Null))
-            .map_err(|error| format!("invalid Ticket sent input: {error}"))?,
         tag_changes,
         objective_origin,
         migration_source,
@@ -639,37 +571,6 @@ fn project_notice(value: &Value) -> Result<ModelNotice, String> {
     })
 }
 
-fn project_assignment(
-    value: &Value,
-    related_workers: &[ModelRelatedWorker],
-) -> Result<ModelAssignment, String> {
-    let assignment = object(value, "Ticket assignment")?;
-    let principal = object_field(assignment, "principal")?;
-    let kind = string_field(principal, "kind")?;
-    let principal = match kind.as_str() {
-        "worker" => related_workers
-            .iter()
-            .find(|related| {
-                principal.get("runtime_id").and_then(Value::as_str)
-                    == Some(related.record.record.runtime_id.as_str())
-                    && principal.get("worker_id").and_then(Value::as_str)
-                        == Some(related.record.record.worker_id.as_str())
-            })
-            .and_then(|related| related.worker.clone())
-            .unwrap_or_else(|| {
-                "worker (retained identity; management key unavailable)".to_string()
-            }),
-        "workspace_agent" => format!("workspace-agent:{}", string_field(principal, "agent_key")?),
-        "user" => "user".to_string(),
-        other => format!("source:{other}"),
-    };
-    Ok(ModelAssignment {
-        role: string_field(assignment, "role")?,
-        principal,
-        assigned_at: string_field(assignment, "assigned_at")?,
-    })
-}
-
 fn project_evidence_event(value: &Value) -> Result<ModelEvidenceEvent, String> {
     let event = object(value, "Ticket evidence event")?;
     Ok(ModelEvidenceEvent {
@@ -739,16 +640,6 @@ fn project_evidence(value: &Value) -> Result<ModelTicketEvidence, String> {
     Ok(projected)
 }
 
-fn project_actions(value: &Value) -> Result<ModelTicketActions, String> {
-    let actions = object(value, "Ticket actions")?;
-    Ok(ModelTicketActions {
-        can_assign_orchestrator: bool_field(actions, "can_assign_orchestrator")?,
-        can_unassign_orchestrator: bool_field(actions, "can_unassign_orchestrator")?,
-        can_queue: bool_field(actions, "can_queue")?,
-        can_start_manual_worker: bool_field(actions, "can_start_manual_worker")?,
-    })
-}
-
 fn project_event_page(value: &Value) -> Result<ModelEventPage, String> {
     let page = object(value, "Ticket event page")?;
     Ok(ModelEventPage {
@@ -771,36 +662,6 @@ fn object_field<'a>(
         .get(key)
         .and_then(Value::as_object)
         .ok_or_else(|| format!("missing or invalid {key}"))
-}
-
-fn project_assignment_tracking(
-    object: &Map<String, Value>,
-) -> Result<Vec<ModelAssignmentTracking>, String> {
-    let values = array_field(object, "assignment_tracking")?;
-    if values.len() > 1 {
-        return Err("Ticket has more than one current Orchestrator delegation".into());
-    }
-    values
-        .iter()
-        .map(|value| {
-            let projection: ticket::TicketAssignmentTrackingProjection =
-                serde_json::from_value(value.clone())
-                    .map_err(|error| format!("invalid assignment tracking: {error}"))?;
-            Ok(ModelAssignmentTracking {
-                assignment_id: projection.assignment_id,
-                role: projection.role,
-                principal: projection.principal,
-                assigned_by: projection.assigned_by,
-                assigned_at: projection.assigned_at,
-                release: projection.release,
-                current: projection.current,
-                tracking: projection.tracking,
-                last_event_id: projection.last_event_id,
-                updated_at: projection.updated_at,
-                migration_diagnostic: projection.migration_diagnostic,
-            })
-        })
-        .collect()
 }
 
 fn project_tags(object: &Map<String, Value>) -> Result<Vec<ticket::WorkspaceTag>, String> {
@@ -920,10 +781,10 @@ mod tests {
     fn mrless_evidence_is_inapplicable_not_missing_or_vacuously_approved() {
         for state in ["open", "closed"] {
             let projected = project_ticket_detail(json!({ "parent_link": parent_fixture(), "related_workers": related_workers_fixture(),
-                "resource_key": "T-718", "assignment_tracking": [], "tags": [], "content_digest": "rev-1", "title": "No Git required", "body": "Decision", "body_truncated": false, "targets": [], "initial_post": post_fixture(true, "Decision"),
-                "closure_operation_key": null, "current_closure": null, "closure_history": [], "legacy_handoff": null,
+                "resource_key": "T-718", "tags": [], "content_digest": "rev-1", "title": "No Git required", "body": "Decision", "body_truncated": false, "targets": [], "initial_post": post_fixture(true, "Decision"),
+                "closure_operation_key": null, "current_closure": null, "closure_history": [],
                 "state": state, "events": [post_fixture(false, "No Git needed")],
-                "assignments": [], "implementation_reports": [],
+                "implementation_reports": [],
                 "merge_requests": [], "merge_request": null,
                 "evidence": {
                     "has_merge_request": false, "has_current_subject_ref": false, "has_review_request": false, "has_commit": false,
@@ -943,7 +804,7 @@ mod tests {
     }
 
     #[test]
-    fn reopened_ticket_projection_preserves_closure_observation_history_and_legacy_handoff() {
+    fn reopened_ticket_projection_preserves_closure_observation_history() {
         let history = json!([
             {
                 "operation_key": "close-1", "previous_closure_operation_key": null,
@@ -957,17 +818,13 @@ mod tests {
                 "references": [], "author": "workspace-user:bob", "at": "2026-01-02T00:00:00Z"
             }
         ]);
-        let legacy = json!({
-            "workflow_state": "queued", "workflow_state_explicit": true, "status": "open",
-            "queued_by": "workspace-user:alice", "queued_at": "2025-12-31T00:00:00Z", "resolution": null
-        });
         let response = json!({
             "parent_link": parent_fixture(), "related_workers": related_workers_fixture(),
-            "assignment_tracking": [], "tags": [{"workspace_id":"ws", "id":"tag-1", "name":"closed", "last_operation_key":"tag-create", "deleted":false}],
+            "tags": [{"workspace_id":"ws", "id":"tag-1", "name":"closed", "last_operation_key":"tag-create", "deleted":false}],
             "resource_key": "T-739", "content_digest": "content-digest", "title": "Case", "body": "Requirements", "body_truncated": false, "targets": [], "initial_post": post_fixture(true, "Requirements"),
             "state": "open", "closure_operation_key": "close-1", "current_closure": null,
-            "closure_history": history, "legacy_handoff": legacy,
-            "events": [], "assignments": [], "implementation_reports": [],
+            "closure_history": history,
+            "events": [], "implementation_reports": [],
             "merge_requests": [], "merge_request": null
         });
         let projected =
@@ -987,7 +844,6 @@ mod tests {
                     .unwrap()
             )
         );
-        assert_eq!(projected["legacy_handoff"], legacy);
         assert_eq!(projected["tags"], response["tags"]);
         assert_eq!(projected["content_digest"], "content-digest");
 
@@ -1012,11 +868,10 @@ mod tests {
             "record_authority": "workspace_sqlite",
             "items": [{
                 "id": "00001TICKETINTERNAL",
-                "resource_key": "T-543", "assignment_tracking": [], "tags": [],
+                "resource_key": "T-543", "tags": [],
                 "title": "Ticket",
                 "state": "open",
-                "closure_operation_key": null, "current_closure": null, "legacy_handoff": null,
-                "readiness": null,
+                "closure_operation_key": null, "current_closure": null,
                 "priority": "high",
                 "created_at": null,
                 "updated_at": "2026-01-01T00:00:00Z",
@@ -1057,13 +912,12 @@ mod tests {
     fn ticket_detail_projection_accepts_current_blocker_shape() {
         let projected = project_ticket_detail(json!({ "parent_link": parent_fixture(), "related_workers": related_workers_fixture(),
             "id": "internal-ticket",
-            "resource_key": "T-588", "assignment_tracking": [], "tags": [],
+            "resource_key": "T-588", "tags": [],
             "content_digest": "ticket-content-digest",
-                "closure_operation_key": null, "current_closure": null, "closure_history": [], "legacy_handoff": null,
-            "title": "Queued Submit",
+                "closure_operation_key": null, "current_closure": null, "closure_history": [],
+                "title": "Queued Submit",
             "body": "Body", "body_truncated": false, "targets": [], "initial_post": post_fixture(true, "Body"),
             "state": "open",
-            "readiness": null,
             "priority": "P2",
             "created_at": "2026-09-03T00:00:00Z",
             "updated_at": "2026-09-03T00:00:00Z",
@@ -1082,8 +936,7 @@ mod tests {
                 "notices": []
             },
             "implementation_reports": [],
-            "assignments": [],
-            "merge_requests": [],
+                        "merge_requests": [],
             "merge_request": null,
             "evidence": {
                 "has_merge_request": false,
@@ -1096,12 +949,6 @@ mod tests {
                 "unresolved_request_changes": false,
                 "complete_for_integration": false,
                 "missing": ["merge_request"]
-            },
-            "action_eligibility": {
-                "can_assign_orchestrator": true,
-                "can_unassign_orchestrator": false,
-                "can_queue": false,
-                "can_start_manual_worker": false
             },
             "event_page": {"next_cursor": null, "has_more": false}
         }))
@@ -1159,15 +1006,14 @@ mod tests {
                 "review_excerpt": "Reviewed source"
             });
             let projected = project_ticket_detail(json!({ "parent_link": parent_fixture(), "related_workers": related_workers_fixture(),
-                "resource_key": "T-716", "assignment_tracking": [], "tags": [],
+                "resource_key": "T-716", "tags": [],
                 "content_digest": "current-ticket-content-digest",
-                "closure_operation_key": null, "current_closure": null, "closure_history": [], "legacy_handoff": null,
+                "closure_operation_key": null, "current_closure": null, "closure_history": [],
                 "title": "Source evidence",
                 "body": "Body", "body_truncated": false, "targets": [], "initial_post": post_fixture(true, "Body"),
                 "state": "open",
                 "events": [],
-                    "assignments": [],
-                "implementation_reports": [],
+                                    "implementation_reports": [],
                 "merge_requests": [merge_request.clone()],
                 "merge_request": merge_request,
                 "evidence": {
@@ -1374,16 +1220,10 @@ mod tests {
             assert_eq!(projected["items"][0][field], record[field]);
         }
         page["items"][0]["worker_resource_key"] = Value::Null;
-        page["items"][0]["provenance"] =
-            json!({"kind":"legacy_assignment", "assignment_id":"old-1", "role":"worker"});
         page["next_cursor"] = json!("opaque");
         let projected =
             serde_json::to_value(project_related_workers(page.clone()).unwrap()).unwrap();
         assert_eq!(projected["items"][0]["worker"], Value::Null);
-        assert_eq!(
-            projected["items"][0]["provenance"]["assignment_id"],
-            "old-1"
-        );
         assert_eq!(projected["next_cursor"], "opaque");
         assert!(projected.get("current_worker").is_none());
         page["items"][0]["worker_resource_key"] = json!("not-canonical");
@@ -1393,15 +1233,14 @@ mod tests {
         assert!(project_related_workers(page).is_err());
     }
     #[test]
-    fn ticket_query_and_detail_preserve_case_classification_and_delegation_independently() {
-        let tracking = json!({"workspace_id":"ws", "ticket_id":"internal-id", "assignment_id":"delegation", "role":"orchestrator", "principal":{"kind":"workspace_agent","agent_key":"workspace-orchestrator"}, "assigned_by":"workspace-user:alice", "assigned_at":"2026-01-01T00:00:00Z", "release":null, "current":true, "last_event_id":"reported", "updated_at":"2026-01-01T00:00:00Z", "migration_diagnostic":null, "tracking":{"status":"waiting", "waiting_reason":"Human answer", "progress":null, "next_action":"Compare the response", "result":null}});
+    fn ticket_query_and_detail_preserve_case_and_classification_independently() {
         let tag = json!({"workspace_id":"ws", "id":"tag-1", "name":"closed", "last_operation_key":"tag-create", "deleted":false});
         let closure = json!({"operation_key":"close-1", "reason":"not_planned", "explanation":"Not proceeding", "references":[{"kind":"ticket", "target":"T-12"}], "author":"workspace-user:alice", "at":"2026-01-01T00:00:00Z"});
         let history = json!([{"operation_key":"close-1", "previous_closure_operation_key":null, "action":{"action":"close", "reason":"not_planned"}, "explanation":"Not proceeding", "references":[{"kind":"ticket", "target":"T-12"}], "author":"workspace-user:alice", "at":"2026-01-01T00:00:00Z"}]);
         let detail = json!({ "parent_link": parent_fixture(), "related_workers": related_workers_fixture(),
             "resource_key":"T-739", "title":"Case", "body":"Requirements", "body_truncated":false, "targets":[], "initial_post":post_fixture(true, "Requirements"), "created_by":"workspace-user:creator", "content_digest":"content-1",
-            "state":"closed", "assignment_tracking": [tracking], "tags":[tag], "closure_operation_key":"close-1", "current_closure":closure,
-            "legacy_handoff":null, "closure_history":history, "events":[],  "assignments":[], "implementation_reports":[], "merge_requests":[]
+            "state":"closed", "tags":[tag], "closure_operation_key":"close-1", "current_closure":closure,
+            "closure_history":history, "events":[],  "implementation_reports":[], "merge_requests":[]
         });
         let mut item = detail.clone();
         item["matched_fields"] = json!([]);
@@ -1416,6 +1255,23 @@ mod tests {
         let projected_detail =
             serde_json::to_value(project_ticket_detail(detail.clone()).unwrap()).unwrap();
         assert!(projected_detail.get("migration_origin").is_none());
+        let mut stale = detail.clone();
+        for field in [
+            "assignment_tracking",
+            "assignments",
+            "assignee",
+            "action_eligibility",
+        ] {
+            stale[field] = json!("retired");
+        }
+        assert_eq!(
+            serde_json::to_value(project_ticket_detail(stale.clone()).unwrap()).unwrap(),
+            projected_detail
+        );
+        assert_eq!(
+            project_ticket_status(stale).unwrap(),
+            project_ticket_status(detail.clone()).unwrap()
+        );
         let mut imported = detail.clone();
         imported["migration_origin"] = Value::Null;
         assert!(
@@ -1438,13 +1294,7 @@ mod tests {
             .unwrap(),
         )
         .unwrap();
-        for field in [
-            "tags",
-            "state",
-            "closure_operation_key",
-            "current_closure",
-            "legacy_handoff",
-        ] {
+        for field in ["tags", "state", "closure_operation_key", "current_closure"] {
             let expected = if field == "current_closure" {
                 closure_metadata(&detail[field]).unwrap()
             } else {
@@ -1455,14 +1305,6 @@ mod tests {
                 projected_query["tickets"][0][field], expected,
                 "query {field}"
             );
-        }
-        for projected in [&projected_detail, &projected_query["tickets"][0]] {
-            let actual = &projected["assignment_tracking"][0];
-            assert_eq!(actual["assignment_id"], "delegation");
-            assert_eq!(actual["last_event_id"], "reported");
-            assert_eq!(actual["tracking"], tracking["tracking"]);
-            assert!(actual.get("workspace_id").is_none());
-            assert!(actual.get("ticket_id").is_none());
         }
         assert_eq!(
             projected_detail["closure_history"],
@@ -1514,13 +1356,7 @@ mod tests {
                 .contains("initial_post")
         );
         // Unknown observations must not be replaced with empty/null values.
-        for field in [
-            "tags",
-            "closure_operation_key",
-            "current_closure",
-            "legacy_handoff",
-            "state",
-        ] {
+        for field in ["tags", "closure_operation_key", "current_closure", "state"] {
             let mut missing_detail = detail.clone();
             missing_detail.as_object_mut().unwrap().remove(field);
             assert!(
@@ -1577,15 +1413,14 @@ mod tests {
         let body = "unique-long-requirement-".repeat(600);
         let post = post_fixture(true, &body);
         let closure = json!({"operation_key":"close", "reason":"completed", "explanation":"closure prose", "references":[], "author":"user", "at":"today"});
-        let tracking = json!({"workspace_id":"ws", "ticket_id":"internal", "assignment_id":"assignment", "role":"orchestrator", "principal":{"kind":"workspace_agent","agent_key":"workspace-orchestrator"}, "assigned_by":"user", "assigned_at":"today", "release":null, "current":true, "last_event_id":"handling-event", "updated_at":"today", "migration_diagnostic":null, "tracking":{"status":"waiting", "waiting_reason":"prose", "progress":null, "next_action":"prose", "result":null}});
         let merge = json!({"merge_request_id":"MR-1", "repository_key":"main", "state":{"kind":"integration","started_by":"approval-1"}, "selector_from":"topic", "selector_to":"main", "review_status":"request_changes", "current_subject_ref":"sha1", "source_ref_observation":{"status":"observed"}, "integration_evidence_error":null, "review_excerpt":"review prose"});
         let mut input = json!({
             "parent_link": parent_fixture(), "related_workers": related_workers_fixture(),
             "resource_key":"T-848", "title":"Views", "body":body, "body_truncated":false, "initial_post":post,
             "content_digest":"content", "state":"closed", "closure_operation_key":"close", "current_closure":closure,
-            "closure_history":[], "legacy_handoff":null, "targets":[], "tags":[], "assignment_tracking":[tracking],
-            "events":[post, post_fixture(false, "discussion")], "assignments":[],
-            "implementation_reports":[], "merge_requests":[merge.clone()], "merge_request":merge,
+            "closure_history":[], "targets":[], "tags":[],
+                "events":[post, post_fixture(false, "discussion")],
+                "implementation_reports":[], "merge_requests":[merge.clone()], "merge_request":merge,
             "event_page":{"next_cursor":"stable-cursor", "has_more":true}
         });
         let detail = serde_json::to_value(project_ticket_detail(input.clone()).unwrap()).unwrap();
@@ -1627,11 +1462,6 @@ mod tests {
         );
         assert_eq!(summary["content_digest"], "content");
         assert_eq!(summary["closure_operation_key"], "close");
-        assert_eq!(summary["assignment_tracking"][0]["status"], "waiting");
-        assert_eq!(
-            summary["assignment_tracking"][0]["last_event_id"],
-            "handling-event"
-        );
         assert_eq!(summary["merge_requests"][0]["subject_ref"], "sha1");
         assert_eq!(
             summary["merge_requests"][0]["review_status"],
@@ -1641,7 +1471,6 @@ mod tests {
         input["body"] = json!(huge);
         input["initial_post"]["body"] = json!(huge);
         input["current_closure"]["explanation"] = json!(huge);
-        input["assignment_tracking"][0]["tracking"]["waiting_reason"] = json!(huge);
         input["merge_requests"][0]["review_excerpt"] = json!(huge);
         input["closure_history"] = json!(vec![json!({"explanation":huge}); 20]);
         input["implementation_reports"] = json!(vec![json!({"excerpt":huge}); 20]);

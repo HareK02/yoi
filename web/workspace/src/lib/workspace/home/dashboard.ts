@@ -163,7 +163,7 @@ export function loadDashboard(
             return {
               row: {
                 ...ticketRow(workspaceId, ticket),
-                detail: "Assignment and blockers unavailable",
+                detail: "Blockers unavailable",
               },
               error: failure(`${ticket.resource_key} details`, detail.error),
             };

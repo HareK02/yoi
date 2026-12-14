@@ -522,7 +522,6 @@ async fn assert_external_spawn(mixed: bool) {
             WorkerLifecycleRequest {
                 stop_intent: None,
                 reason: None,
-                ticket_assignment: None,
             },
         )
         .unwrap();

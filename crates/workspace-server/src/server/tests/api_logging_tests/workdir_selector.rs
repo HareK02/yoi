@@ -6,22 +6,7 @@ use super::*;
 async fn self_workdir_operations_use_connection_capabilities_not_ticket_targets_or_creation_selector()
  {
     use workdir::WorkdirSessionCapabilities as Caps;
-    let mut fixture = manual_worker_assignment_fixture().await;
-    let Json(assignment) = scoped_set_ticket_assignment(
-        State(fixture.api.clone()),
-        AxumPath((
-            TEST_WORKSPACE_ID.into(),
-            fixture.ticket_id.clone(),
-            "worker".into(),
-        )),
-        Json(manual_worker_assignment_request(
-            &fixture,
-            "selector-provenance",
-        )),
-    )
-    .await
-    .unwrap();
-    assert!(assignment.assignment.is_some());
+    let mut fixture = attached_worker_fixture().await;
     for id in [&fixture.main_workdir_id, &fixture.docs_workdir_id] {
         let mut record = fixture
             .api

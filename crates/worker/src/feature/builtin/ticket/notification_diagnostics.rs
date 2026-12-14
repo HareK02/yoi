@@ -5,7 +5,7 @@ use super::*;
 use crate::worker::WorkspaceServerOperation;
 
 pub(super) const NAME: &str = "NotificationDiagnostics";
-pub(super) const DESCRIPTION: &str = "Read bounded, paginated saved notification routing and delivery evidence within the current Workspace. Filter by Ticket, MR, Job, source event, assignment, delivery or exact source identity; continue with next_cursor and unchanged filters (limit 1..100). Distinguishes awaiting routing, suppression, deferred delivery, rejection, unknown acceptance and Runtime acceptance. Acceptance does not prove model processing or successful work. Historical evidence and retry_candidate are not execution authority. This read never routes, sends, assigns, starts/restores Workers or changes case/handling; no notification bodies or binding credentials are exposed.";
+pub(super) const DESCRIPTION: &str = "Read bounded, paginated saved notification routing and delivery evidence within the current Workspace. Filter by Ticket, MR, Job, source event, delivery or exact source identity; continue with next_cursor and unchanged filters (limit 1..100). Distinguishes awaiting routing, suppression, deferred delivery, rejection, unknown acceptance and Runtime acceptance. Acceptance does not prove model processing or successful work. Historical evidence and retry_candidate are not execution authority. This read never routes, sends, starts/restores Workers or changes case state; no notification bodies or binding credentials are exposed.";
 
 struct DiagnosticsTool {
     client: Arc<dyn WorkspaceClient>,
@@ -87,7 +87,6 @@ async fn execute_value(
         &query.merge_request_id,
         &query.job_id,
         &query.source_event_id,
-        &query.assignment_id,
         &query.delivery_id,
         &query.source_id,
         &query.cursor,
@@ -182,7 +181,7 @@ async fn execute_value(
 #[cfg(test)]
 mod authorization_tests {
     use super::*;
-    use assignment_tracking::authorization_tests::{AuthorizedClient, ticket};
+    use authorization_support::{AuthorizedClient, ticket};
     use server_api::authorization::PermissionResource;
 
     fn mr(id: &str) -> PermissionResource {
@@ -525,7 +524,7 @@ pub(super) fn definition(client: Arc<dyn WorkspaceClient>) -> ToolDefinition {
 #[cfg(test)]
 mod native_command_tests {
     use super::*;
-    use assignment_tracking::authorization_tests::{AuthorizedClient, ticket};
+    use authorization_support::{AuthorizedClient, ticket};
     use server_api::authorization::PermissionResource;
 
     #[tokio::test]

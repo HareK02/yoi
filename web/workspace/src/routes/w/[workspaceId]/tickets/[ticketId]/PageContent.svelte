@@ -6,7 +6,6 @@
   import TicketTimeline from "#lib/workspace/tickets/TicketTimeline.svelte";
   import TicketTags from "#lib/workspace/tickets/TicketTags.svelte";
   import TicketRelatedWorkers from "#lib/workspace/tickets/TicketRelatedWorkers.svelte";
-  import TicketHandling from "#lib/workspace/tickets/TicketHandling.svelte";
   import TicketHierarchy from "#lib/workspace/tickets/TicketHierarchy.svelte";
   import { observeOperation, type ObservedOperation } from "#lib/workspace/api/ticket-operations.ts";
   import RichMarkdown from "#lib/workspace/console/RichMarkdown.svelte";
@@ -541,10 +540,7 @@
         <TicketResources targets={ticket.targets} repositories={loadedRepositories?.items ?? []} catalogError={data.repositories.error} busy={busy !== null} save={saveResources} />
       {/key}
       <BevelLine decorative />
-      {#each ticket.action_eligibility.blockers as blocker}<p class="workspace-callout">{blocker}</p>{/each}
       {#key JSON.stringify([data.workspaceId, ticket.id])}
-        <TicketHandling workspaceId={data.workspaceId} {ticket} />
-        <BevelLine decorative />
         <TicketTags workspaceId={data.workspaceId} {ticket} refresh={refreshOperationTicket} />
       {/key}
 
@@ -639,7 +635,7 @@
               {#if mergeRequest.integration_evidence_error !== null}
                 <p class="workspace-callout is-error"><strong>Integration evidence error:</strong> {mergeRequest.integration_evidence_error}</p>
               {/if}
-              <p><strong>Target integration:</strong> {mergeRequest.state.kind === "completed" ? "recorded" : `awaiting Orchestrator integration into ${mergeRequest.selector_to}`}.</p>
+              <p><strong>Target integration:</strong> {mergeRequest.state.kind === "completed" ? "recorded" : `awaiting integration into ${mergeRequest.selector_to}`}.</p>
               <a
                 class="workspace-secondary-button"
                 href={mergeRequestPagePath(data.workspaceId, mergeRequest.merge_request_id)}
@@ -704,13 +700,6 @@
             <dt>Created</dt><dd>{prettyDate(ticket.migration_origin.created_at)}</dd>
             <dt>Updated</dt><dd>{prettyDate(ticket.migration_origin.updated_at)}</dd>
           </dl>
-        </details>
-      {/if}
-      {#if ticket.legacy_handoff}
-        <BevelLine decorative />
-        <details class="ticket-control-card"><summary>Legacy routing handoff</summary>
-          <p>Historical state: {ticket.legacy_handoff.workflow_state}</p>
-          {#if ticket.legacy_handoff.resolution}<RichMarkdown text={ticket.legacy_handoff.resolution} />{/if}
         </details>
       {/if}
     </aside>

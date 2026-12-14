@@ -1,7 +1,8 @@
 // Tools/WIP -> per-request Runtime signature -> production router/SQLite.
-// Reuses the workdirless tracking fixture; its Runtime records execution rather
-// than creating sessions. No LLM, repository, live service or delivery E2E here.
+// The workdirless Runtime records execution rather than creating sessions.
+// No LLM, repository, live service or delivery E2E here.
 // Run: cargo test -p yoi-workspace-server --lib tools_backend_tests
+use super::*;
 use agen::tool::{Tool, ToolError, ToolExecutionContext, ToolOutput};
 use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -10,6 +11,33 @@ use worker::{
     WorkspaceClient, WorkspaceClientError, WorkspaceRequest, WorkspaceRequestMethod,
     WorkspaceResponse,
 };
+
+async fn ticket_tools_fixture(
+    root: &Path,
+    operations: &[&str],
+) -> (
+    WorkspaceApi,
+    String,
+    RuntimeIdentityMaterial,
+    RuntimeWorkerRef,
+    String,
+) {
+    let mut api = test_api(root).await;
+    let runtime_id = WorkdirlessFixtureRuntime::RUNTIME_ID;
+    register_test_runtime(&api, runtime_id).await;
+    api.runtime
+        .register_or_replace(WorkdirlessFixtureRuntime::default());
+    let identity = RuntimeIdentityMaterial::generate(runtime_id).unwrap();
+    configure_runtime_request_auth(&mut api, &identity, runtime_id);
+    let subject = ensure_test_subject(&api);
+    extend_test_subject_operations(&api, &subject, operations);
+    let source = create_test_subject_body(&api, runtime_id, &subject).await;
+    let ticket = browser_ticket_backend(&api)
+        .unwrap()
+        .create(ticket::NewTicket::new("Ticket tools"))
+        .unwrap();
+    (api, subject, identity, source, ticket.id)
+}
 
 struct TicketRouterClient {
     api: WorkspaceApi,
@@ -70,8 +98,7 @@ impl WorkspaceClient for TicketRouterClient {
                 .await
                 .map_err(|e| WorkspaceClientError::Request(e.to_string()))?;
             let body = String::from_utf8(bytes.to_vec()).unwrap();
-            let mutation = request.path.ends_with("/assignment-answer")
-                || request.path.ends_with("/implementation-results")
+            let mutation = request.path.ends_with("/implementation-results")
                 || request.path.ends_with("/conversation-comments");
             self.requests
                 .lock()
@@ -205,8 +232,7 @@ impl TicketSurface {
         let reference_field = if name == "ShowTicket" { "id" } else { "ticket" };
         let path = format!("/tickets/{}", input[reference_field].as_str().unwrap());
         input.as_object_mut().unwrap().remove(reference_field);
-        // Observe the real item representation before invoking a mutation. Tracking
-        // reads alone do not establish the Ticket WIP object validator. Explicit
+        // Observe the real item representation before invoking a mutation. Explicit
         // refresh also reconciles stale observations after an unknown result;
         // it does not resend the operation or manufacture an observed CAS value.
         let inspected = execute_tool(
@@ -251,14 +277,6 @@ impl TicketSurface {
         .await?;
         // The fixture accepts Tool commands for shared scenarios, but invokes the real v2
         // native coordinates. Do not weaken the production descriptor to accept flat v1 input.
-        if name == "TicketAssignmentAnswer" {
-            let fields = input.as_object_mut().unwrap();
-            let observed = serde_json::json!({
-                "assignment_id": fields.remove("assignment_id").unwrap(),
-                "expected_last_event_id": fields.remove("expected_last_event_id").unwrap(),
-            });
-            fields.insert("observed".into(), observed);
-        }
         if name == "TicketEditPost" {
             let fields = input.as_object_mut().unwrap();
             let observed = serde_json::json!({
@@ -269,8 +287,6 @@ impl TicketSurface {
         }
         let operation = match name {
             "TicketEditPost" => "edit_post",
-            "TicketAssignmentTrackingQuery" => "assignment_tracking_query",
-            "TicketAssignmentAnswer" => "assignment_answer",
             "TicketImplementationResult" => "implementation_result",
             "TicketImplementationResultQuery" => "implementation_result_query",
             _ => unreachable!(),
@@ -313,12 +329,16 @@ fn context(call: &str) -> ToolExecutionContext {
 async fn post_edit_tools_and_wip_enforce_authenticated_ownership_and_project_eligibility() {
     for wip in [false, true] {
         let dir = tempfile::tempdir().unwrap();
-        let (api, _, identity, source, ticket) = tracking_fixture(dir.path()).await;
-        extend_test_assignment_operations(
-            &api,
-            &ensure_test_assignment_subject(&api),
-            &["ticket.edit_post"],
-        );
+        let (api, _, identity, source, ticket) = ticket_tools_fixture(
+            dir.path(),
+            &[
+                "ticket.read",
+                "ticket.relation.read",
+                "ticket.query",
+                "ticket.edit_post",
+            ],
+        )
+        .await;
         let client = ticket_client(&api, identity, &source);
         let surface = TicketSurface::with_access(
             dir.path(),
@@ -372,185 +392,6 @@ async fn post_edit_tools_and_wip_enforce_authenticated_ownership_and_project_eli
     }
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn ticket_public_roundtrip_observed_answer_replays_without_changing_waiting_delegation() {
-    for wip in [false, true] {
-        let dir = tempfile::tempdir().unwrap();
-        let (api, runtime, identity, source, ticket) = tracking_fixture(dir.path()).await;
-        let current = assign_tracking(&api, &identity, &source, &ticket).await;
-        let input_count = runtime.input_requests.lock().unwrap().len();
-        let client = ticket_client(&api, identity, &source);
-        let surface = TicketSurface::new(dir.path(), client.clone(), wip).await;
-        let observed = surface
-            .call(
-                "TicketAssignmentTrackingQuery",
-                serde_json::json!({"ticket":ticket}),
-                context("read"),
-            )
-            .await
-            .unwrap();
-        assert_eq!(observed[0]["assignment_id"], current.assignment_id);
-        assert_eq!(
-            observed[0]["last_event_id"],
-            serde_json::to_value(&current.last_event_id).unwrap()
-        );
-        assert_eq!(observed[0]["tracking"]["status"], "waiting");
-        let input = serde_json::json!({"ticket":ticket,"assignment_id":observed[0]["assignment_id"],"expected_last_event_id":observed[0]["last_event_id"],"operation_key":"answer-observed","body":"Use the bounded option"});
-        client.lose_next_response.store(true, Ordering::SeqCst);
-        let error = surface
-            .call("TicketAssignmentAnswer", input.clone(), context("answer"))
-            .await
-            .unwrap_err();
-        assert!(error.to_string().contains("outcome unknown"), "{error}");
-        let writes = || {
-            client
-                .requests
-                .lock()
-                .unwrap()
-                .iter()
-                .filter(|(p, _, _)| p.ends_with("/assignment-answer"))
-                .cloned()
-                .collect::<Vec<_>>()
-        };
-        assert_eq!(writes().len(), 1, "unknown outcome must not silently retry");
-        let committed: serde_json::Value = serde_json::from_str(&writes()[0].2).unwrap();
-        let receipt = surface
-            .call("TicketAssignmentAnswer", input.clone(), context("answer"))
-            .await
-            .unwrap();
-        assert_eq!(receipt, committed);
-        assert_eq!(
-            surface
-                .call("TicketAssignmentAnswer", input.clone(), context("answer"))
-                .await
-                .unwrap(),
-            receipt
-        );
-        assert_eq!(receipt["assignment_id"], observed[0]["assignment_id"]);
-        let mut stale = input.clone();
-        stale["operation_key"] = "stale-answer".into();
-        stale["expected_last_event_id"] = "unobserved-event".into();
-        let error = surface
-            .call("TicketAssignmentAnswer", stale, context("stale"))
-            .await
-            .unwrap_err();
-        assert!(error.to_string().contains("409"), "{error}");
-        let mut refused = input.clone();
-        refused["body"] = "Different answer under same operation".into();
-        let error = surface
-            .call("TicketAssignmentAnswer", refused, context("answer"))
-            .await
-            .unwrap_err();
-        assert!(error.to_string().contains("409"), "{error}");
-        // A valid Runtime signature is not a Worker membership grant. The
-        // Backend must reject this unregistered source through the same tools.
-        // Activate the real Feature while the source is registered, then lose
-        // membership before dispatch. Otherwise activation itself correctly rejects
-        // the fixture before it can exercise the operation's authentication check.
-        let denied = ticket_client(&api, (*client.identity).clone(), &source);
-        let denied_surface =
-            TicketSurface::new(&dir.path().join("denied"), denied.clone(), wip).await;
-        *denied.source.lock().unwrap() = RuntimeWorkerRef::new(
-            source.runtime_id.clone(),
-            "00000000-0000-7000-8000-000000000099",
-        );
-        let error = denied_surface
-            .call("TicketAssignmentAnswer", input.clone(), context("denied"))
-            .await
-            .unwrap_err();
-        assert!(
-            error.to_string().contains("worker_catalog_membership"),
-            "{error}"
-        );
-        assert_eq!(
-            runtime.input_requests.lock().unwrap().len(),
-            input_count,
-            "self Answer must not enqueue a new input to its own Orchestrator"
-        );
-        let saved = browser_ticket_backend(&api)
-            .unwrap()
-            .show(ticket.clone().into())
-            .unwrap();
-        let events: Vec<_> = saved
-            .events
-            .iter()
-            .filter(|e| e.kind == ticket::TicketEventKind::Comment && e.sent_input.is_some())
-            .collect();
-        assert_eq!(events.len(), 1);
-        assert_eq!(events[0].body.as_str(), input["body"].as_str().unwrap());
-        assert_eq!(
-            events[0].author.as_deref(),
-            Some(format!("worker:{}/{}", source.runtime_id, source.worker_id).as_str())
-        );
-        let pending_before = api
-            .store
-            .list_pending_ticket_assignment_deliveries(TEST_WORKSPACE_ID, 100)
-            .unwrap();
-        browser_ticket_backend(&api)
-            .unwrap()
-            .edit_post(
-                ticket.clone().into(),
-                ticket::TicketPostEdit {
-                    event_ref: events[0].event_ref.clone(),
-                    expected_body: events[0].body.clone(),
-                    body: ticket::MarkdownText::new("Edited conversation, not another input"),
-                    author: events[0].author.clone().unwrap(),
-                },
-            )
-            .unwrap();
-        for view in ["detail", "history", "post"] {
-            let mut read = serde_json::json!({"id": ticket, "view": view});
-            if view == "post" {
-                read["event_ref"] = events[0].event_ref.clone().into();
-            }
-            let result = surface
-                .call("ShowTicket", read, context("read-edited"))
-                .await
-                .unwrap();
-            let post = if view == "post" {
-                &result["post"]
-            } else {
-                result["thread"]
-                    .as_array()
-                    .unwrap()
-                    .iter()
-                    .find(|post| post["event_ref"] == events[0].event_ref)
-                    .unwrap()
-            };
-            assert_eq!(post["body"], "Edited conversation, not another input");
-            assert_eq!(post["sent_input"]["body"], input["body"]);
-            assert_eq!(post["sent_input"]["assignment_id"], current.assignment_id);
-            assert_eq!(post["sent_input"]["body_truncated"], false);
-        }
-        assert_eq!(
-            api.store
-                .list_pending_ticket_assignment_deliveries(TEST_WORKSPACE_ID, 100)
-                .unwrap(),
-            pending_before,
-            "editing and model reads must not create another delivery"
-        );
-        assert_eq!(runtime.input_requests.lock().unwrap().len(), input_count);
-        assert_eq!(
-            api.store
-                .get_ticket_assignment_tracking(TEST_WORKSPACE_ID, &ticket, &current.assignment_id)
-                .unwrap()
-                .unwrap(),
-            current
-        );
-        assert_eq!(
-            surface
-                .call(
-                    "TicketAssignmentTrackingQuery",
-                    serde_json::json!({"ticket":ticket}),
-                    context("read-after")
-                )
-                .await
-                .unwrap(),
-            observed
-        );
-    }
-}
-
 // Reviewer policy, tool projection, reference resolution, authentication and
 // persistence remain production code. Only the synchronous HTTP transport is
 // replaced by signed in-process router dispatch. Child spawning and MR attestation
@@ -570,7 +411,8 @@ fn reviewer_client(inner: Arc<TicketRouterClient>, bound_ticket: &str) -> Arc<dy
 async fn reviewer_reads_saved_related_tickets_by_key_and_id_and_pages_their_threads() {
     for wip in [false, true] {
         let dir = tempfile::tempdir().unwrap();
-        let (api, _runtime, identity, source, bound_id) = tracking_fixture(dir.path()).await;
+        let (api, subject, identity, source, bound_id) =
+            ticket_tools_fixture(dir.path(), &["ticket.read", "ticket.relation.read"]).await;
         let backend = browser_ticket_backend(&api).unwrap();
         let mut related = ticket::NewTicket::new("Related requirements");
         related.body = ticket::MarkdownText::new("Requirements from a different Ticket");
@@ -600,7 +442,6 @@ async fn reviewer_reads_saved_related_tickets_by_key_and_id_and_pages_their_thre
         let related_key = related.resource_key.as_deref().unwrap();
         // Current operation grants are not per-Ticket ACLs. Remove the read
         // operation explicitly: neither a relation nor Reviewer routing grants it.
-        let subject = ensure_test_assignment_subject(&api);
         let policy = api
             .config_store
             .current_subject_permission_policy(api.workspace_id(), &subject)
@@ -642,7 +483,7 @@ async fn reviewer_reads_saved_related_tickets_by_key_and_id_and_pages_their_thre
             (
                 bound_key,
                 bound_key,
-                "Tracking authority",
+                "Ticket tools",
                 bound.document.body.as_str(),
             ),
             (
@@ -660,7 +501,7 @@ async fn reviewer_reads_saved_related_tickets_by_key_and_id_and_pages_their_thre
             (
                 bound_id.as_str(),
                 bound_key,
-                "Tracking authority",
+                "Ticket tools",
                 bound.document.body.as_str(),
             ),
         ] {
@@ -724,7 +565,8 @@ async fn reviewer_reads_saved_related_tickets_by_key_and_id_and_pages_their_thre
 async fn reviewer_read_uses_live_backend_membership_and_cannot_mutate_saved_ticket() {
     for wip in [false, true] {
         let dir = tempfile::tempdir().unwrap();
-        let (api, _runtime, identity, source, ticket) = tracking_fixture(dir.path()).await;
+        let (api, _, identity, source, ticket) =
+            ticket_tools_fixture(dir.path(), &["ticket.read", "ticket.relation.read"]).await;
         let backend = browser_ticket_backend(&api).unwrap();
         let before = backend.show(ticket.clone().into()).unwrap();
         let transport = ticket_client(&api, identity, &source);
@@ -825,11 +667,19 @@ fn report_counts(api: &WorkspaceApi) -> (i64, i64) {
     )
 }
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn implementation_result_tool_and_wip_keep_host_owned_retry_identity_without_assignments() {
+async fn implementation_result_tool_and_wip_keep_host_owned_retry_identity() {
     for wip in [false, true] {
         let dir = tempfile::tempdir().unwrap();
-        let (api, _runtime, identity, source, ticket) = tracking_fixture(dir.path()).await;
-        // Deliberately do not call assign_tracking: reporting needs no delegation/MR.
+        let (api, subject, identity, source, ticket) = ticket_tools_fixture(
+            dir.path(),
+            &[
+                "ticket.read",
+                "ticket.relation.read",
+                "ticket.query",
+                "ticket.implementation_result.write",
+            ],
+        )
+        .await;
         let before = browser_ticket_backend(&api)
             .unwrap()
             .show(ticket.clone().into())
@@ -897,12 +747,7 @@ async fn implementation_result_tool_and_wip_keep_host_owned_retry_identity_witho
             "{denied}"
         );
         // Writing a result does not implicitly authorize reading it.
-        grant_test_ticket_operations(
-            &api,
-            &ensure_test_assignment_subject(&api),
-            &ticket,
-            &["ticket.implementation_result.read"],
-        );
+        extend_test_subject_operations(&api, &subject, &["ticket.implementation_result.read"]);
         let queried = surface
             .call("TicketImplementationResultQuery", query, context("query"))
             .await
@@ -929,26 +774,6 @@ async fn implementation_result_tool_and_wip_keep_host_owned_retry_identity_witho
                 .unwrap(),
             before
         );
-        assert!(
-            api.store
-                .get_current_ticket_role_assignment(
-                    TEST_WORKSPACE_ID,
-                    &ticket,
-                    TicketAssignmentRole::Orchestrator
-                )
-                .unwrap()
-                .is_none()
-        );
-        assert!(
-            api.store
-                .get_active_ticket_role_assignment(
-                    TEST_WORKSPACE_ID,
-                    &ticket,
-                    TicketAssignmentRole::Worker
-                )
-                .unwrap()
-                .is_none()
-        );
         let conn = rusqlite::Connection::open(&api.config.database_path).unwrap();
         let suppressed: i64 = conn.query_row("SELECT count(*) FROM notification_sources s JOIN notification_decisions d ON d.source_sequence=s.sequence WHERE s.kind='implementation_result' AND d.disposition='suppress' AND d.reason='no_recipient'", [], |r| r.get(0)).unwrap();
         assert_eq!(suppressed, 2);
@@ -956,30 +781,77 @@ async fn implementation_result_tool_and_wip_keep_host_owned_retry_identity_witho
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn conversation_tool_signed_roundtrip_preserves_reply_and_exact_unknown_receipt_without_assignment() {
+async fn conversation_tool_signed_roundtrip_preserves_reply_and_exact_unknown_receipt() {
     let dir = tempfile::tempdir().unwrap();
-    let (api, _, identity, source, ticket) = tracking_fixture(dir.path()).await;
-    let subject = current_assignment_subject_source(&api, &source).unwrap();
-    grant_test_ticket_operations(&api, &subject, &ticket, &["ticket.event.add", "ticket.read"]);
+    let (api, subject, identity, source, ticket) =
+        ticket_tools_fixture(dir.path(), &["ticket.event.add", "ticket.read"]).await;
     let backend = browser_ticket_backend(&api).unwrap();
-    let root = backend.conversation_comment(ticket.clone().into(), ticket::TicketConversationComment {
-        operation_key: "conversation-user-root".into(), body: "Original user question".into(),
-        mentions: vec![], reply_to: None,
-        author: Some(ticket::TicketConversationPrincipal::User { account_id: test_owner_actor().account_id.clone() }),
-    }).unwrap();
+    let root = backend
+        .conversation_comment(
+            ticket.clone().into(),
+            ticket::TicketConversationComment {
+                operation_key: "conversation-user-root".into(),
+                body: "Original user question".into(),
+                mentions: vec![],
+                reply_to: None,
+                author: Some(ticket::TicketConversationPrincipal::User {
+                    account_id: test_owner_actor().account_id.clone(),
+                }),
+            },
+        )
+        .unwrap();
     let client = ticket_client(&api, identity, &source);
     let surface = TicketSurface::new(dir.path(), client.clone(), false).await;
     let input = serde_json::json!({"ticket":ticket,"operation_key":"conversation-reply-tool","body":"Authenticated Subject reply","mentions":[{"kind":"user","account_id":test_owner_actor().account_id}],"reply_to":root.event_ref});
     client.lose_next_response.store(true, Ordering::SeqCst);
-    let error = surface.call("TicketComment", input.clone(), context("conversation-lost")).await.unwrap_err();
+    let error = surface
+        .call("TicketComment", input.clone(), context("conversation-lost"))
+        .await
+        .unwrap_err();
     assert!(error.to_string().contains("outcome unknown"), "{error}");
-    let replay = surface.call("TicketComment", input.clone(), context("conversation-replay")).await.unwrap();
-    assert_eq!(replay["receipt"]["author"], serde_json::json!({"kind":"subject","subject_id":subject}));
+    let replay = surface
+        .call(
+            "TicketComment",
+            input.clone(),
+            context("conversation-replay"),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        replay["receipt"]["author"],
+        serde_json::json!({"kind":"subject","subject_id":subject})
+    );
     assert_eq!(replay["receipt"]["reply_to"], root.event_ref);
-    assert_eq!(surface.call("TicketComment",input.clone(),context("conversation-again")).await.unwrap(),replay);
+    assert_eq!(
+        surface
+            .call(
+                "TicketComment",
+                input.clone(),
+                context("conversation-again")
+            )
+            .await
+            .unwrap(),
+        replay
+    );
     let record = backend.show(ticket.clone().into()).unwrap();
-    assert_eq!(record.events.iter().filter(|post|ticket::ticket_comment_author(post).is_some()).count(),2);
-    assert!(api.store.get_current_ticket_role_assignment(TEST_WORKSPACE_ID,&ticket,TicketAssignmentRole::Orchestrator).unwrap().is_none());
-    let mut changed = input; changed["body"] = "Not the original input".into();
-    assert!(surface.call("TicketComment",changed,context("conversation-changed")).await.is_err());
+    assert_eq!(
+        record
+            .events
+            .iter()
+            .filter(|post| ticket::ticket_comment_author(post).is_some())
+            .count(),
+        2
+    );
+    let mut changed = input;
+    changed["body"] = "Not the original input".into();
+    assert!(
+        surface
+            .call("TicketComment", changed, context("conversation-changed"))
+            .await
+            .is_err()
+    );
+}
+
+mod identity_search {
+    include!("server_identity_search_tests.rs");
 }

@@ -1,6 +1,4 @@
 //! Real SQLite waits at the HTTP/authority boundary (not mock executor jobs).
-#[path = "server_public_assignment_execution_tests.rs"]
-mod public_assignment;
 #[path = "server_residual_execution_tests.rs"]
 mod residual;
 #[path = "server_session_binding_tests.rs"]

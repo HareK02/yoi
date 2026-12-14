@@ -411,7 +411,7 @@ fn restore_old_document_leaves_separate_business_events_and_original_authors_unt
     #[derive(Debug, PartialEq)]
     struct BusinessState {
         state: &'static str,
-        assignment: &'static str,
+        related_worker: &'static str,
         events: Vec<&'static str>,
     }
     struct Ticket {
@@ -424,7 +424,7 @@ fn restore_old_document_leaves_separate_business_events_and_original_authors_unt
         document: original.clone(),
         business: BusinessState {
             state: "closed",
-            assignment: "worker:new",
+            related_worker: "worker:new",
             events: vec!["relation added", "evidence attached"],
         },
     };
@@ -436,7 +436,7 @@ fn restore_old_document_leaves_separate_business_events_and_original_authors_unt
         current.business,
         BusinessState {
             state: "closed",
-            assignment: "worker:new",
+            related_worker: "worker:new",
             events: vec!["relation added", "evidence attached"]
         }
     );

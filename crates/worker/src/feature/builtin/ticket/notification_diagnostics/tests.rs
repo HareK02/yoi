@@ -2,7 +2,7 @@ use super::*;
 
 #[tokio::test]
 async fn notification_wip_executes_same_read_and_honors_host_denial() {
-    use assignment_tracking::authorization_tests::{AuthorizedClient, ticket};
+    use authorization_support::{AuthorizedClient, ticket};
     for denied in [false, true] {
         let client = AuthorizedClient::new(json!({
             "items":[],"next_cursor":null,"source_checks":[]
@@ -198,13 +198,13 @@ async fn notification_tool_rejects_raw_or_undeclared_backend_content() {
 // by the Server router connection test, not claimed by this model of the Host.
 #[derive(Debug)]
 pub(super) struct BoundClient {
-    pub inner: Arc<assignment_tracking::authorization_tests::AuthorizedClient>,
+    pub inner: Arc<authorization_support::AuthorizedClient>,
     pub bound: Mutex<Vec<String>>,
 }
 impl BoundClient {
     pub fn new() -> Arc<Self> {
         Arc::new(Self {
-            inner: assignment_tracking::authorization_tests::AuthorizedClient::new(json!({
+            inner: authorization_support::AuthorizedClient::new(json!({
                 "items":[],"next_cursor":null,"source_checks":[{
                     "resource_kind":"source_event","reference":"saved","origin_present":true,"captured":true
                 }]

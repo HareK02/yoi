@@ -5,7 +5,7 @@ import { startOwnedProcesses, stopOwnedProcesses } from "../src/processes.ts";
 
 // 本番static UIと既存loopback fixtureを使い、入力からHTTP送信・再取得までを確認する。
 // 認証・永続保存・通知配送そのものは実Backend検証ではない。
-Deno.test("Ticket detail tasks: inline mentions, participants, resource editing, assignment, tags and mutation-driven hierarchy update", async () => {
+Deno.test("Ticket detail tasks: inline mentions, participants, resource editing, tags and mutation-driven hierarchy update", async () => {
   const scenarioPath = new URL("../scenarios/tickets.json", import.meta.url).pathname;
   const scenario = await loadScenario(scenarioPath);
   const listener = Deno.listen({ hostname: "127.0.0.1", port: 0 });
@@ -114,15 +114,6 @@ Deno.test("Ticket detail tasks: inline mentions, participants, resource editing,
           await resources.getByRole("textbox", { name: "Ref selector", exact: true }).fill("work/ux-verified");
           await resources.getByRole("button", { name: "Save resource", exact: true }).click();
           await resources.getByText("work/ux-verified", { exact: true }).waitFor();
-
-          const handling = page.locator(".ticket-handling");
-          assertEquals(await handling.getByRole("button", { name: "Replace assignment", exact: true }).count(), 0);
-          await handling.getByRole("button", { name: "Change responsible Subject", exact: true }).click();
-          await handling.getByRole("combobox", { name: "Subject", exact: true }).selectOption("subject-other");
-          await capture(page, width, theme, "assignment", errors, documentStatus);
-          await handling.getByRole("button", { name: "Cancel", exact: true }).click();
-          assertEquals(await handling.getByRole("combobox", { name: "Subject", exact: true }).count(), 0);
-          await handling.getByText("Subject: subject-fixture", { exact: true }).waitFor();
 
           const tags = page.locator(".ticket-tags");
           await tags.getByRole("button", { name: "Edit tags", exact: true }).click();

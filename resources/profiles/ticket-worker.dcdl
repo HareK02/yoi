@@ -1,6 +1,6 @@
 import "./default.dcdl" // {
     slug = "ticket-worker";
-    description = "Intent-led Ticket work with bounded result reporting and authorized conclusion decisions; the Worker is not the durable Subject assignee.";
+    description = "Intent-led Ticket work with bounded result reporting and authorized conclusion decisions; the Worker cannot speak as the Subject.";
     engine = {
         instruction = "role.ticket_worker";
     };

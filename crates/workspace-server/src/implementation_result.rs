@@ -1,19 +1,10 @@
-//! Implementation results are authenticated facts, not Orchestrator answers or handling updates.
-//! Reports belong to their authenticated Workspace Worker and Ticket, not an assignment.
-//! Replays preserve the original result and notification recipient even after reassignment.
+//! Authenticated Worker/Ticket facts. Notification recipients cannot confer authority
+//! to publish a report and replays never create a second source.
+use super::*;
 
 fn decode_result_request(raw: &str) -> Result<server_api::TicketImplementationResultRequest> {
-    // Retained pre-v98 requests keep their original bytes for audit. Assignment
-    // fields are historical metadata, not inputs or authorization for a new report.
-    let mut value: serde_json::Value =
-        serde_json::from_str(raw).map_err(|e| Error::Store(e.to_string()))?;
-    if let Some(object) = value.as_object_mut() {
-        object.remove("assignment_id");
-        object.remove("orchestrator_assignment_id");
-    }
-    serde_json::from_value(value).map_err(|e| Error::Store(e.to_string()))
+    serde_json::from_str(raw).map_err(|e| Error::Store(e.to_string()))
 }
-use super::*;
 
 impl SqliteWorkspaceStore {
     pub(crate) fn implementation_result(
@@ -62,7 +53,7 @@ impl SqliteWorkspaceStore {
             let saved: Option<(String,String,String,String,String,String)> = tx.query_row("SELECT result_id,ticket_id,request_json,runtime_id,worker_id,created_at FROM ticket_implementation_results WHERE workspace_id=?1 AND operation_key=?2",params![workspace,request.operation_key], |r| Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?,r.get(4)?,r.get(5)?))).optional()?;
             if let Some((result_id,saved_ticket,saved_request,runtime,source,created_at)) = saved {
                 if saved_ticket != ticket || decode_result_request(&saved_request)? != *request || runtime != worker.runtime_id || source != worker.worker_id {
-                    return Err(Error::TicketAssignmentConflict("Implementation result operation key was used for different input or source".into()));
+                    return Err(Error::RepositoryConflict("Implementation result operation key was used for different input or source".into()));
                 }
                 return Ok(server_api::TicketImplementationResultReceipt { result_id, ticket_id: ticket.into(), request: request.clone(), created_at });
             }

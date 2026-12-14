@@ -82,7 +82,7 @@ pub(super) fn contract(kind: Kind) -> Contract {
     let (name, summary, parameters) = match kind {
         Kind::Query => (
             "query",
-            "Query the MR collection by repository/target and saved phase (integration includes stale/re-review/conflict cases). assigned_to_self selects the authenticated current MR Worker, not the Ticket Subject. Follow next_cursor with unchanged filters. Each MR read requires separate authority; use item.read before acting. No assignment, publication, or execution order is created.",
+            "Query the MR collection by repository/target and saved phase (integration includes stale/re-review/conflict cases). assigned_to_self selects the authenticated current MR Worker, not historical owners. Follow next_cursor with unchanged filters. Each MR read requires separate authority; use item.read before acting. No assignment, publication, or execution order is created.",
             vec![
                 field("repository_key", false, Shape::String),
                 field("selector_to", false, Shape::String),
@@ -138,7 +138,7 @@ pub(super) fn contract(kind: Kind) -> Contract {
         ),
         Kind::Show => (
             "read",
-            "Read this route-bound MR. Summary and detail include worker_assignment (operation_id and worker) and saved completion evidence. Read view=detail with bounded paging for publication failure comments; summary/readiness does not include those reasons or prove publication success. worker_assignment=null means never assigned; worker=null in a retained assignment is a release with a retained operation_id. Ownership is not authority, Worker liveness or Ticket assignment. This read never sends or retries publication. Default summary omits bodies/history; view=detail returns a bounded thread page. Supplying page fields without view selects detail. page.after is exclusive (0..9007199254740991); page.limit is 1..200. Summary cannot be combined with page fields. Optional page fields use null/value unions when explicitly present.",
+            "Read this route-bound MR. Summary and detail include worker_assignment (operation_id and worker) and saved completion evidence. Read view=detail with bounded paging for publication failure comments; summary/readiness does not include those reasons or prove publication success. worker_assignment=null means never assigned; worker=null in a retained assignment is a release with a retained operation_id. Ownership is not authority, Worker liveness. This read never sends or retries publication. Default summary omits bodies/history; view=detail returns a bounded thread page. Supplying page fields without view selects detail. page.after is exclusive (0..9007199254740991); page.limit is 1..200. Summary cannot be combined with page fields. Optional page fields use null/value unions when explicitly present.",
             vec![
                 field("view", false, Shape::Enum(vec!["summary", "detail"])),
                 flattened(
@@ -153,7 +153,7 @@ pub(super) fn contract(kind: Kind) -> Contract {
         ),
         Kind::WorkerSet => (
             "worker_set",
-            "Set, replace, or release this MR's Worker after read with view=summary, using worker_assignment.operation_id as expected_operation_id. Both expected_operation_id and worker are required null/value unions; null expectation means never assigned, null worker releases ownership. Preserve operation_id and full input for exact retry; reconcile conflict or unknown outcome without automatic retry or a new key. Ownership changes no Ticket assignment, authority, lifecycle, phase, approval, or publication.",
+            "Set, replace, or release this MR's Worker after read with view=summary, using worker_assignment.operation_id as expected_operation_id. Both expected_operation_id and worker are required null/value unions; null expectation means never assigned, null worker releases ownership. Preserve operation_id and full input for exact retry; reconcile conflict or unknown outcome without automatic retry or a new key. Ownership changes no authority, lifecycle, phase, approval, or publication.",
             vec![
                 field("operation_id", true, Shape::String),
                 field("expected_operation_id", true, nullable(Shape::String)),

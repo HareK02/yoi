@@ -13,9 +13,6 @@ function setup(empty = false) {
   const { ticket, directory } = conversationFixture();
   if (empty) {
     ticket.events = [];
-    ticket.assignment_tracking = [];
-  } else {
-    ticket.assignment_tracking[0].current = false;
   }
   const data = {
     workspaceId: "team",

@@ -235,7 +235,6 @@ fn require_seed_target(tx: &rusqlite::Transaction<'_>, seed: &FixedWorkerSeed<'_
         "worker_registry_projection_diagnostics",
         "worker_session_archives",
         "worker_diagnostics_archives",
-        "ticket_assignment_worker_tombstones",
     ] {
         let exists: bool = tx.query_row(
             &format!("SELECT EXISTS(SELECT 1 FROM {table} WHERE worker_id = ?1)"),

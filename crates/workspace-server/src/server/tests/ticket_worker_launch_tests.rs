@@ -728,57 +728,6 @@ impl LaunchFixture {
         });
         (status, body)
     }
-
-    fn assert_assigned(
-        &self,
-        ticket_id: &str,
-        operation_id: &str,
-        body: &Value,
-    ) -> TicketWorkerAssignmentRecord {
-        assert_eq!(body["workspace_id"], TEST_WORKSPACE_ID, "{body}");
-        assert_eq!(body["runtime_id"], self.runtime_id, "{body}");
-        assert!(
-            body["console_href"]
-                .as_str()
-                .unwrap()
-                .starts_with(&format!("/w/{TEST_WORKSPACE_ID}/workers/")),
-            "{body}"
-        );
-        let current = self
-            .api
-            .store
-            .get_current_ticket_worker_assignment(TEST_WORKSPACE_ID, ticket_id)
-            .unwrap()
-            .unwrap();
-        assert_eq!(
-            current.worker,
-            RuntimeWorkerRef::new(&self.runtime_id, body["worker_id"].as_str().unwrap())
-        );
-        assert!(
-            self.api
-                .store
-                .list_worker_workdir_links(TEST_WORKSPACE_ID, &current.worker)
-                .unwrap()
-                .is_empty(),
-            "workdirless Ticket Worker must have no authoritative attachments: {body}"
-        );
-        let operation = self
-            .api
-            .store
-            .get_ticket_assignment_operation(TEST_WORKSPACE_ID, operation_id)
-            .unwrap()
-            .unwrap();
-        assert_eq!(operation.worker, Some(current.worker.clone()));
-        assert_eq!(
-            operation.assignment_id.as_deref(),
-            Some(current.assignment_id.as_str())
-        );
-        assert_eq!(
-            self.api.authority.ticket(ticket_id).unwrap().state.as_str(),
-            "open"
-        );
-        current
-    }
 }
 
 // Ordinary Backend creation is deliberately independent of Ticket claims. These
@@ -796,16 +745,6 @@ async fn ordinary_spawn_preserves_explicit_flow_and_profile_without_ticket_or_wo
             assert_eq!(status, StatusCode::OK, "{body}");
             let id = body["worker_id"].as_str().unwrap();
             assert_eq!(body["worker"]["profile"], profile);
-            assert!(
-                f.api
-                    .store
-                    .get_active_ticket_role_assignment_for_worker(
-                        TEST_WORKSPACE_ID,
-                        &RuntimeWorkerRef::new(&f.runtime_id, id)
-                    )
-                    .unwrap()
-                    .is_none()
-            );
             assert_eq!(f.backend.creates_for(id).len(), 1);
             assert_eq!(
                 serde_json::to_value(&f.backend.submits_for(id)[0].segments).unwrap(),
@@ -830,7 +769,7 @@ impl LaunchFixture {
         (status, serde_json::from_slice(&bytes).unwrap())
     }
 
-    fn assert_unassigned_involvement(&self, ticket: &str, worker: &Value) {
+    fn assert_involvement(&self, ticket: &str, worker: &Value) {
         let detail = browser_ticket_detail(&self.api, ticket).unwrap().0;
         assert!(
             detail
@@ -840,8 +779,6 @@ impl LaunchFixture {
                 .any(|record| record.record.runtime_id == self.runtime_id
                     && record.record.worker_id == worker["worker_id"].as_str().unwrap())
         );
-        assert!(detail.assignments.is_empty());
-        assert!(detail.assignment_tracking.is_empty());
         let identity =
             RuntimeWorkerRef::new(&self.runtime_id, worker["worker_id"].as_str().unwrap());
         assert!(
@@ -852,21 +789,6 @@ impl LaunchFixture {
                 .is_empty()
         );
         assert_eq!(detail.state.as_str(), "open");
-    }
-
-    // Retained old receipts still have a read-only reconciliation test below.
-    async fn assign(&self, ticket: &str, worker: &Value, key: &str) -> (StatusCode, Value) {
-        let response = build_router(self.api.clone()).oneshot(Request::builder().method("PUT")
-            .uri(format!("/api/w/{TEST_WORKSPACE_ID}/tickets/{ticket}/assignments/worker"))
-            .header("authorization",format!("Bearer {}",self.owner_token)).header("content-type","application/json")
-            .body(Body::from(json!({"operation_id":key,"expected_assignment_id":null,"principal":{"kind":"worker","runtime_id":self.runtime_id,"worker_id":worker["worker_id"]},"workdir_bindings":[]}).to_string())).unwrap()).await.unwrap();
-        let status = response.status();
-        let bytes = to_bytes(response.into_body(), 1024 * 1024).await.unwrap();
-        (
-            status,
-            serde_json::from_slice(&bytes)
-                .unwrap_or_else(|_| json!({"unparsed":String::from_utf8_lossy(&bytes)})),
-        )
     }
 }
 #[tokio::test(flavor = "multi_thread")]
@@ -905,15 +827,15 @@ async fn retained_involvement_replays_after_reopen_without_restart_submit_or_ass
         let (status, replay) = f.relate(&ticket, &worker, "relate-existing").await;
         assert_eq!(status, StatusCode::OK, "{replay}");
         assert_eq!(assigned, replay);
-        f.assert_unassigned_involvement(&ticket, &worker);
+        f.assert_involvement(&ticket, &worker);
         assert_eq!(
             f.backend.creates_for(id).len(),
             1,
-            "assignment must not restart"
+            "involvement must not restart"
         );
         assert!(
             f.backend.submits_for(id).is_empty(),
-            "assignment is not input acceptance"
+            "involvement is not input acceptance"
         );
         assert_eq!(
             f.api.authority.ticket(&ticket).unwrap().content_digest,
@@ -937,7 +859,7 @@ async fn retained_involvement_replays_after_reopen_without_restart_submit_or_ass
         let other = f.ticket();
         let (status, other_record) = f.relate(&other, &worker, "relate-second-ticket").await;
         assert_eq!(status, StatusCode::OK, "{other_record}");
-        f.assert_unassigned_involvement(&other, &worker);
+        f.assert_involvement(&other, &worker);
         let mut second_create = f.payload("", "second-identity", "builtin:companion", false);
         second_create["initial_submit"] = json!([]);
         let (status, second) = f.post(TEST_WORKSPACE_ID, second_create).await;
@@ -976,7 +898,6 @@ async fn creation_success_involvement_failure_preserves_worker_and_closed_case()
     assert_eq!(status, StatusCode::FORBIDDEN, "{error}");
     let detail = browser_ticket_detail(&f.api, &ticket).unwrap().0;
     assert!(detail.related_workers.items.is_empty());
-    assert!(detail.assignments.is_empty());
     assert_eq!(detail.state.as_str(), "closed");
     let id = worker["worker_id"].as_str().unwrap();
     assert_eq!(f.backend.creates_for(id).len(), 1);
@@ -988,13 +909,6 @@ async fn creation_success_involvement_failure_preserves_worker_and_closed_case()
             .unwrap()
             .state,
         "idle"
-    );
-    assert!(
-        f.api
-            .store
-            .get_current_ticket_worker_assignment(TEST_WORKSPACE_ID, &ticket)
-            .unwrap()
-            .is_none()
     );
 }
 #[tokio::test(flavor = "multi_thread")]
@@ -1012,8 +926,6 @@ async fn involvement_transaction_failure_rolls_back_and_exact_retry_never_compen
     assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR);
     let after = browser_ticket_detail(&f.api, &ticket).unwrap().0;
     assert_eq!(after.related_workers.items, before.related_workers.items);
-    assert_eq!(after.assignments, before.assignments);
-    assert_eq!(after.assignment_tracking, before.assignment_tracking);
     assert_eq!(after.body, before.body);
     let id = worker["worker_id"].as_str().unwrap();
     assert_eq!(f.backend.creates_for(id).len(), 1);
@@ -1039,49 +951,10 @@ async fn involvement_transaction_failure_rolls_back_and_exact_retry_never_compen
         1,
         "rollback left no duplicate or failed receipt"
     );
-    f.assert_unassigned_involvement(&ticket, &worker);
+    f.assert_involvement(&ticket, &worker);
     assert_eq!(f.backend.creates_for(id).len(), 1);
     assert!(f.backend.submits_for(id).is_empty());
 }
-#[tokio::test(flavor = "multi_thread")]
-async fn legacy_claim_receipt_is_retained_and_never_reinterpreted_as_a_fresh_assignment() {
-    let f = LaunchFixture::new(false).await;
-    let ticket = f.ticket();
-    let mut create = f.payload("", "legacy-reconcile-worker", "builtin:companion", false);
-    create["initial_submit"] = json!([]);
-    let (status, worker) = f.post(TEST_WORKSPACE_ID, create).await;
-    assert_eq!(status, StatusCode::OK);
-    let id = worker["worker_id"].as_str().unwrap();
-    f.api
-        .store
-        .reserve_ticket_assignment_operation(
-            TEST_WORKSPACE_ID,
-            "legacy-operation",
-            &ticket,
-            &f.runtime_id,
-            Some(id),
-            "saved-combined-spawn-fingerprint",
-            TEST_CREATED_AT,
-        )
-        .unwrap();
-    let (status, _) = f.assign(&ticket, &worker, "legacy-operation").await;
-    assert_eq!(status, StatusCode::CONFLICT);
-    let reopened = SqliteWorkspaceStore::open_for_test(f.api.config.database_path.clone()).unwrap();
-    let saved = reopened
-        .get_ticket_assignment_operation(TEST_WORKSPACE_ID, "legacy-operation")
-        .unwrap()
-        .unwrap();
-    assert_eq!(
-        saved.request_fingerprint.as_deref(),
-        Some("saved-combined-spawn-fingerprint")
-    );
-    assert_eq!(saved.worker, Some(RuntimeWorkerRef::new(&f.runtime_id, id)));
-    assert_eq!(saved.claim_state, "pending");
-    assert!(saved.assignment_id.is_none());
-    assert_eq!(f.backend.creates_for(id).len(), 1);
-    assert!(f.backend.submits_for(id).is_empty());
-}
-
 #[tokio::test(flavor = "multi_thread")]
 async fn new_worker_contract_rejects_old_combined_claim_before_creation() {
     let f = LaunchFixture::new(false).await;
@@ -1212,7 +1085,6 @@ async fn mr_open_retains_source_before_first_review_and_observed_result() {
     let mut input = ticket::NewTicket::new("Opening observation and pre-review push");
     set_test_ticket_target(&mut input, "test-repository", "develop");
     let ticket = browser_ticket_backend(&api).unwrap().create(input).unwrap();
-    assign_test_orchestrator(&api, &ticket.id);
     let (_, Json(workdir)) = create_workspace_working_directory(
         api,
         TEST_WORKSPACE_ID,
@@ -1267,22 +1139,6 @@ async fn mr_open_retains_source_before_first_review_and_observed_result() {
     .unwrap();
     let coder = RuntimeWorkerRef::new(created.runtime_id, created.worker_id);
     seed_worker_source_member(&api, &coder.runtime_id, &coder.worker_id);
-    api.store
-        .set_current_ticket_worker_assignment(
-            &TicketWorkerAssignmentRecord {
-                workspace_id: TEST_WORKSPACE_ID.into(),
-                ticket_id: ticket.id.clone(),
-                assignment_id: "opening-coder".into(),
-                worker: coder.clone(),
-                assigned_by: "test".into(),
-                assigned_at: Utc::now().to_rfc3339(),
-            },
-            None,
-            "opening-assigned",
-            "opening-operation",
-            false,
-        )
-        .unwrap();
     let app = build_router(api.clone());
     let call = |method: &'static str, path: String, input: Value, expected: StatusCode| {
         let body = if method == "GET" {
@@ -1424,7 +1280,6 @@ async fn mr_open_retains_source_before_first_review_and_observed_result() {
             WorkerLifecycleRequest {
                 stop_intent: None,
                 reason: None,
-                ticket_assignment: None,
             },
         )
         .unwrap();
@@ -1473,7 +1328,7 @@ async fn retained_involvement_preserves_live_running_and_unavailable_observation
                 !observed.is_current_idle(),
                 "retained metadata is not a live Idle proof: {observed:?}"
             );
-            f.assert_unassigned_involvement(&ticket, &worker);
+            f.assert_involvement(&ticket, &worker);
             assert!(f.backend.submits_for(id).is_empty());
             assert_eq!(f.backend.creates_for(id).len(), 1);
         }
@@ -1514,7 +1369,7 @@ async fn prior_idle_observation_and_participation_do_not_replace_latest_live_sta
             f.relate(&ticket, &worker, "observe-before-commit").await,
             (StatusCode::OK, added)
         );
-        f.assert_unassigned_involvement(&ticket, &worker);
+        f.assert_involvement(&ticket, &worker);
         assert!(f.backend.submits_for(id).is_empty());
         assert_eq!(f.backend.creates_for(id).len(), 1);
     }
@@ -1662,7 +1517,6 @@ async fn known_worker_list_and_details_follow_embedded_and_remote_execution() {
                 WorkerLifecycleRequest {
                     stop_intent: None,
                     reason: Some("list restore token check".into()),
-                    ticket_assignment: None,
                 },
             )
             .unwrap();
@@ -1697,7 +1551,6 @@ async fn known_worker_list_and_details_follow_embedded_and_remote_execution() {
                 WorkerLifecycleRequest {
                     stop_intent: None,
                     reason: None,
-                    ticket_assignment: None,
                 },
             )
             .unwrap();

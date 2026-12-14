@@ -9,11 +9,11 @@ async fn ticket_inspect_contract_drives_query_read_and_comment_without_tool_sche
         "parent_link":{"ticket_id":"T-42","observation":{"parent_ticket_id":null,"last_operation_key":null},"parent":null},
         "related_workers":{"workspace_id":"workspace","ticket_id":"T-42","items":[],"next_cursor":null},
         "initial_post":{"sequence":0,"event_ref":"initial","is_initial":true,"kind":"comment","body":"Requirements","body_truncated":false,"body_digest":"a".repeat(64),"editable":true,"author":null,"at":null,"edited_at":null,"edited_by":null},
-        "closure_operation_key":null,"current_closure":null,"legacy_handoff":null,"closure_history":[],
-        "assignment_tracking":[],"tags":[],"assignments":[],"implementation_reports":[],"merge_requests":[],
+        "closure_operation_key":null,"current_closure":null,"closure_history":[],
+        "tags":[],"implementation_reports":[],"merge_requests":[],
         "related_workers":{"workspace_id":"workspace","ticket_id":"T-42","items":[],"next_cursor":null}
     });
-    let query_item = json!({"resource_key":"T-42","title":"Intent","state":"open","closure_operation_key":null,"current_closure":null,"legacy_handoff":null,"assignment_tracking":[],"tags":[],"matched_fields":[],"relation_count":0,"blocker_count":0,"unresolved_blocker_count":0,"unresolved_review_count":0,"merge_requests":[]});
+    let query_item = json!({"resource_key":"T-42","title":"Intent","state":"open","closure_operation_key":null,"current_closure":null,"tags":[],"matched_fields":[],"relation_count":0,"blocker_count":0,"unresolved_blocker_count":0,"unresolved_review_count":0,"merge_requests":[]});
     let client = Arc::new(
         ScriptedWorkspaceClient::new([
             crate::worker::WorkspaceResponse {
@@ -108,7 +108,7 @@ async fn ticket_inspect_contract_drives_query_read_and_comment_without_tool_sche
     assert!(signature.contains("page?"));
     assert!(signature.contains("operation comment\n"));
     assert!(!signature.contains("operation orchestrator_assign\n"));
-    assert!(signature.contains("operation assignment_tracking_query\n"));
+    assert!(!signature.contains("operation assignment_tracking_query\n"));
     assert!(!signature.contains("operation assignment_answer\n"));
     assert!(!signature.contains("operation queue\n"));
     assert!(!signature.contains("operation queue_ready\n"));
@@ -141,22 +141,6 @@ async fn ticket_inspect_contract_drives_query_read_and_comment_without_tool_sche
         )
         .await
         .unwrap();
-    for retired in ["orchestrator_assign", "assignment_answer", "queue", "queue_ready"] {
-        let error = runtime
-            .invoke(
-                path.into(),
-                reference.clone(),
-                retired.into(),
-                json!({}),
-                ToolExecutionContext::direct(),
-            )
-            .await
-            .unwrap_err();
-        assert!(
-            error.to_string().contains("ticket_request_surface_retired"),
-            "{error}"
-        );
-    }
     client.assert_authorizations_consumed();
     let requests = client.requests();
     assert_eq!(requests.len(), 3);
@@ -341,7 +325,10 @@ async fn ticket_inspect_explains_unpublished_mr_input_root() {
     crate::feature::builtin::ticket::mount_workspace_http_ticket_wip(
         &mut registry,
         client.clone(),
-        crate::feature::builtin::ticket::TicketFeatureAccess { coordination_read: true, ..Default::default() },
+        crate::feature::builtin::ticket::TicketFeatureAccess {
+            coordination_read: true,
+            ..Default::default()
+        },
         &namespace,
     )
     .unwrap();
@@ -433,8 +420,8 @@ fn ticket_result_detail(key: &str) -> Json {
         "parent_link":{"ticket_id":key,"observation":{"parent_ticket_id":null,"last_operation_key":null},"parent":null},
         "related_workers":{"workspace_id":"workspace","ticket_id":key,"items":[],"next_cursor":null},
         "initial_post":{"sequence":0,"event_ref":"initial","is_initial":true,"kind":"comment","body":"Requirements","body_truncated":false,"body_digest":"a".repeat(64),"editable":true,"author":null,"at":null,"edited_at":null,"edited_by":null},
-        "closure_operation_key":null,"current_closure":null,"legacy_handoff":null,"closure_history":[],
-        "assignment_tracking":[],"tags":[],"assignments":[],"implementation_reports":[],"merge_requests":[],
+        "closure_operation_key":null,"current_closure":null,"closure_history":[],
+        "tags":[],"implementation_reports":[],"merge_requests":[],
         "related_workers":{"workspace_id":"workspace","ticket_id":key,"items":[],"next_cursor":null}
     })
 }
@@ -500,7 +487,7 @@ async fn ticket_typed_results_drive_model_query_create_read_and_all_related_doma
         let mut parent_detail = ticket_result_detail("T-7");
         parent_detail["parent_link"]["ticket_id"] = json!("actualparent");
         detail["merge_requests"] = json!([{"merge_request_id":"MR-1","repository_key":"main","state":{"kind":"implementation"},"selector_from":"work/source","selector_to":"develop","review_status":"pending","subject_ref":null,"source_ref_observation":{"status":"not_required"}}]);
-        let query_item = json!({"resource_key":"T-42","title":"Intent","state":"open","closure_operation_key":null,"current_closure":null,"legacy_handoff":null,"assignment_tracking":[],"tags":[],"matched_fields":[],"relation_count":1,"blocker_count":0,"unresolved_blocker_count":0,"unresolved_review_count":0,"merge_requests":detail["merge_requests"], "snippet":"/cases/T-999"});
+        let query_item = json!({"resource_key":"T-42","title":"Intent","state":"open","closure_operation_key":null,"current_closure":null,"tags":[],"matched_fields":[],"relation_count":1,"blocker_count":0,"unresolved_blocker_count":0,"unresolved_review_count":0,"merge_requests":detail["merge_requests"], "snippet":"/cases/T-999"});
         let mut second_item = query_item.clone();
         second_item["resource_key"] = json!("T-43");
         let response = |value: Json| crate::worker::WorkspaceResponse {
@@ -938,9 +925,20 @@ async fn host_overwrites_forged_result_context_and_omits_unpublished_cross_domai
         )
         .await
         .unwrap_or_else(|error| match error {
-            WipOperationError::Protocol(error) | WipOperationError::ProtocolWithFailure { error, .. } => panic!("read protocol: {error:?}"),
-            WipOperationError::OutcomeUnknown(message) | WipOperationError::OutcomeUnknownWithFailure { message, .. } => panic!("read unknown: {message}"),
-            WipOperationError::ExecutionFailure(output) | WipOperationError::Cancelled(output) | WipOperationError::Interrupted(output) => panic!("read failure: {}", output.content.as_deref().unwrap_or("no public content")),
+            WipOperationError::Protocol(error)
+            | WipOperationError::ProtocolWithFailure { error, .. } => {
+                panic!("read protocol: {error:?}")
+            }
+            WipOperationError::OutcomeUnknown(message)
+            | WipOperationError::OutcomeUnknownWithFailure { message, .. } => {
+                panic!("read unknown: {message}")
+            }
+            WipOperationError::ExecutionFailure(output)
+            | WipOperationError::Cancelled(output)
+            | WipOperationError::Interrupted(output) => panic!(
+                "read failure: {}",
+                output.content.as_deref().unwrap_or("no public content")
+            ),
         });
     let output = wip_to_json(&output.value).unwrap();
     assert_eq!(output["links"]["merge_requests"], json!([{"id":"MR-1"}]));

@@ -403,11 +403,13 @@ pub(super) fn current_reference() -> Result<Connection> {
 fn reference_for(current: i64, variant: Variant) -> Result<Connection> {
     let conn = Connection::open_in_memory()?;
     super::configure_sqlite(&conn)?;
-    if current >= 154 || (current == 153 && variant != Variant::ResultsFirst153) {
+    if current >= 157 {
         ticket::migrate_sqlite_ticket_schema(&conn).map_err(invalid)?;
     } else {
         let tx = conn.unchecked_transaction()?;
-        let target = if current >= 151 {
+        let target = if current >= 154 || (current == 153 && variant != Variant::ResultsFirst153) {
+            ticket::HistoricalTicketSchemaTarget::Comments19
+        } else if current >= 151 {
             ticket::HistoricalTicketSchemaTarget::RelatedWorkers18
         } else {
             ticket::HistoricalTicketSchemaTarget::PlanRetired17
@@ -504,7 +506,9 @@ fn require_current_shape(conn: &Connection, current: i64) -> Result<()> {
     };
     let expected = expected(current, variant)?;
     let actual = snapshot(conn)?;
-    verify_assignment_workspace_parents(conn)?;
+    if current < 157 {
+        verify_assignment_workspace_parents(conn)?;
+    }
     let receipts = super::workspace_schema_migration_history(conn)?;
     let carried = |version| {
         current < 148

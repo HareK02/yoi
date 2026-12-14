@@ -7,7 +7,7 @@ import TicketRelatedWorkers from "./TicketRelatedWorkers.svelte";
 afterEach(() => { cleanup(); vi.restoreAllMocks(); vi.unstubAllGlobals(); });
 function ticket(): import("#lib/generated/ticket-api.ts").TicketDetail {
   const detail: import("#lib/generated/ticket-api.ts").TicketDetail = fixtureDetail();
-  detail.related_workers.items.push({ ...detail.related_workers.items[0], record_id: "retained-2", worker_id: "hidden-worker-2", worker_resource_key: null, provenance: { kind: "legacy_assignment", assignment_id: "hidden-assignment", role: "worker" } });
+  detail.related_workers.items.push({ ...detail.related_workers.items[0], record_id: "retained-2", worker_id: "hidden-worker-2", worker_resource_key: null, provenance: { kind: "historical" } });
   return detail;
 }
 
@@ -17,11 +17,11 @@ test("involvement has a concise heading and canonical Worker links without manag
   await fireEvent.click(view.getByText("Involved Workers"));
   expect(view.getByRole("link", { name: "W-7" }).getAttribute("href")).toBe("/w/team/workers/W-7");
   expect(view.getByText("Retained Worker identity — management link unavailable")).toBeTruthy();
-  expect(view.getByText(/Legacy assignment record/)).toBeTruthy();
+  expect(view.getByText(/Historical involvement/)).toBeTruthy();
   expect(view.queryByText(/Involvement records only/)).toBeNull();
   expect(view.queryByText(/Manage each Worker on its own page/)).toBeNull();
   expect(view.queryByRole("link", { name: /^Manage / })).toBeNull();
-  for (const raw of ["internal-runtime", "internal-worker", "hidden-worker-2", "hidden-assignment", "record-1"]) expect(view.container.textContent).not.toContain(raw);
+  for (const raw of ["internal-runtime", "internal-worker", "hidden-worker-2", "record-1"]) expect(view.container.textContent).not.toContain(raw);
   expect(view.queryByRole("button")).toBeNull();
   expect(fetcher).not.toHaveBeenCalled();
 });

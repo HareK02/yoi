@@ -77,12 +77,6 @@
         },
         "type": "array"
       },
-      "Array_of_TicketAssignmentTrackingProjection": {
-        "items": {
-          "$ref": "#/components/schemas/TicketAssignmentTrackingProjection"
-        },
-        "type": "array"
-      },
       "Array_of_TicketRelation": {
         "items": {
           "$ref": "#/components/schemas/TicketRelation"
@@ -324,10 +318,6 @@
         },
         "type": "object"
       },
-      "BrowserQueueTicketRequest": {
-        "additionalProperties": false,
-        "type": "object"
-      },
       "BrowserSessionState": {
         "description": "Browser navigation evidence, not an authorization grant or a generic 401 classification.",
         "oneOf": [
@@ -488,26 +478,6 @@
           "online",
           "disposition",
           "diagnostics"
-        ],
-        "type": "object"
-      },
-      "CancelTicketImplementationRequest": {
-        "additionalProperties": false,
-        "properties": {
-          "assignment_id": {
-            "type": "string"
-          },
-          "operation_id": {
-            "type": "string"
-          },
-          "reason": {
-            "type": "string"
-          }
-        },
-        "required": [
-          "operation_id",
-          "assignment_id",
-          "reason"
         ],
         "type": "object"
       },
@@ -1097,24 +1067,6 @@
           "linked_workdir_ids",
           "running_linked"
         ],
-        "type": "object"
-      },
-      "ClearTicketRoleAssignmentQuery": {
-        "additionalProperties": false,
-        "properties": {
-          "assignment_id": {
-            "type": [
-              "string",
-              "null"
-            ]
-          },
-          "operation_id": {
-            "type": [
-              "string",
-              "null"
-            ]
-          }
-        },
         "type": "object"
       },
       "CompanionCancelRequest": {
@@ -4031,9 +3983,6 @@
           "worker_registry",
           "workdir_attachment",
           "workdir_registry",
-          "ticket_assignment_bind",
-          "ticket_assignment_current",
-          "ticket_state_accept",
           "session_registration",
           "initial_input",
           "publication"
@@ -5168,7 +5117,7 @@
         "additionalProperties": false,
         "properties": {
           "assigned_to_self": {
-            "description": "Match the authenticated caller's current MR Worker, not the Ticket Subject.\nRequires a Runtime Worker source; omitted/false does not filter assignment.",
+            "description": "Match the authenticated caller's current MR Worker ownership.\nRequires a Runtime Worker source; omitted/false does not filter assignment.",
             "type": [
               "boolean",
               "null"
@@ -6069,12 +6018,6 @@
       },
       "NewTicket": {
         "properties": {
-          "assignee": {
-            "type": [
-              "string",
-              "null"
-            ]
-          },
           "author": {
             "type": [
               "string",
@@ -6220,6 +6163,7 @@
             "type": "boolean"
           },
           "assignment_id": {
+            "description": "MR Worker ownership operation ID.",
             "type": [
               "string",
               "null"
@@ -6281,7 +6225,7 @@
             ]
           },
           "recipient_current": {
-            "description": "Current assignment identity only; null for fixed-worker or absent recipients.",
+            "description": "Current MR Worker ownership only; null for fixed-worker or absent recipients.",
             "type": [
               "boolean",
               "null"
@@ -6387,6 +6331,7 @@
         "additionalProperties": false,
         "properties": {
           "assignment_id": {
+            "description": "MR Worker ownership operation ID.",
             "type": [
               "string",
               "null"
@@ -13055,24 +13000,6 @@
         ],
         "type": "object"
       },
-      "RestoreTicketAssignmentQuery": {
-        "additionalProperties": false,
-        "properties": {
-          "assignment_operation_id": {
-            "type": [
-              "string",
-              "null"
-            ]
-          },
-          "ticket_id": {
-            "type": [
-              "string",
-              "null"
-            ]
-          }
-        },
-        "type": "object"
-      },
       "ReviewAttemptStatus": {
         "additionalProperties": false,
         "description": "A non-secret observation of one request, not a grant or submit replay receipt.\nPublication has its own evidence; a saved verdict never proves publication.",
@@ -14437,16 +14364,6 @@
                 "type": "null"
               }
             ]
-          },
-          "ticket_assignment": {
-            "anyOf": [
-              {
-                "$ref": "#/components/schemas/RuntimeWorkerTicketAssignmentRequest"
-              },
-              {
-                "type": "null"
-              }
-            ]
           }
         },
         "type": "object"
@@ -15009,29 +14926,6 @@
         ],
         "type": "object"
       },
-      "RuntimeWorkerTicketAssignmentRequest": {
-        "additionalProperties": false,
-        "properties": {
-          "operation_id": {
-            "type": "string"
-          },
-          "orchestrator_assignment_id": {
-            "description": "Observed delegation required for Orchestrator Ticket starts; manual starts omit it.",
-            "type": [
-              "string",
-              "null"
-            ]
-          },
-          "ticket_id": {
-            "type": "string"
-          }
-        },
-        "required": [
-          "ticket_id",
-          "operation_id"
-        ],
-        "type": "object"
-      },
       "RuntimeWorkerWorkdirAttachmentSummary": {
         "additionalProperties": false,
         "properties": {
@@ -15436,42 +15330,6 @@
       "SetCookieHeader": {
         "description": "Sensitive `Set-Cookie` response header value.\n\nFormatting is available only for transport encoding; `Debug` always redacts the value.",
         "type": "string"
-      },
-      "SetTicketRoleAssignmentRequest": {
-        "additionalProperties": false,
-        "properties": {
-          "expected_assignment_id": {
-            "type": [
-              "string",
-              "null"
-            ]
-          },
-          "operation_id": {
-            "type": "string"
-          },
-          "orchestrator_assignment_id": {
-            "description": "Observed delegation for replay of accepted legacy Worker starts.\nNew Subject delegations omit it; new Worker claims are retired.",
-            "type": [
-              "string",
-              "null"
-            ]
-          },
-          "principal": {
-            "$ref": "#/components/schemas/TicketAssignmentPrincipal"
-          },
-          "workdir_bindings": {
-            "default": [],
-            "items": {
-              "$ref": "#/components/schemas/TicketWorkerAttachmentBinding"
-            },
-            "type": "array"
-          }
-        },
-        "required": [
-          "operation_id",
-          "principal"
-        ],
-        "type": "object"
       },
       "SignedRuntimeEnrollmentRequest": {
         "additionalProperties": false,
@@ -17849,43 +17707,13 @@
       "TicketActionEligibility": {
         "additionalProperties": false,
         "properties": {
-          "blockers": {
-            "items": {
-              "type": "string"
-            },
-            "type": "array"
-          },
-          "can_assign_orchestrator": {
-            "type": "boolean"
-          },
-          "can_queue": {
-            "type": "boolean"
-          },
           "can_set_parent": {
             "description": "Request-bound browser owner eligibility; never a grant for a later mutation.",
             "type": "boolean"
-          },
-          "can_start_manual_worker": {
-            "type": "boolean"
-          },
-          "can_unassign_orchestrator": {
-            "type": "boolean"
-          },
-          "queue_tickets": {
-            "items": {
-              "type": "string"
-            },
-            "type": "array"
           }
         },
         "required": [
-          "can_set_parent",
-          "can_assign_orchestrator",
-          "can_unassign_orchestrator",
-          "can_queue",
-          "can_start_manual_worker",
-          "queue_tickets",
-          "blockers"
+          "can_set_parent"
         ],
         "type": "object"
       },
@@ -17899,702 +17727,6 @@
         "required": [
           "relative_path"
         ],
-        "type": "object"
-      },
-      "TicketAssignmentAnswer": {
-        "additionalProperties": false,
-        "properties": {
-          "assignment_id": {
-            "type": "string"
-          },
-          "body": {
-            "type": "string"
-          },
-          "expected_last_event_id": {
-            "type": "string"
-          },
-          "operation_key": {
-            "type": "string"
-          }
-        },
-        "required": [
-          "assignment_id",
-          "expected_last_event_id",
-          "operation_key",
-          "body"
-        ],
-        "type": "object"
-      },
-      "TicketAssignmentAnswerReceipt": {
-        "properties": {
-          "assignment_id": {
-            "type": "string"
-          },
-          "event_index": {
-            "format": "uint64",
-            "maximum": 9007199254740991,
-            "minimum": 0,
-            "type": "integer"
-          },
-          "input_event_id": {
-            "type": "string"
-          }
-        },
-        "required": [
-          "assignment_id",
-          "input_event_id",
-          "event_index"
-        ],
-        "type": "object"
-      },
-      "TicketAssignmentDiagnosticsPage": {
-        "properties": {
-          "actionable": {
-            "description": "Noncurrent/done/closed/released records are history, not pending work.",
-            "type": "boolean"
-          },
-          "assignment_id": {
-            "type": "string"
-          },
-          "current": {
-            "type": "boolean"
-          },
-          "input_origin_known": {
-            "type": "boolean"
-          },
-          "inputs": {
-            "items": {
-              "$ref": "#/components/schemas/TicketAssignmentInputDiagnostic"
-            },
-            "type": "array"
-          },
-          "next_input_event_id": {
-            "type": [
-              "string",
-              "null"
-            ]
-          },
-          "next_start_operation_id": {
-            "type": [
-              "string",
-              "null"
-            ]
-          },
-          "starts": {
-            "description": "Assignment-scoped admission evidence; not attributed to individual input.",
-            "items": {
-              "$ref": "#/components/schemas/TicketAssignmentStartDiagnostic"
-            },
-            "type": "array"
-          }
-        },
-        "required": [
-          "assignment_id",
-          "current",
-          "input_origin_known",
-          "actionable",
-          "inputs",
-          "starts"
-        ],
-        "type": "object"
-      },
-      "TicketAssignmentDiagnosticsQuery": {
-        "additionalProperties": false,
-        "properties": {
-          "after_input_event_id": {
-            "type": [
-              "string",
-              "null"
-            ]
-          },
-          "after_start_operation_id": {
-            "type": [
-              "string",
-              "null"
-            ]
-          },
-          "assignment_id": {
-            "type": "string"
-          },
-          "limit": {
-            "format": "uint",
-            "maximum": 100,
-            "minimum": 1,
-            "type": [
-              "integer",
-              "null"
-            ]
-          }
-        },
-        "required": [
-          "assignment_id"
-        ],
-        "type": "object"
-      },
-      "TicketAssignmentInputDeliveryState": {
-        "enum": [
-          "not_reserved",
-          "reserved",
-          "request_persisted",
-          "runtime_accepted"
-        ],
-        "type": "string"
-      },
-      "TicketAssignmentInputDiagnostic": {
-        "properties": {
-          "acceptance_outcome_unknown": {
-            "description": "Absence of a Runtime ack is not proof of failed external delivery.",
-            "type": "boolean"
-          },
-          "delivery_id": {
-            "type": [
-              "string",
-              "null"
-            ]
-          },
-          "input_event_id": {
-            "type": "string"
-          },
-          "notification": {
-            "$ref": "#/components/schemas/TicketAssignmentInputDeliveryState"
-          }
-        },
-        "required": [
-          "input_event_id",
-          "notification",
-          "acceptance_outcome_unknown"
-        ],
-        "type": "object"
-      },
-      "TicketAssignmentPrincipal": {
-        "oneOf": [
-          {
-            "additionalProperties": false,
-            "properties": {
-              "kind": {
-                "const": "subject",
-                "type": "string"
-              },
-              "subject_id": {
-                "type": "string"
-              }
-            },
-            "required": [
-              "kind",
-              "subject_id"
-            ],
-            "type": "object"
-          },
-          {
-            "additionalProperties": false,
-            "properties": {
-              "account_id": {
-                "type": "string"
-              },
-              "kind": {
-                "const": "user",
-                "type": "string"
-              }
-            },
-            "required": [
-              "kind",
-              "account_id"
-            ],
-            "type": "object"
-          },
-          {
-            "additionalProperties": false,
-            "properties": {
-              "kind": {
-                "const": "worker",
-                "type": "string"
-              },
-              "runtime_id": {
-                "type": "string"
-              },
-              "worker_id": {
-                "type": "string"
-              }
-            },
-            "required": [
-              "kind",
-              "runtime_id",
-              "worker_id"
-            ],
-            "type": "object"
-          },
-          {
-            "additionalProperties": false,
-            "properties": {
-              "agent_key": {
-                "type": "string"
-              },
-              "kind": {
-                "const": "workspace_agent",
-                "type": "string"
-              }
-            },
-            "required": [
-              "kind",
-              "agent_key"
-            ],
-            "type": "object"
-          }
-        ]
-      },
-      "TicketAssignmentPrincipalSnapshot": {
-        "description": "Immutable principal as stored at Assign, not live Worker availability.",
-        "oneOf": [
-          {
-            "properties": {
-              "kind": {
-                "const": "subject",
-                "type": "string"
-              },
-              "subject_id": {
-                "type": "string"
-              }
-            },
-            "required": [
-              "kind",
-              "subject_id"
-            ],
-            "type": "object"
-          },
-          {
-            "properties": {
-              "account_id": {
-                "type": "string"
-              },
-              "kind": {
-                "const": "user",
-                "type": "string"
-              }
-            },
-            "required": [
-              "kind",
-              "account_id"
-            ],
-            "type": "object"
-          },
-          {
-            "properties": {
-              "kind": {
-                "const": "worker",
-                "type": "string"
-              },
-              "runtime_id": {
-                "type": "string"
-              },
-              "worker_id": {
-                "type": "string"
-              }
-            },
-            "required": [
-              "kind",
-              "runtime_id",
-              "worker_id"
-            ],
-            "type": "object"
-          },
-          {
-            "properties": {
-              "agent_key": {
-                "type": "string"
-              },
-              "kind": {
-                "const": "workspace_agent",
-                "type": "string"
-              }
-            },
-            "required": [
-              "kind",
-              "agent_key"
-            ],
-            "type": "object"
-          }
-        ]
-      },
-      "TicketAssignmentRelease": {
-        "description": "Release is an independent immutable assignment audit event. Last tracking\nremains unchanged, including unknown legacy tracking; it is never made done.",
-        "properties": {
-          "action": {
-            "$ref": "#/components/schemas/TicketAssignmentReleaseAction"
-          },
-          "actor": {
-            "type": "string"
-          },
-          "at": {
-            "type": "string"
-          },
-          "event_id": {
-            "type": "string"
-          },
-          "last_tracking": {
-            "anyOf": [
-              {
-                "$ref": "#/components/schemas/TicketAssignmentTracking"
-              },
-              {
-                "type": "null"
-              }
-            ]
-          },
-          "operation_key": {
-            "type": [
-              "string",
-              "null"
-            ]
-          },
-          "reason": {
-            "type": [
-              "string",
-              "null"
-            ]
-          },
-          "replacement_assignment_id": {
-            "type": [
-              "string",
-              "null"
-            ]
-          }
-        },
-        "required": [
-          "action",
-          "event_id",
-          "actor",
-          "at"
-        ],
-        "type": "object"
-      },
-      "TicketAssignmentReleaseAction": {
-        "enum": [
-          "unassigned",
-          "replaced"
-        ],
-        "type": "string"
-      },
-      "TicketAssignmentRole": {
-        "enum": [
-          "orchestrator",
-          "worker",
-          "owner",
-          "contributor"
-        ],
-        "type": "string"
-      },
-      "TicketAssignmentStartDiagnostic": {
-        "properties": {
-          "actual_processing_unknown": {
-            "description": "Existing records do not attest that a model processed a particular input.",
-            "type": "boolean"
-          },
-          "assignment_id": {
-            "type": [
-              "string",
-              "null"
-            ]
-          },
-          "claim_state": {
-            "description": "Durable start/assignment reservation result, not Worker liveness.",
-            "type": "string"
-          },
-          "operation_id": {
-            "type": "string"
-          },
-          "runtime_id": {
-            "type": [
-              "string",
-              "null"
-            ]
-          },
-          "worker_id": {
-            "type": [
-              "string",
-              "null"
-            ]
-          }
-        },
-        "required": [
-          "operation_id",
-          "claim_state",
-          "actual_processing_unknown"
-        ],
-        "type": "object"
-      },
-      "TicketAssignmentTracking": {
-        "additionalProperties": false,
-        "properties": {
-          "next_action": {
-            "type": [
-              "string",
-              "null"
-            ]
-          },
-          "progress": {
-            "type": [
-              "string",
-              "null"
-            ]
-          },
-          "result": {
-            "type": [
-              "string",
-              "null"
-            ]
-          },
-          "status": {
-            "$ref": "#/components/schemas/TicketAssignmentTrackingStatus"
-          },
-          "waiting_reason": {
-            "type": [
-              "string",
-              "null"
-            ]
-          }
-        },
-        "required": [
-          "status"
-        ],
-        "type": "object"
-      },
-      "TicketAssignmentTrackingHistoryEntry": {
-        "properties": {
-          "at": {
-            "type": "string"
-          },
-          "event_id": {
-            "type": "string"
-          },
-          "operation_key": {
-            "type": "string"
-          },
-          "source_context": true,
-          "tracking": {
-            "$ref": "#/components/schemas/TicketAssignmentTracking"
-          }
-        },
-        "required": [
-          "event_id",
-          "operation_key",
-          "tracking",
-          "source_context",
-          "at"
-        ],
-        "type": "object"
-      },
-      "TicketAssignmentTrackingHistoryPage": {
-        "additionalProperties": false,
-        "properties": {
-          "items": {
-            "items": {
-              "$ref": "#/components/schemas/TicketAssignmentTrackingHistoryEntry"
-            },
-            "type": "array"
-          },
-          "next_event_id": {
-            "type": [
-              "string",
-              "null"
-            ]
-          }
-        },
-        "required": [
-          "items"
-        ],
-        "type": "object"
-      },
-      "TicketAssignmentTrackingHistoryQuery": {
-        "additionalProperties": false,
-        "properties": {
-          "after_event_id": {
-            "type": [
-              "string",
-              "null"
-            ]
-          },
-          "assignment_id": {
-            "type": "string"
-          },
-          "limit": {
-            "format": "uint",
-            "maximum": 100,
-            "minimum": 1,
-            "type": [
-              "integer",
-              "null"
-            ]
-          }
-        },
-        "required": [
-          "assignment_id"
-        ],
-        "type": "object"
-      },
-      "TicketAssignmentTrackingProjection": {
-        "description": "Enrichment is separate from the established assignment record. `None`\ntracking means a retained historical relationship with insufficient delegation\nevidence, not waiting/done. Removal/replacement does not alter last tracking.",
-        "properties": {
-          "assigned_at": {
-            "type": "string"
-          },
-          "assigned_by": {
-            "type": "string"
-          },
-          "assignment_id": {
-            "type": "string"
-          },
-          "current": {
-            "type": "boolean"
-          },
-          "last_event_id": {
-            "description": "Tracking event, or the existing immutable Assign audit observation for a\nretained current relationship with no tracking yet. This baseline does\nnot imply a handling status, delegation intent, or tracking timestamp.",
-            "type": [
-              "string",
-              "null"
-            ]
-          },
-          "migration_diagnostic": {
-            "type": [
-              "string",
-              "null"
-            ]
-          },
-          "principal": {
-            "$ref": "#/components/schemas/TicketAssignmentPrincipalSnapshot"
-          },
-          "release": {
-            "anyOf": [
-              {
-                "$ref": "#/components/schemas/TicketAssignmentRelease"
-              },
-              {
-                "type": "null"
-              }
-            ]
-          },
-          "role": {
-            "type": "string"
-          },
-          "ticket_id": {
-            "type": "string"
-          },
-          "tracking": {
-            "anyOf": [
-              {
-                "$ref": "#/components/schemas/TicketAssignmentTracking"
-              },
-              {
-                "type": "null"
-              }
-            ]
-          },
-          "updated_at": {
-            "type": [
-              "string",
-              "null"
-            ]
-          },
-          "workspace_id": {
-            "type": "string"
-          }
-        },
-        "required": [
-          "workspace_id",
-          "ticket_id",
-          "assignment_id",
-          "role",
-          "principal",
-          "assigned_by",
-          "assigned_at",
-          "current"
-        ],
-        "type": "object"
-      },
-      "TicketAssignmentTrackingQuery": {
-        "additionalProperties": false,
-        "properties": {
-          "assignment_id": {
-            "description": "Omit for the current delegation; provide to inspect a retained assignment.",
-            "type": [
-              "string",
-              "null"
-            ]
-          }
-        },
-        "type": "object"
-      },
-      "TicketAssignmentTrackingStatus": {
-        "enum": [
-          "waiting",
-          "inprogress",
-          "done"
-        ],
-        "type": "string"
-      },
-      "TicketAssignmentTrackingUpdate": {
-        "additionalProperties": false,
-        "description": "Replaces the complete handling payload against this delegation's observed event,\nnot status alone. Exact retry compares full input and authenticated sender/binding.",
-        "properties": {
-          "assignment_id": {
-            "type": "string"
-          },
-          "expected_last_event_id": {
-            "type": "string"
-          },
-          "operation_key": {
-            "type": "string"
-          },
-          "tracking": {
-            "$ref": "#/components/schemas/TicketAssignmentTracking"
-          }
-        },
-        "required": [
-          "assignment_id",
-          "expected_last_event_id",
-          "operation_key",
-          "tracking"
-        ],
-        "type": "object"
-      },
-      "TicketAssignmentsPage": {
-        "properties": {
-          "items": {
-            "items": {
-              "$ref": "#/components/schemas/TicketAssignmentTrackingProjection"
-            },
-            "type": "array"
-          },
-          "next_assignment_id": {
-            "type": [
-              "string",
-              "null"
-            ]
-          }
-        },
-        "required": [
-          "items"
-        ],
-        "type": "object"
-      },
-      "TicketAssignmentsQuery": {
-        "additionalProperties": false,
-        "properties": {
-          "after_assignment_id": {
-            "type": [
-              "string",
-              "null"
-            ]
-          },
-          "limit": {
-            "format": "uint",
-            "maximum": 100,
-            "minimum": 1,
-            "type": [
-              "integer",
-              "null"
-            ]
-          }
-        },
         "type": "object"
       },
       "TicketAttention": {
@@ -18668,12 +17800,6 @@
       "TicketBrowseQueryItem": {
         "additionalProperties": false,
         "properties": {
-          "assignment_tracking": {
-            "items": {
-              "$ref": "#/components/schemas/TicketAssignmentTrackingProjection"
-            },
-            "type": "array"
-          },
           "current_closure": {
             "anyOf": [
               {
@@ -18714,24 +17840,13 @@
           "resource_key",
           "title",
           "state",
-          "tags",
-          "assignment_tracking"
+          "tags"
         ],
         "type": "object"
       },
       "TicketBrowseQueryRequest": {
         "additionalProperties": false,
         "properties": {
-          "assigned_principal": {
-            "anyOf": [
-              {
-                "$ref": "#/components/schemas/TicketAssignmentPrincipalSnapshot"
-              },
-              {
-                "type": "null"
-              }
-            ]
-          },
           "closure_reason": {
             "anyOf": [
               {
@@ -18748,16 +17863,6 @@
             "type": [
               "string",
               "null"
-            ]
-          },
-          "handling_status": {
-            "anyOf": [
-              {
-                "$ref": "#/components/schemas/TicketAssignmentTrackingStatus"
-              },
-              {
-                "type": "null"
-              }
             ]
           },
           "limit": {
@@ -19371,24 +18476,6 @@
             },
             "type": "array"
           },
-          "assignment_diagnostics": {
-            "items": {
-              "type": "string"
-            },
-            "type": "array"
-          },
-          "assignment_tracking": {
-            "items": {
-              "$ref": "#/components/schemas/TicketAssignmentTrackingProjection"
-            },
-            "type": "array"
-          },
-          "assignments": {
-            "items": {
-              "$ref": "#/components/schemas/TicketRoleAssignmentSummary"
-            },
-            "type": "array"
-          },
           "body": {
             "type": "string"
           },
@@ -19595,10 +18682,7 @@
           "artifacts",
           "relations",
           "implementation_reports",
-          "assignments",
-          "assignment_tracking",
           "related_workers",
-          "assignment_diagnostics",
           "action_eligibility",
           "merge_requests",
           "evidence",
@@ -19912,16 +18996,6 @@
             },
             "type": "array"
           },
-          "sent_input": {
-            "anyOf": [
-              {
-                "$ref": "#/components/schemas/TicketSentInput"
-              },
-              {
-                "type": "null"
-              }
-            ]
-          },
           "state_field": {
             "type": [
               "string",
@@ -20043,16 +19117,6 @@
               "type": "string"
             },
             "type": "array"
-          },
-          "sent_input": {
-            "anyOf": [
-              {
-                "$ref": "#/components/schemas/TicketSentInputDetail"
-              },
-              {
-                "type": "null"
-              }
-            ]
           },
           "sequence": {
             "format": "uint",
@@ -20621,36 +19685,6 @@
         ],
         "type": "object"
       },
-      "TicketMarkReadyRequest": {
-        "additionalProperties": false,
-        "properties": {
-          "intake_summary": {
-            "anyOf": [
-              {
-                "$ref": "#/components/schemas/TicketIntakeSummary"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "default": null
-          },
-          "operation_key": {
-            "type": "string"
-          },
-          "reason": {
-            "default": null,
-            "type": [
-              "string",
-              "null"
-            ]
-          }
-        },
-        "required": [
-          "operation_key"
-        ],
-        "type": "object"
-      },
       "TicketMentionEntry": {
         "additionalProperties": false,
         "properties": {
@@ -20800,12 +19834,6 @@
       },
       "TicketMeta": {
         "properties": {
-          "assignee": {
-            "type": [
-              "string",
-              "null"
-            ]
-          },
           "created_at": {
             "type": [
               "string",
@@ -21107,12 +20135,6 @@
       "TicketQueryItem": {
         "additionalProperties": false,
         "properties": {
-          "assignment_tracking": {
-            "items": {
-              "$ref": "#/components/schemas/TicketAssignmentTrackingProjection"
-            },
-            "type": "array"
-          },
           "blocker_count": {
             "format": "uint",
             "maximum": 9007199254740991,
@@ -21266,7 +20288,6 @@
           "blocker_count",
           "unresolved_blocker_count",
           "unresolved_review_count",
-          "assignment_tracking",
           "evidence",
           "merge_requests"
         ],
@@ -21275,17 +20296,6 @@
       "TicketQueryRequest": {
         "additionalProperties": false,
         "properties": {
-          "assigned_principal": {
-            "anyOf": [
-              {
-                "$ref": "#/components/schemas/TicketAssignmentPrincipalSnapshot"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "description": "Exact current assigned principal; retained relationships do not match."
-          },
           "attention": {
             "default": [],
             "items": {
@@ -21323,17 +20333,6 @@
               "type": "string"
             },
             "type": "array"
-          },
-          "handling_status": {
-            "anyOf": [
-              {
-                "$ref": "#/components/schemas/TicketAssignmentTrackingStatus"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "description": "Explicit self-reported handling only; never inferred from Worker state."
           },
           "limit": {
             "format": "uint",
@@ -21477,24 +20476,6 @@
         ],
         "type": "object"
       },
-      "TicketQueueOutcome": {
-        "properties": {
-          "queued_tickets": {
-            "items": {
-              "type": "string"
-            },
-            "type": "array"
-          },
-          "requested_ticket": {
-            "type": "string"
-          }
-        },
-        "required": [
-          "requested_ticket",
-          "queued_tickets"
-        ],
-        "type": "object"
-      },
       "TicketRef": {
         "properties": {
           "id": {
@@ -21576,23 +20557,15 @@
           },
           {
             "additionalProperties": false,
-            "description": "Historical role is evidence only, never a current responsibility/review grant.",
+            "description": "Earlier participation with no replayable addition request.",
             "properties": {
-              "assignment_id": {
-                "type": "string"
-              },
               "kind": {
-                "const": "legacy_assignment",
-                "type": "string"
-              },
-              "role": {
+                "const": "historical",
                 "type": "string"
               }
             },
             "required": [
-              "kind",
-              "assignment_id",
-              "role"
+              "kind"
             ],
             "type": "object"
           }
@@ -21859,156 +20832,6 @@
           "incoming",
           "blockers",
           "notices"
-        ],
-        "type": "object"
-      },
-      "TicketRoleAssignmentMutationResponse": {
-        "additionalProperties": false,
-        "properties": {
-          "assignment": {
-            "anyOf": [
-              {
-                "$ref": "#/components/schemas/TicketRoleAssignmentRecord"
-              },
-              {
-                "type": "null"
-              }
-            ]
-          },
-          "ticket_id": {
-            "type": "string"
-          },
-          "workspace_id": {
-            "type": "string"
-          }
-        },
-        "required": [
-          "workspace_id",
-          "ticket_id"
-        ],
-        "type": "object"
-      },
-      "TicketRoleAssignmentRecord": {
-        "additionalProperties": false,
-        "properties": {
-          "assigned_at": {
-            "type": "string"
-          },
-          "assigned_by": {
-            "type": "string"
-          },
-          "assignment_id": {
-            "type": "string"
-          },
-          "principal": {
-            "$ref": "#/components/schemas/TicketAssignmentPrincipal"
-          },
-          "role": {
-            "$ref": "#/components/schemas/TicketAssignmentRole"
-          },
-          "ticket_id": {
-            "type": "string"
-          },
-          "workspace_id": {
-            "type": "string"
-          }
-        },
-        "required": [
-          "workspace_id",
-          "ticket_id",
-          "assignment_id",
-          "role",
-          "principal",
-          "assigned_by",
-          "assigned_at"
-        ],
-        "type": "object"
-      },
-      "TicketRoleAssignmentSummary": {
-        "additionalProperties": false,
-        "properties": {
-          "assigned_at": {
-            "type": "string"
-          },
-          "assigned_by": {
-            "type": "string"
-          },
-          "assignment_id": {
-            "type": "string"
-          },
-          "principal": {
-            "$ref": "#/components/schemas/TicketAssignmentPrincipal"
-          },
-          "role": {
-            "type": "string"
-          }
-        },
-        "required": [
-          "assignment_id",
-          "role",
-          "principal",
-          "assigned_by",
-          "assigned_at"
-        ],
-        "type": "object"
-      },
-      "TicketRoleAssignmentsResponse": {
-        "additionalProperties": false,
-        "properties": {
-          "assignments": {
-            "items": {
-              "$ref": "#/components/schemas/TicketRoleAssignmentRecord"
-            },
-            "type": "array"
-          },
-          "ticket_id": {
-            "type": "string"
-          },
-          "workspace_id": {
-            "type": "string"
-          }
-        },
-        "required": [
-          "workspace_id",
-          "ticket_id",
-          "assignments"
-        ],
-        "type": "object"
-      },
-      "TicketSentInput": {
-        "additionalProperties": false,
-        "description": "Frozen continuing-input payload, independent of the editable comment body.\nAssignment is retained delivery context, never required for ordinary conversation.",
-        "properties": {
-          "assignment_id": {
-            "type": "string"
-          },
-          "body": {
-            "type": "string"
-          }
-        },
-        "required": [
-          "assignment_id",
-          "body"
-        ],
-        "type": "object"
-      },
-      "TicketSentInputDetail": {
-        "additionalProperties": false,
-        "properties": {
-          "assignment_id": {
-            "type": "string"
-          },
-          "body": {
-            "type": "string"
-          },
-          "body_truncated": {
-            "type": "boolean"
-          }
-        },
-        "required": [
-          "assignment_id",
-          "body",
-          "body_truncated"
         ],
         "type": "object"
       },
@@ -22289,27 +21112,6 @@
             "type": "object"
           }
         ]
-      },
-      "TicketWorkerAttachmentBinding": {
-        "additionalProperties": false,
-        "description": "Exact attachment selection retained for replay of accepted legacy Worker claims.\nNew connection intents use the managed Worker Workdir operations, not Ticket assignment.",
-        "properties": {
-          "alias": {
-            "type": "string"
-          },
-          "connection_id": {
-            "type": "string"
-          },
-          "working_directory_id": {
-            "type": "string"
-          }
-        },
-        "required": [
-          "alias",
-          "working_directory_id",
-          "connection_id"
-        ],
-        "type": "object"
       },
       "TicketWorkspaceNextAction": {
         "enum": [
@@ -26116,6 +24918,93 @@
         ],
         "type": "object"
       },
+      "WorkspaceIdentity": {
+        "additionalProperties": false,
+        "properties": {
+          "display_name": {
+            "type": "string"
+          },
+          "identity": {
+            "$ref": "#/components/schemas/TicketConversationPrincipal"
+          }
+        },
+        "required": [
+          "display_name",
+          "identity"
+        ],
+        "type": "object"
+      },
+      "WorkspaceIdentityKind": {
+        "enum": [
+          "user",
+          "subject"
+        ],
+        "type": "string"
+      },
+      "WorkspaceIdentityPage": {
+        "additionalProperties": false,
+        "properties": {
+          "items": {
+            "items": {
+              "$ref": "#/components/schemas/WorkspaceIdentity"
+            },
+            "type": "array"
+          },
+          "next_cursor": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "items"
+        ],
+        "type": "object"
+      },
+      "WorkspaceIdentityQuery": {
+        "additionalProperties": false,
+        "properties": {
+          "cursor": {
+            "description": "Opaque next_cursor from this Workspace with unchanged filters.",
+            "maxLength": 4096,
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "kind": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/WorkspaceIdentityKind"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Omit for both Users and Subjects."
+          },
+          "limit": {
+            "description": "Page size, defaults to 20.",
+            "format": "uint",
+            "maximum": 50,
+            "minimum": 1,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "query": {
+            "description": "Literal display name or stable ID substring (ASCII case-insensitive); omit to list.",
+            "maxLength": 256,
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "type": "object"
+      },
       "WorkspaceListQuery": {
         "additionalProperties": false,
         "properties": {
@@ -27509,7 +26398,7 @@
   "info": {
     "title": "Yoi Server API",
     "version": "0.1.0",
-    "x-yoi-source-digest": "sha256:434dea51b6f938f3a637cd15ca3f08177848192fb1590e4cf7c48e69da16f581"
+    "x-yoi-source-digest": "sha256:6fbc401802b59eb0b65aba31bf4d524fc0e884bd2a18d15f298e30beba94c8ee"
   },
   "openapi": "3.1.0",
   "paths": {
@@ -36749,6 +35638,100 @@
           },
           {
             "browserSession": []
+          }
+        ]
+      }
+    },
+    "/api/w/{workspace_id}/identities/search": {
+      "post": {
+        "operationId": "workspace_identity_search",
+        "parameters": [
+          {
+            "explode": false,
+            "in": "path",
+            "name": "workspace_id",
+            "required": true,
+            "schema": {
+              "$ref": "#/components/schemas/string"
+            },
+            "style": "simple"
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/WorkspaceIdentityQuery"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/WorkspaceIdentityPage"
+                }
+              }
+            },
+            "description": "Successful response"
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RepositoryApiError"
+                }
+              }
+            },
+            "description": "Error response"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RepositoryApiError"
+                }
+              }
+            },
+            "description": "Error response"
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RepositoryApiError"
+                }
+              }
+            },
+            "description": "Error response"
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RepositoryApiError"
+                }
+              }
+            },
+            "description": "Error response"
+          },
+          "500": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RepositoryApiError"
+                }
+              }
+            },
+            "description": "Error response"
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
           }
         ]
       }
@@ -46127,16 +45110,6 @@
               "$ref": "#/components/schemas/string"
             },
             "style": "simple"
-          },
-          {
-            "explode": true,
-            "in": "query",
-            "name": "query",
-            "required": true,
-            "schema": {
-              "$ref": "#/components/schemas/RestoreTicketAssignmentQuery"
-            },
-            "style": "form"
           }
         ],
         "requestBody": {
@@ -52955,355 +51928,6 @@
         ]
       }
     },
-    "/api/w/{workspace_id}/tickets/{id}/assignments": {
-      "get": {
-        "operationId": "ticket_assignment_list",
-        "parameters": [
-          {
-            "explode": false,
-            "in": "path",
-            "name": "workspace_id",
-            "required": true,
-            "schema": {
-              "$ref": "#/components/schemas/string"
-            },
-            "style": "simple"
-          },
-          {
-            "explode": false,
-            "in": "path",
-            "name": "id",
-            "required": true,
-            "schema": {
-              "$ref": "#/components/schemas/string"
-            },
-            "style": "simple"
-          }
-        ],
-        "responses": {
-          "200": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/TicketRoleAssignmentsResponse"
-                }
-              }
-            },
-            "description": "Successful response"
-          },
-          "400": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/RepositoryApiError"
-                }
-              }
-            },
-            "description": "Error response"
-          },
-          "401": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/RepositoryApiError"
-                }
-              }
-            },
-            "description": "Error response"
-          },
-          "403": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/RepositoryApiError"
-                }
-              }
-            },
-            "description": "Error response"
-          },
-          "404": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/RepositoryApiError"
-                }
-              }
-            },
-            "description": "Error response"
-          },
-          "500": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/RepositoryApiError"
-                }
-              }
-            },
-            "description": "Error response"
-          }
-        },
-        "security": [
-          {
-            "bearerAuth": []
-          },
-          {
-            "browserSession": []
-          }
-        ]
-      }
-    },
-    "/api/w/{workspace_id}/tickets/{id}/assignments/{role}": {
-      "delete": {
-        "operationId": "ticket_assignment_clear",
-        "parameters": [
-          {
-            "explode": false,
-            "in": "path",
-            "name": "workspace_id",
-            "required": true,
-            "schema": {
-              "$ref": "#/components/schemas/string"
-            },
-            "style": "simple"
-          },
-          {
-            "explode": false,
-            "in": "path",
-            "name": "id",
-            "required": true,
-            "schema": {
-              "$ref": "#/components/schemas/string"
-            },
-            "style": "simple"
-          },
-          {
-            "explode": false,
-            "in": "path",
-            "name": "role",
-            "required": true,
-            "schema": {
-              "$ref": "#/components/schemas/string"
-            },
-            "style": "simple"
-          },
-          {
-            "explode": true,
-            "in": "query",
-            "name": "query",
-            "required": true,
-            "schema": {
-              "$ref": "#/components/schemas/ClearTicketRoleAssignmentQuery"
-            },
-            "style": "form"
-          }
-        ],
-        "responses": {
-          "200": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/TicketRoleAssignmentMutationResponse"
-                }
-              }
-            },
-            "description": "Successful response"
-          },
-          "400": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/RepositoryApiError"
-                }
-              }
-            },
-            "description": "Error response"
-          },
-          "401": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/RepositoryApiError"
-                }
-              }
-            },
-            "description": "Error response"
-          },
-          "403": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/RepositoryApiError"
-                }
-              }
-            },
-            "description": "Error response"
-          },
-          "404": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/RepositoryApiError"
-                }
-              }
-            },
-            "description": "Error response"
-          },
-          "409": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/RepositoryApiError"
-                }
-              }
-            },
-            "description": "Error response"
-          },
-          "500": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/RepositoryApiError"
-                }
-              }
-            },
-            "description": "Error response"
-          }
-        },
-        "security": [
-          {
-            "bearerAuth": []
-          },
-          {
-            "browserSession": []
-          }
-        ]
-      },
-      "put": {
-        "operationId": "ticket_assignment_set",
-        "parameters": [
-          {
-            "explode": false,
-            "in": "path",
-            "name": "workspace_id",
-            "required": true,
-            "schema": {
-              "$ref": "#/components/schemas/string"
-            },
-            "style": "simple"
-          },
-          {
-            "explode": false,
-            "in": "path",
-            "name": "id",
-            "required": true,
-            "schema": {
-              "$ref": "#/components/schemas/string"
-            },
-            "style": "simple"
-          },
-          {
-            "explode": false,
-            "in": "path",
-            "name": "role",
-            "required": true,
-            "schema": {
-              "$ref": "#/components/schemas/string"
-            },
-            "style": "simple"
-          }
-        ],
-        "requestBody": {
-          "content": {
-            "application/json": {
-              "schema": {
-                "$ref": "#/components/schemas/SetTicketRoleAssignmentRequest"
-              }
-            }
-          },
-          "required": true
-        },
-        "responses": {
-          "200": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/TicketRoleAssignmentMutationResponse"
-                }
-              }
-            },
-            "description": "Successful response"
-          },
-          "400": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/RepositoryApiError"
-                }
-              }
-            },
-            "description": "Error response"
-          },
-          "401": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/RepositoryApiError"
-                }
-              }
-            },
-            "description": "Error response"
-          },
-          "403": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/RepositoryApiError"
-                }
-              }
-            },
-            "description": "Error response"
-          },
-          "404": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/RepositoryApiError"
-                }
-              }
-            },
-            "description": "Error response"
-          },
-          "409": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/RepositoryApiError"
-                }
-              }
-            },
-            "description": "Error response"
-          },
-          "500": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/RepositoryApiError"
-                }
-              }
-            },
-            "description": "Error response"
-          }
-        },
-        "security": [
-          {
-            "bearerAuth": []
-          },
-          {
-            "browserSession": []
-          }
-        ]
-      }
-    },
     "/api/w/{workspace_id}/tickets/{id}/children": {
       "get": {
         "operationId": "ticket_children_query",
@@ -53869,123 +52493,6 @@
             "application/json": {
               "schema": {
                 "$ref": "#/components/schemas/BrowserAppendTicketEventRequest"
-              }
-            }
-          },
-          "required": true
-        },
-        "responses": {
-          "200": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/TicketDetail"
-                }
-              }
-            },
-            "description": "Successful response"
-          },
-          "400": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/RepositoryApiError"
-                }
-              }
-            },
-            "description": "Error response"
-          },
-          "401": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/RepositoryApiError"
-                }
-              }
-            },
-            "description": "Error response"
-          },
-          "403": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/RepositoryApiError"
-                }
-              }
-            },
-            "description": "Error response"
-          },
-          "404": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/RepositoryApiError"
-                }
-              }
-            },
-            "description": "Error response"
-          },
-          "409": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/RepositoryApiError"
-                }
-              }
-            },
-            "description": "Error response"
-          },
-          "500": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/RepositoryApiError"
-                }
-              }
-            },
-            "description": "Error response"
-          }
-        },
-        "security": [
-          {
-            "bearerAuth": []
-          },
-          {
-            "browserSession": []
-          }
-        ]
-      }
-    },
-    "/api/w/{workspace_id}/tickets/{id}/implementation-cancellations": {
-      "post": {
-        "operationId": "ticket_implementation_cancel",
-        "parameters": [
-          {
-            "explode": false,
-            "in": "path",
-            "name": "workspace_id",
-            "required": true,
-            "schema": {
-              "$ref": "#/components/schemas/string"
-            },
-            "style": "simple"
-          },
-          {
-            "explode": false,
-            "in": "path",
-            "name": "id",
-            "required": true,
-            "schema": {
-              "$ref": "#/components/schemas/string"
-            },
-            "style": "simple"
-          }
-        ],
-        "requestBody": {
-          "content": {
-            "application/json": {
-              "schema": {
-                "$ref": "#/components/schemas/CancelTicketImplementationRequest"
               }
             }
           },
@@ -54881,240 +53388,6 @@
             "application/json": {
               "schema": {
                 "$ref": "#/components/schemas/TicketPostEditRequest"
-              }
-            }
-          },
-          "required": true
-        },
-        "responses": {
-          "200": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/TicketDetail"
-                }
-              }
-            },
-            "description": "Successful response"
-          },
-          "400": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/RepositoryApiError"
-                }
-              }
-            },
-            "description": "Error response"
-          },
-          "401": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/RepositoryApiError"
-                }
-              }
-            },
-            "description": "Error response"
-          },
-          "403": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/RepositoryApiError"
-                }
-              }
-            },
-            "description": "Error response"
-          },
-          "404": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/RepositoryApiError"
-                }
-              }
-            },
-            "description": "Error response"
-          },
-          "409": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/RepositoryApiError"
-                }
-              }
-            },
-            "description": "Error response"
-          },
-          "500": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/RepositoryApiError"
-                }
-              }
-            },
-            "description": "Error response"
-          }
-        },
-        "security": [
-          {
-            "bearerAuth": []
-          },
-          {
-            "browserSession": []
-          }
-        ]
-      }
-    },
-    "/api/w/{workspace_id}/tickets/{id}/queue": {
-      "post": {
-        "operationId": "ticket_queue",
-        "parameters": [
-          {
-            "explode": false,
-            "in": "path",
-            "name": "workspace_id",
-            "required": true,
-            "schema": {
-              "$ref": "#/components/schemas/string"
-            },
-            "style": "simple"
-          },
-          {
-            "explode": false,
-            "in": "path",
-            "name": "id",
-            "required": true,
-            "schema": {
-              "$ref": "#/components/schemas/string"
-            },
-            "style": "simple"
-          }
-        ],
-        "requestBody": {
-          "content": {
-            "application/json": {
-              "schema": {
-                "$ref": "#/components/schemas/BrowserQueueTicketRequest"
-              }
-            }
-          },
-          "required": true
-        },
-        "responses": {
-          "200": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/TicketQueueOutcome"
-                }
-              }
-            },
-            "description": "Successful response"
-          },
-          "400": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/RepositoryApiError"
-                }
-              }
-            },
-            "description": "Error response"
-          },
-          "401": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/RepositoryApiError"
-                }
-              }
-            },
-            "description": "Error response"
-          },
-          "403": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/RepositoryApiError"
-                }
-              }
-            },
-            "description": "Error response"
-          },
-          "404": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/RepositoryApiError"
-                }
-              }
-            },
-            "description": "Error response"
-          },
-          "409": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/RepositoryApiError"
-                }
-              }
-            },
-            "description": "Error response"
-          },
-          "500": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/RepositoryApiError"
-                }
-              }
-            },
-            "description": "Error response"
-          }
-        },
-        "security": [
-          {
-            "bearerAuth": []
-          },
-          {
-            "browserSession": []
-          }
-        ]
-      }
-    },
-    "/api/w/{workspace_id}/tickets/{id}/ready": {
-      "post": {
-        "operationId": "ticket_ready",
-        "parameters": [
-          {
-            "explode": false,
-            "in": "path",
-            "name": "workspace_id",
-            "required": true,
-            "schema": {
-              "$ref": "#/components/schemas/string"
-            },
-            "style": "simple"
-          },
-          {
-            "explode": false,
-            "in": "path",
-            "name": "id",
-            "required": true,
-            "schema": {
-              "$ref": "#/components/schemas/string"
-            },
-            "style": "simple"
-          }
-        ],
-        "requestBody": {
-          "content": {
-            "application/json": {
-              "schema": {
-                "$ref": "#/components/schemas/TicketMarkReadyRequest"
               }
             }
           },
@@ -56166,571 +54439,6 @@
             "description": "Error response"
           },
           "409": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/RepositoryApiError"
-                }
-              }
-            },
-            "description": "Error response"
-          },
-          "500": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/RepositoryApiError"
-                }
-              }
-            },
-            "description": "Error response"
-          }
-        },
-        "security": [
-          {
-            "bearerAuth": []
-          },
-          {
-            "browserSession": []
-          }
-        ]
-      }
-    },
-    "/api/w/{workspace_id}/tickets/{id}/workflow/mark-ready": {
-      "post": {
-        "operationId": "ticket_mark_ready_record",
-        "parameters": [
-          {
-            "explode": false,
-            "in": "path",
-            "name": "workspace_id",
-            "required": true,
-            "schema": {
-              "$ref": "#/components/schemas/string"
-            },
-            "style": "simple"
-          },
-          {
-            "explode": false,
-            "in": "path",
-            "name": "id",
-            "required": true,
-            "schema": {
-              "$ref": "#/components/schemas/string"
-            },
-            "style": "simple"
-          }
-        ],
-        "requestBody": {
-          "content": {
-            "application/json": {
-              "schema": {
-                "$ref": "#/components/schemas/TicketMarkReadyRequest"
-              }
-            }
-          },
-          "required": true
-        },
-        "responses": {
-          "200": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/Ticket"
-                }
-              }
-            },
-            "description": "Successful response"
-          },
-          "400": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/RepositoryApiError"
-                }
-              }
-            },
-            "description": "Error response"
-          },
-          "401": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/RepositoryApiError"
-                }
-              }
-            },
-            "description": "Error response"
-          },
-          "403": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/RepositoryApiError"
-                }
-              }
-            },
-            "description": "Error response"
-          },
-          "404": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/RepositoryApiError"
-                }
-              }
-            },
-            "description": "Error response"
-          },
-          "409": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/RepositoryApiError"
-                }
-              }
-            },
-            "description": "Error response"
-          },
-          "500": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/RepositoryApiError"
-                }
-              }
-            },
-            "description": "Error response"
-          }
-        },
-        "security": [
-          {
-            "bearerAuth": []
-          },
-          {
-            "browserSession": []
-          }
-        ]
-      }
-    },
-    "/api/w/{workspace_id}/tickets/{id}/workflow/queue": {
-      "post": {
-        "operationId": "ticket_queue_record",
-        "parameters": [
-          {
-            "explode": false,
-            "in": "path",
-            "name": "workspace_id",
-            "required": true,
-            "schema": {
-              "$ref": "#/components/schemas/string"
-            },
-            "style": "simple"
-          },
-          {
-            "explode": false,
-            "in": "path",
-            "name": "id",
-            "required": true,
-            "schema": {
-              "$ref": "#/components/schemas/string"
-            },
-            "style": "simple"
-          }
-        ],
-        "responses": {
-          "200": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/TicketQueueOutcome"
-                }
-              }
-            },
-            "description": "Successful response"
-          },
-          "400": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/RepositoryApiError"
-                }
-              }
-            },
-            "description": "Error response"
-          },
-          "401": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/RepositoryApiError"
-                }
-              }
-            },
-            "description": "Error response"
-          },
-          "403": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/RepositoryApiError"
-                }
-              }
-            },
-            "description": "Error response"
-          },
-          "404": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/RepositoryApiError"
-                }
-              }
-            },
-            "description": "Error response"
-          },
-          "409": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/RepositoryApiError"
-                }
-              }
-            },
-            "description": "Error response"
-          },
-          "500": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/RepositoryApiError"
-                }
-              }
-            },
-            "description": "Error response"
-          }
-        },
-        "security": [
-          {
-            "bearerAuth": []
-          },
-          {
-            "browserSession": []
-          }
-        ]
-      }
-    },
-    "/api/w/{workspace_id}/tickets/{ticket_id}/assignment-answer": {
-      "post": {
-        "operationId": "ticket_assignment_answer_browser",
-        "parameters": [
-          {
-            "explode": false,
-            "in": "path",
-            "name": "workspace_id",
-            "required": true,
-            "schema": {
-              "$ref": "#/components/schemas/string"
-            },
-            "style": "simple"
-          },
-          {
-            "explode": false,
-            "in": "path",
-            "name": "ticket_id",
-            "required": true,
-            "schema": {
-              "$ref": "#/components/schemas/string"
-            },
-            "style": "simple"
-          }
-        ],
-        "requestBody": {
-          "content": {
-            "application/json": {
-              "schema": {
-                "$ref": "#/components/schemas/TicketAssignmentAnswer"
-              }
-            }
-          },
-          "required": true
-        },
-        "responses": {
-          "200": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/TicketAssignmentAnswerReceipt"
-                }
-              }
-            },
-            "description": "Successful response"
-          },
-          "400": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/RepositoryApiError"
-                }
-              }
-            },
-            "description": "Error response"
-          },
-          "401": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/RepositoryApiError"
-                }
-              }
-            },
-            "description": "Error response"
-          },
-          "403": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/RepositoryApiError"
-                }
-              }
-            },
-            "description": "Error response"
-          },
-          "404": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/RepositoryApiError"
-                }
-              }
-            },
-            "description": "Error response"
-          },
-          "409": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/RepositoryApiError"
-                }
-              }
-            },
-            "description": "Error response"
-          },
-          "422": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/RepositoryApiError"
-                }
-              }
-            },
-            "description": "Error response"
-          },
-          "500": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/RepositoryApiError"
-                }
-              }
-            },
-            "description": "Error response"
-          }
-        },
-        "security": [
-          {
-            "bearerAuth": []
-          },
-          {
-            "browserSession": []
-          }
-        ]
-      }
-    },
-    "/api/w/{workspace_id}/tickets/{ticket_id}/assignment-diagnostics": {
-      "get": {
-        "operationId": "ticket_assignment_diagnostics_browser",
-        "parameters": [
-          {
-            "explode": false,
-            "in": "path",
-            "name": "workspace_id",
-            "required": true,
-            "schema": {
-              "$ref": "#/components/schemas/string"
-            },
-            "style": "simple"
-          },
-          {
-            "explode": false,
-            "in": "path",
-            "name": "ticket_id",
-            "required": true,
-            "schema": {
-              "$ref": "#/components/schemas/string"
-            },
-            "style": "simple"
-          },
-          {
-            "explode": true,
-            "in": "query",
-            "name": "query",
-            "required": true,
-            "schema": {
-              "$ref": "#/components/schemas/TicketAssignmentDiagnosticsQuery"
-            },
-            "style": "form"
-          }
-        ],
-        "responses": {
-          "200": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/TicketAssignmentDiagnosticsPage"
-                }
-              }
-            },
-            "description": "Successful response"
-          },
-          "400": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/RepositoryApiError"
-                }
-              }
-            },
-            "description": "Error response"
-          },
-          "401": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/RepositoryApiError"
-                }
-              }
-            },
-            "description": "Error response"
-          },
-          "403": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/RepositoryApiError"
-                }
-              }
-            },
-            "description": "Error response"
-          },
-          "404": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/RepositoryApiError"
-                }
-              }
-            },
-            "description": "Error response"
-          },
-          "500": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/RepositoryApiError"
-                }
-              }
-            },
-            "description": "Error response"
-          }
-        },
-        "security": [
-          {
-            "bearerAuth": []
-          },
-          {
-            "browserSession": []
-          }
-        ]
-      }
-    },
-    "/api/w/{workspace_id}/tickets/{ticket_id}/assignment-tracking/assignments": {
-      "get": {
-        "operationId": "ticket_assignments_page_browser",
-        "parameters": [
-          {
-            "explode": false,
-            "in": "path",
-            "name": "workspace_id",
-            "required": true,
-            "schema": {
-              "$ref": "#/components/schemas/string"
-            },
-            "style": "simple"
-          },
-          {
-            "explode": false,
-            "in": "path",
-            "name": "ticket_id",
-            "required": true,
-            "schema": {
-              "$ref": "#/components/schemas/string"
-            },
-            "style": "simple"
-          },
-          {
-            "explode": true,
-            "in": "query",
-            "name": "query",
-            "required": true,
-            "schema": {
-              "$ref": "#/components/schemas/TicketAssignmentsQuery"
-            },
-            "style": "form"
-          }
-        ],
-        "responses": {
-          "200": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/TicketAssignmentsPage"
-                }
-              }
-            },
-            "description": "Successful response"
-          },
-          "400": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/RepositoryApiError"
-                }
-              }
-            },
-            "description": "Error response"
-          },
-          "401": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/RepositoryApiError"
-                }
-              }
-            },
-            "description": "Error response"
-          },
-          "403": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/RepositoryApiError"
-                }
-              }
-            },
-            "description": "Error response"
-          },
-          "404": {
             "content": {
               "application/json": {
                 "schema": {
@@ -59907,686 +57615,6 @@
             "description": "Error response"
           }
         }
-      }
-    },
-    "/workspaces/{workspace_id}/tickets/{ticket_id}/assignment-answer": {
-      "post": {
-        "operationId": "ticket_assignment_answer",
-        "parameters": [
-          {
-            "explode": false,
-            "in": "path",
-            "name": "workspace_id",
-            "required": true,
-            "schema": {
-              "$ref": "#/components/schemas/string"
-            },
-            "style": "simple"
-          },
-          {
-            "explode": false,
-            "in": "path",
-            "name": "ticket_id",
-            "required": true,
-            "schema": {
-              "$ref": "#/components/schemas/string"
-            },
-            "style": "simple"
-          }
-        ],
-        "requestBody": {
-          "content": {
-            "application/json": {
-              "schema": {
-                "$ref": "#/components/schemas/TicketAssignmentAnswer"
-              }
-            }
-          },
-          "required": true
-        },
-        "responses": {
-          "200": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/TicketAssignmentAnswerReceipt"
-                }
-              }
-            },
-            "description": "Successful response"
-          },
-          "400": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/RepositoryApiError"
-                }
-              }
-            },
-            "description": "Error response"
-          },
-          "401": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/RepositoryApiError"
-                }
-              }
-            },
-            "description": "Error response"
-          },
-          "403": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/RepositoryApiError"
-                }
-              }
-            },
-            "description": "Error response"
-          },
-          "404": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/RepositoryApiError"
-                }
-              }
-            },
-            "description": "Error response"
-          },
-          "409": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/RepositoryApiError"
-                }
-              }
-            },
-            "description": "Error response"
-          },
-          "422": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/RepositoryApiError"
-                }
-              }
-            },
-            "description": "Error response"
-          },
-          "500": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/RepositoryApiError"
-                }
-              }
-            },
-            "description": "Error response"
-          }
-        },
-        "security": [
-          {
-            "bearerAuth": []
-          },
-          {
-            "browserSession": []
-          }
-        ]
-      }
-    },
-    "/workspaces/{workspace_id}/tickets/{ticket_id}/assignment-diagnostics": {
-      "get": {
-        "operationId": "ticket_assignment_diagnostics",
-        "parameters": [
-          {
-            "explode": false,
-            "in": "path",
-            "name": "workspace_id",
-            "required": true,
-            "schema": {
-              "$ref": "#/components/schemas/string"
-            },
-            "style": "simple"
-          },
-          {
-            "explode": false,
-            "in": "path",
-            "name": "ticket_id",
-            "required": true,
-            "schema": {
-              "$ref": "#/components/schemas/string"
-            },
-            "style": "simple"
-          },
-          {
-            "explode": true,
-            "in": "query",
-            "name": "query",
-            "required": true,
-            "schema": {
-              "$ref": "#/components/schemas/TicketAssignmentDiagnosticsQuery"
-            },
-            "style": "form"
-          }
-        ],
-        "responses": {
-          "200": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/TicketAssignmentDiagnosticsPage"
-                }
-              }
-            },
-            "description": "Successful response"
-          },
-          "400": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/RepositoryApiError"
-                }
-              }
-            },
-            "description": "Error response"
-          },
-          "401": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/RepositoryApiError"
-                }
-              }
-            },
-            "description": "Error response"
-          },
-          "403": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/RepositoryApiError"
-                }
-              }
-            },
-            "description": "Error response"
-          },
-          "404": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/RepositoryApiError"
-                }
-              }
-            },
-            "description": "Error response"
-          },
-          "500": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/RepositoryApiError"
-                }
-              }
-            },
-            "description": "Error response"
-          }
-        },
-        "security": [
-          {
-            "bearerAuth": []
-          },
-          {
-            "browserSession": []
-          }
-        ]
-      }
-    },
-    "/workspaces/{workspace_id}/tickets/{ticket_id}/assignment-tracking": {
-      "get": {
-        "operationId": "ticket_assignment_tracking_get",
-        "parameters": [
-          {
-            "explode": false,
-            "in": "path",
-            "name": "workspace_id",
-            "required": true,
-            "schema": {
-              "$ref": "#/components/schemas/string"
-            },
-            "style": "simple"
-          },
-          {
-            "explode": false,
-            "in": "path",
-            "name": "ticket_id",
-            "required": true,
-            "schema": {
-              "$ref": "#/components/schemas/string"
-            },
-            "style": "simple"
-          },
-          {
-            "explode": true,
-            "in": "query",
-            "name": "query",
-            "required": true,
-            "schema": {
-              "$ref": "#/components/schemas/TicketAssignmentTrackingQuery"
-            },
-            "style": "form"
-          }
-        ],
-        "responses": {
-          "200": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/Array_of_TicketAssignmentTrackingProjection"
-                }
-              }
-            },
-            "description": "Successful response"
-          },
-          "400": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/RepositoryApiError"
-                }
-              }
-            },
-            "description": "Error response"
-          },
-          "401": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/RepositoryApiError"
-                }
-              }
-            },
-            "description": "Error response"
-          },
-          "403": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/RepositoryApiError"
-                }
-              }
-            },
-            "description": "Error response"
-          },
-          "404": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/RepositoryApiError"
-                }
-              }
-            },
-            "description": "Error response"
-          },
-          "500": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/RepositoryApiError"
-                }
-              }
-            },
-            "description": "Error response"
-          }
-        },
-        "security": [
-          {
-            "bearerAuth": []
-          },
-          {
-            "browserSession": []
-          }
-        ]
-      },
-      "post": {
-        "operationId": "ticket_assignment_tracking_update",
-        "parameters": [
-          {
-            "explode": false,
-            "in": "path",
-            "name": "workspace_id",
-            "required": true,
-            "schema": {
-              "$ref": "#/components/schemas/string"
-            },
-            "style": "simple"
-          },
-          {
-            "explode": false,
-            "in": "path",
-            "name": "ticket_id",
-            "required": true,
-            "schema": {
-              "$ref": "#/components/schemas/string"
-            },
-            "style": "simple"
-          }
-        ],
-        "requestBody": {
-          "content": {
-            "application/json": {
-              "schema": {
-                "$ref": "#/components/schemas/TicketAssignmentTrackingUpdate"
-              }
-            }
-          },
-          "required": true
-        },
-        "responses": {
-          "200": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/TicketAssignmentTrackingProjection"
-                }
-              }
-            },
-            "description": "Successful response"
-          },
-          "400": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/RepositoryApiError"
-                }
-              }
-            },
-            "description": "Error response"
-          },
-          "401": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/RepositoryApiError"
-                }
-              }
-            },
-            "description": "Error response"
-          },
-          "403": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/RepositoryApiError"
-                }
-              }
-            },
-            "description": "Error response"
-          },
-          "404": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/RepositoryApiError"
-                }
-              }
-            },
-            "description": "Error response"
-          },
-          "409": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/RepositoryApiError"
-                }
-              }
-            },
-            "description": "Error response"
-          },
-          "422": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/RepositoryApiError"
-                }
-              }
-            },
-            "description": "Error response"
-          },
-          "500": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/RepositoryApiError"
-                }
-              }
-            },
-            "description": "Error response"
-          }
-        },
-        "security": [
-          {
-            "bearerAuth": []
-          },
-          {
-            "browserSession": []
-          }
-        ]
-      }
-    },
-    "/workspaces/{workspace_id}/tickets/{ticket_id}/assignment-tracking/assignments": {
-      "get": {
-        "operationId": "ticket_assignments_page",
-        "parameters": [
-          {
-            "explode": false,
-            "in": "path",
-            "name": "workspace_id",
-            "required": true,
-            "schema": {
-              "$ref": "#/components/schemas/string"
-            },
-            "style": "simple"
-          },
-          {
-            "explode": false,
-            "in": "path",
-            "name": "ticket_id",
-            "required": true,
-            "schema": {
-              "$ref": "#/components/schemas/string"
-            },
-            "style": "simple"
-          },
-          {
-            "explode": true,
-            "in": "query",
-            "name": "query",
-            "required": true,
-            "schema": {
-              "$ref": "#/components/schemas/TicketAssignmentsQuery"
-            },
-            "style": "form"
-          }
-        ],
-        "responses": {
-          "200": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/TicketAssignmentsPage"
-                }
-              }
-            },
-            "description": "Successful response"
-          },
-          "400": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/RepositoryApiError"
-                }
-              }
-            },
-            "description": "Error response"
-          },
-          "401": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/RepositoryApiError"
-                }
-              }
-            },
-            "description": "Error response"
-          },
-          "403": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/RepositoryApiError"
-                }
-              }
-            },
-            "description": "Error response"
-          },
-          "404": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/RepositoryApiError"
-                }
-              }
-            },
-            "description": "Error response"
-          },
-          "500": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/RepositoryApiError"
-                }
-              }
-            },
-            "description": "Error response"
-          }
-        },
-        "security": [
-          {
-            "bearerAuth": []
-          },
-          {
-            "browserSession": []
-          }
-        ]
-      }
-    },
-    "/workspaces/{workspace_id}/tickets/{ticket_id}/assignment-tracking/history": {
-      "get": {
-        "operationId": "ticket_assignment_tracking_history",
-        "parameters": [
-          {
-            "explode": false,
-            "in": "path",
-            "name": "workspace_id",
-            "required": true,
-            "schema": {
-              "$ref": "#/components/schemas/string"
-            },
-            "style": "simple"
-          },
-          {
-            "explode": false,
-            "in": "path",
-            "name": "ticket_id",
-            "required": true,
-            "schema": {
-              "$ref": "#/components/schemas/string"
-            },
-            "style": "simple"
-          },
-          {
-            "explode": true,
-            "in": "query",
-            "name": "query",
-            "required": true,
-            "schema": {
-              "$ref": "#/components/schemas/TicketAssignmentTrackingHistoryQuery"
-            },
-            "style": "form"
-          }
-        ],
-        "responses": {
-          "200": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/TicketAssignmentTrackingHistoryPage"
-                }
-              }
-            },
-            "description": "Successful response"
-          },
-          "400": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/RepositoryApiError"
-                }
-              }
-            },
-            "description": "Error response"
-          },
-          "401": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/RepositoryApiError"
-                }
-              }
-            },
-            "description": "Error response"
-          },
-          "403": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/RepositoryApiError"
-                }
-              }
-            },
-            "description": "Error response"
-          },
-          "404": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/RepositoryApiError"
-                }
-              }
-            },
-            "description": "Error response"
-          },
-          "500": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/RepositoryApiError"
-                }
-              }
-            },
-            "description": "Error response"
-          }
-        },
-        "security": [
-          {
-            "bearerAuth": []
-          },
-          {
-            "browserSession": []
-          }
-        ]
       }
     },
     "/workspaces/{workspace_id}/tickets/{ticket_id}/case": {

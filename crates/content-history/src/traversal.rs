@@ -100,7 +100,7 @@ pub struct RestoredEntry {
 }
 
 /// Restore a complete content snapshot without reading or replaying history/diffs.
-/// On failure no partial result is returned. This does not restore state, assignments,
+/// On failure no partial result is returned. This does not restore state,
 /// authorization, or other business events, nor adopt a historical head.
 pub fn restore<R: ObjectReader + ?Sized>(
     reader: &mut R,

@@ -66,7 +66,6 @@ const WORKSPACE_DELETION_PURGE_TABLES: &[&str] = &[
     "merge_request_source_observations",
     "merge_request_publications",
     "ticket_implementation_results",
-    "ticket_implementation_delegations",
     "merge_request_review_grants",
     "merge_request_reviewer_child_sessions",
     "merge_request_thread_events",
@@ -86,27 +85,11 @@ const WORKSPACE_DELETION_PURGE_TABLES: &[&str] = &[
     "repository_ssh_host_trusts",
     "server_secret_objects",
     "notification_job_targets",
-    "notification_assignment_targets",
     "notification_acknowledgements",
     "notification_requests",
     "notification_failures",
     "notification_decisions",
     "notification_sources",
-    "ticket_assignment_delivery_acknowledgements",
-    "ticket_assignment_delivery_requests",
-    "ticket_assignment_deliveries",
-    "ticket_assignment_content_inputs",
-    "ticket_assignment_delivery_origins",
-    "ticket_assignment_operation_fences",
-    "ticket_assignment_operations",
-    "ticket_assignment_work_releases",
-    "ticket_assignment_ticket_tombstones",
-    "ticket_assignment_worker_tombstones",
-    "ticket_current_worker_assignments",
-    "ticket_worker_assignment_events",
-    "ticket_worker_assignments",
-    "typed_ticket_assignment_tracking_history",
-    "typed_ticket_assignment_tracking_operations",
     "typed_ticket_case_history",
     "typed_ticket_case_metadata",
     "typed_ticket_legacy_workflow_snapshot",
@@ -545,7 +528,7 @@ impl WorkspaceDeletionStore for SqliteWorkspaceStore {
             }
             let workspace_id = operation.response.workspace_id.clone();
 
-            // Service recovery audit, Ticket case/assignment judgments and their
+            // Service recovery audit, Ticket case judgments, Worker reports and their
             // operation receipts are immutable under ordinary domain operations,
             // including Ticket deletion and FK cascades. Only this owner-authorized
             // whole-Workspace purge may discard them.
@@ -564,27 +547,14 @@ impl WorkspaceDeletionStore for SqliteWorkspaceStore {
                 ("plugin_execution_plans", "plugin_plan_replay_retained"),
                 ("notification_source_preparation_failures", "notification_source_preparation_failures_no_delete"),
                 ("notification_job_targets", "notification_job_targets_no_delete"),
-                ("notification_assignment_targets", "notification_assignment_targets_no_delete"),
                 ("merge_request_source_observations", "mr_source_observations_no_delete"),
                 ("merge_request_publications", "merge_request_publication_no_delete"),
                 ("ticket_implementation_results", "implementation_results_no_delete"),
-                ("ticket_implementation_delegations", "implementation_delegations_no_delete"),
                 ("notification_sources", "notification_sources_no_delete"),
                 ("notification_decisions", "notification_decisions_no_delete"),
                 ("notification_requests", "notification_requests_no_delete"),
                 ("notification_acknowledgements", "notification_acknowledgements_no_delete"),
                 ("notification_failures", "notification_failures_no_delete"),
-                ("ticket_worker_assignments", "typed_ticket_assignment_identity_no_delete"),
-                ("ticket_worker_assignment_events", "typed_ticket_assignment_events_no_delete"),
-                ("ticket_assignment_operations", "typed_ticket_assignment_receipt_no_delete"),
-                ("ticket_assignment_deliveries", "ticket_assignment_delivery_payload_no_delete"),
-                ("ticket_assignment_delivery_requests", "ticket_assignment_delivery_request_no_delete"),
-                ("ticket_assignment_delivery_acknowledgements", "ticket_assignment_delivery_ack_no_delete"),
-                ("ticket_assignment_delivery_origins", "ticket_assignment_delivery_origin_no_delete"),
-                ("ticket_assignment_content_inputs", "ticket_assignment_content_input_no_delete"),
-                ("ticket_assignment_operation_fences", "ticket_assignment_operation_fence_no_delete"),
-                ("typed_ticket_assignment_tracking_history", "typed_ticket_assignment_tracking_history_no_delete"),
-                ("typed_ticket_assignment_tracking_operations", "typed_ticket_assignment_tracking_operations_no_delete"),
                 ("ticket_objective_origins", "ticket_objective_origins_no_delete"),
                 ("ticket_objective_link_origins", "ticket_objective_link_origins_no_delete"),
                 ("typed_ticket_related_workers", "typed_ticket_related_workers_no_delete"),
@@ -843,12 +813,6 @@ fn workspace_database_blockers(
     }
 
     for (sql, kind, resource_kind, message) in [
-        (
-            "SELECT COUNT(*) FROM ticket_active_worker_assignments WHERE workspace_id = ?1",
-            WorkspaceDeletionBlockerKind::WorkerRemovalBlocked,
-            "ticket",
-            "End unfinished Ticket work before deleting the Workspace.",
-        ),
         (
             "SELECT COUNT(*)
              FROM worker_create_reservations reservation
@@ -1589,26 +1553,6 @@ mod tests {
                     .create_with_snapshot(ticket::NewTicket::new("Case evidence"))
                     .unwrap()
                     .1;
-                let assignment_id = format!("delegation-{workspace}");
-                store
-                    .set_current_ticket_role_assignment(
-                        &crate::store::TicketRoleAssignmentRecord {
-                            workspace_id: workspace.into(),
-                            ticket_id: initial.meta.id.clone(),
-                            assignment_id: assignment_id.clone(),
-                            role: crate::store::TicketAssignmentRole::Orchestrator,
-                            principal: crate::store::TicketAssignmentPrincipal::Subject {
-                                subject_id: "deletion-fixture-subject".into(),
-                            },
-                            assigned_by: "owner".into(),
-                            assigned_at: "2026-01-01T00:00:00Z".into(),
-                        },
-                        None,
-                        "assigned",
-                        "assign",
-                        false,
-                    )
-                    .unwrap();
                 let initial = backend
                     .edit_item(
                         initial.meta.id.clone().into(),
@@ -1617,37 +1561,6 @@ mod tests {
                             ..Default::default()
                         },
                     )
-                    .unwrap();
-                // Seed domain handling evidence under a transaction. This fixture
-                // exercises owner purge, not singleton authentication or delivery.
-                store
-                    .with_immediate_transaction(|tx| {
-                        ticket::sqlite_update_ticket_assignment_tracking_in_transaction(
-                            tx,
-                            workspace,
-                            &initial.meta.id,
-                            &ticket::TicketAssignmentTrackingUpdate {
-                                assignment_id: assignment_id.clone(),
-                                expected_last_event_id: "assigned".into(),
-                                operation_key: "reported".into(),
-                                tracking: ticket::TicketAssignmentTracking {
-                                    status: ticket::TicketAssignmentTrackingStatus::Done,
-                                    waiting_reason: None,
-                                    progress: None,
-                                    next_action: None,
-                                    result: Some("Returned result".into()),
-                                },
-                            },
-                            &ticket::TicketAssignmentTrackingSourceContext {
-                                actor: "orchestrator".into(),
-                                runtime_id: "fixture-runtime".into(),
-                                worker_id: "fixture-worker".into(),
-                                subject_id: "deletion-fixture-subject".into(),
-                                authentication_binding_id: "fixture-binding".into(),
-                            },
-                        )?;
-                        Ok(())
-                    })
                     .unwrap();
                 backend
                     .update_case(
@@ -1687,6 +1600,18 @@ mod tests {
                                 serde_json::to_string(&snapshot).unwrap()
                             ],
                         )?;
+                        // A result supplies an independent, durable notification source.
+                        let result = server_api::TicketImplementationResultRequest {
+                            operation_key: "result-operation".into(),
+                            kind: server_api::TicketImplementationResultKind::Result,
+                            body: "Retained result".into(),
+                            merge_request: None,
+                        };
+                        conn.execute(
+                            "INSERT INTO ticket_implementation_results(workspace_id,ticket_id,operation_key,result_id,runtime_id,worker_id,request_json,created_at)
+                             VALUES(?1,?2,?3,'result','runtime','child',?4,'2026-01-01T00:00:00Z')",
+                            params![workspace, initial.meta.id, result.operation_key, serde_json::to_string(&result).unwrap()],
+                        )?;
                         conn.execute("INSERT INTO notification_source_preparation_failures(source_sequence,code) SELECT sequence,'source_lookup_failed' FROM notification_sources WHERE workspace_id=?1 LIMIT 1",[workspace])?;
                         conn.execute("INSERT INTO notification_source_offers(source_sequence,last_offered) SELECT sequence,1 FROM notification_sources WHERE workspace_id=?1 LIMIT 1",[workspace])?;
                         let policy = crate::policy_config::AdoptedSubjectPolicy {
@@ -1711,7 +1636,12 @@ mod tests {
             }
             let assert_immutable = |workspace: &str| {
                 store.with_conn(|conn| {
-                    for table in ["typed_ticket_related_workers", "typed_ticket_case_history", "typed_ticket_legacy_workflow_snapshot", "ticket_worker_assignment_events", "typed_ticket_assignment_tracking_history", "typed_ticket_assignment_tracking_operations", "ticket_assignment_operations", "ticket_assignment_content_inputs"] {
+                    for table in [
+                        "typed_ticket_related_workers",
+                        "typed_ticket_case_history",
+                        "typed_ticket_legacy_workflow_snapshot",
+                        "ticket_implementation_results",
+                    ] {
                         assert!(conn.execute(&format!("DELETE FROM {table} WHERE workspace_id=?1"), [workspace]).is_err());
                         assert!(conn.execute(&format!("UPDATE {table} SET ticket_id=ticket_id WHERE workspace_id=?1"), [workspace]).is_err());
                     }
@@ -1763,11 +1693,7 @@ mod tests {
                 "typed_ticket_case_history",
                 "typed_ticket_case_metadata",
                 "typed_ticket_legacy_workflow_snapshot",
-                "ticket_worker_assignments",
-                "ticket_worker_assignment_events",
-                "ticket_assignment_operations",
-                "typed_ticket_assignment_tracking_history",
-                "typed_ticket_assignment_tracking_operations",
+                "ticket_implementation_results",
             ];
             let other_before: Vec<Vec<rusqlite::types::Value>> = store
                 .with_conn(|conn| {
@@ -1820,14 +1746,8 @@ mod tests {
                                 [],
                                 |row| row.get(0),
                             )?;
-                            let expected = if table == "typed_ticket_assignment_tracking_history" {
-                                2
-                            } else {
-                                1
-                            };
-                            assert_eq!(count, expected, "rollback must restore {table}");
+                            assert_eq!(count, 1, "rollback must restore {table}");
                         }
-                        assert_eq!(conn.query_row("SELECT COUNT(*) FROM ticket_assignment_content_inputs WHERE workspace_id='workspace-a'", [], |row| row.get::<_,i64>(0))?, 1, "rollback restores content inputs");
                         conn.execute_batch("DROP TRIGGER reject_workspace_purge;")?;
                         Ok(())
                     })
@@ -1859,9 +1779,14 @@ mod tests {
             assert_immutable("workspace-b");
             store
                 .with_conn(|conn| {
-                    assert_eq!(conn.query_row("SELECT COUNT(*) FROM pragma_foreign_key_check", [], |row| row.get::<_, i64>(0))?, 0);
-                    assert_eq!(conn.query_row("SELECT COUNT(*) FROM ticket_assignment_content_inputs WHERE workspace_id='workspace-a'", [], |row| row.get::<_,i64>(0))?, 0);
-                    assert_eq!(conn.query_row("SELECT COUNT(*) FROM ticket_assignment_content_inputs WHERE workspace_id='workspace-b'", [], |row| row.get::<_,i64>(0))?, 1);
+                    assert_eq!(
+                        conn.query_row(
+                            "SELECT COUNT(*) FROM pragma_foreign_key_check",
+                            [],
+                            |row| row.get::<_, i64>(0)
+                        )?,
+                        0
+                    );
                     for (table, before) in tables.iter().zip(&other_before) {
                         let count: i64 = conn.query_row(
                             &format!(
@@ -1874,7 +1799,11 @@ mod tests {
                         let after: Vec<rusqlite::types::Value> = conn.query_row(
                             &format!("SELECT * FROM {table} WHERE workspace_id='workspace-b'"),
                             [],
-                            |row| (0..row.as_ref().column_count()).map(|column| row.get::<_, rusqlite::types::Value>(column)).collect::<std::result::Result<Vec<_>, _>>(),
+                            |row| {
+                                (0..row.as_ref().column_count())
+                                    .map(|column| row.get::<_, rusqlite::types::Value>(column))
+                                    .collect::<std::result::Result<Vec<_>, _>>()
+                            },
                         )?;
                         assert_eq!(
                             &after, before,

@@ -58,7 +58,10 @@ async fn pre_dispatch_typed_authority_survives_ticket_tool_erasure_without_dispa
             "TicketTagsSet",
             json!({"ticket":"T-1", "expected_tag_ids":[], "tag_ids":[], "operation_key":"tags-1"}),
         ),
-        ("TicketAssignmentTrackingQuery", json!({"ticket":"T-1"})),
+        (
+            "TicketImplementationResultQuery",
+            json!({"ticket":"T-1", "result_id":"result-1"}),
+        ),
         ("NotificationDiagnostics", json!({"ticket":"T-1"})),
     ] {
         for (response, expected) in [

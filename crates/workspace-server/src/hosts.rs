@@ -1,7 +1,7 @@
 //! Adapter delegating Workspace operations to embedded/remote Runtimes.
 //!
 //! RuntimeRegistry selects execution owners by Runtime/Worker identity and converts typed
-//! requests and results. The Server owns Workspace assignments, Workdir links, and retention;
+//! requests and results. The Server owns Workdir links, and retention;
 //! Runtime owns execution endpoints and lifecycle settlement. Display names, socket/session
 //! paths, and catalog state do not grant operation authority.
 //!
@@ -876,16 +876,6 @@ pub struct WorkerSpawnWorkingDirectoryRequest {
     pub selector: Option<String>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
-#[serde(deny_unknown_fields)]
-pub struct WorkerTicketAssignmentRequest {
-    /// Observed delegation required for Orchestrator Ticket starts; manual starts omit it.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub orchestrator_assignment_id: Option<String>,
-    pub ticket_id: String,
-    pub operation_id: String,
-}
-
 pub(crate) fn worker_spawn_create_fingerprint(
     request: &WorkerSpawnRequest,
 ) -> Result<String, String> {
@@ -1113,13 +1103,12 @@ pub struct WorkerStopResult {
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
 pub struct WorkerLifecycleRequest {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub stop_intent: Option<runtime_api::WorkerStopIntent>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reason: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub ticket_assignment: Option<WorkerTicketAssignmentRequest>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -10533,7 +10522,6 @@ mod tests {
                             WorkerLifecycleRequest {
                                 reason: None,
                                 stop_intent: None,
-                                ticket_assignment: None,
                             },
                         )
                         .command
@@ -10635,7 +10623,6 @@ mod tests {
                             WorkerLifecycleRequest {
                                 reason: None,
                                 stop_intent: None,
-                                ticket_assignment: None,
                             },
                         )
                         .command

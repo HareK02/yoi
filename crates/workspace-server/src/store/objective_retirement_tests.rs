@@ -27,6 +27,15 @@ mod objective_retirement_contract {
         .unwrap()
     }
 
+    fn without_assignee(rows: &[Vec<Value>]) -> Vec<Vec<Value>> {
+        rows.iter()
+            .cloned()
+            .map(|mut row| {
+                assert_eq!(row.remove(10), Value::Text("unchanged-assignee".into()));
+                row
+            })
+            .collect()
+    }
     fn snapshot(conn: &Connection) -> BTreeMap<String, Vec<Vec<Value>>> {
         let names = conn.prepare("SELECT name FROM sqlite_schema WHERE type='table' AND name NOT LIKE 'sqlite_%' ORDER BY name")
             .unwrap().query_map([],|r|r.get::<_,String>(0)).unwrap().collect::<rusqlite::Result<Vec<_>>>().unwrap();
@@ -226,7 +235,7 @@ mod objective_retirement_contract {
                 assert_eq!(mapped(conn, "w", "single"), c);
                 // Preserve every old Ticket row/event (including the slugs),
                 // and Objective title/body/state/timestamps in both Workspaces.
-                assert_eq!(rows(conn,"SELECT * FROM typed_tickets WHERE ticket_id IN ('single','multiple','has-parent','old-parent','T-1','cleared-parent') ORDER BY workspace_id,ticket_id"), before["typed_tickets"]);
+                assert_eq!(rows(conn,"SELECT * FROM typed_tickets WHERE ticket_id IN ('single','multiple','has-parent','old-parent','T-1','cleared-parent') ORDER BY workspace_id,ticket_id"), without_assignee(&before["typed_tickets"]));
                 assert_eq!(rows(conn,"SELECT * FROM typed_ticket_events WHERE ticket_id IN ('single','multiple','has-parent','old-parent','T-1','cleared-parent') ORDER BY workspace_id,ticket_id,event_index"), before["typed_ticket_events"]);
                 assert_eq!(rows(conn,"SELECT o.workspace_id,o.objective_id,t.title,o.state,e.body,t.created_at,t.updated_at FROM ticket_objective_origins o JOIN typed_tickets t USING(workspace_id,ticket_id) JOIN typed_ticket_events e USING(workspace_id,ticket_id) WHERE e.event_index=-1 ORDER BY o.workspace_id,o.objective_id"), before["objectives"]);
                 assert_eq!(rows(conn,"SELECT o.objective_id,o.resource_key,t.workflow_state FROM ticket_objective_origins o JOIN typed_tickets t USING(workspace_id,ticket_id) WHERE o.workspace_id='w' AND o.objective_id IN ('alpha','single') ORDER BY o.objective_id"), vec![
@@ -421,7 +430,10 @@ mod objective_retirement_contract {
         let plan = SqliteWorkspaceStore::migration_plan(&path).unwrap();
         assert_eq!(snapshot(&conn), before, "preflight wrote the source");
         assert_eq!(
-            plan.migrations,
+            plan.migrations
+                .into_iter()
+                .filter(|step| step.version <= 151)
+                .collect::<Vec<_>>(),
             vec![
                 WorkspaceSchemaMigrationStep {
                     version: 147,
@@ -462,12 +474,12 @@ mod objective_retirement_contract {
             assert_eq!(rows(conn,"SELECT * FROM workspace_resource_keys WHERE resource_kind='objective' AND resource_id='active' ORDER BY workspace_id"),before["workspace_resource_keys"].iter().filter(|row| row[1] == Value::Text("objective".into())).cloned().collect::<Vec<_>>());
             assert_eq!(rows(conn,"SELECT * FROM workspace_resource_keys WHERE resource_kind='ticket' AND allocated_at='original-ticket-allocation' ORDER BY workspace_id,resource_id"),before["workspace_resource_keys"].iter().filter(|row| row[1] == Value::Text("ticket".into())).cloned().collect::<Vec<_>>());
             for table in ["objectives","objective_events","objective_resources","objective_ticket_links"] { assert!(!table_exists(conn,table)?); }
-            for table in ["ticket_worker_assignments","typed_ticket_artifacts","audit_events","typed_ticket_targets","merge_requests","merge_request_ticket_relations"] {
+            for table in ["typed_ticket_artifacts","audit_events","typed_ticket_targets","merge_requests","merge_request_ticket_relations"] {
                 assert_eq!(snapshot(conn)[table],before[table],"changed {table}");
             }
             assert_eq!(rows(conn,"SELECT * FROM typed_tickets WHERE ticket_id IN ('single','multiple','has-parent','old-parent','T-1','cleared-parent') ORDER BY workspace_id,ticket_id"), {
                 // Snapshot orders all columns, whose first two are workspace/id.
-                before["typed_tickets"].clone()
+                without_assignee(&before["typed_tickets"])
             });
             assert_eq!(rows(conn,"SELECT * FROM typed_ticket_events WHERE ticket_id IN ('single','multiple','has-parent','old-parent','T-1','cleared-parent') ORDER BY workspace_id,ticket_id,event_index"),before["typed_ticket_events"]);
             assert_eq!(rows(conn,"SELECT * FROM typed_ticket_case_history WHERE ticket_id='has-parent' ORDER BY workspace_id"),before["typed_ticket_case_history"]);
@@ -477,8 +489,8 @@ mod objective_retirement_contract {
             assert_ne!(active,mapped(conn,"other","active"));
             let body: String = conn.query_row("SELECT body FROM typed_ticket_events WHERE workspace_id='w' AND ticket_id=?1 AND event_index=-1",[&active],|r|r.get(0))?;
             assert_eq!(body.as_bytes(),long.as_bytes());
-            let saved:(String,String,String,Option<String>,Option<String>) = conn.query_row("SELECT title,created_at,updated_at,created_by,assignee FROM typed_tickets WHERE workspace_id='w' AND ticket_id=?1",[&active],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?,r.get(4)?)))?;
-            assert_eq!(saved,("Title 日本語 active".into(),"objective-created".into(),"objective-updated".into(),None,None));
+            let saved:(String,String,String,Option<String>) = conn.query_row("SELECT title,created_at,updated_at,created_by FROM typed_tickets WHERE workspace_id='w' AND ticket_id=?1",[&active],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?)))?;
+            assert_eq!(saved,("Title 日本語 active".into(),"objective-created".into(),"objective-updated".into(),None));
             assert_eq!(rows(conn,"SELECT resource_key,state,created_at,updated_at FROM ticket_objective_origins WHERE workspace_id='w' AND objective_id='active'"),vec![vec![Value::Text("O-42".into()),Value::Text("active".into()),Value::Text("objective-created".into()),Value::Text("objective-updated".into())]]);
             for state in ["active","paused","unknown","done","archived","unrecognized-state",""] {
                 let id = mapped(conn,"w",state);
@@ -693,7 +705,10 @@ mod objective_retirement_contract {
         );
         let plan = SqliteWorkspaceStore::migration_plan(&path).unwrap();
         assert_eq!(
-            plan.migrations,
+            plan.migrations
+                .into_iter()
+                .filter(|step| step.version <= 151)
+                .collect::<Vec<_>>(),
             vec![
                 WorkspaceSchemaMigrationStep {
                     version: 147,

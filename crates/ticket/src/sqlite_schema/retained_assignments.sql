@@ -1,4 +1,4 @@
--- Current Ticket-owned assignment identities, tracking, audit, and receipts.
+-- Frozen preimage through Ticket component 19. Never install on current stores.
 CREATE TABLE IF NOT EXISTS ticket_assignment_operations (
             workspace_id TEXT NOT NULL,
             operation_id TEXT NOT NULL,

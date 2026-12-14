@@ -638,9 +638,6 @@ impl_openapi_schema!(
     SkillActivationResponse,
     BrowserAppendTicketEventRequest,
     BrowserEditTicketRequest,
-    BrowserQueueTicketRequest,
-    CancelTicketImplementationRequest,
-    ClearTicketRoleAssignmentQuery,
     CreateTicketRecordRequest,
     CreateTicketRelationRequest,
     DefaultIntakeReadyBodyRequest,
@@ -668,7 +665,6 @@ impl_openapi_schema!(
     ReviewRequestReceipt,
     ReviewRevokedEvent,
     RevokeMergeRequestReviewRequest,
-    SetTicketRoleAssignmentRequest,
     SubmitMergeRequestReviewRequest,
     TextResponse,
     TicketDependencyCheckResponse,
@@ -678,12 +674,6 @@ impl_openapi_schema!(
     TicketEventDetail,
     TicketPostEditRequest,
     TicketCaseUpdateRequest,
-    TicketAssignmentTrackingUpdateRequest,
-    TicketAssignmentTrackingRecord,
-    TicketAssignmentTrackingList,
-    TicketAssignmentTrackingQuery,
-    TicketAssignmentTrackingHistoryQuery,
-    TicketAssignmentTrackingHistoryPage,
     TicketSummary,
     TicketDoctorResponse,
     TicketIntakeSummaryRequest,
@@ -696,22 +686,14 @@ impl_openapi_schema!(
     TicketMentionsQuery,
     TicketMentionEntry,
     TicketMentionsResponse,
-    TicketMarkReadyRequest,
-    TicketAssignmentsQuery,
-    TicketAssignmentsPage,
-    TicketAssignmentAnswerRequest,
-    TicketAssignmentAnswerResponse,
     NotificationDiagnosticsQuery,
     NotificationDiagnosticsPage,
     TicketImplementationResultRequest,
     TicketImplementationResultReceipt,
-    TicketAssignmentDiagnosticsQuery,
-    TicketAssignmentDiagnosticsPage,
     TicketQueryRequest,
     TicketQueryResponse,
     TicketBrowseQueryRequest,
     TicketBrowseQueryResponse,
-    TicketQueueResponse,
     TicketRecord,
     TicketRecordRef,
     TicketRecordSummaryList,
@@ -720,13 +702,13 @@ impl_openapi_schema!(
     TicketRelationRecordView,
     TicketRelationRemoveRequest,
     TicketRelationSearchRequest,
-    TicketRoleAssignmentMutationResponse,
-    TicketRoleAssignmentsResponse,
     TicketShowRequest,
     TicketSummarySearchQuery,
     TicketThreadEventRequest,
     TicketConversationCommentRequest,
     TicketConversationCommentResponse,
+    WorkspaceIdentityQuery,
+    WorkspaceIdentityPage,
     TicketConversationDirectoryQuery,
     TicketConversationDirectory,
     WorkspaceTicketTagListRequest,
@@ -757,7 +739,6 @@ impl_openapi_schema!(
     RuntimeWorkerLifecycleResult,
     RuntimeWorkerCompletionsRequest,
     RuntimeWorkerCompletionsResult,
-    RestoreTicketAssignmentQuery,
     RuntimeCleanupPlanResponse,
     ExecuteRuntimeCleanupRequest,
     RuntimeCleanupExecutionResponse,
@@ -2949,7 +2930,6 @@ pub trait ServerApi {
         #[path] workspace_id: String,
         #[path] runtime_id: String,
         #[path] worker_id: String,
-        #[query] query: RestoreTicketAssignmentQuery,
         #[body] request: WorkerRestoreRequest,
     ) -> Result<WorkerRestoreResponse, RepositoryApiError>;
 
@@ -4179,6 +4159,13 @@ pub trait ServerApi {
         #[path] id: String,
         #[body] request: TicketConversationCommentRequest,
     ) -> Result<TicketConversationCommentResponse, RepositoryApiError>;
+    #[post("/api/w/{workspace_id}/identities/search", status = 200, error_status = 400, additional_error_statuses = [401, 403, 404, 500], bearer_auth = true)]
+    async fn workspace_identity_search(
+        &self,
+        #[extension] context: ServerRequestContext,
+        #[path] workspace_id: String,
+        #[body] request: WorkspaceIdentityQuery,
+    ) -> Result<WorkspaceIdentityPage, RepositoryApiError>;
     #[get("/api/w/{workspace_id}/tickets/{id}/conversation-candidates", status = 200, error_status = 400, additional_error_statuses = [401, 403, 404, 500], bearer_auth = true, browser_auth = true)]
     async fn ticket_conversation_candidates(
         &self,
@@ -4210,21 +4197,6 @@ pub trait ServerApi {
         #[path] id: String,
         #[body] request: TicketIntakeSummaryRequest,
     ) -> Result<(), RepositoryApiError>;
-    #[post("/api/w/{workspace_id}/tickets/{id}/workflow/mark-ready", status = 200, error_status = 400, additional_error_statuses = [401, 403, 404, 409, 500], bearer_auth = true, browser_auth = true)]
-    async fn ticket_mark_ready_record(
-        &self,
-        #[extension] context: ServerRequestContext,
-        #[path] workspace_id: String,
-        #[path] id: String,
-        #[body] request: TicketMarkReadyRequest,
-    ) -> Result<TicketRecord, RepositoryApiError>;
-    #[post("/api/w/{workspace_id}/tickets/{id}/workflow/queue", status = 200, error_status = 400, additional_error_statuses = [401, 403, 404, 409, 500], bearer_auth = true, browser_auth = true)]
-    async fn ticket_queue_record(
-        &self,
-        #[extension] context: ServerRequestContext,
-        #[path] workspace_id: String,
-        #[path] id: String,
-    ) -> Result<TicketQueueResponse, RepositoryApiError>;
 
     #[get("/api/w/{workspace_id}/merge-requests", status = 200, error_status = 400, additional_error_statuses = [401, 403, 404, 500], bearer_auth = true, browser_auth = true)]
     async fn merge_request_list(
@@ -4326,24 +4298,6 @@ pub trait ServerApi {
         #[path] ticket_id: String,
         #[body] request: TicketCaseUpdateRequest,
     ) -> Result<TicketSummary, RepositoryApiError>;
-    #[get("/workspaces/{workspace_id}/tickets/{ticket_id}/assignment-tracking/assignments", status = 200, error_status = 400, additional_error_statuses = [401, 403, 404, 500], bearer_auth = true, browser_auth = true)]
-    async fn ticket_assignments_page(
-        &self,
-        #[extension] context: ServerRequestContext,
-        #[path] workspace_id: String,
-        #[path] ticket_id: String,
-        #[query] query: TicketAssignmentsQuery,
-    ) -> Result<TicketAssignmentsPage, RepositoryApiError>;
-
-    #[get("/api/w/{workspace_id}/tickets/{ticket_id}/assignment-tracking/assignments", status = 200, error_status = 400, additional_error_statuses = [401, 403, 404, 500], bearer_auth = true, browser_auth = true)]
-    async fn ticket_assignments_page_browser(
-        &self,
-        #[extension] context: ServerRequestContext,
-        #[path] workspace_id: String,
-        #[path] ticket_id: String,
-        #[query] query: TicketAssignmentsQuery,
-    ) -> Result<TicketAssignmentsPage, RepositoryApiError>;
-
     #[get("/api/w/{workspace_id}/notification-diagnostics", status = 200, error_status = 400, additional_error_statuses = [401, 403, 404, 500], bearer_auth = true, browser_auth = true)]
     async fn notification_diagnostics(
         &self,
@@ -4351,42 +4305,6 @@ pub trait ServerApi {
         #[path] workspace_id: String,
         #[query] query: NotificationDiagnosticsQuery,
     ) -> Result<NotificationDiagnosticsPage, RepositoryApiError>;
-
-    #[get("/workspaces/{workspace_id}/tickets/{ticket_id}/assignment-diagnostics", status = 200, error_status = 400, additional_error_statuses = [401, 403, 404, 500], bearer_auth = true, browser_auth = true)]
-    async fn ticket_assignment_diagnostics(
-        &self,
-        #[extension] context: ServerRequestContext,
-        #[path] workspace_id: String,
-        #[path] ticket_id: String,
-        #[query] query: TicketAssignmentDiagnosticsQuery,
-    ) -> Result<TicketAssignmentDiagnosticsPage, RepositoryApiError>;
-
-    #[get("/api/w/{workspace_id}/tickets/{ticket_id}/assignment-diagnostics", status = 200, error_status = 400, additional_error_statuses = [401, 403, 404, 500], bearer_auth = true, browser_auth = true)]
-    async fn ticket_assignment_diagnostics_browser(
-        &self,
-        #[extension] context: ServerRequestContext,
-        #[path] workspace_id: String,
-        #[path] ticket_id: String,
-        #[query] query: TicketAssignmentDiagnosticsQuery,
-    ) -> Result<TicketAssignmentDiagnosticsPage, RepositoryApiError>;
-
-    #[post("/workspaces/{workspace_id}/tickets/{ticket_id}/assignment-answer", status = 200, error_status = 400, additional_error_statuses = [401, 403, 404, 409, 422, 500], bearer_auth = true, browser_auth = true)]
-    async fn ticket_assignment_answer(
-        &self,
-        #[extension] context: ServerRequestContext,
-        #[path] workspace_id: String,
-        #[path] ticket_id: String,
-        #[body] request: TicketAssignmentAnswerRequest,
-    ) -> Result<TicketAssignmentAnswerResponse, RepositoryApiError>;
-
-    #[post("/api/w/{workspace_id}/tickets/{ticket_id}/assignment-answer", status = 200, error_status = 400, additional_error_statuses = [401, 403, 404, 409, 422, 500], bearer_auth = true, browser_auth = true)]
-    async fn ticket_assignment_answer_browser(
-        &self,
-        #[extension] context: ServerRequestContext,
-        #[path] workspace_id: String,
-        #[path] ticket_id: String,
-        #[body] request: TicketAssignmentAnswerRequest,
-    ) -> Result<TicketAssignmentAnswerResponse, RepositoryApiError>;
 
     #[post("/workspaces/{workspace_id}/tickets/{ticket_id}/implementation-results", status = 200, error_status = 400, additional_error_statuses = [401, 403, 404, 409, 422, 500], bearer_auth = true, browser_auth = true)]
     async fn ticket_implementation_result(
@@ -4415,30 +4333,6 @@ pub trait ServerApi {
         #[path] result_id: String,
     ) -> Result<TicketImplementationResultReceipt, RepositoryApiError>;
 
-    #[get("/workspaces/{workspace_id}/tickets/{ticket_id}/assignment-tracking", status = 200, error_status = 400, additional_error_statuses = [401, 403, 404, 500], bearer_auth = true, browser_auth = true)]
-    async fn ticket_assignment_tracking_get(
-        &self,
-        #[extension] context: ServerRequestContext,
-        #[path] workspace_id: String,
-        #[path] ticket_id: String,
-        #[query] query: TicketAssignmentTrackingQuery,
-    ) -> Result<TicketAssignmentTrackingList, RepositoryApiError>;
-    #[post("/workspaces/{workspace_id}/tickets/{ticket_id}/assignment-tracking", status = 200, error_status = 400, additional_error_statuses = [401, 403, 404, 409, 422, 500], bearer_auth = true, browser_auth = true)]
-    async fn ticket_assignment_tracking_update(
-        &self,
-        #[extension] context: ServerRequestContext,
-        #[path] workspace_id: String,
-        #[path] ticket_id: String,
-        #[body] request: TicketAssignmentTrackingUpdateRequest,
-    ) -> Result<TicketAssignmentTrackingRecord, RepositoryApiError>;
-    #[get("/workspaces/{workspace_id}/tickets/{ticket_id}/assignment-tracking/history", status = 200, error_status = 400, additional_error_statuses = [401, 403, 404, 500], bearer_auth = true, browser_auth = true)]
-    async fn ticket_assignment_tracking_history(
-        &self,
-        #[extension] context: ServerRequestContext,
-        #[path] workspace_id: String,
-        #[path] ticket_id: String,
-        #[query] query: TicketAssignmentTrackingHistoryQuery,
-    ) -> Result<TicketAssignmentTrackingHistoryPage, RepositoryApiError>;
     #[get("/api/w/{workspace_id}/tickets/{id}/relation-view", status = 200, error_status = 400, additional_error_statuses = [401, 403, 404, 500], bearer_auth = true, browser_auth = true)]
     async fn ticket_relation_view(
         &self,
@@ -4532,51 +4426,6 @@ pub trait ServerApi {
         #[body] request: TicketRelatedWorkerAddRequest,
     ) -> Result<TicketRelatedWorkerResponse, RepositoryApiError>;
 
-    #[get("/api/w/{workspace_id}/tickets/{id}/assignments", status = 200, error_status = 400, additional_error_statuses = [401, 403, 404, 500], bearer_auth = true, browser_auth = true)]
-    async fn ticket_assignment_list(
-        &self,
-        #[path] workspace_id: String,
-        #[path] id: String,
-    ) -> Result<TicketRoleAssignmentsResponse, RepositoryApiError>;
-
-    #[put("/api/w/{workspace_id}/tickets/{id}/assignments/{role}", status = 200, error_status = 400, additional_error_statuses = [401, 403, 404, 409, 500], bearer_auth = true, browser_auth = true)]
-    async fn ticket_assignment_set(
-        &self,
-        #[extension] context: ServerRequestContext,
-        #[path] workspace_id: String,
-        #[path] id: String,
-        #[path] role: String,
-        #[body] request: SetTicketRoleAssignmentRequest,
-    ) -> Result<TicketRoleAssignmentMutationResponse, RepositoryApiError>;
-
-    #[delete("/api/w/{workspace_id}/tickets/{id}/assignments/{role}", status = 200, error_status = 400, additional_error_statuses = [401, 403, 404, 409, 500], bearer_auth = true, browser_auth = true)]
-    async fn ticket_assignment_clear(
-        &self,
-        #[extension] context: ServerRequestContext,
-        #[path] workspace_id: String,
-        #[path] id: String,
-        #[path] role: String,
-        #[query] query: ClearTicketRoleAssignmentQuery,
-    ) -> Result<TicketRoleAssignmentMutationResponse, RepositoryApiError>;
-
-    #[post("/api/w/{workspace_id}/tickets/{id}/implementation-cancellations", status = 200, error_status = 400, additional_error_statuses = [401, 403, 404, 409, 500], bearer_auth = true, browser_auth = true)]
-    async fn ticket_implementation_cancel(
-        &self,
-        #[extension] context: ServerRequestContext,
-        #[path] workspace_id: String,
-        #[path] id: String,
-        #[body] request: CancelTicketImplementationRequest,
-    ) -> Result<TicketDetail, RepositoryApiError>;
-
-    #[post("/api/w/{workspace_id}/tickets/{id}/ready", status = 200, error_status = 400, additional_error_statuses = [401, 403, 404, 409, 500], bearer_auth = true, browser_auth = true)]
-    async fn ticket_ready(
-        &self,
-        #[extension] context: ServerRequestContext,
-        #[path] workspace_id: String,
-        #[path] id: String,
-        #[body] request: TicketMarkReadyRequest,
-    ) -> Result<TicketDetail, RepositoryApiError>;
-
     #[post("/api/w/{workspace_id}/tickets/{id}/events", status = 200, error_status = 400, additional_error_statuses = [401, 403, 404, 409, 500], bearer_auth = true, browser_auth = true)]
     async fn ticket_event_append(
         &self,
@@ -4585,15 +4434,6 @@ pub trait ServerApi {
         #[path] id: String,
         #[body] request: BrowserAppendTicketEventRequest,
     ) -> Result<TicketDetail, RepositoryApiError>;
-
-    #[post("/api/w/{workspace_id}/tickets/{id}/queue", status = 200, error_status = 400, additional_error_statuses = [401, 403, 404, 409, 500], bearer_auth = true, browser_auth = true)]
-    async fn ticket_queue(
-        &self,
-        #[extension] context: ServerRequestContext,
-        #[path] workspace_id: String,
-        #[path] id: String,
-        #[body] request: BrowserQueueTicketRequest,
-    ) -> Result<TicketQueueResponse, RepositoryApiError>;
 
     #[websocket(
         "/api/w/{workspace_id}/protocol/ws",
@@ -8807,19 +8647,7 @@ pub struct TicketListResponse {
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, JsonSchema)]
 #[cfg_attr(feature = "typescript", derive(ts_rs::TS))]
 #[serde(deny_unknown_fields)]
-pub struct TicketSentInputDetail {
-    pub assignment_id: String,
-    pub body: String,
-    pub body_truncated: bool,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, JsonSchema)]
-#[cfg_attr(feature = "typescript", derive(ts_rs::TS))]
-#[serde(deny_unknown_fields)]
 pub struct TicketEventDetail {
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[cfg_attr(feature = "typescript", ts(optional = nullable))]
-    pub sent_input: Option<TicketSentInputDetail>,
     pub is_initial: bool,
     pub edited_at: Option<String>,
     pub edited_by: Option<String>,
@@ -8928,81 +8756,9 @@ pub struct TicketEvidenceEvent {
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, JsonSchema)]
 #[cfg_attr(feature = "typescript", derive(ts_rs::TS))]
 #[serde(deny_unknown_fields)]
-pub struct TicketAssignmentSummary {
-    pub assignment_id: String,
-    pub runtime_id: String,
-    pub worker_id: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[cfg_attr(feature = "typescript", ts(optional = nullable))]
-    pub worker_resource_key: Option<String>,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, JsonSchema)]
-#[cfg_attr(feature = "typescript", derive(ts_rs::TS))]
-#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
-#[cfg_attr(feature = "typescript", ts(tag = "kind", rename_all = "snake_case"))]
-pub enum TicketAssignmentPrincipal {
-    Subject {
-        subject_id: String,
-    },
-    User {
-        account_id: String,
-    },
-    Worker {
-        runtime_id: String,
-        worker_id: String,
-    },
-    WorkspaceAgent {
-        agent_key: String,
-    },
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, JsonSchema)]
-#[cfg_attr(feature = "typescript", derive(ts_rs::TS))]
-#[serde(rename_all = "snake_case")]
-pub enum TicketAssignmentRole {
-    Orchestrator,
-    Worker,
-    Owner,
-    Contributor,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, JsonSchema)]
-#[cfg_attr(feature = "typescript", derive(ts_rs::TS))]
-#[serde(deny_unknown_fields)]
-pub struct TicketRoleAssignmentRecord {
-    pub workspace_id: String,
-    pub ticket_id: String,
-    pub assignment_id: String,
-    pub role: TicketAssignmentRole,
-    pub principal: TicketAssignmentPrincipal,
-    pub assigned_by: String,
-    pub assigned_at: String,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, JsonSchema)]
-#[cfg_attr(feature = "typescript", derive(ts_rs::TS))]
-#[serde(deny_unknown_fields)]
-pub struct TicketRoleAssignmentSummary {
-    pub assignment_id: String,
-    pub role: String,
-    pub principal: TicketAssignmentPrincipal,
-    pub assigned_by: String,
-    pub assigned_at: String,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, JsonSchema)]
-#[cfg_attr(feature = "typescript", derive(ts_rs::TS))]
-#[serde(deny_unknown_fields)]
 pub struct TicketActionEligibility {
     /// Request-bound browser owner eligibility; never a grant for a later mutation.
     pub can_set_parent: bool,
-    pub can_assign_orchestrator: bool,
-    pub can_unassign_orchestrator: bool,
-    pub can_queue: bool,
-    pub can_start_manual_worker: bool,
-    pub queue_tickets: Vec<String>,
-    pub blockers: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, JsonSchema)]
@@ -9122,18 +8878,6 @@ pub struct TicketQueryRequest {
     /// Exact reason of the current closed-case judgment; reopened/history-only reasons do not match.
     #[cfg_attr(feature = "typescript", ts(type = "TicketClosureReason | null"))]
     pub closure_reason: Option<ticket::TicketClosureReason>,
-    /// Exact current assigned principal; retained relationships do not match.
-    #[cfg_attr(
-        feature = "typescript",
-        ts(type = "TicketAssignmentPrincipalSnapshot | null")
-    )]
-    pub assigned_principal: Option<ticket::TicketAssignmentPrincipalSnapshot>,
-    /// Explicit self-reported handling only; never inferred from Worker state.
-    #[cfg_attr(
-        feature = "typescript",
-        ts(type = "TicketAssignmentTrackingStatus | null")
-    )]
-    pub handling_status: Option<ticket::TicketAssignmentTrackingStatus>,
     pub query: Option<String>,
     #[serde(default)]
     #[cfg_attr(feature = "typescript", ts(type = "Array<BrowserTicketState>"))]
@@ -9195,11 +8939,6 @@ pub struct TicketQueryItem {
     #[cfg_attr(feature = "typescript", ts(type = "number"))]
     #[schemars(range(min = 0, max = 9_007_199_254_740_991_usize))]
     pub unresolved_review_count: usize,
-    #[cfg_attr(
-        feature = "typescript",
-        ts(type = "Array<TicketAssignmentTrackingProjection>")
-    )]
-    pub assignment_tracking: Vec<ticket::TicketAssignmentTrackingProjection>,
     pub evidence: TicketEvidenceSummary,
     pub merge_requests: Vec<TicketMergeRequestSummary>,
     pub merge_request: Option<TicketMergeRequestSummary>,
@@ -9296,15 +9035,8 @@ pub struct TicketDetail {
     pub artifacts: Vec<String>,
     pub relations: TicketDetailRelationView,
     pub implementation_reports: Vec<TicketEvidenceEvent>,
-    pub assignments: Vec<TicketRoleAssignmentSummary>,
-    #[cfg_attr(
-        feature = "typescript",
-        ts(type = "Array<TicketAssignmentTrackingProjection>")
-    )]
-    pub assignment_tracking: Vec<ticket::TicketAssignmentTrackingProjection>,
     #[cfg_attr(feature = "typescript", ts(type = "TicketRelatedWorkersResponse"))]
     pub related_workers: TicketRelatedWorkersResponse,
-    pub assignment_diagnostics: Vec<String>,
     pub action_eligibility: TicketActionEligibility,
     pub merge_requests: Vec<TicketMergeRequestSummary>,
     pub merge_request: Option<TicketMergeRequestSummary>,
@@ -9380,58 +9112,6 @@ pub struct TicketCaseUpdateRequest {
     #[serde(default)]
     pub references: Vec<ticket::TicketReference>,
 }
-transparent_ticket_dto!(
-    TicketAssignmentTrackingUpdateRequest,
-    ticket::TicketAssignmentTrackingUpdate
-);
-transparent_ticket_dto!(
-    TicketAssignmentTrackingRecord,
-    ticket::TicketAssignmentTrackingProjection
-);
-transparent_ticket_dto!(
-    TicketAssignmentTrackingList,
-    Vec<ticket::TicketAssignmentTrackingProjection>
-);
-
-#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq, JsonSchema)]
-#[serde(deny_unknown_fields)]
-pub struct TicketAssignmentTrackingQuery {
-    /// Omit for the current delegation; provide to inspect a retained assignment.
-    pub assignment_id: Option<String>,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, JsonSchema)]
-#[serde(deny_unknown_fields)]
-pub struct TicketAssignmentTrackingHistoryQuery {
-    pub assignment_id: String,
-    pub after_event_id: Option<String>,
-    #[schemars(range(min = 1, max = 100))]
-    pub limit: Option<usize>,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, JsonSchema)]
-#[serde(deny_unknown_fields)]
-pub struct TicketAssignmentTrackingHistoryPage {
-    pub items: Vec<ticket::TicketAssignmentTrackingHistoryEntry>,
-    pub next_event_id: Option<String>,
-}
-
-#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq, JsonSchema)]
-#[serde(deny_unknown_fields)]
-pub struct TicketAssignmentsQuery {
-    pub after_assignment_id: Option<String>,
-    #[schemars(range(min = 1, max = 100))]
-    pub limit: Option<usize>,
-}
-transparent_ticket_dto!(TicketAssignmentsPage, ticket::TicketAssignmentsPage);
-transparent_ticket_dto!(
-    TicketAssignmentAnswerRequest,
-    ticket::TicketAssignmentAnswer
-);
-transparent_ticket_dto!(
-    TicketAssignmentAnswerResponse,
-    ticket::TicketAssignmentAnswerReceipt
-);
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, JsonSchema)]
 #[serde(rename_all = "snake_case")]
@@ -9458,56 +9138,6 @@ pub struct TicketImplementationResultReceipt {
     pub ticket_id: String,
     pub request: TicketImplementationResultRequest,
     pub created_at: String,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, JsonSchema)]
-#[serde(deny_unknown_fields)]
-pub struct TicketAssignmentDiagnosticsQuery {
-    pub assignment_id: String,
-    pub after_input_event_id: Option<String>,
-    pub after_start_operation_id: Option<String>,
-    #[schemars(range(min = 1, max = 100))]
-    pub limit: Option<usize>,
-}
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, JsonSchema)]
-#[serde(rename_all = "snake_case")]
-pub enum TicketAssignmentInputDeliveryState {
-    NotReserved,
-    Reserved,
-    RequestPersisted,
-    RuntimeAccepted,
-}
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, JsonSchema)]
-pub struct TicketAssignmentInputDiagnostic {
-    pub input_event_id: String,
-    pub delivery_id: Option<String>,
-    pub notification: TicketAssignmentInputDeliveryState,
-    /// Absence of a Runtime ack is not proof of failed external delivery.
-    pub acceptance_outcome_unknown: bool,
-}
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, JsonSchema)]
-pub struct TicketAssignmentStartDiagnostic {
-    pub operation_id: String,
-    /// Durable start/assignment reservation result, not Worker liveness.
-    pub claim_state: String,
-    pub assignment_id: Option<String>,
-    pub runtime_id: Option<String>,
-    pub worker_id: Option<String>,
-    /// Existing records do not attest that a model processed a particular input.
-    pub actual_processing_unknown: bool,
-}
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, JsonSchema)]
-pub struct TicketAssignmentDiagnosticsPage {
-    pub assignment_id: String,
-    pub current: bool,
-    pub input_origin_known: bool,
-    /// Noncurrent/done/closed/released records are history, not pending work.
-    pub actionable: bool,
-    pub inputs: Vec<TicketAssignmentInputDiagnostic>,
-    pub next_input_event_id: Option<String>,
-    /// Assignment-scoped admission evidence; not attributed to individual input.
-    pub starts: Vec<TicketAssignmentStartDiagnostic>,
-    pub next_start_operation_id: Option<String>,
 }
 
 transparent_ticket_dto!(WorkspaceTicketTagListRequest, ticket::TagListRequest);
@@ -9545,7 +9175,6 @@ transparent_ticket_dto!(WorkspaceTicketTag, ticket::WorkspaceTag);
 transparent_ticket_dto!(TicketRecordRef, ticket::TicketRef);
 transparent_ticket_dto!(TicketRecordSummaryList, Vec<ticket::TicketSummary>);
 transparent_ticket_dto!(TicketDependencyCheckResponse, ticket::TicketDependencyCheck);
-transparent_ticket_dto!(TicketQueueResponse, ticket::TicketQueueOutcome);
 transparent_ticket_dto!(TicketDoctorResponse, ticket::TicketDoctorReport);
 transparent_ticket_dto!(TicketRelationRecord, ticket::TicketRelation);
 transparent_ticket_dto!(TicketRelationRecordList, Vec<ticket::TicketRelation>);
@@ -9563,6 +9192,67 @@ pub struct TicketConversationCommentRequest {
     pub mentions: Vec<ticket::TicketConversationPrincipal>,
     #[serde(default)]
     pub reply_to: Option<String>,
+}
+
+#[derive(Debug, Copy, Clone, Serialize, Deserialize, PartialEq, Eq, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum WorkspaceIdentityKind {
+    User,
+    Subject,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct WorkspaceIdentityQuery {
+    /// Literal display name or stable ID substring (ASCII case-insensitive); omit to list.
+    #[schemars(length(max = 256))]
+    pub query: Option<String>,
+    /// Omit for both Users and Subjects.
+    pub kind: Option<WorkspaceIdentityKind>,
+    /// Page size, defaults to 20.
+    #[schemars(range(min = 1, max = 50))]
+    pub limit: Option<usize>,
+    /// Opaque next_cursor from this Workspace with unchanged filters.
+    #[schemars(length(max = 4096))]
+    pub cursor: Option<String>,
+}
+
+impl WorkspaceIdentityQuery {
+    pub fn page_size(&self) -> Result<usize, &'static str> {
+        let limit = self.limit.unwrap_or(20);
+        if !(1..=50).contains(&limit) {
+            return Err("limit must be 1..50");
+        }
+        if self
+            .query
+            .as_ref()
+            .is_some_and(|s| s.len() > 256 || s.chars().any(char::is_control))
+        {
+            return Err("query must be at most 256 UTF-8 bytes without controls");
+        }
+        if self
+            .cursor
+            .as_ref()
+            .is_some_and(|s| s.is_empty() || s.len() > 4096)
+        {
+            return Err("invalid directory cursor length");
+        }
+        Ok(limit)
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct WorkspaceIdentity {
+    pub display_name: String,
+    pub identity: ticket::TicketConversationPrincipal,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct WorkspaceIdentityPage {
+    pub items: Vec<WorkspaceIdentity>,
+    pub next_cursor: Option<String>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq, JsonSchema)]
@@ -9616,16 +9306,6 @@ transparent_ticket_dto!(CreateTicketRelationRequest, ticket::NewTicketRelation);
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, JsonSchema)]
 #[serde(deny_unknown_fields)]
-pub struct TicketMarkReadyRequest {
-    pub operation_key: String,
-    #[serde(default)]
-    pub reason: Option<String>,
-    #[serde(default)]
-    pub intake_summary: Option<ticket::TicketIntakeSummary>,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, JsonSchema)]
-#[serde(deny_unknown_fields)]
 pub struct TicketRelationRemoveRequest {
     pub kind: ticket::TicketRelationKind,
     pub target: String,
@@ -9636,68 +9316,6 @@ pub struct TicketRelationRemoveRequest {
 pub struct TicketRelationSearchRequest {
     pub ticket: Option<ticket::TicketIdOrSlug>,
     pub kind: Option<ticket::TicketRelationKind>,
-}
-
-/// Exact attachment selection retained for replay of accepted legacy Worker claims.
-/// New connection intents use the managed Worker Workdir operations, not Ticket assignment.
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, JsonSchema)]
-#[cfg_attr(feature = "typescript", derive(ts_rs::TS))]
-#[serde(deny_unknown_fields)]
-pub struct TicketWorkerAttachmentBinding {
-    pub alias: String,
-    pub working_directory_id: String,
-    pub connection_id: String,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, JsonSchema)]
-#[cfg_attr(feature = "typescript", derive(ts_rs::TS))]
-#[serde(deny_unknown_fields)]
-pub struct SetTicketRoleAssignmentRequest {
-    /// Observed delegation for replay of accepted legacy Worker starts.
-    /// New Subject delegations omit it; new Worker claims are retired.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub orchestrator_assignment_id: Option<String>,
-
-    pub operation_id: String,
-    pub principal: TicketAssignmentPrincipal,
-    pub expected_assignment_id: Option<String>,
-    #[serde(default)]
-    pub workdir_bindings: Vec<TicketWorkerAttachmentBinding>,
-}
-
-#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq, JsonSchema)]
-#[cfg_attr(feature = "typescript", derive(ts_rs::TS))]
-#[serde(deny_unknown_fields)]
-pub struct ClearTicketRoleAssignmentQuery {
-    pub operation_id: Option<String>,
-    pub assignment_id: Option<String>,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, JsonSchema)]
-#[cfg_attr(feature = "typescript", derive(ts_rs::TS))]
-#[serde(deny_unknown_fields)]
-pub struct CancelTicketImplementationRequest {
-    pub operation_id: String,
-    pub assignment_id: String,
-    pub reason: String,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, JsonSchema)]
-#[cfg_attr(feature = "typescript", derive(ts_rs::TS))]
-#[serde(deny_unknown_fields)]
-pub struct TicketRoleAssignmentsResponse {
-    pub workspace_id: String,
-    pub ticket_id: String,
-    pub assignments: Vec<TicketRoleAssignmentRecord>,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, JsonSchema)]
-#[cfg_attr(feature = "typescript", derive(ts_rs::TS))]
-#[serde(deny_unknown_fields)]
-pub struct TicketRoleAssignmentMutationResponse {
-    pub workspace_id: String,
-    pub ticket_id: String,
-    pub assignment: Option<TicketRoleAssignmentRecord>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, JsonSchema)]
@@ -9777,11 +9395,6 @@ pub struct BrowserAppendTicketEventRequest {
     pub body: String,
     pub author: Option<String>,
 }
-
-#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq, JsonSchema)]
-#[cfg_attr(feature = "typescript", derive(ts_rs::TS))]
-#[serde(deny_unknown_fields)]
-pub struct BrowserQueueTicketRequest {}
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, JsonSchema)]
 #[cfg_attr(feature = "typescript", derive(ts_rs::TS))]
@@ -10075,7 +9688,7 @@ pub struct PublicMergeRequest {
 pub struct MergeRequestListQuery {
     /// Exact saved lifecycle phase, independent of review freshness.
     pub phase: Option<MergeRequestPhaseFilter>,
-    /// Match the authenticated caller's current MR Worker, not the Ticket Subject.
+    /// Match the authenticated caller's current MR Worker ownership.
     /// Requires a Runtime Worker source; omitted/false does not filter assignment.
     pub assigned_to_self: Option<bool>,
     pub state: Option<String>,
@@ -10412,15 +10025,6 @@ pub enum RuntimeWorkerSpawnIntent {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, JsonSchema)]
-#[serde(rename_all = "snake_case")]
-pub enum RuntimeTicketWorkerRole {
-    Intake,
-    Orchestrator,
-    Worker,
-    Reviewer,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, JsonSchema)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub enum RuntimeWorkerSpawnAcceptanceRequirement {
     SocketReady,
@@ -10428,17 +10032,6 @@ pub enum RuntimeWorkerSpawnAcceptanceRequirement {
         #[schemars(range(min = 0, max = 9_007_199_254_740_991_usize))]
         expected_segments: usize,
     },
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, JsonSchema)]
-#[serde(deny_unknown_fields)]
-pub struct RuntimeWorkerTicketAssignmentRequest {
-    /// Observed delegation required for Orchestrator Ticket starts; manual starts omit it.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub orchestrator_assignment_id: Option<String>,
-
-    pub ticket_id: String,
-    pub operation_id: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, JsonSchema)]
@@ -10618,8 +10211,6 @@ pub struct RuntimeWorkerLifecycleRequest {
     pub stop_intent: Option<WorkerStopIntent>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reason: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub ticket_assignment: Option<RuntimeWorkerTicketAssignmentRequest>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, JsonSchema)]
@@ -10670,13 +10261,6 @@ pub struct RuntimeWorkerCompletionsResult {
     pub entries: Vec<protocol::CompletionEntry>,
     #[serde(default)]
     pub diagnostics: Vec<Diagnostic>,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, JsonSchema)]
-#[serde(deny_unknown_fields)]
-pub struct RestoreTicketAssignmentQuery {
-    pub ticket_id: Option<String>,
-    pub assignment_operation_id: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, JsonSchema)]
@@ -13667,58 +13251,7 @@ mod tests {
     }
 
     #[test]
-    fn ticket_role_assignment_request_defaults_empty_bindings_and_requires_each_selected_connection()
-     {
-        let base = serde_json::json!({"operation_id":"claim", "principal":{"kind":"worker","runtime_id":"r","worker_id":"w"}, "expected_assignment_id":null});
-        let omitted: SetTicketRoleAssignmentRequest = serde_json::from_value(base.clone()).unwrap();
-        assert!(omitted.workdir_bindings.is_empty());
-        let mut selected = base;
-        selected["workdir_bindings"] = serde_json::json!([{"alias":"main","working_directory_id":"checkout","connection_id":"connection"}]);
-        let parsed: SetTicketRoleAssignmentRequest =
-            serde_json::from_value(selected.clone()).unwrap();
-        assert_eq!(serde_json::to_value(parsed).unwrap(), selected);
-        for key in ["alias", "working_directory_id", "connection_id"] {
-            let mut malformed = selected.clone();
-            malformed["workdir_bindings"][0]
-                .as_object_mut()
-                .unwrap()
-                .remove(key);
-            assert!(
-                serde_json::from_value::<SetTicketRoleAssignmentRequest>(malformed).is_err(),
-                "{key}"
-            );
-        }
-    }
-
-    #[test]
-    fn ticket_worker_roles_and_manual_start_projection_use_worker_wire_names() {
-        assert_eq!(
-            serde_json::to_value(TicketAssignmentRole::Worker).unwrap(),
-            serde_json::json!("worker")
-        );
-        assert_eq!(
-            serde_json::to_value(RuntimeTicketWorkerRole::Worker).unwrap(),
-            serde_json::json!("worker")
-        );
-        assert!(
-            serde_json::from_value::<TicketAssignmentRole>(serde_json::json!("coder")).is_err()
-        );
-        assert!(
-            serde_json::from_value::<RuntimeTicketWorkerRole>(serde_json::json!("coder")).is_err()
-        );
-        let eligibility = serde_json::json!({
-            "can_assign_orchestrator": false, "can_unassign_orchestrator": false,
-            "can_queue": true, "can_start_manual_worker": true, "can_set_parent": false, "queue_tickets": [], "blockers": []
-        });
-        let parsed: TicketActionEligibility = serde_json::from_value(eligibility.clone()).unwrap();
-        assert_eq!(serde_json::to_value(parsed).unwrap(), eligibility);
-        let mut legacy = eligibility;
-        legacy
-            .as_object_mut()
-            .unwrap()
-            .remove("can_start_manual_worker");
-        legacy["can_start_manual_coder"] = serde_json::json!(true);
-        assert!(serde_json::from_value::<TicketActionEligibility>(legacy).is_err());
+    fn ticket_worker_involvement_is_distinct_from_ownership() {
         for schema in [
             schemars::schema_for!(TicketDetail),
             schemars::schema_for!(TicketQueryItem),
@@ -15502,50 +15035,6 @@ mod tests {
             });
             let parsed: TicketCaseUpdateRequest = serde_json::from_value(request.clone()).unwrap();
             assert_eq!(serde_json::to_value(parsed).unwrap(), request);
-        }
-    }
-
-    #[test]
-    fn ticket_assignment_tracking_wire_has_explicit_event_cas_without_actor_claims() {
-        for status in ["waiting", "inprogress", "done"] {
-            let input = serde_json::json!({"assignment_id":"delegation", "expected_last_event_id":"observed-event", "operation_key":"handling", "tracking":{"status":status, "waiting_reason":null, "progress":"Investigated", "next_action":null, "result":null}});
-            let request: TicketAssignmentTrackingUpdateRequest =
-                serde_json::from_value(input.clone()).unwrap();
-            assert_eq!(serde_json::to_value(request).unwrap(), input);
-            for field in [
-                "assignment_id",
-                "expected_last_event_id",
-                "operation_key",
-                "tracking",
-            ] {
-                let mut missing = input.clone();
-                missing.as_object_mut().unwrap().remove(field);
-                assert!(
-                    serde_json::from_value::<TicketAssignmentTrackingUpdateRequest>(missing)
-                        .is_err(),
-                    "{field}"
-                );
-            }
-            for field in [
-                "author",
-                "role",
-                "source_context",
-                "runtime_id",
-                "worker_id",
-            ] {
-                let mut invalid = input.clone();
-                invalid[field] = serde_json::json!("orchestrator");
-                assert!(
-                    serde_json::from_value::<TicketAssignmentTrackingUpdateRequest>(invalid)
-                        .is_err(),
-                    "{field}"
-                );
-            }
-            let mut invalid = input.clone();
-            invalid["tracking"]["status"] = serde_json::json!("running");
-            assert!(
-                serde_json::from_value::<TicketAssignmentTrackingUpdateRequest>(invalid).is_err()
-            );
         }
     }
 

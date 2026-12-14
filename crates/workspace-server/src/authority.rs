@@ -2,16 +2,15 @@
 //!
 //! Normal Backend reads use Workspace-scoped SQLite/domain authority, not a Ticket backend
 //! chosen from Worker cwd or legacy repository file layouts. The ticket crate owns case state,
-//! content, relations and delegation/handling records; Workspace composes those schemas and
-//! owns operational Worker links, work releases and startup/delivery fences.
-//! Builds bounded detail, thread, relation, assignment, and evidence projections, not full
+//! content, relations and Worker involvement. Workspace composes those schemas and
+//! builds bounded detail, thread, relation, and evidence projections, not full
 //! execution sessions as substitute records for domain decisions.
 //!
 //! Unobservable open MR sources are unknown; past review refs do not imply current commits.
 //! Evidence filters use current projections excluding closed MRs: commit requires a settled source;
 //! approved_review requires approval tied to the current Ticket content digest and all target MR
 //! sources/results. Merged MRs use stored integration evidence, so provider outages alone do not
-//! invalidate approval. Evidence is a read-side attestation, never a case-close or handling gate.
+//! invalidate approval. Evidence is a read-side attestation, never a case-close gate.
 //! An MRless Ticket has no applicable MR evidence, not missing review merely because it is closed.
 //! Evidence predicates use the full projection after observation; bounded candidate scans can
 //! return an empty page with more candidates. Continue its cursor rather than assuming exhaustion.
@@ -32,17 +31,13 @@ use ticket::{
 };
 
 use crate::records::{
-    ProjectRecordList, QueryPage, TicketActionEligibility, TicketAssignmentPrincipalSummary,
-    TicketAssignmentSummary, TicketDetail, TicketEventDetail, TicketEvidenceEvent,
-    TicketEvidenceSummary, TicketListProjectionRequest, TicketMergeRequestSummary,
-    TicketMigrationOrigin, TicketQueryItem, TicketQueryRequest, TicketQueryResponse,
-    TicketRoleAssignmentSummary, TicketShowRequest, TicketSummary, TicketSummaryPage,
+    ProjectRecordList, QueryPage, TicketActionEligibility, TicketDetail, TicketEventDetail,
+    TicketEvidenceEvent, TicketEvidenceSummary, TicketListProjectionRequest,
+    TicketMergeRequestSummary, TicketMigrationOrigin, TicketQueryItem, TicketQueryRequest,
+    TicketQueryResponse, TicketShowRequest, TicketSummary, TicketSummaryPage,
     ticket_relation_view_from_domain, truncate_body,
 };
-use crate::store::{
-    ControlPlaneStore, SqliteWorkspaceStore, TicketAssignmentPrincipal, TicketAssignmentRole,
-    WorkspaceResourceKind,
-};
+use crate::store::{ControlPlaneStore, SqliteWorkspaceStore, WorkspaceResourceKind};
 use crate::{Error, Result};
 
 #[path = "ticket_browse.rs"]
@@ -209,20 +204,6 @@ impl SqliteWorkspaceAuthority {
         })
     }
 
-    /// Assignment self-report enrichment is a separate projection so retained
-    /// responsibility and existing Ticket constructors stay distinct from status.
-    pub fn ticket_assignment_tracking(
-        &self,
-        reference: &str,
-    ) -> Result<Vec<ticket::TicketAssignmentTrackingProjection>> {
-        let ticket = self
-            .ticket_backend
-            .show(TicketIdOrSlug::from(reference))
-            .map_err(Error::from)?;
-        self.store
-            .list_current_ticket_assignment_tracking(&self.workspace_id, &ticket.meta.id)
-    }
-
     pub fn with_source_commit_resolver(
         mut self,
         source_commit_resolver: Arc<dyn TicketSourceCommitResolver>,
@@ -288,54 +269,6 @@ impl SqliteWorkspaceAuthority {
                 serde_json::to_string(reason).map_err(|e| Error::InvalidInput(e.to_string()))?;
             let value = bind(SqlValue::Text(encoded));
             predicates.push(format!("t.workflow_state='closed' AND EXISTS (SELECT 1 FROM typed_ticket_case_metadata m JOIN typed_ticket_case_history h ON h.workspace_id=m.workspace_id AND h.ticket_id=m.ticket_id AND h.operation_key=m.closure_operation_key WHERE m.workspace_id=t.workspace_id AND m.ticket_id=t.ticket_id AND json_extract(h.judgment_json,'$.action.reason')=json_extract({value},'$'))"));
-        }
-        if query.assigned_principal.is_some() || query.handling_status.is_some() {
-            let mut assignment = vec![
-                "a.workspace_id=t.workspace_id".to_string(),
-                "a.ticket_id=t.ticket_id".to_string(),
-            ];
-            if let Some(principal) = &query.assigned_principal {
-                match principal {
-                    ticket::TicketAssignmentPrincipalSnapshot::Subject { subject_id } => {
-                        let value = bind(SqlValue::Text(subject_id.clone()));
-                        assignment.push(format!(
-                            "a.principal_kind='subject' AND a.principal_id={value}"
-                        ));
-                    }
-                    ticket::TicketAssignmentPrincipalSnapshot::WorkspaceAgent { agent_key } => {
-                        let value = bind(SqlValue::Text(agent_key.clone()));
-                        assignment.push(format!(
-                            "a.principal_kind='workspace_agent' AND a.principal_id={value}"
-                        ));
-                    }
-                    ticket::TicketAssignmentPrincipalSnapshot::User { account_id } => {
-                        let value = bind(SqlValue::Text(account_id.clone()));
-                        assignment.push(format!(
-                            "a.principal_kind='user' AND a.principal_id={value}"
-                        ));
-                    }
-                    ticket::TicketAssignmentPrincipalSnapshot::Worker {
-                        runtime_id,
-                        worker_id,
-                    } => {
-                        let runtime = bind(SqlValue::Text(runtime_id.clone()));
-                        let worker = bind(SqlValue::Text(worker_id.clone()));
-                        assignment.push(format!("a.principal_kind='worker' AND a.runtime_id={runtime} AND a.worker_id={worker}"));
-                    }
-                }
-            }
-            if let Some(status) = &query.handling_status {
-                let value = match status {
-                    ticket::TicketAssignmentTrackingStatus::Waiting => "waiting",
-                    ticket::TicketAssignmentTrackingStatus::Inprogress => "inprogress",
-                    ticket::TicketAssignmentTrackingStatus::Done => "done",
-                };
-                let value = bind(SqlValue::Text(value.into()));
-                assignment.push(format!(
-                    "a.role='orchestrator' AND json_extract(a.tracking_json,'$.status')={value}"
-                ));
-            }
-            predicates.push(format!("EXISTS (SELECT 1 FROM ticket_current_worker_assignments c JOIN ticket_worker_assignments a ON a.workspace_id=c.workspace_id AND a.assignment_id=c.assignment_id WHERE {})",assignment.join(" AND ")));
         }
         for id in &query.tag_ids {
             let id = bind(SqlValue::Text(id.clone()));
@@ -524,11 +457,9 @@ impl SqliteWorkspaceAuthority {
         &self,
         ticket: ticket::Ticket,
         request: TicketShowRequest,
-        dependency_backend: &SqliteTicketBackend,
+        backend: &SqliteTicketBackend,
     ) -> Result<TicketDetail> {
         let id = ticket.meta.id.as_str();
-        let dependency_check =
-            dependency_backend.dependency_check(TicketIdOrSlug::Id(id.to_string()))?;
         let initial = ticket
             .events
             .iter()
@@ -570,49 +501,14 @@ impl SqliteWorkspaceAuthority {
             .filter(|(_, event)| event.kind.as_str() == "implementation_report")
             .map(|(sequence, event)| ticket_evidence_event(sequence, event))
             .collect::<Vec<_>>();
-        let role_assignments = self
-            .store
-            .list_current_ticket_role_assignments(&self.workspace_id, id)?;
-        let assignments = role_assignments
-            .iter()
-            .filter(|assignment| assignment.role != TicketAssignmentRole::Worker)
-            .cloned()
-            .map(|assignment| TicketRoleAssignmentSummary {
-                assignment_id: assignment.assignment_id,
-                role: assignment.role.as_str().to_string(),
-                principal: match assignment.principal {
-                    TicketAssignmentPrincipal::User { account_id } => {
-                        TicketAssignmentPrincipalSummary::User { account_id }
-                    }
-                    TicketAssignmentPrincipal::Worker {
-                        runtime_id,
-                        worker_id,
-                    } => TicketAssignmentPrincipalSummary::Worker {
-                        runtime_id,
-                        worker_id,
-                    },
-                    TicketAssignmentPrincipal::Subject { subject_id } => {
-                        TicketAssignmentPrincipalSummary::Subject { subject_id }
-                    }
-                    TicketAssignmentPrincipal::WorkspaceAgent { agent_key } => {
-                        TicketAssignmentPrincipalSummary::WorkspaceAgent { agent_key }
-                    }
-                },
-                assigned_by: assignment.assigned_by,
-                assigned_at: assignment.assigned_at,
-            })
-            .collect::<Vec<_>>();
         let related_workers = project_ticket_related_workers(
             &self.store,
             &self.workspace_id,
-            dependency_backend.related_workers(
+            backend.related_workers(
                 TicketIdOrSlug::Id(id.into()),
                 ticket::TicketRelatedWorkersQuery::default(),
             )?,
         )?;
-        let has_orchestrator = role_assignments
-            .iter()
-            .any(|assignment| assignment.role == TicketAssignmentRole::Orchestrator);
         let targets = ticket
             .meta
             .targets
@@ -630,33 +526,10 @@ impl SqliteWorkspaceAuthority {
             })
             .collect::<Result<Vec<_>>>()?;
         let write_repository_keys = ticket_write_target_repository_keys(&targets);
-        let mut assignment_diagnostics = Vec::new();
-        if let Some(legacy_assignee) = ticket
-            .meta
-            .assignee
-            .as_deref()
-            .filter(|value| !value.trim().is_empty())
-        {
-            assignment_diagnostics.push(format!(
-                "legacy Ticket assignee `{legacy_assignee}` is not assignment authority"
-            ));
-        }
-        let action_blockers = Vec::new();
         let action_eligibility = TicketActionEligibility {
             // The HTTP request boundary projects owner eligibility; the authority
             // cannot infer a caller or permission from Ticket contents.
             can_set_parent: false,
-            // Case openness is not readiness. These are explicit operations;
-            // occupancy remains an independent resource constraint.
-            // Legacy delegation remains readable/releasable. New requests and
-            // continuation are ordinary conversation, not assignment mutations.
-            can_assign_orchestrator: false,
-            can_unassign_orchestrator: has_orchestrator,
-            can_queue: false,
-            // Worker creation, input and connections belong to Worker management.
-            can_start_manual_worker: false,
-            queue_tickets: dependency_check.queue_tickets.clone(),
-            blockers: action_blockers,
         };
         let requests = self
             .merge_request_store
@@ -742,9 +615,6 @@ impl SqliteWorkspaceAuthority {
                 &blocker.blocking_ticket,
             )?;
         }
-        let assignment_tracking = self
-            .store
-            .list_current_ticket_assignment_tracking(&self.workspace_id, &ticket.meta.id)?;
         let parent_link = self
             .ticket_backend
             .get_ticket_parent(ticket.meta.id.clone().into())?;
@@ -753,7 +623,6 @@ impl SqliteWorkspaceAuthority {
             parent_link,
             initial_post,
             created_by: ticket.meta.created_by,
-            assignment_tracking,
             id: ticket.meta.id,
             resource_key,
             title: ticket.meta.title,
@@ -793,9 +662,7 @@ impl SqliteWorkspaceAuthority {
                 .collect(),
             relations,
             implementation_reports,
-            assignments,
             related_workers,
-            assignment_diagnostics,
             action_eligibility,
             merge_requests,
             merge_request,
@@ -1082,14 +949,6 @@ pub(crate) fn ticket_event_detail(sequence: usize, event: &TicketEvent) -> Ticke
         }
     }
     TicketEventDetail {
-        sent_input: event.sent_input.as_ref().map(|input| {
-            let (body, body_truncated) = truncate_body(&input.body, TICKET_EVENT_BODY_LIMIT);
-            server_api::TicketSentInputDetail {
-                assignment_id: input.assignment_id.clone(),
-                body,
-                body_truncated,
-            }
-        }),
         is_initial: event.is_initial,
         edited_at: event.edited_at.clone(),
         edited_by: event.edited_by.clone(),
@@ -1394,27 +1253,6 @@ fn validate_ticket_query(query: &TicketQueryRequest) -> Result<()> {
         return Err(Error::InvalidInput(
             "Closure reason Other must be nonblank and at most 1024 bytes without NUL".into(),
         ));
-    }
-    if let Some(principal) = &query.assigned_principal {
-        let ids: Vec<&str> = match principal {
-            ticket::TicketAssignmentPrincipalSnapshot::Subject { subject_id } => vec![subject_id],
-            ticket::TicketAssignmentPrincipalSnapshot::User { account_id } => vec![account_id],
-            ticket::TicketAssignmentPrincipalSnapshot::WorkspaceAgent { agent_key } => {
-                vec![agent_key]
-            }
-            ticket::TicketAssignmentPrincipalSnapshot::Worker {
-                runtime_id,
-                worker_id,
-            } => vec![runtime_id, worker_id],
-        };
-        if ids
-            .iter()
-            .any(|id| id.trim().is_empty() || id.len() > 1024 || id.chars().any(char::is_control))
-        {
-            return Err(Error::InvalidInput(
-                "Assigned principal requires bounded stable identities".into(),
-            ));
-        }
     }
     for ids in [&query.tag_ids, &query.tag_ids_any, &query.tag_ids_none] {
         if ids.len() > 100 || ids.iter().any(|id| id.is_empty() || id.len() > 128) {
@@ -1783,7 +1621,6 @@ fn ticket_query_item(
         }
     }
     TicketQueryItem {
-        assignment_tracking: detail.assignment_tracking.clone(),
         id: summary.id,
         resource_key: summary.resource_key,
         title: summary.title,
@@ -2107,7 +1944,6 @@ mod tests {
             attributes.insert("changes".to_string(), changes.to_string());
         }
         TicketEvent {
-            sent_input: None,
             event_ref: format!("event:{kind}:{at}"),
             is_initial: false,
             edited_at: None,
@@ -2502,7 +2338,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn unfinished_dependencies_remain_diagnostic_with_retired_ticket_worker_start() {
+    async fn unfinished_dependencies_remain_diagnostic_and_queryable() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("workspace.db");
         let store = SqliteWorkspaceStore::open_for_test(&path).unwrap();
@@ -2540,8 +2376,6 @@ mod tests {
         let authority = SqliteWorkspaceAuthority::new(&path, "w").unwrap();
         let detail = authority.ticket(&dependent.id).unwrap();
         assert!(detail.targets.is_empty());
-        assert!(!detail.action_eligibility.can_start_manual_worker);
-        assert!(detail.action_eligibility.blockers.is_empty());
         assert_eq!(detail.relations.blockers.len(), 1);
         assert_eq!(
             detail.relations.blockers[0].blocking_ticket,
@@ -2558,26 +2392,11 @@ mod tests {
         assert_eq!(blocked.items[0].id, dependent.id);
         assert_eq!(blocked.items[0].unresolved_blocker_count, 1);
         let prerequisite_detail = authority.ticket(&prerequisite.id).unwrap();
-        assert!(prerequisite_detail.assignments.is_empty());
         assert_eq!(prerequisite_detail.state.as_str(), "open");
-        rusqlite::Connection::open(&path)
-            .unwrap()
-            .execute(
-                "UPDATE typed_tickets SET workflow_state='closed' WHERE ticket_id=?1",
-                [&dependent.id],
-            )
-            .unwrap();
-        assert!(
-            !authority
-                .ticket(&dependent.id)
-                .unwrap()
-                .action_eligibility
-                .can_start_manual_worker
-        );
     }
 
     #[tokio::test]
-    async fn retired_ticket_worker_start_stays_disabled_without_discarding_involvement() {
+    async fn ticket_detail_projects_worker_involvement_across_case_states() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("workspace.db");
         let store = SqliteWorkspaceStore::open_for_test(&path).unwrap();
@@ -2613,6 +2432,18 @@ mod tests {
         let ticket = backend
             .create(ticket::NewTicket::new("Explicit work"))
             .unwrap();
+        let record = backend
+            .add_related_worker(
+                ticket.id.clone().into(),
+                ticket::TicketRelatedWorkerAddRequest {
+                    runtime_id: "runtime".into(),
+                    worker_id: "worker".into(),
+                    operation_key: "related-worker".into(),
+                },
+                &serde_json::json!({"account_id":"owner-account"}),
+                "owner-account",
+            )
+            .unwrap();
         let authority = SqliteWorkspaceAuthority::new(&path, "w").unwrap();
         for state in ["open", "closed"] {
             conn.execute(
@@ -2620,88 +2451,11 @@ mod tests {
                 rusqlite::params![state, ticket.id],
             )
             .unwrap();
-            assert_eq!(
-                authority
-                    .ticket(&ticket.id)
-                    .unwrap()
-                    .action_eligibility
-                    .can_start_manual_worker,
-                false,
-                "{state}"
-            );
+            let detail = authority.ticket(&ticket.id).unwrap();
+            assert_eq!(detail.state.as_str(), state);
+            assert_eq!(detail.related_workers.items.len(), 1);
+            assert_eq!(detail.related_workers.items[0].record, record);
         }
-        conn.execute(
-            "UPDATE typed_tickets SET workflow_state='open' WHERE ticket_id=?1",
-            [&ticket.id],
-        )
-        .unwrap();
-        let record = crate::store::TicketRoleAssignmentRecord {
-            workspace_id: "w".into(),
-            ticket_id: ticket.id.clone(),
-            assignment_id: "assignment".into(),
-            role: TicketAssignmentRole::Worker,
-            principal: TicketAssignmentPrincipal::Worker {
-                runtime_id: "runtime".into(),
-                worker_id: "worker".into(),
-            },
-            assigned_by: "owner-account".into(),
-            assigned_at: "2".into(),
-        };
-        let orchestrator = crate::store::TicketRoleAssignmentRecord {
-            role: TicketAssignmentRole::Orchestrator,
-            assignment_id: "orchestrator".into(),
-            principal: TicketAssignmentPrincipal::Subject {
-                subject_id: "eligibility-subject".into(),
-            },
-            ..record.clone()
-        };
-        store
-            .set_current_ticket_role_assignment(
-                &orchestrator,
-                None,
-                "orchestrator-event",
-                "orchestrator-op",
-                false,
-            )
-            .unwrap();
-        assert!(
-            !authority
-                .ticket(&ticket.id)
-                .unwrap()
-                .action_eligibility
-                .can_start_manual_worker
-        );
-        store
-            .start_ticket_with_worker_assignment(&record, "event", "operation", None)
-            .unwrap();
-        assert!(
-            !authority
-                .ticket(&ticket.id)
-                .unwrap()
-                .action_eligibility
-                .can_start_manual_worker
-        );
-        conn.execute(
-            "UPDATE typed_tickets SET workflow_state='closed' WHERE ticket_id=?1",
-            [&ticket.id],
-        )
-        .unwrap();
-        conn.execute(
-            "UPDATE typed_tickets SET workflow_state='open' WHERE ticket_id=?1",
-            [&ticket.id],
-        )
-        .unwrap();
-        let detail = authority.ticket(&ticket.id).unwrap();
-        assert!(!detail.action_eligibility.can_start_manual_worker);
-        assert_eq!(detail.assignments.len(), 1);
-        assert_eq!(
-            detail.assignments[0].assignment_id,
-            orchestrator.assignment_id
-        );
-        assert_eq!(detail.assignments[0].role, "orchestrator");
-        assert!(detail.related_workers.items.iter().any(|related|
-            matches!(&related.record.provenance, ticket::TicketRelatedWorkerProvenance::LegacyAssignment { assignment_id, .. } if assignment_id == &record.assignment_id)
-        ));
     }
 
     #[tokio::test]
@@ -2850,8 +2604,6 @@ VALUES ('workspace-test', 'ticket', 4);
         assert_eq!(ticket_by_key.id, tickets.items[0].id);
 
         let ticket = authority.ticket("00000000001J2").unwrap();
-        assert!(!ticket.action_eligibility.can_queue);
-        assert!(ticket.action_eligibility.blockers.is_empty());
         assert!(ticket.body.contains("Ticket body"));
         assert!(ticket.body_truncated);
         assert!(!ticket.body.contains("Deep Ticket marker"));

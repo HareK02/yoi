@@ -45,7 +45,7 @@ async fn conversation_only_policy_exposes_but_refuses_coder_delegation() {
         &h.api,
         &h.owner,
         subject,
-        r#"{ sets = ["conversation"]; namespaces = [{ namespace = "ticket"; keys = ["ticket.read", "ticket.relation.read", "ticket.assignment.query"]; }]; exclude_namespaces = [{ namespace = "worker"; keys = ["worker.create"]; }, { namespace = "ticket"; keys = ["ticket.assignment.assign"]; }, { namespace = "merge_request"; keys = ["merge_request.complete"]; }]; }"#,
+        r#"{ sets = ["conversation"]; namespaces = [{ namespace = "ticket"; keys = ["ticket.read", "ticket.relation.read"]; }]; exclude_namespaces = [{ namespace = "worker"; keys = ["worker.create"]; }, { namespace = "merge_request"; keys = ["merge_request.complete"]; }]; }"#,
         "{}",
     )
     .await;
@@ -66,8 +66,6 @@ async fn conversation_only_policy_exposes_but_refuses_coder_delegation() {
             ticket::NewTicketEvent::new(ticket::TicketEventKind::Comment, "normal discussion"),
         )
         .unwrap();
-    let _assigned = ok(&h,"PUT",&format!("/api/w/{TEST_WORKSPACE_ID}/tickets/{ticket}/assignments/orchestrator"),
-        json!({"operation_id":"conversation-only-assign","expected_assignment_id":null,"principal":{"kind":"subject","subject_id":subject}})).await;
     let conversation = ok(
         &h,
         "POST",

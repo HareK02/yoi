@@ -13,7 +13,6 @@ function install(handler: (path: string, init?: RequestInit) => Response | Promi
     if (path.endsWith("/parent")) return Response.json(ticket().parent_link);
     if (path.includes("/children?")) return Response.json({ parent_ticket_id: ticket().id, items: [], next_cursor: null, has_more: false });
     if (path.endsWith("/conversation-members")) return Response.json({ candidates: [{ kind: "subject", subject_id: "member-a", display_name: "Participant" }], next_cursor: null });
-    if (path.endsWith("/assignment-tracking/assignments?limit=20")) return Response.json({ items: [], next_assignment_id: null });
     return handler(path, init);
   });
 }

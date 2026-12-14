@@ -30,7 +30,7 @@ Deno.test("ticket child operations reset across Workspaces even when the retaine
     /\{#key JSON\.stringify\(\[data\.workspaceId, ticket\.id\]\)\}([\s\S]*?)\{\/key\}/g,
   )].map((match) => match[1]);
   for (
-    const child of ["TicketTags", "TicketHandling", "TicketRelatedWorkers"]
+    const child of ["TicketTags", "TicketRelatedWorkers"]
   ) {
     assert(
       keyedChildren.some((block) => block.includes(`<${child}`)),
@@ -62,10 +62,9 @@ Deno.test("ticket detail fences stale mutation responses", () => {
   }
 });
 
-Deno.test("Ticket page preserves Subject handling and removes Worker assignment, cancellation and launch controls", () => {
-  assertStringIncludes(pageSource, "<TicketHandling");
+Deno.test("Ticket page keeps related Workers without delegation or launch controls", () => {
   assertStringIncludes(pageSource, "<TicketRelatedWorkers");
-  for (const removed of ["mutateAssignment", "assignExistingWorker", "cancelImplementation", "ticketWorkerLaunchHref", "manualBindings", "current_worker", "can_start_manual_worker"]) {
+  for (const removed of ["TicketHandling", "mutateAssignment", "assignExistingWorker", "cancelImplementation", "ticketWorkerLaunchHref", "manualBindings", "current_worker", "can_start_manual_worker"]) {
     assert(!pageSource.includes(removed), removed);
   }
 });

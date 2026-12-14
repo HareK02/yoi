@@ -124,8 +124,6 @@ fn lifecycle_snapshot(api: &WorkspaceApi) -> Vec<Vec<rusqlite::types::Value>> {
             "SELECT * FROM workspace_resource_keys ORDER BY workspace_id,resource_kind,resource_id".into(),
             "SELECT * FROM worker_singleton_owners ORDER BY workspace_id,singleton_key".into(),
             "SELECT * FROM worker_registry ORDER BY workspace_id,runtime_id,worker_id".into(),
-            "SELECT * FROM ticket_worker_assignments ORDER BY workspace_id,ticket_id,assignment_id".into(),
-            "SELECT * FROM ticket_assignment_operations ORDER BY workspace_id,operation_id".into(),
         ];
         let mut snapshot = Vec::new();
         for query in queries {
@@ -524,27 +522,6 @@ async fn assert_publication_fault_retains_committed_worker(query_failure: bool) 
             WorkerId::parse(&worker.worker_id).unwrap(),
         )
         .unwrap();
-    let ticket = browser_ticket_backend(&api)
-        .unwrap()
-        .create(ticket::NewTicket::new("Publication retains assignment"))
-        .unwrap();
-    let assignment = TicketWorkerAssignmentRecord {
-        workspace_id: TEST_WORKSPACE_ID.into(),
-        ticket_id: ticket.id.clone(),
-        assignment_id: "publication-assignment".into(),
-        worker: worker.clone(),
-        assigned_by: "test-user".into(),
-        assigned_at: TEST_CREATED_AT.into(),
-    };
-    api.store
-        .set_current_ticket_worker_assignment(
-            &assignment,
-            None,
-            "publication-assignment-event",
-            "publication-assignment-operation",
-            false,
-        )
-        .unwrap();
     // Establish a working publication read first; the fault changes only that
     // final read, not reservation persistence or an earlier caller-identity check.
     let key = api
@@ -688,12 +665,6 @@ async fn assert_publication_fault_retains_committed_worker(query_failure: bool) 
             .get_worker_registry(TEST_WORKSPACE_ID, &worker)
             .unwrap(),
         Some(record)
-    );
-    assert_eq!(
-        api.store
-            .get_current_ticket_worker_assignment(TEST_WORKSPACE_ID, &ticket.id)
-            .unwrap(),
-        Some(assignment)
     );
     assert_eq!(stops.load(Ordering::SeqCst), 0);
     assert_eq!(runtime.spawn_requests().len(), 1, "no reexecution");

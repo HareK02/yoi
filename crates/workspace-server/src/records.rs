@@ -1,14 +1,13 @@
 pub use server_api::{
     InvalidProjectRecord, MergeRequestListItem, MergeRequestListResponse,
-    MergeRequestRefDiagnostic, QueryPage, TicketActionEligibility,
-    TicketAssignmentPrincipal as TicketAssignmentPrincipalSummary, TicketAssignmentSummary,
-    TicketDetail, TicketDetailDerivedRelation as DerivedTicketRelation,
-    TicketDetailRelation as TicketRelation, TicketDetailRelationBlocker as TicketRelationBlocker,
+    MergeRequestRefDiagnostic, QueryPage, TicketActionEligibility, TicketDetail,
+    TicketDetailDerivedRelation as DerivedTicketRelation, TicketDetailRelation as TicketRelation,
+    TicketDetailRelationBlocker as TicketRelationBlocker,
     TicketDetailRelationNotice as TicketRelationNotice,
     TicketDetailRelationView as TicketRelationView, TicketEventDetail, TicketEvidenceEvent,
     TicketEvidenceSummary, TicketListItemSummary as TicketSummary, TicketListResponse,
     TicketMergeRequestSummary, TicketMigrationOrigin, TicketQueryItem, TicketQueryRequest,
-    TicketQueryResponse, TicketRoleAssignmentSummary, TicketShowRequest,
+    TicketQueryResponse, TicketShowRequest,
 };
 
 #[derive(Debug, Clone, PartialEq, Eq)]

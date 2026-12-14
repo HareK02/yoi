@@ -3,7 +3,6 @@
 #[tokio::test]
 async fn busy_notification_scans_preserve_offers_sources_and_connection_policy() {
     let (directory, store) = tracking_store_fixture().await;
-    tracking_store_assign(&store, "scan-assignment", "scan-assign");
     lifecycle_grant(&store, "first");
     lifecycle_grant(&store, "second");
     for id in ["first", "second"] {
@@ -48,12 +47,6 @@ async fn busy_notification_scans_preserve_offers_sources_and_connection_policy()
         store.pending_worker_lifecycle("w", 10).map(|v| v.len()),
         store
             .list_pending_ticket_worker_notifications("w", 10)
-            .map(|v| v.len()),
-        store
-            .list_pending_ticket_assignment_deliveries("w", 10)
-            .map(|v| v.len()),
-        store
-            .list_pending_subject_ticket_assignment_deliveries("w", "tracking-subject", 10)
             .map(|v| v.len()),
     ];
     for result in scans {

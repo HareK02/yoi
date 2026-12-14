@@ -64,19 +64,7 @@ fn signed_workdir_read_with_stack_budget(stack_size: usize) {
         .build()
         .unwrap();
     runtime.block_on(Box::pin(async {
-        let mut fixture = manual_worker_assignment_fixture().await;
-        let Json(assignment) = scoped_set_ticket_assignment(
-            State(fixture.api.clone()),
-            AxumPath((
-                TEST_WORKSPACE_ID.into(),
-                fixture.ticket_id.clone(),
-                "worker".into(),
-            )),
-            Json(manual_worker_assignment_request(&fixture, "stack-budget")),
-        )
-        .await
-        .unwrap();
-        assert!(assignment.assignment.is_some());
+        let mut fixture = attached_worker_fixture().await;
         let root = tempfile::tempdir().unwrap();
         std::fs::write(root.path().join("proof.txt"), "within worker stack").unwrap();
         let provider_root = root.path().to_path_buf();

@@ -405,7 +405,6 @@ impl WorkerControlService for WorkspaceWorkerControlService {
                             request: server_api::RuntimeWorkerLifecycleRequest {
                                 stop_intent: None,
                                 reason,
-                                ticket_assignment: None,
                             },
                         }
                     }
@@ -1050,7 +1049,7 @@ impl WorkerOperation {
     fn description(self) -> &'static str {
         match self {
             Self::List => {
-                "List only known Runtime Workers and direct SubWorkers granted to the current Worker. State describes the target itself, not child activity or Ticket handling, and never authorizes an operation. Reuse each returned target unchanged. Runtime detail failures are shown as unavailable for that target, not Idle; other granted Workers remain listed. Use WorkerDetails for live Workdir bindings and Restore observation tokens; Workspace discovery is separate."
+                "List only known Runtime Workers and direct SubWorkers granted to the current Worker. State describes the target itself, not child activity or Ticket case state, and never authorizes an operation. Reuse each returned target unchanged. Runtime detail failures are shown as unavailable for that target, not Idle; other granted Workers remain listed. Use WorkerDetails for live Workdir bindings and Restore observation tokens; Workspace discovery is separate."
             }
             Self::Details => {
                 "Read current details of a Runtime target selected from WorkerList under its current control grant. Returns all live Workdir attachment alias/working_directory_id/connection_id for explicit connection management when binding-read permission exists (null is not an empty set), plus the current Restore observation token when permitted. This read is not an operation receipt or a grant; effects recheck state, permissions and fences. Refresh before a new Restore intent, not for replay of an unknown outcome."
@@ -1059,10 +1058,10 @@ impl WorkerOperation {
                 "Inspect one managed Runtime Worker's Workdir connection by exact target runtime_id/worker_id and alias. Returns the current connection observation for a deliberate change; null means no connection, while a null environment is unknown, not unrestricted. Backend checks current target observation authority. This read never attaches, opens a provider, grants access, or manages internal SubWorkers."
             }
             Self::WorkdirChange => {
-                "Request a managed Runtime Worker's Workdir connection change independently of Ticket assignment and lifecycle. Inspect first; provide a stable operation_id, exact target and alias, required expected_connection (the complete observation or explicit null), and required desired (Workdir id/capabilities or explicit null to disconnect). Backend checks target control authority, current resource grants, provider ceilings and safe application. Preserve the exact full input and operation_id for replay; stale conflicts require rereading and deliberate new intent. Accepted, settling, failed and unknown are not completed application and settlement. After an uncertain outcome inspect WorkerWorkdirStatus with the original full request; never blindly resend or mint another operation. No scope/cwd/Profile changes or internal SubWorker management."
+                "Request a managed Runtime Worker's Workdir connection change independently of Ticket lifecycle. Inspect first; provide a stable operation_id, exact target and alias, required expected_connection (the complete observation or explicit null), and required desired (Workdir id/capabilities or explicit null to disconnect). Backend checks target control authority, current resource grants, provider ceilings and safe application. Preserve the exact full input and operation_id for replay; stale conflicts require rereading and deliberate new intent. Accepted, settling, failed and unknown are not completed application and settlement. After an uncertain outcome inspect WorkerWorkdirStatus with the original full request; never blindly resend or mint another operation. No scope/cwd/Profile changes or internal SubWorker management."
             }
             Self::WorkdirStatus => {
-                "Read a saved managed Runtime Worker Workdir operation using its exact original full mutation: operation_id, target, alias, required nullable expected_connection and required nullable desired. Backend rechecks current control authority and exact request identity. Distinguishes accepted, settling, applied, failed and unknown; null means no accepted operation record was found, not failure or permission to resend. This read never dispatches, retries, attaches, disconnects, changes Ticket handling, or manages internal SubWorkers. Do not treat an unknown outcome as failure or automatically create a new operation."
+                "Read a saved managed Runtime Worker Workdir operation using its exact original full mutation: operation_id, target, alias, required nullable expected_connection and required nullable desired. Backend rechecks current control authority and exact request identity. Distinguishes accepted, settling, applied, failed and unknown; null means no accepted operation record was found, not failure or permission to resend. This read never dispatches, retries, attaches, disconnects, changes Ticket case state, or manages internal SubWorkers. Do not treat an unknown outcome as failure or automatically create a new operation."
             }
             Self::Spawn => {
                 "Spawn an ordinary Backend/Runtime Worker with zero or more existing Workdir attachments. Worker creation, Ticket participation and WorkerSendInput are independent operations. Record Ticket involvement with TicketRelatedWorkerAdd without granting resources or starting work; manage Workdir connections with WorkerWorkdirInspect/Change/Status under current control and resource grants. Continuing an existing MR as another authorized Worker uses the MR's separate SetMergeRequestWorker binding, not replacement of Ticket involvement records; obtain the required resource/operation grants through the ordinary launch path, never a Ticketless bypass of a refusal. The Workdir id is authority; filesystem paths and Runtime URLs are not accepted. `initial_submit` carries the normal typed user submission; an optional Flow segment requests a new Flow instance, not continuation. Selecting a profile or Flow does not grant review authority. Omit authorization to use the shared worker_default; an explicit assignment (including empty) or Policy selection is forwarded without fallback. profile must be a source-qualified builtin: or project: selector; Profile selection does not grant permissions. Reuse operation_id and the full input after an unknown outcome."
@@ -1086,7 +1085,7 @@ impl WorkerOperation {
                 "Restore a stopped Backend/Runtime Worker session in the current Workspace. Supply expected_observation_token from a fresh WorkerDetails observation; a conflict requires refreshing and deliberate new intent. New requests default to the durable Tool call ID. For explicit recovery of an unknown/pending outcome, supply the reported request_id and the original token unchanged; never create a new intent or automatically retry."
             }
             Self::Remove => {
-                "Remove an eligible stopped, non-internal Worker. Ticket involvement alone does not block removal; active resource claims and retention holds remain authoritative. Terminal Ticket responsibility is retained and does not require unassignment. Conclusion, stopping, retention/removal, attachment release, and Workdir deletion are separate decisions. Removal releases attachments but preserves Workdir materialization. Supply a bounded reason; Backend validation and retention are authoritative. HTTP 202 / removed:false is a saved removal intent, not deletion: waiting or held retains the Worker, history and writer. Inspect operation_id, phase and typed cause in the result and current Worker observation; do not force discard, infer completion, or create a new removal intent to retry."
+                "Remove an eligible stopped, non-internal Worker. Ticket involvement alone does not block removal; active resource claims and retention holds remain authoritative. Conclusion, stopping, retention/removal, attachment release, and Workdir deletion are separate decisions. Removal releases attachments but preserves Workdir materialization. Supply a bounded reason; Backend validation and retention are authoritative. HTTP 202 / removed:false is a saved removal intent, not deletion: waiting or held retains the Worker, history and writer. Inspect operation_id, phase and typed cause in the result and current Worker observation; do not force discard, infer completion, or create a new removal intent to retry."
             }
         }
     }
@@ -4221,10 +4220,7 @@ mod tests {
                 .is_none_or(serde_json::Value::is_null)
         );
         assert_eq!(body["workdir_attachments"], serde_json::json!([]));
-        assert!(
-            body.get("ticket_assignment")
-                .is_none_or(|value| value.is_null())
-        );
+        assert!(body.get("ticket_assignment").is_none());
     }
 
     #[tokio::test]
@@ -4728,16 +4724,15 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn post_assignment_submission_preserves_explicit_flow_and_never_converts_notify_or_subworker()
-     {
+    async fn submission_preserves_explicit_flow_and_never_converts_notify_or_subworker() {
         let client = Arc::new(RecordingWorkspaceClient::default());
         let segments = serde_json::json!([
             {"kind":"flow","selector":"builtin:coder-review"},
-            {"kind":"text","content":"Implement the assigned Ticket"}
+            {"kind":"text","content":"Implement the requested Ticket"}
         ]);
         let args = serde_json::json!({
             "target":{"kind":"runtime_worker","runtime_id":"runtime-1","worker_id":"worker-7"},
-            "content":"Implement the assigned Ticket", "segments":segments
+            "content":"Implement the requested Ticket", "segments":segments
         });
         WorkspaceWorkerTool {
             operation: WorkerOperation::SendInput,

@@ -407,7 +407,7 @@ Deno.test("workspace Tickets surface provides query list and lifecycle controls"
   assert(
     ticketDetailLoad.includes("/repositories") &&
       ticketDetailPage.includes("ticketCaseRequest(ticket, action") &&
-      ticketDetailPage.includes("TicketHandling") &&
+      !ticketDetailPage.includes("TicketHandling") &&
       ticketDetailPage.includes("const path = ticketPath") &&
       !ticketDetailPage.includes("queueTicket") &&
       !ticketDetailPage.includes("markReady") &&
@@ -421,7 +421,7 @@ Deno.test("workspace Tickets surface provides query list and lifecycle controls"
       ticketDetailPage.includes("TicketRelatedWorkers") &&
       !ticketDetailPage.includes("can_start_manual_worker") &&
       ticketDetailPage.includes("ticket.relations.outgoing"),
-    "Ticket detail should expose typed lifecycle actions, relations, target selection, assignments, and Merge Request navigation",
+    "Ticket detail should expose typed lifecycle actions, relations, target selection, Worker involvement, and Merge Request navigation",
   );
 });
 

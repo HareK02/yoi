@@ -593,7 +593,7 @@ fn concurrent_tag_replay_and_delete_attach_are_serialized() {
 }
 
 #[test]
-fn ticket_tag_receipts_bind_selector_and_operation_kind_and_replay_before_assignment_fence() {
+fn ticket_tag_receipts_bind_selector_and_operation_kind_and_support_exact_replay() {
     let dir = tempdir().unwrap();
     let backend = SqliteTicketBackend::open(dir.path().join("tags.db"), "ws").unwrap();
     let tag = create_tag(&backend, "create", "Tag");
@@ -605,19 +605,13 @@ fn ticket_tag_receipts_bind_selector_and_operation_kind_and_replay_before_assign
         backend.set_ticket_tags(id.clone().into(), reused),
         Err(TicketError::OperationFingerprintMismatch { .. })
     ));
-    let conn = backend.open_connection().unwrap();
-    conn.execute_batch("CREATE TABLE ticket_active_worker_assignments (workspace_id TEXT,ticket_id TEXT,runtime_id TEXT,worker_id TEXT,assignment_id TEXT);").unwrap();
-    conn.execute("INSERT INTO ticket_active_worker_assignments VALUES ('ws',?1,'runtime','worker','assignment')",params![id]).unwrap();
     let worker = backend.clone().with_event_attributes(BTreeMap::from([
-        ("source_actor_role".into(), "ticket_worker".into()),
+        ("source_actor_role".into(), "worker".into()),
         ("source_runtime_id".into(), "runtime".into()),
         ("source_worker_id".into(), "worker".into()),
-        ("source_assignment_id".into(), "assignment".into()),
     ]));
     let stored = worker
         .set_ticket_tags(TicketIdOrSlug::Id(id.clone()), request.clone())
-        .unwrap();
-    conn.execute("DELETE FROM ticket_active_worker_assignments", [])
         .unwrap();
     assert_eq!(
         worker
@@ -629,14 +623,6 @@ fn ticket_tag_receipts_bind_selector_and_operation_kind_and_replay_before_assign
         worker.set_ticket_tags(TicketIdOrSlug::Query(id.clone()), request),
         Err(TicketError::OperationFingerprintMismatch { .. })
     ));
-    assert!(
-        worker
-            .set_ticket_tags(
-                id.clone().into(),
-                set_request("new-operation", &stored, &[])
-            )
-            .is_err()
-    );
     assert_eq!(backend.show(id.clone().into()).unwrap().tags, stored);
     backend
         .mutate_workspace_tag(delete_request("delete", &tag))
@@ -770,14 +756,13 @@ fn unchanged_tag_set_records_receipt_without_claiming_a_membership_change() {
 }
 
 #[test]
-fn tag_receipt_preserves_original_context_but_reassignment_does_not_change_request_identity() {
+fn tag_receipt_preserves_original_context_but_role_change_does_not_change_request_identity() {
     let dir = tempdir().unwrap();
     let backend = SqliteTicketBackend::open(dir.path().join("tags.db"), "ws").unwrap();
     let original_context = BTreeMap::from([
         ("source_runtime_id".into(), "runtime".into()),
         ("source_worker_id".into(), "worker".into()),
-        ("source_actor_role".into(), "ticket_worker".into()),
-        ("source_assignment_id".into(), "assignment-a".into()),
+        ("source_actor_role".into(), "worker".into()),
     ]);
     let original = backend
         .clone()
@@ -789,12 +774,12 @@ fn tag_receipt_preserves_original_context_but_reassignment_does_not_change_reque
         },
     };
     let tag = original.mutate_workspace_tag(request.clone()).unwrap();
-    let reassigned = backend.clone().with_event_attributes(BTreeMap::from([
+    let changed_role = backend.clone().with_event_attributes(BTreeMap::from([
         ("source_runtime_id".into(), "runtime".into()),
         ("source_worker_id".into(), "worker".into()),
         ("source_actor_role".into(), "contributor".into()),
     ]));
-    assert_eq!(reassigned.mutate_workspace_tag(request).unwrap(), tag);
+    assert_eq!(changed_role.mutate_workspace_tag(request).unwrap(), tag);
     let stored: String = backend.with_read(|conn| conn.query_row("SELECT source_context_json FROM workspace_tag_operations WHERE workspace_id='ws' AND operation_key='create'", [], |row| row.get(0)).map_err(sqlite_err)).unwrap();
     assert_eq!(
         serde_json::from_str::<BTreeMap<String, String>>(&stored).unwrap(),

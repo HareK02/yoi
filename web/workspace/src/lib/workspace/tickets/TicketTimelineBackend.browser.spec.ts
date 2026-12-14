@@ -16,10 +16,10 @@ afterEach(() => {
   vi.unstubAllGlobals();
 });
 
-// T947の認可済み隔離router/SQLiteから保存した生HTTP bodyを再生する。
+// T947の認可済み隔離router/SQLite由来の会話を現行Ticket詳細の形で再生する。
 // 新しいBackend実行や認証の再試験ではなく、現parser→Timeline DOMの接続を検証する。
 // 由来とtransfer hashはfixture隣のactivity-responses.provenance.jsonに保持する。
-test("captured Backend comments and replies reach Timeline without an Evidence panel or a dedicated member read", async () => {
+test("Backend-derived comments and replies reach Timeline without an Evidence panel or a dedicated member read", async () => {
   for (const field of ["detail", "members", "receipt"] as const) {
     const bytes = await crypto.subtle.digest(
       "SHA-256",
@@ -51,7 +51,6 @@ test("captured Backend comments and replies reach Timeline without an Evidence p
     JSON.parse(responses.receipt),
   );
   expect(ticket.id).toBe(receipt.ticket_id);
-  expect(ticket.assignment_tracking).toHaveLength(0);
   const view = render(TicketTimeline, {
     ticket,
     path,

@@ -51,13 +51,15 @@ pub(super) fn verify_workspace_ticket_boundary(
     conn: &Connection,
     workspace_version: i64,
 ) -> Result<()> {
-    if workspace_version >= 154
+    if workspace_version >= 157 {
+        return ticket::verify_sqlite_ticket_schema(conn).map_err(component_error);
+    }
+    let (target, expected) = if workspace_version >= 154
         || (workspace_version == 153
             && !backend_job_result_handling::results_first_history(conn, workspace_version)?)
     {
-        return ticket::verify_sqlite_ticket_schema(conn).map_err(component_error);
-    }
-    let (target, expected) = if workspace_version >= 151 {
+        (ticket::HistoricalTicketSchemaTarget::Comments19, 19)
+    } else if workspace_version >= 151 {
         (ticket::HistoricalTicketSchemaTarget::RelatedWorkers18, 18)
     } else {
         (ticket::HistoricalTicketSchemaTarget::PlanRetired17, 17)
@@ -437,7 +439,7 @@ VALUES('w','pending-operation','assign','t2','worker','r','pending','claim-time'
     }
 
     #[test]
-    fn retained_inputs_upgrade_to_fresh_shape_without_rewriting_assignment_or_claim_evidence() {
+    fn retained_inputs_upgrade_to_fresh_shape_retaining_involvement_without_claims() {
         let body_started = std::time::Instant::now();
         let mut reference_elapsed = std::time::Duration::ZERO;
         for version in OLDEST_SCHEMA_VERSION..=150 {
@@ -467,9 +469,7 @@ VALUES('w','pending-operation','assign','t2','worker','r','pending','claim-time'
             drop(conn);
             let store = SqliteWorkspaceStore::open_for_test(&path).unwrap();
             store.with_conn(|conn| {
-                for table in ["ticket_worker_assignments", "ticket_current_worker_assignments", "ticket_worker_assignment_events", "ticket_assignment_operations", "ticket_assignment_work_releases"] {
-                    assert_eq!(table_rows(conn, table), before[table], "changed {table} from {version}");
-                }
+                for table in ["ticket_worker_assignments","ticket_current_worker_assignments","ticket_assignment_operations"] {assert!(!table_exists(conn,table)?);}
                 assert_eq!(rows(conn, &format!("SELECT * FROM __yoi_schema_migrations WHERE version <= {version} ORDER BY version")), before["__yoi_schema_migrations"]);
                 assert_eq!(rows(conn, "SELECT * FROM ticket_schema_migrations WHERE version <= 17 ORDER BY version"), before["ticket_schema_migrations"]);
                 let mut actual = storage_formats::convergence_schema_signature(conn)?;
@@ -481,20 +481,15 @@ VALUES('w','pending-operation','assign','t2','worker','r','pending','claim-time'
                 actual.remove("__yoi_storage_identity");
                 let differences = actual.keys().chain(expected.keys()).filter(|name| actual.get(*name) != expected.get(*name)).collect::<std::collections::BTreeSet<_>>();
                 assert!(differences.is_empty(), "schema differences: {differences:?}");
-                assert_eq!(rows(conn, "SELECT record_id,worker_id,actor,at,json_extract(provenance_json,'$.assignment_id'),json_extract(provenance_json,'$.role') FROM typed_ticket_related_workers ORDER BY record_id"), vec![
-                    vec![Value::Text("legacy-assignment:immutable-contributor".into()), Value::Text("legacy".into()), Value::Text("contributor-actor".into()), Value::Text("earlier-time".into()), Value::Text("immutable-contributor".into()), Value::Text("contributor".into())],
-                    vec![Value::Text("legacy-assignment:immutable-worker".into()), Value::Text("legacy".into()), Value::Text("assigner".into()), Value::Text("original-time".into()), Value::Text("immutable-worker".into()), Value::Text("worker".into())],
+                assert_eq!(rows(conn, "SELECT worker_id,actor,at,json_extract(provenance_json,'$.kind') FROM typed_ticket_related_workers ORDER BY actor"), vec![
+                    vec![Value::Text("legacy".into()), Value::Text("assigner".into()), Value::Text("original-time".into()), Value::Text("historical".into())],
+                    vec![Value::Text("legacy".into()), Value::Text("contributor-actor".into()), Value::Text("earlier-time".into()), Value::Text("historical".into())],
                 ]);
-                // Pending claims still fence competing work. They were not
-                // converted to relations or marked successful by this upgrade.
-                assert!(ensure_no_competing_ticket_claim(conn, "w", "t2", None, "competitor").is_err());
-                assert!(conn.execute("UPDATE ticket_worker_assignments SET role='owner' WHERE assignment_id='immutable-worker'", []).is_err());
                 assert!(conn.execute("UPDATE typed_ticket_related_workers SET actor='rewritten'", []).is_err());
                 assert!(conn.execute("DELETE FROM typed_ticket_related_workers", []).is_err());
                 assert!(conn.execute("INSERT INTO managed_worker_workdir_operations VALUES('missing','op','source','{}','{}','{}')", []).is_err());
                 conn.execute("UPDATE worker_registry SET runtime_id='moved' WHERE worker_id='legacy'", [])?;
                 conn.execute("DELETE FROM worker_registry WHERE worker_id='legacy'", [])?;
-                assert_eq!(table_rows(conn, "ticket_current_worker_assignments"), before["ticket_current_worker_assignments"]);
                 validate_workspace_resource_references(conn)?;
                 ticket::verify_sqlite_ticket_schema(conn)?;
                 Ok(())

@@ -189,8 +189,7 @@ impl OrchestratorQueueAttentionTicket {
         })
     }
 
-    /// Committed delegation/input identity, not a handling-status transition.
-    /// The receiving Worker must reread current authority before a new action.
+    /// Legacy context fields are not instructions; built-in notices omit them.
     pub fn with_assignment_input(
         mut self,
         assignment_id: &str,
@@ -850,7 +849,7 @@ mod tests {
     }
 
     #[test]
-    fn assignment_attention_carries_input_identity_and_bounded_waiting_context() {
+    fn historical_notices_do_not_surface_obsolete_inputs_as_instructions() {
         let ticket = OrchestratorQueueAttentionTicket::new("T-742", "Partial work")
             .unwrap()
             .with_assignment_input(
@@ -860,14 +859,26 @@ mod tests {
                 Some(&"x".repeat(2048)),
             );
         let context = OrchestratorQueueAttentionContext::new(vec![ticket]);
-        let output = PromptCatalog::builtins_only()
-            .unwrap()
-            .orchestrator_queue_attention(OrchestratorQueueAttentionPrompt::Server, &context)
-            .unwrap();
-        assert!(output.contains("Delegation: assignment-a; input: answer-event."));
-        assert!(output.contains("Waiting reason: human answer"));
-        assert!(output.contains(&format!("Next action: {}…", "x".repeat(1024))));
-        assert!(!output.contains(&"x".repeat(1025)));
+        let catalog = PromptCatalog::builtins_only().unwrap();
+        for prompt in [
+            OrchestratorQueueAttentionPrompt::Server,
+            OrchestratorQueueAttentionPrompt::Tui,
+        ] {
+            let output = catalog
+                .orchestrator_queue_attention(prompt, &context)
+                .unwrap();
+            assert!(output.contains("T-742"));
+            for stale in [
+                "assignment-a",
+                "answer-event",
+                "human answer",
+                "xxxxxxxx",
+                "sent_input",
+                "orchestrator_assignment_id",
+            ] {
+                assert!(!output.contains(stale), "{stale}");
+            }
+        }
     }
 
     #[test]

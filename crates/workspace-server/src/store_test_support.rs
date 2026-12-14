@@ -123,7 +123,7 @@ fn memory_fixture_copies_fresh_schema_and_isolates_data_and_ddl() {
     assert_eq!(schema(&first), schema(&fresh));
     first.with_conn(|conn| {
         assert_eq!(conn.query_row("PRAGMA foreign_keys", [], |row| row.get::<_, i64>(0))?, 1);
-        conn.execute_batch("INSERT INTO accounts(account_id,kind,handle,display_name,created_at,updated_at) VALUES('owner','user','owner','Owner','1','1'); DROP TRIGGER ticket_assignment_ticket_parent_tombstone;")?;
+        conn.execute_batch("INSERT INTO accounts(account_id,kind,handle,display_name,created_at,updated_at) VALUES('owner','user','owner','Owner','1','1'); DROP TRIGGER user_notification_created;")?;
         Ok(())
     }).unwrap();
     let second = SqliteWorkspaceStore::in_memory_fixture().unwrap();
@@ -142,7 +142,7 @@ fn api_fixture_reopen_rejects_schema_drift_instead_of_replacing_the_database() {
     let store = SqliteWorkspaceStore::open_api_fixture(&path).unwrap();
     store
         .with_conn(|conn| {
-            conn.execute_batch("DROP TRIGGER ticket_assignment_ticket_parent_tombstone;")?;
+            conn.execute_batch("DROP TRIGGER user_notification_created;")?;
             Ok(())
         })
         .unwrap();
@@ -150,13 +150,17 @@ fn api_fixture_reopen_rejects_schema_drift_instead_of_replacing_the_database() {
     let error = SqliteWorkspaceStore::open_api_fixture(&path)
         .err()
         .expect("reopen must verify existing schema");
-    assert!(
-        error
-            .to_string()
-            .contains("ticket_assignment_ticket_parent_tombstone")
-    );
+    assert!(error.to_string().contains("user_notification_created"));
     let conn = Connection::open(path).unwrap();
-    assert_eq!(conn.query_row("SELECT COUNT(*) FROM sqlite_schema WHERE name='ticket_assignment_ticket_parent_tombstone'", [], |row| row.get::<_, i64>(0)).unwrap(), 0);
+    assert_eq!(
+        conn.query_row(
+            "SELECT COUNT(*) FROM sqlite_schema WHERE name='user_notification_created'",
+            [],
+            |row| row.get::<_, i64>(0)
+        )
+        .unwrap(),
+        0
+    );
 }
 
 #[test]

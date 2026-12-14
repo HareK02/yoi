@@ -232,7 +232,6 @@ async fn finish(
 fn stop_request(request: &SubjectBodyStopRequest) -> WorkerLifecycleRequest {
     WorkerLifecycleRequest {
         reason: Some("Stopped from the Subject screen; Subject data is retained".into()),
-        ticket_assignment: None,
         stop_intent: Some(runtime_api::WorkerStopIntent {
             expected_observation_token: request.expected_observation_token.clone(),
             request_id: request.request_id.clone(),

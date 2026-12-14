@@ -208,6 +208,7 @@ const WORK_COORDINATION_KEYS: &[&str] = &[
     "ticket.event.add",
     "ticket.case.update",
     "ticket.dependency.check",
+    "ticket.identity.search",
     "ticket.tag.list",
     "ticket.tag.create",
     "ticket.tag.rename",
@@ -217,15 +218,6 @@ const WORK_COORDINATION_KEYS: &[&str] = &[
     "ticket.relation.read",
     "ticket.relation.record",
     "ticket.relation.remove",
-    "ticket.related_worker.read",
-    "ticket.related_worker.add",
-    "ticket.assignment.assign",
-    "ticket.assignment.clear",
-    "ticket.assignment.update",
-    "ticket.assignment.answer",
-    "ticket.assignment.query",
-    "ticket.assignment.history",
-    "ticket.assignment.diagnostics",
     "ticket.related_worker.read",
     "ticket.related_worker.add",
     "ticket.implementation_result.write",
@@ -686,7 +678,7 @@ fn runtime_feature_declares_the_same_catalog_independently_of_tool_projection() 
         &runtime,
         &assignment(WORK_COORDINATION_PERMISSION_SET),
         "ticket",
-        "ticket.assignment.update"
+        "ticket.case.update"
     ));
     assert_exact_policy(&runtime, &assignment(CONVERSATION_PERMISSION_SET), &[]);
     // This isolated Ticket-only composition has no conversation contributor.
@@ -705,7 +697,7 @@ fn runtime_feature_declares_the_same_catalog_independently_of_tool_projection() 
         &registry(),
         &subject_default_permission_assignment(),
         "ticket",
-        "ticket.assignment.update"
+        "ticket.case.update"
     ));
     assert!(runtime.host().resolve(None).projection().allowed.is_empty());
 }

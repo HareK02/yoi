@@ -112,16 +112,6 @@ struct AttemptModel {
 impl AttemptModel {
     fn body(&self, request: &agen::llm_client::Request, input: &Value) -> Vec<Event> {
         let ticket = input["ticket"].as_str().unwrap();
-        let Some(tracking) = success(request, "attempt-body-assignment") else {
-            return call(
-                request,
-                "attempt-body-assignment",
-                "TicketAssignmentTrackingQuery",
-                json!({"ticket":ticket}),
-            );
-        };
-        let row = tracking.as_array().unwrap().first().unwrap();
-        assert_eq!(row["principal"]["subject_id"], input["subject"]);
         let Some(spawned) = success(request, "attempt-body-spawn") else {
             return call(
                 request,
@@ -134,7 +124,6 @@ impl AttemptModel {
             request,
             "attempt-body",
             ticket,
-            row,
             &spawned,
             &input["spawn"],
             json!([{"kind":"text","content":format!("{ATTEMPT_CODER}{}", json!({"ticket":ticket}))}]),
@@ -609,29 +598,11 @@ async fn launch_fixture(
     ticket.body = "Review the committed fixture source. Request changes for additional evidence, then use a fresh formal request to save approval without changing source or requirements. Keep saved verdict and Git publication independent.".into();
     set_test_ticket_target(&mut ticket, "test-repository", FULL_TARGET);
     let ticket = backend.create(ticket).unwrap().id;
-    ok(
-        h,
-        "PUT",
-        &format!("/api/w/{TEST_WORKSPACE_ID}/tickets/{ticket}/assignments/orchestrator"),
-        json!({
-        "operation_id":"attempt-assign","expected_assignment_id":null,
-        "principal":{"kind":"subject","subject_id":subject}}),
-    )
-    .await;
     if let Some(destination) = linked_ticket {
         let mut linked = NewTicket::new("Independent linked review fixture");
         linked.body = "Publish only the independent source for linked-snapshot validation.".into();
         set_test_ticket_target(&mut linked, "test-repository", FULL_TARGET);
         let linked = backend.create(linked).unwrap().id;
-        ok(
-            h,
-            "PUT",
-            &format!("/api/w/{TEST_WORKSPACE_ID}/tickets/{linked}/assignments/orchestrator"),
-            json!({
-            "operation_id":"attempt-linked-assign","expected_assignment_id":null,
-            "principal":{"kind":"subject","subject_id":subject}}),
-        )
-        .await;
         *destination.lock().unwrap() = Some(linked);
     }
     let conversation = ok(
@@ -696,14 +667,6 @@ async fn run_attempts(reject_publication: bool, move_target: bool) {
         baseline,
         historical,
     } = launch_fixture(&h, reject_publication, None).await;
-    let retained_assignment = serde_json::to_value(
-        h.api
-            .store
-            .list_current_ticket_assignment_tracking(TEST_WORKSPACE_ID, &ticket)
-            .unwrap(),
-    )
-    .unwrap();
-    assert_eq!(retained_assignment.as_array().unwrap().len(), 1);
     let final_mr = tokio::time::timeout(LIMIT, completion.recv())
         .await
         .expect("real child review attempts finish within the existing fixture bound")
@@ -897,14 +860,5 @@ async fn run_attempts(reject_publication: bool, move_target: bool) {
     }
     assert_eq!(git(&root, &["rev-parse", "HEAD"]), source);
     assert!(git(&root, &["status", "--porcelain"]).is_empty());
-    let current = serde_json::to_value(
-        h.api
-            .store
-            .list_current_ticket_assignment_tracking(TEST_WORKSPACE_ID, &ticket)
-            .unwrap(),
-    )
-    .unwrap();
-    // MR review/integration must not replace the Subject's Ticket delegation.
-    assert_eq!(current, retained_assignment);
     assert_eq!(historical_publications(&h), historical);
 }

@@ -153,7 +153,6 @@ async fn ticket_browse_component_performance() {
                     updated_at: item.updated_at,
                     tags: item.tags,
                     current_closure: item.current_closure,
-                    assignment_tracking: item.assignment_tracking,
                 })
                 .collect::<Vec<_>>();
             assert_eq!(projected, new.items);

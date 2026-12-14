@@ -29,7 +29,7 @@ async fn external_session_open_logs_distinguish_unavailable_and_mismatched_conne
             "external_workdir_provider_identity_mismatch",
         ),
     ] {
-        let mut fixture = manual_worker_assignment_fixture().await;
+        let mut fixture = attached_worker_fixture().await;
         let identity = RuntimeIdentityMaterial::generate(&fixture.worker.runtime_id).unwrap();
         configure_runtime_request_auth(&mut fixture.api, &identity, &fixture.worker.runtime_id);
         let grant = ExternalWorkdirGrantRecord {

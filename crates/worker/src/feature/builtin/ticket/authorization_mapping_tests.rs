@@ -213,10 +213,13 @@ async fn native_and_legacy_authorization_channels_do_not_parse_status_prose() {
         for (operation, input) in [
             ("read", json!({})),
             (
+                "implementation_result_query",
+                json!({"result_id":"report-1"}),
+            ),
+            (
                 "tags_set",
                 json!({"operation_key":"set-1","tags":[],"observed":{"tags":[]}}),
             ),
-            ("assignment_tracking_query", json!({})),
         ] {
             assert_rejection(
                 item.call(operation, &args(input), context()).await,
@@ -254,9 +257,6 @@ fn backend_rest_rejection_is_not_reclassified_as_host_preflight() {
     assert!(matches!(error, ToolError::ExecutionFailed(_)));
     assert!(matches!(
         map_ticket_tool_error(error),
-        WipOperationError::Protocol(ProtocolError {
-            code: ProtocolErrorCode::PermissionDenied,
-            ..
-        })
+        WipOperationError::OutcomeUnknown(_)
     ));
 }

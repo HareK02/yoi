@@ -16,8 +16,11 @@ pub(super) fn migrate(conn: &Connection) -> Result<()> {
     storage_formats::verify_history(&tx, 152)?;
     // Ticket owns the post conversion and immutable input snapshot. This does
     // not reinstall Host capture or route any historical post/source again.
-    ticket::migrate_sqlite_ticket_schema_in_transaction(&tx)
-        .map_err(|error| Error::Store(format!("Ticket comment input migration failed: {error}")))?;
+    ticket::migrate_historical_sqlite_ticket_schema_in_transaction(
+        &tx,
+        ticket::HistoricalTicketSchemaTarget::Comments19,
+    )
+    .map_err(|error| Error::Store(format!("Ticket comment input migration failed: {error}")))?;
     tx.execute(
         "INSERT INTO __yoi_schema_migrations(version,name) VALUES(153,?1)",
         [MIGRATION_NAME],
@@ -127,19 +130,32 @@ VALUES('w','delivery-1','{"worker_id":"old-body"}');
 "#).unwrap();
     }
 
+    fn changed_by_retirement(table: &str) -> bool {
+        table.contains("assignment")
+            || table.starts_with("notification_")
+            || matches!(
+                table,
+                "typed_tickets"
+                    | "ticket_schema_migrations"
+                    | "ticket_implementation_delegations"
+                    | "typed_ticket_event_attributes"
+                    | "typed_ticket_related_workers"
+            )
+    }
     fn assert_migrated_without_rewriting_evidence(
         conn: &Connection,
         before: &BTreeMap<String, Vec<Vec<Value>>>,
     ) {
         storage_formats::verify_history(conn, LATEST_SCHEMA_VERSION).unwrap();
         for (table, saved) in before {
-            if [
-                "!schema",
-                "__yoi_schema_migrations",
-                "ticket_schema_migrations",
-                "typed_ticket_events",
-            ]
-            .contains(&table.as_str())
+            if changed_by_retirement(table)
+                || [
+                    "!schema",
+                    "__yoi_schema_migrations",
+                    "ticket_schema_migrations",
+                    "typed_ticket_events",
+                ]
+                .contains(&table.as_str())
             {
                 continue;
             }
@@ -171,21 +187,20 @@ VALUES('w','delivery-1','{"worker_id":"old-body"}');
         assert_eq!(
             rows(
                 conn,
-                "SELECT event_index,assignment_id,body FROM typed_ticket_assignment_comment_inputs ORDER BY event_index"
+                "SELECT name FROM sqlite_schema WHERE name LIKE '%assignment%' AND name NOT LIKE 'merge_request%'"
             ),
-            vec![
-                vec![
-                    Value::Integer(1),
-                    Value::Text("assignment".into()),
-                    Value::Text("Accepted answer".into())
-                ],
-                vec![
-                    Value::Integer(2),
-                    Value::Text("assignment".into()),
-                    Value::Text("Pending answer".into())
-                ],
-            ]
+            Vec::<Vec<Value>>::new()
         );
+        assert!(
+            rows(
+                conn,
+                "SELECT * FROM notification_sources WHERE role IN ('worker','orchestrator')"
+            )
+            .is_empty()
+        );
+        assert!(rows(conn,"SELECT * FROM notification_requests WHERE delivery_id IN ('delivery-1','delivery-2')").is_empty());
+        assert!(!column_exists(conn, "typed_tickets", "assignee").unwrap());
+        assert!(!column_exists(conn, "notification_sources", "assignment_id").unwrap());
         let mut actual = storage_formats::convergence_schema_signature(conn).unwrap();
         let mut fresh = storage_formats::convergence_schema_signature(
             &storage_formats::current_reference().unwrap(),
@@ -197,7 +212,7 @@ VALUES('w','delivery-1','{"worker_id":"old-body"}');
     }
 
     #[test]
-    fn schema152_to153_preserves_post_metadata_notification_evidence_and_reopen() {
+    fn retirement_discards_pending_and_acked_assignment_inputs_preserving_posts_and_reopen() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("comments.db");
         super::super::tests::prepare_retained_schema(&path, 152);
@@ -221,22 +236,27 @@ VALUES('w','delivery-1','{"worker_id":"old-body"}');
                 WorkspaceSchemaMigrationStep {
                     version: 155,
                     name: super::super::job_repository_convergence::MIGRATION_NAME.into(),
-                }
+                },
+                WorkspaceSchemaMigrationStep {
+                    version: 156,
+                    name: crate::user_notifications::MIGRATION_NAME.into()
+                },
+                WorkspaceSchemaMigrationStep {
+                    version: 157,
+                    name: retire_ticket_assignments::MIGRATION_NAME.into()
+                },
             ]
         );
         assert_eq!(snapshot(&conn), before, "preflight must be read-only");
         drop(conn);
         let store = SqliteWorkspaceStore::open_for_test(&path).unwrap();
-        store.with_conn(|conn| {
-            assert_migrated_without_rewriting_evidence(conn, &before);
-            let tx = conn.unchecked_transaction()?;
-            tx.execute("UPDATE typed_ticket_events SET body='Edited presentation' WHERE workspace_id='w' AND ticket_id='t' AND event_index=1", [])?;
-            assert_eq!(rows(&tx, "SELECT body FROM typed_ticket_assignment_comment_inputs WHERE event_index=1"), vec![vec![Value::Text("Accepted answer".into())]]);
-            assert!(tx.execute("UPDATE typed_ticket_assignment_comment_inputs SET body='Rewritten input'", []).is_err());
-            assert!(tx.execute("DELETE FROM typed_ticket_assignment_comment_inputs", []).is_err());
-            tx.rollback()?;
-            Ok(())
-        }).unwrap();
+        store
+            .with_conn(|conn| {
+                assert_migrated_without_rewriting_evidence(conn, &before);
+
+                Ok(())
+            })
+            .unwrap();
         drop(store);
         let reopened = SqliteWorkspaceStore::open_for_test(&path).unwrap();
         reopened
@@ -293,6 +313,14 @@ VALUES('w','delivery-1','{"worker_id":"old-body"}');
                             version: 155,
                             name: super::super::job_repository_convergence::MIGRATION_NAME.into(),
                         },
+                        WorkspaceSchemaMigrationStep {
+                            version: 156,
+                            name: crate::user_notifications::MIGRATION_NAME.into()
+                        },
+                        WorkspaceSchemaMigrationStep {
+                            version: 157,
+                            name: retire_ticket_assignments::MIGRATION_NAME.into()
+                        },
                     ]
                 );
                 assert_eq!(snapshot(&conn), before, "preflight changed source");
@@ -303,7 +331,7 @@ VALUES('w','delivery-1','{"worker_id":"old-body"}');
                         assert_migrated_without_rewriting_evidence(conn, &before);
                     } else {
                         storage_formats::verify_history(conn, LATEST_SCHEMA_VERSION)?;
-                        assert_eq!(table_rows(conn, "typed_ticket_assignment_comment_inputs"), before["typed_ticket_assignment_comment_inputs"]);
+                        assert!(!table_exists(conn,"typed_ticket_assignment_comment_inputs")?);
                         assert_eq!(table_rows(conn, "backend_jobs"), before["backend_jobs"]);
                         assert_eq!(table_rows(conn, "backend_job_attempts"), before["backend_job_attempts"]);
                         assert_eq!(rows(conn, "SELECT * FROM __yoi_schema_migrations WHERE version<=153 ORDER BY version"), before["__yoi_schema_migrations"]);
@@ -344,7 +372,7 @@ VALUES('w','delivery-1','{"worker_id":"old-body"}');
                 storage_formats::verify_history(conn, LATEST_SCHEMA_VERSION)?;
                 assert_eq!(rows(conn, &format!("SELECT * FROM __yoi_schema_migrations WHERE version<={version} ORDER BY version")), before);
                 assert!(table_exists(conn, "backend_job_result_handling")?);
-                assert!(table_exists(conn, "typed_ticket_assignment_comment_inputs")?);
+                assert!(!table_exists(conn, "typed_ticket_assignment_comment_inputs")?);
                 Ok(())
             }).unwrap();
         }
@@ -402,10 +430,14 @@ VALUES('w','delivery-1','{"worker_id":"old-body"}');
         conn: &Connection,
         before: &BTreeMap<String, Vec<Vec<Value>>>,
     ) {
-        storage_formats::verify_history(conn, LATEST_SCHEMA_VERSION).unwrap();
-        assert_eq!(current_schema_version(conn).unwrap(), 155);
+        let version = current_schema_version(conn).unwrap();
+        storage_formats::verify_history(conn, version).unwrap();
+        assert!(version == 155 || version == LATEST_SCHEMA_VERSION);
         for (table, saved) in before {
-            if table != "!schema" && table != "__yoi_schema_migrations" {
+            if table != "!schema"
+                && table != "__yoi_schema_migrations"
+                && (version == 155 || !changed_by_retirement(table))
+            {
                 assert_eq!(&table_rows(conn, table), saved, "rewrote retained {table}");
             }
         }
@@ -419,6 +451,9 @@ VALUES('w','delivery-1','{"worker_id":"old-body"}');
         );
         assert!(table_exists(conn, "backend_job_result_handling").unwrap());
         assert!(table_exists(conn, "repository_unregistration_receipts").unwrap());
+        if version == 155 {
+            return;
+        }
         let mut actual = storage_formats::convergence_schema_signature(conn).unwrap();
         let mut fresh = storage_formats::convergence_schema_signature(
             &storage_formats::current_reference().unwrap(),
@@ -444,10 +479,20 @@ VALUES('w','delivery-1','{"worker_id":"old-body"}');
                 assert_eq!(plan.current_schema_version, 154);
                 assert_eq!(
                     plan.migrations,
-                    vec![WorkspaceSchemaMigrationStep {
-                        version: 155,
-                        name: super::super::job_repository_convergence::MIGRATION_NAME.into(),
-                    }]
+                    vec![
+                        WorkspaceSchemaMigrationStep {
+                            version: 155,
+                            name: super::super::job_repository_convergence::MIGRATION_NAME.into(),
+                        },
+                        WorkspaceSchemaMigrationStep {
+                            version: 156,
+                            name: crate::user_notifications::MIGRATION_NAME.into()
+                        },
+                        WorkspaceSchemaMigrationStep {
+                            version: 157,
+                            name: retire_ticket_assignments::MIGRATION_NAME.into()
+                        },
+                    ]
                 );
                 assert_eq!(snapshot(&conn), before, "preflight must be read-only");
                 drop(conn);

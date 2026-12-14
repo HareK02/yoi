@@ -45,9 +45,11 @@ pub(super) fn converge(conn: &Connection) -> Result<()> {
     let tx = rusqlite::Transaction::new_unchecked(conn, TransactionBehavior::Exclusive)?;
     storage_formats::verify_history(&tx, 153)?;
     if results_first_history(&tx, 153)? {
-        ticket::migrate_sqlite_ticket_schema_in_transaction(&tx).map_err(|error| {
-            Error::Store(format!("Ticket comment input migration failed: {error}"))
-        })?;
+        ticket::migrate_historical_sqlite_ticket_schema_in_transaction(
+            &tx,
+            ticket::HistoricalTicketSchemaTarget::Comments19,
+        )
+        .map_err(|error| Error::Store(format!("Ticket comment input migration failed: {error}")))?;
     } else {
         install(&tx)?;
     }

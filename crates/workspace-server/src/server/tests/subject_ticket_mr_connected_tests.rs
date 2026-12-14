@@ -69,15 +69,6 @@ fn text(request: &agen::llm_client::Request) -> String {
         .collect::<Vec<_>>()
         .join("\n")
 }
-fn waiting(ticket: &str, row: &Value, key: &str) -> Value {
-    json!({"ticket":ticket,"assignment_id":row["assignment_id"],
-        "expected_last_event_id":row["last_event_id"],"operation_key":key,
-        "tracking":{"status":"waiting","waiting_reason":REVIEW_BLOCKER,
-            "progress":"Published source and saved blocker inspected; MR has no independent approval",
-            "next_action":"Continue the independent-review path before any adoption; this control intentionally has no review",
-            "result":null}})
-}
-
 // Creation is deliberately idle and Ticket-free. Observe the exact live
 // attachments, record involvement without assigning Ticket responsibility or
 // granting resources, then submit typed input. OpenMergeRequest binds its own Worker.
@@ -85,7 +76,6 @@ fn record_and_submit(
     request: &agen::llm_client::Request,
     prefix: &str,
     ticket: &str,
-    row: &Value,
     spawned: &Value,
     spawn: &Value,
     segments: Value,
@@ -168,17 +158,6 @@ fn record_and_submit(
     assert_eq!(related["worker_id"], spawned["worker_id"]);
     assert!(related["record_id"].is_string());
     assert_eq!(related["provenance"]["kind"], "added");
-    let tracking_id = format!("{prefix}-retained-assignment");
-    let Some(tracking) = success(request, &tracking_id) else {
-        return Some(call(
-            request,
-            &tracking_id,
-            "TicketAssignmentTrackingQuery",
-            json!({"ticket":ticket}),
-        ));
-    };
-    assert_eq!(tracking.as_array().unwrap(), &[row.clone()]);
-    assert_eq!(row["principal"]["kind"], "subject");
     let submit_id = format!("{prefix}-submit");
     let Some(accepted) = success(request, &submit_id) else {
         return Some(call(
@@ -186,7 +165,7 @@ fn record_and_submit(
             &submit_id,
             "WorkerSendInput",
             json!({
-            "target":worker["target"],"content":"Implement the confirmed Ticket assignment",
+            "target":worker["target"],"content":"Implement the Ticket request",
             "segments":segments}),
         ));
     };
@@ -212,7 +191,7 @@ impl MrModel {
                 .unwrap()
                 .contains("MR normal requirement")
         );
-        // Explicit post-assignment Flow input selected the actual builtin recipe.
+        // Explicit explicit Flow input selected the actual builtin recipe.
         // Tool publication alone is not evidence of this Flow being active.
         let context = format!(
             "{}\n{}",
@@ -322,16 +301,6 @@ impl MrModel {
                 .unwrap()
                 .contains("MR normal requirement")
         );
-        let Some(tracking) = success(request, "mr-body-assignment") else {
-            return call(
-                request,
-                "mr-body-assignment",
-                "TicketAssignmentTrackingQuery",
-                json!({"ticket":ticket}),
-            );
-        };
-        let row = tracking.as_array().unwrap().first().unwrap();
-        assert_eq!(row["principal"]["subject_id"], input["subject"]);
         let Some(spawned) = success(request, "mr-body-spawn") else {
             return call(
                 request,
@@ -344,7 +313,6 @@ impl MrModel {
             request,
             "mr-body",
             ticket,
-            row,
             &spawned,
             &input["spawn"],
             json!([{"kind":"flow","selector":"builtin:coder-review"},
@@ -435,15 +403,7 @@ impl MrModel {
             "{evidence_text}"
         );
         // No approval means WAIT, not a completion call with a made-up event ID,
-        // not a target Git update, not a Ticket conclusion or handling done.
-        if success(request, "mr-body-wait").is_none() {
-            return call(
-                request,
-                "mr-body-wait",
-                "TicketAssignmentTrackingUpdate",
-                waiting(ticket, row, "mr-body-await-independent-review"),
-            );
-        }
+        // not a target Git update or a Ticket conclusion.
         if self.seen.lock().unwrap().insert(ticket.to_owned()) {
             self.evaluated.send(json!({"ticket":ticket,"result_id":result_id,"merge_request_id":mr_id,
                 "source":mr["source"]["ref"],"requirements_digest":requirements["content_digest"],
@@ -562,8 +522,6 @@ async fn ordinary_subject_explicit_coder_review_publishes_mr_and_preserves_unrev
     ticket.body = "MR normal requirement: edit README, validate and publish only the source. Require an independent exact-source review before authorized isolated adoption; do not treat a blocker as a reviewed handoff.".into();
     set_test_ticket_target(&mut ticket, "test-repository", TARGET);
     let ticket = backend.create(ticket).unwrap().id;
-    let assigned = ok(&h, "PUT", &format!("/api/w/{TEST_WORKSPACE_ID}/tickets/{ticket}/assignments/orchestrator"), json!({
-        "operation_id":"mr-connected-assign","expected_assignment_id":null,"principal":{"kind":"subject","subject_id":subject}})).await;
     let conversation = ok(
         &h,
         "POST",
@@ -612,22 +570,6 @@ async fn ordinary_subject_explicit_coder_review_publishes_mr_and_preserves_unrev
     assert_eq!(git(h._dir.path(), &["rev-parse", "HEAD"]), before);
     assert_eq!(fs::read_to_string(root.join("README.md")).unwrap(), CONTENT);
     assert!(git(&root, &["status", "--porcelain"]).is_empty());
-    let tracking = h
-        .api
-        .store
-        .list_current_ticket_assignment_tracking(TEST_WORKSPACE_ID, &ticket)
-        .unwrap()
-        .remove(0);
-    assert_eq!(
-        tracking.assignment_id,
-        assigned["assignment"]["assignment_id"].as_str().unwrap()
-    );
-    let tracking = tracking.tracking.unwrap();
-    assert_eq!(
-        tracking.status,
-        ticket::TicketAssignmentTrackingStatus::Waiting
-    );
-    assert_eq!(tracking.waiting_reason.as_deref(), Some(REVIEW_BLOCKER));
     assert_eq!(
         subjects.current_subject_policy(&subject).unwrap(),
         policy,
@@ -1506,16 +1448,6 @@ impl FullModel {
                 json!({"id":ticket}),
             );
         };
-        let Some(tracking) = success(request, "full-body-assignment") else {
-            return call(
-                request,
-                "full-body-assignment",
-                "TicketAssignmentTrackingQuery",
-                json!({"ticket":ticket}),
-            );
-        };
-        let row = tracking.as_array().unwrap().first().unwrap();
-        assert_eq!(row["principal"]["subject_id"], input["subject"]);
         let Some(coder) = success(request, "full-body-spawn-coder") else {
             return call(
                 request,
@@ -1528,7 +1460,6 @@ impl FullModel {
             request,
             "full-body",
             ticket,
-            row,
             &coder,
             &input["spawn"],
             json!([{"kind":"flow","selector":"builtin:coder-review"},
@@ -1856,7 +1787,7 @@ async fn full_mr_scenario(replace_body: bool, integrate_target: bool) {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 8)]
-async fn stopped_coder_continues_on_another_worker_without_replacing_ticket_assignment() {
+async fn stopped_coder_continues_on_another_worker_through_mr_ownership() {
     full_mr_run(false, true, None, true, false, false).await;
 }
 
@@ -1973,8 +1904,6 @@ async fn full_mr_run(
     }
     set_test_ticket_target(&mut ticket, "test-repository", FULL_TARGET);
     let ticket = backend.create(ticket).unwrap().id;
-    let _assignment = ok(&h,"PUT",&format!("/api/w/{TEST_WORKSPACE_ID}/tickets/{ticket}/assignments/orchestrator"),json!({
-        "operation_id":"full-r2-assign","expected_assignment_id":null,"principal":{"kind":"subject","subject_id":subject}})).await;
     let conversation = ok(
         &h,
         "POST",
@@ -2001,7 +1930,7 @@ async fn full_mr_run(
         "authorization":{"kind":"assignment","assignment":coder_assignment}});
     assert!(
         spawn.get("flow").is_none(),
-        "Flow belongs to post-assignment input"
+        "Flow belongs to explicit input"
     );
     let input = json!({"subject":subject,"ticket":ticket,"spawn":spawn});
     let sent = ok(
@@ -2030,7 +1959,6 @@ async fn full_mr_run(
                 let old = &value["mr"]["worker_assignment"]["worker"];
                 let old_worker = RuntimeWorkerRef::new(old["runtime_id"].as_str().unwrap(), old["worker_id"].as_str().unwrap());
                 body_idle_now(&h, &old_worker).await;
-                let retained = h.api.store.get_current_ticket_worker_assignment(TEST_WORKSPACE_ID, &ticket).unwrap();
                 ok(&h, "POST", &format!("/api/w/{TEST_WORKSPACE_ID}/runtimes/{}/workers/{}/stop", old_worker.runtime_id, old_worker.worker_id), json!({"reason":"test explicit stopped-Coder handoff"})).await;
                 let (new_wd, new_root) = temp_workdir(&h, "continuation-workdir").await;
                 git(&new_root, &["fetch", "origin", FULL_SOURCE]);
@@ -2046,7 +1974,6 @@ async fn full_mr_run(
                     .issue(&h.backend_url, TEST_WORKSPACE_ID, Some(&owner_worker.worker_id), worker_runtime::auth::WORKSPACE_REQUEST_PERMISSION, "PUT", &path, &bytes, i64::try_from(worker_runtime::auth::unix_now_seconds()).unwrap(), 30).unwrap();
                 let (status, assigned) = response(&h.api, Request::builder().method("PUT").uri(&path).header(CONTENT_TYPE, "application/json").header(worker_runtime::auth::RUNTIME_REQUEST_SOURCE_PROOF_HEADER, proof).body(Body::from(bytes)).unwrap()).await;
                 assert_eq!(status, StatusCode::OK, "{assigned}");
-                assert_eq!(serde_json::to_value(h.api.store.get_current_ticket_worker_assignment(TEST_WORKSPACE_ID, &ticket).unwrap()).unwrap(), serde_json::to_value(retained).unwrap());
                 coder_wd = new_wd;
                 coder_root = new_root;
                 ok(&h, "POST", &format!("/api/w/{TEST_WORKSPACE_ID}/runtimes/{}/workers/{}/input", created["runtime_id"].as_str().unwrap(), created["worker_id"].as_str().unwrap()), json!({"content":"Continue existing MR integration","segments":[{"kind":"flow","selector":"builtin:coder-review"},{"kind":"text","content":format!("{FULL_CODER}{}", json!({"ticket":ticket,"existing_mr":mr_id}))}]})).await;

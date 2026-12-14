@@ -243,12 +243,36 @@ pub fn validate_source(host: &PermissionHost, source: &PermissionSource) -> Resu
     Ok(())
 }
 
+// Read existing selections without rebinding immutable authorization identities.
+// Do not call this on proposed policies: unknown or retired leaves are invalid writes.
+fn stored_assignment(source: &AssignmentSource) -> PermissionAssignment {
+    let mut lane = source.assignment();
+    server_api::authorization::prune_retired_ticket_permissions(&mut lane);
+    lane
+}
+
+impl PermissionSource {
+    pub(crate) fn for_current_catalog(mut self) -> Self {
+        self.worker_default =
+            AssignmentSource::from_assignment(&stored_assignment(&self.worker_default));
+        for set in &mut self.sets {
+            let source = AssignmentSource {
+                namespaces: std::mem::take(&mut set.namespaces),
+                ..Default::default()
+            };
+            set.namespaces =
+                AssignmentSource::from_assignment(&stored_assignment(&source)).namespaces;
+        }
+        self
+    }
+}
+
 impl AdoptedSubjectPolicy {
     pub fn current(&self) -> server_api::authorization::CurrentSubjectPolicy {
         server_api::authorization::CurrentSubjectPolicy {
             change_id: self.change_id.clone(),
-            execution: self.source.execution.assignment(),
-            delegation: self.source.delegation.assignment(),
+            execution: stored_assignment(&self.source.execution),
+            delegation: stored_assignment(&self.source.delegation),
             legacy_constraints: self.legacy_constraints.clone(),
             reference_encoding: self.reference_encoding,
         }

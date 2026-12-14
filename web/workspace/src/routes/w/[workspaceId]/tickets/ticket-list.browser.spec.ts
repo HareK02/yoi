@@ -12,9 +12,7 @@ import type {
   TicketBrowseQueryItem,
   TicketBrowseQueryResponse,
 } from "#lib/generated/ticket-api.ts";
-import { loadJson, workspaceApiPath } from "#lib/workspace/api/http.ts";
 import { loadWorkspaceRepositoryList } from "#lib/workspace/api/repositories.ts";
-import { parseBrowserWorkspaceOrchestratorResponse } from "#lib/workspace/api/workers.ts";
 import { compileTicketSearch } from "#lib/workspace/tickets/ticket-search.ts";
 import TicketsPage from "./PageContent.svelte";
 import { load } from "./+page.ts";
@@ -41,7 +39,6 @@ function ticket(id = "1", title = "First ticket"): TicketBrowseQueryItem {
     updated_at: null,
     tags: [],
     current_closure: null,
-    assignment_tracking: [],
   };
 }
 function browse(
@@ -77,15 +74,6 @@ function data(
     queryRequest: compileTicketSearch(search, []),
     tickets: { data: result, error: null },
   } as Data;
-}
-function status(workspaceId = "workspace-a", online = true) {
-  return {
-    workspace_id: workspaceId,
-    online,
-    disposition: "observed",
-    worker: null,
-    diagnostics: [],
-  };
 }
 function repositories(workspaceId = "workspace-a") {
   return {
@@ -138,13 +126,11 @@ afterEach(() => {
   vi.clearAllMocks();
 });
 
-test("actual loader posts browse only; no singleton status request or startup UI and repositories stay lazy", async () => {
+test("actual loader posts browse only; repositories stay lazy", async () => {
   const rows = deferred<Response>();
-  const orchestrator = deferred<Response>();
   const repos = deferred<Response>();
   const request = requests({
     "/api/w/workspace-a/tickets/browse": () => rows.promise,
-    "/api/w/workspace-a/orchestrator": () => orchestrator.promise,
     "/api/w/workspace-a/repositories": () => repos.promise,
   });
   const pending = loadPage(request);
@@ -157,8 +143,6 @@ test("actual loader posts browse only; no singleton status request or startup UI
   rows.resolve(Response.json(browse()));
   const view = render(TicketsPage, { data: await pending });
   expect(await screen.findByText("First ticket")).toBeTruthy();
-  expect(view.container.querySelector(".orchestrator-status")).toBeNull();
-  expect(screen.queryByRole("button", { name: "Start Orchestrator" })).toBeNull();
   expect(request.mock.calls.map(([path]) => path)).toEqual(["/api/w/workspace-a/tickets/browse"]);
   await fireEvent.click(screen.getByRole("button", { name: "Add Ticket" }));
   expect(
@@ -169,7 +153,6 @@ test("actual loader posts browse only; no singleton status request or startup UI
   expect(screen.getByText("Loading repositories…")).toBeTruthy();
   expect(screen.getByText("First ticket")).toBeTruthy();
   repos.resolve(Response.json(repositories()));
-  orchestrator.resolve(Response.json(status()));
   expect(screen.queryByText("Online")).toBeNull();
 });
 
@@ -179,7 +162,6 @@ test("lazy repository HTTP failure is visible and retry enables targetless creat
   const repoRequest = vi.fn().mockReturnValueOnce(first.promise)
     .mockReturnValueOnce(retry.promise);
   const request = requests({
-    "/api/w/workspace-a/orchestrator": async () => Response.json(status()),
     "/api/w/workspace-a/repositories": repoRequest,
   });
   render(TicketsPage, { data: data() });
@@ -220,24 +202,11 @@ test("lazy repository HTTP failure is visible and retry enables targetless creat
     .toBe(false);
 });
 
-test("no singleton status is read even if the compatibility endpoint would fail", async () => {
-  const request = requests({ "/api/w/workspace-a/orchestrator": async () => { throw new Error("No singleton"); } });
-  render(TicketsPage, { data: data() });
-  await flushResponses();
-  expect(request).not.toHaveBeenCalled();
-  expect(screen.getByText("First ticket")).toBeTruthy();
-  expect(screen.queryByText("Checking…")).toBeNull();
-});
-
-test("late prior-Workspace status and repository responses cannot replace current state or finish its pending load", async () => {
-  const oldStatus = deferred<Response>();
+test("late prior-Workspace repository responses cannot replace current state or finish its pending load", async () => {
   const oldRepos = deferred<Response>();
-  const newStatus = deferred<Response>();
   const newRepos = deferred<Response>();
   requests({
-    "/api/w/workspace-a/orchestrator": () => oldStatus.promise,
     "/api/w/workspace-a/repositories": () => oldRepos.promise,
-    "/api/w/workspace-b/orchestrator": () => newStatus.promise,
     "/api/w/workspace-b/repositories": () => newRepos.promise,
   });
   const view = render(TicketsPage, { data: data() });
@@ -254,7 +223,6 @@ test("late prior-Workspace status and repository responses cannot replace curren
   await fireEvent.input(screen.getByLabelText("Title"), {
     target: { value: "Current draft" },
   });
-  oldStatus.resolve(Response.json(status("workspace-a", false)));
   oldRepos.resolve(Response.json(repositories("workspace-a")));
   await flushResponses();
   expect(screen.queryByText("Checking…")).toBeNull();
@@ -265,7 +233,6 @@ test("late prior-Workspace status and repository responses cannot replace curren
       .disabled,
   ).toBe(true);
   expect(screen.getByText("Current Workspace ticket")).toBeTruthy();
-  newStatus.resolve(Response.json(status("workspace-b")));
   newRepos.resolve(Response.json(repositories("workspace-b")));
   expect(screen.queryByText("Online")).toBeNull();
   await waitFor(() =>
@@ -328,7 +295,7 @@ test("failed totals are unavailable, never loaded-count or zero, and retry retai
 test("controlled loader-to-component timing isolates the former blocking Promise.all dependency gate", async () => {
   // A local dependency-gating comparison, NOT a production latency benchmark.
   // Both arms use the actual current browse loader/parser and real Svelte component.
-  // The baseline restores only the old Promise.all wait for status + repositories;
+  // The baseline restores only the old Promise.all wait for repositories;
   // it deliberately does not emulate the old enriched query's backend work.
   const delays = { tickets: 20, secondary: 100 };
   const measurements: Record<string, number> = {};
@@ -344,8 +311,6 @@ test("controlled loader-to-component timing isolates the former blocking Promise
     const request = requests({
       "/api/w/workspace-a/tickets/browse": () =>
         delayed(browse(), delays.tickets),
-      "/api/w/workspace-a/orchestrator": () =>
-        delayed(status(), delays.secondary),
       "/api/w/workspace-a/repositories": () =>
         delayed(repositories(), delays.secondary),
     });
@@ -353,12 +318,6 @@ test("controlled loader-to-component timing isolates the former blocking Promise
     const page = blocking
       ? (await Promise.all([
         loadPage(request),
-        loadJson(
-          request,
-          workspaceApiPath("workspace-a", "/orchestrator"),
-          undefined,
-          parseBrowserWorkspaceOrchestratorResponse,
-        ),
         loadWorkspaceRepositoryList(request, "workspace-a"),
       ]))[0]
       : await loadPage(request);

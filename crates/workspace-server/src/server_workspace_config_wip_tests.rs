@@ -277,7 +277,7 @@ async fn assert_config_catalog(runtime: &worker::wip::WipRuntime, attached: &Att
 // WIP adapter -> signed Backend router -> temporary canonical store and its existing evaluator.
 // Only HTTP transport is in-process; response loss is injected after real commit dispatch.
 struct ConfigBatchWipFixture {
-    backend: ManualCoderAssignmentFixture,
+    backend: AttachedWorkerFixture,
     client: Arc<ConfigRouterClient>,
     wip: worker::wip::WipRuntime,
 }
@@ -303,7 +303,7 @@ fn config_batch_runtime(client: Arc<ConfigRouterClient>) -> worker::wip::WipRunt
 }
 impl ConfigBatchWipFixture {
     async fn new() -> Self {
-        let mut backend = manual_worker_assignment_fixture().await;
+        let mut backend = attached_worker_fixture().await;
         let identity = RuntimeIdentityMaterial::generate(&backend.worker.runtime_id).unwrap();
         configure_runtime_request_auth(&mut backend.api, &identity, &backend.worker.runtime_id);
         grant(&backend.api, &backend.worker, Access::ReadWrite).await;
@@ -870,7 +870,7 @@ async fn workspace_config_apply_known_rejection_differs_from_lost_response_witho
 async fn workspace_config_real_selected_invoke_backend_wip_edit_create_delete_import_and_unknown() {
     use worker::feature::builtin::workspace_config::wip::mount_workspace_config_wip;
     use worker::feature::builtin::workspace_config::{CONTENT_ROOT, WorkspaceConfigFeature};
-    let mut fixture = manual_worker_assignment_fixture().await;
+    let mut fixture = attached_worker_fixture().await;
     let identity = RuntimeIdentityMaterial::generate(&fixture.worker.runtime_id).unwrap();
     configure_runtime_request_auth(&mut fixture.api, &identity, &fixture.worker.runtime_id);
     let granted = grant(&fixture.api, &fixture.worker, Access::ReadWrite).await;
@@ -1405,7 +1405,7 @@ async fn workspace_config_actual_remote_and_embedded_clients_use_authenticated_w
     };
     let root = restored_parent_control_tests::connected_restore_tempdir();
     // Remote Runtime-owned HTTP adapter, including its real request signer.
-    let mut fixture = manual_worker_assignment_fixture().await;
+    let mut fixture = attached_worker_fixture().await;
     let identity = RuntimeIdentityMaterial::generate(&fixture.worker.runtime_id).unwrap();
     configure_runtime_request_auth(&mut fixture.api, &identity, &fixture.worker.runtime_id);
     let claims = Arc::new(Mutex::new(Vec::new()));

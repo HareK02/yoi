@@ -179,7 +179,6 @@ impl SqliteWorkspaceAuthority {
                         updated_at,
                         tags: vec![],
                         current_closure: None,
-                        assignment_tracking: vec![],
                     })
                 })
                 .collect::<Result<Vec<_>>>()?
@@ -257,51 +256,6 @@ fn browse_predicates(
               ON h.workspace_id=m.workspace_id AND h.ticket_id=m.ticket_id AND h.operation_key=m.closure_operation_key
             WHERE m.workspace_id=t.workspace_id AND m.ticket_id=t.ticket_id
               AND json_extract(h.judgment_json,'$.action.reason')=json_extract({reason},'$'))"));
-    }
-    if query.assigned_principal.is_some() || query.handling_status.is_some() {
-        let mut terms = vec![
-            "c.workspace_id=t.workspace_id".to_string(),
-            "c.ticket_id=t.ticket_id".into(),
-        ];
-        if let Some(principal) = &query.assigned_principal {
-            use ticket::TicketAssignmentPrincipalSnapshot::*;
-            terms.push(match principal {
-                Subject { subject_id } => format!(
-                    "a.principal_kind='subject' AND a.principal_id={}",
-                    bind(subject_id.clone())
-                ),
-                WorkspaceAgent { agent_key } => format!(
-                    "a.principal_kind='workspace_agent' AND a.principal_id={}",
-                    bind(agent_key.clone())
-                ),
-                User { account_id } => format!(
-                    "a.principal_kind='user' AND a.principal_id={}",
-                    bind(account_id.clone())
-                ),
-                Worker {
-                    runtime_id,
-                    worker_id,
-                } => format!(
-                    "a.principal_kind='worker' AND a.runtime_id={} AND a.worker_id={}",
-                    bind(runtime_id.clone()),
-                    bind(worker_id.clone())
-                ),
-            });
-        }
-        if let Some(status) = &query.handling_status {
-            let status = match status {
-                ticket::TicketAssignmentTrackingStatus::Waiting => "waiting",
-                ticket::TicketAssignmentTrackingStatus::Inprogress => "inprogress",
-                ticket::TicketAssignmentTrackingStatus::Done => "done",
-            };
-            terms.push(format!(
-                "a.role='orchestrator' AND json_extract(a.tracking_json,'$.status')={}",
-                bind(status.into())
-            ));
-        }
-        predicates.push(format!("EXISTS (SELECT 1 FROM ticket_current_worker_assignments c
-            JOIN ticket_worker_assignments a ON a.workspace_id=c.workspace_id AND a.ticket_id=c.ticket_id AND a.assignment_id=c.assignment_id AND a.role=c.role
-            WHERE {})", terms.join(" AND ")));
     }
     for tag in &query.tag_ids {
         let tag = bind(tag.clone());
@@ -414,37 +368,6 @@ fn enrich_page(
             author: entry.author,
             at: entry.at,
         });
-    }
-    // Current Orchestrator projections only, exactly as TicketQueryItem. Legacy
-    // unknown handling retains its real Assign observation without inventing status.
-    let mut statement = conn.prepare(&format!("SELECT a.ticket_id,json_object(
-        'workspace_id',a.workspace_id,'ticket_id',a.ticket_id,'assignment_id',a.assignment_id,'role',a.role,
-        'principal',json(CASE a.principal_kind
-          WHEN 'subject' THEN json_object('kind','subject','subject_id',a.principal_id)
-          WHEN 'workspace_agent' THEN json_object('kind','workspace_agent','agent_key',a.principal_id)
-          WHEN 'user' THEN json_object('kind','user','account_id',a.principal_id)
-          WHEN 'worker' THEN json_object('kind','worker','runtime_id',a.runtime_id,'worker_id',a.worker_id) END),
-        'assigned_by',a.assigned_by,'assigned_at',a.assigned_at,'release',NULL,'current',json('true'),
-        'tracking',json(a.tracking_json),'last_event_id',CASE
-          WHEN a.tracking_json IS NULL AND a.last_tracking_event_id IS NULL THEN (
-            SELECT e.event_id FROM ticket_worker_assignment_events e
-            WHERE e.workspace_id=a.workspace_id AND e.ticket_id=a.ticket_id AND e.assignment_id=a.assignment_id
-              AND e.role='orchestrator' AND e.action IN ('assigned','reassigned')
-              AND NOT EXISTS (SELECT 1 FROM typed_ticket_assignment_tracking_history h
-                WHERE h.workspace_id=a.workspace_id AND h.ticket_id=a.ticket_id AND h.assignment_id=a.assignment_id)
-            ORDER BY e.rowid LIMIT 1)
-          ELSE a.last_tracking_event_id END,
-        'updated_at',a.tracking_updated_at,'migration_diagnostic',a.tracking_migration_diagnostic)
-        FROM ticket_current_worker_assignments c JOIN ticket_worker_assignments a
-          ON a.workspace_id=c.workspace_id AND a.ticket_id=c.ticket_id AND a.assignment_id=c.assignment_id AND a.role=c.role
-        WHERE c.workspace_id=?1 AND c.ticket_id IN ({ids}) AND c.role='orchestrator'
-        ORDER BY a.ticket_id,a.assignment_id"))?;
-    let mut rows = statement.query(params_from_iter(values.iter()))?;
-    while let Some(row) = rows.next()? {
-        let id: String = row.get(0)?;
-        items[positions[&id]]
-            .assignment_tracking
-            .push(decode_json(&row.get::<_, String>(1)?)?);
     }
     Ok(())
 }

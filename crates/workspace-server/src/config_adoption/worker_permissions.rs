@@ -31,7 +31,7 @@ fn current_source(
             "Workspace permission projection identity mismatch".into(),
         ));
     }
-    policy_config::source(&evaluation)
+    policy_config::source(&evaluation).map(policy_config::PermissionSource::for_current_catalog)
 }
 
 fn require_workspace(workspace: &str, host: &PermissionHost) -> Result<()> {

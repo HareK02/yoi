@@ -50,49 +50,44 @@ must not subsequently be recomputed from display position; existing attributes a
 not overwritten. Initial edit metadata comes only from the last known body-edit
 record (`changes` includes `body`), never a later title-only edit. Missing or empty
 creator identities remain explicitly nullable, not inferred from later editors.
-The retained base SQL and frozen fixture schemas remain unchanged; fresh creation
-composes the ordered post migration.
+The frozen fixture schemas remain unchanged; fresh creation
+installs the current schema directly.
 
 ## Related Workers
 
 [`TicketRelatedWorkerRecord`] is append-only participation evidence, not responsibility
 or execution authority. It retains stable Runtime/Worker identifiers without a registry
 foreign key or live lookup. The Host authenticates and authorizes the Ticket before
-calling storage, including on exact replay. Original Worker assignment identities and
-roles migrate as legacy provenance, preserving actor/time; pending and failed assignment
-operations are not success evidence. The original assignment-history reader remains
-available for consumers that need only the source history.
+calling storage, including on exact replay. Historical participation retains the
+Runtime and Worker, actor, and time without restoring a role or granting authority.
 
-## Conversation and retained responsibility schema
+## Conversation
 
 New requests, continuations and replies use `TicketConversationComment` with stable
-User/Subject authors and typed mentions. There is no sole-assignee requirement;
-conversation membership creates neither handling obligations nor execution/resource
+User/Subject authors and typed mentions.
+Conversation membership creates neither work obligations nor execution/resource
 authority. The Host still authenticates authors, authorizes Ticket/recipient access,
 and owns delivery. Store component tests do not substitute for those checks.
 
-`sqlite_answer_ticket_assignment_in_transaction` retains the old wire/input shape
-for exact receipt replay only. A fresh key is rejected without appending a post,
-input, tracking event or delivery source. Exact replay checks the original Ticket,
-full input, source and actor; it never rewrites the immutable receipt or redelivers
-history. Existing assignment identity, singleton constraints, handling, pending
-input/delivery and history remain available for ongoing legacy work. This retirement
-requires no data rewrite, new schema version or removal of the historical unique index.
+Component 20 removes the old single-assignee and self-reported handling history,
+including dedicated input snapshots, tracking receipts and the assignee field.
+It preserves ordinary posts, replies, mentions, their replay inputs, and the current
+text and event references of previously converted comments. No migration emits a
+new request or delivery. Explicit Worker additions retain exact replay; historical
+participation uses independent record IDs.
 
 `TicketBackend::queue_ready` / `TicketBackendOperation::QueueReady` and the legacy
 `TicketQueue` tool reject new admission without modifying the Ticket or creating
-notification sources. QueueReady has no keyed receipt to replay. Old queued metadata,
-routing events and their attributes remain readable and available to the Host's
-pending-delivery machinery; retirement never rewrites or redelivers those inputs.
+notification sources. QueueReady has no keyed receipt to replay. Old queued metadata
+and routing events are inert history, not a source of new work.
 Dependency checks remain read-only context, not queue admission authority. Their
 historical DTO retains `queue_guard` and `queue_tickets`, but eligibility is always
 false with an explicit retirement reason/blocker and the candidate list is empty.
 Dependency blockers remain available separately and within the guard's context;
 case state and overlays cannot revive queue admission.
 
-Component migration 14 owns the Subject principal CHECKs and assignment/current,
-operation, and legacy tracking/history guards. Fresh standalone stores and Workspace
-hosts use the same `migrate_sqlite_ticket_schema_in_transaction(&Connection)` startup
+Fresh standalone stores and Workspace hosts use the same
+`migrate_sqlite_ticket_schema_in_transaction(&Connection)` startup
 composition; the host owns its surrounding transaction, authentication, live Subject
 body bindings, delivery/start fences, and notification routing. Request paths only
 verify the owning schema and never install a host-dependent fixture or fallback.
@@ -107,18 +102,3 @@ Original baseline receipts are retained, including v6–9 baselines; their order
 v7/10 composition receipts are appended instead of overwriting the baseline. Previously
 retained normalized baseline10 histories remain supported. Neither composer is a
 request-path API or a grant of legacy execution authority.
-
-The additive migration leaves applied core/tracking SQL unchanged. It preflights
-complete known table generations (standalone or Workspace-parent FKs), widens only
-the three principal CHECKs with exact-SQL CAS, restores `writable_schema` on failure,
-and checks integrity before accepting the migration. This avoids rebuilding immutable
-parents and their host-owned FK graph inside a host transaction. Unsupported/mixed
-tables and weakened guards fail closed; a trigger name alone never selects a schema
-generation. Migration history selects the exact verified contract.
-
-Old `workspace_agent` relationships, handling/results, audit source JSON, and receipts
-remain readable as historical data, with a nonoperational diagnostic. They are not
-converted to an arbitrary Subject or replayed as new input. New work is requested
-through ordinary conversation, not Assign/reissue. Retained tracking sources use the
-Rust/JSON field `subject_id`; historical `agent_key` audit JSON remains an unmodified
-JSON value, not an alias accepted as current Subject authority.

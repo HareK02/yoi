@@ -457,7 +457,7 @@ async fn personal_post_feed_ws_exact_read_reconnect_and_current_visibility() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn personal_rollback_auth_and_import_without_new_ws_fanout() {
+async fn personal_rollback_auth_and_reopen_without_new_ws_fanout() {
     let f = Fixture::new().await;
     let ticket = f.ticket().await;
     let (url, _server) = socket_server(&f).await;
@@ -519,24 +519,23 @@ async fn personal_rollback_auth_and_import_without_new_ws_fanout() {
         )
         .await;
     }
-    // Isolated historical fixture: remove only the new component and restore the
-    // prior fresh-baseline receipt. The production store opener applies migration.
-    f.conn().execute_batch("DROP TRIGGER user_notification_created; DROP TRIGGER user_notification_read_changed; DROP TRIGGER user_notification_identity_immutable; DROP TABLE user_notification_changes; DROP TABLE user_notifications; UPDATE __yoi_schema_migrations SET version=155 WHERE version=156;").unwrap();
+    // The retained-155 fixture in src/user_notifications.rs exercises import.
+    // Keep the HTTP/WS fixture on its real schema during reopen and replay.
     drop(SqliteWorkspaceStore::open(&f.path).unwrap());
-    let imported = f.feed("").await;
-    assert_eq!(imported["items"].as_array().unwrap().len(), 1);
+    let reopened = f.feed("").await;
+    assert_eq!(reopened["items"].as_array().unwrap().len(), 1);
     assert_eq!(
-        imported["items"][0]["target"]["event_ref"],
+        reopened["items"][0]["target"]["event_ref"],
         post["event_ref"]
     );
     assert!(
         tokio::time::timeout(Duration::from_millis(40), socket.next())
             .await
             .is_err(),
-        "migration never fans out"
+        "reopen never fans out"
     );
     f.post(&ticket, "rollback", StatusCode::OK).await;
-    assert_eq!(f.feed("").await, imported);
+    assert_eq!(f.feed("").await, reopened);
     assert!(
         tokio::time::timeout(Duration::from_millis(40), socket.next())
             .await

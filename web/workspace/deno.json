@@ -25,7 +25,7 @@
     "test:browser:chat-history": "cd ../.. && deno run --config tools/web-ux/deno.json -A tools/web-ux/browser-tests/chat_history_review.ts after",
     "test:browser:permissions": "mkdir -p .svelte-kit/permissions-tmp && TMPDIR=$PWD/.svelte-kit/permissions-tmp deno test --unstable-sloppy-imports --config ../../tools/web-ux/deno.json --allow-env --allow-net --allow-read --allow-write --allow-run --allow-sys test/visual-review/permissions.browser.test.ts",
     "test:browser:merge-requests": "deno run --config ../../tools/web-ux/deno.json -A test/visual-review/merge-requests.browser.ts",
-    "test:browser:subject-handling": "deno test --config ../../tools/web-ux/deno.json --allow-env --allow-net --allow-read --allow-write --allow-run --allow-sys test/visual-review/subject-handling.browser.test.ts",
+    "test:browser:ticket-conversation": "deno run --config ../../tools/web-ux/deno.json --allow-env --allow-net --allow-read --allow-write --allow-run --allow-sys test/visual-review/ticket-conversation.browser.ts",
     "test:ticket:real-api": "cd ../.. && deno task test:ticket:real-api",
     "test:drive:real-api": "cd ../.. && cargo test -p yoi-workspace-server --lib drive_web_roundtrip_tests -- --ignored",
     "build": "deno run -A npm:vite@8.3.2 build",

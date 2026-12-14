@@ -256,19 +256,16 @@ async fn public_worker_spawn_refuses_legacy_scoped_authority_without_broadening_
     let counts = || {
         api.config_store
             .with_conn(|conn| {
-                Ok([
-                    "worker_create_reservations",
-                    "core_worker_execution_grants",
-                    "ticket_assignment_operations",
-                ]
-                .map(|table| {
-                    conn.query_row(
-                        &format!("SELECT count(*) FROM {table} WHERE workspace_id=?1"),
-                        [TEST_WORKSPACE_ID],
-                        |r| r.get::<_, i64>(0),
-                    )
-                    .unwrap()
-                }))
+                Ok(
+                    ["worker_create_reservations", "core_worker_execution_grants"].map(|table| {
+                        conn.query_row(
+                            &format!("SELECT count(*) FROM {table} WHERE workspace_id=?1"),
+                            [TEST_WORKSPACE_ID],
+                            |r| r.get::<_, i64>(0),
+                        )
+                        .unwrap()
+                    }),
+                )
             })
             .unwrap()
     };

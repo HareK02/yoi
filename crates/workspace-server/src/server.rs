@@ -10,19 +10,8 @@
 //! workspace_admission. Generated contract routers and registered WS routes define
 //! production entry points. Test helpers do not imply unauthenticated production routes.
 //!
-//! # Tickets and Orchestrators
-//!
-//! Ticket case judgments, assignment handling, operational delivery/start evidence and Worker
-//! lifecycle are separate authorities. Open is not queued; closed need not mean fulfilled. Case
-//! judgment requires no universal Repository/MR approval gate and handling done is not closure.
-//! Current authenticated role/source constraints govern mutations, never model role text.
-//!
-//! Assign commits delegation and input origin before notification. Startup, create/replacement,
-//! accepted Restore and Running-to-Idle attention use the same durable pending-input scan; waiting
-//! alone and subscription snapshots are not new inputs. Clear/reissue/close fence old inputs;
-//! reopen alone revives no work rights. Runtime acceptance is not model processing or progress.
-//! Runtime spawning, Workdir links and actual work claims keep their own durable guards.
-//! This coordinates notifications, not a general event queue or worktree layout policy.
+//! Ticket case judgments, conversations, Worker execution and MR ownership are
+//! separate authorities. Participation and model roles do not grant access.
 
 use subjektiv::api::*;
 mod attachment_failure;
@@ -175,9 +164,9 @@ use server_api::{
     WorkspaceWorkerDiscoveryItem, WorkspaceWorkerDiscoveryPage, WorkspaceWorkerSubject,
 };
 use server_api::{
-    AttachmentUploadCancelResponse, AttachmentUploadGrantResponse, RestoreTicketAssignmentQuery,
-    RuntimeWorkersQuery, RuntimeWorkersStatusFilter, WorkerFileDeleteResponse,
-    WorkerFileUploadQuery, WorkerFileUploadResponse,
+    AttachmentUploadCancelResponse, AttachmentUploadGrantResponse, RuntimeWorkersQuery,
+    RuntimeWorkersStatusFilter, WorkerFileDeleteResponse, WorkerFileUploadQuery,
+    WorkerFileUploadResponse,
 };
 use sha2::{Digest, Sha256};
 use ticket::{
@@ -252,9 +241,8 @@ use crate::hosts::{
     WorkerInputKind, WorkerInputRequest, WorkerInputResult, WorkerLifecycleRequest,
     WorkerLifecycleResult, WorkerSpawnAcceptanceEvidence, WorkerSpawnAcceptanceRequirement,
     WorkerSpawnIntent, WorkerSpawnRequest, WorkerSpawnResult, WorkerSpawnWorkingDirectoryRequest,
-    WorkerTicketAssignmentRequest, WorkspaceRuntimeAuthorization,
-    is_disallowed_remote_runtime_address, is_loopback_runtime_origin,
-    worker_spawn_create_fingerprint, workspace_worker_summary,
+    WorkspaceRuntimeAuthorization, is_disallowed_remote_runtime_address,
+    is_loopback_runtime_origin, worker_spawn_create_fingerprint, workspace_worker_summary,
 };
 use crate::observation::{
     BackendObservationProxy, ObservationProxyError, RuntimeObservationSource,
@@ -278,14 +266,13 @@ use crate::runtime_settings::RuntimeConfigSchemaProvider;
 use crate::runtime_subscription::RuntimeSubscriptionBroker;
 use crate::skills;
 #[cfg(test)]
-use crate::store::{AccountRecord, TicketWorkerAssignmentRecord};
+use crate::store::AccountRecord;
 use crate::store::{
     ApiTokenRecord, AuthChallengeRecord, BrowserSessionRecord, ControlPlaneStore,
     DeviceLoginFlowRecord, ExternalWorkdirGrantRecord, FlowSourceRecord,
     PasskeyAuthenticationBinding, PasskeyCredentialRecord, PasskeyRegistrationTarget,
     RepositoryInsertOutcome, RepositoryRecord, RuntimeRemovalOperation,
-    RuntimeRemovalOperationState, TicketAssignmentPrincipal, TicketAssignmentRole,
-    TicketRoleAssignmentRecord, UserRecord, WorkdirCreateCredentialCandidate,
+    RuntimeRemovalOperationState, UserRecord, WorkdirCreateCredentialCandidate,
     WorkdirCreateCredentialCandidateRole, WorkdirCreateOperationRecord, WorkdirRegistryRecord,
     WorkdirRegistrySource, WorkerControlGrantRecord, WorkerRegistryRecord, WorkerWorkdirLinkRecord,
     WorkspaceRecord, WorkspaceResourceKind,
@@ -2297,63 +2284,7 @@ impl workdir::WorkdirSession for ExternalProviderWorkdirSession {
 
 #[path = "notification_delivery.rs"]
 mod notification_delivery;
-use crate::store::NotificationFailureCode;
-use notification_delivery::{
-    assignment_delivery_key, record_notification_failure, recover_ticket_notifications,
-};
-
-// Per-recipient reservation. No lock is held across Runtime calls: subscription
-// callbacks may reenter the attention path while send_input runs.
-#[derive(Default)]
-struct OrchestratorAttentionState {
-    sending: bool,
-    input_recheck: bool,
-    accepted: Option<OrchestratorAttentionDelivery>,
-    pending: Option<OrchestratorAttentionDelivery>,
-}
-
-#[derive(Clone)]
-struct OrchestratorAttentionDelivery {
-    #[cfg(test)]
-    content: String,
-    fingerprint: String,
-    request_id: String,
-    input: crate::store::TicketAssignmentDelivery,
-}
-
-struct OrchestratorAttentionReservation(Option<Arc<Mutex<OrchestratorAttentionState>>>);
-
-impl OrchestratorAttentionReservation {
-    fn complete(mut self) -> bool {
-        let state = self.0.take().expect("active attention reservation");
-        let mut state = state.lock().unwrap_or_else(|p| p.into_inner());
-        // Release and take deferred input checks atomically. A committed input or
-        // Restore arriving before release is ours to drain; one after release
-        // can reserve its own check.
-        state.sending = false;
-        std::mem::take(&mut state.input_recheck)
-    }
-}
-
-impl Drop for OrchestratorAttentionReservation {
-    fn drop(&mut self) {
-        if let Some(state) = &self.0 {
-            state.lock().unwrap_or_else(|p| p.into_inner()).sending = false;
-        }
-    }
-}
-
-fn orchestrator_attention_state(
-    api: &WorkspaceApi,
-    worker: &RuntimeWorkerRef,
-) -> Arc<Mutex<OrchestratorAttentionState>> {
-    api.orchestrator_attention
-        .lock()
-        .unwrap_or_else(|p| p.into_inner())
-        .entry(worker.clone())
-        .or_default()
-        .clone()
-}
+use notification_delivery::{record_notification_failure, recover_ticket_notifications};
 
 #[cfg(test)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -2384,8 +2315,6 @@ pub struct WorkspaceApi {
     runtime_binding_expectations: Arc<RwLock<HashMap<(String, String), WorkspaceRuntimeBinding>>>,
     companion: Arc<CompanionConsole>,
     orchestrator_spawn_lock: Arc<std::sync::Mutex<()>>,
-    orchestrator_attention:
-        Arc<Mutex<HashMap<RuntimeWorkerRef, Arc<Mutex<OrchestratorAttentionState>>>>>,
     notification_delivery_lifecycle: Arc<notification_delivery::NotificationDeliveryLifecycle>,
     backend_job_drain_requests: Arc<AtomicU64>,
     backend_job_recovery: Arc<backend_job_recovery::RecoveryOwners>,
@@ -2522,11 +2451,6 @@ impl WorkerRemovalFailure {
             E::Blocked(blockers) if !blockers.is_empty() => {
                 let cause = if blockers.iter().all(|b| matches!(b, B::Hold)) {
                     C::RemovalHeld
-                } else if blockers
-                    .iter()
-                    .all(|b| matches!(b, B::PendingTicketClaim { .. }))
-                {
-                    C::RemovalTicketClaimPending
                 } else {
                     C::RemovalBlocked
                 };
@@ -2701,7 +2625,6 @@ impl WorkerRemovalService {
         let lifecycle_request = WorkerLifecycleRequest {
             stop_intent: None,
             reason: Some("Backend spawn finalize failed; compensating Runtime Worker".to_string()),
-            ticket_assignment: None,
         };
         let cancellation = runtime.cancel_worker(worker_ref, lifecycle_request.clone());
         let stop = runtime.stop_worker(worker_ref, lifecycle_request);
@@ -3925,7 +3848,7 @@ impl WorkspaceServerApi {
             return Ok(None);
         };
         if workspace.state == "active" {
-            let hook = tokio::spawn(run_orchestrator_turn_end_hook(api.clone()));
+            let hook = tokio::spawn(run_notification_recovery_hook(api.clone()));
             self.hook_handles
                 .lock()
                 .await
@@ -4891,12 +4814,7 @@ fn canonical_ticket_operation_workspace_id(path: &str) -> Option<&str> {
                 None => true,
                 Some(id) => !id.is_empty() && segments.next().is_none(),
             },
-            "case" | "assignment-diagnostics" | "assignment-answer" => segments.next().is_none(),
-            "assignment-tracking" => match segments.next() {
-                None => true,
-                Some("history" | "assignments") => segments.next().is_none(),
-                _ => false,
-            },
+            "case" => segments.next().is_none(),
             _ => false,
         })
     .then_some(workspace_id)
@@ -5628,7 +5546,6 @@ impl WorkspaceApi {
             companion,
             orchestrator_spawn_lock: Arc::new(std::sync::Mutex::new(())),
             notification_delivery_lifecycle: Arc::new(Default::default()),
-            orchestrator_attention: Arc::new(Mutex::new(HashMap::new())),
             backend_job_drain_requests: Arc::new(AtomicU64::new(0)),
             #[cfg(not(test))]
             backend_job_recovery: Arc::default(),
@@ -6494,7 +6411,6 @@ impl WorkspaceApi {
                     WorkerLifecycleRequest {
                         stop_intent: None,
                         reason: Some(format!("Backend Job attempt {attempt_id} cleanup")),
-                        ticket_assignment: None,
                     },
                 ) {
                     Ok(result) if result.state == InternalWorkerOperationState::Accepted => {}
@@ -8031,184 +7947,6 @@ fn effective_worker_workdir_capabilities(
         .intersection(worker_workdir_source_capabilities(api, worker, workdir)?))
 }
 
-#[derive(Clone, Debug)]
-struct ManualTicketWorkerWorkdirBinding {
-    original_links: Vec<WorkerWorkdirLinkRecord>,
-    effective_links: Vec<WorkerWorkdirLinkRecord>,
-    runtime_attachments: Vec<LogicalWorkdirAttachment>,
-}
-
-fn validate_manual_ticket_worker_workdir_binding(
-    api: &WorkspaceApi,
-    worker: &RuntimeWorkerRef,
-    ticket_id: &str,
-    selected: &[server_api::TicketWorkerAttachmentBinding],
-) -> ApiResult<ManualTicketWorkerWorkdirBinding> {
-    let targets = validated_ticket_resource_targets(api, ticket_id)?;
-    let original_links = api
-        .store
-        .list_worker_workdir_links(&api.config.workspace_id, worker)?
-        .into_iter()
-        .filter(|link| link.unlinked_at.is_none())
-        .collect::<Vec<_>>();
-    // An existing Worker must explicitly bind every retained connection. Assignment
-    // alone cannot silently inherit unrelated Repository or ExternalGrant authority.
-    if selected.len() != original_links.len()
-        || original_links.iter().any(|link| {
-            selected
-                .iter()
-                .filter(|selection| {
-                    selection.alias == link.alias
-                        && selection.working_directory_id == link.workdir_id
-                        && selection.connection_id == link.connection_id
-                })
-                .count()
-                != 1
-        })
-    {
-        return Err(Error::TicketAssignmentConflict(
-            "explicit Worker claim must name the exact live Workdir connections; detach unwanted resources before claiming"
-                .to_string(),
-        ).into());
-    }
-    let mut aliases = HashSet::new();
-    let mut workdir_ids = HashSet::new();
-    let mut covered_repositories = HashSet::new();
-    let mut effective_links = Vec::with_capacity(original_links.len());
-    let mut runtime_attachments = Vec::with_capacity(original_links.len());
-
-    for link in &original_links {
-        if !aliases.insert(link.alias.clone()) {
-            return Err(Error::InvalidInput(format!(
-                "Ticket `{ticket_id}` Worker attachment alias `{}` appears more than once",
-                link.alias
-            ))
-            .into());
-        }
-        if !workdir_ids.insert(link.workdir_id.clone()) {
-            return Err(Error::InvalidInput(format!(
-                "Ticket `{ticket_id}` Workdir `{}` appears more than once",
-                link.workdir_id
-            ))
-            .into());
-        }
-        let workdir = api
-            .store
-            .get_workdir_registry(&api.config.workspace_id, &link.workdir_id)?
-            .ok_or_else(|| {
-                ApiError::from(Error::Config(format!(
-                    "unknown working directory `{}` in this Workspace",
-                    link.workdir_id
-                )))
-            })?;
-        if workdir.materialization_status != "present" {
-            return Err(Error::InvalidInput(format!(
-                "Ticket `{ticket_id}` attachment `{}` Workdir `{}` is not present",
-                link.alias, link.workdir_id
-            ))
-            .into());
-        }
-        if let WorkdirRegistrySource::WorkspaceConfig { grant_id } = &workdir.source {
-            if !workspace_config::granted_to(api, worker, grant_id) {
-                return Err(Error::WorkspacePermissionDenied(
-                    "Workspace config grant unavailable".into(),
-                )
-                .into());
-            }
-            effective_links.push(link.clone());
-            continue;
-        }
-        let (workdir_runtime_id, repository_id) = match &workdir.source {
-            WorkdirRegistrySource::Repository {
-                runtime_id,
-                repository_id,
-            } => (runtime_id, repository_id),
-            WorkdirRegistrySource::ExternalGrant { .. } => {
-                let capabilities = link
-                    .capabilities
-                    .intersection(workdir_source_capabilities(api, &workdir)?);
-                effective_links.push(WorkerWorkdirLinkRecord {
-                    capabilities,
-                    ..link.clone()
-                });
-                runtime_attachments.push(LogicalWorkdirAttachment {
-                    alias: workdir::WorkdirAttachmentAlias::new(link.alias.clone())
-                        .map_err(|error| Error::InvalidInput(error.to_string()))?,
-                    working_directory_id: link.workdir_id.clone(),
-                    capabilities,
-                });
-                continue;
-            }
-            WorkdirRegistrySource::WorkspaceConfig { .. } => {
-                return Err(Error::InvalidInput(format!(
-                    "Ticket `{ticket_id}` attachment `{}` is an ExternalGrant and cannot satisfy a persisted Repository target",
-                    link.alias
-                ))
-                .into());
-            }
-        };
-        if workdir_runtime_id != &worker.runtime_id {
-            return Err(Error::InvalidInput(format!(
-                "Ticket `{ticket_id}` attachment `{}` belongs to Runtime `{workdir_runtime_id}`, not Worker Runtime `{}`",
-                link.alias, worker.runtime_id
-            ))
-            .into());
-        }
-        let target = targets
-            .iter()
-            .find(|target| target.repository_id == *repository_id)
-            .ok_or_else(|| {
-                ApiError::from(Error::InvalidInput(format!(
-                    "Ticket `{ticket_id}` attachment `{}` resolves undeclared Repository `{repository_id}`",
-                    link.alias
-                )))
-            })?;
-        if !covered_repositories.insert(repository_id.clone()) {
-            return Err(Error::InvalidInput(format!(
-                "Ticket `{ticket_id}` target Repository `{}` has more than one Worker attachment",
-                target.repository_key
-            ))
-            .into());
-        }
-        let capabilities = link
-            .capabilities
-            .intersection(workdir_source_capabilities(api, &workdir)?)
-            .intersection(target.capabilities);
-        effective_links.push(WorkerWorkdirLinkRecord {
-            capabilities,
-            ..link.clone()
-        });
-        runtime_attachments.push(LogicalWorkdirAttachment {
-            alias: workdir::WorkdirAttachmentAlias::new(link.alias.clone())
-                .map_err(|error| Error::InvalidInput(error.to_string()))?,
-            working_directory_id: link.workdir_id.clone(),
-            capabilities,
-        });
-    }
-
-    Ok(ManualTicketWorkerWorkdirBinding {
-        original_links,
-        effective_links,
-        runtime_attachments,
-    })
-}
-
-fn logical_attachments_from_links(
-    links: &[WorkerWorkdirLinkRecord],
-) -> Result<Vec<LogicalWorkdirAttachment>> {
-    links
-        .iter()
-        .map(|link| {
-            Ok(LogicalWorkdirAttachment {
-                alias: workdir::WorkdirAttachmentAlias::new(link.alias.clone())
-                    .map_err(|error| Error::InvalidInput(error.to_string()))?,
-                working_directory_id: link.workdir_id.clone(),
-                capabilities: link.capabilities,
-            })
-        })
-        .collect()
-}
-
 fn import_configured_repositories(
     store: &dyn ControlPlaneStore,
     config: &ServerConfig,
@@ -8944,6 +8682,9 @@ fn generated_workspace_contract_router(service: ServerApiContractService) -> Rou
         .merge(server_api::server_api_axum::ticket_conversation_comment(
             service.clone(),
         ))
+        .merge(server_api::server_api_axum::workspace_identity_search(
+            service.clone(),
+        ))
         .merge(server_api::server_api_axum::ticket_conversation_candidates(
             service.clone(),
         ))
@@ -8954,12 +8695,6 @@ fn generated_workspace_contract_router(service: ServerApiContractService) -> Rou
             service.clone(),
         ))
         .merge(server_api::server_api_axum::ticket_intake_summary_add(
-            service.clone(),
-        ))
-        .merge(server_api::server_api_axum::ticket_mark_ready_record(
-            service.clone(),
-        ))
-        .merge(server_api::server_api_axum::ticket_queue_record(
             service.clone(),
         ))
         .merge(server_api::server_api_axum::merge_request_list(
@@ -8999,28 +8734,11 @@ fn generated_workspace_contract_router(service: ServerApiContractService) -> Rou
         .merge(server_api::server_api_axum::ticket_case_update(
             service.clone(),
         ))
-        .merge(server_api::server_api_axum::ticket_assignments_page(
-            service.clone(),
-        ))
-        .merge(server_api::server_api_axum::ticket_assignments_page_browser(service.clone()))
-        .merge(server_api::server_api_axum::ticket_assignment_diagnostics(
-            service.clone(),
-        ))
-        .merge(server_api::server_api_axum::ticket_assignment_diagnostics_browser(service.clone()))
-        .merge(server_api::server_api_axum::ticket_assignment_answer(
-            service.clone(),
-        ))
-        .merge(server_api::server_api_axum::ticket_assignment_answer_browser(service.clone()))
         .merge(server_api::server_api_axum::ticket_implementation_result(
             service.clone(),
         ))
         .merge(server_api::server_api_axum::ticket_implementation_result_browser(service.clone()))
         .merge(server_api::server_api_axum::ticket_implementation_result_get(service.clone()))
-        .merge(server_api::server_api_axum::ticket_assignment_tracking_get(
-            service.clone(),
-        ))
-        .merge(server_api::server_api_axum::ticket_assignment_tracking_update(service.clone()))
-        .merge(server_api::server_api_axum::ticket_assignment_tracking_history(service.clone()))
         .merge(server_api::server_api_axum::workspace_ticket_tag_list(
             service.clone(),
         ))
@@ -9070,23 +8788,9 @@ fn generated_workspace_contract_router(service: ServerApiContractService) -> Rou
             service.clone(),
         ))
         .merge(server_api::server_api_axum::ticket_show(service.clone()))
-        .merge(server_api::server_api_axum::ticket_assignment_list(
-            service.clone(),
-        ))
-        .merge(server_api::server_api_axum::ticket_assignment_set(
-            service.clone(),
-        ))
-        .merge(server_api::server_api_axum::ticket_assignment_clear(
-            service.clone(),
-        ))
-        .merge(server_api::server_api_axum::ticket_implementation_cancel(
-            service.clone(),
-        ))
-        .merge(server_api::server_api_axum::ticket_ready(service.clone()))
         .merge(server_api::server_api_axum::ticket_event_append(
             service.clone(),
         ))
-        .merge(server_api::server_api_axum::ticket_queue(service.clone()))
         .merge(server_api::server_api_axum::workspace_worker_list_alias(
             service.clone(),
         ))
@@ -9301,16 +9005,6 @@ fn invalid_contract_value(context: &str, error: impl std::fmt::Display) -> Error
     Error::InvalidInput(format!("invalid {context}: {error}"))
 }
 
-fn worker_ticket_assignment_from_api(
-    assignment: server_api::RuntimeWorkerTicketAssignmentRequest,
-) -> WorkerTicketAssignmentRequest {
-    WorkerTicketAssignmentRequest {
-        orchestrator_assignment_id: assignment.orchestrator_assignment_id,
-        ticket_id: assignment.ticket_id,
-        operation_id: assignment.operation_id,
-    }
-}
-
 fn worker_spawn_request_from_api(
     request: server_api::RuntimeWorkerSpawnRequest,
 ) -> Result<WorkerSpawnRequest> {
@@ -9431,9 +9125,6 @@ fn worker_lifecycle_request_from_api(
                 request_id: intent.request_id,
             }),
         reason: request.reason,
-        ticket_assignment: request
-            .ticket_assignment
-            .map(worker_ticket_assignment_from_api),
     }
 }
 
@@ -13225,7 +12916,6 @@ impl server_api::ServerApi for ServerApiContractService {
         workspace_id: String,
         runtime_id: String,
         worker_id: String,
-        query: server_api::RestoreTicketAssignmentQuery,
         request: server_api::WorkerRestoreRequest,
     ) -> std::result::Result<server_api::WorkerRestoreResponse, server_api::RepositoryApiError>
     {
@@ -13239,7 +12929,6 @@ impl server_api::ServerApi for ServerApiContractService {
                 workspace_id,
                 worker: RuntimeWorkerRef::new(runtime_id, worker_id),
             },
-            query,
             operation_context,
             request,
         )
@@ -14033,6 +13722,26 @@ impl server_api::ServerApi for ServerApiContractService {
             .await
     }
 
+    async fn workspace_identity_search(
+        &self,
+        context: server_api::ServerRequestContext,
+        workspace_id: String,
+        request: server_api::WorkspaceIdentityQuery,
+    ) -> std::result::Result<server_api::WorkspaceIdentityPage, server_api::RepositoryApiError>
+    {
+        let api = self.workspace_api()?.clone();
+        api.clone()
+            .host_executors
+            .host()
+            .map_err(ApiError::from)
+            .map_err(ApiError::into_repository_api_error)?
+            .run(move || {
+                ticket_conversation::search_on_host(&api, &context, &workspace_id, request)
+                    .map_err(ApiError::into_repository_api_error)
+            })
+            .await
+    }
+
     async fn ticket_conversation_candidates(
         &self,
         context: server_api::ServerRequestContext,
@@ -14127,44 +13836,6 @@ impl server_api::ServerApi for ServerApiContractService {
         .await
         .map_err(ApiError::into_repository_api_error)?;
         Ok(())
-    }
-
-    async fn ticket_mark_ready_record(
-        &self,
-        context: server_api::ServerRequestContext,
-        workspace_id: String,
-        id: String,
-        request: server_api::TicketMarkReadyRequest,
-    ) -> std::result::Result<server_api::TicketRecord, server_api::RepositoryApiError> {
-        let Json(response) = scoped_mark_ticket_ready(
-            State(self.workspace_api()?.clone()),
-            AxumPath((workspace_id, id)),
-            contract_request_headers(&context)?,
-            Json(InternalTicketMarkReadyRequest {
-                operation_key: request.operation_key,
-                reason: request.reason,
-                intake_summary: request.intake_summary,
-            }),
-        )
-        .await
-        .map_err(ApiError::into_repository_api_error)?;
-        Ok(server_api::TicketRecord(response))
-    }
-
-    async fn ticket_queue_record(
-        &self,
-        context: server_api::ServerRequestContext,
-        workspace_id: String,
-        id: String,
-    ) -> std::result::Result<server_api::TicketQueueResponse, server_api::RepositoryApiError> {
-        let Json(response) = scoped_queue_ticket_record(
-            State(self.workspace_api()?.clone()),
-            AxumPath((workspace_id, id)),
-            contract_request_headers(&context)?,
-        )
-        .await
-        .map_err(ApiError::into_repository_api_error)?;
-        Ok(server_api::TicketQueueResponse(response))
     }
 
     async fn merge_request_list(
@@ -14797,7 +14468,7 @@ impl server_api::ServerApi for ServerApiContractService {
                 let ticket_id = browser_ticket_backend(&api)?
                     .resolve_migrated_objective(&reference)
                     .map_err(Error::from)?;
-                authorize_ticket_assignment_operation(
+                authorize_ticket_resource_operation(
                     &api,
                     &headers,
                     &context,
@@ -14940,181 +14611,6 @@ impl server_api::ServerApi for ServerApiContractService {
         Ok(response)
     }
 
-    async fn ticket_assignments_page(
-        &self,
-        context: server_api::ServerRequestContext,
-        workspace_id: String,
-        ticket_id: String,
-        query: server_api::TicketAssignmentsQuery,
-    ) -> std::result::Result<server_api::TicketAssignmentsPage, server_api::RepositoryApiError>
-    {
-        let api = self.workspace_api()?.clone();
-        api.store
-            .db_executor()
-            .run(move || {
-                validate_workspace_scope(&api, &workspace_id)
-                    .map_err(ApiError::from)
-                    .map_err(ApiError::into_repository_api_error)?;
-                let ticket_id = resolve_workspace_ticket_reference(&api, &workspace_id, &ticket_id)
-                    .map_err(ApiError::from)
-                    .map_err(ApiError::into_repository_api_error)?;
-                authorize_ticket_assignment_operation(
-                    &api,
-                    &contract_request_headers(&context)?,
-                    &context,
-                    &ticket_id,
-                    "ticket.assignment.query",
-                )
-                .map_err(ApiError::into_repository_api_error)?;
-                api.store
-                    .page_ticket_assignments(
-                        &workspace_id,
-                        &ticket_id,
-                        query.after_assignment_id.as_deref(),
-                        query.limit.unwrap_or(30),
-                    )
-                    .map(server_api::TicketAssignmentsPage)
-                    .map_err(ApiError::from)
-                    .map_err(ApiError::into_repository_api_error)
-            })
-            .await
-    }
-    async fn ticket_assignments_page_browser(
-        &self,
-        context: server_api::ServerRequestContext,
-        workspace_id: String,
-        ticket_id: String,
-        query: server_api::TicketAssignmentsQuery,
-    ) -> std::result::Result<server_api::TicketAssignmentsPage, server_api::RepositoryApiError>
-    {
-        self.ticket_assignments_page(context, workspace_id, ticket_id, query)
-            .await
-    }
-    async fn ticket_assignment_diagnostics(
-        &self,
-        context: server_api::ServerRequestContext,
-        workspace_id: String,
-        ticket_id: String,
-        query: server_api::TicketAssignmentDiagnosticsQuery,
-    ) -> std::result::Result<
-        server_api::TicketAssignmentDiagnosticsPage,
-        server_api::RepositoryApiError,
-    > {
-        let api = self.workspace_api()?.clone();
-        api.store
-            .db_executor()
-            .run(move || {
-                validate_workspace_scope(&api, &workspace_id)
-                    .map_err(ApiError::from)
-                    .map_err(ApiError::into_repository_api_error)?;
-                let ticket_id = resolve_workspace_ticket_reference(&api, &workspace_id, &ticket_id)
-                    .map_err(ApiError::from)
-                    .map_err(ApiError::into_repository_api_error)?;
-                authorize_ticket_assignment_operation(
-                    &api,
-                    &contract_request_headers(&context)?,
-                    &context,
-                    &ticket_id,
-                    "ticket.assignment.diagnostics",
-                )
-                .map_err(ApiError::into_repository_api_error)?;
-                api.store
-                    .page_ticket_assignment_diagnostics(
-                        &workspace_id,
-                        &ticket_id,
-                        &query.assignment_id,
-                        query.after_input_event_id.as_deref(),
-                        query.after_start_operation_id.as_deref(),
-                        query.limit.unwrap_or(30),
-                    )
-                    .map_err(ApiError::from)
-                    .map_err(ApiError::into_repository_api_error)
-            })
-            .await
-    }
-    async fn ticket_assignment_diagnostics_browser(
-        &self,
-        context: server_api::ServerRequestContext,
-        workspace_id: String,
-        ticket_id: String,
-        query: server_api::TicketAssignmentDiagnosticsQuery,
-    ) -> std::result::Result<
-        server_api::TicketAssignmentDiagnosticsPage,
-        server_api::RepositoryApiError,
-    > {
-        self.ticket_assignment_diagnostics(context, workspace_id, ticket_id, query)
-            .await
-    }
-    async fn ticket_assignment_answer(
-        &self,
-        context: server_api::ServerRequestContext,
-        workspace_id: String,
-        ticket_id: String,
-        request: server_api::TicketAssignmentAnswerRequest,
-    ) -> std::result::Result<
-        server_api::TicketAssignmentAnswerResponse,
-        server_api::RepositoryApiError,
-    > {
-        let api = self.workspace_api()?.clone();
-        // Mixed live Runtime discovery, whole answer transaction, and committed-input
-        // dispatch share one accepted finite Host owner, including waiter cancellation.
-        // Neither Runtime I/O nor its completion waits on the sole DB worker.
-        api.host_executors
-            .host()?
-            .run(move || {
-                validate_workspace_scope(&api, &workspace_id)
-                    .map_err(ApiError::from)
-                    .map_err(ApiError::into_repository_api_error)?;
-                let ticket_id = resolve_workspace_ticket_reference(&api, &workspace_id, &ticket_id)
-                    .map_err(ApiError::from)
-                    .map_err(ApiError::into_repository_api_error)?;
-                authorize_ticket_assignment_operation(
-                    &api,
-                    &contract_request_headers(&context)?,
-                    &context,
-                    &ticket_id,
-                    "ticket.assignment.answer",
-                )
-                .map_err(ApiError::into_repository_api_error)?;
-                let (actor, source) = authenticated_assignment_source(
-                    &api,
-                    &contract_request_headers(&context)?,
-                    &context,
-                )
-                .map_err(ApiError::from)
-                .map_err(ApiError::into_repository_api_error)?;
-                let receipt = api
-                    .store
-                    .answer_ticket_assignment(
-                        &workspace_id,
-                        &ticket_id,
-                        &request.0,
-                        &source,
-                        &actor,
-                    )
-                    .map_err(ApiError::from)
-                    .map_err(ApiError::into_repository_api_error)?;
-                // The entire event/audit/receipt transaction has committed. Response loss
-                // retries the saved receipt; delivery scan deduplicates accepted inputs.
-                recover_ticket_notifications(&api);
-                Ok(server_api::TicketAssignmentAnswerResponse(receipt))
-            })
-            .await
-    }
-    async fn ticket_assignment_answer_browser(
-        &self,
-        context: server_api::ServerRequestContext,
-        workspace_id: String,
-        ticket_id: String,
-        request: server_api::TicketAssignmentAnswerRequest,
-    ) -> std::result::Result<
-        server_api::TicketAssignmentAnswerResponse,
-        server_api::RepositoryApiError,
-    > {
-        self.ticket_assignment_answer(context, workspace_id, ticket_id, request)
-            .await
-    }
-
     async fn ticket_implementation_result(
         &self,
         context: server_api::ServerRequestContext,
@@ -15133,7 +14629,7 @@ impl server_api::ServerApi for ServerApiContractService {
                     validate_workspace_scope(&api, &workspace_id)?;
                     let ticket =
                         resolve_workspace_ticket_reference(&api, &workspace_id, &ticket_id)?;
-                    authorize_ticket_assignment_operation(
+                    authorize_ticket_resource_operation(
                         &api,
                         &contract_request_headers(&context)
                             .map_err(|e| Error::InvalidInput(e.message))?,
@@ -15205,7 +14701,7 @@ impl server_api::ServerApi for ServerApiContractService {
                     validate_workspace_scope(&api, &workspace_id)?;
                     let ticket =
                         resolve_workspace_ticket_reference(&api, &workspace_id, &ticket_id)?;
-                    authorize_ticket_assignment_operation(
+                    authorize_ticket_resource_operation(
                         &api,
                         &contract_request_headers(&context)
                             .map_err(|e| Error::InvalidInput(e.message))?,
@@ -15224,96 +14720,6 @@ impl server_api::ServerApi for ServerApiContractService {
                     .map_err(ApiError::into_repository_api_error)
             })
             .await
-    }
-
-    async fn ticket_assignment_tracking_get(
-        &self,
-        context: server_api::ServerRequestContext,
-        workspace_id: String,
-        ticket_id: String,
-        query: server_api::TicketAssignmentTrackingQuery,
-    ) -> std::result::Result<server_api::TicketAssignmentTrackingList, server_api::RepositoryApiError>
-    {
-        let api = self.workspace_api()?.clone();
-        api.store
-            .db_executor()
-            .run(move || {
-                validate_workspace_scope(&api, &workspace_id)
-                    .map_err(ApiError::from)
-                    .map_err(ApiError::into_repository_api_error)?;
-                let ticket_id = resolve_workspace_ticket_reference(&api, &workspace_id, &ticket_id)
-                    .map_err(ApiError::from)
-                    .map_err(ApiError::into_repository_api_error)?;
-                authorize_ticket_assignment_operation(
-                    &api,
-                    &contract_request_headers(&context)?,
-                    &context,
-                    &ticket_id,
-                    "ticket.assignment.query",
-                )
-                .map_err(ApiError::into_repository_api_error)?;
-                let values = if let Some(assignment_id) = query.assignment_id {
-                    api.store
-                        .get_ticket_assignment_tracking(&workspace_id, &ticket_id, &assignment_id)
-                        .map(|value| value.into_iter().collect::<Vec<_>>())
-                } else {
-                    api.authority.ticket_assignment_tracking(&ticket_id)
-                }
-                .map_err(ApiError::from)
-                .map_err(ApiError::into_repository_api_error)?;
-                Ok(server_api::TicketAssignmentTrackingList(values))
-            })
-            .await
-    }
-
-    async fn ticket_assignment_tracking_update(
-        &self,
-        context: server_api::ServerRequestContext,
-        workspace_id: String,
-        ticket_id: String,
-        request: server_api::TicketAssignmentTrackingUpdateRequest,
-    ) -> std::result::Result<
-        server_api::TicketAssignmentTrackingRecord,
-        server_api::RepositoryApiError,
-    > {
-        let Json(value) = scoped_ticket_assignment_tracking_update_with_context(
-            State(self.workspace_api()?.clone()),
-            contract_request_headers(&context)?,
-            &context,
-            AxumPath((workspace_id, ticket_id)),
-            Json(request.0),
-        )
-        .await
-        .map_err(ApiError::into_repository_api_error)?;
-        Ok(server_api::TicketAssignmentTrackingRecord(value))
-    }
-
-    async fn ticket_assignment_tracking_history(
-        &self,
-        context: server_api::ServerRequestContext,
-        workspace_id: String,
-        ticket_id: String,
-        query: server_api::TicketAssignmentTrackingHistoryQuery,
-    ) -> std::result::Result<
-        server_api::TicketAssignmentTrackingHistoryPage,
-        server_api::RepositoryApiError,
-    > {
-        authorize_ticket_assignment_http_read(
-            self.workspace_api()?,
-            &context,
-            &workspace_id,
-            &ticket_id,
-            "ticket.assignment.history",
-        )
-        .await?;
-        let Json(value) = scoped_ticket_assignment_tracking_history(
-            State(self.workspace_api()?.clone()),
-            AxumPath((workspace_id, ticket_id)),
-            Query(query),
-        )
-        .await
-        .map_err(ApiError::into_repository_api_error)?;
-        Ok(value)
     }
 
     async fn ticket_related_workers_query(
@@ -15352,131 +14758,6 @@ impl server_api::ServerApi for ServerApiContractService {
             .await
     }
 
-    async fn ticket_assignment_list(
-        &self,
-        workspace_id: String,
-        id: String,
-    ) -> std::result::Result<
-        server_api::TicketRoleAssignmentsResponse,
-        server_api::RepositoryApiError,
-    > {
-        let Json(response) = scoped_list_ticket_assignments(
-            State(self.workspace_api()?.clone()),
-            AxumPath(ScopedRecordPath { workspace_id, id }),
-        )
-        .await
-        .map_err(ApiError::into_repository_api_error)?;
-        Ok(response)
-    }
-
-    async fn ticket_assignment_set(
-        &self,
-        context: server_api::ServerRequestContext,
-        workspace_id: String,
-        id: String,
-        role: String,
-        request: server_api::SetTicketRoleAssignmentRequest,
-    ) -> std::result::Result<
-        server_api::TicketRoleAssignmentMutationResponse,
-        server_api::RepositoryApiError,
-    > {
-        let Json(response) = scoped_set_ticket_assignment_with_context(
-            State(self.workspace_api()?.clone()),
-            contract_request_headers(&context)?,
-            &context,
-            AxumPath((workspace_id, id, role)),
-            Json(request),
-        )
-        .await
-        .map_err(ApiError::into_repository_api_error)?;
-        Ok(response)
-    }
-
-    async fn ticket_assignment_clear(
-        &self,
-        context: server_api::ServerRequestContext,
-        workspace_id: String,
-        id: String,
-        role: String,
-        query: server_api::ClearTicketRoleAssignmentQuery,
-    ) -> std::result::Result<
-        server_api::TicketRoleAssignmentMutationResponse,
-        server_api::RepositoryApiError,
-    > {
-        let Json(response) = scoped_clear_ticket_assignment_with_context(
-            State(self.workspace_api()?.clone()),
-            contract_request_headers(&context)?,
-            &context,
-            AxumPath((workspace_id, id, role)),
-            Query(query),
-        )
-        .await
-        .map_err(ApiError::into_repository_api_error)?;
-        Ok(response)
-    }
-
-    async fn ticket_implementation_cancel(
-        &self,
-        context: server_api::ServerRequestContext,
-        workspace_id: String,
-        id: String,
-        request: server_api::CancelTicketImplementationRequest,
-    ) -> std::result::Result<server_api::TicketDetail, server_api::RepositoryApiError> {
-        let Json(mut response) = scoped_cancel_ticket_implementation(
-            State(self.workspace_api()?.clone()),
-            AxumPath(ScopedRecordPath {
-                workspace_id: workspace_id.clone(),
-                id,
-            }),
-            Json(request),
-        )
-        .await
-        .map_err(ApiError::into_repository_api_error)?;
-        project_ticket_viewer_eligibility(
-            self.workspace_api()?,
-            &workspace_id,
-            &context,
-            &mut response,
-        )
-        .await
-        .map_err(ApiError::into_repository_api_error)?;
-        Ok(response)
-    }
-
-    async fn ticket_ready(
-        &self,
-        context: server_api::ServerRequestContext,
-        workspace_id: String,
-        id: String,
-        request: server_api::TicketMarkReadyRequest,
-    ) -> std::result::Result<server_api::TicketDetail, server_api::RepositoryApiError> {
-        let request = InternalTicketMarkReadyRequest {
-            operation_key: request.operation_key,
-            reason: request.reason,
-            intake_summary: request.intake_summary,
-        };
-        let Json(mut response) = scoped_mark_ticket_ready_from_browser(
-            State(self.workspace_api()?.clone()),
-            contract_request_headers(&context)?,
-            AxumPath(ScopedRecordPath {
-                workspace_id: workspace_id.clone(),
-                id,
-            }),
-            Json(request),
-        )
-        .await
-        .map_err(ApiError::into_repository_api_error)?;
-        project_ticket_viewer_eligibility(
-            self.workspace_api()?,
-            &workspace_id,
-            &context,
-            &mut response,
-        )
-        .await
-        .map_err(ApiError::into_repository_api_error)?;
-        Ok(response)
-    }
-
     async fn ticket_event_append(
         &self,
         context: server_api::ServerRequestContext,
@@ -15504,24 +14785,6 @@ impl server_api::ServerApi for ServerApiContractService {
         .await
         .map_err(ApiError::into_repository_api_error)?;
         Ok(response)
-    }
-
-    async fn ticket_queue(
-        &self,
-        context: server_api::ServerRequestContext,
-        workspace_id: String,
-        id: String,
-        request: server_api::BrowserQueueTicketRequest,
-    ) -> std::result::Result<server_api::TicketQueueResponse, server_api::RepositoryApiError> {
-        let Json(response) = scoped_queue_ticket(
-            State(self.workspace_api()?.clone()),
-            contract_request_headers(&context)?,
-            AxumPath(ScopedRecordPath { workspace_id, id }),
-            Json(request),
-        )
-        .await
-        .map_err(ApiError::into_repository_api_error)?;
-        Ok(server_api::TicketQueueResponse(response))
     }
 
     async fn repository_ssh_connection_probe(
@@ -16939,10 +16202,10 @@ pub async fn serve(
     listener: TcpListener,
 ) -> Result<()> {
     let api = WorkspaceApi::new(config, store).await?;
-    let orchestrator_hook = tokio::spawn(run_orchestrator_turn_end_hook(api.clone()));
+    let notification_hook = tokio::spawn(run_notification_recovery_hook(api.clone()));
     let result = axum::serve(listener, build_router(api.clone())).await;
-    orchestrator_hook.abort();
-    let _ = orchestrator_hook.await;
+    notification_hook.abort();
+    let _ = notification_hook.await;
     let storage_result = shutdown_workspace_feature_storage(&api).await;
     result?;
     storage_result?;
@@ -18284,801 +17547,7 @@ async fn scoped_show_ticket(
         .await
 }
 
-fn parse_ticket_assignment_role(role: &str) -> ApiResult<TicketAssignmentRole> {
-    match role {
-        "orchestrator" => Ok(TicketAssignmentRole::Orchestrator),
-        "worker" => Ok(TicketAssignmentRole::Worker),
-        "owner" => Ok(TicketAssignmentRole::Owner),
-        "contributor" => Ok(TicketAssignmentRole::Contributor),
-        _ => Err(Error::InvalidInput(format!("unknown Ticket assignment role `{role}`")).into()),
-    }
-}
-
-fn project_ticket_role_assignment_record(
-    record: TicketRoleAssignmentRecord,
-) -> server_api::TicketRoleAssignmentRecord {
-    let role = match record.role {
-        TicketAssignmentRole::Orchestrator => server_api::TicketAssignmentRole::Orchestrator,
-        TicketAssignmentRole::Worker => server_api::TicketAssignmentRole::Worker,
-        TicketAssignmentRole::Owner => server_api::TicketAssignmentRole::Owner,
-        TicketAssignmentRole::Contributor => server_api::TicketAssignmentRole::Contributor,
-    };
-    let principal = match record.principal {
-        TicketAssignmentPrincipal::User { account_id } => {
-            server_api::TicketAssignmentPrincipal::User { account_id }
-        }
-        TicketAssignmentPrincipal::Worker {
-            runtime_id,
-            worker_id,
-        } => server_api::TicketAssignmentPrincipal::Worker {
-            runtime_id,
-            worker_id,
-        },
-        TicketAssignmentPrincipal::Subject { subject_id } => {
-            server_api::TicketAssignmentPrincipal::Subject { subject_id }
-        }
-        TicketAssignmentPrincipal::WorkspaceAgent { agent_key } => {
-            server_api::TicketAssignmentPrincipal::WorkspaceAgent { agent_key }
-        }
-    };
-    server_api::TicketRoleAssignmentRecord {
-        workspace_id: record.workspace_id,
-        ticket_id: record.ticket_id,
-        assignment_id: record.assignment_id,
-        role,
-        principal,
-        assigned_by: record.assigned_by,
-        assigned_at: record.assigned_at,
-    }
-}
-
-fn internal_ticket_assignment_principal(
-    principal: server_api::TicketAssignmentPrincipal,
-) -> ApiResult<TicketAssignmentPrincipal> {
-    match principal {
-        server_api::TicketAssignmentPrincipal::User { .. } => Err(
-            Error::TicketAssignmentConflict(
-                "user-principal Ticket assignment requires an authenticated authoring boundary; weak Workspace Web access is not authority"
-                    .to_string(),
-            )
-            .into(),
-        ),
-        server_api::TicketAssignmentPrincipal::Worker {
-            runtime_id,
-            worker_id,
-        } => Ok(TicketAssignmentPrincipal::Worker {
-            runtime_id,
-            worker_id,
-        }),
-        server_api::TicketAssignmentPrincipal::Subject { subject_id } => {
-            Ok(TicketAssignmentPrincipal::Subject { subject_id })
-        }
-        server_api::TicketAssignmentPrincipal::WorkspaceAgent { .. } => {
-            Err(Error::TicketAssignmentConflict("Legacy Workspace-agent principals are audit-only; select a Subject".into()).into())
-        }
-    }
-}
-
-async fn scoped_list_ticket_assignments(
-    State(api): State<WorkspaceApi>,
-    AxumPath(path): AxumPath<ScopedRecordPath>,
-) -> ApiResult<Json<server_api::TicketRoleAssignmentsResponse>> {
-    api.host_executors
-        .host()?
-        .run(move || {
-            validate_workspace_scope(&api, &path.workspace_id)?;
-            let ticket = api.authority.ticket(&path.id)?;
-            let assignments = api
-                .store
-                .list_current_ticket_role_assignments(&path.workspace_id, &ticket.id)?;
-            Ok(Json(server_api::TicketRoleAssignmentsResponse {
-                workspace_id: path.workspace_id,
-                ticket_id: ticket.id,
-                assignments: assignments
-                    .into_iter()
-                    .map(project_ticket_role_assignment_record)
-                    .collect(),
-            }))
-        })
-        .await
-}
-
-async fn compensate_manual_ticket_worker_binding(
-    api: &WorkspaceApi,
-    worker: &RuntimeWorkerRef,
-    binding: &ManualTicketWorkerWorkdirBinding,
-    operation_id: &str,
-    worker_may_be_live: bool,
-) -> Vec<RuntimeDiagnostic> {
-    let mut diagnostics = Vec::new();
-    if worker_may_be_live {
-        match api.runtime.stop_worker(
-            worker,
-            WorkerLifecycleRequest {
-                stop_intent: None,
-                reason: Some(
-                    "roll back failed manual Worker assignment capability binding".to_string(),
-                ),
-                ticket_assignment: None,
-            },
-        ) {
-            Ok(result) if result.state == InternalWorkerOperationState::Accepted => {}
-            Ok(result) => {
-                diagnostics.push(spawn_compensation_diagnostic(
-                    "manual_worker_worker_stop_rollback_failed",
-                    runtime_diagnostics_message(&result.diagnostics),
-                ));
-                return diagnostics;
-            }
-            Err(error) => {
-                diagnostics.push(spawn_compensation_diagnostic(
-                    "manual_worker_worker_stop_rollback_failed",
-                    sanitize_backend_error(&error.message()),
-                ));
-                return diagnostics;
-            }
-        }
-        if let Err(error) = close_current_worker_session_locked(api, worker).await {
-            diagnostics.push(spawn_compensation_diagnostic(
-                "manual_worker_session_close_rollback_failed",
-                sanitize_backend_error(&error.to_string()),
-            ));
-            return diagnostics;
-        }
-    }
-    let mut original_links = binding.original_links.clone();
-    for link in &mut original_links {
-        let ceiling = api
-            .store
-            .get_workdir_registry(&api.config.workspace_id, &link.workdir_id)
-            .map_err(ApiError::from)
-            .and_then(|record| {
-                record.ok_or_else(|| {
-                    Error::InvalidInput(format!("Workdir {} is unavailable", link.workdir_id))
-                        .into()
-                })
-            })
-            .and_then(|record| workdir_source_capabilities(api, &record).map_err(ApiError::from));
-        match ceiling {
-            Ok(capabilities) => link.capabilities = link.capabilities.intersection(capabilities),
-            Err(error) => {
-                diagnostics.push(spawn_compensation_diagnostic(
-                    "manual_worker_capability_rollback_unavailable",
-                    error.error.to_string(),
-                ));
-                return diagnostics;
-            }
-        }
-    }
-    if let Err(error) = api.store.replace_worker_workdir_link_capabilities(
-        &api.config.workspace_id,
-        worker,
-        &original_links,
-    ) {
-        diagnostics.push(spawn_compensation_diagnostic(
-            "manual_worker_workdir_capability_rollback_failed",
-            format!(
-                "Failed to restore Workdir capabilities for Worker {}:{}: {}",
-                worker.runtime_id,
-                worker.worker_id,
-                sanitize_backend_error(&error.to_string())
-            ),
-        ));
-        return diagnostics;
-    }
-    let original_attachments = match logical_attachments_from_links(&original_links) {
-        Ok(attachments) => attachments,
-        Err(error) => {
-            diagnostics.push(spawn_compensation_diagnostic(
-                "manual_worker_runtime_attachment_rollback_failed",
-                sanitize_backend_error(&error.to_string()),
-            ));
-            return diagnostics;
-        }
-    };
-    match api
-        .runtime
-        .replace_worker_workdir_attachments(worker, original_attachments)
-    {
-        Ok(result) if result.status == crate::hosts::RuntimeOperationStatus::Accepted => {}
-        Ok(result) => {
-            diagnostics.push(spawn_compensation_diagnostic(
-                "manual_worker_runtime_attachment_rollback_failed",
-                runtime_diagnostics_message(&result.diagnostics),
-            ));
-            return diagnostics;
-        }
-        Err(error) => {
-            diagnostics.push(spawn_compensation_diagnostic(
-                "manual_worker_runtime_attachment_rollback_failed",
-                sanitize_backend_error(&error.message()),
-            ));
-            return diagnostics;
-        }
-    }
-    match restore_internal_worker_intent(
-        api,
-        worker,
-        format!("restore-compensation:{operation_id}"),
-    ) {
-        Ok(result) if result.state == server_api::WorkerRestoreState::Accepted => {}
-        Ok(result) => diagnostics.push(spawn_compensation_diagnostic(
-            "manual_worker_worker_restore_failed",
-            runtime_diagnostics_message(&result.diagnostics),
-        )),
-        Err(error) => diagnostics.push(spawn_compensation_diagnostic(
-            "manual_worker_worker_restore_failed",
-            sanitize_backend_error(&error.error.to_string()),
-        )),
-    }
-    diagnostics
-}
-
-async fn start_manual_ticket_worker_assignment(
-    api: &WorkspaceApi,
-    record: &TicketRoleAssignmentRecord,
-    operation_id: &str,
-    selected: &[server_api::TicketWorkerAttachmentBinding],
-    delegation: Option<&TicketStartDelegation>,
-) -> ApiResult<TicketRoleAssignmentRecord> {
-    let api = api.clone();
-    let record = record.clone();
-    let operation_id = operation_id.to_owned();
-    let selected = selected.to_vec();
-    let delegation = delegation.cloned();
-    run_host_workflow(api.host_executors.host()?, async move {
-        start_manual_ticket_worker_assignment_on_host(
-            &api,
-            &record,
-            &operation_id,
-            &selected,
-            delegation.as_ref(),
-        )
-        .await
-    })
-    .await
-}
-
-async fn start_manual_ticket_worker_assignment_on_host(
-    api: &WorkspaceApi,
-    record: &TicketRoleAssignmentRecord,
-    operation_id: &str,
-    selected: &[server_api::TicketWorkerAttachmentBinding],
-    delegation: Option<&TicketStartDelegation>,
-) -> ApiResult<TicketRoleAssignmentRecord> {
-    let TicketAssignmentPrincipal::Worker {
-        runtime_id,
-        worker_id,
-    } = &record.principal
-    else {
-        return Err(Error::TicketAssignmentConflict(
-            "Workspace agent principal cannot occupy the Worker role".to_string(),
-        )
-        .into());
-    };
-    let worker = RuntimeWorkerRef::new(runtime_id.clone(), worker_id.clone());
-    let session_lock = current_worker_session_lock(api, &worker);
-    let _session_guard = session_lock.lock().await;
-
-    let mut selected = selected.to_vec();
-    selected.sort_by(|left, right| left.alias.cmp(&right.alias));
-    let recovery = api
-        .config_store
-        .get_ticket_claim_recovery(&api.config.workspace_id, operation_id)?;
-    let content_digest = match &recovery {
-        Some(saved) => saved.content_digest.clone(),
-        None => api.authority.ticket(&record.ticket_id)?.content_digest,
-    };
-    let binding_fingerprint = serde_json::to_string(&(&selected, &content_digest))
-        .map_err(|error| Error::Store(error.to_string()))?;
-    // Old combined-spawn claims retain their original fingerprint/Worker identity.
-    // They are not reinterpreted as new manual assignments or redispatched; a
-    // mismatched receipt requires reconciliation against the saved references.
-    let fingerprint =
-        crate::store::manual_ticket_assignment_fingerprint(record, Some(&binding_fingerprint))?;
-    if let Some(operation) = api
-        .store
-        .get_ticket_assignment_operation(&api.config.workspace_id, operation_id)?
-    {
-        if delegation.is_some() {
-            reserve_ticket_start(
-                api,
-                operation_id,
-                &record.ticket_id,
-                &worker.runtime_id,
-                Some(&worker.worker_id),
-                &fingerprint,
-                &record.assigned_at,
-                delegation,
-            )?;
-        }
-        api.store
-            .validate_ticket_assignment_operation_fence(&api.config.workspace_id, operation_id)?;
-        if operation.request_fingerprint.as_deref() != Some(fingerprint.as_str()) {
-            return Err(Error::TicketAssignmentConflict(
-                "manual Worker claim operation was reused with different input".into(),
-            )
-            .into());
-        }
-        if operation.claim_state == "failed" {
-            return Err(Error::TicketAssignmentConflict(format!(
-                "manual claim failed: {}",
-                operation
-                    .failure_reason
-                    .as_deref()
-                    .unwrap_or("unknown failure")
-            ))
-            .into());
-        }
-        if operation.assignment_id.is_none() {
-            let saved = recovery.as_ref().ok_or_else(|| Error::TicketAssignmentConflict("pending manual claim has no admitted recovery context; reconciliation required".into()))?;
-            // Legacy claims stopped/restored even unchanged bindings. Equality is
-            // not a durable no-effects phase: reconcile the exact pinned intent,
-            // or keep an intent-less pending receipt unresolved without dispatch.
-            let request_id = format!("manual-worker-restore:{operation_id}");
-            let request=api.config_store.get_internal_worker_restore_intent(&api.config.workspace_id,&worker,&request_id)?.ok_or_else(|| Error::TicketAssignmentConflict("pending manual claim has no pinned restore intent; reconciliation required before any Runtime effects".into()))?;
-            let binding = ManualTicketWorkerWorkdirBinding {
-                original_links: saved.original_links.clone(),
-                effective_links: saved.effective_links.clone(),
-                runtime_attachments: logical_attachments_from_links(&saved.effective_links)?,
-            };
-            let restored = resume_internal_worker_restore_intent(api, &worker, request)?;
-            match restored.state {
-                server_api::WorkerRestoreState::Accepted => {
-                    return finalize_manual_ticket_worker_claim(
-                        api,
-                        record,
-                        operation_id,
-                        &binding_fingerprint,
-                        &content_digest,
-                        &worker,
-                        &binding,
-                    )
-                    .await;
-                }
-                server_api::WorkerRestoreState::ReconciliationRequired => {
-                    return Err(ApiError::with_diagnostics(
-                        Error::TicketAssignmentConflict(
-                            "manual Worker restore remains pending; reconcile this exact claim"
-                                .into(),
-                        ),
-                        restored.diagnostics,
-                    ));
-                }
-                _ => {
-                    let diagnostics = compensate_manual_ticket_worker_binding(
-                        api,
-                        &worker,
-                        &binding,
-                        operation_id,
-                        false,
-                    )
-                    .await;
-                    if diagnostics.is_empty() {
-                        api.store.fail_ticket_assignment_operation(
-                            &api.config.workspace_id,
-                            operation_id,
-                            "manual restore rejected and compensated",
-                        )?;
-                    }
-                    return Err(ApiError::with_diagnostics(
-                        Error::TicketAssignmentConflict("manual restore rejected".into()),
-                        diagnostics,
-                    ));
-                }
-            }
-        }
-        return api
-            .store
-            .start_ticket_with_worker_assignment(
-                record,
-                &new_id("tasev"),
-                operation_id,
-                Some(&binding_fingerprint),
-            )
-            .map_err(ApiError::from);
-    }
-
-    let observed = api
-        .runtime
-        .worker(&worker)
-        .map_err(|error| error.into_error())?;
-    require_current_idle_worker(&observed)?;
-    let binding =
-        validate_manual_ticket_worker_workdir_binding(api, &worker, &record.ticket_id, &selected)?;
-    let admitted = reserve_ticket_start(
-        api,
-        operation_id,
-        &record.ticket_id,
-        &worker.runtime_id,
-        Some(&worker.worker_id),
-        &fingerprint,
-        &record.assigned_at,
-        delegation,
-    )?;
-    if !admitted {
-        return Err(Error::TicketAssignmentConflict("manual Worker claim is already admitted; reread its durable result instead of redispatching".into()).into());
-    }
-    let saved = crate::store::TicketWorkerClaimRecovery {
-        content_digest: content_digest.clone(),
-        selected: selected.clone(),
-        original_links: binding.original_links.clone(),
-        effective_links: binding.effective_links.clone(),
-    };
-    if let Err(error) = api.config_store.retain_ticket_claim_recovery(
-        &api.config.workspace_id,
-        operation_id,
-        &fingerprint,
-        &saved,
-    ) {
-        api.store.fail_ticket_assignment_operation(
-            &api.config.workspace_id,
-            operation_id,
-            "manual claim recovery could not be persisted before dispatch",
-        )?;
-        return Err(error.into());
-    }
-    api.store
-        .validate_ticket_assignment_operation_fence(&api.config.workspace_id, operation_id)?;
-    if binding.original_links == binding.effective_links {
-        return finalize_unchanged_ticket_worker_claim(
-            api,
-            record,
-            operation_id,
-            &binding_fingerprint,
-            &content_digest,
-            &worker,
-            &selected,
-        );
-    }
-    let stopped = api
-        .runtime
-        .stop_worker(
-            &worker,
-            WorkerLifecycleRequest {
-                stop_intent: None,
-                reason: Some(format!(
-                    "bind authoritative Workdir capabilities for Ticket {} manual Worker assignment",
-                    record.ticket_id
-                )),
-                ticket_assignment: None,
-            },
-        )
-        .map_err(|error| error.into_error())?;
-    if stopped.state != InternalWorkerOperationState::Accepted {
-        if stopped.state == InternalWorkerOperationState::Rejected {
-            api.store.fail_ticket_assignment_operation(
-                &api.config.workspace_id,
-                operation_id,
-                "Runtime rejected manual Worker stop before resource binding",
-            )?;
-        }
-        return Err(Error::RuntimeOperationFailed {
-            runtime_id: worker.runtime_id.clone(),
-            code: "manual_worker_worker_stop_rejected".to_string(),
-            message: runtime_diagnostics_message(&stopped.diagnostics),
-        }
-        .into());
-    }
-    if let Err(error) = close_current_worker_session_locked(api, &worker).await {
-        let diagnostics = match restore_internal_worker_intent(
-            &api,
-            &worker,
-            format!("manual-worker-recover:{operation_id}"),
-        ) {
-            Ok(result) if result.state == server_api::WorkerRestoreState::Accepted => Vec::new(),
-            Ok(result) => vec![spawn_compensation_diagnostic(
-                "manual_worker_worker_restore_failed",
-                runtime_diagnostics_message(&result.diagnostics),
-            )],
-            Err(restore_error) => vec![spawn_compensation_diagnostic(
-                "manual_worker_worker_restore_failed",
-                sanitize_backend_error(&restore_error.error.to_string()),
-            )],
-        };
-        if diagnostics.is_empty() {
-            api.store.fail_ticket_assignment_operation(
-                &api.config.workspace_id,
-                operation_id,
-                &error.to_string(),
-            )?;
-        }
-        return Err(ApiError::with_diagnostics(error, diagnostics));
-    }
-
-    let replacement = api
-        .runtime
-        .replace_worker_workdir_attachments(&worker, binding.runtime_attachments.clone())
-        .map_err(|error| error.into_error());
-    match replacement {
-        Ok(result) if result.status == crate::hosts::RuntimeOperationStatus::Accepted => {}
-        Ok(result) if result.status == crate::hosts::RuntimeOperationStatus::Unknown => {
-            // The Runtime may have committed. Keep the pending binding and never
-            // start a compensation restore on an unconfirmed attachment mutation.
-            return Err(Error::WorkdirAttachmentSyncFailed {
-                runtime_id: worker.runtime_id.clone(),
-                observation: Box::new(result),
-            }
-            .into());
-        }
-        Ok(result) => {
-            let diagnostics = compensate_manual_ticket_worker_binding(
-                api,
-                &worker,
-                &binding,
-                operation_id,
-                false,
-            )
-            .await;
-            if diagnostics.is_empty() {
-                api.store.fail_ticket_assignment_operation(
-                    &api.config.workspace_id,
-                    operation_id,
-                    "manual Worker rebind rejected and compensated",
-                )?;
-            }
-            return Err(ApiError::with_diagnostics(
-                Error::RuntimeOperationFailed {
-                    runtime_id: worker.runtime_id.clone(),
-                    code: "manual_worker_workdir_binding_rejected".to_string(),
-                    message: runtime_diagnostics_message(&result.diagnostics),
-                },
-                diagnostics,
-            ));
-        }
-        Err(error) => {
-            let diagnostics = compensate_manual_ticket_worker_binding(
-                api,
-                &worker,
-                &binding,
-                operation_id,
-                false,
-            )
-            .await;
-            if diagnostics.is_empty() {
-                api.store.fail_ticket_assignment_operation(
-                    &api.config.workspace_id,
-                    operation_id,
-                    &error.to_string(),
-                )?;
-            }
-            return Err(ApiError::with_diagnostics(error, diagnostics));
-        }
-    }
-
-    if let Err(error) = api.store.replace_worker_workdir_link_capabilities(
-        &api.config.workspace_id,
-        &worker,
-        &binding.effective_links,
-    ) {
-        let diagnostics =
-            compensate_manual_ticket_worker_binding(api, &worker, &binding, operation_id, false)
-                .await;
-        if diagnostics.is_empty() {
-            api.store.fail_ticket_assignment_operation(
-                &api.config.workspace_id,
-                operation_id,
-                &error.to_string(),
-            )?;
-        }
-        return Err(ApiError::with_diagnostics(error, diagnostics));
-    }
-
-    match restore_internal_worker_intent(
-        &api,
-        &worker,
-        format!("manual-worker-restore:{operation_id}"),
-    ) {
-        Ok(result) if result.state == server_api::WorkerRestoreState::Accepted => {}
-        Ok(result) if result.state == server_api::WorkerRestoreState::ReconciliationRequired => {
-            return Err(ApiError::with_diagnostics(Error::TicketAssignmentConflict(
-                "manual Worker restore outcome is unknown; retain the pending claim and reconcile the same restore intent".into()
-            ), result.diagnostics));
-        }
-        Ok(result) => {
-            let diagnostics = compensate_manual_ticket_worker_binding(
-                api,
-                &worker,
-                &binding,
-                operation_id,
-                false,
-            )
-            .await;
-            if diagnostics.is_empty() {
-                api.store.fail_ticket_assignment_operation(
-                    &api.config.workspace_id,
-                    operation_id,
-                    "manual Worker rebind rejected and compensated",
-                )?;
-            }
-            return Err(ApiError::with_diagnostics(
-                Error::RuntimeOperationFailed {
-                    runtime_id: worker.runtime_id.clone(),
-                    code: "manual_worker_worker_restore_rejected".to_string(),
-                    message: runtime_diagnostics_message(&result.diagnostics),
-                },
-                diagnostics,
-            ));
-        }
-        // A lost restore response is not proof of rejection. Keep the narrowed
-        // connections and pending claim; never launch a compensation restore here.
-        Err(error) => return Err(error),
-    }
-
-    finalize_manual_ticket_worker_claim(
-        api,
-        record,
-        operation_id,
-        &binding_fingerprint,
-        &content_digest,
-        &worker,
-        &binding,
-    )
-    .await
-}
-
-fn require_current_idle_worker(observed: &InternalWorkerSummary) -> Result<()> {
-    if !observed.is_current_idle() {
-        return Err(Error::TicketAssignmentConflict(format!(
-            "manual Worker assignment requires a current Idle snapshot from an Active execution; Worker {}:{} has lifecycle {:?} and observation {:?}",
-            observed.worker.runtime_id,
-            observed.worker.worker_id,
-            observed.lifecycle,
-            observed.observation
-        )));
-    }
-    Ok(())
-}
-
-// No Runtime mutation has been admitted on this path. A replay rechecks the live
-// session and exact connections rather than requiring or manufacturing a restore.
-fn finalize_unchanged_ticket_worker_claim(
-    api: &WorkspaceApi,
-    record: &TicketRoleAssignmentRecord,
-    operation_id: &str,
-    binding_fingerprint: &str,
-    content_digest: &str,
-    worker: &RuntimeWorkerRef,
-    selected: &[server_api::TicketWorkerAttachmentBinding],
-) -> ApiResult<TicketRoleAssignmentRecord> {
-    let result = (|| -> ApiResult<_> {
-        if api.authority.ticket(&record.ticket_id)?.content_digest != content_digest {
-            return Err(
-                Error::TicketAssignmentConflict("Ticket changed before assignment".into()).into(),
-            );
-        }
-        let current = validate_manual_ticket_worker_workdir_binding(
-            api,
-            worker,
-            &record.ticket_id,
-            selected,
-        )?;
-        if current.original_links != current.effective_links {
-            return Err(Error::TicketAssignmentConflict(
-                "Worker binding changed; reconcile the exact claim".into(),
-            )
-            .into());
-        }
-        let observed = api.runtime.worker(worker).map_err(|e| e.into_error())?;
-        require_current_idle_worker(&observed)?;
-        api.store
-            .validate_ticket_assignment_operation_fence(api.workspace_id(), operation_id)?;
-        Ok(api.store.start_ticket_with_worker_assignment(
-            record,
-            &new_id("tasev"),
-            operation_id,
-            Some(binding_fingerprint),
-        )?)
-    })();
-    if let Err(error) = &result {
-        api.store.fail_ticket_assignment_operation(
-            api.workspace_id(),
-            operation_id,
-            &error.to_string(),
-        )?;
-    }
-    result
-}
-
-async fn finalize_manual_ticket_worker_claim(
-    api: &WorkspaceApi,
-    record: &TicketRoleAssignmentRecord,
-    operation_id: &str,
-    binding_fingerprint: &str,
-    content_digest: &str,
-    worker: &RuntimeWorkerRef,
-    binding: &ManualTicketWorkerWorkdirBinding,
-) -> ApiResult<TicketRoleAssignmentRecord> {
-    if api.authority.ticket(&record.ticket_id)?.content_digest != content_digest {
-        let diagnostics =
-            compensate_manual_ticket_worker_binding(api, &worker, &binding, operation_id, true)
-                .await;
-        if diagnostics.is_empty() {
-            api.store.fail_ticket_assignment_operation(
-                &api.config.workspace_id,
-                operation_id,
-                "Ticket changed during explicit Worker binding",
-            )?;
-        }
-        return Err(ApiError::with_diagnostics(
-            Error::TicketAssignmentConflict("Ticket changed during explicit Worker binding".into()),
-            diagnostics,
-        ));
-    }
-    // The Runtime detail read refreshes the actual execution observation under
-    // its operation lock. It is not a reservation across this Backend commit.
-    let result = (|| -> Result<_> {
-        let observed = api.runtime.worker(worker).map_err(|e| e.into_error())?;
-        require_current_idle_worker(&observed)?;
-        api.store
-            .validate_ticket_assignment_operation_fence(api.workspace_id(), operation_id)?;
-        api.store.start_ticket_with_worker_assignment(
-            record,
-            &new_id("tasev"),
-            operation_id,
-            Some(binding_fingerprint),
-        )
-    })();
-    match result {
-        Ok(assignment) => Ok(assignment),
-        Err(error) => {
-            let diagnostics =
-                compensate_manual_ticket_worker_binding(api, &worker, &binding, operation_id, true)
-                    .await;
-            if diagnostics.is_empty() {
-                api.store.fail_ticket_assignment_operation(
-                    &api.config.workspace_id,
-                    operation_id,
-                    &error.to_string(),
-                )?;
-            }
-            Err(ApiError::with_diagnostics(error, diagnostics))
-        }
-    }
-}
-
-#[cfg(test)]
-async fn scoped_set_ticket_assignment(
-    state: State<WorkspaceApi>,
-    path: AxumPath<(String, String, String)>,
-    request: Json<server_api::SetTicketRoleAssignmentRequest>,
-) -> ApiResult<Json<server_api::TicketRoleAssignmentMutationResponse>> {
-    apply_set_ticket_assignment(state, path, request, "workspace-web".into(), None).await
-}
-
-async fn authorize_ticket_assignment_http_read(
-    api: &WorkspaceApi,
-    context: &server_api::ServerRequestContext,
-    workspace_id: &str,
-    ticket_id: &str,
-    operation: &'static str,
-) -> std::result::Result<(), server_api::RepositoryApiError> {
-    let api = api.clone();
-    let context = context.clone();
-    let workspace_id = workspace_id.to_owned();
-    let ticket_id = ticket_id.to_owned();
-    api.host_executors
-        .host()?
-        .run(move || {
-            validate_workspace_scope(&api, &workspace_id)
-                .map_err(ApiError::from)
-                .map_err(ApiError::into_repository_api_error)?;
-            let ticket_id = resolve_workspace_ticket_reference(&api, &workspace_id, &ticket_id)
-                .map_err(ApiError::from)
-                .map_err(ApiError::into_repository_api_error)?;
-            authorize_ticket_assignment_operation(
-                &api,
-                &contract_request_headers(&context)?,
-                &context,
-                &ticket_id,
-                operation,
-            )
-            .map_err(ApiError::into_repository_api_error)
-        })
-        .await
-}
-
-fn authorize_ticket_assignment_operation(
+fn authorize_ticket_resource_operation(
     api: &WorkspaceApi,
     headers: &HeaderMap,
     context: &server_api::ServerRequestContext,
@@ -19097,645 +17566,14 @@ fn authorize_ticket_assignment_operation(
                 },
             },
         )?;
-        if granted.is_none()
-            && matches!(
-                operation,
-                "ticket.assignment.assign"
-                    | "ticket.assignment.clear"
-                    | "ticket.assignment.answer"
-                    | "ticket.related_worker.add"
-            )
-        {
-            return Err(Error::WorkspacePermissionDenied("Assignment authoring requires an explicit operation grant; a legacy role or authenticated Worker alone is not authority".into()).into());
-        }
-    }
-    Ok(())
-}
-
-fn current_assignment_subject_source(
-    api: &WorkspaceApi,
-    worker: &RuntimeWorkerRef,
-) -> Result<String> {
-    let lease = api
-        .store
-        .require_current_worker_singleton_owner(api.workspace_id(), worker)?
-        .ok_or_else(|| {
-            Error::WorkspacePermissionDenied(
-                "Assignment self-report requires current Subject body ownership".into(),
-            )
-        })?;
-    let subject_id = lease
-        .key
-        .strip_prefix(SUBJEKTIV_SINGLETON_PREFIX)
-        .filter(|id| !id.is_empty() && *id != "workspace-orchestrator")
-        .ok_or_else(|| {
-            Error::WorkspacePermissionDenied(
-                "Assignment self-report requires Subject body, not a background or legacy Worker"
-                    .into(),
-            )
-        })?;
-    Ok(subject_id.into())
-}
-
-fn authenticated_assignment_source(
-    api: &WorkspaceApi,
-    headers: &HeaderMap,
-    context: &server_api::ServerRequestContext,
-) -> Result<(
-    String,
-    crate::store::TicketOrchestratorAssignmentSourceContext,
-)> {
-    if let Some(source) = authenticated_ticket_worker_source(headers, context)? {
-        let lease = api
-            .store
-            .require_current_worker_singleton_owner(api.workspace_id(), &source)?;
-        let subject_id = lease
-            .as_ref()
-            .and_then(|lease| lease.key.strip_prefix(SUBJEKTIV_SINGLETON_PREFIX))
-            .unwrap_or_default()
-            .to_owned();
-        let authentication_binding_id = context
-            .runtime_source
-            .as_ref()
-            .map(|source| source.authentication_binding_id.clone())
-            .ok_or_else(|| {
-                Error::WorkspacePermissionDenied(
-                    "Assignment requires the Runtime binding used to authenticate this Worker"
-                        .into(),
-                )
-            })?;
-        let actor = format!("worker:{}/{}", source.runtime_id, source.worker_id);
-        return Ok((
-            actor,
-            crate::store::TicketOrchestratorAssignmentSourceContext::Runtime {
-                runtime_id: source.runtime_id,
-                worker_id: source.worker_id,
-                agent_key: subject_id,
-                authentication_binding_id,
-            },
-        ));
-    }
-    let actor = context.actor.as_ref().ok_or_else(|| {
-        Error::WorkspacePermissionDenied(
-            "Ticket assignment mutations require an authenticated actor".into(),
-        )
-    })?;
-    let identity = serde_json::to_string(&(&actor.account_id, &actor.user_id))
-        .map_err(|error| Error::Config(format!("failed to encode assignment actor: {error}")))?;
-    Ok((
-        format!("workspace-user:{identity}"),
-        crate::store::TicketOrchestratorAssignmentSourceContext::Account {
-            account_id: actor.account_id.clone(),
-            user_id: actor.user_id.clone(),
-        },
-    ))
-}
-
-async fn scoped_set_ticket_assignment_with_context(
-    State(api): State<WorkspaceApi>,
-    headers: HeaderMap,
-    context: &server_api::ServerRequestContext,
-    path: AxumPath<(String, String, String)>,
-    request: Json<server_api::SetTicketRoleAssignmentRequest>,
-) -> ApiResult<Json<server_api::TicketRoleAssignmentMutationResponse>> {
-    validate_workspace_scope(&api, &path.0.0)?;
-    let ticket_reference = path.0.1.clone();
-    let source_api = api.clone();
-    let context = context.clone();
-    let (author, source) = api
-        .host_executors
-        .host()?
-        .run(move || -> ApiResult<_> {
-            let ticket_id = resolve_workspace_ticket_reference(
-                &source_api,
-                source_api.workspace_id(),
-                &ticket_reference,
-            )?;
-            authorize_ticket_assignment_operation(
-                &source_api,
-                &headers,
-                &context,
-                &ticket_id,
-                "ticket.assignment.assign",
-            )?;
-            Ok(authenticated_assignment_source(
-                &source_api,
-                &headers,
-                &context,
-            )?)
-        })
-        .await?;
-    apply_set_ticket_assignment(State(api), path, request, author, Some(source)).await
-}
-
-async fn apply_set_ticket_assignment(
-    State(api): State<WorkspaceApi>,
-    AxumPath((workspace_id, id, role)): AxumPath<(String, String, String)>,
-    Json(request): Json<server_api::SetTicketRoleAssignmentRequest>,
-    assigned_by: String,
-    source: Option<crate::store::TicketOrchestratorAssignmentSourceContext>,
-) -> ApiResult<Json<server_api::TicketRoleAssignmentMutationResponse>> {
-    let historical_worker_replay_only = source.is_some();
-    let prep_api = api.clone();
-    let prep_workspace = workspace_id.clone();
-    let (ticket, role, operation_id, expected_assignment_id, record, workdir_bindings) = api
-        .host_executors
-        .host()?
-        .run(move || {
-            let api = &prep_api;
-            let workspace_id = prep_workspace;
-            validate_workspace_scope(&api, &workspace_id)?;
-            let ticket = api.authority.ticket(&id)?;
-            let role = parse_ticket_assignment_role(&role)?;
-            let operation_id =
-                require_ticket_assignment_value("operation_id", request.operation_id)?;
-            // Only accepted legacy intents retain their exact recovery path. New
-            // participation and connection intents have separate public owners.
-            if role == TicketAssignmentRole::Worker && historical_worker_replay_only
-                && api.store.get_ticket_assignment_operation(&workspace_id, &operation_id)?.is_none()
-            {
-                return Err(Error::InvalidInput("Worker assignment is retired; record involvement with TicketRelatedWorkerAdd and manage connections with WorkerWorkdirChange".into()).into());
-            }
-            let expected_assignment_id = request
-                .expected_assignment_id
-                .map(|value| require_ticket_assignment_value("expected_assignment_id", value))
-                .transpose()?;
-            let principal = internal_ticket_assignment_principal(request.principal)?;
-            if let TicketAssignmentPrincipal::Subject { subject_id } = &principal {
-                require_subjektiv_subject(&open_subjektiv_store(api)?, subject_id)?;
-            }
-            let assigned_at = Utc::now().to_rfc3339_opts(SecondsFormat::Secs, true);
-            let record = TicketRoleAssignmentRecord {
-                workspace_id: workspace_id.clone(),
-                ticket_id: ticket.id.clone(),
-                assignment_id: new_id("tasg"),
-                role,
-                principal,
-                assigned_by,
-                assigned_at,
-            };
-            Ok::<_, ApiError>((
-                ticket,
-                role,
-                operation_id,
-                expected_assignment_id,
-                record,
-                request.workdir_bindings,
-            ))
-        })
-        .await?;
-    let (assignment, notification) = match role {
-        TicketAssignmentRole::Orchestrator => {
-            let store = api.store.clone();
-            let notification_api = api.clone();
-            let record = record.clone();
-            let expected = expected_assignment_id.clone();
-            let operation_id = operation_id.clone();
-            api.store
-                .db_executor()
-                .run(move || {
-                    let expected_assignment_id = expected;
-                    let assignment = if let Some(source) = source.as_ref() {
-                        store.set_current_ticket_orchestrator_assignment(
-                            &record,
-                            expected_assignment_id.as_deref(),
-                            &new_id("tasev"),
-                            &operation_id,
-                            expected_assignment_id.is_some(),
-                            source,
-                        )
-                    } else {
-                        // Historical fixtures use the old writer; production has
-                        // no unauthenticated assignment/import admission path.
-                        #[cfg(test)]
-                        {
-                            store.set_current_ticket_role_assignment(
-                                &record,
-                                expected_assignment_id.as_deref(),
-                                &new_id("tasev"),
-                                &operation_id,
-                                expected_assignment_id.is_some(),
-                            )
-                        }
-                        #[cfg(not(test))]
-                        {
-                            Err(Error::WorkspacePermissionDenied(
-                                "Legacy assignment replay requires an authenticated source".into(),
-                            ))
-                        }
-                    }?;
-                    // Dispatch from the accepted SQL owner after commit, even
-                    // when its waiter has gone. The response still observes the
-                    // same best-effort notification completion as before offload.
-                    Ok::<_, Error>((
-                        assignment,
-                        enqueue_ticket_notification_recovery(&notification_api),
-                    ))
-                })
-                .await?
-        }
-        TicketAssignmentRole::Worker => {
-            if expected_assignment_id.is_some() {
-                return Err(Error::TicketAssignmentConflict(
-                    "manual Worker start does not support reassign; clear through a guarded lifecycle operation first"
-                        .to_string(),
-                )
-                .into());
-            }
-            if let (
-                Some(crate::store::TicketOrchestratorAssignmentSourceContext::Runtime {
-                    runtime_id,
-                    worker_id,
-                    ..
-                }),
-                TicketAssignmentPrincipal::Worker {
-                    runtime_id: target_runtime,
-                    worker_id: target_worker,
-                },
-            ) = (source.as_ref(), &record.principal)
-            {
-                authorize_known_worker_permission(
-                    &api,
-                    api.workspace_id(),
-                    &RuntimeWorkerRef::new(runtime_id, worker_id),
-                    &RuntimeWorkerRef::new(target_runtime, target_worker),
-                    "send_input",
-                )?;
-            }
-            let delegation = ticket_start_delegation(
-                &api,
-                source.as_ref(),
-                request.orchestrator_assignment_id.as_deref(),
-            )?;
-            (
-                start_manual_ticket_worker_assignment(
-                    &api,
-                    &record,
-                    &operation_id,
-                    &workdir_bindings,
-                    delegation.as_ref(),
-                )
-                .await?,
-                None,
-            )
-        }
-        TicketAssignmentRole::Owner | TicketAssignmentRole::Contributor => {
-            return Err(Error::TicketAssignmentConflict(
-                "Owner and Contributor mutation requires an authenticated authoring boundary"
-                    .to_string(),
-            )
-            .into());
-        }
-    };
-    if let Some(notification) = notification {
-        let _ = notification.await;
-    }
-    Ok(Json(server_api::TicketRoleAssignmentMutationResponse {
-        workspace_id,
-        ticket_id: ticket.id,
-        assignment: Some(project_ticket_role_assignment_record(assignment)),
-    }))
-}
-
-#[cfg(test)]
-async fn scoped_clear_ticket_assignment(
-    state: State<WorkspaceApi>,
-    path: AxumPath<(String, String, String)>,
-    query: Query<server_api::ClearTicketRoleAssignmentQuery>,
-) -> ApiResult<Json<server_api::TicketRoleAssignmentMutationResponse>> {
-    apply_clear_ticket_assignment(state, path, query, "workspace-web".into(), None).await
-}
-
-async fn scoped_clear_ticket_assignment_with_context(
-    State(api): State<WorkspaceApi>,
-    headers: HeaderMap,
-    context: &server_api::ServerRequestContext,
-    path: AxumPath<(String, String, String)>,
-    query: Query<server_api::ClearTicketRoleAssignmentQuery>,
-) -> ApiResult<Json<server_api::TicketRoleAssignmentMutationResponse>> {
-    validate_workspace_scope(&api, &path.0.0)?;
-    let ticket_reference = path.0.1.clone();
-    let source_api = api.clone();
-    let context = context.clone();
-    let (author, source) = api
-        .host_executors
-        .host()?
-        .run(move || -> ApiResult<_> {
-            let ticket_id = resolve_workspace_ticket_reference(
-                &source_api,
-                source_api.workspace_id(),
-                &ticket_reference,
-            )?;
-            authorize_ticket_assignment_operation(
-                &source_api,
-                &headers,
-                &context,
-                &ticket_id,
-                "ticket.assignment.clear",
-            )?;
-            Ok(authenticated_assignment_source(
-                &source_api,
-                &headers,
-                &context,
-            )?)
-        })
-        .await?;
-    apply_clear_ticket_assignment(State(api), path, query, author, Some(source)).await
-}
-
-async fn apply_clear_ticket_assignment(
-    State(api): State<WorkspaceApi>,
-    AxumPath((workspace_id, id, role)): AxumPath<(String, String, String)>,
-    Query(query): Query<server_api::ClearTicketRoleAssignmentQuery>,
-    author: String,
-    source: Option<crate::store::TicketOrchestratorAssignmentSourceContext>,
-) -> ApiResult<Json<server_api::TicketRoleAssignmentMutationResponse>> {
-    api.host_executors
-        .host()?
-        .run(move || {
-            validate_workspace_scope(&api, &workspace_id)?;
-            let ticket = api.authority.ticket(&id)?;
-            let role = parse_ticket_assignment_role(&role)?;
-            let operation_id = query
-                .operation_id
-                .map(|value| require_ticket_assignment_value("operation_id", value))
-                .transpose()?
-                .ok_or_else(|| {
-                    Error::TicketAssignmentConflict("unassign requires operation_id".to_string())
-                })?;
-            let assignment_id = query
-                .assignment_id
-                .map(|value| require_ticket_assignment_value("assignment_id", value))
-                .transpose()?
-                .ok_or_else(|| {
-                    Error::TicketAssignmentConflict("unassign requires assignment_id".to_string())
-                })?;
-            let event_id = new_id("tasev");
-            let occurred_at = Utc::now().to_rfc3339_opts(SecondsFormat::Secs, true);
-            let reason = Some("role assignment removed from Ticket detail");
-            let cleared = if role == TicketAssignmentRole::Orchestrator
-                && let Some(source) = source.as_ref()
-            {
-                api.store.clear_current_ticket_orchestrator_assignment(
-                    &workspace_id,
-                    &ticket.id,
-                    &assignment_id,
-                    &event_id,
-                    &operation_id,
-                    &author,
-                    &occurred_at,
-                    reason,
-                    source,
-                )?
-            } else {
-                api.store.clear_current_ticket_role_assignment(
-                    &workspace_id,
-                    &ticket.id,
-                    role,
-                    &assignment_id,
-                    &event_id,
-                    &operation_id,
-                    &author,
-                    &occurred_at,
-                    reason,
-                )?
-            };
-            if !cleared {
-                return Err(Error::TicketAssignmentConflict(format!(
-                    "assignment `{assignment_id}` is not current for role `{}`",
-                    role.as_str()
-                ))
-                .into());
-            }
-            Ok(Json(server_api::TicketRoleAssignmentMutationResponse {
-                workspace_id,
-                ticket_id: ticket.id,
-                assignment: None,
-            }))
-        })
-        .await
-}
-
-async fn scoped_cancel_ticket_implementation(
-    State(api): State<WorkspaceApi>,
-    AxumPath(path): AxumPath<ScopedRecordPath>,
-    Json(request): Json<server_api::CancelTicketImplementationRequest>,
-) -> ApiResult<Json<TicketDetail>> {
-    validate_workspace_scope(&api, &path.workspace_id)?;
-    // Runtime cancel and session cleanup are mixed work. One accepted Host
-    // owner retains authority through the whole cancellation transaction/detail.
-    run_host_workflow(api.host_executors.host()?, async move {
-        let ticket = api.authority.ticket(&path.id)?;
-        let operation_id = require_ticket_assignment_value("operation_id", request.operation_id)?;
-        let assignment_id = require_ticket_assignment_value("assignment_id", request.assignment_id)?;
-        let reason = require_ticket_assignment_value("reason", request.reason)?;
-        if reason.len() > 512 {
-            return Err(Error::InvalidInput(
-                "implementation cancellation reason must be at most 512 bytes".to_string(),
-            )
-            .into());
-        }
-
-        let current = api.store.get_active_ticket_role_assignment(
-            &path.workspace_id,
-            &ticket.id,
-            TicketAssignmentRole::Worker,
-        )?;
-        if let Some(assignment) = current.filter(|value| value.assignment_id == assignment_id)
-            && let TicketAssignmentPrincipal::Worker {
-                runtime_id,
-                worker_id,
-            } = assignment.principal
-        {
-            if api
-                .store
-                .get_ticket_assignment_operation(&path.workspace_id, &operation_id)?
-                .is_some()
-            {
-                return Err(Error::TicketAssignmentConflict(format!(
-                    "operation `{operation_id}` was already used for another Ticket assignment mutation"
-                ))
-                .into());
-            }
-            let worker = RuntimeWorkerRef::new(runtime_id, worker_id);
-            cancel_ticket_worker(&api, &worker, &reason).await?;
-        }
-
-        let cancelled = api.store.cancel_current_ticket_worker_assignment(
-            &path.workspace_id,
-            &ticket.id,
-            &assignment_id,
-            &new_id("tasev"),
-            &new_id("tev"),
-            &operation_id,
-            "workspace-web",
-            &Utc::now().to_rfc3339_opts(SecondsFormat::Secs, true),
-            &reason,
-        )?;
-        if !cancelled {
-            return Err(Error::TicketAssignmentConflict(format!(
-                "assignment `{assignment_id}` is not the current Coder implementation"
-            ))
-            .into());
-        }
-        browser_ticket_detail(&api, &ticket.id)
-    })
-    .await
-}
-
-async fn cancel_ticket_worker(
-    api: &WorkspaceApi,
-    worker: &RuntimeWorkerRef,
-    reason: &str,
-) -> ApiResult<()> {
-    let session_lock = current_worker_session_lock(api, worker);
-    let _session_guard = session_lock.lock().await;
-    match api.runtime.cancel_worker(
-        worker,
-        WorkerLifecycleRequest {
-            stop_intent: None,
-            reason: Some(format!("Ticket implementation cancelled: {reason}")),
-            ticket_assignment: None,
-        },
-    ) {
-        Ok(result) if result.state == InternalWorkerOperationState::Accepted => {}
-        Ok(result) => {
-            let cause = retained_control_cause(&result.diagnostics)
-                .unwrap_or(protocol::control_failure::RuntimeControlCause::ResultUnavailable);
-            return Err(ApiError::with_diagnostics(
-                Error::RuntimeControlFailed {
-                    runtime_id: worker.runtime_id.clone(),
-                    cause,
-                },
-                result.diagnostics,
-            ));
-        }
-        Err(RuntimeRegistryError::UnknownWorker { .. }) => {}
-        Err(error) => return Err(error.into_error().into()),
-    }
-    close_current_worker_session_locked(api, worker).await?;
-    Ok(())
-}
-
-/// Observation-bound delegation for a new Ticket execution operation. This is
-/// distinct from self-reported handling and from the Worker work assignment.
-type TicketStartDelegation = (String, ticket::TicketAssignmentTrackingSourceContext);
-
-fn ticket_start_delegation(
-    api: &WorkspaceApi,
-    source: Option<&crate::store::TicketOrchestratorAssignmentSourceContext>,
-    observed_assignment_id: Option<&str>,
-) -> Result<Option<TicketStartDelegation>> {
-    use crate::store::TicketOrchestratorAssignmentSourceContext;
-    if let Some(TicketOrchestratorAssignmentSourceContext::Runtime {
-        runtime_id,
-        worker_id,
-        agent_key,
-        ..
-    }) = source
-    {
-        if agent_key.is_empty()
-            && subject_authorization::has_subject_authority(
-                api,
-                &RuntimeWorkerRef::new(runtime_id, worker_id),
-            )
-            .map_err(|error| error.error)?
-        {
+        if granted.is_none() {
             return Err(Error::WorkspacePermissionDenied(
-                "Ticket execution initiation requires the current assigned Subject body; a delegated Worker cannot impersonate it".into(),
-            ));
-        }
-    }
-    match source {
-        Some(TicketOrchestratorAssignmentSourceContext::Runtime {
-            runtime_id,
-            worker_id,
-            agent_key,
-            authentication_binding_id,
-        }) if !agent_key.is_empty() => {
-            let assignment_id = observed_assignment_id.filter(|id| !id.trim().is_empty())
-                .ok_or_else(|| Error::TicketAssignmentConflict("Orchestrator Ticket start requires the observed orchestrator_assignment_id".into()))?;
-            if assignment_id.len() > 1024 || assignment_id.chars().any(char::is_control) {
-                return Err(Error::InvalidInput(
-                    "orchestrator_assignment_id must be control-free and at most 1024 bytes".into(),
-                ));
-            }
-            Ok(Some((
-                assignment_id.to_owned(),
-                ticket::TicketAssignmentTrackingSourceContext {
-                    actor: format!("worker:{runtime_id}/{worker_id}"),
-                    runtime_id: runtime_id.clone(),
-                    worker_id: worker_id.clone(),
-                    subject_id: agent_key.clone(),
-                    authentication_binding_id: authentication_binding_id.clone(),
-                },
-            )))
-        }
-        _ if observed_assignment_id.is_some() => Err(Error::WorkspacePermissionDenied(
-            "Only the authenticated current Orchestrator may start under a delegation".into(),
-        )),
-        _ => Ok(None),
-    }
-}
-
-fn authorize_ticket_start_source(
-    api: &WorkspaceApi,
-    ticket_id: &str,
-    worker: &RuntimeWorkerRef,
-) -> Result<()> {
-    subject_authorization::authorize(
-        api,
-        worker,
-        &server_api::authorization::OperationAuthorizationRequest {
-            operation: "ticket.assignment.assign".into(),
-            resource: server_api::authorization::PermissionResource::Ticket {
-                workspace_id: api.workspace_id().into(),
-                ticket_id: ticket_id.into(),
-            },
-        },
-    )
-    .map_err(|error| error.error)
-}
-
-fn reserve_ticket_start(
-    api: &WorkspaceApi,
-    operation_id: &str,
-    ticket_id: &str,
-    runtime_id: &str,
-    worker_id: Option<&str>,
-    fingerprint: &str,
-    created_at: &str,
-    delegation: Option<&TicketStartDelegation>,
-) -> Result<bool> {
-    if let Some((assignment_id, source)) = delegation {
-        authorize_ticket_start_source(
-            api,
-            ticket_id,
-            &RuntimeWorkerRef::new(&source.runtime_id, &source.worker_id),
-        )?;
-        api.store
-            .reserve_ticket_assignment_operation_for_orchestrator(
-                &api.config.workspace_id,
-                operation_id,
-                ticket_id,
-                runtime_id,
-                worker_id,
-                fingerprint,
-                created_at,
-                assignment_id,
-                source,
+                "Ticket operations require an explicit operation grant".into(),
             )
-    } else {
-        api.store.reserve_ticket_assignment_operation(
-            &api.config.workspace_id,
-            operation_id,
-            ticket_id,
-            runtime_id,
-            worker_id,
-            fingerprint,
-            created_at,
-        )
+            .into());
+        }
     }
+    Ok(())
 }
 
 fn optional_worker_mutation_source(
@@ -19749,18 +17587,6 @@ fn optional_worker_mutation_source(
         return Ok(None);
     }
     authenticate_worker_mutation_source(api, workspace_id, headers).map(Some)
-}
-
-fn require_ticket_assignment_value(field: &str, value: String) -> Result<String> {
-    let value = value.trim();
-    if value.is_empty() {
-        return Err(Error::RuntimeOperationFailed {
-            runtime_id: "workspace-server".to_string(),
-            code: "invalid_ticket_assignment".to_string(),
-            message: format!("{field} must not be empty"),
-        });
-    }
-    Ok(value.to_string())
 }
 
 #[derive(Clone)]
@@ -20044,64 +17870,6 @@ async fn scoped_edit_ticket_post(
             browser_ticket_detail(&api, &id)
         })
         .await
-}
-
-async fn scoped_mark_ticket_ready_from_browser(
-    State(api): State<WorkspaceApi>,
-    headers: HeaderMap,
-    AxumPath(path): AxumPath<ScopedRecordPath>,
-    Json(request): Json<InternalTicketMarkReadyRequest>,
-) -> ApiResult<Json<TicketDetail>> {
-    validate_workspace_scope(&api, &path.workspace_id)?;
-    api.host_executors
-        .host()?
-        .run(move || {
-            let result = execute_ticket_rest_operation_on_host(
-                &api,
-                &path.workspace_id,
-                headers,
-                None,
-                TicketBackendOperation::MarkReady {
-                    id: TicketIdOrSlug::Query(path.id.clone()),
-                    request: ticket::TicketMarkReady {
-                        operation_key: request.operation_key,
-                        reason: request.reason,
-                        author: None,
-                        intake_summary: request.intake_summary,
-                    },
-                },
-            )?;
-            // Preserve result validation before projecting the committed detail.
-            let _ = ticket_rest_result(result, |result| match result {
-                TicketBackendOperationResult::Ticket(ticket) => Some(ticket),
-                _ => None,
-            })?;
-            browser_ticket_detail(&api, &path.id)
-        })
-        .await
-}
-
-async fn scoped_queue_ticket(
-    State(api): State<WorkspaceApi>,
-    headers: HeaderMap,
-    AxumPath(path): AxumPath<ScopedRecordPath>,
-    Json(_request): Json<server_api::BrowserQueueTicketRequest>,
-) -> ApiResult<Json<ticket::TicketQueueOutcome>> {
-    validate_workspace_scope(&api, &path.workspace_id)?;
-    let result = execute_ticket_rest_operation(
-        &api,
-        &path.workspace_id,
-        headers,
-        TicketBackendOperation::QueueReady {
-            id: TicketIdOrSlug::Id(path.id.clone()),
-            queued_by: "workspace-web".to_string(),
-        },
-    )
-    .await?;
-    ticket_rest_result(result, |result| match result {
-        TicketBackendOperationResult::QueueOutcome(outcome) => Some(outcome),
-        _ => None,
-    })
 }
 
 fn generic_ticket_state_change(operation: &TicketBackendOperation) -> Option<&TicketStateChange> {
@@ -20412,15 +18180,14 @@ fn execute_ticket_rest_operation_on_host(
         event_attributes.insert("source_user_id".into(), actor.user_id.clone());
     }
     if matches!(operation, TicketBackendOperation::QueueReady { .. }) {
-        return Err(Error::TicketAssignmentConflict(
-            "Ticket Queue is retired for new requests; use an ordinary comment with explicit typed mentions. Retained queued input is unchanged".into(),
-        ).into());
+        return Err(Error::Ticket(ticket::TicketError::Conflict(
+            "Ticket Queue is retired; use an ordinary comment with explicit typed mentions".into(),
+        ))
+        .into());
     }
     if let Some(source) = source.as_ref() {
         bind_worker_ticket_operation_source(source, &mut operation);
-        let source_context =
-            worker_ticket_source_context(api, workspace_id, source, before.as_ref());
-        event_attributes.extend(source_context.attributes(operation_kind));
+        event_attributes.extend(worker_ticket_attributes(source, operation_kind));
     }
     if let TicketBackendOperation::EditPost { edit, .. } = &mut operation {
         let observed = before
@@ -20542,19 +18309,7 @@ fn execute_ticket_rest_operation_on_host(
     // All committed facts enter the same routing policy, including reasons for
     // non-notification. Waking the dispatcher is not itself a request to a Worker.
     if is_mutation {
-        if let TicketBackendOperationResult::QueueOutcome(outcome) = &result {
-            for ticket_id in &outcome.queued_tickets {
-                notify_ticket_recipients(
-                    api,
-                    workspace_id,
-                    ticket_id,
-                    "open",
-                    "open",
-                    source.clone(),
-                );
-            }
-        } else if let TicketBackendOperationResult::TicketSnapshots { previous, current } = &result
-        {
+        if let TicketBackendOperationResult::TicketSnapshots { previous, current } = &result {
             notify_ticket_recipients(
                 api,
                 workspace_id,
@@ -20760,63 +18515,6 @@ async fn scoped_add_ticket_intake_summary(
     )
     .await?;
     ticket_rest_unit(result)
-}
-
-#[derive(Debug, Deserialize)]
-struct InternalTicketMarkReadyRequest {
-    operation_key: String,
-    #[serde(default)]
-    reason: Option<String>,
-    #[serde(default)]
-    intake_summary: Option<ticket::TicketIntakeSummary>,
-}
-
-async fn scoped_mark_ticket_ready(
-    State(api): State<WorkspaceApi>,
-    AxumPath((workspace_id, id)): AxumPath<(String, String)>,
-    headers: HeaderMap,
-    Json(request): Json<InternalTicketMarkReadyRequest>,
-) -> ApiResult<Json<ticket::Ticket>> {
-    let result = execute_ticket_rest_operation(
-        &api,
-        &workspace_id,
-        headers,
-        TicketBackendOperation::MarkReady {
-            id: TicketIdOrSlug::Query(id),
-            request: ticket::TicketMarkReady {
-                operation_key: request.operation_key,
-                reason: request.reason,
-                author: None,
-                intake_summary: request.intake_summary,
-            },
-        },
-    )
-    .await?;
-    ticket_rest_result(result, |result| match result {
-        TicketBackendOperationResult::Ticket(ticket) => Some(ticket),
-        _ => None,
-    })
-}
-
-async fn scoped_queue_ticket_record(
-    State(api): State<WorkspaceApi>,
-    AxumPath((workspace_id, id)): AxumPath<(String, String)>,
-    headers: HeaderMap,
-) -> ApiResult<Json<ticket::TicketQueueOutcome>> {
-    let result = execute_ticket_rest_operation(
-        &api,
-        &workspace_id,
-        headers,
-        TicketBackendOperation::QueueReady {
-            id: TicketIdOrSlug::Query(id),
-            queued_by: "workspace-web".to_string(),
-        },
-    )
-    .await?;
-    ticket_rest_result(result, |result| match result {
-        TicketBackendOperationResult::QueueOutcome(outcome) => Some(outcome),
-        _ => None,
-    })
 }
 
 fn parse_workspace_id(value: &str) -> ApiResult<String> {
@@ -21110,22 +18808,6 @@ fn observe_published_source_ref(
 /// Coder attachments and require one clean checkout of the same Repository,
 /// normalized branch selector and provider-published HEAD commit. A newer
 /// observation time alone says nothing about which code is being reviewed.
-fn require_assigned_workdir_source(
-    api: &WorkspaceApi,
-    assignment: &crate::store::TicketWorkerAssignmentRecord,
-    repository_id: &str,
-    selector: &str,
-    resolved_ref: &str,
-) -> ApiResult<()> {
-    require_worker_workdir_source(
-        api,
-        &assignment.worker,
-        repository_id,
-        selector,
-        resolved_ref,
-    )
-}
-
 fn require_worker_workdir_source(
     api: &WorkspaceApi,
     worker_ref: &RuntimeWorkerRef,
@@ -22276,7 +19958,7 @@ async fn scoped_register_merge_request_review_capability(
             let requested_ticket_id =
                 resolve_workspace_ticket_reference(&api, &workspace_id, &input.ticket_id)?;
             if requested_ticket_id != ticket_id {
-                return Err(Error::TicketAssignmentConflict(
+                return Err(merge_request::MergeRequestError::NotReady(
                     "Reviewer handoff Ticket does not match the addressed Merge Request".into(),
                 )
                 .into());
@@ -22506,97 +20188,6 @@ async fn scoped_ticket_case_update(
     apply_ticket_case_update(State(api), source, None, path, request).await
 }
 
-async fn scoped_ticket_assignment_tracking_update_with_context(
-    State(api): State<WorkspaceApi>,
-    headers: HeaderMap,
-    context: &server_api::ServerRequestContext,
-    AxumPath((workspace_id, ticket_id)): AxumPath<(String, String)>,
-    Json(update): Json<ticket::TicketAssignmentTrackingUpdate>,
-) -> ApiResult<Json<ticket::TicketAssignmentTrackingProjection>> {
-    let context = context.clone();
-    api.host_executors
-        .host()?
-        .run(move || {
-            let context = &context;
-
-            validate_workspace_scope(&api, &workspace_id)?;
-            let ticket_id = resolve_workspace_ticket_reference(&api, &workspace_id, &ticket_id)?;
-            let source =
-                authenticated_ticket_worker_source(&headers, context)?.ok_or_else(|| {
-                    Error::WorkspacePermissionDenied(
-                        "Tracking is self-reported by a verified Runtime Worker".into(),
-                    )
-                })?;
-            authorize_ticket_assignment_operation(
-                &api,
-                &headers,
-                context,
-                &ticket_id,
-                "ticket.assignment.update",
-            )?;
-            let subject_id = current_assignment_subject_source(&api, &source)?;
-            let authentication_binding_id = context
-                .runtime_source
-                .as_ref()
-                .map(|source| source.authentication_binding_id.clone())
-                .ok_or_else(|| {
-                    Error::WorkspacePermissionDenied(
-                "Tracking requires the Runtime binding actually used to authenticate the request"
-                    .into(),
-            )
-                })?;
-            let source_context = ticket::TicketAssignmentTrackingSourceContext {
-                actor: format!("worker:{}/{}", source.runtime_id, source.worker_id),
-                runtime_id: source.runtime_id,
-                worker_id: source.worker_id,
-                subject_id,
-                authentication_binding_id,
-            };
-            // The Ticket-owned mutation checks current assignment/CAS and exact replay in
-            // one transaction. A historical receipt never restores operational grants.
-            let value = api.store.update_ticket_assignment_tracking(
-                &workspace_id,
-                &ticket_id,
-                &update,
-                &source_context,
-            )?;
-            Ok(Json(value))
-        })
-        .await
-}
-
-async fn scoped_ticket_assignment_tracking_history(
-    State(api): State<WorkspaceApi>,
-    AxumPath((workspace_id, ticket_id)): AxumPath<(String, String)>,
-    Query(query): Query<server_api::TicketAssignmentTrackingHistoryQuery>,
-) -> ApiResult<Json<server_api::TicketAssignmentTrackingHistoryPage>> {
-    api.store
-        .db_executor()
-        .run(move || {
-            validate_workspace_scope(&api, &workspace_id)?;
-            let ticket_id = resolve_workspace_ticket_reference(&api, &workspace_id, &ticket_id)?;
-            let limit = query.limit.unwrap_or(50);
-            if !(1..=100).contains(&limit) {
-                return Err(Error::InvalidInput(
-                    "tracking history limit must be between 1 and 100".into(),
-                )
-                .into());
-            }
-            let page = api.store.page_ticket_assignment_tracking_history(
-                &workspace_id,
-                &ticket_id,
-                &query.assignment_id,
-                query.after_event_id.as_deref(),
-                limit,
-            )?;
-            Ok(Json(server_api::TicketAssignmentTrackingHistoryPage {
-                items: page.items,
-                next_event_id: page.next_event_id,
-            }))
-        })
-        .await
-}
-
 async fn scoped_ticket_case_update_with_context(
     State(api): State<WorkspaceApi>,
     headers: HeaderMap,
@@ -22690,10 +20281,6 @@ async fn apply_ticket_case_update(
                         && event.attributes.get("source_runtime_id") == Some(&source.runtime_id)
                         && event.attributes.get("source_worker_id") == Some(&source.worker_id)
                 });
-                // Profile tool policy authorizes this operation at the Runtime boundary.
-                // Assignment is audit context, not an additional case-decision permission.
-                let context =
-                    worker_ticket_source_context(&api, &workspace_id, &source, Some(&before));
                 request.author = Some(author);
                 let attributes = if let Some(event) = replay_event {
                     // Replay authenticates the same actor, but retains the receipt's
@@ -22705,7 +20292,7 @@ async fn apply_ticket_case_update(
                         .map(|(key, value)| (key.clone(), value.clone()))
                         .collect()
                 } else {
-                    context.attributes("case_update")
+                    worker_ticket_attributes(&source, "case_update")
                 };
                 backend = backend.with_event_attributes(attributes);
             } else if let Some(actor) = actor {
@@ -22935,7 +20522,7 @@ fn authorize_ticket_parent_metadata(
 }
 
 // Parent links reuse relation permissions on the actual edge endpoints. A link
-// never grants body-read, mutation, assignment or execution rights to relatives.
+// never grants body-read, mutation or execution rights to relatives.
 fn authorize_ticket_parent_operation(
     api: &WorkspaceApi,
     workspace_id: &str,
@@ -23087,109 +20674,16 @@ fn ticket_operation_initial_state(operation: &TicketBackendOperation) -> String 
     }
 }
 
-#[derive(Debug, Clone)]
-struct WorkerTicketSourceContext {
-    worker: RuntimeWorkerRef,
-    actor_role: String,
-    assignment_id: Option<String>,
-}
-
-impl WorkerTicketSourceContext {
-    fn attributes(&self, operation_kind: &str) -> BTreeMap<String, String> {
-        let mut attributes = BTreeMap::from([
-            (
-                "source_runtime_id".to_string(),
-                self.worker.runtime_id.clone(),
-            ),
-            (
-                "source_worker_id".to_string(),
-                self.worker.worker_id.clone(),
-            ),
-            ("source_actor_role".to_string(), self.actor_role.clone()),
-            (
-                "source_operation_kind".to_string(),
-                operation_kind.to_string(),
-            ),
-        ]);
-        if let Some(assignment_id) = &self.assignment_id {
-            attributes.insert("source_assignment_id".to_string(), assignment_id.clone());
-        }
-        attributes
-    }
-}
-
-fn worker_source_actor_role(is_current_assignment: bool, is_orchestrator: bool) -> &'static str {
-    if is_current_assignment {
-        "ticket_worker"
-    } else if is_orchestrator {
-        "orchestrator"
-    } else {
-        "worker"
-    }
-}
-
-fn active_orchestrator_assignment(
-    api: &WorkspaceApi,
-    workspace_id: &str,
-    ticket_id: &str,
-) -> Result<Option<TicketRoleAssignmentRecord>> {
-    let assignment = api.store.get_active_ticket_role_assignment(
-        workspace_id,
-        ticket_id,
-        TicketAssignmentRole::Orchestrator,
-    )?;
-    match assignment {
-        Some(assignment)
-            if matches!(
-                assignment.principal,
-                TicketAssignmentPrincipal::Subject { .. }
-            ) =>
-        {
-            Ok(Some(assignment))
-        }
-        Some(_) => Err(Error::TicketAssignmentConflict(
-            "Legacy assignment has no resolved Subject identity".to_string(),
-        )),
-        None => Ok(None),
-    }
-}
-
-fn worker_ticket_source_context(
-    api: &WorkspaceApi,
-    workspace_id: &str,
-    source: &WorkerMutationSource,
-    ticket: Option<&ticket::Ticket>,
-) -> WorkerTicketSourceContext {
-    let assignment = ticket.and_then(|ticket| {
-        api.store
-            .get_active_ticket_worker_assignment(workspace_id, &ticket.meta.id)
-            .ok()
-            .flatten()
-    });
-    let is_current_assignment = assignment
-        .as_ref()
-        .is_some_and(|assignment| &assignment.worker == source);
-    let is_orchestrator = ticket
-        .and_then(|ticket| {
-            active_orchestrator_assignment(api, workspace_id, &ticket.meta.id)
-                .ok()
-                .flatten()
-        })
-        .and_then(|assignment| {
-            assigned_subject_body(api, &assignment.ticket_id, &assignment.assignment_id)
-                .ok()
-                .flatten()
-        })
-        .as_ref()
-        == Some(source);
-    let actor_role = worker_source_actor_role(is_current_assignment, is_orchestrator);
-    WorkerTicketSourceContext {
-        worker: source.clone(),
-        actor_role: actor_role.to_string(),
-        assignment_id: assignment.and_then(|assignment| {
-            (assignment.worker == *source).then_some(assignment.assignment_id)
-        }),
-    }
+fn worker_ticket_attributes(
+    source: &RuntimeWorkerRef,
+    operation_kind: &str,
+) -> BTreeMap<String, String> {
+    BTreeMap::from([
+        ("source_runtime_id".into(), source.runtime_id.clone()),
+        ("source_worker_id".into(), source.worker_id.clone()),
+        ("source_actor_role".into(), "worker".into()),
+        ("source_operation_kind".into(), operation_kind.into()),
+    ])
 }
 
 fn canonical_ticket_resource_key(resource_key: &str) -> Option<&str> {
@@ -25167,10 +22661,6 @@ async fn execute_workdir_session_operation(
     }
 }
 
-async fn run_orchestrator_turn_end_hook(api: WorkspaceApi) {
-    run_notification_recovery_hook(api).await;
-}
-
 async fn run_notification_recovery_hook(api: WorkspaceApi) {
     // Fixed, bounded recovery independent of unrelated Ticket updates. A missed
     // tick is skipped rather than accumulated; rounds do not overlap on this owner.
@@ -25207,7 +22697,7 @@ async fn run_notification_recovery_hook(api: WorkspaceApi) {
                     .run(move || -> Result<_> {
                         let mut states = states;
                         let keep_subscription = if let Some(update) = update {
-                            observe_orchestrator_turn_end(&stage_api, &mut states, update)
+                            observe_worker_lifecycle(&stage_api, &mut states, update)
                         } else {
                             recover_ticket_notifications(&stage_api);
                             true
@@ -25234,7 +22724,7 @@ async fn run_notification_recovery_hook(api: WorkspaceApi) {
 
 // A subscription snapshot establishes an observation baseline, not a lifecycle
 // event. Reconnection deliberately discards the old baseline.
-fn observe_orchestrator_turn_end(
+fn observe_worker_lifecycle(
     api: &WorkspaceApi,
     worker_states: &mut HashMap<String, protocol::subscription::SubscriptionWorkerState>,
     update: crate::runtime_subscription::BrokerSubscriptionEvent,
@@ -25253,8 +22743,8 @@ fn observe_orchestrator_turn_end(
             match payload {
                 protocol::subscription::SubscriptionEventPayload::WorkerUpserted { worker } => {
                     let worker_id = worker.worker_id.to_string();
-                    let previous = worker_states.insert(worker_id.clone(), worker.state);
-                    maybe_dispatch_orchestrator_turn_end(api, &worker_id, previous, worker.state);
+                    let previous = worker_states.insert(worker_id, worker.state);
+                    recover_worker_lifecycle_transition(api, previous, worker.state);
                 }
                 protocol::subscription::SubscriptionEventPayload::WorkerRemoved {
                     worker_id,
@@ -25274,9 +22764,8 @@ fn observe_orchestrator_turn_end(
     true
 }
 
-fn maybe_dispatch_orchestrator_turn_end(
+fn recover_worker_lifecycle_transition(
     api: &WorkspaceApi,
-    worker_id: &str,
     previous: Option<protocol::subscription::SubscriptionWorkerState>,
     current: protocol::subscription::SubscriptionWorkerState,
 ) {
@@ -25288,18 +22777,6 @@ fn maybe_dispatch_orchestrator_turn_end(
     {
         worker_lifecycle_notifications::recover(api);
     }
-    if current != SubscriptionWorkerState::Idle
-        || previous != Some(SubscriptionWorkerState::Running)
-    {
-        return;
-    }
-    let worker = RuntimeWorkerRef::new(EMBEDDED_WORKER_RUNTIME_ID, worker_id);
-    if current_assignment_subject_source(api, &worker).is_err() {
-        return;
-    }
-    with_orchestrator_attention_reservation(api, &worker, false, |state, pending| {
-        check_orchestrator_assignment_attention(api, &worker, state, pending);
-    });
 }
 
 fn enqueue_ticket_notification_recovery(
@@ -25321,488 +22798,7 @@ fn enqueue_ticket_notification_recovery(
     }
 }
 
-fn dispatch_orchestrator_assignment_attention(api: &WorkspaceApi, worker: &RuntimeWorkerRef) {
-    with_orchestrator_attention_reservation(api, worker, true, |state, pending| {
-        check_orchestrator_assignment_attention(api, worker, state, pending);
-    });
-}
-
-/// Process-local send exclusion is not backlog authority. Coalesce committed-input/startup/
-/// Restore triggers during a scan and drain them on release, even after an empty snapshot or
-/// accepted pending retry. Reentrant idle observations must not loop on a failed send. Losing
-/// this cache loses no delegation; the durable scan recovers only unacknowledged inputs.
-fn with_orchestrator_attention_reservation(
-    api: &WorkspaceApi,
-    worker: &RuntimeWorkerRef,
-    defer_input_check_if_reserved: bool,
-    mut check: impl FnMut(
-        &Arc<Mutex<OrchestratorAttentionState>>,
-        Option<OrchestratorAttentionDelivery>,
-    ),
-) {
-    let Some(_permit) = api.notification_delivery_lifecycle.begin() else {
-        return;
-    };
-    let state = orchestrator_attention_state(api, worker);
-    loop {
-        let pending = {
-            let mut state = state.lock().unwrap_or_else(|p| p.into_inner());
-            if state.sending {
-                // A no-op scan may already have read its empty snapshot. Retain
-                // committed input/startup/Restore triggers until its completion.
-                state.input_recheck |= defer_input_check_if_reserved;
-                return;
-            }
-            state.sending = true;
-            state.pending.clone()
-        };
-        let reservation = OrchestratorAttentionReservation(Some(state.clone()));
-        check(&state, pending);
-        if !reservation.complete() {
-            return;
-        }
-        // Drain coalesced input triggers even when the first scan was a no-op.
-        // No recheck is created by a failed send or its own idle observation.
-    }
-}
-
-fn assigned_subject_body(
-    api: &WorkspaceApi,
-    ticket_id: &str,
-    assignment_id: &str,
-) -> Result<Option<RuntimeWorkerRef>> {
-    let Some(assignment) = api.store.get_current_ticket_role_assignment(
-        api.workspace_id(),
-        ticket_id,
-        TicketAssignmentRole::Orchestrator,
-    )?
-    else {
-        return Ok(None);
-    };
-    if assignment.assignment_id != assignment_id {
-        return Ok(None);
-    }
-    let TicketAssignmentPrincipal::Subject { subject_id } = assignment.principal else {
-        return Ok(None);
-    };
-    let key = crate::subjektiv::subject_worker_singleton_key(&subject_id)
-        .map_err(|e| Error::InvalidInput(e.to_string()))?;
-    Ok(api
-        .store
-        .current_worker_singleton_owner(api.workspace_id(), &key)?
-        .map(|lease| lease.worker))
-}
-
-fn authorize_assignment_input(
-    api: &WorkspaceApi,
-    worker: &RuntimeWorkerRef,
-    input: &crate::store::TicketAssignmentDelivery,
-) -> Result<()> {
-    if let Some(resource @ server_api::authorization::PermissionResource::MergeRequest { .. }) = api
-        .store
-        .notification_source_resource(api.workspace_id(), &input.input_event_id)?
-    {
-        subject_authorization::authorize(
-            api,
-            worker,
-            &server_api::authorization::OperationAuthorizationRequest {
-                operation: "merge_request.read".into(),
-                resource,
-            },
-        )
-        .map_err(|error| error.error)?;
-    }
-    authorize_assignment_delivery(api, worker, &input.ticket_id)
-}
-
-fn authorize_assignment_delivery(
-    api: &WorkspaceApi,
-    worker: &RuntimeWorkerRef,
-    ticket_id: &str,
-) -> Result<()> {
-    for operation in ["ticket.read", "ticket.assignment.query"] {
-        subject_authorization::authorize(
-            api,
-            worker,
-            &server_api::authorization::OperationAuthorizationRequest {
-                operation: operation.into(),
-                resource: server_api::authorization::PermissionResource::Ticket {
-                    workspace_id: api.workspace_id().into(),
-                    ticket_id: ticket_id.into(),
-                },
-            },
-        )
-        .map_err(|error| error.error)?;
-    }
-    Ok(())
-}
-
-fn orchestrator_delivery_target(
-    api: &WorkspaceApi,
-    worker: &RuntimeWorkerRef,
-) -> Result<ticket::TicketAssignmentTrackingSourceContext> {
-    let subject_id = current_assignment_subject_source(api, worker)?;
-    let summary = api
-        .runtime
-        .worker(worker)
-        .map_err(|error| error.into_error())?;
-    if summary.workspace.workspace_id.as_deref() != Some(api.workspace_id())
-        || !matches!(summary.state.as_str(), "idle" | "running" | "paused")
-    {
-        return Err(Error::WorkspacePermissionDenied(
-            "Assignment target is not an online Subject body in this Workspace".into(),
-        ));
-    }
-    let binding = api
-        .config_store
-        .get_workspace_runtime_binding(&api.config.workspace_id, &worker.runtime_id)?
-        .filter(|binding| binding.revoked_at.is_none())
-        .ok_or_else(|| {
-            Error::WorkspacePermissionDenied("Delivery target has no active Runtime binding".into())
-        })?;
-    Ok(ticket::TicketAssignmentTrackingSourceContext {
-        actor: "backend:assignment-delivery".into(),
-        runtime_id: worker.runtime_id.clone(),
-        worker_id: worker.worker_id.clone(),
-        subject_id,
-        authentication_binding_id: binding.binding_id,
-    })
-}
-
-fn check_orchestrator_assignment_attention(
-    api: &WorkspaceApi,
-    worker: &RuntimeWorkerRef,
-    state: &Arc<Mutex<OrchestratorAttentionState>>,
-    pending: Option<OrchestratorAttentionDelivery>,
-) {
-    let subject_id = match current_assignment_subject_source(api, worker) {
-        Ok(subject_id) => subject_id,
-        Err(_) => return,
-    };
-    let inputs = match api.store.list_pending_subject_ticket_assignment_deliveries(
-        &api.config.workspace_id,
-        &subject_id,
-        20,
-    ) {
-        Ok(inputs) => inputs,
-        Err(error) => {
-            tracing::warn!(%error, "assignment notification scan failed");
-            return;
-        }
-    };
-    let inputs = inputs
-        .into_iter()
-        .filter(|input| {
-            assigned_subject_body(api, &input.ticket_id, &input.assignment_id)
-                .ok()
-                .flatten()
-                .as_ref()
-                == Some(worker)
-        })
-        .collect::<Vec<_>>();
-    let target = match orchestrator_delivery_target(api, worker) {
-        Ok(target) => target,
-        Err(_) => {
-            for input in inputs {
-                record_notification_failure(
-                    api,
-                    &assignment_delivery_key(&input),
-                    notification_delivery::orchestrator_target_failure(api, worker),
-                );
-            }
-            return;
-        }
-    };
-    let retried_id = pending
-        .as_ref()
-        .map(|delivery| delivery.input.delivery_id.clone());
-    if let Some(delivery) = pending {
-        // The saved bytes are useful on retry, but process memory is never backlog authority.
-        send_orchestrator_attention(api, worker, state, delivery);
-    }
-    for input in inputs {
-        if api.notification_delivery_lifecycle.stopped() {
-            break;
-        }
-        if retried_id.as_deref() == Some(&input.delivery_id) {
-            continue;
-        }
-        let key = assignment_delivery_key(&input);
-        if authorize_assignment_input(api, worker, &input).is_err() {
-            record_notification_failure(api, &key, NotificationFailureCode::PreparationFailed);
-            continue;
-        }
-        let input = match api.store.reserve_ticket_assignment_delivery(
-            &api.config.workspace_id,
-            &input.assignment_id,
-            &input.input_event_id,
-            &target,
-        ) {
-            Ok(input) => input,
-            Err(error) => {
-                record_notification_failure(
-                    api,
-                    &key,
-                    match error {
-                        Error::TicketAssignmentConflict(_) => {
-                            NotificationFailureCode::AssignmentChanged
-                        }
-                        _ => NotificationFailureCode::PreparationFailed,
-                    },
-                );
-                continue;
-            }
-        };
-        let config_state = match api.current_workspace_config() {
-            Ok(config) => config,
-            _ => {
-                record_notification_failure(
-                    api,
-                    &key,
-                    NotificationFailureCode::ConfigurationUnavailable,
-                );
-                continue;
-            }
-        };
-        let catalog = api
-            .prompt_projection_cache
-            .resolve(&api.config.workspace_id, &config_state)
-            .and_then(|projection| {
-                worker::PromptCatalog::from_projection(projection.catalog().clone())
-                    .map_err(|error| Error::Config(error.to_string()))
-            });
-        let catalog = match catalog {
-            Ok(catalog) => catalog,
-            Err(_) => {
-                record_notification_failure(
-                    api,
-                    &key,
-                    NotificationFailureCode::ConfigurationUnavailable,
-                );
-                continue;
-            }
-        };
-        if authorize_assignment_input(api, worker, &input).is_err() {
-            record_notification_failure(api, &key, NotificationFailureCode::PreparationFailed);
-            continue;
-        }
-        let ticket = match api.authority.ticket(&input.ticket_id) {
-            Ok(ticket) => ticket,
-            Err(_) => {
-                record_notification_failure(api, &key, NotificationFailureCode::SourceLookupFailed);
-                continue;
-            }
-        };
-        let projected = match worker::OrchestratorQueueAttentionTicket::new(
-            ticket.resource_key,
-            ticket.title,
-        ) {
-            Ok(ticket) => ticket,
-            Err(_) => {
-                record_notification_failure(api, &key, NotificationFailureCode::SourceLookupFailed);
-                continue;
-            }
-        };
-        let context =
-            worker::OrchestratorQueueAttentionContext::new(vec![projected.with_assignment_input(
-                &input.assignment_id,
-                &input.input_event_id,
-                input.waiting_reason.as_deref(),
-                input.next_action.as_deref(),
-            )]);
-        let mut content = match catalog.orchestrator_queue_attention(
-            worker::OrchestratorQueueAttentionPrompt::Server,
-            &context,
-        ) {
-            Ok(content) => content,
-            Err(_) => {
-                record_notification_failure(api, &key, NotificationFailureCode::RenderingFailed);
-                continue;
-            }
-        };
-        if authorize_assignment_input(api, worker, &input).is_err() {
-            record_notification_failure(api, &key, NotificationFailureCode::PreparationFailed);
-            continue;
-        }
-        match api
-            .store
-            .notification_source_resource(api.workspace_id(), &input.input_event_id)
-        {
-            Ok(Some(server_api::authorization::PermissionResource::MergeRequest {
-                merge_request_id,
-                ..
-            })) => {
-                content.push_str(&format!("\nMerge Request {merge_request_id}: reread the current MR, ownership and publication results before acting. Comments request attention, not approval or completion. Unconfirmed publication is not success; notification acceptance is not execution authority.\n"));
-            }
-            Ok(_) => {}
-            Err(_) => {
-                record_notification_failure(api, &key, NotificationFailureCode::SourceLookupFailed);
-                continue;
-            }
-        }
-        let _content = match api.store.prepare_ticket_assignment_delivery_content(
-            &api.config.workspace_id,
-            &input.delivery_id,
-            &content,
-            &target,
-        ) {
-            Ok(content) => content,
-            Err(_) => {
-                record_notification_failure(api, &key, NotificationFailureCode::PreparationFailed);
-                continue;
-            }
-        };
-        let delivery = OrchestratorAttentionDelivery {
-            fingerprint: input.delivery_id.clone(),
-            request_id: input.request_id.clone(),
-            #[cfg(test)]
-            content: _content,
-            input,
-        };
-        state.lock().unwrap_or_else(|p| p.into_inner()).pending = Some(delivery.clone());
-        send_orchestrator_attention(api, worker, state, delivery);
-        // Continue other recipients/inputs even after a failure. Unacknowledged
-        // requests remain in SQLite, including those not kept in this small cache.
-    }
-}
-
-fn send_orchestrator_attention(
-    api: &WorkspaceApi,
-    worker: &RuntimeWorkerRef,
-    state: &Mutex<OrchestratorAttentionState>,
-    delivery: OrchestratorAttentionDelivery,
-) {
-    tracing::debug!(delivery_id = %delivery.fingerprint, assignment_id = %delivery.input.assignment_id, "dispatch committed assignment input");
-    let key = assignment_delivery_key(&delivery.input);
-    for _ in 0..2 {
-        if api.notification_delivery_lifecycle.stopped() {
-            return;
-        }
-        if authorize_assignment_input(api, worker, &delivery.input).is_err() {
-            record_notification_failure(api, &key, NotificationFailureCode::PreparationFailed);
-            return;
-        }
-        let target = match orchestrator_delivery_target(api, worker) {
-            Ok(target) => target,
-            Err(_) => {
-                record_notification_failure(
-                    api,
-                    &key,
-                    notification_delivery::orchestrator_target_failure(api, worker),
-                );
-                return;
-            }
-        };
-        let content = match api.store.admit_ticket_assignment_delivery_send(
-            &api.config.workspace_id,
-            &delivery.input.delivery_id,
-            &target,
-        ) {
-            Ok(Some(content)) => content,
-            Ok(None) => {
-                state.lock().unwrap_or_else(|p| p.into_inner()).pending = None;
-                return;
-            }
-            Err(error) => {
-                record_notification_failure(
-                    api,
-                    &key,
-                    match error {
-                        Error::TicketAssignmentConflict(_) => {
-                            NotificationFailureCode::AssignmentChanged
-                        }
-                        _ => NotificationFailureCode::PreparationFailed,
-                    },
-                );
-                state.lock().unwrap_or_else(|p| p.into_inner()).pending = None;
-                return;
-            }
-        };
-        if authorize_assignment_input(api, worker, &delivery.input).is_err() {
-            record_notification_failure(api, &key, NotificationFailureCode::PreparationFailed);
-            return;
-        }
-        let result = api.runtime.send_input(
-            worker,
-            WorkerInputRequest {
-                source: None,
-                kind: WorkerInputKind::Notify,
-                content,
-                submission_request_id: Some(delivery.request_id.clone()),
-                segments: None,
-            },
-        );
-        if notification_delivery::notification_failure(&result).is_none() {
-            if api
-                .store
-                .ack_ticket_assignment_delivery(
-                    &api.config.workspace_id,
-                    &delivery.input.delivery_id,
-                    &target,
-                )
-                .is_ok()
-            {
-                let mut state = state.lock().unwrap_or_else(|p| p.into_inner());
-                state.accepted = Some(delivery);
-                state.pending = None;
-            } else {
-                record_notification_failure(
-                    api,
-                    &key,
-                    NotificationFailureCode::AcknowledgementFailed,
-                );
-            }
-            return;
-        }
-        let failure = notification_delivery::notification_failure(&result)
-            .expect("non-accepted delivery has a classified failure");
-        record_notification_failure(api, &key, failure);
-        if let Some(error_category) = ticket_notification_delivery_error_category(&result) {
-            tracing::warn!(
-                event = "ticket_assignment_delivery_pending",
-                workspace_id = %api.config.workspace_id,
-                assignment_id = %delivery.input.assignment_id,
-                input_event_id = %delivery.input.input_event_id,
-                delivery_id = %delivery.input.delivery_id,
-                recipient_runtime_id = %worker.runtime_id,
-                recipient_worker_id = %worker.worker_id,
-                error_category,
-                "committed delegation input remains pending; retry the saved request"
-            );
-            emit_ticket_notification_delivery_warning(TicketNotificationDeliveryWarning::new(
-                &api.config.workspace_id,
-                &delivery.input.ticket_id,
-                "open",
-                worker,
-                error_category,
-            ));
-        }
-    }
-}
-
 #[cfg(test)]
-fn orchestrator_queue_attention_context(
-    expected_workspace_id: &str,
-    candidate_workspace_id: &str,
-    tickets: &[ticket::TicketSummary],
-) -> std::result::Result<worker::OrchestratorQueueAttentionContext, &'static str> {
-    if candidate_workspace_id != expected_workspace_id {
-        return Err("foreign_workspace_ticket_projection");
-    }
-    let tickets = tickets
-        .iter()
-        .map(|ticket| {
-            let resource_key = ticket
-                .resource_key
-                .clone()
-                .ok_or("missing_ticket_resource_key")?;
-            worker::OrchestratorQueueAttentionTicket::new(resource_key, ticket.title.clone())
-                .map_err(|_| "invalid_ticket_resource_key")
-        })
-        .collect::<std::result::Result<Vec<_>, _>>()?;
-    Ok(worker::OrchestratorQueueAttentionContext::new(tickets))
-}
-
 fn require_merge_request_completion_grant(
     api: &WorkspaceApi,
     source: &WorkerMutationSource,
@@ -30236,33 +27232,11 @@ async fn scoped_start_workspace_orchestrator(
     if let Some(existing) = find_workspace_orchestrator(&api) {
         if workspace_orchestrator_is_online(&existing) {
             drop(_guard);
-            // Already-online creation uses the same committed-input scan; neither
-            // local cache loss nor handled status alone creates new work.
-            dispatch_orchestrator_assignment_attention(&api, &existing.worker);
             return Ok(Json(workspace_orchestrator_response(&api, "existing")));
         }
-        let attention = orchestrator_attention_state(&api, &existing.worker);
-        let before_restore = attention
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .accepted
-            .as_ref()
-            .map(|delivery| delivery.request_id.clone());
         let restored =
             restore_internal_observed_worker(&api, &existing, "orchestrator-restore".to_owned())?;
         if restored.state == server_api::WorkerRestoreState::Accepted {
-            {
-                let mut attention = attention.lock().unwrap_or_else(|p| p.into_inner());
-                // Retire only pre-Restore success. Concurrent reservations, unknown
-                // outcomes and newly accepted deliveries must survive Restore.
-                if attention.pending.is_none()
-                    && attention.accepted.as_ref().map(|d| &d.request_id) == before_restore.as_ref()
-                {
-                    attention.accepted = None;
-                }
-            }
-            drop(_guard);
-            dispatch_orchestrator_assignment_attention(&api, &existing.worker);
             return Ok(Json(workspace_orchestrator_response(&api, "restored")));
         }
         if !diagnostics_indicate_unrecoverable_pending_workspace_restore(&restored.diagnostics) {
@@ -30354,7 +27328,6 @@ async fn scoped_start_workspace_orchestrator(
         WorkerRegistryDisplayNamePolicy::UseProvided,
     )?;
     drop(_guard);
-    dispatch_orchestrator_assignment_attention(&api, &worker.worker);
     Ok(Json(workspace_orchestrator_response(&api, disposition)))
 
     }).await
@@ -33823,18 +30796,7 @@ fn build_runtime_cleanup_plan(
             .list_worker_workdir_links(&api.config.workspace_id, &record.worker)?;
         let is_running = live_running_worker_ids.contains(&record.worker);
         let pinned = record.retention_state == "pinned";
-        let pending_claim = api
-            .store
-            .get_pending_ticket_assignment_operation_for_worker(
-                &api.config.workspace_id,
-                &record.worker,
-            )?;
-        let blocking_reason = if let Some(claim) = pending_claim {
-            Some(format!(
-                "worker has pending claim {} for Ticket {}",
-                claim.operation_id, claim.ticket_id
-            ))
-        } else if pinned {
+        let blocking_reason = if pinned {
             Some("worker is pinned".to_string())
         } else if is_running {
             Some("worker is running".to_string())
@@ -34041,27 +31003,6 @@ async fn execute_runtime_cleanup_with_context(
             candidate.runtime_id.clone(),
             candidate.runtime_worker_id.clone(),
         );
-        let authority_api = api.clone();
-        let target = worker.clone();
-        let claim = api
-            .store
-            .db_executor()
-            .run(move || {
-                authority_api
-                    .store
-                    .get_pending_ticket_assignment_operation_for_worker(
-                        &authority_api.config.workspace_id,
-                        &target,
-                    )
-            })
-            .await?;
-        if let Some(claim) = claim {
-            return Err(cleanup_api_error(
-                runtime_id,
-                "workspace_cleanup_worker_claim_pending",
-                &format!("Worker has pending Ticket claim {}", claim.operation_id),
-            ));
-        }
         if let Some(reason) = &candidate.blocking_reason {
             return Err(cleanup_api_error(
                 runtime_id,
@@ -34462,7 +31403,6 @@ async fn scoped_get_runtime_worker(
 async fn scoped_restore_runtime_worker_with_context(
     api: WorkspaceApi,
     path: ScopedRuntimeWorkerPath,
-    query: RestoreTicketAssignmentQuery,
     context: WorkerOperationContext,
     request: server_api::WorkerRestoreRequest,
 ) -> ApiResult<Json<server_api::WorkerRestoreResponse>> {
@@ -34473,19 +31413,6 @@ async fn scoped_restore_runtime_worker_with_context(
     let _authorization = resolved.authorize_operation(&context, "restore").await?;
     let runtime_id = resolved.identity().runtime_id.clone();
     let worker_id = resolved.identity().worker_id.clone();
-    if matches!(context, WorkerOperationContext::WorkerControl { .. })
-        && (query.ticket_id.is_some() || query.assignment_operation_id.is_some())
-    {
-        return Err(Error::WorkspacePermissionDenied(
-            "Worker control grants do not authorize Ticket assignment".into(),
-        )
-        .into());
-    }
-    if query.ticket_id.is_some() || query.assignment_operation_id.is_some() {
-        return Err(Error::TicketAssignmentConflict(
-            "Restore does not assign Ticket work; use explicit Worker assignment with resource bindings".into()
-        ).into());
-    }
     drop(_authorization);
     let response = restore_runtime_worker_with_context(
         api.clone(),
@@ -37681,13 +34608,6 @@ fn resume_internal_worker_restore_intent(
     request: server_api::WorkerRestoreRequest,
 ) -> ApiResult<InternalWorkerRestoreResult> {
     let request_id = request.request_id.clone();
-    if request_id.starts_with("manual-worker-restore:") {
-        let operation_id = request_id
-            .strip_prefix("manual-worker-restore:")
-            .expect("checked prefix");
-        api.store
-            .validate_ticket_assignment_operation_fence(&api.config.workspace_id, operation_id)?;
-    }
     let result = match WorkspaceWorker::resolve(api, &worker.runtime_id, &worker.worker_id)?
         .restore_internal(request)
     {
@@ -37715,11 +34635,6 @@ fn resume_internal_worker_restore_intent(
             worker,
             &request_id,
         )?;
-    }
-    if result.state == server_api::WorkerRestoreState::Accepted
-        && current_assignment_subject_source(api, worker).is_ok()
-    {
-        dispatch_orchestrator_assignment_attention(api, worker);
     }
     Ok(result)
 }
@@ -42434,7 +39349,6 @@ fn api_error_status(error: &Error) -> StatusCode {
             StatusCode::FORBIDDEN
         }
         Error::RepositoryRegistrationConflict { .. }
-        | Error::TicketAssignmentConflict(_)
         | Error::WorkdirAttachmentConflict(_)
         | Error::WorkdirOccupied { .. }
         | Error::WorkspaceConfigConflict(_)
@@ -42850,23 +39764,12 @@ mod tests {
 
     include!("server/core_worker_creation_tests.rs");
     include!("server/subject_permission_policy_tests.rs");
-
-    mod assignment_delivery_tests {
-        include!("server_assignment_delivery_tests.rs");
-        mod ticket_web_roundtrip_tests {
-            include!("server_ticket_web_roundtrip_tests.rs");
-        }
+    include!("server/subject_test_support.rs");
+    mod shared_subject_permissions_tests {
+        include!("server_shared_subject_permissions_tests.rs");
     }
-
-    mod assignment_start_tests {
-        include!("server_assignment_start_tests.rs");
-    }
-    mod assignment_tracking_tests {
-        include!("server_assignment_tracking_tests.rs");
-        mod tools_backend_tests {
-            use super::*;
-            include!("server_ticket_tools_backend_tests.rs");
-        }
+    mod tools_backend_tests {
+        include!("server_ticket_tools_backend_tests.rs");
     }
 
     mod ticket_case_signed_tests {
@@ -43152,7 +40055,7 @@ mod tests {
             }
             api.config_store.with_conn(|conn| {
                 for (event, legacy) in [(&events[0],"legacy-A"),(&events[1],"legacy-B"),(&events[1],"mr-event:legacy-B:e")] {
-                    conn.execute("INSERT INTO notification_sources(workspace_id,ticket_id,input_event_id,role,assignment_id,kind,facts_json) SELECT workspace_id,ticket_id,?3,role,assignment_id,kind,facts_json FROM notification_sources WHERE workspace_id=?1 AND input_event_id=?2",rusqlite::params![TEST_WORKSPACE_ID,event,legacy])?;
+                    conn.execute("INSERT INTO notification_sources(workspace_id,ticket_id,input_event_id,role,mr_owner_operation_id,kind,facts_json) SELECT workspace_id,ticket_id,?3,role,mr_owner_operation_id,kind,facts_json FROM notification_sources WHERE workspace_id=?1 AND input_event_id=?2",rusqlite::params![TEST_WORKSPACE_ID,event,legacy])?;
                 }
                 Ok(())
             }).unwrap();
@@ -43302,7 +40205,6 @@ mod tests {
     mod subjektiv_memory_journal_tests;
     mod ticket_evidence_tests;
     mod ticket_post_identity_tests;
-    mod ticket_worker_claim_tests;
     mod ticket_worker_launch_tests;
     mod value_profiles_tests;
     mod workdir_delegation_tests;
@@ -47141,7 +44043,6 @@ mod tests {
                     WorkerLifecycleRequest {
                         stop_intent: None,
                         reason: None,
-                        ticket_assignment: None,
                     },
                 )
                 .await
@@ -47932,10 +44833,7 @@ mod tests {
                     format!("/api/w/{TEST_WORKSPACE_ID}"),
                     format!("/workspaces/{TEST_WORKSPACE_ID}"),
                 ] {
-                    let path = format!(
-                        "{prefix}/tickets/{}/assignment-tracking/assignments",
-                        ticket.id
-                    );
+                    let path = format!("/api/w/{TEST_WORKSPACE_ID}/tickets/{}", ticket.id);
                     for (token, owns_workspace) in
                         [(&owner, true), (&foreign, false), (&admin, false)]
                     {
@@ -49355,68 +46253,7 @@ mod tests {
                 .as_str(),
             TicketState::Open.as_str()
         );
-        assert!(
-            fixture
-                .api
-                .store
-                .get_current_ticket_worker_assignment(TEST_WORKSPACE_ID, &fixture.ticket_id)
-                .unwrap()
-                .is_none()
-        );
-        assert!(
-            fixture
-                .api
-                .store
-                .get_ticket_assignment_operation(TEST_WORKSPACE_ID, operation_id)
-                .unwrap()
-                .is_none()
-        );
         assert!(!response.worker_id.is_empty());
-    }
-
-    #[tokio::test]
-    async fn failed_ticket_assignment_spawn_leaves_ticket_queued() {
-        let workspace = tempfile::tempdir().unwrap();
-        init_clean_git_workspace(workspace.path());
-        let api = test_api(workspace.path()).await;
-        let backend = browser_ticket_backend(&api).unwrap();
-        let mut input = ticket::NewTicket::new("Queued Ticket");
-        input.workflow_state = Some(TicketState::Open);
-        let ticket = backend.create(input).unwrap();
-        assign_test_orchestrator(&api, &ticket.id);
-
-        let result = create_workspace_worker_as_owner(
-            State(api.clone()),
-            HeaderMap::new(),
-            Json(CreateWorkspaceWorkerRequest {
-                runtime_id: "missing-runtime".to_string(),
-                display_name: "Rejected Coder".to_string(),
-                singleton_key: None,
-                profile: Some("builtin:coder".to_string()),
-                initial_submit: vec![Segment::Flow {
-                    selector: "builtin:coder-review".to_string(),
-                }],
-                workdir_attachments: Vec::new(),
-                feature_connections: Default::default(),
-                control_operation_id: Some(uuid::Uuid::now_v7().to_string()),
-                authorization: server_api::launch_policy::WorkerCreationAuthorization::Assignment {
-                    assignment: None,
-                },
-            }),
-        )
-        .await;
-
-        assert!(result.is_err());
-        assert_eq!(
-            api.authority.ticket(&ticket.id).unwrap().state.as_str(),
-            TicketState::Open.as_str()
-        );
-        assert!(
-            api.store
-                .get_current_ticket_worker_assignment(&api.config.workspace_id, &ticket.id)
-                .unwrap()
-                .is_none()
-        );
     }
 
     #[tokio::test]
@@ -49534,7 +46371,6 @@ mod tests {
                 WorkerLifecycleRequest {
                     stop_intent: None,
                     reason: Some("exercise logical attachment reconciliation".to_string()),
-                    ticket_assignment: None,
                 },
             )
             .unwrap();
@@ -49563,8 +46399,8 @@ mod tests {
             require_merge_request_completion_grant(&api, &legacy, "mr-completion"),
             Err(Error::WorkspacePermissionDenied(_))
         ));
-        let subject_id = ensure_test_assignment_subject(&api);
-        let body = create_test_assignment_body(&api, EMBEDDED_WORKER_RUNTIME_ID, &subject_id).await;
+        let subject_id = ensure_test_subject(&api);
+        let body = create_test_subject_body(&api, EMBEDDED_WORKER_RUNTIME_ID, &subject_id).await;
         assert!(require_merge_request_completion_grant(&api, &body, "mr-completion").is_err());
         let selected = seed_test_subject_legacy_constraints(
             &api,
@@ -49659,7 +46495,6 @@ mod tests {
                 WorkerLifecycleRequest {
                     stop_intent: None,
                     reason: Some("production Orchestrator restore regression test".to_string()),
-                    ticket_assignment: None,
                 },
             )
             .unwrap();
@@ -49859,7 +46694,6 @@ mod tests {
                 .len(),
             2
         );
-        assign_test_orchestrator(&api, &ticket_id);
         GuardedSpawnFixture {
             _workspace: workspace,
             child_authorization,
@@ -50117,14 +46951,6 @@ mod tests {
         }
         assert!(
             fixture
-                .api
-                .store
-                .get_current_ticket_worker_assignment(TEST_WORKSPACE_ID, &fixture.ticket_id)
-                .unwrap()
-                .is_none()
-        );
-        assert!(
-            fixture
                 .runtime
                 .workers
                 .lock()
@@ -50212,14 +47038,6 @@ mod tests {
             assert_eq!(
                 read_only.capabilities,
                 workdir::WorkdirSessionCapabilities::ALL
-            );
-            assert!(
-                fixture
-                    .api
-                    .store
-                    .get_current_ticket_worker_assignment(TEST_WORKSPACE_ID, &fixture.ticket_id)
-                    .unwrap()
-                    .is_none()
             );
             let worker = RuntimeWorkerRef::new(&body.runtime_id, &body.worker_id);
             let links = fixture
@@ -50359,7 +47177,6 @@ mod tests {
             .create(ticket)
             .unwrap()
             .id;
-        assign_test_orchestrator(&api, &ticket_id);
         let payload = json!({
             "runtime_id": STRICT_REMOTE_RUNTIME_ID,
             "display_name": "Coder · strict remote attachment",
@@ -50475,48 +47292,6 @@ mod tests {
         assert_eq!(body["yoi_startup"]["operation"]["acceptance"], "rejected");
         assert_eq!(fixture.runtime.spawn_requests().len(), 1);
         assert_guarded_spawn_rolled_back(&fixture);
-    }
-
-    #[tokio::test]
-    async fn ordinary_spawn_does_not_consume_existing_ticket_assignment() {
-        let fixture = guarded_spawn_fixture().await;
-        fixture
-            .api
-            .store
-            .set_current_ticket_role_assignment(
-                &TicketRoleAssignmentRecord {
-                    workspace_id: TEST_WORKSPACE_ID.to_string(),
-                    ticket_id: fixture.ticket_id.clone(),
-                    assignment_id: "existing-coder-assignment".to_string(),
-                    role: TicketAssignmentRole::Worker,
-                    principal: TicketAssignmentPrincipal::Worker {
-                        runtime_id: fixture.controller.runtime_id.clone(),
-                        worker_id: fixture.controller.worker_id.clone(),
-                    },
-                    assigned_by: "test".to_string(),
-                    assigned_at: TEST_CREATED_AT.to_string(),
-                },
-                None,
-                "existing-coder-event",
-                "existing-coder-operation",
-                false,
-            )
-            .unwrap();
-
-        let response = post_guarded_spawn(
-            &fixture,
-            guarded_spawn_payload(&fixture, "guarded-assignment-conflict"),
-        )
-        .await;
-        assert_eq!(response.status(), StatusCode::OK);
-        assert_eq!(fixture.runtime.spawn_requests().len(), 1);
-        let current = fixture
-            .api
-            .store
-            .get_current_ticket_worker_assignment(TEST_WORKSPACE_ID, &fixture.ticket_id)
-            .unwrap()
-            .unwrap();
-        assert_eq!(current.assignment_id, "existing-coder-assignment");
     }
 
     #[tokio::test]
@@ -50763,7 +47538,6 @@ mod tests {
                 WorkerLifecycleRequest {
                     stop_intent: None,
                     reason: Some("singleton restore test".to_string()),
-                    ticket_assignment: None,
                 },
             )
             .unwrap();
@@ -51229,7 +48003,6 @@ mod tests {
                 WorkerLifecycleRequest {
                     stop_intent: None,
                     reason: Some("prepare archive revocation regression".to_string()),
-                    ticket_assignment: None,
                 },
             )
             .unwrap();
@@ -52203,7 +48976,6 @@ mod tests {
                 WorkerLifecycleRequest {
                     stop_intent: None,
                     reason: Some("test subject Worker restart".to_string()),
-                    ticket_assignment: None,
                 },
             )
             .unwrap();
@@ -52543,7 +49315,6 @@ mod tests {
                 WorkerLifecycleRequest {
                     stop_intent: None,
                     reason: Some("public operation Server reopen".into()),
-                    ticket_assignment: None,
                 },
             )
             .unwrap();
@@ -54447,7 +51218,6 @@ mod tests {
                 WorkerLifecycleRequest {
                     stop_intent: None,
                     reason: Some("remove forged Orchestrator claimant".to_string()),
-                    ticket_assignment: None,
                 },
             )
             .unwrap();
@@ -55450,7 +52220,7 @@ mod tests {
         >,
         lose_input_ack: std::sync::atomic::AtomicBool,
         reject_input_definitively: std::sync::atomic::AtomicBool,
-        assignment_release_enabled: std::sync::atomic::AtomicBool,
+        subject_release_enabled: std::sync::atomic::AtomicBool,
         contexts: std::sync::Mutex<
             std::collections::HashMap<
                 worker_runtime::identity::WorkerRef,
@@ -55508,7 +52278,7 @@ mod tests {
                 terminations: Arc::default(),
                 lose_input_ack: std::sync::atomic::AtomicBool::new(false),
                 reject_input_definitively: std::sync::atomic::AtomicBool::new(false),
-                assignment_release_enabled: std::sync::atomic::AtomicBool::new(false),
+                subject_release_enabled: std::sync::atomic::AtomicBool::new(false),
                 contexts: std::sync::Mutex::new(std::collections::HashMap::new()),
                 materializer: worker_runtime::working_directory::RuntimeGitMaterializer::new(
                     std::env::temp_dir().join(unique),
@@ -56032,7 +52802,7 @@ mod tests {
             &self,
             request: &runtime_api::SubjectReleaseRequest,
         ) -> std::result::Result<runtime_api::SubjectReleaseResponse, String> {
-            self.release_assignment_controller(request)
+            self.release_subject_controller(request)
         }
 
         fn preflight_subject_delete_worker(
@@ -61752,14 +58522,6 @@ mod tests {
     }
 
     #[test]
-    fn worker_source_actor_roles_use_canonical_vocabulary() {
-        assert_eq!(worker_source_actor_role(true, false), "ticket_worker");
-        assert_eq!(worker_source_actor_role(false, true), "orchestrator");
-        assert_eq!(worker_source_actor_role(false, false), "worker");
-        assert_eq!(worker_source_actor_role(true, true), "ticket_worker");
-    }
-
-    #[test]
     fn ticket_notification_requires_canonical_ticket_resource_key() {
         assert_eq!(canonical_ticket_resource_key("T-429"), Some("T-429"));
         for invalid in ["", "00001KZ9SR97B", "T-", "T-key", "O-429"] {
@@ -61802,211 +58564,6 @@ mod tests {
         }
     }
 
-    async fn author_notification_test_answer(api: &WorkspaceApi, ticket_id: &str, key: &str) {
-        let current = api
-            .store
-            .list_current_ticket_assignment_tracking(TEST_WORKSPACE_ID, ticket_id)
-            .unwrap()
-            .remove(0);
-        let response = build_router(api.clone())
-            .oneshot(
-                Request::builder()
-                    .method("POST")
-                    .uri(format!(
-                        "/api/w/{TEST_WORKSPACE_ID}/tickets/{ticket_id}/assignment-answer"
-                    ))
-                    .header(
-                        "authorization",
-                        format!("Bearer api-token-{TEST_WORKSPACE_ID}"),
-                    )
-                    .header(CONTENT_TYPE, "application/json")
-                    .body(Body::from(
-                        json!({
-                            "assignment_id": current.assignment_id,
-                            "expected_last_event_id": current.last_event_id.unwrap(),
-                            "operation_key": key,
-                            "body": "Explicit continuing input"
-                        })
-                        .to_string(),
-                    ))
-                    .unwrap(),
-            )
-            .await
-            .unwrap();
-        let status = response.status();
-        let body = to_bytes(response.into_body(), usize::MAX).await.unwrap();
-        assert_eq!(status, StatusCode::OK, "{}", String::from_utf8_lossy(&body));
-    }
-
-    #[tokio::test]
-    async fn orchestrator_ticket_notifications_project_authoritative_post_mutation_state() {
-        let dir = tempfile::tempdir().unwrap();
-        init_clean_git_workspace(dir.path());
-        let (api, execution) = test_api_with_recording_backend(dir.path()).await;
-        let Json(source_worker) = create_workspace_worker_as_owner(
-            State(api.clone()),
-            HeaderMap::new(),
-            Json(CreateWorkspaceWorkerRequest {
-                runtime_id: EMBEDDED_WORKER_RUNTIME_ID.into(),
-                display_name: "Notification Source".into(),
-                singleton_key: None,
-                profile: Some("builtin:coder".into()),
-                initial_submit: vec![],
-                workdir_attachments: vec![],
-                feature_connections: Default::default(),
-                control_operation_id: Some("notification-source-create".into()),
-                authorization: server_api::launch_policy::WorkerCreationAuthorization::Assignment {
-                    assignment: Some(test_operation_assignment(&api, &["ticket.read"])),
-                },
-            }),
-        )
-        .await
-        .unwrap();
-        let source = RuntimeWorkerRef::new(source_worker.runtime_id, source_worker.worker_id);
-        let source_headers = || {
-            let mut headers = HeaderMap::new();
-            headers.insert(
-                "x-yoi-runtime-id",
-                axum::http::HeaderValue::from_str(&source.runtime_id).unwrap(),
-            );
-            headers.insert(
-                "x-yoi-worker-id",
-                axum::http::HeaderValue::from_str(&source.worker_id).unwrap(),
-            );
-            headers
-        };
-        let started = start_attention_test_orchestrator(&api).await;
-        let orchestrator = started.worker.unwrap();
-        let orchestrator = RuntimeWorkerRef::new(&orchestrator.runtime_id, &orchestrator.worker_id);
-        execution.take_inputs();
-
-        let mut input = ticket::NewTicket::new("Bounded notification");
-        set_test_ticket_target(&mut input, "test-repository", "develop");
-        let ticket = browser_ticket_backend(&api).unwrap().create(input).unwrap();
-        assign_test_orchestrator(&api, &ticket.id);
-        let ticket_id = TicketIdOrSlug::Id(ticket.id.clone());
-        let preparatory_operations = [
-            TicketBackendOperation::MarkReady {
-                id: ticket_id.clone(),
-                request: ticket::TicketMarkReady {
-                    operation_key: "notification-ready".to_owned(),
-                    reason: Some("ready for implementation".to_owned()),
-                    author: None,
-                    intake_summary: None,
-                },
-            },
-            TicketBackendOperation::QueueReady {
-                id: ticket_id.clone(),
-                queued_by: "spoofed".to_owned(),
-            },
-        ];
-        for operation in preparatory_operations {
-            execute_ticket_rest_operation(&api, TEST_WORKSPACE_ID, HeaderMap::new(), operation)
-                .await
-                .unwrap();
-        }
-        api.store
-            .set_current_ticket_worker_assignment(
-                &TicketWorkerAssignmentRecord {
-                    workspace_id: TEST_WORKSPACE_ID.to_string(),
-                    ticket_id: ticket.id.clone(),
-                    assignment_id: "notification-source-assignment".to_string(),
-                    worker: source.clone(),
-                    assigned_by: "workspace-orchestrator".to_string(),
-                    assigned_at: TEST_CREATED_AT.to_string(),
-                },
-                None,
-                "notification-source-assignment-event",
-                "notification-source-assignment-operation",
-                false,
-            )
-            .unwrap();
-
-        let operations = [
-            TicketBackendOperation::AddEvent {
-                id: ticket_id.clone(),
-                event: NewTicketEvent::new(TicketEventKind::Comment, "progress comment"),
-            },
-            TicketBackendOperation::AddEvent {
-                id: ticket_id.clone(),
-                event: NewTicketEvent::new(
-                    TicketEventKind::ImplementationReport,
-                    "implementation report",
-                ),
-            },
-            TicketBackendOperation::AddEvent {
-                id: ticket_id,
-                event: NewTicketEvent::new(TicketEventKind::Plan, "review update"),
-            },
-        ];
-        for operation in operations {
-            execute_ticket_rest_operation(&api, TEST_WORKSPACE_ID, source_headers(), operation)
-                .await
-                .unwrap();
-        }
-
-        let initial_notifications = execution.take_inputs();
-        assert_eq!(
-            initial_notifications
-                .iter()
-                .filter(|(recipient, _)| recipient.worker_id.to_string() == orchestrator.worker_id)
-                .count(),
-            1,
-            "ordinary history must not create unfenced continuing input"
-        );
-        assert_eq!(
-            initial_notifications
-                .iter()
-                .filter(|(recipient, _)| recipient.worker_id.to_string() == source.worker_id)
-                .count(),
-            1,
-            "the Worker receives assignment attention, not its own later comments"
-        );
-        seed_test_api_token(api.store.as_ref(), TEST_WORKSPACE_ID);
-        author_notification_test_answer(&api, &ticket.id, "notification-explicit-answer").await;
-        let notifications = execution.take_inputs();
-        assert_eq!(
-            notifications.len(),
-            2,
-            "fenced answer and separate Worker attention"
-        );
-        let inputs = notifications
-            .into_iter()
-            .filter(|(recipient, _)| recipient.worker_id.to_string() == orchestrator.worker_id)
-            .collect::<Vec<_>>();
-        assert_eq!(inputs.len(), 1, "one fenced continuing answer");
-        let unique = inputs
-            .iter()
-            .map(|(_, content)| content.clone())
-            .collect::<std::collections::BTreeSet<_>>();
-        assert_eq!(
-            unique.len(),
-            inputs.len(),
-            "each committed input has its own delivery identity"
-        );
-        for (recipient, content) in &inputs {
-            assert_eq!(recipient.worker_id.to_string(), orchestrator.worker_id);
-            assert!(content.starts_with("Assigned Tickets have unreceived input:"));
-            assert!(content.contains(ticket.resource_key.as_deref().unwrap()));
-            assert!(content.contains("Delegation:"));
-            assert!(content.contains("input:"));
-        }
-        let tracking = api
-            .store
-            .list_current_ticket_assignment_tracking(TEST_WORKSPACE_ID, &ticket.id)
-            .unwrap();
-        assert_eq!(
-            tracking[0].tracking.as_ref().unwrap().status,
-            ticket::TicketAssignmentTrackingStatus::Waiting
-        );
-        assert!(
-            api.store
-                .list_pending_ticket_assignment_deliveries(TEST_WORKSPACE_ID, 100)
-                .unwrap()
-                .is_empty()
-        );
-    }
-
     fn case_test_request(
         before: &ticket::Ticket,
         key: &str,
@@ -62024,50 +58581,6 @@ mod tests {
         }
     }
 
-    async fn seed_live_test_coder_assignment(
-        api: &WorkspaceApi,
-        ticket_id: &str,
-        assignment_id: &str,
-    ) -> RuntimeWorkerRef {
-        let Json(created) = create_workspace_worker_as_owner(
-            State(api.clone()),
-            HeaderMap::new(),
-            Json(CreateWorkspaceWorkerRequest {
-                runtime_id: EMBEDDED_WORKER_RUNTIME_ID.to_string(),
-                display_name: "Assignment lifecycle Coder".to_string(),
-                singleton_key: None,
-                profile: Some("builtin:coder".to_string()),
-                initial_submit: Vec::new(),
-                workdir_attachments: Vec::new(),
-                feature_connections: Default::default(),
-                control_operation_id: Some(uuid::Uuid::now_v7().to_string()),
-                authorization: server_api::launch_policy::WorkerCreationAuthorization::Assignment {
-                    assignment: None,
-                },
-            }),
-        )
-        .await
-        .unwrap();
-        let worker = RuntimeWorkerRef::new(created.runtime_id, created.worker_id);
-        api.store
-            .set_current_ticket_worker_assignment(
-                &TicketWorkerAssignmentRecord {
-                    workspace_id: TEST_WORKSPACE_ID.to_string(),
-                    ticket_id: ticket_id.to_string(),
-                    assignment_id: assignment_id.to_string(),
-                    worker: worker.clone(),
-                    assigned_by: "test".to_string(),
-                    assigned_at: TEST_CREATED_AT.to_string(),
-                },
-                None,
-                &format!("event-{assignment_id}"),
-                &format!("operation-{assignment_id}"),
-                false,
-            )
-            .unwrap();
-        worker
-    }
-
     #[tokio::test]
     async fn ticket_decisions_allow_verified_workers_without_target_assignment() {
         let dir = tempfile::tempdir().unwrap();
@@ -62075,10 +58588,8 @@ mod tests {
         let backend = browser_ticket_backend(&api).unwrap();
         let mut input = ticket::NewTicket::new("Assigned investigation");
         input.workflow_state = Some(TicketState::Open);
-        let ticket = backend.create(input.clone()).unwrap();
-        let _owner = seed_live_test_coder_assignment(&api, &ticket.id, "owner").await;
-        let other_ticket = backend.create(input).unwrap();
-        let other = seed_live_test_coder_assignment(&api, &other_ticket.id, "other").await;
+        let ticket = backend.create(input).unwrap();
+        let other = spawn_ticket_check_source(&api, "other");
         let before = backend.show(ticket.id.clone().into()).unwrap();
         let request = ticket::TicketCaseUpdate {
             action: ticket::TicketCaseAction::Close {
@@ -62109,14 +58620,14 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn assigned_coder_completion_without_mr_replays_and_rejects_changed_decisions() {
+    async fn coder_completion_without_mr_replays_and_rejects_changed_decisions() {
         let dir = tempfile::tempdir().unwrap();
         let api = test_api(dir.path()).await;
         let backend = browser_ticket_backend(&api).unwrap();
         let mut input = ticket::NewTicket::new("Research complete without repository");
         input.workflow_state = Some(TicketState::Open);
         let reference = backend.create(input).unwrap();
-        let coder = seed_live_test_coder_assignment(&api, &reference.id, "completed-coder").await;
+        let coder = spawn_ticket_check_source(&api, "completed-coder");
         let before = backend.show(reference.id.clone().into()).unwrap();
         let request = ticket::TicketCaseUpdate {
             action: ticket::TicketCaseAction::Close {
@@ -62179,1446 +58690,10 @@ mod tests {
                 String::from_utf8_lossy(&bytes)
             );
         }
-        assert!(
-            api.store
-                .get_active_ticket_worker_assignment(TEST_WORKSPACE_ID, &reference.id)
-                .unwrap()
-                .is_none()
-        );
-        assert!(
-            api.store
-                .get_current_ticket_worker_assignment(TEST_WORKSPACE_ID, &reference.id)
-                .unwrap()
-                .is_some()
-        );
         let mut fresh = request;
         fresh.operation_key = "unassigned-new-operation".into();
         fresh.expected_state = TicketState::Closed;
         assert!(call(fresh).await.is_err());
-    }
-
-    #[tokio::test]
-    async fn close_and_reopen_api_preserves_responsibility_but_requires_fresh_routing_identity() {
-        let dir = tempfile::tempdir().unwrap();
-        let (api, execution) = test_api_with_recording_backend(dir.path()).await;
-        let mut input = ticket::NewTicket::new("Close and reopen responsibility");
-        input.workflow_state = Some(TicketState::Open);
-        set_test_ticket_target(&mut input, "test-repository", "develop");
-        let ticket = browser_ticket_backend(&api).unwrap().create(input).unwrap();
-        // The retained delegation precedes actual Coder work. A new Assign
-        // during that work would be a different operation and must be refused.
-        assign_test_orchestrator(&api, &ticket.id);
-        let old_coder = seed_live_test_coder_assignment(&api, &ticket.id, "old-coder").await;
-        let old_orchestrator_id = format!("orchestrator-{}", ticket.id);
-        let started = start_attention_test_orchestrator(&api).await;
-        let orchestrator = started.worker.unwrap();
-        let orchestrator = RuntimeWorkerRef::new(orchestrator.runtime_id, orchestrator.worker_id);
-        merge_request_store(&api, TEST_WORKSPACE_ID)
-            .unwrap()
-            .open_merge_request(merge_request::OpenMergeRequest {
-                merge_request_id: "retained-review-context".into(),
-                ticket_id: ticket.id.clone(),
-                repository_id: test_repository_id(&api),
-                selector_from: "work/old-coder".into(),
-                selector_to: "develop".into(),
-                summary: String::new(),
-                auth: merge_request::MergeRequestAuth {
-                    workspace_id: TEST_WORKSPACE_ID.into(),
-                    repository_id: test_repository_id(&api),
-                    runtime_id: old_coder.runtime_id.clone(),
-                    worker_id: old_coder.worker_id.clone(),
-                    assignment_id: "old-coder".into(),
-                },
-                now: Utc::now(),
-            })
-            .unwrap();
-        execution.take_inputs();
-        let before = browser_ticket_backend(&api)
-            .unwrap()
-            .show(ticket.id.clone().into())
-            .unwrap();
-        let Json(closed) = scoped_ticket_case_update(
-            State(api.clone()),
-            HeaderMap::new(),
-            AxumPath((TEST_WORKSPACE_ID.into(), ticket.id.clone())),
-            Json(case_test_request(
-                &before,
-                "normal-close",
-                ticket::TicketCaseAction::Close {
-                    reason: ticket::TicketClosureReason::NotPlanned,
-                },
-            )),
-        )
-        .await
-        .unwrap();
-        assert!(execution.take_inputs().is_empty());
-        for state in ["closed", "open"] {
-            if state == "open" {
-                let _ = scoped_ticket_case_update(
-                    State(api.clone()),
-                    HeaderMap::new(),
-                    AxumPath((TEST_WORKSPACE_ID.into(), ticket.id.clone())),
-                    Json(case_test_request(
-                        &closed,
-                        "reopen",
-                        ticket::TicketCaseAction::Reopen,
-                    )),
-                )
-                .await
-                .unwrap();
-            }
-            let path = || {
-                AxumPath(ScopedRecordPath {
-                    workspace_id: TEST_WORKSPACE_ID.to_string(),
-                    id: ticket.id.clone(),
-                })
-            };
-            let Json(detail) = scoped_get_ticket(State(api.clone()), path()).await.unwrap();
-            assert_eq!(detail.state.as_str(), state);
-            assert!(detail.related_workers.items.iter().any(|related|
-                matches!(&related.record.provenance, ticket::TicketRelatedWorkerProvenance::LegacyAssignment { assignment_id, .. } if assignment_id == "old-coder")
-            ));
-            assert!(
-                detail
-                    .assignments
-                    .iter()
-                    .any(|assignment| assignment.assignment_id == old_orchestrator_id)
-            );
-            assert!(
-                !detail.action_eligibility.can_assign_orchestrator,
-                "new delegation admission is retired: state={state}"
-            );
-            let Json(assignments) = scoped_list_ticket_assignments(State(api.clone()), path())
-                .await
-                .unwrap();
-            assert!(
-                assignments
-                    .assignments
-                    .iter()
-                    .any(|assignment| assignment.assignment_id == "old-coder")
-            );
-            assert!(
-                api.store
-                    .list_active_ticket_role_assignments(TEST_WORKSPACE_ID, &ticket.id)
-                    .unwrap()
-                    .is_empty(),
-                "state={state}"
-            );
-            let status = scoped_add_ticket_thread_event(
-                State(api.clone()),
-                AxumPath((TEST_WORKSPACE_ID.to_string(), ticket.id.clone())),
-                HeaderMap::new(),
-                Json(NewTicketEvent::new(
-                    TicketEventKind::Comment,
-                    "Browser activity",
-                )),
-            )
-            .await
-            .unwrap();
-            assert_eq!(status, StatusCode::NO_CONTENT);
-            assert!(execution.take_inputs().is_empty(), "state={state}");
-            scoped_add_ticket_thread_event(
-                State(api.clone()),
-                AxumPath((TEST_WORKSPACE_ID.to_string(), ticket.id.clone())),
-                ticket_check_headers(&old_coder),
-                Json(NewTicketEvent::new(
-                    TicketEventKind::Comment,
-                    "Former Coder activity is ordinary Worker activity",
-                )),
-            )
-            .await
-            .unwrap();
-            let activity = browser_ticket_backend(&api)
-                .unwrap()
-                .show(TicketIdOrSlug::Id(ticket.id.clone()))
-                .unwrap();
-            let attributes = &activity.events.last().unwrap().attributes;
-            assert_eq!(
-                attributes.get("source_actor_role").map(String::as_str),
-                Some("worker"),
-                "state={state}"
-            );
-            assert!(
-                !attributes.contains_key("source_assignment_id"),
-                "state={state}"
-            );
-            assert!(execution.take_inputs().is_empty(), "state={state}");
-            let response = scoped_open_merge_request(
-                State(api.clone()),
-                ticket_check_headers(&old_coder),
-                AxumPath((TEST_WORKSPACE_ID.to_string(), ticket.id.clone())),
-                Json(server_api::OpenMergeRequestRequest {
-                    repository_key: "test-repository".to_string(),
-                    selector_from: "work/old-coder".to_string(),
-                    selector_to: "develop".to_string(),
-                    summary: "Retained context supports MR processing after closure".to_string(),
-                }),
-            )
-            .await
-            .unwrap_err()
-            .into_response();
-            let status = response.status();
-            let bytes = to_bytes(response.into_body(), usize::MAX).await.unwrap();
-            let body = String::from_utf8_lossy(&bytes);
-            assert_eq!(status, StatusCode::BAD_GATEWAY, "state={state}: {body}");
-            assert!(
-                body.contains("source_ref_provider_unavailable"),
-                "state={state}: {body}"
-            );
-            // The Orchestrator can initiate review itself after close/reopen.
-            // This backend deliberately lacks ref observation: failure must be
-            // at the provider, not a Coder-only or active-assignment guard.
-            let response = scoped_register_merge_request_review_capability(
-                State(api.clone()),
-                ticket_check_headers(&orchestrator),
-                AxumPath((TEST_WORKSPACE_ID.into(), "retained-review-context".into())),
-                Json(server_api::RegisterMergeRequestReviewCapabilityRequest {
-                    ticket_id: ticket.id.clone(),
-                    child_session_id: "orchestrator-reviewer".into(),
-                    capability_token: "test-review-token".into(),
-                }),
-            )
-            .await
-            .unwrap_err()
-            .into_response();
-            assert_eq!(response.status(), StatusCode::BAD_GATEWAY);
-            let bytes = to_bytes(response.into_body(), usize::MAX).await.unwrap();
-            assert!(String::from_utf8_lossy(&bytes).contains("source_ref_provider_unavailable"));
-        }
-        execute_ticket_rest_operation(
-            &api,
-            TEST_WORKSPACE_ID,
-            HeaderMap::new(),
-            TicketBackendOperation::MarkReady {
-                id: TicketIdOrSlug::Id(ticket.id.clone()),
-                request: ticket::TicketMarkReady {
-                    operation_key: "reopened-ready".to_string(),
-                    reason: Some("Fresh implementation cycle".to_string()),
-                    author: None,
-                    intake_summary: None,
-                },
-            },
-        )
-        .await
-        .unwrap();
-        assert!(execution.take_inputs().is_empty());
-        let Json(assigned) = scoped_set_ticket_assignment(
-            State(api.clone()),
-            AxumPath((
-                TEST_WORKSPACE_ID.to_string(),
-                ticket.id.clone(),
-                "orchestrator".to_string(),
-            )),
-            Json(server_api::SetTicketRoleAssignmentRequest {
-                orchestrator_assignment_id: None,
-                workdir_bindings: Vec::new(),
-                operation_id: "fresh-orchestrator-cycle".to_string(),
-                principal: server_api::TicketAssignmentPrincipal::Subject {
-                    subject_id: ensure_test_assignment_subject(&api),
-                },
-                expected_assignment_id: None,
-            }),
-        )
-        .await
-        .unwrap();
-        let fresh_id = assigned.assignment.unwrap().assignment_id;
-        assert_ne!(fresh_id, old_orchestrator_id);
-        let Json(detail) = scoped_get_ticket(
-            State(api.clone()),
-            AxumPath(ScopedRecordPath {
-                workspace_id: TEST_WORKSPACE_ID.to_string(),
-                id: ticket.id.clone(),
-            }),
-        )
-        .await
-        .unwrap();
-        assert!(!detail.action_eligibility.can_queue);
-        assert!(detail.related_workers.items.iter().any(|related|
-                matches!(&related.record.provenance, ticket::TicketRelatedWorkerProvenance::LegacyAssignment { assignment_id, .. } if assignment_id == "old-coder")
-            ));
-        let _ = scoped_queue_ticket_record(
-            State(api.clone()),
-            AxumPath((TEST_WORKSPACE_ID.to_string(), ticket.id.clone())),
-            HeaderMap::new(),
-        )
-        .await
-        .unwrap_err();
-        let queued = browser_ticket_backend(&api)
-            .unwrap()
-            .show(TicketIdOrSlug::Id(ticket.id.clone()))
-            .unwrap();
-        assert_eq!(queued.meta.workflow_state, TicketState::Open);
-        assert!(queued.meta.queued_at.is_none());
-        let inputs = execution.take_inputs();
-        assert_eq!(inputs.len(), 1);
-        assert_eq!(inputs[0].0.worker_id.to_string(), orchestrator.worker_id);
-        assert!(
-            inputs[0]
-                .1
-                .starts_with("Assigned Tickets have unreceived input:")
-        );
-        assert!(inputs[0].1.contains(&fresh_id));
-        assert!(
-            api.store
-                .get_active_ticket_worker_assignment(TEST_WORKSPACE_ID, &ticket.id)
-                .unwrap()
-                .is_none()
-        );
-    }
-
-    struct ManualCoderAssignmentFixture {
-        _workspace: tempfile::TempDir,
-        api: WorkspaceApi,
-        runtime: WorkdirlessFixtureRuntime,
-        ticket_id: String,
-        worker: RuntimeWorkerRef,
-        main_workdir_id: String,
-        docs_workdir_id: String,
-    }
-
-    async fn manual_worker_assignment_fixture() -> ManualCoderAssignmentFixture {
-        let workspace = tempfile::tempdir().unwrap();
-        init_clean_git_workspace(workspace.path());
-        let api = test_api_with_docs_repository(workspace.path()).await;
-        register_test_runtime(&api, WorkdirlessFixtureRuntime::RUNTIME_ID).await;
-        let runtime = WorkdirlessFixtureRuntime::default();
-        api.runtime.register_or_replace(runtime.clone());
-        let Json(created) = create_workspace_worker_as_owner(
-            State(api.clone()),
-            HeaderMap::new(),
-            Json(CreateWorkspaceWorkerRequest {
-                runtime_id: WorkdirlessFixtureRuntime::RUNTIME_ID.to_string(),
-                display_name: "Manual Coder candidate".to_string(),
-                singleton_key: None,
-                profile: Some("builtin:coder".to_string()),
-                initial_submit: Vec::new(),
-                workdir_attachments: Vec::new(),
-                feature_connections: Default::default(),
-                control_operation_id: Some(uuid::Uuid::now_v7().to_string()),
-                authorization: server_api::launch_policy::WorkerCreationAuthorization::Assignment {
-                    assignment: None,
-                },
-            }),
-        )
-        .await
-        .unwrap();
-        let worker = RuntimeWorkerRef::new(created.runtime_id, created.worker_id);
-        let main_workdir_id = "manual-main-workdir".to_string();
-        let docs_workdir_id = "manual-docs-workdir".to_string();
-        let now = now_registry_timestamp();
-        for (workdir_id, repository_id, alias) in [
-            (
-                &main_workdir_id,
-                test_repository_id(&api),
-                "checkout".to_string(),
-            ),
-            (
-                &docs_workdir_id,
-                test_repository_id_by_key(&api, "docs"),
-                "docs".to_string(),
-            ),
-        ] {
-            api.store
-                .upsert_workdir_registry(&WorkdirRegistryRecord {
-                    workspace_id: TEST_WORKSPACE_ID.to_string(),
-                    workdir_id: workdir_id.clone(),
-                    display_name: None,
-                    source: WorkdirRegistrySource::Repository {
-                        runtime_id: WorkdirlessFixtureRuntime::RUNTIME_ID.to_string(),
-                        repository_id,
-                    },
-                    creation_selector: Some("develop".to_string()),
-                    creation_ref: None,
-                    creation_tree: None,
-                    current_selector: Some("develop".to_string()),
-                    current_ref: None,
-                    current_tree: None,
-                    observed_at_epoch_seconds: None,
-                    materialization_status: "present".to_string(),
-                    cleanliness: "clean".to_string(),
-                    created_at: now.clone(),
-                    updated_at: now.clone(),
-                })
-                .unwrap();
-            api.store
-                .attach_worker_workdir(&WorkerWorkdirLinkRecord {
-                    connection_id: String::new(),
-                    workspace_id: TEST_WORKSPACE_ID.to_string(),
-                    worker: worker.clone(),
-                    workdir_id: workdir_id.clone(),
-                    alias,
-                    capabilities: workdir::WorkdirSessionCapabilities::ALL,
-                    linked_at: now.clone(),
-                    unlinked_at: None,
-                })
-                .unwrap();
-        }
-        sync_runtime_worker_workdir_attachments(&api, &worker).unwrap();
-        let mut input = ticket::NewTicket::new("Manual multi-target Coder");
-        input.workflow_state = Some(TicketState::Open);
-        input.targets = vec![
-            test_ticket_target("test-repository", "develop", TicketTargetAccess::ReadWrite),
-            test_ticket_target("docs", "develop", TicketTargetAccess::ReadOnly),
-        ];
-        let ticket_id = browser_ticket_backend(&api)
-            .unwrap()
-            .create(input)
-            .unwrap()
-            .id;
-        ManualCoderAssignmentFixture {
-            _workspace: workspace,
-            api,
-            runtime,
-            ticket_id,
-            worker,
-            main_workdir_id,
-            docs_workdir_id,
-        }
-    }
-
-    fn manual_worker_assignment_request(
-        fixture: &ManualCoderAssignmentFixture,
-        operation_id: &str,
-    ) -> server_api::SetTicketRoleAssignmentRequest {
-        server_api::SetTicketRoleAssignmentRequest {
-            orchestrator_assignment_id: None,
-            workdir_bindings: fixture
-                .api
-                .store
-                .list_worker_workdir_links(TEST_WORKSPACE_ID, &fixture.worker)
-                .unwrap()
-                .into_iter()
-                .filter(|link| link.unlinked_at.is_none())
-                .map(|link| server_api::TicketWorkerAttachmentBinding {
-                    alias: link.alias,
-                    working_directory_id: link.workdir_id,
-                    connection_id: link.connection_id,
-                })
-                .collect(),
-            operation_id: operation_id.to_string(),
-            principal: server_api::TicketAssignmentPrincipal::Worker {
-                runtime_id: fixture.worker.runtime_id.clone(),
-                worker_id: fixture.worker.worker_id.clone(),
-            },
-            expected_assignment_id: None,
-        }
-    }
-
-    #[tokio::test]
-    async fn manual_worker_assignment_preserves_capabilities_independent_of_creation_selector() {
-        for selector in [
-            Some("HEAD"),
-            Some("0123456789abcdef0123456789abcdef01234567"),
-            None,
-        ] {
-            let fixture = manual_worker_assignment_fixture().await;
-            let mut record = fixture
-                .api
-                .store
-                .get_workdir_registry(TEST_WORKSPACE_ID, &fixture.main_workdir_id)
-                .unwrap()
-                .unwrap();
-            record.creation_selector = selector.map(str::to_string);
-            fixture.api.store.upsert_workdir_registry(&record).unwrap();
-            let mut record = fixture
-                .api
-                .store
-                .get_workdir_registry(TEST_WORKSPACE_ID, &fixture.docs_workdir_id)
-                .unwrap()
-                .unwrap();
-            record.creation_selector = selector.map(str::to_string);
-            fixture.api.store.upsert_workdir_registry(&record).unwrap();
-            let Json(response) = scoped_set_ticket_assignment(
-                State(fixture.api.clone()),
-                AxumPath((
-                    TEST_WORKSPACE_ID.to_string(),
-                    fixture.ticket_id.clone(),
-                    "worker".to_string(),
-                )),
-                Json(manual_worker_assignment_request(
-                    &fixture,
-                    "manual-multi-target-success",
-                )),
-            )
-            .await
-            .unwrap();
-
-            assert_eq!(
-                response.assignment.unwrap().principal,
-                server_api::TicketAssignmentPrincipal::Worker {
-                    runtime_id: fixture.worker.runtime_id.clone(),
-                    worker_id: fixture.worker.worker_id.clone(),
-                }
-            );
-            assert_eq!(
-                fixture
-                    .api
-                    .authority
-                    .ticket(&fixture.ticket_id)
-                    .unwrap()
-                    .state
-                    .as_str(),
-                TicketState::Open.as_str()
-            );
-            let links = fixture
-                .api
-                .store
-                .list_worker_workdir_links(TEST_WORKSPACE_ID, &fixture.worker)
-                .unwrap();
-            assert_eq!(links.len(), 2);
-            assert_eq!(
-                links
-                    .iter()
-                    .find(|link| link.workdir_id == fixture.main_workdir_id)
-                    .unwrap()
-                    .capabilities,
-                workdir::WorkdirSessionCapabilities::ALL
-            );
-            assert_eq!(
-                links
-                    .iter()
-                    .find(|link| link.workdir_id == fixture.docs_workdir_id)
-                    .unwrap()
-                    .capabilities,
-                workdir::WorkdirSessionCapabilities::READ_ONLY
-            );
-            assert_eq!(
-                fixture.api.runtime.worker(&fixture.worker).unwrap().state,
-                "idle",
-                "manual assignment must restore the live Worker after capability binding"
-            );
-            let runtime_attachments = fixture
-                .runtime
-                .logical_attachments(&fixture.worker.worker_id);
-            assert_eq!(runtime_attachments.len(), 2);
-            assert_eq!(
-                runtime_attachments
-                    .iter()
-                    .find(|attachment| attachment.alias.as_str() == "docs")
-                    .unwrap()
-                    .capabilities,
-                workdir::WorkdirSessionCapabilities::READ_ONLY,
-                "the restored live Worker must not retain its pre-assignment ALL capability"
-            );
-            for id in [&fixture.main_workdir_id, &fixture.docs_workdir_id] {
-                assert_eq!(
-                    fixture
-                        .api
-                        .store
-                        .get_workdir_registry(TEST_WORKSPACE_ID, id)
-                        .unwrap()
-                        .unwrap()
-                        .creation_selector
-                        .as_deref(),
-                    selector
-                );
-            }
-        }
-    }
-
-    #[tokio::test]
-    async fn active_target_edits_preserve_independent_connections_without_expanding_grants() {
-        let fixture = manual_worker_assignment_fixture().await;
-        let _ = scoped_set_ticket_assignment(
-            State(fixture.api.clone()),
-            AxumPath((
-                TEST_WORKSPACE_ID.into(),
-                fixture.ticket_id.clone(),
-                "worker".into(),
-            )),
-            Json(manual_worker_assignment_request(
-                &fixture,
-                "bind-original-grants",
-            )),
-        )
-        .await
-        .unwrap();
-        let backend = browser_ticket_backend(&fixture.api).unwrap();
-        let links = fixture
-            .api
-            .store
-            .list_worker_workdir_links(TEST_WORKSPACE_ID, &fixture.worker)
-            .unwrap();
-        let docs_link = links
-            .iter()
-            .find(|link| link.workdir_id == fixture.docs_workdir_id)
-            .unwrap();
-        let docs = fixture
-            .api
-            .store
-            .get_workdir_registry(TEST_WORKSPACE_ID, &fixture.docs_workdir_id)
-            .unwrap()
-            .unwrap();
-        backend
-            .edit_item(
-                fixture.ticket_id.clone().into(),
-                TicketItemEdit {
-                    targets: Some(TicketTargetsEdit::Set {
-                        targets: vec![
-                            test_ticket_target(
-                                "test-repository",
-                                "release",
-                                TicketTargetAccess::ReadWrite,
-                            ),
-                            test_ticket_target("docs", "release", TicketTargetAccess::ReadWrite),
-                        ],
-                    }),
-                    ..Default::default()
-                },
-            )
-            .unwrap();
-        assert_eq!(
-            effective_worker_workdir_capabilities(
-                &fixture.api,
-                &fixture.worker,
-                &docs,
-                docs_link.capabilities
-            )
-            .unwrap(),
-            workdir::WorkdirSessionCapabilities::READ_ONLY
-        );
-        assert_eq!(
-            fixture
-                .runtime
-                .logical_attachments(&fixture.worker.worker_id)
-                .iter()
-                .find(|attachment| attachment.alias.as_str() == "docs")
-                .unwrap()
-                .capabilities,
-            workdir::WorkdirSessionCapabilities::READ_ONLY
-        );
-        backend
-            .edit_item(
-                fixture.ticket_id.into(),
-                TicketItemEdit {
-                    targets: Some(TicketTargetsEdit::Clear),
-                    ..Default::default()
-                },
-            )
-            .unwrap();
-        assert_eq!(
-            effective_worker_workdir_capabilities(
-                &fixture.api,
-                &fixture.worker,
-                &docs,
-                docs_link.capabilities
-            )
-            .unwrap(),
-            workdir::WorkdirSessionCapabilities::READ_ONLY
-        );
-        assert_eq!(
-            fixture
-                .api
-                .store
-                .list_worker_workdir_links(TEST_WORKSPACE_ID, &fixture.worker)
-                .unwrap(),
-            links,
-            "Ticket targets do not revoke or expand independent connection grants"
-        );
-    }
-
-    #[tokio::test]
-    async fn manual_worker_assignment_rejects_stale_or_mismatched_workdirs_before_state_change() {
-        for case in ["stale", "undeclared"] {
-            let fixture = manual_worker_assignment_fixture().await;
-            let request =
-                manual_worker_assignment_request(&fixture, &format!("manual-invalid-{case}"));
-            match case {
-                "stale" => {
-                    fixture
-                        .api
-                        .store
-                        .detach_worker_workdir(
-                            TEST_WORKSPACE_ID,
-                            &fixture.worker,
-                            Some(&fixture.docs_workdir_id),
-                            TEST_CREATED_AT,
-                        )
-                        .unwrap();
-                }
-                "undeclared" => {
-                    fixture
-                        .api
-                        .store
-                        .upsert_repository(&RepositoryRecord {
-                            workspace_id: TEST_WORKSPACE_ID.to_string(),
-                            repository_id: "undeclared-repository".to_string(),
-                            repository_key: "undeclared".to_string(),
-                            kind: "git".to_string(),
-                            provider: Some("git".to_string()),
-                            source: server_api::RepositorySource {
-                                kind: server_api::RepositorySourceKind::LocalPath,
-                                uri: fixture
-                                    .api
-                                    .config
-                                    .workspace_execution_root
-                                    .display()
-                                    .to_string(),
-                            },
-                            default_ref: Some("develop".to_string()),
-                            source_fingerprint: "sha256:undeclared".to_string(),
-                            observed_status: server_api::RepositoryObservedStatus::Unverified,
-                            observed_at: None,
-                            created_at: TEST_CREATED_AT.to_string(),
-                            updated_at: TEST_CREATED_AT.to_string(),
-                        })
-                        .unwrap();
-                    let mut docs = fixture
-                        .api
-                        .store
-                        .get_workdir_registry(TEST_WORKSPACE_ID, &fixture.docs_workdir_id)
-                        .unwrap()
-                        .unwrap();
-                    docs.source = WorkdirRegistrySource::Repository {
-                        runtime_id: WorkdirlessFixtureRuntime::RUNTIME_ID.to_string(),
-                        repository_id: "undeclared-repository".to_string(),
-                    };
-                    fixture.api.store.upsert_workdir_registry(&docs).unwrap();
-                }
-                _ => unreachable!(),
-            }
-
-            let error = scoped_set_ticket_assignment(
-                State(fixture.api.clone()),
-                AxumPath((
-                    TEST_WORKSPACE_ID.to_string(),
-                    fixture.ticket_id.clone(),
-                    "worker".to_string(),
-                )),
-                Json(request),
-            )
-            .await
-            .unwrap_err()
-            .into_response();
-            assert_eq!(
-                error.status(),
-                if case == "stale" {
-                    StatusCode::CONFLICT
-                } else {
-                    StatusCode::BAD_REQUEST
-                },
-                "case={case}"
-            );
-            assert_eq!(
-                fixture
-                    .api
-                    .authority
-                    .ticket(&fixture.ticket_id)
-                    .unwrap()
-                    .state
-                    .as_str(),
-                TicketState::Open.as_str(),
-                "case={case}"
-            );
-            assert!(
-                fixture
-                    .api
-                    .store
-                    .get_current_ticket_role_assignment(
-                        TEST_WORKSPACE_ID,
-                        &fixture.ticket_id,
-                        TicketAssignmentRole::Worker,
-                    )
-                    .unwrap()
-                    .is_none(),
-                "case={case}"
-            );
-            assert!(
-                fixture
-                    .api
-                    .store
-                    .get_ticket_assignment_operation(
-                        TEST_WORKSPACE_ID,
-                        &format!("manual-invalid-{case}"),
-                    )
-                    .unwrap()
-                    .is_none(),
-                "case={case}"
-            );
-        }
-    }
-
-    #[tokio::test]
-    async fn manual_worker_assignment_failure_restores_worker_and_attachment_capabilities() {
-        let fixture = manual_worker_assignment_fixture().await;
-        rusqlite::Connection::open(&fixture.api.config.database_path)
-            .unwrap()
-            .execute_batch(
-                r#"
-                CREATE TRIGGER fail_manual_worker_assignment
-                BEFORE INSERT ON ticket_current_worker_assignments
-                WHEN NEW.role = 'worker'
-                BEGIN
-                    SELECT RAISE(ABORT, 'injected manual Worker assignment failure');
-                END;
-                "#,
-            )
-            .unwrap();
-
-        assert!(
-            scoped_set_ticket_assignment(
-                State(fixture.api.clone()),
-                AxumPath((
-                    TEST_WORKSPACE_ID.to_string(),
-                    fixture.ticket_id.clone(),
-                    "worker".to_string(),
-                )),
-                Json(manual_worker_assignment_request(
-                    &fixture,
-                    "manual-assignment-failure",
-                )),
-            )
-            .await
-            .is_err()
-        );
-        assert_eq!(
-            fixture
-                .api
-                .authority
-                .ticket(&fixture.ticket_id)
-                .unwrap()
-                .state
-                .as_str(),
-            TicketState::Open.as_str()
-        );
-        assert!(
-            fixture
-                .api
-                .store
-                .get_current_ticket_role_assignment(
-                    TEST_WORKSPACE_ID,
-                    &fixture.ticket_id,
-                    TicketAssignmentRole::Worker,
-                )
-                .unwrap()
-                .is_none()
-        );
-        let links = fixture
-            .api
-            .store
-            .list_worker_workdir_links(TEST_WORKSPACE_ID, &fixture.worker)
-            .unwrap();
-        assert!(
-            links
-                .iter()
-                .all(|link| { link.capabilities == workdir::WorkdirSessionCapabilities::ALL })
-        );
-        let runtime_attachments = fixture
-            .runtime
-            .logical_attachments(&fixture.worker.worker_id);
-        assert_eq!(runtime_attachments.len(), 2);
-        assert!(runtime_attachments.iter().all(|attachment| {
-            attachment.capabilities == workdir::WorkdirSessionCapabilities::ALL
-        }));
-        assert_eq!(
-            fixture.api.runtime.worker(&fixture.worker).unwrap().state,
-            "idle"
-        );
-    }
-
-    #[tokio::test]
-    async fn role_assignment_endpoint_replays_same_operation_result() {
-        let dir = tempfile::tempdir().unwrap();
-        let api = test_api(dir.path()).await;
-        let ticket = browser_ticket_backend(&api)
-            .unwrap()
-            .create(ticket::NewTicket::new("Idempotent assignment"))
-            .unwrap();
-        let request = || server_api::SetTicketRoleAssignmentRequest {
-            orchestrator_assignment_id: None,
-            workdir_bindings: Vec::new(),
-            operation_id: "same-role-operation".to_string(),
-            principal: server_api::TicketAssignmentPrincipal::Subject {
-                subject_id: ensure_test_assignment_subject(&api),
-            },
-            expected_assignment_id: None,
-        };
-        let path = || {
-            AxumPath((
-                TEST_WORKSPACE_ID.to_string(),
-                ticket.id.clone(),
-                "orchestrator".to_string(),
-            ))
-        };
-
-        let Json(first) = scoped_set_ticket_assignment(State(api.clone()), path(), Json(request()))
-            .await
-            .unwrap();
-        let Json(replay) =
-            scoped_set_ticket_assignment(State(api.clone()), path(), Json(request()))
-                .await
-                .unwrap();
-        assert_eq!(replay.assignment, first.assignment);
-    }
-
-    #[tokio::test]
-    async fn ticket_assignment_endpoints_read_and_clear_current_assignment() {
-        let dir = tempfile::tempdir().unwrap();
-        let api = test_api(dir.path()).await;
-        let created = browser_ticket_backend(&api)
-            .unwrap()
-            .create(ticket::NewTicket::new("Assigned Ticket"))
-            .unwrap();
-        let ticket_id = created.id;
-        api.store
-            .upsert_worker_registry(&WorkerRegistryRecord {
-                workspace_id: TEST_WORKSPACE_ID.to_string(),
-                worker: RuntimeWorkerRef::new("embedded", "42"),
-                display_name: "Worker 42".to_string(),
-                profile: Some("builtin:coder".to_string()),
-                retention_state: "normal".to_string(),
-                transcript_ref: None,
-                session_ref: None,
-                summary_ref: None,
-                diagnostics_ref: None,
-                created_at: TEST_CREATED_AT.to_string(),
-                updated_at: TEST_CREATED_AT.to_string(),
-            })
-            .unwrap();
-        let invalid_coder = scoped_set_ticket_assignment(
-            State(api.clone()),
-            AxumPath((
-                TEST_WORKSPACE_ID.to_string(),
-                ticket_id.clone(),
-                "worker".to_string(),
-            )),
-            Json(server_api::SetTicketRoleAssignmentRequest {
-                orchestrator_assignment_id: None,
-                workdir_bindings: Vec::new(),
-                operation_id: "invalid-workspace-agent-coder".to_string(),
-                principal: server_api::TicketAssignmentPrincipal::Subject {
-                    subject_id: ensure_test_assignment_subject(&api),
-                },
-                expected_assignment_id: None,
-            }),
-        )
-        .await
-        .unwrap_err()
-        .into_response();
-        assert_eq!(invalid_coder.status(), StatusCode::CONFLICT);
-
-        let assignment = TicketWorkerAssignmentRecord {
-            workspace_id: TEST_WORKSPACE_ID.to_string(),
-            ticket_id: ticket_id.clone(),
-            assignment_id: "assignment-api-1".to_string(),
-            worker: RuntimeWorkerRef::new("embedded", "42"),
-            assigned_by: "test-user".to_string(),
-            assigned_at: TEST_CREATED_AT.to_string(),
-        };
-        // Seed an existing delegation before starting the Worker; both may
-        // remain current, but a fresh delegation during Worker work is guarded.
-        assign_test_orchestrator(&api, &ticket_id);
-        api.store
-            .set_current_ticket_worker_assignment(
-                &assignment,
-                None,
-                "event-api-1",
-                "operation-api-1",
-                false,
-            )
-            .unwrap();
-        let path = || ScopedRecordPath {
-            workspace_id: TEST_WORKSPACE_ID.to_string(),
-            id: ticket_id.clone(),
-        };
-
-        let Json(read) = scoped_list_ticket_assignments(State(api.clone()), AxumPath(path()))
-            .await
-            .unwrap();
-        assert_eq!(read.assignments.len(), 2);
-        let coder = read
-            .assignments
-            .iter()
-            .find(|assignment| assignment.role == server_api::TicketAssignmentRole::Worker)
-            .unwrap();
-        assert_eq!(coder.assignment_id, assignment.assignment_id);
-        let Json(detail) = browser_ticket_detail(&api, &ticket_id).unwrap();
-        assert!(
-            !detail
-                .action_eligibility
-                .blockers
-                .iter()
-                .any(|blocker| blocker.contains("Orchestrator and manual Worker"))
-        );
-        assert!(!detail.action_eligibility.can_assign_orchestrator);
-        assert!(!detail.action_eligibility.can_start_manual_worker);
-
-        let stale = scoped_clear_ticket_assignment(
-            State(api.clone()),
-            AxumPath((
-                TEST_WORKSPACE_ID.to_string(),
-                ticket_id.clone(),
-                "worker".to_string(),
-            )),
-            Query(server_api::ClearTicketRoleAssignmentQuery {
-                operation_id: Some("clear-stale".to_string()),
-                assignment_id: Some("stale-assignment".to_string()),
-            }),
-        )
-        .await
-        .unwrap_err()
-        .into_response();
-        assert_eq!(stale.status(), StatusCode::CONFLICT);
-
-        let Json(cleared) = scoped_clear_ticket_assignment(
-            State(api.clone()),
-            AxumPath((
-                TEST_WORKSPACE_ID.to_string(),
-                ticket_id.clone(),
-                "worker".to_string(),
-            )),
-            Query(server_api::ClearTicketRoleAssignmentQuery {
-                operation_id: Some("clear-current".to_string()),
-                assignment_id: Some("assignment-api-1".to_string()),
-            }),
-        )
-        .await
-        .unwrap();
-        assert_eq!(cleared.assignment, None);
-        let Json(replayed_clear) = scoped_clear_ticket_assignment(
-            State(api),
-            AxumPath((
-                TEST_WORKSPACE_ID.to_string(),
-                ticket_id,
-                "worker".to_string(),
-            )),
-            Query(server_api::ClearTicketRoleAssignmentQuery {
-                operation_id: Some("clear-current".to_string()),
-                assignment_id: Some("assignment-api-1".to_string()),
-            }),
-        )
-        .await
-        .unwrap();
-        assert_eq!(replayed_clear.assignment, None);
-    }
-
-    #[tokio::test]
-    async fn implementation_cancellation_cancels_coder_and_returns_ticket_to_ready() {
-        let dir = tempfile::tempdir().unwrap();
-        let api = test_api(dir.path()).await;
-        let worker = api
-            .runtime
-            .spawn_worker(
-                EMBEDDED_WORKER_RUNTIME_ID,
-                test_create_binding(),
-                WorkerSpawnRequest {
-                    requested_worker_name: Some("cancelled-coder".to_string()),
-                    intent: WorkerSpawnIntent::WorkspaceCoding,
-                    singleton_key: None,
-                    acceptance: WorkerSpawnAcceptanceRequirement::RunAccepted {
-                        expected_segments: 0,
-                    },
-                    profile: ProfileSelector::Builtin("builtin:coder".to_string()),
-                    initial_submit: Vec::new(),
-                    workdir_attachment_requests: Vec::new(),
-                    resolved_workdir_attachment_requests: Vec::new(),
-                    resolved_workdir_attachments: Vec::new(),
-                    resolved_config_bundle: None,
-                    resolved_worker_observation_enabled: false,
-                    resolved_worker_observation_grants: Vec::new(),
-                    resolved_workspace_api: Some(test_worker_workspace_api(
-                        EMBEDDED_WORKER_RUNTIME_ID,
-                    )),
-                    resolved_subjektiv_memory_settings: None,
-                    feature_connections: Default::default(),
-                    resolved_feature_initialization: Default::default(),
-                    resolved_control_operation: None,
-                    resolved_execution_grant: None,
-                    authorization: None,
-                    resolved_core_execution_grant: None,
-                },
-            )
-            .unwrap()
-            .worker
-            .unwrap()
-            .worker;
-        let worker = RuntimeWorkerRef::new(EMBEDDED_WORKER_RUNTIME_ID, worker.worker_id);
-        api.store
-            .upsert_worker_registry(&WorkerRegistryRecord {
-                workspace_id: TEST_WORKSPACE_ID.to_string(),
-                worker: worker.clone(),
-                display_name: "Cancelled Coder".to_string(),
-                profile: Some("builtin:coder".to_string()),
-                retention_state: "normal".to_string(),
-                transcript_ref: None,
-                session_ref: None,
-                summary_ref: None,
-                diagnostics_ref: None,
-                created_at: TEST_CREATED_AT.to_string(),
-                updated_at: TEST_CREATED_AT.to_string(),
-            })
-            .unwrap();
-        let backend = browser_ticket_backend(&api).unwrap();
-        let mut input = ticket::NewTicket::new("Implementation cancellation");
-        input.workflow_state = Some(TicketState::Open);
-        let ticket = backend.create(input).unwrap();
-        api.store
-            .set_current_ticket_worker_assignment(
-                &TicketWorkerAssignmentRecord {
-                    workspace_id: TEST_WORKSPACE_ID.to_string(),
-                    ticket_id: ticket.id.clone(),
-                    assignment_id: "cancelled-assignment".to_string(),
-                    worker: worker.clone(),
-                    assigned_by: "test-user".to_string(),
-                    assigned_at: TEST_CREATED_AT.to_string(),
-                },
-                None,
-                "cancelled-assignment-event",
-                "cancelled-assignment-operation",
-                false,
-            )
-            .unwrap();
-        let path = || {
-            AxumPath(ScopedRecordPath {
-                workspace_id: TEST_WORKSPACE_ID.to_string(),
-                id: ticket.id.clone(),
-            })
-        };
-        let request = || {
-            Json(server_api::CancelTicketImplementationRequest {
-                operation_id: "cancel-implementation-operation".to_string(),
-                assignment_id: "cancelled-assignment".to_string(),
-                reason: "redo with the corrected design".to_string(),
-            })
-        };
-
-        let Json(cancelled) =
-            scoped_cancel_ticket_implementation(State(api.clone()), path(), request())
-                .await
-                .unwrap();
-        assert_eq!(cancelled.state.as_str(), TicketState::Open.as_str());
-        assert!(
-            !cancelled.related_workers.items.is_empty(),
-            "Cancel retains involvement evidence"
-        );
-        assert!(
-            !cancelled
-                .assignments
-                .iter()
-                .any(|assignment| assignment.role == "worker")
-        );
-        assert_eq!(api.runtime.worker(&worker).unwrap().state, "idle");
-
-        let Json(replayed) = scoped_cancel_ticket_implementation(State(api), path(), request())
-            .await
-            .unwrap();
-        assert_eq!(replayed.state.as_str(), TicketState::Open.as_str());
-    }
-
-    #[tokio::test]
-    async fn authenticated_worker_ticket_mutation_notifies_current_assignment() {
-        let dir = tempfile::tempdir().unwrap();
-        let api = test_api(dir.path()).await;
-        let spawn = |name: &str| WorkerSpawnRequest {
-            requested_worker_name: Some(name.to_string()),
-            intent: WorkerSpawnIntent::WorkspaceCoding,
-            singleton_key: None,
-            acceptance: WorkerSpawnAcceptanceRequirement::RunAccepted {
-                expected_segments: 0,
-            },
-            profile: ProfileSelector::Builtin("builtin:coder".to_string()),
-            initial_submit: Vec::new(),
-            workdir_attachment_requests: Vec::new(),
-            resolved_workdir_attachment_requests: Vec::new(),
-            resolved_workdir_attachments: Vec::new(),
-            resolved_config_bundle: None,
-            resolved_worker_observation_enabled: false,
-            resolved_worker_observation_grants: Vec::new(),
-            resolved_workspace_api: Some(test_worker_workspace_api(EMBEDDED_WORKER_RUNTIME_ID)),
-            resolved_subjektiv_memory_settings: None,
-            feature_connections: Default::default(),
-            resolved_feature_initialization: Default::default(),
-            resolved_control_operation: None,
-            resolved_execution_grant: None,
-            authorization: None,
-            resolved_core_execution_grant: None,
-        };
-        let source_worker = api
-            .runtime
-            .spawn_worker(
-                EMBEDDED_WORKER_RUNTIME_ID,
-                test_create_binding(),
-                spawn("source-worker"),
-            )
-            .unwrap()
-            .worker
-            .unwrap();
-        api.store
-            .upsert_worker_registry(&WorkerRegistryRecord {
-                workspace_id: TEST_WORKSPACE_ID.to_string(),
-                worker: RuntimeWorkerRef::new(
-                    EMBEDDED_WORKER_RUNTIME_ID,
-                    source_worker.worker.worker_id.clone(),
-                ),
-                display_name: "Source Worker".to_string(),
-                profile: Some("builtin:coder".to_string()),
-                retention_state: "normal".to_string(),
-                transcript_ref: None,
-                session_ref: None,
-                summary_ref: None,
-                diagnostics_ref: None,
-                created_at: TEST_CREATED_AT.to_string(),
-                updated_at: TEST_CREATED_AT.to_string(),
-            })
-            .unwrap();
-        let recipient_worker = api
-            .runtime
-            .spawn_worker(
-                EMBEDDED_WORKER_RUNTIME_ID,
-                test_create_binding(),
-                spawn("recipient-worker"),
-            )
-            .unwrap()
-            .worker
-            .unwrap();
-        api.store
-            .upsert_worker_registry(&WorkerRegistryRecord {
-                workspace_id: TEST_WORKSPACE_ID.to_string(),
-                worker: RuntimeWorkerRef::new(
-                    EMBEDDED_WORKER_RUNTIME_ID,
-                    recipient_worker.worker.worker_id.clone(),
-                ),
-                display_name: "Recipient Worker".to_string(),
-                profile: Some("builtin:coder".to_string()),
-                retention_state: "normal".to_string(),
-                transcript_ref: None,
-                session_ref: None,
-                summary_ref: None,
-                diagnostics_ref: None,
-                created_at: TEST_CREATED_AT.to_string(),
-                updated_at: TEST_CREATED_AT.to_string(),
-            })
-            .unwrap();
-        let backend = browser_ticket_backend(&api).unwrap();
-        let ticket_ref = backend
-            .create(ticket::NewTicket::new("Notify assigned Worker"))
-            .unwrap();
-        api.store
-            .set_current_ticket_worker_assignment(
-                &TicketWorkerAssignmentRecord {
-                    workspace_id: TEST_WORKSPACE_ID.to_string(),
-                    ticket_id: ticket_ref.id.clone(),
-                    assignment_id: "notify-assignment".to_string(),
-                    worker: RuntimeWorkerRef::new(
-                        EMBEDDED_WORKER_RUNTIME_ID,
-                        recipient_worker.worker.worker_id.clone(),
-                    ),
-                    assigned_by: "test-user".to_string(),
-                    assigned_at: TEST_CREATED_AT.to_string(),
-                },
-                None,
-                "notify-assignment-event",
-                "notify-assignment-operation",
-                false,
-            )
-            .unwrap();
-        let mut headers = HeaderMap::new();
-        headers.insert(
-            "x-yoi-runtime-id",
-            axum::http::HeaderValue::from_static(EMBEDDED_WORKER_RUNTIME_ID),
-        );
-        headers.insert(
-            "x-yoi-worker-id",
-            axum::http::HeaderValue::from_str(&source_worker.worker.worker_id).unwrap(),
-        );
-        let response = build_inner_router(api.clone())
-            .layer(Extension(
-                crate::worker_source::VerifiedRuntimeRequestSource {
-                    authentication_binding_id: "fixture-binding".into(),
-                    token_id_hash: None,
-                    runtime_id: EMBEDDED_WORKER_RUNTIME_ID.into(),
-                    worker_id: Some(source_worker.worker.worker_id.clone()),
-                },
-            ))
-            .oneshot(
-                Request::builder()
-                    .method("POST")
-                    .uri(format!(
-                        "/api/w/{TEST_WORKSPACE_ID}/tickets/{}/thread-events",
-                        ticket_ref.id
-                    ))
-                    .header("content-type", "application/json")
-                    .header("x-yoi-runtime-id", EMBEDDED_WORKER_RUNTIME_ID)
-                    .header("x-yoi-worker-id", &source_worker.worker.worker_id)
-                    .body(Body::from(
-                        serde_json::to_vec(&NewTicketEvent::new(
-                            TicketEventKind::Comment,
-                            "implementation update",
-                        ))
-                        .unwrap(),
-                    ))
-                    .unwrap(),
-            )
-            .await
-            .unwrap();
-        assert_eq!(response.status(), StatusCode::NO_CONTENT);
-        let committed = backend.show(ticket_ref.id.clone().into()).unwrap();
-        let committed_event = committed.events.last().unwrap();
-        assert_eq!(
-            committed_event
-                .attributes
-                .get("source_runtime_id")
-                .map(String::as_str),
-            Some(EMBEDDED_WORKER_RUNTIME_ID)
-        );
-        assert_eq!(
-            committed_event
-                .attributes
-                .get("source_worker_id")
-                .map(String::as_str),
-            Some(source_worker.worker.worker_id.as_str())
-        );
-        assert_eq!(
-            committed_event
-                .attributes
-                .get("source_operation_kind")
-                .map(String::as_str),
-            Some("add_event")
-        );
-        assert!(committed_event.attributes.contains_key("event_id"));
-        assert!(committed_event.attributes.contains_key("event_sequence"));
-        let Json(stale_report) = execute_worker_ticket_test_operation(
-            State(api.clone()),
-            AxumPath(ScopedWorkspacePath {
-                workspace_id: TEST_WORKSPACE_ID.to_string(),
-            }),
-            headers.clone(),
-            Json(TicketBackendOperation::AddEvent {
-                id: ticket_ref.id.clone().into(),
-                event: NewTicketEvent::new(
-                    TicketEventKind::ImplementationReport,
-                    "non-assigned Worker report",
-                ),
-            }),
-        )
-        .await
-        .unwrap();
-        assert!(matches!(stale_report, TicketBackendOperationResult::Unit));
-        let non_assigned_report = backend.show(ticket_ref.id.clone().into()).unwrap();
-        assert!(
-            !non_assigned_report
-                .events
-                .last()
-                .unwrap()
-                .attributes
-                .contains_key("source_assignment_id")
-        );
-
-        api.store
-            .set_current_ticket_worker_assignment(
-                &TicketWorkerAssignmentRecord {
-                    workspace_id: TEST_WORKSPACE_ID.to_string(),
-                    ticket_id: ticket_ref.id.clone(),
-                    assignment_id: "source-assignment".to_string(),
-                    worker: RuntimeWorkerRef::new(
-                        EMBEDDED_WORKER_RUNTIME_ID,
-                        source_worker.worker.worker_id.clone(),
-                    ),
-                    assigned_by: "test-user".to_string(),
-                    assigned_at: TEST_CREATED_AT.to_string(),
-                },
-                Some("notify-assignment"),
-                "source-assignment-event",
-                "source-assignment-operation",
-                true,
-            )
-            .unwrap();
-        let _ = execute_worker_ticket_test_operation(
-            State(api.clone()),
-            AxumPath(ScopedWorkspacePath {
-                workspace_id: TEST_WORKSPACE_ID.to_string(),
-            }),
-            headers.clone(),
-            Json(TicketBackendOperation::AddEvent {
-                id: ticket_ref.id.clone().into(),
-                event: NewTicketEvent::new(
-                    TicketEventKind::ImplementationReport,
-                    "current assignment report",
-                ),
-            }),
-        )
-        .await
-        .unwrap();
-        let reported = backend.show(ticket_ref.id.clone().into()).unwrap();
-        let report_event = reported.events.last().unwrap();
-        assert_eq!(
-            report_event
-                .attributes
-                .get("source_assignment_id")
-                .map(String::as_str),
-            Some("source-assignment")
-        );
-        assert_eq!(
-            report_event
-                .attributes
-                .get("source_actor_role")
-                .map(String::as_str),
-            Some("ticket_worker")
-        );
-
-        let human_mutation = execute_worker_ticket_test_operation(
-            State(api.clone()),
-            AxumPath(ScopedWorkspacePath {
-                workspace_id: TEST_WORKSPACE_ID.to_string(),
-            }),
-            HeaderMap::new(),
-            Json(TicketBackendOperation::AddEvent {
-                id: ticket_ref.id.clone().into(),
-                event: NewTicketEvent::new(TicketEventKind::Comment, "human update"),
-            }),
-        )
-        .await
-        .unwrap();
-        assert!(matches!(
-            human_mutation.0,
-            TicketBackendOperationResult::Unit
-        ));
-        let human_event = backend.show(ticket_ref.id.clone().into()).unwrap();
-        let human_event = human_event.events.last().unwrap();
-        assert!(!human_event.attributes.contains_key("source_runtime_id"));
-        assert!(!human_event.attributes.contains_key("source_worker_id"));
-
-        let mut incomplete_source_headers = HeaderMap::new();
-        incomplete_source_headers.insert(
-            "x-yoi-runtime-id",
-            axum::http::HeaderValue::from_static(EMBEDDED_WORKER_RUNTIME_ID),
-        );
-        let incomplete_source = execute_worker_ticket_test_operation(
-            State(api.clone()),
-            AxumPath(ScopedWorkspacePath {
-                workspace_id: TEST_WORKSPACE_ID.to_string(),
-            }),
-            incomplete_source_headers,
-            Json(TicketBackendOperation::AddEvent {
-                id: ticket_ref.id.clone().into(),
-                event: NewTicketEvent::new(TicketEventKind::Comment, "incomplete source"),
-            }),
-        )
-        .await
-        .unwrap_err()
-        .into_response();
-        assert_eq!(incomplete_source.status(), StatusCode::BAD_REQUEST);
-
-        let mut incomplete_source_headers = HeaderMap::new();
-        incomplete_source_headers.insert(
-            "x-yoi-worker-id",
-            axum::http::HeaderValue::from_str(&source_worker.worker.worker_id).unwrap(),
-        );
-        let incomplete_source = execute_worker_ticket_test_operation(
-            State(api.clone()),
-            AxumPath(ScopedWorkspacePath {
-                workspace_id: TEST_WORKSPACE_ID.to_string(),
-            }),
-            incomplete_source_headers,
-            Json(TicketBackendOperation::AddEvent {
-                id: ticket_ref.id.clone().into(),
-                event: NewTicketEvent::new(TicketEventKind::Comment, "incomplete source"),
-            }),
-        )
-        .await
-        .unwrap_err()
-        .into_response();
-        assert_eq!(incomplete_source.status(), StatusCode::BAD_REQUEST);
     }
 
     #[tokio::test]
@@ -63653,12 +58728,6 @@ mod tests {
             .await
             .unwrap();
             assert_eq!(after.case_history.len(), index + 1);
-            assert!(
-                api.store
-                    .get_current_ticket_worker_assignment(TEST_WORKSPACE_ID, &reference.id)
-                    .unwrap()
-                    .is_none()
-            );
         }
         let before = backend.show(reference.id.clone().into()).unwrap();
         assert_eq!(before.meta.workflow_state, TicketState::Open);
@@ -63689,144 +58758,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn retired_queue_rejects_with_and_without_legacy_assignment_without_writes() {
-        let dir = tempfile::tempdir().unwrap();
-        let api = test_api(dir.path()).await;
-        let backend = browser_ticket_backend(&api).unwrap();
-        for assigned in [false, true] {
-            let ticket = backend
-                .create(ticket::NewTicket::new("Retired queue"))
-                .unwrap();
-            if assigned {
-                assign_test_orchestrator(&api, &ticket.id);
-            }
-            let before = backend.show(ticket.id.clone().into()).unwrap();
-            let error = scoped_queue_ticket_record(
-                State(api.clone()),
-                AxumPath((TEST_WORKSPACE_ID.into(), ticket.id.clone())),
-                HeaderMap::new(),
-            )
-            .await
-            .unwrap_err()
-            .into_response();
-            assert_eq!(error.status(), StatusCode::CONFLICT);
-            assert_eq!(backend.show(ticket.id.into()).unwrap(), before);
-        }
-    }
-
-    #[tokio::test]
-    async fn queue_keeps_cycle_diagnostics_without_submitting_other_tickets() {
-        let dir = tempfile::tempdir().unwrap();
-        init_clean_git_workspace(dir.path());
-        let api = test_api(dir.path()).await;
-        let backend = browser_ticket_backend(&api).unwrap();
-        let mut first_input = ticket::NewTicket::new("First cycle Ticket");
-        first_input.workflow_state = Some(TicketState::Open);
-        set_test_ticket_target(&mut first_input, "test-repository", "develop");
-        let first = backend.create(first_input).unwrap();
-        let mut second_input = ticket::NewTicket::new("Second cycle Ticket");
-        second_input.workflow_state = Some(TicketState::Open);
-        set_test_ticket_target(&mut second_input, "test-repository", "develop");
-        let second = backend.create(second_input).unwrap();
-        for (ticket_id, target) in [
-            (first.id.clone(), second.id.clone()),
-            (second.id.clone(), first.id.clone()),
-        ] {
-            backend
-                .add_ticket_relation(
-                    ticket_id.into(),
-                    ticket::NewTicketRelation {
-                        kind: ticket::TicketRelationKind::DependsOn,
-                        target,
-                        note: None,
-                        author: Some("test".to_string()),
-                    },
-                )
-                .unwrap();
-        }
-
-        let error = execute_ticket_rest_operation(
-            &api,
-            TEST_WORKSPACE_ID,
-            HeaderMap::new(),
-            TicketBackendOperation::QueueReady {
-                id: first.id.clone().into(),
-                queued_by: "workspace-web".into(),
-            },
-        )
-        .await
-        .unwrap_err()
-        .into_response();
-        assert_eq!(error.status(), StatusCode::CONFLICT);
-        assert_eq!(
-            backend.show(second.id.into()).unwrap().meta.workflow_state,
-            TicketState::Open
-        );
-        assert!(
-            backend
-                .dependency_check(first.id.into())
-                .unwrap()
-                .blockers
-                .iter()
-                .any(|blocker| blocker.reason_kind == "dependency_cycle")
-        );
-    }
-
-    #[tokio::test]
-    async fn browser_queue_eligibility_accepts_registered_remote_dependency_targets() {
-        let dir = tempfile::tempdir().unwrap();
-        let api = test_api_with_remote_repository(dir.path()).await;
-        let backend = browser_ticket_backend(&api).unwrap();
-        let mut dependency_input = ticket::NewTicket::new("Remote target dependency");
-        dependency_input.workflow_state = Some(TicketState::Open);
-        set_test_ticket_target(&mut dependency_input, "test-repository", "remote-feature");
-        let dependency = backend.create(dependency_input).unwrap();
-        let mut root_input = ticket::NewTicket::new("Queue root");
-        root_input.workflow_state = Some(TicketState::Open);
-        set_test_ticket_target(&mut root_input, "test-repository", "develop");
-        let root = backend.create(root_input).unwrap();
-        backend
-            .add_ticket_relation(
-                root.id.clone().into(),
-                ticket::NewTicketRelation {
-                    kind: ticket::TicketRelationKind::DependsOn,
-                    target: dependency.id.clone(),
-                    note: None,
-                    author: Some("test".to_string()),
-                },
-            )
-            .unwrap();
-        assign_test_orchestrator(&api, &root.id);
-        assign_test_orchestrator(&api, &dependency.id);
-
-        let Json(detail) = browser_ticket_detail(&api, &root.id).unwrap();
-        assert!(!detail.action_eligibility.can_queue);
-        assert!(detail.action_eligibility.blockers.is_empty());
-        let error = scoped_queue_ticket_record(
-            State(api.clone()),
-            AxumPath((TEST_WORKSPACE_ID.to_string(), root.id.clone())),
-            HeaderMap::new(),
-        )
-        .await
-        .unwrap_err()
-        .into_response();
-        assert_eq!(error.status(), StatusCode::CONFLICT);
-        assert_eq!(
-            backend.show(root.id.into()).unwrap().meta.workflow_state,
-            TicketState::Open
-        );
-        assert_eq!(
-            backend
-                .show(dependency.id.into())
-                .unwrap()
-                .meta
-                .workflow_state,
-            TicketState::Open
-        );
-    }
-
-    #[tokio::test]
-    async fn queued_ticket_mutation_succeeds_without_orchestrator() {
+    async fn ticket_mutation_succeeds_without_orchestrator() {
         let dir = tempfile::tempdir().unwrap();
         let api = test_api(dir.path()).await;
         let source = api
@@ -63890,230 +58822,6 @@ mod tests {
         )
         .await
         .unwrap();
-    }
-
-    #[tokio::test]
-    async fn queued_ticket_mutation_stays_committed_when_notification_recipient_is_missing() {
-        let dir = tempfile::tempdir().unwrap();
-        init_clean_git_workspace(dir.path());
-        let (api, execution) = test_api_with_recording_backend(dir.path()).await;
-        let source = api
-            .runtime
-            .spawn_worker(
-                EMBEDDED_WORKER_RUNTIME_ID,
-                test_create_binding(),
-                WorkerSpawnRequest {
-                    requested_worker_name: Some("orchestrator-source".to_string()),
-                    intent: WorkerSpawnIntent::WorkspaceCoding,
-                    singleton_key: None,
-                    acceptance: WorkerSpawnAcceptanceRequirement::RunAccepted {
-                        expected_segments: 0,
-                    },
-                    profile: ProfileSelector::Builtin("builtin:coder".to_string()),
-                    initial_submit: Vec::new(),
-                    workdir_attachment_requests: Vec::new(),
-                    resolved_workdir_attachment_requests: Vec::new(),
-                    resolved_workdir_attachments: Vec::new(),
-                    resolved_config_bundle: None,
-                    resolved_worker_observation_enabled: false,
-                    resolved_worker_observation_grants: Vec::new(),
-                    resolved_workspace_api: Some(test_worker_workspace_api(
-                        EMBEDDED_WORKER_RUNTIME_ID,
-                    )),
-                    resolved_subjektiv_memory_settings: None,
-                    feature_connections: Default::default(),
-                    resolved_feature_initialization: Default::default(),
-                    resolved_control_operation: None,
-                    resolved_execution_grant: None,
-                    authorization: None,
-                    resolved_core_execution_grant: None,
-                },
-            )
-            .unwrap()
-            .worker
-            .unwrap();
-        let orchestrator = start_attention_test_orchestrator(&api)
-            .await
-            .worker
-            .expect("assigned Subject body should be available");
-        let orchestrator = RuntimeWorkerRef::new(&orchestrator.runtime_id, &orchestrator.worker_id);
-        let _ = execution.take_inputs();
-        let backend = browser_ticket_backend(&api).unwrap();
-        let mut input = ticket::NewTicket::new("Queued notification");
-        input.workflow_state = Some(TicketState::Open);
-        let ticket_ref = backend.create(input).unwrap();
-        assign_test_orchestrator(&api, ticket_ref.id.as_str());
-        let missing_recipient =
-            RuntimeWorkerRef::new(EMBEDDED_WORKER_RUNTIME_ID, "missing-notification-recipient");
-        api.store
-            .upsert_worker_registry(&WorkerRegistryRecord {
-                workspace_id: TEST_WORKSPACE_ID.to_string(),
-                worker: missing_recipient.clone(),
-                display_name: "Missing notification recipient".to_string(),
-                profile: Some("builtin:coder".to_string()),
-                retention_state: "normal".to_string(),
-                transcript_ref: None,
-                session_ref: None,
-                summary_ref: None,
-                diagnostics_ref: None,
-                created_at: TEST_CREATED_AT.to_string(),
-                updated_at: TEST_CREATED_AT.to_string(),
-            })
-            .unwrap();
-        api.store
-            .set_current_ticket_worker_assignment(
-                &TicketWorkerAssignmentRecord {
-                    workspace_id: TEST_WORKSPACE_ID.to_string(),
-                    ticket_id: ticket_ref.id.clone(),
-                    assignment_id: "missing-recipient-assignment".to_string(),
-                    worker: missing_recipient.clone(),
-                    assigned_by: "test-user".to_string(),
-                    assigned_at: TEST_CREATED_AT.to_string(),
-                },
-                None,
-                "missing-recipient-assignment-event",
-                "missing-recipient-assignment-operation",
-                false,
-            )
-            .unwrap();
-        TICKET_NOTIFICATION_DELIVERY_WARNING_CAPTURE
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .retain(|warning| warning.ticket_id != ticket_ref.id);
-        let mut headers = HeaderMap::new();
-        headers.insert(
-            "x-yoi-runtime-id",
-            axum::http::HeaderValue::from_static(EMBEDDED_WORKER_RUNTIME_ID),
-        );
-        headers.insert(
-            "x-yoi-worker-id",
-            axum::http::HeaderValue::from_str(&source.worker.worker_id).unwrap(),
-        );
-        let _ = execute_worker_ticket_test_operation(
-            State(api.clone()),
-            AxumPath(ScopedWorkspacePath {
-                workspace_id: TEST_WORKSPACE_ID.to_string(),
-            }),
-            headers,
-            Json(TicketBackendOperation::AddEvent {
-                id: ticket_ref.id.clone().into(),
-                event: NewTicketEvent::new(TicketEventKind::Comment, "queued update"),
-            }),
-        )
-        .await
-        .unwrap();
-
-        assert_eq!(
-            api.authority.ticket(&ticket_ref.id).unwrap().state.as_str(),
-            TicketState::Open.as_str()
-        );
-        let failures = api.config_store.with_conn(|conn| {
-            let mut stmt = conn.prepare("SELECT f.code FROM notification_failures f JOIN notification_decisions d ON d.workspace_id=f.workspace_id AND d.delivery_id=f.delivery_id JOIN notification_sources s ON s.sequence=d.source_sequence WHERE s.workspace_id=?1 AND s.ticket_id=?2 AND s.role='worker'")?;
-            Ok(stmt.query_map(rusqlite::params![TEST_WORKSPACE_ID, ticket_ref.id], |row| row.get::<_, String>(0))?.collect::<rusqlite::Result<Vec<_>>>()?)
-        }).unwrap();
-        assert!(
-            !failures.is_empty(),
-            "missing recipient must remain diagnosable after restart"
-        );
-        assert!(failures.iter().all(|code| code == "target_unavailable"));
-        let pending = api
-            .store
-            .list_pending_ticket_worker_notifications(TEST_WORKSPACE_ID, 100)
-            .unwrap();
-        assert!(
-            pending
-                .iter()
-                .any(|input| input.ticket_id == ticket_ref.id && input.worker == missing_recipient)
-        );
-
-        seed_test_api_token(api.store.as_ref(), TEST_WORKSPACE_ID);
-        author_notification_test_answer(&api, &ticket_ref.id, "notification-saved-answer").await;
-        let notifications = execution.take_inputs();
-        assert_eq!(
-            notifications.len(),
-            2,
-            "initial delegation plus fenced answer; ordinary comment is history"
-        );
-        assert_eq!(
-            notifications[0].0.worker_id.to_string(),
-            orchestrator.worker_id
-        );
-        assert!(
-            notifications
-                .iter()
-                .all(|(_, content)| content.starts_with("Assigned Tickets have unreceived input:"))
-        );
-        assert_ne!(notifications[0].1, notifications[1].1);
-
-        execution.reject_inputs("sensitive fake Runtime transport detail");
-        TICKET_NOTIFICATION_DELIVERY_WARNING_CAPTURE
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .retain(|warning| warning.ticket_id != ticket_ref.id);
-        let mut headers = HeaderMap::new();
-        headers.insert(
-            "x-yoi-runtime-id",
-            axum::http::HeaderValue::from_static(EMBEDDED_WORKER_RUNTIME_ID),
-        );
-        headers.insert(
-            "x-yoi-worker-id",
-            axum::http::HeaderValue::from_str(&source.worker.worker_id).unwrap(),
-        );
-        let _ = execute_worker_ticket_test_operation(
-            State(api.clone()),
-            AxumPath(ScopedWorkspacePath {
-                workspace_id: TEST_WORKSPACE_ID.to_string(),
-            }),
-            headers,
-            Json(TicketBackendOperation::AddEvent {
-                id: ticket_ref.id.clone().into(),
-                event: NewTicketEvent::new(TicketEventKind::Comment, "all delivery failure update"),
-            }),
-        )
-        .await
-        .unwrap();
-
-        assert_eq!(
-            api.authority.ticket(&ticket_ref.id).unwrap().state.as_str(),
-            TicketState::Open.as_str()
-        );
-        author_notification_test_answer(&api, &ticket_ref.id, "notification-failed-answer").await;
-        let warnings = TICKET_NOTIFICATION_DELIVERY_WARNING_CAPTURE
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .iter()
-            .filter(|warning| warning.ticket_id == ticket_ref.id)
-            .cloned()
-            .collect::<Vec<_>>();
-        assert_eq!(
-            warnings.len(),
-            2,
-            "two bounded Orchestrator transport attempts; missing Worker is recorded without I/O"
-        );
-        assert!(warnings.iter().any(|warning| {
-            warning.recipient_worker_id == orchestrator.worker_id
-                && warning.error_category == "acceptance_unknown"
-        }));
-        let serialized = serde_json::to_string(&warnings).unwrap();
-        assert!(!serialized.contains("all delivery failure update"));
-        assert!(!serialized.contains("Ticket notification:"));
-        assert!(!serialized.contains("sensitive fake Runtime transport detail"));
-        let attempts = execution.take_inputs();
-        assert_eq!(attempts.len(), 2);
-        assert_eq!(
-            attempts[0].1, attempts[1].1,
-            "bounded retry retains immutable request payload"
-        );
-        assert_eq!(attempts[0].0.worker_id.to_string(), orchestrator.worker_id);
-    }
-
-    include!("server_assignment_test_support.rs");
-    include!("server_assignment_attention_tests.rs");
-    mod shared_subject_permissions_tests {
-        include!("server_shared_subject_permissions_tests.rs");
-    }
-    mod subject_notification_recovery_tests {
-        include!("server_subject_notification_recovery_tests.rs");
     }
 
     #[tokio::test]
@@ -64200,7 +58908,6 @@ mod tests {
         input.workflow_state = Some(TicketState::Open);
         set_test_ticket_target(&mut input, "test-repository", "develop");
         let ticket = backend.create(input).unwrap();
-        assign_test_orchestrator(&api, &ticket.id);
         let request = server_api::RuntimeWorkerSpawnRequest {
             authorization: server_api::launch_policy::WorkerCreationAuthorization::Assignment {
                 assignment: None,
@@ -64234,12 +58941,6 @@ mod tests {
                 .unwrap()
                 .workdir_attachments
                 .is_empty()
-        );
-        assert!(
-            api.store
-                .get_current_ticket_worker_assignment(TEST_WORKSPACE_ID, &ticket.id)
-                .unwrap()
-                .is_none()
         );
         assert_eq!(
             backend
@@ -64623,8 +59324,6 @@ mod tests {
                 TicketTargetAccess::ReadWrite,
             )]
         );
-        assert!(edited.assignments.is_empty());
-        assert!(edited.assignment_diagnostics.is_empty());
         assert_eq!(edited.relations.outgoing.len(), 1);
         assert_eq!(edited.relations.outgoing[0].target, related_ticket_id);
         assert_eq!(edited.relations.outgoing[0].kind, "depends_on");
@@ -64651,49 +59350,15 @@ mod tests {
             event.kind == "comment" && event.body.as_deref() == Some("API comment")
         }));
 
-        let Json(ready) = scoped_mark_ticket_ready_from_browser(
-            State(api.clone()),
-            HeaderMap::new(),
-            AxumPath(path()),
-            Json(InternalTicketMarkReadyRequest {
-                operation_key: "browser-ready".to_owned(),
-                reason: Some("intake complete".to_owned()),
-                intake_summary: None,
-            }),
-        )
-        .await
-        .unwrap();
-        assert_eq!(ready.state.as_str(), "open");
-        assign_test_orchestrator(&api, &ticket_id);
-        assign_test_orchestrator(&api, &related_ticket_id);
-        let Json(ready_detail) = scoped_get_ticket(State(api.clone()), AxumPath(path()))
+        let Json(current_detail) = scoped_get_ticket(State(api.clone()), AxumPath(path()))
             .await
             .unwrap();
-        assert!(
-            !ready_detail.action_eligibility.can_queue,
-            "Queue blockers: {:?}",
-            ready_detail.action_eligibility.blockers
+        assert_eq!(current_detail.relations.blockers.len(), 1);
+        assert_eq!(
+            current_detail.relations.blockers[0].reason_kind,
+            "depends_on"
         );
-        assert!(ready_detail.action_eligibility.blockers.is_empty());
-        assert_eq!(ready_detail.relations.blockers.len(), 1);
-        assert_eq!(ready_detail.relations.blockers[0].reason_kind, "depends_on");
 
-        let error = scoped_queue_ticket(
-            State(api.clone()),
-            HeaderMap::new(),
-            AxumPath(path()),
-            Json(server_api::BrowserQueueTicketRequest {}),
-        )
-        .await
-        .unwrap_err()
-        .into_response();
-        assert_eq!(error.status(), StatusCode::CONFLICT);
-        let Json(unchanged) = scoped_get_ticket(State(api.clone()), AxumPath(path()))
-            .await
-            .unwrap();
-        assert_eq!(unchanged.state.as_str(), "open");
-        assert!(unchanged.queued_by.is_none());
-        assert_eq!(unchanged.relations.blockers.len(), 1);
         let before = browser_ticket_backend(&api)
             .unwrap()
             .show(ticket_id.clone().into())
@@ -65289,7 +59954,7 @@ mod tests {
         // its exclusive Runtime store lease would reject before schema validation.
         store
             .with_conn(|conn| {
-                conn.execute_batch("DROP TRIGGER ticket_assignment_ticket_parent_tombstone;")?;
+                conn.execute_batch("DROP TRIGGER worker_removal_journal_immutable;")?;
                 Ok(())
             })
             .unwrap();
@@ -65300,7 +59965,7 @@ mod tests {
         assert!(
             error
                 .to_string()
-                .contains("ticket_assignment_ticket_parent_tombstone"),
+                .contains("worker_removal_journal_immutable"),
             "expected missing-trigger refusal from API startup, got {error:?}"
         );
         let error = WorkspaceApi::new_api_fixture(
@@ -65313,7 +59978,7 @@ mod tests {
         assert!(
             error
                 .to_string()
-                .contains("ticket_assignment_ticket_parent_tombstone"),
+                .contains("worker_removal_journal_immutable"),
             "expected missing-trigger refusal reopening fixture, got {error:?}"
         );
     }
@@ -65937,49 +60602,6 @@ mod tests {
         binding
     }
 
-    fn assign_test_orchestrator(api: &WorkspaceApi, ticket_id: &str) {
-        let subject_id = ensure_test_assignment_subject(api);
-        grant_test_assignment_ticket(api, &subject_id, ticket_id);
-        api.store
-            .set_current_ticket_role_assignment(
-                &TicketRoleAssignmentRecord {
-                    workspace_id: TEST_WORKSPACE_ID.to_string(),
-                    ticket_id: ticket_id.to_string(),
-                    assignment_id: format!("orchestrator-{ticket_id}"),
-                    role: TicketAssignmentRole::Orchestrator,
-                    principal: TicketAssignmentPrincipal::Subject { subject_id },
-                    assigned_by: "test-user".to_string(),
-                    assigned_at: "2026-09-01T00:00:00Z".to_string(),
-                },
-                None,
-                &format!("orchestrator-event-{ticket_id}"),
-                &format!("orchestrator-op-{ticket_id}"),
-                false,
-            )
-            .unwrap();
-        if let Ok(ticket) = api.authority.ticket(ticket_id)
-            && matches!(ticket.state.as_str(), "queued" | "inprogress")
-        {
-            let assignment_id = format!("orchestrator-{ticket_id}");
-            let backend =
-                browser_ticket_backend(api)
-                    .unwrap()
-                    .with_event_attributes(BTreeMap::from([(
-                        "orchestrator_assignment_id".to_string(),
-                        assignment_id,
-                    )]));
-            backend
-                .add_event(
-                    TicketIdOrSlug::Id(ticket.id),
-                    ticket::NewTicketEvent::new(
-                        ticket::TicketEventKind::Comment,
-                        "test Queue assignment fence",
-                    ),
-                )
-                .unwrap();
-        }
-    }
-
     #[tokio::test]
     async fn destructive_worker_remove_rejects_browser_and_legacy_source_headers() {
         let headers = HeaderMap::new();
@@ -66293,7 +60915,6 @@ mod tests {
                 WorkerLifecycleRequest {
                     stop_intent: None,
                     reason: Some("prepare WorkerRemove regression".to_string()),
-                    ticket_assignment: None,
                 },
             )
             .unwrap();
@@ -66346,30 +60967,6 @@ mod tests {
         handle
             .set_pinned(&WorkerOperationContext::Backend, false)
             .await
-            .unwrap();
-
-        // A real pending resource claim (not Ticket involvement) still fences removal.
-        let ticket = browser_ticket_backend(&api)
-            .unwrap()
-            .create(ticket::NewTicket::new("private-canary Ticket claim"))
-            .unwrap();
-        api.config_store.with_conn(|conn| {
-            conn.execute("INSERT INTO ticket_assignment_operations(workspace_id,operation_id,action,ticket_id,runtime_id,worker_id,created_at,request_fingerprint,claim_state) VALUES(?1,'private-canary-claim','assign',?4,?2,?3,'fixture-time','fixture-intent','pending')", rusqlite::params![TEST_WORKSPACE_ID, target.runtime_id, target.worker_id, ticket.id])?;
-            Ok(())
-        }).unwrap();
-        let claimed = forwarder
-            .execute_worker_remove(&target.runtime_id, &target_key, "must retain pending claim")
-            .unwrap();
-        assert_eq!(claimed.status, 409);
-        worker_remove_tool_test::assert_rejection(claimed, "removal_ticket_claim_pending").await;
-        assert!(api.runtime.worker(&target).is_ok());
-        assert!(worker_root.join("session/session.json").exists());
-        api.store
-            .fail_ticket_assignment_operation(
-                TEST_WORKSPACE_ID,
-                "private-canary-claim",
-                "fixture reconciled without Runtime effects",
-            )
             .unwrap();
 
         // A resource key must be normalized by common reception after its exact
@@ -66899,11 +61496,117 @@ mod tests {
         runtime_worker_id.to_string()
     }
 
-    fn seed_cleanup_worker_assignment(
-        api: &WorkspaceApi,
-        runtime_worker_id: &str,
-        ticket_id: &str,
-    ) {
+    struct AttachedWorkerFixture {
+        _workspace: tempfile::TempDir,
+        api: WorkspaceApi,
+        runtime: WorkdirlessFixtureRuntime,
+        ticket_id: String,
+        worker: RuntimeWorkerRef,
+        main_workdir_id: String,
+        docs_workdir_id: String,
+    }
+
+    async fn attached_worker_fixture() -> AttachedWorkerFixture {
+        let workspace = tempfile::tempdir().unwrap();
+        init_clean_git_workspace(workspace.path());
+        let api = test_api_with_docs_repository(workspace.path()).await;
+        register_test_runtime(&api, WorkdirlessFixtureRuntime::RUNTIME_ID).await;
+        let runtime = WorkdirlessFixtureRuntime::default();
+        api.runtime.register_or_replace(runtime.clone());
+        let Json(created) = create_workspace_worker_as_owner(
+            State(api.clone()),
+            HeaderMap::new(),
+            Json(CreateWorkspaceWorkerRequest {
+                runtime_id: WorkdirlessFixtureRuntime::RUNTIME_ID.to_string(),
+                display_name: "Manual Coder candidate".to_string(),
+                singleton_key: None,
+                profile: Some("builtin:coder".to_string()),
+                initial_submit: Vec::new(),
+                workdir_attachments: Vec::new(),
+                feature_connections: Default::default(),
+                control_operation_id: Some(uuid::Uuid::now_v7().to_string()),
+                authorization: server_api::launch_policy::WorkerCreationAuthorization::Assignment {
+                    assignment: None,
+                },
+            }),
+        )
+        .await
+        .unwrap();
+        let worker = RuntimeWorkerRef::new(created.runtime_id, created.worker_id);
+        let main_workdir_id = "manual-main-workdir".to_string();
+        let docs_workdir_id = "manual-docs-workdir".to_string();
+        let now = now_registry_timestamp();
+        for (workdir_id, repository_id, alias) in [
+            (
+                &main_workdir_id,
+                test_repository_id(&api),
+                "checkout".to_string(),
+            ),
+            (
+                &docs_workdir_id,
+                test_repository_id_by_key(&api, "docs"),
+                "docs".to_string(),
+            ),
+        ] {
+            api.store
+                .upsert_workdir_registry(&WorkdirRegistryRecord {
+                    workspace_id: TEST_WORKSPACE_ID.to_string(),
+                    workdir_id: workdir_id.clone(),
+                    display_name: None,
+                    source: WorkdirRegistrySource::Repository {
+                        runtime_id: WorkdirlessFixtureRuntime::RUNTIME_ID.to_string(),
+                        repository_id,
+                    },
+                    creation_selector: Some("develop".to_string()),
+                    creation_ref: None,
+                    creation_tree: None,
+                    current_selector: Some("develop".to_string()),
+                    current_ref: None,
+                    current_tree: None,
+                    observed_at_epoch_seconds: None,
+                    materialization_status: "present".to_string(),
+                    cleanliness: "clean".to_string(),
+                    created_at: now.clone(),
+                    updated_at: now.clone(),
+                })
+                .unwrap();
+            api.store
+                .attach_worker_workdir(&WorkerWorkdirLinkRecord {
+                    connection_id: String::new(),
+                    workspace_id: TEST_WORKSPACE_ID.to_string(),
+                    worker: worker.clone(),
+                    workdir_id: workdir_id.clone(),
+                    alias,
+                    capabilities: workdir::WorkdirSessionCapabilities::ALL,
+                    linked_at: now.clone(),
+                    unlinked_at: None,
+                })
+                .unwrap();
+        }
+        sync_runtime_worker_workdir_attachments(&api, &worker).unwrap();
+        let mut input = ticket::NewTicket::new("Manual multi-target Coder");
+        input.workflow_state = Some(TicketState::Open);
+        input.targets = vec![
+            test_ticket_target("test-repository", "develop", TicketTargetAccess::ReadWrite),
+            test_ticket_target("docs", "develop", TicketTargetAccess::ReadOnly),
+        ];
+        let ticket_id = browser_ticket_backend(&api)
+            .unwrap()
+            .create(input)
+            .unwrap()
+            .id;
+        AttachedWorkerFixture {
+            _workspace: workspace,
+            api,
+            runtime,
+            ticket_id,
+            worker,
+            main_workdir_id,
+            docs_workdir_id,
+        }
+    }
+
+    fn seed_related_worker(api: &WorkspaceApi, runtime_worker_id: &str, ticket_id: &str) {
         let conn = rusqlite::Connection::open(&api.config.database_path).unwrap();
         crate::store::configure_sqlite(&conn).unwrap();
         conn.execute(
@@ -66919,24 +61622,17 @@ mod tests {
             rusqlite::params![api.config.workspace_id, ticket_id],
         )
         .unwrap();
-        api.store
-            .set_current_ticket_role_assignment(
-                &TicketRoleAssignmentRecord {
-                    workspace_id: api.config.workspace_id.clone(),
-                    ticket_id: ticket_id.to_string(),
-                    assignment_id: format!("assignment-{ticket_id}"),
-                    role: TicketAssignmentRole::Worker,
-                    principal: TicketAssignmentPrincipal::Worker {
-                        runtime_id: "runtime-test".to_string(),
-                        worker_id: runtime_worker_id.to_string(),
-                    },
-                    assigned_by: "test".to_string(),
-                    assigned_at: "2026-08-25T00:00:00Z".to_string(),
+        browser_ticket_backend(api)
+            .unwrap()
+            .add_related_worker(
+                TicketIdOrSlug::Id(ticket_id.into()),
+                ticket::TicketRelatedWorkerAddRequest {
+                    runtime_id: "runtime-test".into(),
+                    worker_id: runtime_worker_id.into(),
+                    operation_key: format!("related-{ticket_id}"),
                 },
-                None,
-                &format!("event-{ticket_id}"),
-                &format!("operation-{ticket_id}"),
-                false,
+                &json!({"kind":"fixture"}),
+                "fixture",
             )
             .unwrap();
     }
@@ -67579,7 +62275,7 @@ mod tests {
 
     #[tokio::test]
     async fn current_worker_workdir_catalog_enumerates_complete_stable_inventory() {
-        let mut fixture = manual_worker_assignment_fixture().await;
+        let mut fixture = attached_worker_fixture().await;
         let identity =
             worker_runtime::auth::RuntimeIdentityMaterial::generate(&fixture.worker.runtime_id)
                 .unwrap();
@@ -67859,7 +62555,7 @@ mod tests {
     #[tokio::test]
     async fn current_worker_can_reattach_usable_pending_checkout_after_failed_removal_but_not_during_attempt()
      {
-        let mut fixture = manual_worker_assignment_fixture().await;
+        let mut fixture = attached_worker_fixture().await;
         let identity =
             worker_runtime::auth::RuntimeIdentityMaterial::generate(&fixture.worker.runtime_id)
                 .unwrap();
@@ -67954,7 +62650,7 @@ mod tests {
 
     #[tokio::test]
     async fn current_worker_attach_uses_workdir_ownership_before_requested_alias() {
-        let mut fixture = manual_worker_assignment_fixture().await;
+        let mut fixture = attached_worker_fixture().await;
         let identity =
             worker_runtime::auth::RuntimeIdentityMaterial::generate(&fixture.worker.runtime_id)
                 .unwrap();
@@ -68112,7 +62808,7 @@ mod tests {
         use workdir::management_failure::{
             WorkdirManagementOperation as Op, WorkdirManagementReason as Reason,
         };
-        let mut fixture = manual_worker_assignment_fixture().await;
+        let mut fixture = attached_worker_fixture().await;
         let identity =
             worker_runtime::auth::RuntimeIdentityMaterial::generate(&fixture.worker.runtime_id)
                 .unwrap();
@@ -68189,7 +62885,7 @@ mod tests {
 
     #[tokio::test]
     async fn current_worker_attachment_list_and_stale_detach_use_signed_identity() {
-        let mut fixture = manual_worker_assignment_fixture().await;
+        let mut fixture = attached_worker_fixture().await;
         let identity =
             worker_runtime::auth::RuntimeIdentityMaterial::generate(&fixture.worker.runtime_id)
                 .unwrap();
@@ -68434,7 +63130,7 @@ mod tests {
 
     #[tokio::test]
     async fn current_worker_attachment_connection_lookup_precedes_paging_and_is_scoped() {
-        let mut fixture = manual_worker_assignment_fixture().await;
+        let mut fixture = attached_worker_fixture().await;
         let identity =
             worker_runtime::auth::RuntimeIdentityMaterial::generate(&fixture.worker.runtime_id)
                 .unwrap();
@@ -70163,7 +64859,6 @@ mod tests {
                 WorkerLifecycleRequest {
                     stop_intent: None,
                     reason: Some("prepare singleton cleanup".to_string()),
-                    ticket_assignment: None,
                 },
             )
             .unwrap();
@@ -70284,7 +64979,6 @@ mod tests {
                 WorkerLifecycleRequest {
                     stop_intent: None,
                     reason: Some("prepare cleanup projection regression".to_string()),
-                    ticket_assignment: None,
                 },
             )
             .unwrap();
@@ -70461,7 +65155,7 @@ mod tests {
             .iter()
             .find(|item| item.worker_id == worker_id)
             .unwrap();
-        seed_cleanup_worker_assignment(&api, &worker_id, "ticket-assigned");
+        seed_related_worker(&api, &worker_id, "ticket-related");
         let after = build_runtime_cleanup_plan(&api, "runtime-test").unwrap();
         let candidate = after
             .workers
@@ -70472,32 +65166,27 @@ mod tests {
             candidate.blocking_reason, previous.blocking_reason,
             "Ticket-only history must not add a hold or remove a real resource hold"
         );
-        let assignment = api
-            .store
-            .get_current_ticket_role_assignment(
-                TEST_WORKSPACE_ID,
-                "ticket-assigned",
-                TicketAssignmentRole::Worker,
-            )
-            .unwrap()
-            .unwrap();
         assert_eq!(
-            assignment.principal,
-            TicketAssignmentPrincipal::Worker {
-                runtime_id: "runtime-test".into(),
-                worker_id
-            }
+            browser_ticket_backend(&api)
+                .unwrap()
+                .related_workers(
+                    TicketIdOrSlug::Id("ticket-related".into()),
+                    ticket::TicketRelatedWorkersQuery::default()
+                )
+                .unwrap()
+                .items[0]
+                .worker_id,
+            worker_id
         );
     }
 
     #[tokio::test]
-    async fn cleanup_preview_ignores_terminal_ticket_responsibility() {
+    async fn cleanup_preview_ignores_involvement_after_close_and_reopen() {
         let workspace = tempfile::tempdir().unwrap();
         let api = test_api(workspace.path()).await;
         let worker_id = seed_cleanup_worker(&api, 3, "normal");
-        let ticket_id = "terminal-responsibility";
-        seed_cleanup_worker_assignment(&api, &worker_id, ticket_id);
-        let worker = RuntimeWorkerRef::new("runtime-test", &worker_id);
+        let ticket_id = "terminal-involvement";
+        seed_related_worker(&api, &worker_id, ticket_id);
         let conn = rusqlite::Connection::open(&api.config.database_path).unwrap();
         crate::store::configure_sqlite(&conn).unwrap();
 
@@ -70508,15 +65197,17 @@ mod tests {
                 rusqlite::params![state, status, api.config.workspace_id, ticket_id],
             )
             .unwrap();
-            assert!(
-                api.store
-                    .get_current_ticket_role_assignment_for_worker(
-                        &api.config.workspace_id,
-                        &worker,
+            assert_eq!(
+                browser_ticket_backend(&api)
+                    .unwrap()
+                    .related_workers(
+                        TicketIdOrSlug::Id(ticket_id.into()),
+                        ticket::TicketRelatedWorkersQuery::default()
                     )
                     .unwrap()
-                    .is_some(),
-                "terminal responsibility must remain visible: {state}"
+                    .items[0]
+                    .worker_id,
+                worker_id
             );
             let plan = build_runtime_cleanup_plan(&api, "runtime-test")
                 .unwrap_or_else(|err| panic!("cleanup plan: {}", err.error));
@@ -74104,7 +68795,6 @@ mod tests {
                 WorkerLifecycleRequest {
                     stop_intent: None,
                     reason: Some("retire Worker after rejected automatic restore".to_string()),
-                    ticket_assignment: None,
                 },
             )
             .unwrap();

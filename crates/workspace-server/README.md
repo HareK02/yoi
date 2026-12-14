@@ -1,6 +1,6 @@
 # workspace-server
 
-Backend that manages persistent Workspace resources and authorization and provides an HTTP API. Coordinates Ticket, Objective, and Worker assignments, Workdir links, and Backend Jobs. Runtime and the controller own Worker execution state and input admission; this crate implements neither the product CLI nor the execution engine.
+Backend that manages persistent Workspace resources and authorization and provides an HTTP API. Coordinates Tickets, MR Worker ownership, Workdir links, and Backend Jobs. Runtime and the controller own Worker execution state and input admission; this crate implements neither the product CLI nor the execution engine.
 
 ## Design entry points
 

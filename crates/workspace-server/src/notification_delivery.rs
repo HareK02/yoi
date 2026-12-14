@@ -7,10 +7,10 @@
 //! Routing boundary map:
 //! | Source / trigger | Owner | Delivery / recovery |
 //! | --- | --- | --- |
-//! | Assign, Answer, content and post edits, case, tags, tracking, release | Ticket transaction captures facts; `notification_routing` decides both recipients and non-notification reasons | Saved assignment/Worker requests and ACKs; mutation wakeup and periodic rounds |
-//! | Workspace startup, Orchestrator create/restore/replacement, idle | Wakeup only; never a new request or a second policy | Same saved pending decisions |
+//! | Ordinary Ticket mentions and replies | Post commit and one-shot send | No periodic resend |
+//! | Implementation results | Atomic result evidence | No implicit recipient |
 //! | Backend Job result | Successful finalization captures source after resource release; checker supplies domain facts; common routing records result/suppression/failure | Fixed Worker request bytes, binding, ACK and legacy receipt; same recovery rounds |
-//! | MR review/owner/comment/source and publication facts, typed implementation result | Atomic business source capture; central policy; comments are attention, not inferred results | Same durable routing and periodic recovery; MR recipients reread current MR and publication evidence |
+//! | MR review/owner/comment/source and publication facts | Atomic business source capture; central policy; comments are attention, not inferred results | Same durable routing and periodic recovery; MR recipients reread current MR and publication evidence |
 //! | Explicit WorkerNotify/WorkerSendInput | Authenticated caller communication | Not automatic business routing |
 //! | Internal SubWorker result and Web subscription | Parent/child execution and UI synchronization respectively | Remain separate; no Ticket policy in Runtime |
 //!
@@ -96,15 +96,6 @@ pub(super) fn notification_failure(
     }
 }
 
-pub(super) fn assignment_delivery_key(
-    input: &crate::store::TicketAssignmentDelivery,
-) -> NotificationDeliveryKey {
-    NotificationDeliveryKey::AssignmentInput {
-        assignment_id: input.assignment_id.clone(),
-        input_event_id: input.input_event_id.clone(),
-    }
-}
-
 pub(super) fn record_notification_failure(
     api: &WorkspaceApi,
     key: &NotificationDeliveryKey,
@@ -157,20 +148,19 @@ pub(super) fn fixed_worker_target(
 fn authorize_worker_attention(
     api: &WorkspaceApi,
     input: &TicketWorkerNotification,
+    mr: &str,
 ) -> ApiResult<()> {
-    if let Some(mr) = &input.merge_request_id {
-        subject_authorization::authorize(
-            api,
-            &input.worker,
-            &server_api::authorization::OperationAuthorizationRequest {
-                operation: "merge_request.read".into(),
-                resource: server_api::authorization::PermissionResource::MergeRequest {
-                    workspace_id: api.workspace_id().into(),
-                    merge_request_id: mr.clone(),
-                },
+    subject_authorization::authorize(
+        api,
+        &input.worker,
+        &server_api::authorization::OperationAuthorizationRequest {
+            operation: "merge_request.read".into(),
+            resource: server_api::authorization::PermissionResource::MergeRequest {
+                workspace_id: api.workspace_id().into(),
+                merge_request_id: mr.into(),
             },
-        )?;
-    }
+        },
+    )?;
     subject_authorization::authorize(
         api,
         &input.worker,
@@ -205,6 +195,10 @@ pub(super) fn dispatch_ticket_worker_notifications(api: &WorkspaceApi) {
         let key = NotificationDeliveryKey::WorkerNotification {
             delivery_id: input.delivery_id.clone(),
         };
+        let Some(mr) = input.merge_request_id.as_deref() else {
+            record_notification_failure(api, &key, NotificationFailureCode::SourceLookupFailed);
+            continue;
+        };
         let target = match notification_target(api, &input) {
             Ok(target) => target,
             Err(code) => {
@@ -212,7 +206,7 @@ pub(super) fn dispatch_ticket_worker_notifications(api: &WorkspaceApi) {
                 continue;
             }
         };
-        if authorize_worker_attention(api, &input).is_err() {
+        if authorize_worker_attention(api, &input, mr).is_err() {
             record_notification_failure(api, &key, NotificationFailureCode::PreparationFailed);
             continue;
         }
@@ -227,19 +221,13 @@ pub(super) fn dispatch_ticket_worker_notifications(api: &WorkspaceApi) {
                 continue;
             }
         };
-        // An attention notification grants no new assignment or execution authority.
+        // An attention notification grants no new ownership or execution authority.
         // The immutable source reference lets the recipient reread authoritative facts.
-        let content = match &input.merge_request_id {
-            Some(mr) => format!(
-                "Merge Request {mr} for Ticket {resource_key} has committed activity (input {}). Reread the current MR, publication results, Ticket and assignments before acting. Comments are attention, not approval or completion; unconfirmed publication is not success. This notification does not grant or extend execution authority.",
-                input.input_event_id,
-            ),
-            None => format!(
-                "Ticket {resource_key} has committed activity (input {}). Reread the current Ticket and assignment before acting. This notification does not grant or extend execution authority.",
-                input.input_event_id,
-            ),
-        };
-        if authorize_worker_attention(api, &input).is_err() {
+        let content = format!(
+            "Merge Request {mr} for Ticket {resource_key} has committed activity (input {}). Reread the current MR, publication results, Ticket and MR ownership before acting. Comments are attention, not approval or completion; unconfirmed publication is not success. This notification does not grant or extend execution authority.",
+            input.input_event_id,
+        );
+        if authorize_worker_attention(api, &input, mr).is_err() {
             record_notification_failure(api, &key, NotificationFailureCode::PreparationFailed);
             continue;
         }
@@ -252,9 +240,7 @@ pub(super) fn dispatch_ticket_worker_notifications(api: &WorkspaceApi) {
             Ok(_) => (),
             Err(error) => {
                 let code = match error {
-                    Error::TicketAssignmentConflict(_) => {
-                        NotificationFailureCode::AssignmentChanged
-                    }
+                    Error::RepositoryConflict(_) => NotificationFailureCode::AssignmentChanged,
                     _ => NotificationFailureCode::PreparationFailed,
                 };
                 record_notification_failure(api, &key, code);
@@ -273,7 +259,7 @@ pub(super) fn dispatch_ticket_worker_notifications(api: &WorkspaceApi) {
                 continue;
             }
         };
-        if authorize_worker_attention(api, &input).is_err() {
+        if authorize_worker_attention(api, &input, mr).is_err() {
             record_notification_failure(api, &key, NotificationFailureCode::PreparationFailed);
             continue;
         }
@@ -300,35 +286,6 @@ pub(super) fn dispatch_ticket_worker_notifications(api: &WorkspaceApi) {
     }
 }
 
-pub(super) fn orchestrator_target_failure(
-    api: &WorkspaceApi,
-    worker: &RuntimeWorkerRef,
-) -> NotificationFailureCode {
-    match api.runtime.worker(worker) {
-        Err(_) => return NotificationFailureCode::TargetUnavailable,
-        Ok(summary)
-            if summary.workspace.workspace_id.as_deref() != Some(&api.config.workspace_id) =>
-        {
-            return NotificationFailureCode::WorkspaceMismatch;
-        }
-        Ok(summary) if !matches!(summary.state.as_str(), "idle" | "running" | "paused") => {
-            return NotificationFailureCode::TargetStopped;
-        }
-        _ => {}
-    }
-    match api
-        .config_store
-        .get_workspace_runtime_binding(&api.config.workspace_id, &worker.runtime_id)
-    {
-        Err(_) => NotificationFailureCode::SourceLookupFailed,
-        Ok(None) => NotificationFailureCode::TargetUnavailable,
-        Ok(Some(binding)) if binding.revoked_at.is_some() => {
-            NotificationFailureCode::BindingRevoked
-        }
-        _ => NotificationFailureCode::AssignmentChanged,
-    }
-}
-
 pub(super) fn recover_ticket_notifications(api: &WorkspaceApi) {
     let Some(_permit) = api.notification_delivery_lifecycle.begin() else {
         return;
@@ -336,36 +293,6 @@ pub(super) fn recover_ticket_notifications(api: &WorkspaceApi) {
     recover_job_notifications(api);
     worker_lifecycle_notifications::recover(api);
     dispatch_ticket_worker_notifications(api);
-    // Resolve each current assignment independently. A missing body is not an implicit restore.
-    let inputs = match api
-        .store
-        .list_pending_ticket_assignment_deliveries(api.workspace_id(), 100)
-    {
-        Ok(inputs) => inputs,
-        Err(error) => {
-            tracing::warn!(%error, "assignment notification scan failed");
-            return;
-        }
-    };
-    let mut recipients = std::collections::BTreeSet::new();
-    for input in inputs {
-        match assigned_subject_body(api, &input.ticket_id, &input.assignment_id) {
-            Ok(Some(worker)) => {
-                recipients.insert((worker.runtime_id, worker.worker_id));
-            }
-            _ => record_notification_failure(
-                api,
-                &assignment_delivery_key(&input),
-                NotificationFailureCode::TargetUnavailable,
-            ),
-        }
-    }
-    for (runtime_id, worker_id) in recipients {
-        dispatch_orchestrator_assignment_attention(
-            api,
-            &RuntimeWorkerRef::new(runtime_id, worker_id),
-        );
-    }
 }
 
 #[cfg(test)]

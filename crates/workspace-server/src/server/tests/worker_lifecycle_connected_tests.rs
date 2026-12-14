@@ -171,30 +171,29 @@ async fn automatic_activity_delivery(parent_busy: bool, case: ActivityCase) {
     )
     .await;
     *policy.lock().unwrap() = Some(launch);
-    let Json(created) =
-        create_workspace_worker_as_owner(
-            State(api.clone()),
-            HeaderMap::new(),
-            Json(CreateWorkspaceWorkerRequest {
-                runtime_id: CONNECTED_RUNTIME.into(),
-                display_name: "Activity parent".into(),
-                singleton_key: None,
-                profile: Some("project:messaging-origin".into()),
-                initial_submit: vec![protocol::Segment::Text {
-                    content: "ACTIVITY_PARENT".into(),
-                }],
-                workdir_attachments: vec![],
-                feature_connections:
-                    crate::server::subjektiv_worker_initialization::subject_connection(subject.into())
-                        .unwrap(),
-                control_operation_id: Some(Uuid::now_v7().to_string()),
-                authorization: server_api::launch_policy::WorkerCreationAuthorization::Assignment {
-                    assignment: None,
-                },
-            }),
-        )
-        .await
-        .unwrap();
+    let Json(created) = create_workspace_worker_as_owner(
+        State(api.clone()),
+        HeaderMap::new(),
+        Json(CreateWorkspaceWorkerRequest {
+            runtime_id: CONNECTED_RUNTIME.into(),
+            display_name: "Activity parent".into(),
+            singleton_key: None,
+            profile: Some("project:messaging-origin".into()),
+            initial_submit: vec![protocol::Segment::Text {
+                content: "ACTIVITY_PARENT".into(),
+            }],
+            workdir_attachments: vec![],
+            feature_connections:
+                crate::server::subjektiv_worker_initialization::subject_connection(subject.into())
+                    .unwrap(),
+            control_operation_id: Some(Uuid::now_v7().to_string()),
+            authorization: server_api::launch_policy::WorkerCreationAuthorization::Assignment {
+                assignment: None,
+            },
+        }),
+    )
+    .await
+    .unwrap();
     let parent = RuntimeWorkerRef::new(&created.runtime_id, &created.worker_id);
     let child = spawn_rx.recv().await.expect("public spawn result");
     if !parent_busy {
@@ -282,7 +281,7 @@ async fn automatic_activity_delivery(parent_busy: bool, case: ActivityCase) {
     if case == ActivityCase::AutomaticHook {
         // Run the actual production subscription/timer owner. No explicit scan,
         // child reporting Tool, or user input is allowed before parent observation.
-        let hook = run_orchestrator_turn_end_hook(api.clone());
+        let hook = run_notification_recovery_hook(api.clone());
         tokio::pin!(hook);
         tokio::select! {
             _ = &mut hook => panic!("recovery owner unexpectedly ended"),

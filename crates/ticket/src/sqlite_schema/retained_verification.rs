@@ -1,6 +1,4 @@
-//! Ticket owns Subject assignment table constraints and guards. Verification never
-//! maps a legacy agent to a Subject, starts work, or rewrites historical receipts.
-//! The host separately owns authenticated live Subject bindings, delivery and startup fences.
+//! Validate only historical preimages before destructive migration.
 use rusqlite::{Connection, OptionalExtension, params};
 
 const PRINCIPAL_TABLES: [&str; 3] = [
@@ -17,29 +15,29 @@ enum SchemaError {
 }
 type Result<T> = std::result::Result<T, SchemaError>;
 
-pub(crate) fn verify(conn: &Connection) -> crate::Result<()> {
+pub(super) fn verify(conn: &Connection) -> crate::Result<()> {
     verify_inner(conn).map_err(super::sqlite_err)
 }
 
 fn verify_inner(conn: &Connection) -> Result<()> {
-    require_schema_writes_closed(conn)?;
     let canonical = known_table_shape(conn)?;
     let mut statement =
         canonical.prepare("SELECT name FROM sqlite_schema WHERE type='trigger' ORDER BY name")?;
     for name in statement.query_map([], |row| row.get::<_, String>(0))? {
         require_same_sql(conn, &canonical, "trigger", &name?)?;
     }
-    Ok(())
-}
-
-fn require_schema_writes_closed(conn: &Connection) -> Result<()> {
-    for setting in ["writable_schema", "ignore_check_constraints"] {
-        if conn.pragma_query_value(None, setting, |row| row.get::<_, bool>(0))? {
-            return Err(SchemaError::Contract(format!(
-                "Subject assignment schema requires {setting} OFF"
-            )));
-        }
+    for table in [
+        "typed_ticket_assignment_tracking_history",
+        "typed_ticket_assignment_tracking_operations",
+    ] {
+        require_same_sql(conn, &canonical, "table", table)?;
     }
+    require_same_sql(
+        conn,
+        &canonical,
+        "index",
+        "ticket_current_singleton_role_idx",
+    )?;
     Ok(())
 }
 
@@ -117,10 +115,10 @@ fn normalize_sql(sql: &str) -> Vec<String> {
     tokens
 }
 
-/// Verify the complete current assignment DDL with either supported Host FK variant.
+/// Verify the frozen assignment DDL with either supported Host FK variant.
 fn canonical_tables(workspace_parent: bool) -> Result<Connection> {
     let canonical = Connection::open_in_memory()?;
-    let current = super::TICKET_ASSIGNMENT_SCHEMA_SQL;
+    let current = crate::TICKET_ASSIGNMENT_SCHEMA_SQL;
     let sql = if workspace_parent {
         current.to_owned()
     } else {

@@ -85,7 +85,6 @@ function reads(ticket: TicketDetail, path: string): Response {
         state: candidate.state,
         updated_at: ticket.updated_at,
         tags: [],
-        assignment_tracking: [],
         current_closure: null,
       } satisfies TicketBrowseQueryItem],
       page: {
