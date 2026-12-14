@@ -52,7 +52,7 @@ afterEach(() => {
   vi.clearAllMocks();
 });
 
-test("Home shows actual reviews, active assignments/blockers, and recent records, not navigation tiles", async () => {
+test("Home shows actual reviews, active Tickets and blockers, and recent records, not navigation tiles", async () => {
   mount();
   expect(await screen.findByText("Changes requested")).toBeTruthy();
   expect(await screen.findByText("Blocked by T-99")).toBeTruthy();
@@ -152,10 +152,10 @@ test("recent Ticket failure is not presented as an empty feed", async () => {
   expect(screen.queryByText("No closed tickets yet.")).toBeNull();
 });
 
-test("a failed Ticket detail preserves the summary without inventing no-assignee or unblocked state", async () => {
+test("a failed Ticket detail preserves the summary without inventing an unblocked state", async () => {
   const feed = await data("home-owner", fixtureFetch("/tickets/T-101"))
     .dashboard.active;
-  expect(feed.rows[0].detail).toBe("Assignment and blockers unavailable");
+  expect(feed.rows[0].detail).toBe("Blockers unavailable");
   expect("workerKey" in feed.rows[0]).toBe(false);
   expect(feed.rows[0].attention).toBeUndefined();
   expect(feed.errors[0]).toContain("T-101");

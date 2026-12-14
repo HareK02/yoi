@@ -10,7 +10,7 @@ async fn related_workers_preserve_multiple_records_after_registry_removal_withou
     let first = seed_cleanup_worker(&api, 71, "normal");
     let second = seed_cleanup_worker(&api, 72, "normal");
     let ticket = "related-workers-service";
-    seed_cleanup_worker_assignment(&api, &first, ticket);
+    seed_related_worker(&api, &first, ticket);
     let conn = rusqlite::Connection::open(&api.config.database_path).unwrap();
     conn.execute("INSERT INTO workspace_resource_keys(workspace_id,resource_kind,resource_id,sequence,resource_key,allocated_at) VALUES(?1,'ticket',?2,100071,'T-100071','fixture')", rusqlite::params![TEST_WORKSPACE_ID,ticket]).unwrap();
     let before = browser_ticket_detail(&api, ticket).unwrap().0;
@@ -62,8 +62,6 @@ async fn related_workers_preserve_multiple_records_after_registry_removal_withou
     let after = browser_ticket_detail(&api, ticket).unwrap().0;
     assert_eq!(before.body, after.body);
     assert_eq!(before.state, after.state);
-    assert_eq!(before.assignments, after.assignments);
-    assert_eq!(before.assignment_tracking, after.assignment_tracking);
     assert_eq!(after.related_workers.items, saved.items);
     assert_eq!(
         ticket_related_workers::add(&api, &context, TEST_WORKSPACE_ID, ticket, request).unwrap(),
@@ -84,7 +82,7 @@ async fn related_worker_service_rejects_unrecorded_workspace_identity_without_ef
     let api = test_api(dir.path()).await;
     let worker = seed_cleanup_worker(&api, 73, "normal");
     let ticket = "related-workers-denial";
-    seed_cleanup_worker_assignment(&api, &worker, ticket);
+    seed_related_worker(&api, &worker, ticket);
     let context = server_request_context(
         Some(test_owner_actor()),
         None,

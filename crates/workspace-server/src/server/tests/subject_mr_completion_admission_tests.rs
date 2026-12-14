@@ -1,12 +1,12 @@
-//! Completion admission component: real owner policy adoption, singleton/assignment
+//! Completion admission component: real owner policy adoption, singleton
 //! stores and MR transaction callback. No MR is created: the positive control
 //! reaches domain NotFound, while authority changes must refuse before domain load.
 //! Full signed HTTP/approved integration is owned by the connected MR scenario.
 use super::*;
 
 #[tokio::test]
-async fn completion_admission_rechecks_canonical_policy_assignment_body_and_signed_binding() {
-    for change in ["unchanged", "policy", "assignment", "body", "binding"] {
+async fn completion_admission_rechecks_canonical_policy_body_and_signed_binding() {
+    for change in ["unchanged", "policy", "body", "binding"] {
         let f = Fixture::new().await;
         f.adopt_policy(r#"{ namespaces = [{ namespace = "merge_request"; keys = ["merge_request.complete"]; }]; }"#, "{}").await;
         let ticket = browser_ticket_backend(&f.api)
@@ -14,12 +14,7 @@ async fn completion_admission_rechecks_canonical_policy_assignment_body_and_sign
             .create(NewTicket::new("MR completion admission"))
             .unwrap()
             .id;
-        let path = format!("/api/w/{TEST_WORKSPACE_ID}/tickets/{ticket}/assignments/orchestrator");
-        let (status, assigned) = response(&f.api, human_request(&f.owner, "PUT", &path,
-            Some(json!({"operation_id":"completion-admission-assign","expected_assignment_id":null,"principal":{"kind":"subject","subject_id":f.subject}})))).await;
-        assert_eq!(status, StatusCode::OK, "{assigned}");
-        let admission =
-            subject_authorization::merge_completion_subject(&f.api, &f.source, &ticket).unwrap();
+        let admission = subject_authorization::merge_completion_subject(&f.api, &f.source).unwrap();
         let binding = f.api.config_store.with_conn(|connection| {
             Ok(connection.query_row("SELECT binding_id FROM workspace_runtime_bindings WHERE workspace_id=?1 AND runtime_id=?2 AND revoked_at IS NULL", rusqlite::params![TEST_WORKSPACE_ID, f.source.runtime_id], |row| row.get::<_, String>(0))?)
         }).unwrap();
@@ -30,15 +25,6 @@ async fn completion_admission_rechecks_canonical_policy_assignment_body_and_sign
         };
         match change {
             "policy" => f.adopt_policy("{}", "{}").await,
-            "assignment" => {
-                let next = open_subjektiv_store(&f.api)
-                    .unwrap()
-                    .create_subject(crate::subjektiv::SubjectRole::new("Next assignee").unwrap())
-                    .unwrap();
-                let (status, body) = response(&f.api, human_request(&f.owner, "PUT", &path,
-                    Some(json!({"operation_id":"completion-admission-reassign","expected_assignment_id":assigned["assignment"]["assignment_id"],"principal":{"kind":"subject","subject_id":next.id}})))).await;
-                assert_eq!(status, StatusCode::OK, "{body}");
-            }
             "body" => f.release_source_lease(),
             "binding" => {
                 assert!(

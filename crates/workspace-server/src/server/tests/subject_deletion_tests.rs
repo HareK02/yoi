@@ -943,7 +943,6 @@ async fn job_removal_subject_deletion(phases: &[&str]) {
                 WorkerLifecycleRequest {
                     stop_intent: None,
                     reason: Some("Prior independent removal".into()),
-                    ticket_assignment: None,
                 },
             )
             .unwrap();
@@ -1504,7 +1503,6 @@ async fn body_archive_subject_deletion(completed_metadata_purge: bool, partial_r
             WorkerLifecycleRequest {
                 stop_intent: None,
                 reason: Some("Earlier removal".into()),
-                ticket_assignment: None,
             },
         )
         .unwrap();

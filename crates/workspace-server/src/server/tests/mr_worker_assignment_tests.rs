@@ -81,7 +81,7 @@ async fn mr_worker_http_assignment_requires_permission_and_preserves_cas_history
                 repository_id: repository_id.clone(),
                 runtime_id: f.source.runtime_id.clone(),
                 worker_id: f.source.worker_id.clone(),
-                assignment_id: "initial-ticket-assignment".into(),
+                assignment_id: "initial-owner".into(),
             },
             now: Utc::now(),
         })
@@ -161,14 +161,6 @@ async fn mr_worker_http_assignment_requires_permission_and_preserves_cas_history
         .unwrap();
     assert_eq!(observed.state, mr.state);
     assert_eq!(observed.thread.len(), mr.thread.len() + 2);
-    // No Ticket assignment was needed for changes to an existing MR.
-    assert!(
-        f.api
-            .store
-            .get_current_ticket_worker_assignment(TEST_WORKSPACE_ID, &ticket)
-            .unwrap()
-            .is_none()
-    );
     let comments_path = format!(
         "/api/w/{TEST_WORKSPACE_ID}/merge-requests/{}/comments",
         mr.merge_request_id

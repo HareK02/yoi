@@ -4,7 +4,7 @@
 //! install Ticket behavior without reimplementing domain/backend logic or
 //! granting generic filesystem write authority. Publication/read access is not mutation
 //! authorization: the scoped Workspace backend authenticates and fences each operation.
-//! Case judgment, classification, and self-reported handling are independent; none attests
+//! Case judgment, classification, and conversation are independent; none attests
 //! MR approval or Worker execution. After stale or unknown outcomes, reread authority;
 //! exact retries retain the full original input and key rather than silently rekeying.
 
@@ -393,9 +393,6 @@ struct TicketCreateParams {
     /// Markdown body for item.md. If omitted, a small default body is used.
     #[serde(default)]
     body: Option<String>,
-    /// Optional assignee frontmatter value.
-    #[serde(default)]
-    assignee: Option<String>,
     /// Optional readiness frontmatter value.
     #[serde(default)]
     readiness: Option<String>,
@@ -919,7 +916,6 @@ fn create_ticket(
         input.body = MarkdownText::new(body);
     }
     input.author = None;
-    input.assignee = params.assignee;
     input.readiness = params.readiness;
     input.risk_flags = params.risk_flags;
     input.workflow_state = params.state.map(TicketStateParam::into_state);
@@ -1891,7 +1887,6 @@ fn ticket_status_json(ticket: &Ticket) -> Value {
         })),
         "targets": ticket.meta.targets,
         "tags": ticket.tags,
-        "assignee": ticket.meta.assignee,
         "readiness": ticket.meta.readiness,
         "updated_at": ticket.meta.updated_at,
         "latest_event_ref": ticket.events.last().map(|event| &event.event_ref),
@@ -1953,11 +1948,6 @@ fn ticket_event_json(event: &crate::TicketEvent, body_max_bytes: usize) -> Value
         "mentions": crate::ticket_comment_mentions(event),
         "reply_to": crate::ticket_comment_reply_to(event),
         "body_digest": Sha256::digest(event.body.as_str().as_bytes()).iter().map(|byte| format!("{byte:02x}")).collect::<String>(),
-        "sent_input": event.sent_input.as_ref().map(|input| json!({
-            "assignment_id": input.assignment_id,
-            "body": truncate_text(&input.body, body_max_bytes),
-            "body_truncated": input.body.len() > body_max_bytes,
-        })),
         "editable": event.kind == TicketEventKind::Comment
             && (event.is_initial || event.author.as_deref() == Some(default_author().as_str())),
         "event_ref": event.event_ref,
@@ -2003,7 +1993,6 @@ fn ticket_json(
             "created_at": ticket.meta.created_at,
             "created_by": ticket.meta.created_by,
             "updated_at": ticket.meta.updated_at,
-            "assignee": ticket.meta.assignee,
             "readiness": ticket.meta.readiness,
             "risk_flags": ticket.meta.risk_flags,
             "queued_by": ticket.meta.queued_by,
@@ -3588,6 +3577,7 @@ mod tests {
             .clone();
         assert!(create_properties.contains_key("targets"));
         assert!(!create_properties.contains_key("repository_key"));
+        assert!(!create_properties.contains_key("assignee"));
         assert!(!create_properties.contains_key("ref_selector"));
         assert!(create_schema.contains("read_only"));
         assert!(create_schema.contains("read_write"));

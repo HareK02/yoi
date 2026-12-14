@@ -317,25 +317,6 @@ CREATE TABLE server_secret_objects (
                 REFERENCES repository_ssh_credential_keys(workspace_id, credential_id, operation_id)
                 ON DELETE CASCADE
         );
--- Ticket-owned assignment schema is composed by store.rs.
-CREATE TABLE ticket_assignment_ticket_tombstones (
-    workspace_id TEXT NOT NULL,
-    ticket_id TEXT NOT NULL,
-    deleted_at TEXT NOT NULL,
-    PRIMARY KEY (workspace_id, ticket_id),
-    FOREIGN KEY (workspace_id) REFERENCES workspaces(workspace_id) ON DELETE CASCADE
-);
-CREATE TABLE ticket_assignment_worker_tombstones (
-    workspace_id TEXT NOT NULL,
-    runtime_id TEXT NOT NULL,
-    worker_id TEXT NOT NULL,
-    deleted_at TEXT NOT NULL,
-    PRIMARY KEY (workspace_id, runtime_id, worker_id),
-    FOREIGN KEY (workspace_id) REFERENCES workspaces(workspace_id) ON DELETE CASCADE
-);
-
-
-
 CREATE TABLE workspace_runtime_bindings (
     workspace_id TEXT NOT NULL,
     runtime_id TEXT NOT NULL,
@@ -1203,24 +1184,6 @@ WHEN EXISTS (
 )
 BEGIN SELECT RAISE(ABORT, 'runtime_removal_in_progress'); END;
 
-CREATE TRIGGER worker_assignment_insert_blocked_by_runtime_removal
-BEFORE INSERT ON ticket_current_worker_assignments FOR EACH ROW
-WHEN EXISTS (
-    SELECT 1 FROM runtime_removal_operations operation
-    WHERE operation.runtime_id = NEW.runtime_id
-      AND operation.state IN ('pending', 'cleanup_pending')
-)
-BEGIN SELECT RAISE(ABORT, 'runtime_removal_in_progress'); END;
-
-CREATE TRIGGER worker_assignment_update_blocked_by_runtime_removal
-BEFORE UPDATE ON ticket_current_worker_assignments FOR EACH ROW
-WHEN EXISTS (
-    SELECT 1 FROM runtime_removal_operations operation
-    WHERE operation.runtime_id = NEW.runtime_id
-      AND operation.state IN ('pending', 'cleanup_pending')
-)
-BEGIN SELECT RAISE(ABORT, 'runtime_removal_in_progress'); END;
-
 CREATE TRIGGER workdir_attachment_insert_blocked_by_runtime_removal
 BEFORE INSERT ON worker_workdir_links FOR EACH ROW
 WHEN EXISTS (
@@ -1340,149 +1303,6 @@ CREATE TRIGGER seed_worker_retention_policy_after_workspace_insert AFTER INSERT 
         INSERT INTO workspace_worker_retention_policies(workspace_id,policy_id,policy_digest,updated_at)
           VALUES(NEW.workspace_id,'workspace-default-conservative','sha256:30d45d5d58a10dadf95c3bf831e589ea10c81dc76da9575bfd9fb13942b3d198',NEW.created_at);
       END;
-CREATE TRIGGER ticket_assignment_operations_validate_insert
-        BEFORE INSERT ON ticket_assignment_operations
-        WHEN NOT EXISTS (
-            SELECT 1 FROM typed_tickets AS ticket
-            WHERE ticket.workspace_id = NEW.workspace_id AND ticket.ticket_id = NEW.ticket_id
-        )
-        BEGIN
-            SELECT RAISE(ABORT, 'Ticket assignment operation must reference a Ticket in the same Workspace');
-        END;
-CREATE TRIGGER ticket_assignment_ticket_parent_tombstone
-        BEFORE DELETE ON typed_tickets
-        WHEN EXISTS (
-            SELECT 1 FROM ticket_worker_assignments AS assignment
-            WHERE assignment.workspace_id = OLD.workspace_id
-              AND assignment.ticket_id = OLD.ticket_id
-        )
-        BEGIN
-            INSERT OR IGNORE INTO ticket_assignment_ticket_tombstones (
-                workspace_id, ticket_id, deleted_at
-            ) VALUES (OLD.workspace_id, OLD.ticket_id, CURRENT_TIMESTAMP);
-        END;
-CREATE TRIGGER ticket_assignment_user_principal_insert
-        BEFORE INSERT ON ticket_current_worker_assignments
-        WHEN NEW.principal_kind = 'user'
-        BEGIN
-            SELECT CASE WHEN NOT EXISTS (
-                SELECT 1 FROM accounts
-                WHERE account_id = NEW.principal_id AND kind = 'user'
-            ) THEN RAISE(ABORT, 'Ticket assignment user principal is not a valid Account user') END;
-        END;
-CREATE TRIGGER ticket_assignment_user_principal_update
-        BEFORE UPDATE ON ticket_current_worker_assignments
-        WHEN NEW.principal_kind = 'user'
-        BEGIN
-            SELECT CASE WHEN NOT EXISTS (
-                SELECT 1 FROM accounts
-                WHERE account_id = NEW.principal_id AND kind = 'user'
-            ) THEN RAISE(ABORT, 'Ticket assignment user principal is not a valid Account user') END;
-        END;
-CREATE TRIGGER ticket_assignment_worker_parent_tombstone_delete
-        BEFORE DELETE ON worker_registry
-        WHEN EXISTS (
-            SELECT 1 FROM ticket_worker_assignments AS assignment
-            WHERE assignment.workspace_id = OLD.workspace_id
-              AND assignment.principal_kind = 'worker'
-              AND assignment.runtime_id = OLD.runtime_id
-              AND assignment.worker_id = OLD.worker_id
-        )
-        BEGIN
-            INSERT OR IGNORE INTO ticket_assignment_worker_tombstones (
-                workspace_id, runtime_id, worker_id, deleted_at
-            ) VALUES (OLD.workspace_id, OLD.runtime_id, OLD.worker_id, CURRENT_TIMESTAMP);
-        END;
-CREATE TRIGGER ticket_assignment_worker_parent_tombstone_move
-        BEFORE UPDATE OF runtime_id ON worker_registry
-        WHEN OLD.runtime_id != NEW.runtime_id
-         AND EXISTS (
-            SELECT 1 FROM ticket_worker_assignments AS assignment
-            WHERE assignment.workspace_id = OLD.workspace_id
-              AND assignment.principal_kind = 'worker'
-              AND assignment.runtime_id = OLD.runtime_id
-              AND assignment.worker_id = OLD.worker_id
-        )
-        BEGIN
-            INSERT OR IGNORE INTO ticket_assignment_worker_tombstones (
-                workspace_id, runtime_id, worker_id, deleted_at
-            ) VALUES (OLD.workspace_id, OLD.runtime_id, OLD.worker_id, CURRENT_TIMESTAMP);
-        END;
-CREATE TRIGGER ticket_assignment_workspace_agent_insert
-        BEFORE INSERT ON ticket_current_worker_assignments
-        WHEN NEW.principal_kind = 'workspace_agent'
-        BEGIN
-            SELECT CASE WHEN NEW.principal_id != 'workspace-orchestrator'
-                THEN RAISE(ABORT, 'Ticket assignment Workspace agent is not registered') END;
-        END;
-CREATE TRIGGER ticket_assignment_workspace_agent_update
-        BEFORE UPDATE ON ticket_current_worker_assignments
-        WHEN NEW.principal_kind = 'workspace_agent'
-        BEGIN
-            SELECT CASE WHEN NEW.principal_id != 'workspace-orchestrator'
-                THEN RAISE(ABORT, 'Ticket assignment Workspace agent is not registered') END;
-        END;
-CREATE TRIGGER ticket_worker_assignment_events_validate_insert
-        BEFORE INSERT ON ticket_worker_assignment_events
-        WHEN (NEW.assignment_id IS NOT NULL AND NOT EXISTS (
-                SELECT 1 FROM ticket_worker_assignments AS assignment
-                WHERE assignment.workspace_id = NEW.workspace_id
-                  AND assignment.ticket_id = NEW.ticket_id
-                  AND assignment.role = NEW.role
-                  AND assignment.assignment_id = NEW.assignment_id
-            ))
-            OR (NEW.previous_assignment_id IS NOT NULL AND NOT EXISTS (
-                SELECT 1 FROM ticket_worker_assignments AS assignment
-                WHERE assignment.workspace_id = NEW.workspace_id
-                  AND assignment.ticket_id = NEW.ticket_id
-                  AND assignment.role = NEW.role
-                  AND assignment.assignment_id = NEW.previous_assignment_id
-            ))
-        BEGIN
-            SELECT RAISE(ABORT, 'Ticket assignment event must reference the same Ticket role');
-        END;
-CREATE TRIGGER ticket_worker_assignments_validate_insert
-        BEFORE INSERT ON ticket_worker_assignments
-        WHEN NOT EXISTS (
-                SELECT 1 FROM typed_tickets AS ticket
-                WHERE ticket.workspace_id = NEW.workspace_id AND ticket.ticket_id = NEW.ticket_id
-            )
-            OR (NEW.principal_kind = 'worker' AND NOT EXISTS (
-                SELECT 1 FROM worker_registry AS worker
-                WHERE worker.workspace_id = NEW.workspace_id
-                  AND worker.runtime_id = NEW.runtime_id
-                  AND worker.worker_id = NEW.worker_id
-            ))
-            OR (NEW.principal_kind = 'user' AND NOT EXISTS (
-                SELECT 1 FROM accounts
-                WHERE account_id = NEW.principal_id AND kind = 'user'
-            ))
-            OR (NEW.principal_kind = 'workspace_agent' AND NEW.principal_id != 'workspace-orchestrator')
-        BEGIN
-            SELECT RAISE(ABORT, 'Ticket assignment principal is not valid in this Workspace');
-        END;
-CREATE TRIGGER ticket_worker_assignments_validate_update
-        BEFORE UPDATE OF workspace_id, ticket_id, principal_kind, principal_id, runtime_id, worker_id
-        ON ticket_worker_assignments
-        WHEN NOT EXISTS (
-                SELECT 1 FROM typed_tickets AS ticket
-                WHERE ticket.workspace_id = NEW.workspace_id AND ticket.ticket_id = NEW.ticket_id
-            )
-            OR (NEW.principal_kind = 'worker' AND NOT EXISTS (
-                SELECT 1 FROM worker_registry AS worker
-                WHERE worker.workspace_id = NEW.workspace_id
-                  AND worker.runtime_id = NEW.runtime_id
-                  AND worker.worker_id = NEW.worker_id
-            ))
-            OR (NEW.principal_kind = 'user' AND NOT EXISTS (
-                SELECT 1 FROM accounts
-                WHERE account_id = NEW.principal_id AND kind = 'user'
-            ))
-            OR (NEW.principal_kind = 'workspace_agent' AND NEW.principal_id != 'workspace-orchestrator')
-        BEGIN
-            SELECT RAISE(ABORT, 'Ticket assignment principal is not valid in this Workspace');
-        END;
-
 CREATE TABLE workspace_config_grants (
     workspace_id TEXT NOT NULL,
     grant_id TEXT NOT NULL,
@@ -1569,16 +1389,6 @@ CREATE TABLE repository_secret_legacy_receipts (
         REFERENCES repository_secret_operations(workspace_id, operation_id) ON DELETE CASCADE
 );
 
--- T715: responsibility is retained; closing irreversibly releases an assignment identity.
-CREATE TABLE IF NOT EXISTS ticket_assignment_work_releases (
-    workspace_id TEXT NOT NULL,
-    assignment_id TEXT NOT NULL,
-    released_at TEXT NOT NULL,
-    PRIMARY KEY (workspace_id, assignment_id),
-    FOREIGN KEY (workspace_id, assignment_id)
-        REFERENCES ticket_worker_assignments(workspace_id, assignment_id) ON DELETE CASCADE
-);
-
 CREATE TRIGGER backend_job_identity_immutable BEFORE UPDATE OF
     workspace_id, job_id, purpose, input_digest, input_ref, resource_key, intent_fingerprint ON backend_jobs
 BEGIN SELECT RAISE(ABORT, 'immutable Backend Job identity'); END;
@@ -1591,92 +1401,6 @@ WHEN (
 ) IS NOT TRUE
 BEGIN SELECT RAISE(ABORT, 'immutable Backend Job input retirement'); END;
 
--- Ticket case assignment work constraints (schema 91).
-DROP VIEW IF EXISTS ticket_active_worker_assignments;
-CREATE VIEW ticket_active_worker_assignments AS
-    SELECT current.* FROM ticket_current_worker_assignments AS current
-    JOIN typed_tickets AS ticket
-      ON ticket.workspace_id = current.workspace_id AND ticket.ticket_id = current.ticket_id
-    WHERE ticket.workflow_state = 'open'
-      AND NOT EXISTS (SELECT 1 FROM ticket_assignment_work_releases AS released
-        WHERE released.workspace_id = current.workspace_id
-          AND released.assignment_id = current.assignment_id);
-DROP TRIGGER IF EXISTS ticket_terminal_releases_work;
-CREATE TRIGGER ticket_terminal_releases_work
-AFTER UPDATE OF workflow_state ON typed_tickets
-WHEN NEW.workflow_state = 'closed'
-BEGIN
-    INSERT OR IGNORE INTO ticket_assignment_work_releases
-        SELECT workspace_id, assignment_id, COALESCE(NEW.updated_at, updated_at)
-        FROM ticket_current_worker_assignments
-        WHERE workspace_id = NEW.workspace_id AND ticket_id = NEW.ticket_id;
-END;
-DROP TRIGGER IF EXISTS ticket_terminal_assignment_releases_work_insert;
-CREATE TRIGGER ticket_terminal_assignment_releases_work_insert
-AFTER INSERT ON ticket_current_worker_assignments
-WHEN EXISTS (SELECT 1 FROM typed_tickets WHERE workspace_id = NEW.workspace_id
-    AND ticket_id = NEW.ticket_id AND workflow_state = 'closed')
-BEGIN
-    INSERT OR IGNORE INTO ticket_assignment_work_releases
-        VALUES (NEW.workspace_id, NEW.assignment_id, NEW.updated_at);
-END;
-DROP TRIGGER IF EXISTS ticket_terminal_assignment_releases_work_update;
-CREATE TRIGGER ticket_terminal_assignment_releases_work_update
-AFTER UPDATE ON ticket_current_worker_assignments
-WHEN EXISTS (SELECT 1 FROM typed_tickets WHERE workspace_id = NEW.workspace_id
-    AND ticket_id = NEW.ticket_id AND workflow_state = 'closed')
-BEGIN
-    INSERT OR IGNORE INTO ticket_assignment_work_releases
-        VALUES (NEW.workspace_id, NEW.assignment_id, NEW.updated_at);
-END;
-DROP TRIGGER IF EXISTS ticket_active_worker_role_insert;
-CREATE TRIGGER ticket_active_worker_role_insert
-BEFORE INSERT ON ticket_current_worker_assignments
-WHEN NEW.principal_kind = 'worker'
- AND EXISTS (SELECT 1 FROM typed_tickets WHERE workspace_id = NEW.workspace_id
-    AND ticket_id = NEW.ticket_id AND workflow_state = 'open')
- AND NOT EXISTS (SELECT 1 FROM ticket_assignment_work_releases
-    WHERE workspace_id = NEW.workspace_id AND assignment_id = NEW.assignment_id)
- AND EXISTS (SELECT 1 FROM ticket_active_worker_assignments
-    WHERE workspace_id = NEW.workspace_id AND role = NEW.role
-      AND runtime_id = NEW.runtime_id AND worker_id = NEW.worker_id
-      AND assignment_id != NEW.assignment_id)
-BEGIN SELECT RAISE(ABORT, 'Worker already has unfinished Ticket work in this role'); END;
-DROP TRIGGER IF EXISTS ticket_active_worker_role_update;
-CREATE TRIGGER ticket_active_worker_role_update
-BEFORE UPDATE ON ticket_current_worker_assignments
-WHEN NEW.principal_kind = 'worker'
- AND EXISTS (SELECT 1 FROM typed_tickets WHERE workspace_id = NEW.workspace_id
-    AND ticket_id = NEW.ticket_id AND workflow_state = 'open')
- AND NOT EXISTS (SELECT 1 FROM ticket_assignment_work_releases
-    WHERE workspace_id = NEW.workspace_id AND assignment_id = NEW.assignment_id)
- AND EXISTS (SELECT 1 FROM ticket_active_worker_assignments
-    WHERE workspace_id = NEW.workspace_id AND role = NEW.role
-      AND runtime_id = NEW.runtime_id AND worker_id = NEW.worker_id
-      AND assignment_id != OLD.assignment_id)
-BEGIN SELECT RAISE(ABORT, 'Worker already has unfinished Ticket work in this role'); END;
--- Keep archived responsibilities valid after Worker removal, but never allow
--- newly installed identities to refer to a removed / removal-reserved Worker.
-DROP TRIGGER IF EXISTS ticket_active_worker_principal_insert;
-CREATE TRIGGER ticket_active_worker_principal_insert
-BEFORE INSERT ON ticket_current_worker_assignments
-WHEN NEW.principal_kind = 'worker' AND (
- NOT EXISTS (SELECT 1 FROM worker_registry WHERE workspace_id = NEW.workspace_id
-    AND runtime_id = NEW.runtime_id AND worker_id = NEW.worker_id)
- OR EXISTS (SELECT 1 FROM worker_removal_operations WHERE workspace_id = NEW.workspace_id
-    AND runtime_id = NEW.runtime_id AND worker_id = NEW.worker_id
-    AND state IN ('executing', 'failed', 'succeeded')))
-BEGIN SELECT RAISE(ABORT, 'Worker is missing or removal is reserved'); END;
-DROP TRIGGER IF EXISTS ticket_active_worker_principal_update;
-CREATE TRIGGER ticket_active_worker_principal_update
-BEFORE UPDATE ON ticket_current_worker_assignments
-WHEN NEW.principal_kind = 'worker' AND (
- NOT EXISTS (SELECT 1 FROM worker_registry WHERE workspace_id = NEW.workspace_id
-    AND runtime_id = NEW.runtime_id AND worker_id = NEW.worker_id)
- OR EXISTS (SELECT 1 FROM worker_removal_operations WHERE workspace_id = NEW.workspace_id
-    AND runtime_id = NEW.runtime_id AND worker_id = NEW.worker_id
-    AND state IN ('executing', 'failed', 'succeeded')))
-BEGIN SELECT RAISE(ABORT, 'Worker is missing or removal is reserved'); END;
 DROP TRIGGER IF EXISTS ticket_unfinished_work_blocks_worker_delete;
 CREATE TRIGGER ticket_unfinished_work_blocks_worker_delete
 BEFORE DELETE ON worker_registry

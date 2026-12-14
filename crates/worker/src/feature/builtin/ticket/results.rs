@@ -1,7 +1,7 @@
 //! Native result navigation is separate from bounded Ticket data.
 //!
 //! Only explicit domain reference fields and the route-bound subject produce Entries. IDs in
-//! bodies, tracking prose, events, closure evidence, cursors, selectors and Worker/assignment
+//! bodies, events, closure evidence, cursors, selectors and Worker
 //! identities remain data; they are not independently published Ticket/MR Objects.
 //! `data` retains the evolving bounded domain representation as Json, while `entry` and `links`
 //! are declared Records/Entries. Consumers select typed fields, never parse data or signatures to
@@ -212,28 +212,6 @@ impl References {
                     add(&mut refs.mrs, mr, "merge_request_id");
                 }
             }
-            "assignment_tracking_query" => {
-                // The domain's current/retained tracking lookup is a list, not an Object per row.
-                if let Some(rows) = data.as_array() {
-                    for row in rows {
-                        add(&mut refs.tickets, row, "ticket_id");
-                    }
-                }
-            }
-            "assignment_tracking_update" => {
-                add(&mut refs.tickets, data, "ticket_id");
-            }
-            "assignments_query" => {
-                for row in array(data, "items") {
-                    add(&mut refs.tickets, row, "ticket_id");
-                }
-            }
-            "orchestrator_assign" | "orchestrator_clear" => {
-                add(&mut refs.tickets, data, "ticket_id");
-                if let Some(row) = data.get("assignment") {
-                    add(&mut refs.tickets, row, "ticket_id");
-                }
-            }
             "notification_diagnostics" => {
                 for row in array(data, "items") {
                     add(&mut refs.tickets, row, "ticket");
@@ -249,7 +227,7 @@ impl References {
                     }
                 }
             }
-            _ => {} // Tag/answer/tracking-history/delivery identifiers and prose are domain data.
+            _ => {} // Tag/delivery identifiers and prose are domain data.
         }
         refs
     }

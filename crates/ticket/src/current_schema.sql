@@ -90,7 +90,6 @@ CREATE TABLE typed_tickets (
     priority TEXT NOT NULL,
     created_at TEXT,
     updated_at TEXT,
-    assignee TEXT,
     readiness TEXT,
     workflow_state TEXT NOT NULL,
     workflow_state_explicit INTEGER NOT NULL,

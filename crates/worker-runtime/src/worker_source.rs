@@ -46,16 +46,6 @@ fn host_authorization_transport_error(error: RuntimeWorkspaceRequestError) -> Wo
     WorkspaceClientError::AuthorizationFailed(F::local(classification, reason))
 }
 
-#[cfg(feature = "http-server")]
-fn ticket_assignment_role_segment(role: server_api::TicketAssignmentRole) -> &'static str {
-    match role {
-        server_api::TicketAssignmentRole::Orchestrator => "orchestrator",
-        server_api::TicketAssignmentRole::Worker => "worker",
-        server_api::TicketAssignmentRole::Owner => "owner",
-        server_api::TicketAssignmentRole::Contributor => "contributor",
-    }
-}
-
 pub const DEFAULT_WORKER_MUTATION_SOURCE_TTL_SECONDS: u64 = 60;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -744,65 +734,9 @@ impl WorkspaceClient for RuntimeOwnedWorkspaceClient {
                                     .await,
                             )
                         }
-                        WorkspaceServerOperation::TicketAssignmentSet {
-                            ticket_id,
-                            role,
-                            request,
-                        } => {
-                            let role = ticket_assignment_role_segment(role);
-                            generated_workspace_response(
-                                client
-                                    .ticket_assignment_set(
-                                        workspace_id,
-                                        ticket_id,
-                                        role.to_owned(),
-                                        request,
-                                    )
-                                    .await,
-                            )
-                        }
-                        WorkspaceServerOperation::TicketAssignmentClear {
-                            ticket_id,
-                            role,
-                            query,
-                        } => {
-                            let role = ticket_assignment_role_segment(role);
-                            generated_workspace_response(
-                                client
-                                    .ticket_assignment_clear(
-                                        workspace_id,
-                                        ticket_id,
-                                        role.to_owned(),
-                                        query,
-                                    )
-                                    .await,
-                            )
-                        }
-                        WorkspaceServerOperation::TicketAssignmentsPage { ticket_id, query } => {
-                            generated_workspace_response(
-                                client
-                                    .ticket_assignments_page(workspace_id, ticket_id, query)
-                                    .await,
-                            )
-                        }
                         WorkspaceServerOperation::NotificationDiagnostics { query } => {
                             generated_workspace_response(
                                 client.notification_diagnostics(workspace_id, query).await,
-                            )
-                        }
-                        WorkspaceServerOperation::TicketAssignmentDiagnostics {
-                            ticket_id,
-                            query,
-                        } => generated_workspace_response(
-                            client
-                                .ticket_assignment_diagnostics(workspace_id, ticket_id, query)
-                                .await,
-                        ),
-                        WorkspaceServerOperation::TicketAssignmentAnswer { ticket_id, request } => {
-                            generated_workspace_response(
-                                client
-                                    .ticket_assignment_answer(workspace_id, ticket_id, request)
-                                    .await,
                             )
                         }
                         WorkspaceServerOperation::TicketImplementationResult {
@@ -1229,7 +1163,6 @@ mod tests {
                     request: server_api::RuntimeWorkerLifecycleRequest {
                         stop_intent: None,
                         reason: None,
-                        ticket_assignment: None,
                     },
                 });
             server.join().unwrap();
@@ -1259,93 +1192,22 @@ mod tests {
 
     #[cfg(feature = "http-server")]
     #[test]
-    fn generated_ticket_assignment_transport_signs_exact_authoring_and_bounded_read_subjects() {
+    fn generated_notification_diagnostics_transport_signs_exact_read_subject() {
         use crate::auth::{RuntimeRequestSourceExpectation, verify_runtime_request_source};
         let identity = RuntimeIdentityMaterial::generate("runtime-a").unwrap();
-        let assignment_result =
-            serde_json::json!({"workspace_id":"workspace-a", "ticket_id":"T-1", "assignment":null});
-        let answer: server_api::TicketAssignmentAnswerRequest = serde_json::from_value(serde_json::json!({ "assignment_id": "delegation", "expected_last_event_id": "observed", "operation_key": "answer-op", "body": "User answer\ncontinued" })).unwrap();
-        let cases = vec![
-            (
-                WorkspaceServerOperation::NotificationDiagnostics {
-                    query: server_api::NotificationDiagnosticsQuery {
-                        ticket: Some("T-1".into()),
-                        source_event_id: Some("ticket-event:1".into()),
-                        limit: Some(1),
-                        ..Default::default()
-                    },
+        let cases = vec![(
+            WorkspaceServerOperation::NotificationDiagnostics {
+                query: server_api::NotificationDiagnosticsQuery {
+                    ticket: Some("T-1".into()),
+                    source_event_id: Some("ticket-event:1".into()),
+                    limit: Some(1),
+                    ..Default::default()
                 },
-                "GET",
-                "/api/w/workspace-a/notification-diagnostics?ticket=T-1&source_event_id=ticket-event%3A1&limit=1",
-                serde_json::json!({"items":[],"next_cursor":null,"source_checks":[]}),
-            ),
-            (
-                WorkspaceServerOperation::TicketAssignmentSet {
-                    ticket_id: "T-1".into(),
-                    role: server_api::TicketAssignmentRole::Orchestrator,
-                    request: server_api::SetTicketRoleAssignmentRequest {
-                        operation_id: "assign-op".into(),
-                        expected_assignment_id: Some("delegation".into()),
-                        orchestrator_assignment_id: None,
-                        principal: server_api::TicketAssignmentPrincipal::WorkspaceAgent {
-                            agent_key: "workspace-orchestrator".into(),
-                        },
-                        workdir_bindings: vec![],
-                    },
-                },
-                "PUT",
-                "/api/w/workspace-a/tickets/T-1/assignments/orchestrator",
-                assignment_result.clone(),
-            ),
-            (
-                WorkspaceServerOperation::TicketAssignmentClear {
-                    ticket_id: "T-1".into(),
-                    role: server_api::TicketAssignmentRole::Orchestrator,
-                    query: server_api::ClearTicketRoleAssignmentQuery {
-                        operation_id: Some("clear-op".into()),
-                        assignment_id: Some("delegation".into()),
-                    },
-                },
-                "DELETE",
-                "/api/w/workspace-a/tickets/T-1/assignments/orchestrator?operation_id=clear-op&assignment_id=delegation",
-                assignment_result,
-            ),
-            (
-                WorkspaceServerOperation::TicketAssignmentsPage {
-                    ticket_id: "T-1".into(),
-                    query: server_api::TicketAssignmentsQuery {
-                        after_assignment_id: Some("old id".into()),
-                        limit: Some(1),
-                    },
-                },
-                "GET",
-                "/workspaces/workspace-a/tickets/T-1/assignment-tracking/assignments?after_assignment_id=old+id&limit=1",
-                serde_json::json!({"items":[],"next_assignment_id":null}),
-            ),
-            (
-                WorkspaceServerOperation::TicketAssignmentDiagnostics {
-                    ticket_id: "T-1".into(),
-                    query: server_api::TicketAssignmentDiagnosticsQuery {
-                        assignment_id: "delegation".into(),
-                        after_input_event_id: Some("ticket-event:1".into()),
-                        after_start_operation_id: None,
-                        limit: Some(1),
-                    },
-                },
-                "GET",
-                "/workspaces/workspace-a/tickets/T-1/assignment-diagnostics?assignment_id=delegation&after_input_event_id=ticket-event%3A1&limit=1",
-                serde_json::json!({"assignment_id":"delegation","current":true,"input_origin_known":true,"actionable":true,"inputs":[],"starts":[],"next_input_event_id":null,"next_start_operation_id":null}),
-            ),
-            (
-                WorkspaceServerOperation::TicketAssignmentAnswer {
-                    ticket_id: "T-1".into(),
-                    request: answer.clone(),
-                },
-                "POST",
-                "/workspaces/workspace-a/tickets/T-1/assignment-answer",
-                serde_json::json!({"assignment_id":"delegation","input_event_id":"ticket-event:1","event_index":1}),
-            ),
-        ];
+            },
+            "GET",
+            "/api/w/workspace-a/notification-diagnostics?ticket=T-1&source_event_id=ticket-event%3A1&limit=1",
+            serde_json::json!({"items":[],"next_cursor":null,"source_checks":[]}),
+        )];
         for (operation, method, path, reply) in cases {
             let reply = reply.to_string();
             let response = format!("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}", reply.len(), reply).into_bytes();

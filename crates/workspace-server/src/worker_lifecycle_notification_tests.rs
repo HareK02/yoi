@@ -209,9 +209,12 @@ async fn worker_lifecycle_revoked_relation_cannot_prepare_or_starve_other_source
     assert_eq!(store.pending_worker_lifecycle("w", 10).unwrap().len(), 2);
     assert!(store.lifecycle_scan_targets("w", 10).unwrap().is_empty());
     // Ticket recovery must neither decode nor reinterpret lifecycle sources.
-    store
-        .with_conn(|conn| notification_routing::route_pending(conn, "w"))
-        .unwrap();
+    assert!(
+        store
+            .list_pending_ticket_worker_notifications("w", 5)
+            .unwrap()
+            .is_empty()
+    );
 }
 
 #[tokio::test]
@@ -223,25 +226,52 @@ async fn worker_lifecycle_concurrent_capture_and_failed_routing_replay_one_sourc
         conn.execute_batch("CREATE TRIGGER lifecycle_fail_decision BEFORE INSERT ON notification_decisions BEGIN SELECT RAISE(ABORT,'injected routing save failure'); END;")?;
         Ok(())
     }).unwrap();
-    assert!(store.capture_worker_lifecycle("w", &grant.grant_id, &fact).is_err());
-    store.with_conn(|conn| {
-        let count: i64 = conn.query_row("SELECT COUNT(*) FROM notification_sources WHERE role='worker_lifecycle'", [], |row| row.get(0))?;
-        assert_eq!(count, 0, "source and routing decision must roll back together");
-        conn.execute_batch("DROP TRIGGER lifecycle_fail_decision")?;
-        Ok(())
-    }).unwrap();
+    assert!(
+        store
+            .capture_worker_lifecycle("w", &grant.grant_id, &fact)
+            .is_err()
+    );
+    store
+        .with_conn(|conn| {
+            let count: i64 = conn.query_row(
+                "SELECT COUNT(*) FROM notification_sources WHERE role='worker_lifecycle'",
+                [],
+                |row| row.get(0),
+            )?;
+            assert_eq!(
+                count, 0,
+                "source and routing decision must roll back together"
+            );
+            conn.execute_batch("DROP TRIGGER lifecycle_fail_decision")?;
+            Ok(())
+        })
+        .unwrap();
     std::thread::scope(|scope| {
-        let threads: Vec<_> = (0..4).map(|_| scope.spawn(|| {
-            store.capture_worker_lifecycle("w", &grant.grant_id, &fact).unwrap();
-        })).collect();
-        for thread in threads { thread.join().unwrap(); }
+        let threads: Vec<_> = (0..4)
+            .map(|_| {
+                scope.spawn(|| {
+                    store
+                        .capture_worker_lifecycle("w", &grant.grant_id, &fact)
+                        .unwrap();
+                })
+            })
+            .collect();
+        for thread in threads {
+            thread.join().unwrap();
+        }
     });
     let notices = store.pending_worker_lifecycle("w", 20).unwrap();
     assert_eq!(notices.len(), 1);
     assert_eq!(notices[0].event.outcome, WorkerLifecycleOutcome::Limited);
     let old = store.lifecycle_scan_targets("w", 1).unwrap().remove(0);
-    store.checkpoint_worker_lifecycle("w", &old, Some("{}"), Some("stop-1")).unwrap();
-    assert!(store.checkpoint_worker_lifecycle("w", &old, None, None).is_err());
+    store
+        .checkpoint_worker_lifecycle("w", &old, Some("{}"), Some("stop-1"))
+        .unwrap();
+    assert!(
+        store
+            .checkpoint_worker_lifecycle("w", &old, None, None)
+            .is_err()
+    );
     let current = store.lifecycle_scan_targets("w", 1).unwrap().remove(0);
     assert_eq!(current.run_cursor.as_deref(), Some("{}"));
     assert_eq!(current.stop_after.as_deref(), Some("stop-1"));

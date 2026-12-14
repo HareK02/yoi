@@ -225,7 +225,6 @@ impl Resources {
                             WorkerLifecycleRequest {
                                 stop_intent: None,
                                 reason: Some("fixture cleanup".into()),
-                                ticket_assignment: None,
                             },
                         )
                         .unwrap();
@@ -478,7 +477,6 @@ async fn exercise_restored_parent_control(reopen_runtime: bool) {
                 WorkerLifecycleRequest {
                     stop_intent: None,
                     reason: Some("restart parent".into()),
-                    ticket_assignment: None,
                 },
             )
             .unwrap();

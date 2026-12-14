@@ -13,7 +13,7 @@ fn failure() -> WorkerCreateFailure {
             acceptance: CreationAcceptance::Accepted,
             execution: ExecutionOutcome::Errored,
             finalize: Some(FinalizeFacts {
-                stage: FinalizeStage::TicketAssignmentBind,
+                stage: FinalizeStage::SessionRegistration,
                 compensation: CompensationOutcome::Unknown,
             }),
             backend_compensation: Some(CompensationOutcome::Residual),

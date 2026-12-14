@@ -575,13 +575,7 @@ impl BackendFeatureInitializationAdapter for SubjektivBackendAdapter {
         if connection.kind != WorkerConnectionKind::SubjectBody {
             return Ok(result);
         }
-        let result = restore_reused_subject_worker(api, result)?;
-        if result.state == InternalWorkerOperationState::Accepted {
-            if let Some(worker) = result.worker.as_ref() {
-                dispatch_orchestrator_assignment_attention(api, &worker.worker);
-            }
-        }
-        Ok(result)
+        restore_reused_subject_worker(api, result)
     }
 }
 

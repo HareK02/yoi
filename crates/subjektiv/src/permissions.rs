@@ -382,13 +382,20 @@ impl SubjektivStore {
 
 pub(super) type StoredSubjectPolicy = SubjectPolicySource;
 
-fn stored_source(connection: &Connection, subject: &str) -> Result<Option<StoredSubjectPolicy>> {
+pub(crate) fn stored_source(
+    connection: &Connection,
+    subject: &str,
+) -> Result<Option<StoredSubjectPolicy>> {
     let raw: Option<String> = connection.query_row(
         "SELECT c.record_json FROM subject_permissions p JOIN subject_permission_changes c ON c.subject_id=p.subject_id AND c.change_id=p.change_id WHERE p.subject_id=?1",
         [subject], |row| row.get(0),
     ).optional()?;
-    raw.map(|raw| serde_json::from_str(&raw).map_err(Into::into))
-        .transpose()
+    raw.map(|raw| {
+        serde_json::from_str::<StoredSubjectPolicy>(&raw)
+            .map(SubjectPolicySource::into_current_source)
+            .map_err(Into::into)
+    })
+    .transpose()
 }
 
 fn source_in_connection(

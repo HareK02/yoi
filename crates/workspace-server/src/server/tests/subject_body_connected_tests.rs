@@ -1078,7 +1078,6 @@ async fn body_pending_lifecycle_conflicts_do_not_claim_stale_request_nonacceptan
         .to_owned();
     let runtime_request = WorkerLifecycleRequest {
         reason: Some("Stopped from the Subject screen; Subject data is retained".into()),
-        ticket_assignment: None,
         stop_intent: Some(runtime_api::WorkerStopIntent {
             expected_observation_token: token,
             request_id: "body-pending-stop".into(),

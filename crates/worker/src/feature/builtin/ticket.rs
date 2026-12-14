@@ -14,13 +14,12 @@
 //! neither native presence nor Feature activation grants Backend authority. The Tool and native
 //! input boundaries converge on shared domain execution without inspecting each other's schemas.
 //!
-//! # Independent judgments and delegation
+//! # Independent judgments and lifecycle
 //!
-//! Case judgments, classification, delegation handling, delivery/start evidence, and Worker
+//! Case judgments, classification, delivery evidence, and Worker
 //! lifecycle retain their separate Backend contracts. Case updates compare content, state, and
 //! the explicitly observed nullable closure key; they require no universal MR approval and create
-//! none. Handling done neither closes a case nor releases work; reopening does not reissue a
-//! delegation or restore execution rights. Dependencies remain diagnostics, not blanket start gates.
+//! none. Reopening does not restore execution rights. Dependencies remain diagnostics, not blanket start gates.
 //! Classification mutations use stable tag IDs, tag-operation CAS, or full membership-set CAS,
 //! never display names, case state, or the editable content digest as classification authority.
 //!
@@ -30,7 +29,7 @@
 //! The result boundary owns this contract; it does not eagerly expand or observe related Objects.
 //! Successful item-read response hashes feed route validators; canonical/internal aliases share an
 //! observation group. Mutation receipts are not complete representations, so updates discard
-//! observation hashes. Related targets and targets in queue results are also invalidated; no mutation
+//! observation hashes. Related targets are also invalidated; no mutation
 //! counter is created. These local observations replace neither Backend item/state CAS nor current
 //! authorization.
 //!
@@ -42,15 +41,34 @@
 
 pub(crate) mod permission_declaration;
 
-mod assignment_public;
-
-/// Diagnostic only: does not publish a Tool, select recipients, or execute a request.
-pub(crate) fn retired_request_diagnostic(name: &str) -> Option<&'static str> {
-    assignment_public::is_retired(name).then_some(assignment_public::RETIRED_MESSAGE)
-}
-mod assignment_tracking;
 #[cfg(test)]
 mod authorization_mapping_tests;
+#[cfg(test)]
+mod authorization_support;
+mod implementation_reports;
+fn authorize_ticket_target(
+    client: &dyn WorkspaceClient,
+    operation: &str,
+    ticket_id: &str,
+) -> Result<(), ToolError> {
+    let workspace_id = client
+        .workspace_id()
+        .filter(|id| !id.trim().is_empty())
+        .ok_or_else(|| {
+            ToolError::InvalidArgument(
+                "Ticket authorization requires Backend Workspace identity".into(),
+            )
+        })?;
+    client
+        .authorize_operation(
+            operation,
+            &server_api::authorization::PermissionResource::Ticket {
+                workspace_id: workspace_id.into(),
+                ticket_id: ticket_id.into(),
+            },
+        )
+        .map_err(map_ticket_authorization_error)
+}
 mod native;
 mod notification_diagnostics;
 mod parent_links;
@@ -120,10 +138,10 @@ impl WorkspaceTicketReadKind {
     fn description(self) -> &'static str {
         match self {
             Self::Query => {
-                "Query authoritative Workspace Tickets with bounded typed filters (including direct parent or parentless roots), stable snippets, evidence summaries, and cursor metadata. Parent decomposition does not imply state, assignment, dependency or inherited authority."
+                "Query authoritative Workspace Tickets with bounded typed filters (including direct parent or parentless roots), stable snippets, evidence summaries, and cursor metadata. Parent decomposition does not imply state, dependency or inherited authority."
             }
             Self::Show => {
-                "Read one authoritative Workspace Ticket. Use view=summary for current state/CAS, targets, delegation identities/status and MR evidence without prose/history; detail (default) for canonical initial_post and bounded discussion; history with event_cursor for only thread/page metadata; post with an observed event_ref for the exact full post. Never use truncated text for edit CAS or guess event IDs. Read targets before choosing a repository; a null selector remains unspecified. Read parent_link in detail for its exact nullable CAS observation before TicketParentSet; direct children use TicketChildrenQuery. Parent links grant no inherited authority. Summary alone is not approval or completion authority."
+                "Read one authoritative Workspace Ticket. Use view=summary for current state/CAS, targets, and MR evidence without prose/history; detail (default) for canonical initial_post and bounded discussion; history with event_cursor for only thread/page metadata; post with an observed event_ref for the exact full post. Never use truncated text for edit CAS or guess event IDs. Read targets before choosing a repository; a null selector remains unspecified. Read parent_link in detail for its exact nullable CAS observation before TicketParentSet; direct children use TicketChildrenQuery. Parent links grant no inherited authority. Summary alone is not approval or completion authority."
             }
         }
     }
@@ -195,10 +213,6 @@ enum WorkspaceTicketSort {
 struct WorkspaceQueryTicketInput {
     /// Exact current closed-case reason; reopened/history-only reasons do not match.
     closure_reason: Option<ticket::TicketClosureReason>,
-    /// Exact current assigned principal; retained relationships do not match.
-    assigned_principal: Option<ticket::TicketAssignmentPrincipalSnapshot>,
-    /// Explicit self-reported handling, never inferred from Worker/MR/delivery.
-    handling_status: Option<ticket::TicketAssignmentTrackingStatus>,
     /// Full-text match over Ticket title, item body, and bounded thread excerpts.
     query: Option<String>,
     /// Exact case states (open or closed). Empty means every state.
@@ -463,7 +477,7 @@ fn deserialize_observed_closure_key<'de, D: serde::Deserializer<'de>>(
     Option::<String>::deserialize(deserializer)
 }
 
-const TICKET_CASE_UPDATE_DESCRIPTION: &str = "Record an authorized Ticket close, reopen, or closure-correction judgment with an explicit observed closure key, item/state CAS, and replay key. Open means the case remains to be handled, not ready/queued/inprogress; Closed does not imply success. Repository, Merge Request and approval evidence are not prerequisites. Return without conclusion need not call this tool. Backend checks actor authority, not real judgment of natural-language satisfaction; actor identity is injected by the server. This does not start/stop Workers, restore execution rights, change assignments, grant resources, approve or integrate Merge Requests.";
+const TICKET_CASE_UPDATE_DESCRIPTION: &str = "Record an authorized Ticket close, reopen, or closure-correction judgment with an explicit observed closure key, item/state CAS, and replay key. Open means the case remains to be handled, not ready/queued/inprogress; Closed does not imply success. Repository, Merge Request and approval evidence are not prerequisites. Return without conclusion need not call this tool. Backend checks actor authority, not real judgment of natural-language satisfaction; actor identity is injected by the server. This does not start/stop Workers, restore execution rights, grant resources, approve or integrate Merge Requests.";
 
 #[derive(Clone, Copy)]
 enum WorkspaceTicketDecisionKind {
@@ -604,11 +618,8 @@ fn workspace_ticket_tool_description(name: &str) -> String {
         name if related_workers_public::TOOL_NAMES.contains(&name) => {
             related_workers_public::description(name).into()
         }
-        name if assignment_public::TOOL_NAMES.contains(&name) => {
-            assignment_public::description(name).into()
-        }
-        name if assignment_tracking::TOOL_NAMES.contains(&name) => {
-            assignment_tracking::description(name).into()
+        name if implementation_reports::TOOL_NAMES.contains(&name) => {
+            implementation_reports::description(name).into()
         }
         name if tags::TAG_TOOL_NAMES.contains(&name) => tags::description(name).into(),
         name if parent_links::TOOL_NAMES.contains(&name) => parent_links::description(name).into(),
@@ -755,28 +766,14 @@ impl TicketFeatureAccess {
                 *name == "WorkspaceTagList" || self.authoring || self.workflow || self.thread
             }))
             .chain(
-                assignment_tracking::TOOL_NAMES
+                implementation_reports::TOOL_NAMES
                     .iter()
                     .copied()
                     .filter(|name| {
-                        if *name == "TicketAssignmentTrackingUpdate" {
-                            self.workflow
-                        } else {
-                            self.reads_coordination()
-                        }
-                    }),
-            )
-            .chain(
-                assignment_public::TOOL_NAMES
-                    .iter()
-                    .copied()
-                    .filter(|name| {
-                        (*name == "TicketImplementationResultQuery"
-                            || (assignment_public::READ_TOOL_NAMES.contains(name)
-                                && self.reads_coordination()))
+                        *name == "TicketImplementationResultQuery"
                             || self.authoring
                             || self.workflow
-                            || (*name == "TicketImplementationResult" && self.thread)
+                            || self.thread
                     }),
             )
             .chain(
@@ -801,8 +798,7 @@ impl TicketFeatureAccess {
 
     fn allows_tool(self, name: &str) -> bool {
         // Feature access flags control case-decision publication in both modes.
-        // The Backend verifies actor/Workspace identity and CAS/replay, not
-        // orchestration assignment as an additional case-decision permission.
+        // The Backend verifies actor/Workspace identity and CAS/replay.
         READ_ONLY_TOOL_NAMES.contains(&name)
             || (name == "TicketCaseUpdate" && (self.authoring || self.thread || self.workflow))
             || (self.authoring && AUTHORING_TOOL_NAMES.contains(&name))
@@ -847,11 +843,6 @@ const WORKSPACE_AUTHORING_TOOL_NAMES: &[&str] = &[
     "WorkspaceTagRename",
     "WorkspaceTagDelete",
     "TicketTagsSet",
-    "TicketAssignmentTrackingQuery",
-    "TicketAssignmentTrackingHistory",
-    "TicketOrchestratorClear",
-    "TicketAssignmentsQuery",
-    "TicketAssignmentDiagnostics",
     "TicketImplementationResult",
     "TicketImplementationResultQuery",
     "TicketRelatedWorkerAdd",
@@ -875,12 +866,6 @@ const WORKFLOW_TOOL_NAMES: &[&str] = &[
     "WorkspaceTagRename",
     "WorkspaceTagDelete",
     "TicketTagsSet",
-    "TicketAssignmentTrackingQuery",
-    "TicketAssignmentTrackingHistory",
-    "TicketAssignmentTrackingUpdate",
-    "TicketOrchestratorClear",
-    "TicketAssignmentsQuery",
-    "TicketAssignmentDiagnostics",
     "TicketImplementationResult",
     "TicketImplementationResultQuery",
     "TicketRelatedWorkerAdd",
@@ -1017,15 +1002,11 @@ fn authorize_ticket_item(
             value
         }
     };
-    assignment_tracking::authorize_ticket_target(client, operation, ticket_id).map_err(|error| {
-        match error {
-            ToolError::StructuredConflict { code, message }
-                if code == "host_authorization_denied" =>
-            {
-                TicketError::AuthorizationDenied(message)
-            }
-            other => TicketError::AuthorizationUnconfirmed(other.to_string()),
+    authorize_ticket_target(client, operation, ticket_id).map_err(|error| match error {
+        ToolError::StructuredConflict { code, message } if code == "host_authorization_denied" => {
+            TicketError::AuthorizationDenied(message)
         }
+        other => TicketError::AuthorizationUnconfirmed(other.to_string()),
     })
 }
 
@@ -1489,30 +1470,10 @@ impl WorkspaceHttpTicketBackend {
                 )
                 .map(TicketBackendOperationResult::Ticket)
             }
-            TicketBackendOperation::MarkReady { id, request } => {
-                authorize_ticket_item(client.as_ref(), "ticket.mark_ready", &id)?;
-                Self::request(
-                    client,
-                    WorkspaceRequestMethod::Post,
-                    format!("{base}/{}/workflow/mark-ready", Self::ticket_path(&id)),
-                    Some(serde_json::to_value(request).map_err(|error| {
-                        TicketError::Conflict(format!(
-                            "serialize Ticket mark-ready request: {error}"
-                        ))
-                    })?),
-                )
-                .map(TicketBackendOperationResult::Ticket)
-            }
-            TicketBackendOperation::QueueReady { id, .. } => {
-                authorize_ticket_item(client.as_ref(), "ticket.queue", &id)?;
-                Self::request(
-                    client,
-                    WorkspaceRequestMethod::Post,
-                    format!("{base}/{}/workflow/queue", Self::ticket_path(&id)),
-                    None,
-                )
-                .map(TicketBackendOperationResult::QueueOutcome)
-            }
+            TicketBackendOperation::MarkReady { .. }
+            | TicketBackendOperation::QueueReady { .. } => Err(TicketError::Conflict(
+                "Unsupported Workspace Ticket operation".into(),
+            )),
             TicketBackendOperation::AddTicketRelation { id, relation } => {
                 let target_id = TicketIdOrSlug::from(relation.target.as_str());
                 authorize_ticket_item(client.as_ref(), "ticket.relation.record", &id)?;
@@ -1784,29 +1745,25 @@ impl TicketBackend for WorkspaceHttpTicketBackend {
         )
     }
 
+    // Local TicketBackend requires these methods. Neither operation is exposed by the Workspace API.
     fn mark_ready(
         &self,
-        id: TicketIdOrSlug,
-        request: ticket::TicketMarkReady,
-    ) -> TicketResult<Ticket> {
-        expect_ticket_result!(
-            self.invoke(TicketBackendOperation::MarkReady { id, request }),
-            TicketBackendOperationResult::Ticket
-        )
+        _id: TicketIdOrSlug,
+        _request: ticket::TicketMarkReady,
+    ) -> ticket::Result<Ticket> {
+        Err(TicketError::Conflict(
+            "Unsupported Workspace Ticket operation".into(),
+        ))
     }
 
     fn queue_ready(
         &self,
-        id: TicketIdOrSlug,
-        queued_by: &str,
-    ) -> TicketResult<ticket::TicketQueueOutcome> {
-        expect_ticket_result!(
-            self.invoke(TicketBackendOperation::QueueReady {
-                id,
-                queued_by: queued_by.to_string(),
-            }),
-            TicketBackendOperationResult::QueueOutcome
-        )
+        _id: TicketIdOrSlug,
+        _queued_by: &str,
+    ) -> ticket::Result<ticket::TicketQueueOutcome> {
+        Err(TicketError::Conflict(
+            "Unsupported Workspace Ticket operation".into(),
+        ))
     }
 
     fn add_ticket_relation(
@@ -1967,28 +1924,10 @@ fn native_ticket_operation(tool_name: &str) -> Option<NativeTicketOperation> {
             identity_field: Some("ticket"),
             mutating: false,
         },
-        "TicketOrchestratorClear" => NativeTicketOperation {
-            operation: "orchestrator_clear",
-            surface: NativeTicketSurface::Item,
-            identity_field: Some("ticket"),
-            mutating: true,
-        },
-        "TicketAssignmentsQuery" => NativeTicketOperation {
-            operation: "assignments_query",
-            surface: NativeTicketSurface::Item,
-            identity_field: Some("ticket"),
-            mutating: false,
-        },
         "NotificationDiagnostics" => NativeTicketOperation {
             operation: "notification_diagnostics",
             surface: NativeTicketSurface::Collection,
             identity_field: None,
-            mutating: false,
-        },
-        "TicketAssignmentDiagnostics" => NativeTicketOperation {
-            operation: "assignment_diagnostics",
-            surface: NativeTicketSurface::Item,
-            identity_field: Some("ticket"),
             mutating: false,
         },
         "TicketImplementationResult" => NativeTicketOperation {
@@ -2002,24 +1941,6 @@ fn native_ticket_operation(tool_name: &str) -> Option<NativeTicketOperation> {
             surface: NativeTicketSurface::Item,
             identity_field: Some("ticket"),
             mutating: false,
-        },
-        "TicketAssignmentTrackingQuery" => NativeTicketOperation {
-            operation: "assignment_tracking_query",
-            surface: NativeTicketSurface::Item,
-            identity_field: Some("ticket"),
-            mutating: false,
-        },
-        "TicketAssignmentTrackingHistory" => NativeTicketOperation {
-            operation: "assignment_tracking_history",
-            surface: NativeTicketSurface::Item,
-            identity_field: Some("ticket"),
-            mutating: false,
-        },
-        "TicketAssignmentTrackingUpdate" => NativeTicketOperation {
-            operation: "assignment_tracking_update",
-            surface: NativeTicketSurface::Item,
-            identity_field: Some("ticket"),
-            mutating: true,
         },
         "TicketCaseUpdate" => NativeTicketOperation {
             operation: "case_update",
@@ -2097,25 +2018,11 @@ pub(crate) fn enabled_ticket_definitions(
         }
     }
     for kind in [
-        assignment_tracking::TrackingToolKind::Query,
-        assignment_tracking::TrackingToolKind::History,
-        assignment_tracking::TrackingToolKind::Update,
+        implementation_reports::ReportKind::ImplementationResult,
+        implementation_reports::ReportKind::ImplementationResultQuery,
     ] {
         if allowed.contains(&kind.name()) {
-            definitions.push(assignment_tracking::definition(client.clone(), kind));
-        }
-    }
-    for kind in [
-        assignment_public::PublicAssignmentKind::Assign,
-        assignment_public::PublicAssignmentKind::Clear,
-        assignment_public::PublicAssignmentKind::Assignments,
-        assignment_public::PublicAssignmentKind::Diagnostics,
-        assignment_public::PublicAssignmentKind::Answer,
-        assignment_public::PublicAssignmentKind::ImplementationResult,
-        assignment_public::PublicAssignmentKind::ImplementationResultQuery,
-    ] {
-        if allowed.contains(&kind.name()) {
-            definitions.push(assignment_public::definition(client.clone(), kind));
+            definitions.push(implementation_reports::definition(client.clone(), kind));
         }
     }
     for kind in [
@@ -2245,10 +2152,7 @@ pub fn mount_workspace_http_ticket_wip(
         &item_tools,
         &roots,
         "Read and operate on the Ticket bound to this object route",
-        &format!(
-            "The subject Ticket identity comes exclusively from the target route. Separate relation and dependency targets remain explicit operation inputs. {}",
-            assignment_public::RETIRED_MESSAGE
-        ),
+        "The subject Ticket identity comes exclusively from the target route. Separate relation and dependency targets remain explicit operation inputs.",
     )?;
     registry.mount_dynamic(WipDynamicMount {
         collection_route: collection_route.clone(),
@@ -2290,12 +2194,6 @@ impl WipOperationHandler for TicketCollectionWipHandler {
         arguments: &BTreeMap<String, WipValue>,
         context: WipCallContext,
     ) -> Result<WipOperationOutput, WipOperationError> {
-        if assignment_public::is_retired(operation) {
-            return Err(WipOperationError::Protocol(ProtocolError {
-                code: ProtocolErrorCode::OperationNotFound,
-                message: assignment_public::RETIRED_MESSAGE.into(),
-            }));
-        }
         let tool = self.tools.get(operation).ok_or_else(operation_not_found)?;
         let input = native::input(
             operation,
@@ -2380,12 +2278,6 @@ impl WipOperationHandler for TicketItemWipHandler {
         arguments: &BTreeMap<String, WipValue>,
         context: WipCallContext,
     ) -> Result<WipOperationOutput, WipOperationError> {
-        if assignment_public::is_retired(operation) {
-            return Err(WipOperationError::Protocol(ProtocolError {
-                code: ProtocolErrorCode::OperationNotFound,
-                message: assignment_public::RETIRED_MESSAGE.into(),
-            }));
-        }
         let tool = self.tools.get(operation).ok_or_else(operation_not_found)?;
         let input = native::input(
             operation,
@@ -2448,17 +2340,7 @@ async fn execute_native_ticket_tool(
     {
         return value.map_err(map_ticket_tool_error);
     }
-    if let Some(value) = assignment_public::execute_native_value(
-        tool.client.clone(),
-        &tool.name,
-        input.clone(),
-        context.execution.clone(),
-    )
-    .await
-    {
-        return value.map_err(map_ticket_tool_error);
-    }
-    if let Some(value) = assignment_tracking::execute_native_value(
+    if let Some(value) = implementation_reports::execute_native_value(
         tool.client.clone(),
         &tool.name,
         input.clone(),
@@ -2579,15 +2461,13 @@ async fn execute_ticket_domain(
         }
         .execute_domain(command);
     }
-    if let Some(result) =
-        assignment_public::execute_native(client.clone(), name, command.clone(), context.clone())
-            .await
-    {
-        return result;
-    }
-    if let Some(result) =
-        assignment_tracking::execute_native(client.clone(), name, command.clone(), context.clone())
-            .await
+    if let Some(result) = implementation_reports::execute_native(
+        client.clone(),
+        name,
+        command.clone(),
+        context.clone(),
+    )
+    .await
     {
         return result;
     }
@@ -3255,9 +3135,7 @@ mod tests {
                 "author": null, "at": null, "edited_at": null, "edited_by": null
             },
             "state": "open", "closure_operation_key": null, "current_closure": null,
-            "legacy_handoff": null, "closure_history": [], "assignment_tracking": [],
-            "tags": [], "events": [], "assignments": [],
-            "implementation_reports": [], "merge_requests": []
+            "closure_history": [],             "tags": [], "events": [],             "implementation_reports": [], "merge_requests": []
         })
     }
 
@@ -4178,6 +4056,12 @@ mod tests {
         assert!(query.input_schema["properties"]["cursor"].is_object());
         let query_schema = serde_json::to_string(&query.input_schema).unwrap();
         assert!(!query_schema.contains("done_not_closed"));
+        for name in ["assigned_principal", "handling_status"] {
+            assert!(query.input_schema["properties"].get(name).is_none());
+            assert!(
+                serde_json::from_value::<WorkspaceQueryTicketInput>(json!({(name):null})).is_err()
+            );
+        }
         assert!(query_schema.contains("request_changes"));
         assert!(query_schema.contains("created_desc"));
         assert!(
@@ -4274,7 +4158,6 @@ mod tests {
         assert!(orchestration_tools.contains(&"TicketCaseUpdate"));
         assert!(orchestration_tools.contains(&"TicketDependencyCheck"));
         assert!(orchestration_tools.contains(&"TicketRelationRecord"));
-        assert!(orchestration_tools.contains(&"TicketAssignmentTrackingQuery"));
         assert!(!orchestration_tools.contains(&"TicketAssignmentAnswer"));
         assert!(!orchestration_tools.contains(&"TicketOrchestrationPlanRecord"));
         assert!(!orchestration_tools.contains(&"TicketOrchestrationPlanQuery"));
@@ -4310,6 +4193,20 @@ mod tests {
         let retired = [
             "TicketOrchestratorAssign",
             "TicketAssignmentAnswer",
+            "TicketOrchestratorClear",
+            "TicketAssignmentsQuery",
+            "TicketAssignmentDiagnostics",
+            "TicketAssignmentTrackingQuery",
+            "TicketAssignmentTrackingHistory",
+            "TicketAssignmentTrackingUpdate",
+            "orchestrator_assign",
+            "assignment_answer",
+            "orchestrator_clear",
+            "assignments_query",
+            "assignment_diagnostics",
+            "assignment_tracking_query",
+            "assignment_tracking_history",
+            "assignment_tracking_update",
             "TicketMarkReady",
             "TicketIntakeReady",
             "TicketQueue",
@@ -4341,7 +4238,12 @@ mod tests {
                     normal.iter().all(|definition| definition().0.name != name),
                     "{name}"
                 );
-                assert!(native.iter().all(|tool| tool.name != name), "{name}");
+                assert!(
+                    native
+                        .iter()
+                        .all(|tool| tool.name != name && tool.projection.operation != name),
+                    "{name}"
+                );
                 assert!(native_ticket_operation(name).is_none(), "{name}");
             }
             assert_eq!(
@@ -4789,12 +4691,10 @@ mod tests {
                     if permitted {
                         "{}".into()
                     } else {
-                        assignment_tracking::authorization_tests::denial_body(
-                            "Ticket permission revoked",
-                        )
+                        authorization_support::denial_body("Ticket permission revoked")
                     }
                 } else if self.backend_status != 200 {
-                    assignment_tracking::authorization_tests::denial_body("backend create denied")
+                    authorization_support::denial_body("backend create denied")
                 } else {
                     serde_json::to_string(&TicketRef {
                         id: "created-1".into(),
@@ -5188,7 +5088,7 @@ mod tests {
                     body: scope
                         .map(|scope| json!({"scope":scope}).to_string())
                         .unwrap_or_else(|| {
-                            assignment_tracking::authorization_tests::denial_body(
+                            authorization_support::denial_body(
                                 "operation or resource is not granted",
                             )
                         }),
@@ -5439,25 +5339,6 @@ mod tests {
                 TicketBackendOperation::UpdateCase {
                     ticket: "T-739".into(),
                     request: serde_json::from_value(case).unwrap(),
-                },
-            ),
-            (
-                "ticket.mark_ready",
-                TicketBackendOperation::MarkReady {
-                    id: id.clone(),
-                    request: ticket::TicketMarkReady {
-                        operation_key: "ready".into(),
-                        reason: None,
-                        author: None,
-                        intake_summary: None,
-                    },
-                },
-            ),
-            (
-                "ticket.queue",
-                TicketBackendOperation::QueueReady {
-                    id: id.clone(),
-                    queued_by: "not-authority".into(),
                 },
             ),
             (
@@ -5716,9 +5597,7 @@ mod tests {
                     content_type: Some("application/json".into()),
                     status: if revoked { 403 } else { 200 },
                     body: if revoked {
-                        assignment_tracking::authorization_tests::denial_body(
-                            "permission revoked during operation",
-                        )
+                        authorization_support::denial_body("permission revoked during operation")
                     } else {
                         "{}".into()
                     },

@@ -25,12 +25,13 @@
     "members",
     "receipt"
   ],
-  "body_transform": "No body-byte edits. Outer marker prefix and unused personal-feed fields omitted from the minimized response fixture; JSON string escaping is storage only.",
+  "body_transform": "T1071: detail reserialized without retired Ticket delegation fields or actions. Conversation events, members and receipt retained; other marker fields omitted.",
   "conditions": "T947 authorized isolated router/SQLite; default features, serial selected libtest; Runtime execution/transport deterministic. No live Workspace, secrets, Controller/model processing or human-read acknowledgement.",
-  "applicability": "Current T947 member/author/reply contract retained after T946 normalization. T946 sent_input=None is omitted by the HTTP serializer; these captured comments have no sent_input. Current parser optional-nullable handling is tested separately. New execution replays captured HTTP into current loadJson/parser/activity reader/Timeline DOM, not a fresh Backend execution.",
+  "applicability": "Replay T947 conversation data through the current parser and Timeline, not an unmodified detail response or fresh Backend execution.",
   "body_sha256": {
-    "detail": "a65aa4196a426a48087288cd0600afdd328b1bd5d97426a47ee0509112ec7028",
+    "detail": "c94ab9b706f33009162015af9d6aa5d20c9312275b76fdaa80bcb4017ef1b6ae",
     "members": "6e64351d94591be7349c0a352ae34435f75773b0f01dbc285e0a2764b1338115",
     "receipt": "3d6250f8ad19c8a8ff881a80a6d2c25c1a80de90190c4529d8617d3cb3149c91"
-  }
+  },
+  "original_detail_sha256": "a65aa4196a426a48087288cd0600afdd328b1bd5d97426a47ee0509112ec7028"
 }

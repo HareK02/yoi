@@ -6,7 +6,7 @@ import {
 } from "../../../../tools/web-ux/src/processes.ts";
 
 const scenarioPath =
-  new URL("./subject-handling-light.json", import.meta.url).pathname;
+  new URL("./ticket-conversation.json", import.meta.url).pathname;
 const scenario = await loadScenario(scenarioPath);
 function port() {
   const socket = Deno.listen({ hostname: "127.0.0.1", port: 0 });

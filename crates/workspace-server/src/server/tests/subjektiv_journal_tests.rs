@@ -1243,7 +1243,6 @@ impl RuntimeFixture {
                 WorkerLifecycleRequest {
                     stop_intent: None,
                     reason: Some("settle original source before permanent erase".into()),
-                    ticket_assignment: None,
                 },
             )
             .unwrap();
@@ -2746,7 +2745,6 @@ async fn stopped_source_pin_releases_after_saved_completion_and_removal() {
             WorkerLifecycleRequest {
                 stop_intent: None,
                 reason: Some("archive original".into()),
-                ticket_assignment: None,
             },
         )
         .unwrap();
@@ -3094,7 +3092,6 @@ async fn stopped_partial_journal_recovery(remove_source: bool) {
             WorkerLifecycleRequest {
                 stop_intent: None,
                 reason: Some("definitive stop before checkpoint".into()),
-                ticket_assignment: None,
             },
         )
         .unwrap();
@@ -3523,7 +3520,6 @@ impl SubjectRemovalFixture {
                 WorkerLifecycleRequest {
                     stop_intent: None,
                     reason: Some("test stopped Subject removal".into()),
-                    ticket_assignment: None,
                 },
             )
             .unwrap();
@@ -6125,7 +6121,6 @@ mod immutable {
                 WorkerLifecycleRequest {
                     stop_intent: None,
                     reason: Some("settle source before saved-input cold reopen".into()),
-                    ticket_assignment: None,
                 },
             )
             .unwrap();

@@ -27,7 +27,15 @@ fn preimage(conn: &Connection, version: i64) {
             .unwrap();
             conn.execute_batch("COMMIT").unwrap();
         }
-        19 => migrate_sqlite_ticket_schema(conn).unwrap(),
+        19 => {
+            conn.execute_batch("BEGIN IMMEDIATE").unwrap();
+            migrate_historical_sqlite_ticket_schema_in_transaction(
+                conn,
+                HistoricalTicketSchemaTarget::Comments19,
+            )
+            .unwrap();
+            conn.execute_batch("COMMIT").unwrap();
+        }
         _ => unreachable!(),
     }
 }
@@ -111,13 +119,19 @@ fn retained_upgrades_preserve_rows_constraints_receipts_retry_and_reopen() {
             .into_iter()
             .filter(|(kind, name, _)| {
                 kind == "table"
+                    && !name.contains("assignment")
                     && !matches!(
                         name.as_str(),
                         "ticket_schema_migrations" | "typed_ticket_orchestration_plans"
                     )
             })
             .map(|(_, name, _)| {
-                let data = rows(&conn, &name);
+                let mut data = rows(&conn, &name);
+                if name == "typed_tickets" {
+                    for row in &mut data {
+                        row.remove(9);
+                    } // retired assignee
+                }
                 (name, data)
             })
             .collect();
@@ -147,12 +161,8 @@ fn retained_upgrades_preserve_rows_constraints_receipts_retry_and_reopen() {
         }
         assert_eq!(schema(&conn).len(), schema(&fresh).len());
         for sql in [
-            "UPDATE ticket_worker_assignments SET principal_id='stolen'",
-            "DELETE FROM ticket_worker_assignment_events",
-            "UPDATE typed_ticket_assignment_tracking_operations SET result_json='{}'",
             "DELETE FROM workspace_tags WHERE tag_id='tag'",
             "UPDATE typed_ticket_legacy_workflow_snapshot SET snapshot_json='{}'",
-            "INSERT INTO ticket_current_worker_assignments(workspace_id,ticket_id,role,assignment_id,principal_kind,principal_id,updated_at) VALUES('other','t','orchestrator','assignment','subject','subject-a','now')",
         ] {
             assert!(conn.execute(sql, []).is_err(), "v{version}: {sql}");
         }
@@ -197,7 +207,7 @@ fn retained_upgrades_preserve_rows_constraints_receipts_retry_and_reopen() {
 
 #[test]
 fn rejected_versions_and_corrupt_histories_leave_schema_and_receipts_unchanged() {
-    for version in [0, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 20, 999] {
+    for version in [0, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 21, 999] {
         let conn = Connection::open_in_memory().unwrap();
         conn.execute_batch("CREATE TABLE ticket_schema_migrations(version INTEGER PRIMARY KEY,name TEXT NOT NULL,applied_at TEXT NOT NULL); CREATE TABLE host_data(value TEXT); INSERT INTO host_data VALUES('kept');").unwrap();
         conn.execute(
@@ -234,11 +244,11 @@ fn rejected_versions_and_corrupt_histories_leave_schema_and_receipts_unchanged()
 }
 
 #[test]
-fn failed_upgrade_rolls_back_both_steps_and_host_transaction_can_retry_or_rollback() {
+fn failed_upgrade_rolls_back_all_steps_and_host_transaction_can_retry_or_rollback() {
     let conn = Connection::open_in_memory().unwrap();
     preimage(&conn, 17);
     seed(&conn);
-    conn.execute_batch("CREATE TABLE host_work(value TEXT); CREATE TRIGGER reject_final_receipt BEFORE INSERT ON ticket_schema_migrations WHEN NEW.version=19 BEGIN SELECT RAISE(ABORT,'injected final receipt failure'); END;").unwrap();
+    conn.execute_batch("CREATE TABLE host_work(value TEXT); CREATE TRIGGER reject_final_receipt BEFORE INSERT ON ticket_schema_migrations WHEN NEW.version=20 BEGIN SELECT RAISE(ABORT,'injected final receipt failure'); END;").unwrap();
     let before = schema(&conn);
     let history = rows(&conn, "ticket_schema_migrations");
     conn.execute_batch("BEGIN IMMEDIATE; INSERT INTO host_work VALUES('pending');")
@@ -269,6 +279,8 @@ fn historical_boundaries_verify_actual_current_shape_without_downgrade_or_repair
     for (target, version) in [
         (HistoricalTicketSchemaTarget::ParentLinks16, 16),
         (HistoricalTicketSchemaTarget::PlanRetired17, 17),
+        (HistoricalTicketSchemaTarget::RelatedWorkers18, 18),
+        (HistoricalTicketSchemaTarget::Comments19, 19),
     ] {
         let conn = Connection::open_in_memory().unwrap();
         assert!(migrate_historical_sqlite_ticket_schema_in_transaction(&conn, target).is_err());
@@ -345,7 +357,7 @@ fn supported_stores_with_old_receipt_prefixes_keep_every_original_receipt() {
 }
 
 #[test]
-fn retained_host_foreign_keys_survive_without_claiming_host_migration_authority() {
+fn retirement_detaches_host_parent_without_modifying_host_rows() {
     let conn = Connection::open_in_memory().unwrap();
     conn.execute_batch("PRAGMA foreign_keys=ON; CREATE TABLE workspaces(workspace_id TEXT PRIMARY KEY); INSERT INTO workspaces VALUES('w'); BEGIN IMMEDIATE;").unwrap();
     migrate_historical_sqlite_ticket_schema_in_transaction(
@@ -355,27 +367,170 @@ fn retained_host_foreign_keys_survive_without_claiming_host_migration_authority(
     .unwrap();
     conn.execute_batch("COMMIT").unwrap();
     seed(&conn);
-    let before = schema(&conn)
-        .into_iter()
-        .filter(|(_, name, _)| {
-            name.starts_with("ticket_worker")
-                || name.starts_with("ticket_current")
-                || name == "ticket_assignment_operations"
-        })
-        .collect::<Vec<_>>();
+    conn.execute_batch("CREATE TABLE host_child(workspace_id TEXT REFERENCES workspaces(workspace_id)); INSERT INTO host_child VALUES ('w');").unwrap();
+    let before = rows(&conn, "workspaces");
     migrate_sqlite_ticket_schema(&conn).unwrap();
-    let after = schema(&conn)
-        .into_iter()
-        .filter(|(_, name, _)| {
-            name.starts_with("ticket_worker")
-                || name.starts_with("ticket_current")
-                || name == "ticket_assignment_operations"
-        })
-        .collect::<Vec<_>>();
-    assert_eq!(before, after);
+    assert_eq!(rows(&conn, "workspaces"), before);
+    assert_eq!(rows(&conn, "host_child"), before);
     assert!(
         conn.execute("DELETE FROM workspaces WHERE workspace_id='w'", [])
             .is_err()
     );
     verify_sqlite_ticket_schema(&conn).unwrap();
+}
+
+fn assert_assignment_storage_absent(conn: &Connection) {
+    for (_, name, sql) in schema(conn) {
+        assert!(!name.contains("assignment"), "{name}");
+        assert!(!sql.contains("assignment"), "{name}");
+    }
+    assert!(conn.prepare("SELECT assignee FROM typed_tickets").is_err());
+    assert_eq!(
+        conn.query_row("SELECT count(*) FROM pragma_foreign_key_check", [], |r| r
+            .get::<_, i64>(
+            0
+        ))
+        .unwrap(),
+        0
+    );
+}
+
+#[test]
+fn fresh_store_has_no_retired_storage_and_rejects_schema_drift() {
+    for drift in [
+        "ALTER TABLE typed_tickets ADD COLUMN assignee TEXT",
+        "CREATE TABLE ticket_worker_assignments(assignment_id TEXT)",
+        "CREATE TABLE typed_ticket_assignment_comment_inputs(body TEXT)",
+    ] {
+        let conn = Connection::open_in_memory().unwrap();
+        migrate_sqlite_ticket_schema(&conn).unwrap();
+        assert_assignment_storage_absent(&conn);
+        conn.execute_batch(drift).unwrap();
+        assert!(verify_sqlite_ticket_schema(&conn).is_err());
+        assert!(migrate_sqlite_ticket_schema(&conn).is_err());
+    }
+}
+
+#[test]
+fn upgrade_discards_handling_and_sent_inputs_but_keeps_posts_replies_and_worker_receipts() {
+    for version in [17, 18, 19] {
+        let temp = TempDir::new().unwrap();
+        let path = temp.path().join("ticket.db");
+        let conn = Connection::open(&path).unwrap();
+        preimage(&conn, version);
+        seed(&conn);
+        let comment = TicketConversationComment {
+            author: Some(TicketConversationPrincipal::User {
+                account_id: "alice".into(),
+            }),
+            operation_key: "ordinary-comment".into(),
+            body: "original comment".into(),
+            mentions: vec![TicketConversationPrincipal::Subject {
+                subject_id: "helper".into(),
+            }],
+            reply_to: Some("answer-ref".into()),
+        };
+        conn.execute_batch(r#"
+            UPDATE typed_tickets SET assignee='retired';
+            UPDATE workspace_tag_operations SET source_context_json='{"source_worker_id":"worker","source_assignment_id":"assignment"}';
+            INSERT INTO typed_ticket_parent_operations VALUES ('w','unlink','t','{}','{}','{}','{"source_worker_id":"worker","source_assignment_id":"assignment"}','at');
+            INSERT INTO typed_ticket_raw_frontmatter VALUES ('w','t','assignee','retired');
+            INSERT INTO typed_ticket_events(workspace_id,ticket_id,event_index,event_ref,kind,body,author,at)
+              VALUES ('w','t',0,'answer-ref','comment','edited answer','user:bob','original-answer-time'),
+                     ('w','t',1,'reply-ref','comment','edited comment','user:alice','original-reply-time');
+            INSERT INTO typed_ticket_event_attributes VALUES
+              ('w','t',0,'orchestrator_assignment_id','assignment'),
+              ('w','t',0,'operation_key','answer-key'),
+              ('w','t',1,'source_assignment_id','assignment'),
+              ('w','t',1,'source_worker_id','worker'),
+              ('w','t',1,'operation_key','ordinary-comment'),
+              ('w','t',1,'conversation_author','{"kind":"user","account_id":"alice"}');
+            INSERT INTO typed_ticket_event_references VALUES
+              ('w','t',1,0,'mention_subject','helper'),('w','t',1,1,'reply_to','answer-ref');
+            INSERT INTO typed_ticket_assignment_tracking_operations VALUES
+              ('w','answer-key','t','{"kind":"assignment_answer","answer":{"body":"sent copy"}}','{}','{}');
+        "#).unwrap();
+        conn.execute("INSERT INTO typed_ticket_event_attributes VALUES ('w','t',1,'conversation_comment_input',?1)", [serde_json::to_string(&comment).unwrap()]).unwrap();
+        if version == 19 {
+            conn.execute_batch("INSERT INTO typed_ticket_assignment_comment_inputs VALUES ('w','t',0,'assignment','sent copy');").unwrap();
+        } else {
+            conn.execute_batch(
+                "UPDATE typed_ticket_events SET kind='assignment_answer' WHERE event_index=0;",
+            )
+            .unwrap();
+        }
+        assert_eq!(
+            rows(&conn, "typed_ticket_assignment_tracking_history").len(),
+            1
+        );
+        let request = TicketRelatedWorkerAddRequest {
+            runtime_id: "runtime".into(),
+            worker_id: "worker".into(),
+            operation_key: "add".into(),
+        };
+        let source = serde_json::json!({"account_id":"alice"});
+        let added = if version >= 18 {
+            conn.execute_batch("BEGIN IMMEDIATE").unwrap();
+            let record = sqlite_ticket_add_related_worker_in_transaction(
+                &conn,
+                "w",
+                "t",
+                &request,
+                &source,
+                "user:alice",
+            )
+            .unwrap();
+            conn.execute_batch("COMMIT").unwrap();
+            Some(record)
+        } else {
+            None
+        };
+        let outbox = rows(&conn, "typed_ticket_service_outbox");
+        migrate_sqlite_ticket_schema(&conn).unwrap();
+        assert_assignment_storage_absent(&conn);
+        for table in ["workspace_tag_operations", "typed_ticket_parent_operations"] {
+            let context = conn
+                .query_row(
+                    &format!("SELECT source_context_json FROM {table}"),
+                    [],
+                    |r| r.get::<_, String>(0),
+                )
+                .unwrap();
+            assert_eq!(context, r#"{"source_worker_id":"worker"}"#);
+        }
+        let backend = SqliteTicketBackend::open_verified(&path, "w").unwrap();
+        let ticket = backend.show("t".into()).unwrap();
+        assert_eq!(ticket.events.len(), 3);
+        assert!(!ticket.meta.raw.contains_key("assignee"));
+        let answer = &ticket.events[1];
+        assert_eq!(answer.kind, TicketEventKind::Comment);
+        assert_eq!(answer.body.as_str(), "edited answer");
+        assert_eq!(answer.event_ref, "answer-ref");
+        assert_eq!(answer.author.as_deref(), Some("user:bob"));
+        assert!(!answer.attributes.contains_key("operation_key"));
+        let reply = &ticket.events[2];
+        assert_eq!(ticket_comment_reply_to(reply), Some("answer-ref"));
+        assert_eq!(ticket_comment_author(reply), comment.author);
+        assert_eq!(ticket_comment_mentions(reply), comment.mentions);
+        assert_eq!(reply.attributes["source_worker_id"], "worker");
+        let json = serde_json::to_string(&ticket).unwrap();
+        for removed in ["sent_input", "sent copy", "assignment_id", "assignee"] {
+            assert!(!json.contains(removed), "{removed}");
+        }
+        let replay = backend
+            .conversation_comment("t".into(), comment.clone())
+            .unwrap();
+        assert_eq!(replay.event_ref, "reply-ref");
+        assert_eq!(replay.body, comment.body);
+        if let Some(record) = added {
+            assert_eq!(
+                backend
+                    .add_related_worker("t".into(), request, &source, "user:alice")
+                    .unwrap(),
+                record
+            );
+        }
+        assert_eq!(backend.show("t".into()).unwrap(), ticket);
+        assert_eq!(rows(&conn, "typed_ticket_service_outbox"), outbox);
+    }
 }

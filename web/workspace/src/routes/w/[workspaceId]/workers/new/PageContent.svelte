@@ -1,6 +1,5 @@
 <script lang="ts">
   import { goto } from '$app/navigation';
-  import { tick, untrack } from 'svelte';
   import { readBoundedJson, workspaceApiPath } from '#lib/workspace/api/http.ts';
   import {
     parseWorkingDirectoryCreateResponse,
@@ -56,7 +55,6 @@
 
   let { data }: { data: PageData } = $props();
   let workspaceId = $derived(data.workspaceId);
-  const ticketContext = untrack(() => data.ticketContext);
 
   const NEW_WORKING_DIRECTORY_VALUE = '__new_working_directory__';
 
@@ -67,12 +65,10 @@
   let submitError = $state<DisplayError | null>(null);
   let startupError = $state<FailureNoticeModel | null>(null);
   let needsReconciliation = $state(false);
-  let displayName = $state(ticketContext?.ticketTitle ?? 'Worker');
+  let displayName = $state('Worker');
   let runtimeId = $state('');
   let profile = $state('');
   let flow = $state('');
-  let createdNotice: HTMLElement | undefined = $state();
-  let createdWorker = $state<{worker_id:string;console_href:string} | null>(null);
   let subjektivSubjectId = $state('');
   let subjects = $state<SubjektivSubjectResponse[]>([]);
   let subjectsLoading = $state(false);
@@ -81,7 +77,7 @@
   let subjectsNextCursor = $state<string | null>(null);
   let subjectsHaveMore = $state(false);
   let previousProfile = $state('');
-  let initialText = $state(ticketContext?.initialInput ?? '');
+  let initialText = $state('');
   let workdirAttachments = $state<WorkerLaunchAttachmentFormState[]>([]);
   let workingDirectoryDisplayName = $state('');
   let workingDirectoryRepositoryKey = $state('');
@@ -347,20 +343,11 @@
         working_directory_repository_key: workingDirectoryRepositoryKey,
         working_directory_selector: workingDirectorySelector,
       });
-      // Ticket work is supplied only after a separate confirmed assignment.
-      if (ticketContext) request.initial_submit = [];
       needsReconciliation = true;
       const result = await submitWorkerLaunch(fetch, workerApiPath('/workers'), request);
       if (result.kind === 'failed') {
         startupError = workerStartupNotice(result.receipt);
         needsReconciliation = workerLaunchNeedsReconciliation(result.receipt);
-        return;
-      }
-      if (ticketContext) {
-        createdWorker = result.response;
-        await tick();
-        createdNotice?.focus();
-        createdNotice?.scrollIntoView({ block: 'start' });
         return;
       }
       // 成功を観測しているので、navigationが失敗しても新しいWorkerを作らせない。
@@ -415,25 +402,6 @@
       <p>Choose a Runtime and any resources needed for this request.</p>
     </div>
   </header>
-
-  {#if createdWorker && ticketContext}
-    <section bind:this={createdNotice} class="worker-created" role="status" tabindex="-1" aria-label="Worker creation result">
-      <p>Worker created: <code>{createdWorker.worker_id}</code>. Not assigned; no work request sent.</p>
-      <a href={`/w/${workspaceId}/tickets/${encodeURIComponent(ticketContext.ticketId)}`}>Assign this existing Worker on the Ticket</a>
-      <a href={createdWorker.console_href}>Open Worker console</a>
-    </section>
-  {/if}
-  {#if ticketContext}
-    <aside class="worker-ticket-context">
-      <div>
-        <span>Create a Worker for later assignment</span>
-        <strong>{ticketContext.ticketTitle}</strong>
-        <code>{ticketContext.ticketId}</code>
-      </div>
-      <p>Creation does not assign this Ticket or send its work request. Assign the existing Worker from the Ticket, then send input from its console.</p>
-      <a href={`/w/${workspaceId}/tickets/${encodeURIComponent(ticketContext.ticketId)}`}>View ticket</a>
-    </aside>
-  {/if}
 
   {#if loading}
     <p class="section-state">Loading launch options…</p>
@@ -624,11 +592,11 @@
         {/if}
         <label>
           <span>Flow (optional)</span>
-          <input disabled={!!ticketContext} bind:value={flow} autocomplete="off" placeholder="Optional Flow selector" />
+          <input bind:value={flow} autocomplete="off" placeholder="Optional Flow selector" />
         </label>
         <label>
           <span>Initial request</span>
-          <textarea disabled={!!ticketContext} bind:value={initialText} rows="7" placeholder="Optional first instruction"></textarea>
+          <textarea bind:value={initialText} rows="7" placeholder="Optional first instruction"></textarea>
         </label>
       </section>
 
@@ -636,9 +604,8 @@
         <FailureNotice failure={startupError} />
         {#if needsReconciliation}
           <div class="worker-reconciliation" role="status">
-            <p>The launch result needs reconciliation. Check the Worker list or Ticket before starting another Worker.</p>
+            <p>The launch result needs reconciliation. Check the Worker list before starting another Worker.</p>
             <a href={`/w/${workspaceId}/workers`}>Check Workers</a>
-            {#if ticketContext}<a href={`/w/${workspaceId}/tickets/${encodeURIComponent(ticketContext.ticketId)}`}>Check Ticket</a>{/if}
             <p>Share only the support correlation from Failure details with an authorized operator. It is not a retry key; do not share credentials, raw responses, or internal logs.</p>
           </div>
         {/if}
@@ -660,7 +627,7 @@
       {/if}
       <div class="worker-new-actions">
         <button type="submit" disabled={submitting || !canStartWorker}>
-          {submitting ? (ticketContext ? 'Creating…' : 'Starting…') : (ticketContext ? 'Create Worker' : 'Start Worker')}
+          {submitting ? "Starting…" : "Start Worker"}
         </button>
         <a class="secondary-link" href={`/w/${workspaceId}`}>Cancel</a>
       </div>
@@ -669,14 +636,6 @@
 </section>
 
 <style>
-  .worker-created {
-    display: grid;
-    gap: 0.5rem;
-    padding-block: 1rem;
-    border-block: 1px solid var(--line);
-    overflow-wrap: anywhere;
-  }
   .worker-reconciliation { overflow-wrap: anywhere; margin-block: var(--space-3); }
   .worker-reconciliation p { margin-block: var(--space-2); }
-  .worker-reconciliation a + a { margin-inline-start: var(--space-4); }
 </style>

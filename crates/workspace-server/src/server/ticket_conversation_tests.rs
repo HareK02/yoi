@@ -2,7 +2,6 @@
 // Subject ownership. Only Controller/model execution is replaced by the shared
 // deterministic Runtime backend; acceptance here is not a live model reply.
 use super::*;
-use ticket::{TicketConversationComment, TicketConversationPrincipal};
 
 mod post_edits {
     include!("ticket_post_edit_tests.rs");
@@ -46,9 +45,9 @@ async fn participant(api: &WorkspaceApi, role: &str) -> (String, RuntimeWorkerRe
         server_api::authorization::subject_default_permission_assignment(),
         Default::default(),
     );
-    extend_test_assignment_operations(api, &subject.id, &["ticket.event.add", "ticket.read"]);
-    let body = create_test_assignment_body(api, EMBEDDED_WORKER_RUNTIME_ID, &subject.id).await;
-    bootstrap_test_assignment_session(api, &body);
+    extend_test_subject_operations(api, &subject.id, &["ticket.event.add", "ticket.read"]);
+    let body = create_test_subject_body(api, EMBEDDED_WORKER_RUNTIME_ID, &subject.id).await;
+    bootstrap_test_subject_session(api, &body);
     (subject.id, body)
 }
 
@@ -56,7 +55,7 @@ async fn participant(api: &WorkspaceApi, role: &str) -> (String, RuntimeWorkerRe
 async fn signed_subjects_and_multiple_users_reply_on_one_ticket_without_assignment() {
     let dir = tempfile::tempdir().unwrap();
     init_clean_git_workspace(dir.path());
-    let (mut api, execution) = assignment_test_api_with_recording_backend(dir.path()).await;
+    let (mut api, execution) = subject_test_api_with_recording_backend(dir.path()).await;
     configure_runtime_request_auth(
         &mut api,
         &EMBEDDED_RUNTIME_REQUEST_IDENTITY,
@@ -92,16 +91,6 @@ async fn signed_subjects_and_multiple_users_reply_on_one_ticket_without_assignme
         inputs
             .iter()
             .all(|(_, text)| text.contains(post["event_ref"].as_str().unwrap()))
-    );
-    assert!(
-        api.store
-            .get_current_ticket_role_assignment(
-                TEST_WORKSPACE_ID,
-                &reference.id,
-                TicketAssignmentRole::Orchestrator
-            )
-            .unwrap()
-            .is_none()
     );
     response(
         &api,
@@ -306,7 +295,7 @@ async fn signed_subjects_and_multiple_users_reply_on_one_ticket_without_assignme
 async fn conversation_rejects_spoofing_foreign_recipients_and_revoked_source_without_resend() {
     let dir = tempfile::tempdir().unwrap();
     init_clean_git_workspace(dir.path());
-    let (mut api, execution) = assignment_test_api_with_recording_backend(dir.path()).await;
+    let (mut api, execution) = subject_test_api_with_recording_backend(dir.path()).await;
     configure_runtime_request_auth(
         &mut api,
         &EMBEDDED_RUNTIME_REQUEST_IDENTITY,
@@ -438,147 +427,62 @@ async fn conversation_rejects_spoofing_foreign_recipients_and_revoked_source_wit
 }
 
 #[tokio::test]
-async fn retired_request_apis_reject_new_input_and_replay_legacy_receipts_without_redelivery() {
+async fn retired_routes_are_absent_even_for_the_workspace_owner() {
     let dir = tempfile::tempdir().unwrap();
-    init_clean_git_workspace(dir.path());
-    let (api, execution) = assignment_test_api_with_recording_backend(dir.path()).await;
-    let (subject, _) = participant(&api, "retained-request-recipient").await;
-    let token = seed_test_owner_api_token(&api, "retired-request-owner");
-    let ticket = browser_ticket_backend(&api)
-        .unwrap()
-        .create(ticket::NewTicket::new(
-            "Conversation replaces dedicated requests",
-        ))
+    let api = test_api(dir.path()).await;
+    let owner = seed_test_owner_api_token(&api, "ticket-routes-owner");
+    let backend = browser_ticket_backend(&api).unwrap();
+    let ticket = backend
+        .create(ticket::NewTicket::new("Conversation only"))
         .unwrap();
-    let (account_id, user_id): (String, String) = api.config_store.with_conn(|conn| {
-        Ok(conn.query_row("SELECT w.owner_account_id,u.user_id FROM workspaces w JOIN users u ON u.account_id=w.owner_account_id WHERE w.workspace_id=?1", [TEST_WORKSPACE_ID], |r| Ok((r.get(0)?, r.get(1)?)))?)
-    }).unwrap();
-    let actor = format!(
-        "workspace-user:{}",
-        serde_json::to_string(&(&account_id, &user_id)).unwrap()
-    );
-    let source = crate::store::TicketOrchestratorAssignmentSourceContext::Account {
-        account_id,
-        user_id,
-    };
     let path = format!("/api/w/{TEST_WORKSPACE_ID}/tickets/{}", ticket.id);
-    let assign = json!({"operation_id":"retained-assign", "expected_assignment_id":null, "principal":{"kind":"subject","subject_id":subject}});
-    // This is an explicit old-storage fixture, not admission through a current API.
-    let retained = api
-        .store
-        .seed_legacy_subject_assignment(
-            &TicketRoleAssignmentRecord {
-                workspace_id: TEST_WORKSPACE_ID.into(),
-                ticket_id: ticket.id.clone(),
-                assignment_id: "retained-assignment".into(),
-                role: TicketAssignmentRole::Orchestrator,
-                principal: TicketAssignmentPrincipal::Subject {
-                    subject_id: subject.clone(),
-                },
-                assigned_by: actor.clone(),
-                assigned_at: "2026-10-01T00:00:00Z".into(),
-            },
-            None,
-            "retained-assign-event",
-            "retained-assign",
-            false,
-            &source,
-        )
-        .unwrap();
-    let answer = ticket::TicketAssignmentAnswer {
-        assignment_id: retained.assignment_id.clone(),
-        expected_last_event_id: "retained-assign-event".into(),
-        operation_key: "retained-answer".into(),
-        body: "Original ongoing input".into(),
-    };
-    let original_source = json!({"kind":"assignment_answer","source":source,"actor":actor});
-    let answer_receipt = json!({"assignment_id":retained.assignment_id,"input_event_id":"ticket-event:1","event_index":1});
-    api.config_store.with_conn(|conn| {
-        conn.execute("INSERT INTO typed_ticket_events(workspace_id,ticket_id,event_index,event_ref,kind,body,author,at) VALUES(?1,?2,1,?2||':1','comment',?3,?4,'2026-10-01T00:00:01Z')", rusqlite::params![TEST_WORKSPACE_ID,ticket.id,answer.body,actor])?;
-        conn.execute("INSERT INTO typed_ticket_assignment_comment_inputs(workspace_id,ticket_id,event_index,assignment_id,body) VALUES(?1,?2,1,?3,?4)",rusqlite::params![TEST_WORKSPACE_ID,ticket.id,retained.assignment_id,answer.body])?;
-        conn.execute("INSERT INTO typed_ticket_assignment_tracking_operations(workspace_id,operation_key,ticket_id,input_json,source_context_json,result_json) VALUES(?1,?2,?3,?4,?5,?6)",rusqlite::params![TEST_WORKSPACE_ID,answer.operation_key,ticket.id,json!({"kind":"assignment_answer","answer":answer}).to_string(),original_source.to_string(),answer_receipt.to_string()])?;
-        Ok(())
-    }).unwrap();
-    // Consume retained pending sources through the unchanged recovery path;
-    // receipt replays must not redeliver their already accepted inputs.
-    recover_ticket_notifications(&api);
-    let original = browser_ticket_backend(&api)
-        .unwrap()
-        .show(ticket.id.clone().into())
-        .unwrap();
-    let _ = execution.take_inputs();
-    for _ in 0..2 {
-        let replay = response(
-            &api,
-            human(
-                &token,
-                "PUT",
-                &format!("{path}/assignments/orchestrator"),
-                assign.clone(),
-            ),
-            StatusCode::OK,
-        )
-        .await;
-        assert_eq!(
-            replay["assignment"]["assignment_id"],
-            retained.assignment_id
-        );
-        assert_eq!(
-            response(
-                &api,
-                human(
-                    &token,
-                    "POST",
-                    &format!("{path}/assignment-answer"),
-                    serde_json::to_value(&answer).unwrap()
-                ),
-                StatusCode::OK
-            )
-            .await,
-            answer_receipt
-        );
-    }
-    let mut fresh_assign = assign.clone();
-    fresh_assign["operation_id"] = "new-assign".into();
-    let mut fresh_answer = serde_json::to_value(&answer).unwrap();
-    fresh_answer["operation_key"] = "new-answer".into();
-    for (method, suffix, input) in [
-        ("PUT", "assignments/orchestrator", fresh_assign),
-        ("POST", "assignment-answer", fresh_answer),
-        ("POST", "queue", Value::Null),
-    ] {
-        response(
-            &api,
-            human(&token, method, &format!("{path}/{suffix}"), input),
-            StatusCode::CONFLICT,
-        )
-        .await;
-    }
-    let mut changed = serde_json::to_value(&answer).unwrap();
-    changed["body"] = "Changed old input".into();
-    response(
+    let before = response(
         &api,
-        human(
-            &token,
-            "POST",
-            &format!("{path}/assignment-answer"),
-            changed,
-        ),
-        StatusCode::CONFLICT,
+        human(&owner, "GET", &path, Value::Null),
+        StatusCode::OK,
     )
     .await;
-    assert_eq!(
-        browser_ticket_backend(&api)
+    for old_field in [
+        "assignments",
+        "assignment_tracking",
+        "assignment_diagnostics",
+    ] {
+        assert!(before.get(old_field).is_none(), "{old_field}");
+    }
+    for (method, suffix) in [
+        ("GET", "assignments"),
+        ("PUT", "assignments/orchestrator"),
+        ("DELETE", "assignments/orchestrator"),
+        ("GET", "assignment-tracking/assignments"),
+        ("GET", "assignment-diagnostics"),
+        ("POST", "assignment-answer"),
+        ("POST", "workflow/queue"),
+        ("POST", "queue"),
+    ] {
+        let status = build_router(api.clone())
+            .oneshot(human(
+                &owner,
+                method,
+                &format!("{path}/{suffix}"),
+                json!({}),
+            ))
+            .await
             .unwrap()
-            .show(ticket.id.clone().into())
-            .unwrap(),
-        original
-    );
-    assert!(
-        execution.take_inputs().is_empty(),
-        "legacy replay must not deliver historical requests again"
-    );
-    // An ordinary explicit mention continues the conversation regardless of legacy handling.
-    response(&api,human(&token,"POST",&format!("{path}/conversation-comments"),json!({"operation_key":"ordinary-continuation","body":"Continue here","mentions":[{"kind":"subject","subject_id":subject}],"reply_to":format!("{}:1",ticket.id)})),StatusCode::OK).await;
-    assert_eq!(execution.take_inputs().len(), 1);
+            .status();
+        // The SPA fallback accepts GET but rejects unknown write methods with 405.
+        assert!(
+            matches!(
+                status,
+                StatusCode::NOT_FOUND | StatusCode::METHOD_NOT_ALLOWED
+            ),
+            "{method} {suffix}: {status}"
+        );
+    }
+    let after = response(
+        &api,
+        human(&owner, "GET", &path, Value::Null),
+        StatusCode::OK,
+    )
+    .await;
+    assert_eq!(before, after);
 }

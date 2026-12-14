@@ -1,18 +1,13 @@
 use super::tests::{cases, native_args};
 use super::*;
-use assignment_tracking::authorization_tests::{AuthorizedClient, ticket};
+use authorization_support::{AuthorizedClient, ticket};
 
 #[tokio::test]
 async fn public_operations_require_exact_ticket_grants_on_tool_and_wip() {
     for (kind, input, response) in cases() {
         let operation = match kind {
-            PublicAssignmentKind::Assign => "ticket.assignment.assign",
-            PublicAssignmentKind::Clear => "ticket.assignment.clear",
-            PublicAssignmentKind::Assignments => "ticket.assignment.query",
-            PublicAssignmentKind::Diagnostics => "ticket.assignment.diagnostics",
-            PublicAssignmentKind::Answer => "ticket.assignment.answer",
-            PublicAssignmentKind::ImplementationResult => "ticket.implementation_result.write",
-            PublicAssignmentKind::ImplementationResultQuery => "ticket.implementation_result.read",
+            ReportKind::ImplementationResult => "ticket.implementation_result.write",
+            ReportKind::ImplementationResultQuery => "ticket.implementation_result.read",
         };
         let client = AuthorizedClient::new(response.clone());
         let (_, tool) = definition(client.clone(), kind)();

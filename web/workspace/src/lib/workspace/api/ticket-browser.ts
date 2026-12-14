@@ -16,12 +16,8 @@ import type {
   QueryPage,
   ReviewFinding,
   TicketActionEligibility,
-  TicketAssignmentPrincipal,
-  TicketAssignmentRelease,
   TicketRelatedWorkerResponse,
   TicketRelatedWorkersResponse,
-  TicketAssignmentTracking,
-  TicketAssignmentTrackingProjection,
   TicketCaseAction,
   TicketCaseHistoryEntry,
   TicketClosureJudgment,
@@ -46,12 +42,8 @@ import type {
   TicketBrowseQueryResponse,
   TicketQueryItem,
   TicketQueryResponse,
-  TicketQueueOutcome,
   TicketRef,
   TicketReference,
-  TicketRoleAssignmentMutationResponse,
-  TicketRoleAssignmentRecord,
-  TicketRoleAssignmentSummary,
   TicketSummary,
   TicketTarget,
   WorkspaceTag,
@@ -581,19 +573,6 @@ export function parseTicketListResponse(value: unknown): TicketListResponse {
   };
 }
 
-function parseTicketSentInput(
-  value: unknown,
-  label: string,
-): NonNullable<TicketEventDetail["sent_input"]> {
-  const item = object(value, label);
-  exact(item, ["assignment_id", "body", "body_truncated"], label);
-  return {
-    assignment_id: string(item.assignment_id, `${label}.assignment_id`),
-    body: string(item.body, `${label}.body`),
-    body_truncated: boolean(item.body_truncated, `${label}.body_truncated`),
-  };
-}
-
 export function parseTicketEvent(value: unknown, label = "Ticket post"): TicketEventDetail {
   const item = object(value, label);
   exact(item, [
@@ -616,7 +595,6 @@ export function parseTicketEvent(value: unknown, label = "Ticket post"): TicketE
     "reason",
     "references",
     "sequence",
-    "sent_input",
     "state_field",
     "status",
     "to",
@@ -641,9 +619,6 @@ export function parseTicketEvent(value: unknown, label = "Ticket post"): TicketE
     reason: optionalNullableString(item.reason, `${label}.reason`),
     references: strings(item.references, `${label}.references`),
     sequence: integer(item.sequence, `${label}.sequence`),
-    ...(item.sent_input == null ? {} : {
-      sent_input: parseTicketSentInput(item.sent_input, `${label}.sent_input`),
-    }),
     state_field: optionalNullableString(
       item.state_field,
       `${label}.state_field`,
@@ -673,246 +648,14 @@ function parseTicketEvidenceEvent(
   };
 }
 
-function parseTicketAssignmentPrincipal(
-  value: unknown,
-  label: string,
-): TicketAssignmentPrincipal {
-  const item = object(value, label);
-  const kind = string(item.kind, `${label}.kind`);
-  if (kind === "subject") {
-    exact(item, ["subject_id", "kind"], label);
-    return { kind, subject_id: string(item.subject_id, `${label}.subject_id`) };
-  }
-  if (kind === "user") {
-    exact(item, ["account_id", "kind"], label);
-    return { kind, account_id: string(item.account_id, `${label}.account_id`) };
-  }
-  if (kind === "worker") {
-    exact(item, ["kind", "runtime_id", "worker_id"], label);
-    return {
-      kind,
-      runtime_id: string(item.runtime_id, `${label}.runtime_id`),
-      worker_id: string(item.worker_id, `${label}.worker_id`),
-    };
-  }
-  if (kind === "workspace_agent") {
-    exact(item, ["agent_key", "kind"], label);
-    return { kind, agent_key: string(item.agent_key, `${label}.agent_key`) };
-  }
-  throw new TicketBrowserContractError(`${label}.kind is invalid`);
-}
-
-function parseTicketRoleAssignmentSummary(
-  value: unknown,
-  label: string,
-): TicketRoleAssignmentSummary {
-  const item = object(value, label);
-  exact(item, [
-    "assigned_at",
-    "assigned_by",
-    "assignment_id",
-    "principal",
-    "role",
-  ], label);
-  return {
-    assigned_at: string(item.assigned_at, `${label}.assigned_at`),
-    assigned_by: string(item.assigned_by, `${label}.assigned_by`),
-    assignment_id: string(item.assignment_id, `${label}.assignment_id`),
-    principal: parseTicketAssignmentPrincipal(
-      item.principal,
-      `${label}.principal`,
-    ),
-    role: string(item.role, `${label}.role`),
-  };
-}
-
-function parseTicketRoleAssignmentRecord(
-  value: unknown,
-  label: string,
-): TicketRoleAssignmentRecord {
-  const item = object(value, label);
-  exact(item, [
-    "assigned_at",
-    "assigned_by",
-    "assignment_id",
-    "principal",
-    "role",
-    "ticket_id",
-    "workspace_id",
-  ], label);
-  const role = string(item.role, `${label}.role`);
-  if (!["orchestrator", "worker", "owner", "contributor"].includes(role)) {
-    throw new TicketBrowserContractError(`${label}.role is invalid`);
-  }
-  return {
-    assigned_at: string(item.assigned_at, `${label}.assigned_at`),
-    assigned_by: string(item.assigned_by, `${label}.assigned_by`),
-    assignment_id: string(item.assignment_id, `${label}.assignment_id`),
-    principal: parseTicketAssignmentPrincipal(
-      item.principal,
-      `${label}.principal`,
-    ),
-    role: role as TicketRoleAssignmentRecord["role"],
-    ticket_id: string(item.ticket_id, `${label}.ticket_id`),
-    workspace_id: string(item.workspace_id, `${label}.workspace_id`),
-  };
-}
-
-export function parseAssignmentTracking(
-  value: unknown,
-  label: string,
-): TicketAssignmentTracking {
-  const item = object(value, label);
-  exact(
-    item,
-    ["status", "waiting_reason", "progress", "next_action", "result"],
-    label,
-  );
-  const status = string(item.status, `${label}.status`);
-  if (status !== "waiting" && status !== "inprogress" && status !== "done") {
-    throw new TicketBrowserContractError(`${label}.status is invalid`);
-  }
-  return {
-    status,
-    waiting_reason: optionalNullableString(
-      item.waiting_reason,
-      `${label}.waiting_reason`,
-    ),
-    progress: optionalNullableString(item.progress, `${label}.progress`),
-    next_action: optionalNullableString(
-      item.next_action,
-      `${label}.next_action`,
-    ),
-    result: optionalNullableString(item.result, `${label}.result`),
-  };
-}
-
-function parseAssignmentRelease(
-  value: unknown,
-  label: string,
-): TicketAssignmentRelease {
-  const item = object(value, label);
-  exact(item, [
-    "action",
-    "event_id",
-    "operation_key",
-    "actor",
-    "at",
-    "reason",
-    "replacement_assignment_id",
-    "last_tracking",
-  ], label);
-  const action = string(item.action, `${label}.action`);
-  if (action !== "unassigned" && action !== "replaced") {
-    throw new TicketBrowserContractError(`${label}.action is invalid`);
-  }
-  return {
-    action,
-    event_id: string(item.event_id, `${label}.event_id`),
-    operation_key: optionalNullableString(
-      item.operation_key,
-      `${label}.operation_key`,
-    ),
-    actor: string(item.actor, `${label}.actor`),
-    at: string(item.at, `${label}.at`),
-    reason: optionalNullableString(item.reason, `${label}.reason`),
-    replacement_assignment_id: optionalNullableString(
-      item.replacement_assignment_id,
-      `${label}.replacement_assignment_id`,
-    ),
-    last_tracking: item.last_tracking === undefined
-      ? undefined
-      : item.last_tracking === null
-      ? null
-      : parseAssignmentTracking(item.last_tracking, `${label}.last_tracking`),
-  };
-}
-
-export function parseAssignmentTrackingProjection(
-  value: unknown,
-  label: string,
-): TicketAssignmentTrackingProjection {
-  const item = object(value, label);
-  exact(item, [
-    "workspace_id",
-    "ticket_id",
-    "assignment_id",
-    "role",
-    "principal",
-    "assigned_by",
-    "assigned_at",
-    "release",
-    "current",
-    "tracking",
-    "last_event_id",
-    "updated_at",
-    "migration_diagnostic",
-  ], label);
-  return {
-    workspace_id: string(item.workspace_id, `${label}.workspace_id`),
-    ticket_id: string(item.ticket_id, `${label}.ticket_id`),
-    assignment_id: string(item.assignment_id, `${label}.assignment_id`),
-    role: string(item.role, `${label}.role`),
-    principal: parseTicketAssignmentPrincipal(
-      item.principal,
-      `${label}.principal`,
-    ),
-    assigned_by: string(item.assigned_by, `${label}.assigned_by`),
-    assigned_at: string(item.assigned_at, `${label}.assigned_at`),
-    release: item.release === undefined
-      ? undefined
-      : item.release === null
-      ? null
-      : parseAssignmentRelease(item.release, `${label}.release`),
-    current: boolean(item.current, `${label}.current`),
-    tracking: item.tracking === undefined
-      ? undefined
-      : item.tracking === null
-      ? null
-      : parseAssignmentTracking(item.tracking, `${label}.tracking`),
-    last_event_id: optionalNullableString(
-      item.last_event_id,
-      `${label}.last_event_id`,
-    ),
-    updated_at: optionalNullableString(item.updated_at, `${label}.updated_at`),
-    migration_diagnostic: optionalNullableString(
-      item.migration_diagnostic,
-      `${label}.migration_diagnostic`,
-    ),
-  };
-}
-
 function parseActionEligibility(
   value: unknown,
   label: string,
 ): TicketActionEligibility {
   const item = object(value, label);
-  exact(item, [
-    "blockers",
-    "can_assign_orchestrator",
-    "can_queue",
-    "can_set_parent",
-    "can_start_manual_worker",
-    "can_unassign_orchestrator",
-    "queue_tickets",
-  ], label);
+  exact(item, ["can_set_parent"], label);
   return {
-    blockers: strings(item.blockers, `${label}.blockers`),
-    can_assign_orchestrator: boolean(
-      item.can_assign_orchestrator,
-      `${label}.can_assign_orchestrator`,
-    ),
-    can_queue: boolean(item.can_queue, `${label}.can_queue`),
     can_set_parent: boolean(item.can_set_parent, `${label}.can_set_parent`),
-    can_start_manual_worker: boolean(
-      item.can_start_manual_worker,
-      `${label}.can_start_manual_worker`,
-    ),
-    can_unassign_orchestrator: boolean(
-      item.can_unassign_orchestrator,
-      `${label}.can_unassign_orchestrator`,
-    ),
-    queue_tickets: strings(item.queue_tickets, `${label}.queue_tickets`),
   };
 }
 
@@ -1245,9 +988,6 @@ export function parseTicketDetail(value: unknown): TicketDetail {
     "action_eligibility",
     "artifact_count",
     "artifacts",
-    "assignment_diagnostics",
-    "assignment_tracking",
-    "assignments",
     "closure_history",
     "body",
     "body_truncated",
@@ -1310,20 +1050,6 @@ export function parseTicketDetail(value: unknown): TicketDetail {
     ),
     artifact_count: integer(item.artifact_count, `${label}.artifact_count`),
     artifacts: strings(item.artifacts, `${label}.artifacts`),
-    assignment_diagnostics: strings(
-      item.assignment_diagnostics,
-      `${label}.assignment_diagnostics`,
-    ),
-    assignment_tracking: array(
-      item.assignment_tracking,
-      `${label}.assignment_tracking`,
-      parseAssignmentTrackingProjection,
-    ),
-    assignments: array(
-      item.assignments,
-      `${label}.assignments`,
-      parseTicketRoleAssignmentSummary,
-    ),
     body: string(item.body, `${label}.body`),
     body_truncated: boolean(item.body_truncated, `${label}.body_truncated`),
     created_by: optionalNullableString(item.created_by, `${label}.created_by`),
@@ -1389,38 +1115,6 @@ export function parseTicketRecordRef(value: unknown): TicketRef {
     ),
     slug: string(item.slug, `${label}.slug`),
     status,
-  };
-}
-
-export function parseTicketQueueOutcome(value: unknown): TicketQueueOutcome {
-  const item = object(value, "Ticket queue outcome");
-  exact(item, ["queued_tickets", "requested_ticket"], "Ticket queue outcome");
-  return {
-    queued_tickets: strings(
-      item.queued_tickets,
-      "Ticket queue outcome.queued_tickets",
-    ),
-    requested_ticket: string(
-      item.requested_ticket,
-      "Ticket queue outcome.requested_ticket",
-    ),
-  };
-}
-
-export function parseTicketRoleAssignmentMutationResponse(
-  value: unknown,
-): TicketRoleAssignmentMutationResponse {
-  const label = "Ticket assignment response";
-  const item = object(value, label);
-  exact(item, ["assignment", "ticket_id", "workspace_id"], label);
-  return {
-    assignment: item.assignment === undefined
-      ? undefined
-      : item.assignment === null
-      ? null
-      : parseTicketRoleAssignmentRecord(item.assignment, `${label}.assignment`),
-    ticket_id: string(item.ticket_id, `${label}.ticket_id`),
-    workspace_id: string(item.workspace_id, `${label}.workspace_id`),
   };
 }
 
@@ -1936,7 +1630,7 @@ export function parseTicketBrowseQueryResponse(value: unknown): TicketBrowseQuer
       const item = object(value, label);
       exact(item, [
         "id", "resource_key", "title", "state", "updated_at", "tags",
-        "current_closure", "assignment_tracking",
+        "current_closure",
       ], label);
       return {
         id: string(item.id, `${label}.id`),
@@ -1948,9 +1642,6 @@ export function parseTicketBrowseQueryResponse(value: unknown): TicketBrowseQuer
         current_closure: item.current_closure == null
           ? item.current_closure as null | undefined
           : parseClosure(item.current_closure, `${label}.current_closure`),
-        assignment_tracking: array(
-          item.assignment_tracking, `${label}.assignment_tracking`, parseAssignmentTrackingProjection,
-        ),
       };
     }),
   };
@@ -1972,7 +1663,6 @@ export function parseTicketQueryResponse(value: unknown): TicketQueryResponse {
       (value, label): TicketQueryItem => {
         const item = object(value, label);
         exact(item, [
-          "assignment_tracking",
           "blocker_count",
           "closure_operation_key",
           "content_digest",
@@ -2004,11 +1694,6 @@ export function parseTicketQueryResponse(value: unknown): TicketQueryResponse {
           title: string(item.title, `${label}.title`),
           state: parseTicketState(item.state, `${label}.state`),
           priority: string(item.priority, `${label}.priority`),
-          assignment_tracking: array(
-            item.assignment_tracking,
-            `${label}.assignment_tracking`,
-            parseAssignmentTrackingProjection,
-          ),
           tags: array(item.tags, `${label}.tags`, parseWorkspaceTag),
           blocker_count: integer(item.blocker_count, `${label}.blocker_count`),
           unresolved_blocker_count: integer(
@@ -2115,17 +1800,9 @@ export function parseTicketRelatedWorker(
         `${label}.provenance.operation_key`,
       ),
     };
-  } else if (provenance.kind === "legacy_assignment") {
-    exact(provenance, ["kind", "assignment_id", "role"], `${label}.provenance`);
-    const role = string(provenance.role, `${label}.provenance.role`);
-    source = {
-      kind: "legacy_assignment",
-      assignment_id: string(
-        provenance.assignment_id,
-        `${label}.provenance.assignment_id`,
-      ),
-      role,
-    };
+  } else if (provenance.kind === "historical") {
+    exact(provenance, ["kind"], `${label}.provenance`);
+    source = { kind: "historical" };
   } else {
     throw new TicketBrowserContractError(`${label}.provenance.kind is invalid`);
   }

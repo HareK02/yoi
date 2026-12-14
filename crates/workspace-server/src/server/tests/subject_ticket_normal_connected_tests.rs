@@ -1,5 +1,5 @@
 //! Ordinary Subject create -> canonical configuration -> body start -> public
-//! Ticket/Coder tools -> real Workdir edit/command/result -> current body tracking.
+//! Ticket/Coder tools -> real Workdir edit/command/result -> current body evaluation.
 //! Signed Backend/Runtime, builtin Profiles, Controller, policy and stores are real;
 //! only model decisions are scripted. This no-MR scenario submits no Flow;
 //! it is not evidence of live-model behavior or of MR review/integration.
@@ -55,26 +55,12 @@ fn messages(request: &agen::llm_client::Request) -> String {
         .collect::<Vec<_>>()
         .join("\n")
 }
-fn tracking_row(value: &Value) -> &Value {
-    value
-        .as_array()
-        .expect("tracking rows")
-        .first()
-        .expect("current assignment")
-}
-fn handling(ticket: &str, row: &Value, key: &str, result: &str) -> Value {
-    json!({"ticket":ticket,"assignment_id":row["assignment_id"],
-        "expected_last_event_id":row["last_event_id"],"operation_key":key,
-        "tracking":{"status":"done","waiting_reason":null,"progress":null,
-            "next_action":null,"result":result}})
-}
 // Creation is deliberately idle and Ticket-free. Record involvement separately
 // from observing/managing the exact live connections, then submit typed input.
-fn assign_and_submit(
+fn relate_and_submit(
     request: &agen::llm_client::Request,
     prefix: &str,
     ticket: &str,
-    row: &Value,
     spawned: &Value,
     spawn: &Value,
     segments: Value,
@@ -155,10 +141,6 @@ fn assign_and_submit(
     assert_eq!(claimed["runtime_id"], spawned["runtime_id"]);
     assert_eq!(claimed["worker_id"], spawned["worker_id"]);
     assert_eq!(claimed["provenance"]["kind"], "added");
-    assert!(
-        row["assignment_id"].is_string(),
-        "Subject responsibility remains separate"
-    );
     let replay_id = format!("{prefix}-involvement-replay");
     let Some(replayed) = success(request, &replay_id) else {
         return Some(call(
@@ -217,7 +199,7 @@ fn assign_and_submit(
             &submit_id,
             "WorkerSendInput",
             json!({
-            "target":worker["target"],"content":"Implement the confirmed Ticket assignment",
+            "target":worker["target"],"content":"Implement the Ticket request",
             "segments":segments}),
         ));
     };
@@ -265,17 +247,6 @@ impl NormalModel {
                 .iter()
                 .any(|post| post["body"] == "normal discussion")
         );
-        let tracking_id = format!("{tag}-assignment");
-        let Some(tracking) = success(request, &tracking_id) else {
-            return call(
-                request,
-                &tracking_id,
-                "TicketAssignmentTrackingQuery",
-                json!({"ticket":ticket}),
-            );
-        };
-        let row = tracking_row(&tracking);
-        assert_eq!(row["principal"]["subject_id"], input["subject"]);
         let result_id = if recover {
             input["result_id"].as_str().unwrap().to_owned()
         } else {
@@ -309,11 +280,10 @@ impl NormalModel {
                     input["spawn"].clone(),
                 );
             };
-            if let Some(events) = assign_and_submit(
+            if let Some(events) = relate_and_submit(
                 request,
                 "normal",
                 ticket,
-                row,
                 &spawned,
                 &input["spawn"],
                 json!([{"kind":"text","content":format!("{EDITOR}{}",json!({"ticket":ticket,"content":input["content"]}))}]),
@@ -368,20 +338,6 @@ impl NormalModel {
             assert!(
                 text.contains("ordinary Subject edit") && text.contains("exit_code"),
                 "{text}"
-            );
-        }
-        let update_id = format!("{tag}-tracking");
-        if success(request, &update_id).is_none() {
-            return call(
-                request,
-                &update_id,
-                "TicketAssignmentTrackingUpdate",
-                handling(
-                    ticket,
-                    row,
-                    &format!("{tag}-evaluated-{ticket}"),
-                    &result_id,
-                ),
             );
         }
         if self.seen.lock().unwrap().insert(format!("{tag}:{ticket}")) {
@@ -547,15 +503,6 @@ async fn send(
     .await;
     assert_eq!(result["delivery"]["state"], "accepted", "{result}");
 }
-fn persisted_tracking(h: &ConnectedWorkerHarness, ticket: &str) -> Value {
-    serde_json::to_value(
-        h.api
-            .store
-            .list_current_ticket_assignment_tracking(TEST_WORKSPACE_ID, ticket)
-            .unwrap(),
-    )
-    .unwrap()
-}
 async fn next(rx: &mut tokio::sync::mpsc::Receiver<Value>) -> Value {
     tokio::time::timeout(LIMIT, rx.recv())
         .await
@@ -564,7 +511,7 @@ async fn next(rx: &mut tokio::sync::mpsc::Receiver<Value>) -> Value {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 8)]
-async fn ordinary_two_subjects_builtin_coders_edit_validate_save_evaluate_and_track() {
+async fn ordinary_two_subjects_builtin_coders_edit_validate_save_and_evaluate() {
     crate::restore_test_environment::require_restore_test_environment();
     let (edited, mut edits) = tokio::sync::mpsc::channel(4);
     let (evaluated, mut evaluations) = tokio::sync::mpsc::channel(8);
@@ -634,8 +581,6 @@ async fn ordinary_two_subjects_builtin_coders_edit_validate_save_evaluate_and_tr
                 .success()
         );
         // Carry the actual creation assignments through canonical enrollment.
-        // Tailored child handling authority is tested separately at the signed
-        // router boundary, without replaying this entire connected scenario.
         super::super::chat_tests::adopt_chat_defaults(&h.api, &h.owner).await;
         assert_eq!(
             subjects.current_subject_policy(&subject).unwrap().unwrap(),
@@ -685,8 +630,6 @@ async fn ordinary_two_subjects_builtin_coders_edit_validate_save_evaluate_and_tr
             .meta
             .resource_key
             .unwrap();
-        let _assigned = ok(&h, "PUT", &format!("/api/w/{TEST_WORKSPACE_ID}/tickets/{ticket}/assignments/orchestrator"),
-            json!({"operation_id":format!("ordinary-assign-{label}"),"expected_assignment_id":null,"principal":{"kind":"subject","subject_id":subject}})).await;
         let conversation = ok(
             &h,
             "POST",
@@ -754,16 +697,6 @@ async fn ordinary_two_subjects_builtin_coders_edit_validate_save_evaluate_and_tr
             .output()
             .unwrap();
         assert!(clean.status.success() && clean.stdout.is_empty());
-        let row = h
-            .api
-            .store
-            .list_current_ticket_assignment_tracking(TEST_WORKSPACE_ID, ticket)
-            .unwrap()
-            .remove(0);
-        assert_eq!(
-            row.tracking.unwrap().status,
-            ticket::TicketAssignmentTrackingStatus::Done
-        );
         assert_eq!(
             h.api.authority.ticket(ticket).unwrap().state,
             server_api::BrowserTicketState::Open
@@ -785,10 +718,6 @@ async fn ordinary_two_subjects_builtin_coders_edit_validate_save_evaluate_and_tr
                 .iter()
                 .any(|text| text.contains("implementation-result:"))
         );
-        // The ordinary Coder cannot self-report through the signed endpoint.
-        // The separate subject_handling_authority test grants the update key
-        // explicitly and proves rejection by current-body ownership, independent
-        // of capability denial or the bounded Coder Profile's Tool set.
         let child = h.api.config_store.with_conn(|conn| {
             conn.query_row("SELECT runtime_id,worker_id FROM ticket_implementation_results WHERE workspace_id=?1 AND result_id=?2",
                 rusqlite::params![TEST_WORKSPACE_ID,results[ticket]["result_id"].as_str().unwrap()],
@@ -814,27 +743,6 @@ async fn ordinary_two_subjects_builtin_coders_edit_validate_save_evaluate_and_tr
             } if subject_id == input["subject"].as_str().unwrap()
                 && runtime_id == &source.runtime_id && worker_id == &source.worker_id
         ));
-        let tracking = persisted_tracking(&h, ticket);
-        let mut denied = handling(
-            ticket,
-            tracking_row(&tracking),
-            "background-must-not-report",
-            "not a Subject judgment",
-        );
-        denied.as_object_mut().unwrap().remove("ticket");
-        let (status, error) = connected_authorization_post(
-            &h.backend_url,
-            &h.identity,
-            &child,
-            &format!("/workspaces/{TEST_WORKSPACE_ID}/tickets/{ticket}/assignment-tracking"),
-            &denied,
-        )
-        .await;
-        assert_eq!(
-            status,
-            StatusCode::FORBIDDEN,
-            "ordinary background self-report denied: {error}"
-        );
     }
 
     // Restore reads the canonical result rather than spawning a duplicate Coder.
@@ -883,136 +791,4 @@ async fn ordinary_two_subjects_builtin_coders_edit_validate_save_evaluate_and_tr
     );
     assert_eq!(h.api.config_store.with_conn(|conn|conn.query_row("SELECT count(*) FROM ticket_implementation_results WHERE workspace_id=?1 AND ticket_id=?2",
         rusqlite::params![TEST_WORKSPACE_ID,ticket],|row|row.get::<_,i64>(0)).map_err(Into::into)).unwrap(),1);
-
-    // Reassignment fences the former body even though its operation capability
-    // remains unchanged. It does not automatically start/restore any Worker.
-    let tracking = persisted_tracking(&h, ticket);
-    let old_row = tracking_row(&tracking);
-    let reassigned = ok(
-        &h,
-        "PUT",
-        &format!("/api/w/{TEST_WORKSPACE_ID}/tickets/{ticket}/assignments/orchestrator"),
-        json!({"operation_id":"ordinary-reassign","expected_assignment_id":old_row["assignment_id"],
-            "principal":{"kind":"subject","subject_id":cases[1].0["subject"]}}),
-    )
-    .await;
-    assert_ne!(
-        reassigned["assignment"]["assignment_id"],
-        old_row["assignment_id"]
-    );
-    let mut stale = handling(
-        ticket,
-        old_row,
-        "old-subject-must-not-report",
-        "stale result",
-    );
-    stale.as_object_mut().unwrap().remove("ticket");
-    let (status, error) = connected_authorization_post(
-        &h.backend_url,
-        &h.identity,
-        &RuntimeWorkerRef::new(
-            CONNECTED_RUNTIME,
-            restored["body"]["current"]["worker_id"].as_str().unwrap(),
-        ),
-        &format!("/workspaces/{TEST_WORKSPACE_ID}/tickets/{ticket}/assignment-tracking"),
-        &stale,
-    )
-    .await;
-    assert_eq!(
-        status,
-        StatusCode::CONFLICT,
-        "replaced assignment CAS: {error}"
-    );
-    let current = persisted_tracking(&h, ticket);
-    let mut unauthorized = handling(
-        ticket,
-        tracking_row(&current),
-        "former-subject-current-row",
-        "not the assignee",
-    );
-    unauthorized.as_object_mut().unwrap().remove("ticket");
-    let (status, error) = connected_authorization_post(
-        &h.backend_url,
-        &h.identity,
-        &RuntimeWorkerRef::new(
-            CONNECTED_RUNTIME,
-            restored["body"]["current"]["worker_id"].as_str().unwrap(),
-        ),
-        &format!("/workspaces/{TEST_WORKSPACE_ID}/tickets/{ticket}/assignment-tracking"),
-        &unauthorized,
-    )
-    .await;
-    assert_eq!(
-        status,
-        StatusCode::CONFLICT,
-        "former Subject with current CAS cannot act: {error}"
-    );
-    assert!(
-        error["message"]
-            .as_str()
-            .unwrap()
-            .contains("authenticated Subject does not own this assignment"),
-        "{error}"
-    );
-    assert_eq!(persisted_tracking(&h, ticket), current);
-    let next_subject = cases[1].0["subject"].as_str().unwrap();
-    super::super::chat_tests::adopt_subject_policy(&h.api,&h.owner,next_subject,
-        r#"{ sets = ["conversation", "work-coordination"]; exclude_namespaces = [{ namespace = "ticket"; keys = ["ticket.assignment.update"]; }]; }"#,"{}").await;
-    let tracking_path =
-        format!("/workspaces/{TEST_WORKSPACE_ID}/tickets/{ticket}/assignment-tracking");
-    let before = persisted_tracking(&h, ticket);
-    let mut revoked = handling(
-        ticket,
-        tracking_row(&before),
-        "revoked-must-not-report",
-        "revoked result",
-    );
-    revoked.as_object_mut().unwrap().remove("ticket");
-    let (status, error) = connected_authorization_post(
-        &h.backend_url,
-        &h.identity,
-        &RuntimeWorkerRef::new(
-            CONNECTED_RUNTIME,
-            cases[1].3["current"]["worker_id"].as_str().unwrap(),
-        ),
-        &tracking_path,
-        &revoked,
-    )
-    .await;
-    assert_eq!(
-        status,
-        StatusCode::FORBIDDEN,
-        "current body must recheck excluded capability: {error}"
-    );
-    assert_eq!(persisted_tracking(&h, ticket), before);
-    super::super::chat_tests::adopt_subject_policy(&h.api, &h.owner, next_subject, "{}", "{}")
-        .await;
-    let empty = subjects
-        .current_subject_policy(next_subject)
-        .unwrap()
-        .unwrap();
-    assert!(empty.execution.grants.is_empty() && empty.delegation.grants.is_empty());
-    let (status, error) = connected_authorization_post(
-        &h.backend_url,
-        &h.identity,
-        &RuntimeWorkerRef::new(
-            CONNECTED_RUNTIME,
-            cases[1].3["current"]["worker_id"].as_str().unwrap(),
-        ),
-        &tracking_path,
-        &revoked,
-    )
-    .await;
-    assert_eq!(
-        status,
-        StatusCode::FORBIDDEN,
-        "explicit empty does not revive default: {error}"
-    );
-    assert_eq!(
-        subjects
-            .current_subject_policy(next_subject)
-            .unwrap()
-            .unwrap(),
-        empty
-    );
 }

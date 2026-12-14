@@ -1,11 +1,11 @@
 #![doc = include_str!("../README.md")]
 //!
-//! Case state, classification, delegation handling, Worker execution, and MR evidence
+//! Case state, classification, conversation, Worker execution, and MR evidence
 //! are separate authorities. An open case is not queued or authorized to start work;
 //! a closed case records a judgment, not necessarily fulfilled requirements.
 //! Historical completion events remain history rather than current case operations.
-//! The Workspace host owns authentication, delivery/start fences, and operational work
-//! release. Case changes do not assign or start/stop Workers, grant resources, or integrate MRs.
+//! The Workspace host owns authentication and operation/resource authorization.
+//! Case changes do not start/stop Workers, grant resources, or integrate MRs.
 //! Workers use the scoped Workspace API; repository-local Ticket trees are not authority.
 //! New work after reopening needs explicit routing/claim; reopening restores no execution rights.
 
@@ -25,15 +25,6 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use thiserror::Error;
 
-mod assignment_answer;
-mod comment_inputs;
-pub use assignment_answer::*;
-mod assignment_tracking;
-mod worker_assignment_history;
-pub use worker_assignment_history::{
-    TicketWorkerAssignmentHistoryPage, TicketWorkerAssignmentHistoryQuery,
-    TicketWorkerAssignmentRecord, sqlite_ticket_worker_assignment_history,
-};
 pub mod config;
 mod content_changes;
 mod conversation;
@@ -56,9 +47,11 @@ pub use related_workers::{
 };
 pub mod service_outbox;
 mod sqlite_schema;
-mod subject_assignment;
 mod tags;
-pub use assignment_tracking::*;
+/// Frozen DDL for Host migrations through Ticket component 19 only.
+#[doc(hidden)]
+pub const TICKET_ASSIGNMENT_SCHEMA_SQL: &str =
+    include_str!("sqlite_schema/retained_assignments.sql");
 pub use tags::{
     TagListRequest, TicketTagSetRequest, WorkspaceTag, WorkspaceTagAction, WorkspaceTagMutation,
 };
@@ -768,7 +761,6 @@ pub struct NewTicket {
     pub labels: Vec<String>,
     pub body: MarkdownText,
     pub author: Option<String>,
-    pub assignee: Option<String>,
     pub readiness: Option<String>,
     pub risk_flags: Vec<String>,
     pub workflow_state: Option<TicketState>,
@@ -788,7 +780,6 @@ impl NewTicket {
             labels: Vec::new(),
             body: MarkdownText::new(DEFAULT_TICKET_BODY),
             author: None,
-            assignee: None,
             readiness: None,
             risk_flags: Vec::new(),
             workflow_state: None,
@@ -1582,7 +1573,6 @@ pub struct TicketMeta {
     #[serde(default)]
     pub created_by: Option<String>,
     pub updated_at: Option<String>,
-    pub assignee: Option<String>,
     pub readiness: Option<String>,
     pub risk_flags: Vec<String>,
     /// Case state only; field name retained temporarily, never execution progress.
@@ -1659,19 +1649,8 @@ pub struct TicketDocument {
     pub raw_frontmatter: BTreeMap<String, String>,
 }
 
-/// Frozen continuing-input payload, independent of the editable comment body.
-/// Assignment is retained delivery context, never required for ordinary conversation.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
-#[serde(deny_unknown_fields)]
-pub struct TicketSentInput {
-    pub assignment_id: String,
-    pub body: String,
-}
-
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct TicketEvent {
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub sent_input: Option<TicketSentInput>,
     /// Persisted identity, independent of display position and legacy event_id attributes.
     #[serde(default)]
     pub event_ref: String,
@@ -2185,6 +2164,8 @@ impl SqliteTicketBackend {
         Ok(backend)
     }
 
+    /// Trusted Host audit metadata, never a grant. Callers must authenticate and
+    /// authorize each operation independently, including receipt replay.
     pub fn with_event_attributes(mut self, attributes: BTreeMap<String, String>) -> Self {
         self.event_attributes = attributes;
         self
@@ -2453,53 +2434,6 @@ impl SqliteTicketBackend {
         finish_sqlite_transaction(&conn, op(&conn))
     }
 
-    /// The server supplies these attributes from authenticated runtime context.
-    /// The live assignment lookup must stay inside the mutation's write transaction:
-    /// an earlier server precheck alone cannot fence a concurrent release.
-    fn require_active_source_assignment(&self, conn: &Connection, ticket_id: &str) -> Result<()> {
-        if self
-            .event_attributes
-            .get("source_actor_role")
-            .map(String::as_str)
-            != Some("ticket_worker")
-            && !self.event_attributes.contains_key("source_assignment_id")
-        {
-            return Ok(());
-        }
-        if self
-            .event_attributes
-            .get("source_actor_role")
-            .map(String::as_str)
-            != Some("ticket_worker")
-        {
-            return Err(TicketError::Conflict(
-                "source assignment requires authenticated ticket_worker role".into(),
-            ));
-        }
-        let required = |key: &str| {
-            self.event_attributes
-                .get(key)
-                .filter(|value| !value.trim().is_empty())
-                .ok_or_else(|| {
-                    TicketError::Conflict(format!(
-                        "Ticket mutation requires authenticated {key} for an active assignment"
-                    ))
-                })
-        };
-        let runtime_id = required("source_runtime_id")?;
-        let worker_id = required("source_worker_id")?;
-        let assignment_id = required("source_assignment_id")?;
-        let active = conn.query_row(
-            "SELECT 1 FROM ticket_active_worker_assignments WHERE workspace_id = ?1 AND ticket_id = ?2 AND runtime_id = ?3 AND worker_id = ?4 AND assignment_id = ?5 LIMIT 1",
-            params![self.workspace_id, ticket_id, runtime_id, worker_id, assignment_id],
-            |_| Ok(()),
-        ).optional().map_err(sqlite_err)?.is_some();
-        if !active {
-            return Err(TicketError::Conflict("Ticket mutation source assignment is no longer active for this exact runtime/worker/Ticket identity".to_owned()));
-        }
-        Ok(())
-    }
-
     fn insert_case_history(
         &self,
         conn: &Connection,
@@ -2675,9 +2609,9 @@ impl SqliteTicketBackend {
 
     fn insert_ticket(&self, conn: &Connection, ticket: &Ticket) -> Result<()> {
         conn.execute(r#"INSERT INTO typed_tickets
-            (workspace_id, ticket_id, slug, title, status, kind, priority, created_by, created_at, updated_at, assignee, readiness, workflow_state, workflow_state_explicit, queued_by, queued_at, resolution)
-            VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17)"#,
-            params![self.workspace_id, ticket.meta.id, ticket.meta.slug, ticket.meta.title, ticket.meta.status.as_str(), ticket.meta.kind, ticket.meta.priority, ticket.meta.created_by, ticket.meta.created_at, ticket.meta.updated_at, ticket.meta.assignee, ticket.meta.readiness, ticket.meta.workflow_state.as_str(), if ticket.meta.workflow_state_explicit { 1 } else { 0 }, ticket.meta.queued_by, ticket.meta.queued_at, ticket.resolution.as_ref().map(|body| body.as_str())]
+            (workspace_id, ticket_id, slug, title, status, kind, priority, created_by, created_at, updated_at, readiness, workflow_state, workflow_state_explicit, queued_by, queued_at, resolution)
+            VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16)"#,
+            params![self.workspace_id, ticket.meta.id, ticket.meta.slug, ticket.meta.title, ticket.meta.status.as_str(), ticket.meta.kind, ticket.meta.priority, ticket.meta.created_by, ticket.meta.created_at, ticket.meta.updated_at, ticket.meta.readiness, ticket.meta.workflow_state.as_str(), if ticket.meta.workflow_state_explicit { 1 } else { 0 }, ticket.meta.queued_by, ticket.meta.queued_at, ticket.resolution.as_ref().map(|body| body.as_str())]
         ).map_err(sqlite_err)?;
         self.replace_ticket_targets(conn, &ticket.meta.id, &ticket.meta.targets)?;
         self.insert_ordered_values(
@@ -2788,7 +2722,7 @@ impl SqliteTicketBackend {
         Ok(())
     }
     fn ticket_meta_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<TicketMeta> {
-        let state_raw: String = row.get(12)?;
+        let state_raw: String = row.get(11)?;
         Ok(TicketMeta {
             id: row.get(0)?,
             resource_key: None,
@@ -2799,15 +2733,14 @@ impl SqliteTicketBackend {
             priority: row.get(5)?,
             labels: Vec::new(),
             created_at: row.get(6)?,
-            created_by: row.get(16)?,
+            created_by: row.get(15)?,
             updated_at: row.get(7)?,
-            assignee: row.get(8)?,
-            readiness: row.get(9)?,
+            readiness: row.get(8)?,
             risk_flags: Vec::new(),
-            workflow_state: parse_sql_case_state(&state_raw, 12)?,
-            workflow_state_explicit: row.get::<_, i64>(13)? != 0,
-            queued_by: row.get(14)?,
-            queued_at: row.get(15)?,
+            workflow_state: parse_sql_case_state(&state_raw, 11)?,
+            workflow_state_explicit: row.get::<_, i64>(12)? != 0,
+            queued_by: row.get(13)?,
+            queued_at: row.get(14)?,
             targets: Vec::new(),
             raw: BTreeMap::new(),
         })
@@ -2816,8 +2749,8 @@ impl SqliteTicketBackend {
     fn load_ticket(&self, conn: &Connection, ticket_id: &str) -> Result<Ticket> {
         #[cfg(test)]
         self.full_ticket_load_count.fetch_add(1, Ordering::SeqCst);
-        let (mut meta, body, resolution): (TicketMeta, String, Option<String>) = conn.query_row(r#"SELECT ticket_id, slug, title, status, kind, priority, created_at, updated_at, assignee, readiness, (SELECT body FROM typed_ticket_events e WHERE e.workspace_id = typed_tickets.workspace_id AND e.ticket_id = typed_tickets.ticket_id AND e.event_index = -1), resolution, workflow_state, workflow_state_explicit, queued_by, queued_at, created_by FROM typed_tickets WHERE workspace_id = ?1 AND ticket_id = ?2"#,
-            params![self.workspace_id, ticket_id], |row| Ok((Self::ticket_meta_from_row(row)?, row.get(10)?, row.get(11)?))).optional().map_err(sqlite_err)?.ok_or_else(|| TicketError::NotFound(ticket_id.to_string()))?;
+        let (mut meta, body, resolution): (TicketMeta, String, Option<String>) = conn.query_row(r#"SELECT ticket_id, slug, title, status, kind, priority, created_at, updated_at, readiness, (SELECT body FROM typed_ticket_events e WHERE e.workspace_id = typed_tickets.workspace_id AND e.ticket_id = typed_tickets.ticket_id AND e.event_index = -1), resolution, workflow_state, workflow_state_explicit, queued_by, queued_at, created_by FROM typed_tickets WHERE workspace_id = ?1 AND ticket_id = ?2"#,
+            params![self.workspace_id, ticket_id], |row| Ok((Self::ticket_meta_from_row(row)?, row.get(9)?, row.get(10)?))).optional().map_err(sqlite_err)?.ok_or_else(|| TicketError::NotFound(ticket_id.to_string()))?;
         meta.resource_key = Self::resource_key_for(conn, &self.workspace_id, ticket_id)?;
         meta.targets = self.load_ticket_targets(conn, ticket_id)?;
         meta.labels = self.load_ordered_values(conn, "typed_ticket_labels", "label", ticket_id)?;
@@ -2968,13 +2901,7 @@ impl SqliteTicketBackend {
             let mut attributes = self.load_event_attributes(conn, ticket_id, index)?;
             attributes.insert("event_id".to_string(), event_ref.clone());
             attributes.insert("event_sequence".to_string(), index.to_string());
-            let sent_input = conn.query_row(
-                "SELECT assignment_id, body FROM typed_ticket_assignment_comment_inputs WHERE workspace_id=?1 AND ticket_id=?2 AND event_index=?3",
-                params![self.workspace_id, ticket_id, index],
-                |row| Ok(TicketSentInput { assignment_id: row.get(0)?, body: row.get(1)? }),
-            ).optional().map_err(sqlite_err)?;
             events.push(TicketEvent {
-                sent_input,
                 event_ref,
                 is_initial: index == -1,
                 edited_at,
@@ -3053,7 +2980,7 @@ impl SqliteTicketBackend {
         conn: &Connection,
         filter: TicketListQuery,
     ) -> Result<Vec<TicketSummary>> {
-        let mut stmt = conn.prepare(r#"SELECT ticket_id, slug, title, status, kind, priority, created_at, updated_at, assignee, readiness, NULL, resolution, workflow_state, workflow_state_explicit, queued_by, queued_at, created_by FROM typed_tickets WHERE workspace_id = ?1 ORDER BY ticket_id ASC"#).map_err(sqlite_err)?;
+        let mut stmt = conn.prepare(r#"SELECT ticket_id, slug, title, status, kind, priority, created_at, updated_at, readiness, NULL, resolution, workflow_state, workflow_state_explicit, queued_by, queued_at, created_by FROM typed_tickets WHERE workspace_id = ?1 ORDER BY ticket_id ASC"#).map_err(sqlite_err)?;
         let rows = stmt
             .query_map(params![self.workspace_id], Self::ticket_meta_from_row)
             .map_err(sqlite_err)?;
@@ -3284,7 +3211,6 @@ impl TicketBackend for SqliteTicketBackend {
                 created_at: Some(now.clone()),
                 created_by: created_by.clone(),
                 updated_at: Some(now.clone()),
-                assignee: input.assignee,
                 readiness: input.readiness,
                 risk_flags: input.risk_flags,
                 workflow_state: state,
@@ -3315,7 +3241,6 @@ impl TicketBackend for SqliteTicketBackend {
                     raw_frontmatter: BTreeMap::new(),
                 },
                 events: vec![TicketEvent {
-                    sent_input: None,
                     event_ref: String::new(),
                     is_initial: true,
                     edited_at: None,
@@ -3482,7 +3407,6 @@ impl TicketBackend for SqliteTicketBackend {
                 conn,
                 &ticket_id,
                 &TicketEvent {
-                    sent_input: None,
                     event_ref: String::new(),
                     is_initial: false,
                     edited_at: None,
@@ -3520,7 +3444,6 @@ impl TicketBackend for SqliteTicketBackend {
                 conn,
                 &ticket_id,
                 &TicketEvent {
-                    sent_input: None,
                     event_ref: String::new(),
                     is_initial: false,
                     edited_at: None,
@@ -3574,7 +3497,10 @@ impl TicketBackend for SqliteTicketBackend {
         self.with_write(|conn| {
             let ticket_id = self.resolve_ticket_id(conn, ticket.into())?;
             let previous = self.load_ticket(conn, &ticket_id)?;
-            let source = ["source_runtime_id", "source_worker_id", "source_actor_role", "source_assignment_id"].map(|key| self.event_attributes.get(key));
+            // Preserve the v1 fingerprint layout (including the reserved null slot)
+            // for ordinary case operation retries across the schema upgrade.
+            let attributes = &self.event_attributes;
+            let source = [attributes.get("source_runtime_id"), attributes.get("source_worker_id"), attributes.get("source_actor_role"), None];
             let fingerprint_input = serde_json::to_vec(&("ticket.case-update.v1", &ticket_id, &request, source)).map_err(sqlite_err)?;
             let fingerprint = Sha256::digest(fingerprint_input).iter().map(|byte| format!("{byte:02x}")).collect::<String>();
             let receipt = conn.query_row("SELECT request_fingerprint FROM typed_ticket_case_history WHERE workspace_id = ?1 AND ticket_id = ?2 AND operation_key = ?3", params![self.workspace_id, ticket_id, request.operation_key], |row| row.get::<_, String>(0)).optional().map_err(sqlite_err)?;
@@ -3585,7 +3511,6 @@ impl TicketBackend for SqliteTicketBackend {
             if previous.events.iter().any(|event| event.attributes.get("operation_key") == Some(&request.operation_key)) {
                 return Err(TicketError::OperationFingerprintMismatch { operation_key: request.operation_key.clone() });
             }
-            self.require_active_source_assignment(conn, &ticket_id)?;
             let actual = ticket_content_digest(&previous);
             if actual != request.expected_content_digest { return Err(TicketError::StaleContent { expected: request.expected_content_digest.clone(), actual }); }
             if previous.meta.workflow_state != request.expected_state { return Err(TicketError::StaleWorkflowState { expected: request.expected_state.to_string(), actual: previous.meta.workflow_state.to_string() }); }
@@ -3601,7 +3526,7 @@ impl TicketBackend for SqliteTicketBackend {
             self.insert_case_history(conn, &ticket_id, &entry, &fingerprint)?;
             conn.execute("UPDATE typed_tickets SET workflow_state = ?3, workflow_state_explicit = 1, status = ?3, updated_at = ?4, resolution = CASE WHEN ?3 = 'closed' THEN ?5 ELSE NULL END WHERE workspace_id = ?1 AND ticket_id = ?2", params![self.workspace_id, ticket_id, state.as_str(), at, request.explanation]).map_err(sqlite_err)?;
             let kind = if matches!(request.action, TicketCaseAction::Close { .. }) { TicketEventKind::Close } else { TicketEventKind::StateChanged };
-            self.insert_event(conn, &ticket_id, &TicketEvent { sent_input: None, event_ref: String::new(), is_initial: false, edited_at: None, edited_by: None,
+            self.insert_event(conn, &ticket_id, &TicketEvent { event_ref: String::new(), is_initial: false, edited_at: None, edited_by: None,
                 heading: Some(kind.heading()), kind, author: Some(entry.author), at: Some(at), status: Some(state.to_string()), from: Some(previous.meta.workflow_state.to_string()), to: Some(state.to_string()), reason: Some(request.explanation.clone()), state_field: Some("case".into()), body: MarkdownText::new(&request.explanation), references: request.references.clone(),
                 attributes: BTreeMap::from([("operation_key".into(), request.operation_key.clone()), ("fingerprint_version".into(), "case-update-v1".into()), ("request_fingerprint".into(), fingerprint.clone()), ("case_action".into(), serde_json::to_string(&request.action).map_err(sqlite_err)?), ("expected_content_digest".into(), request.expected_content_digest.clone())]),
             })?;
@@ -3620,7 +3545,6 @@ impl TicketBackend for SqliteTicketBackend {
             if validate_mark_ready_replay(&ticket, &request)? {
                 return Ok(ticket);
             }
-            self.require_active_source_assignment(conn, &ticket_id)?;
             if ticket.meta.workflow_state != TicketState::Open {
                 return Err(TicketError::StaleWorkflowState {
                     expected: TicketState::Open.as_str().to_owned(),
@@ -3660,7 +3584,7 @@ impl TicketBackend for SqliteTicketBackend {
                 self.insert_event(
                     conn,
                     &ticket_id,
-                    &TicketEvent { sent_input: None, event_ref: String::new(), is_initial: false, edited_at: None, edited_by: None,
+                    &TicketEvent { event_ref: String::new(), is_initial: false, edited_at: None, edited_by: None,
                         kind: TicketEventKind::IntakeSummary,
                         author: summary.author,
                         at: None,
@@ -3679,7 +3603,7 @@ impl TicketBackend for SqliteTicketBackend {
             self.insert_event(
                 conn,
                 &ticket_id,
-                &TicketEvent { sent_input: None, event_ref: String::new(), is_initial: false, edited_at: None, edited_by: None,
+                &TicketEvent { event_ref: String::new(), is_initial: false, edited_at: None, edited_by: None,
                     kind: TicketEventKind::StateChanged,
                     author: Some(request.author.unwrap_or_else(default_author)),
                     at: Some(at.clone()),
@@ -5543,8 +5467,7 @@ mod tests {
     }
 
     #[test]
-    fn retired_queue_rejects_dispatch_and_direct_calls_without_mutation_even_with_assignment_context()
-     {
+    fn retired_queue_rejects_dispatch_and_direct_calls_without_mutation() {
         let tmp = TempDir::new().unwrap();
         let backend = backend(&tmp);
         let (reference, ticket) = backend
@@ -5558,12 +5481,8 @@ mod tests {
                 |r| r.get(0),
             )
             .unwrap();
-        let assignments = BTreeMap::from([(reference.id.clone(), "assignment".to_owned())]);
-        let fenced = backend.clone().with_event_attributes(BTreeMap::from([(
-            "queue_orchestrator_assignments".into(),
-            serde_json::to_string(&assignments).unwrap(),
-        )]));
-        for store in [&backend, &fenced] {
+        {
+            let store = &backend;
             assert!(
                 matches!(store.queue_ready(reference.id.clone().into(), "actor"),
                 Err(TicketError::Conflict(message)) if message.contains("retired"))

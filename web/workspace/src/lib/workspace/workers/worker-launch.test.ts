@@ -45,7 +45,7 @@ Deno.test("ordinary request keeps conclusion and review instructions as natural 
   }
 });
 
-Deno.test("explicit Flow and resource selections remain independent of Ticket assignment", () => {
+Deno.test("explicit Flow and resource selections are preserved", () => {
   const request = buildCreateWorkspaceWorkerRequest({
     ...form,
     runtime_id: "remote",
@@ -140,17 +140,13 @@ Deno.test("generic launch cannot select a trusted Reviewer profile or infer it f
       .profile,
     "",
   );
-  const data = load({
+  const route = {
     params: { workspaceId: "workspace" },
     url: new URL(
       "https://example.test/workers/new?ticketId=T-720&ticketRole=reviewer&profile=builtin:reviewer&repositoryKey=repo",
     ),
-  });
-  equal(data.ticketContext, {
-    ticketId: "T-720",
-    ticketTitle: "T-720",
-    initialInput: "Work on Ticket T-720.",
-  });
+  };
+  equal(load(route), { workspaceId: "workspace" });
   let rejected = false;
   try {
     buildCreateWorkspaceWorkerRequest({ ...form, profile: "builtin:reviewer" });

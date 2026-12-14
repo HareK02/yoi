@@ -43,15 +43,10 @@ fn old_database(conn: &Connection, count: usize) {
         INSERT INTO ticket_worker_assignment_events(workspace_id,ticket_id,role,event_id,action,assignment_id,actor,created_at,operation_id)
           VALUES ('w','t','orchestrator','assigned-event','assigned','assignment','author','assigned-time','assign-key');
         COMMIT;").unwrap();
-    let answer = TicketAssignmentAnswer {
-        assignment_id: "assignment".into(),
-        expected_last_event_id: "assigned-event".into(),
-        operation_key: "answer-key".into(),
-        body: "Existing continuing input".into(),
-    };
+    let answer = serde_json::json!({"assignment_id":"assignment", "expected_last_event_id":"assigned-event", "operation_key":"answer-key", "body":"Existing continuing input"});
     conn.execute_batch("BEGIN IMMEDIATE").unwrap();
     // Frozen schema16 fixture: do not invoke the current comment writer here.
-    conn.execute("INSERT INTO typed_ticket_events(workspace_id,ticket_id,event_index,event_ref,kind,body,author,at) VALUES('w','t',8,'t:8','assignment_answer',?1,'human','original answer time')", [&answer.body]).unwrap();
+    conn.execute("INSERT INTO typed_ticket_events(workspace_id,ticket_id,event_index,event_ref,kind,body,author,at) VALUES('w','t',8,'t:8','assignment_answer',?1,'human','original answer time')", ["Existing continuing input"]).unwrap();
     conn.execute_batch("INSERT INTO typed_ticket_event_attributes VALUES('w','t',8,'orchestrator_assignment_id','assignment'),('w','t',8,'operation_key','answer-key');").unwrap();
     let input =
         serde_json::to_string(&serde_json::json!({"kind":"assignment_answer","answer":answer}))

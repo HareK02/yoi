@@ -158,24 +158,6 @@ fn lookup_and_record_results_publish_only_their_explicit_domain_reference_fields
             vec![],
         ),
         (
-            "assignment_tracking_query",
-            json!([{"ticket_id":"T-42","tracking":{"result":"T-999","progress":"/cases/T-999"}}]),
-            vec!["T-42"],
-            vec![],
-        ),
-        (
-            "assignment_tracking_update",
-            json!({"ticket_id":"T-42","tracking":{"result":"T-999"}}),
-            vec!["T-42"],
-            vec![],
-        ),
-        (
-            "assignments_query",
-            json!({"items":[{"ticket_id":"T-42"}],"next_assignment_id":"T-999"}),
-            vec!["T-42"],
-            vec![],
-        ),
-        (
             "dependency_check",
             json!({"ticket":{"id":"internal42","resource_key":"T-42"},"blockers":[{"blocking_ticket":"T-7"}],"queue_tickets":["T-8"],"recommended_action":"wait_for_orchestrator"}),
             vec!["T-42", "T-7", "T-8"],
@@ -255,15 +237,9 @@ fn lookup_and_record_results_publish_only_their_explicit_domain_reference_fields
 }
 
 #[test]
-fn assignment_event_and_tag_identifiers_do_not_create_child_objects_or_text_links() {
-    for operation in [
-        "assignment_tracking_history",
-        "assignment_answer",
-        "assignment_diagnostics",
-        "tags_set",
-        "comment",
-    ] {
-        let data = json!({"ticket":"T-42","assignment_id":"T-99","result_id":"T-98","event_ref":"/cases/T-97","items":[{"ticket":"T-96","source_context":{"merge_request_id":"MR-95"}}]});
+fn event_and_tag_identifiers_do_not_create_child_objects_or_text_links() {
+    for operation in ["tags_set", "comment"] {
+        let data = json!({"ticket":"T-42","result_id":"T-98","event_ref":"/cases/T-97","items":[{"ticket":"T-96","source_context":{"merge_request_id":"MR-95"}}]});
         let output = wip_to_json(
             &project(operation, data.clone(), Some("T-42"), "/cases", "/changes")
                 .unwrap_or_else(|_| panic!("{operation}")),

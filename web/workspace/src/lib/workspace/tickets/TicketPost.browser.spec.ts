@@ -3,7 +3,6 @@ import { cleanup, fireEvent, render, waitFor } from "@testing-library/svelte";
 import { afterEach, expect, test, vi } from "vitest";
 import type { TicketEventDetail } from "#lib/generated/ticket-api.ts";
 import TicketPost from "./TicketPost.svelte";
-import { parseTicketEvent } from "#lib/workspace/api/ticket-browser.ts";
 
 afterEach(cleanup);
 function post(overrides: Partial<TicketEventDetail> = {}): TicketEventDetail {
@@ -14,7 +13,7 @@ function post(overrides: Partial<TicketEventDetail> = {}): TicketEventDetail {
 }
 
 test.each([true, false])("initial=%s has the same author, timestamp and body-only edit action", async (is_initial) => {
-  const value = post({ is_initial, attributes: is_initial ? {} : { assignment_id: "assignment-1", input_event_id: "input-1" } });
+  const value = post({ is_initial });
   const save = vi.fn(async () => {});
   const load = vi.fn(async () => value);
   const view = render(TicketPost, { post: value, busy: false, load, save });
@@ -82,52 +81,6 @@ test.each(["close", "state_changed", "plan", "implementation_report"])("immutabl
   const value = post({ kind, is_initial: false });
   const view = render(TicketPost, { post: value, busy: false, load: async () => value, save: async () => {} });
   expect(view.queryByRole("button", { name: "Edit post" })).toBeNull();
-});
-
-test.each([false, true])("edited comment discloses its frozen sent text (shortened=%s), while ordinary and unchanged comments do not", async (body_truncated) => {
-  const ordinary = parseTicketEvent(post({ is_initial: false, body: "Ordinary comment" }));
-  expect(ordinary).not.toHaveProperty("sent_input");
-  const view = render(TicketPost, { post: ordinary, busy: false, load: async () => ordinary, save: async () => {} });
-  expect(view.getByText("Ordinary comment")).toBeTruthy();
-  expect(view.container.querySelector(".ticket-sent-input")).toBeNull();
-  expect(view.container.querySelector("header details.ticket-post-actions button")?.textContent).toBe("Edit post");
-
-  const sent_input = { assignment_id: "assignment-1", body: "Original submitted text", body_truncated };
-  const edited = parseTicketEvent(post({ is_initial: false, body: "Edited comment text", sent_input, edited_at: "2026-10-13T11:30:00Z", edited_by: "Rin" }));
-  expect(edited.sent_input).toEqual(sent_input);
-  await view.rerender({ post: edited });
-  expect(view.getByText("Edited comment text")).toBeTruthy();
-  const disclosure = view.container.querySelector<HTMLDetailsElement>(".ticket-sent-input")!;
-  expect(disclosure.open).toBe(false);
-  expect(disclosure.querySelector("summary")?.textContent).toBe("Original text sent to Subject");
-  expect(disclosure.textContent).toContain("Original submitted text");
-  expect(disclosure.textContent?.includes("This sent text is shortened.")).toBe(body_truncated);
-  expect(view.container.querySelector("header details.ticket-post-actions button")?.textContent).toBe("Edit post");
-
-  await view.rerender({ post: parseTicketEvent({ ...edited, body: sent_input.body, body_truncated }) });
-  expect(view.container.querySelector(".ticket-sent-input")).toBeNull();
-});
-
-test("null sent input is absent under the optional-nullable API contract and never replaces current text", () => {
-  const value = parseTicketEvent(post({ body: "Current text", sent_input: null }));
-  expect(value).not.toHaveProperty("sent_input");
-  const view = render(TicketPost, { post: value, busy: false, load: async () => value, save: async () => {} });
-  expect(view.getByText("Current text")).toBeTruthy();
-  expect(view.container.querySelector(".ticket-sent-input")).toBeNull();
-});
-
-test.each([
-  ["extra private request field", { assignment_id: "assignment-1", body: "Sent text", body_truncated: false, runtime_request: {} }],
-  ["missing assignment", { body: "Sent text", body_truncated: false }],
-  ["missing body", { assignment_id: "assignment-1", body_truncated: false }],
-  ["missing truncation flag", { assignment_id: "assignment-1", body: "Sent text" }],
-  ["non-string assignment", { assignment_id: 1, body: "Sent text", body_truncated: false }],
-  ["non-string body", { assignment_id: "assignment-1", body: 1, body_truncated: false }],
-  ["non-boolean truncation flag", { assignment_id: "assignment-1", body: "Sent text", body_truncated: "false" }],
-  ["oversized assignment", { assignment_id: "a".repeat(262_145), body: "Sent text", body_truncated: false }],
-  ["oversized body", { assignment_id: "assignment-1", body: "a".repeat(262_145), body_truncated: false }],
-])("sent input parser rejects %s", (_label, sent_input) => {
-  expect(() => parseTicketEvent({ ...post(), sent_input })).toThrow();
 });
 
 test("truncated post fetches the full body and its observation before editing", async () => {

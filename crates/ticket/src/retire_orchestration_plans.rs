@@ -58,7 +58,7 @@ pub(super) fn migrate(connection: &Connection) -> Result<()> {
                 "Historical Orchestration Plan memo (retired storage)\n\n\
                  This is preserved historical information, not a current assignment, approval, \
                  execution permission or dependency. Read current Ticket requirements, typed \
-                 relations and Assignment before acting. Any still-relevant requirement or decision \
+                 relations and current operation grants before acting. Any still-relevant requirement or decision \
                  must be evaluated in that context; migration does not adopt it automatically.\n\n\
                  Original record (all fields, without reinterpretation):\n```json\n{original}\n```"
             );

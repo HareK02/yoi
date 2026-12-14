@@ -210,7 +210,7 @@ pub(super) fn page_with_connection(
         AND (?3 IS NULL OR json_extract(s.facts_json,'$.merge_request_id')=?3)
         AND (?4 IS NULL OR COALESCE(json_extract(s.facts_json,'$.job_id'),json_extract(s.facts_json,'$.backend_job.job_id'))=?4)
         AND (?5 IS NULL OR s.input_event_id=?5)
-        AND (?6 IS NULL OR s.assignment_id=?6)
+        AND (?6 IS NULL OR s.mr_owner_operation_id=?6)
         AND (?7 IS NULL OR d.delivery_id=?7)
         AND (?8 IS NULL OR s.sequence=?8)";
     let joins = "FROM notification_sources s
@@ -242,25 +242,20 @@ pub(super) fn page_with_connection(
         }
     }
     let sql = format!("SELECT s.sequence,s.input_event_id,s.kind,COALESCE(tk.resource_key,s.ticket_id),
-        json_extract(s.facts_json,'$.merge_request_id'),COALESCE(json_extract(s.facts_json,'$.job_id'),json_extract(s.facts_json,'$.backend_job.job_id')),s.role,NULLIF(s.assignment_id,''),
+        json_extract(s.facts_json,'$.merge_request_id'),COALESCE(json_extract(s.facts_json,'$.job_id'),json_extract(s.facts_json,'$.backend_job.job_id')),s.role,NULLIF(s.mr_owner_operation_id,''),
         d.disposition,d.reason,d.purpose,d.delivery_id,
-        ar.delivery_id IS NOT NULL,
-        (r.delivery_id IS NOT NULL OR ap.delivery_id IS NOT NULL),
-        (a.delivery_id IS NOT NULL OR aa.delivery_id IS NOT NULL),
-        COALESCE(json_extract(a.target_json,'$.worker.runtime_id'),json_extract(aa.source_json,'$.runtime_id'),json_extract(r.target_json,'$.worker.runtime_id'),json_extract(r.target_json,'$.runtime_id'),json_extract(ar.reserved_source_json,'$.runtime_id')),
-        COALESCE(json_extract(a.target_json,'$.worker.worker_id'),json_extract(aa.source_json,'$.worker_id'),json_extract(r.target_json,'$.worker.worker_id'),json_extract(r.target_json,'$.worker_id'),json_extract(ar.reserved_source_json,'$.worker_id')),
+        r.delivery_id IS NOT NULL,
+        a.delivery_id IS NOT NULL,
+        COALESCE(json_extract(a.target_json,'$.worker.runtime_id'),json_extract(r.target_json,'$.worker.runtime_id'),json_extract(r.target_json,'$.runtime_id')),
+        COALESCE(json_extract(a.target_json,'$.worker.worker_id'),json_extract(r.target_json,'$.worker.worker_id'),json_extract(r.target_json,'$.worker_id')),
         COALESCE(f.code,pf.code),COALESCE(f.recorded_at,pf.recorded_at),
-        CASE WHEN s.role IN ('orchestrator','worker') AND s.assignment_id!='' THEN EXISTS(SELECT 1 FROM ticket_current_worker_assignments c WHERE c.workspace_id=s.workspace_id AND c.ticket_id=s.ticket_id AND c.role=s.role AND c.assignment_id=s.assignment_id) WHEN s.role='mr_worker' AND s.assignment_id!='' THEN EXISTS(SELECT 1 FROM merge_request_thread_events owner WHERE owner.workspace_id=s.workspace_id AND owner.merge_request_id=json_extract(s.facts_json,'$.merge_request_id') AND owner.operation_id=s.assignment_id AND owner.kind='worker_assigned' AND json_extract(owner.payload_json,'$.worker.worker_id') IS NOT NULL AND NOT EXISTS(SELECT 1 FROM merge_request_thread_events later WHERE later.workspace_id=owner.workspace_id AND later.merge_request_id=owner.merge_request_id AND later.kind='worker_assigned' AND later.sequence>owner.sequence)) END,
+        CASE WHEN s.role='mr_worker' AND s.mr_owner_operation_id!='' THEN EXISTS(SELECT 1 FROM merge_request_thread_events owner WHERE owner.workspace_id=s.workspace_id AND owner.merge_request_id=json_extract(s.facts_json,'$.merge_request_id') AND owner.operation_id=s.mr_owner_operation_id AND owner.kind='worker_assigned' AND json_extract(owner.payload_json,'$.worker.worker_id') IS NOT NULL AND NOT EXISTS(SELECT 1 FROM merge_request_thread_events later WHERE later.workspace_id=owner.workspace_id AND later.merge_request_id=owner.merge_request_id AND later.kind='worker_assigned' AND later.sequence>owner.sequence)) END,
         EXISTS(SELECT 1 FROM notification_failures uf WHERE uf.workspace_id=s.workspace_id AND uf.delivery_id=d.delivery_id AND uf.code IN ('acceptance_unknown','acknowledgement_failed')),
-        (SELECT COUNT(*) FROM (SELECT DISTINCT at.runtime_id,at.worker_id FROM notification_assignment_targets at WHERE at.workspace_id=s.workspace_id AND at.delivery_id=d.delivery_id)),
         pf.sequence IS NOT NULL
         {joins}
         LEFT JOIN notification_source_preparation_failures pf ON pf.sequence=(SELECT MAX(p.sequence) FROM notification_source_preparation_failures p WHERE p.source_sequence=s.sequence)
         LEFT JOIN notification_requests r ON r.workspace_id=s.workspace_id AND r.delivery_id=d.delivery_id
         LEFT JOIN notification_acknowledgements a ON a.workspace_id=s.workspace_id AND a.delivery_id=d.delivery_id
-        LEFT JOIN ticket_assignment_deliveries ar ON ar.workspace_id=s.workspace_id AND ar.delivery_id=d.delivery_id
-        LEFT JOIN ticket_assignment_delivery_requests ap ON ap.workspace_id=s.workspace_id AND ap.delivery_id=ar.delivery_id
-        LEFT JOIN ticket_assignment_delivery_acknowledgements aa ON aa.workspace_id=s.workspace_id AND aa.delivery_id=ar.delivery_id
         LEFT JOIN notification_failures f ON f.sequence=(SELECT MAX(nf.sequence) FROM notification_failures nf WHERE nf.workspace_id=s.workspace_id AND nf.delivery_id=d.delivery_id)
         WHERE {filter} AND s.sequence>?9 ORDER BY s.sequence LIMIT ?10");
     let mut stmt = conn.prepare(&sql)?;
@@ -268,37 +263,23 @@ pub(super) fn page_with_connection(
     let mut items = Vec::new();
     while let Some(row) = rows.next()? {
         let disposition: Option<String> = row.get(8)?;
-        let reserved: bool = row.get(12)?;
-        let prepared: bool = row.get(13)?;
-        let accepted: bool = row.get(14)?;
-        let failure: Option<String> = row.get(17)?;
-        let recipient_current: Option<bool> = row.get(19)?;
-        let unresolved_send: bool = row.get(20)?;
-        let multiple_targets = row.get::<_, i64>(21)? > 1;
-        let source_failure: bool = row.get(22)?;
+        let prepared: bool = row.get(12)?;
+        let accepted: bool = row.get(13)?;
+        let failure: Option<String> = row.get(16)?;
+        let recipient_current: Option<bool> = row.get(18)?;
+        let unresolved_send: bool = row.get(19)?;
+        let source_failure: bool = row.get(20)?;
         let acceptance_outcome_unknown = !accepted && (prepared || unresolved_send);
         use server_api::NotificationTargetResolution as Target;
         let target_resolution = if accepted {
             Target::RuntimeAccepted
-        } else if multiple_targets {
-            Target::MultipleAuthorizedTargets
         } else if prepared {
             Target::RequestPersisted
-        } else if reserved {
-            Target::Reserved
         } else {
             Target::Unresolved
         };
-        let target_runtime_id = if multiple_targets && !accepted {
-            None
-        } else {
-            bounded(row.get(15)?)
-        };
-        let target_worker_id = if multiple_targets && !accepted {
-            None
-        } else {
-            bounded(row.get(16)?)
-        };
+        let target_runtime_id = bounded(row.get(14)?);
+        let target_worker_id = bounded(row.get(15)?);
         let stage = if accepted {
             Stage::RuntimeAccepted
         } else if recipient_current == Some(false) {
@@ -321,8 +302,6 @@ pub(super) fn page_with_connection(
             Stage::DeliveryFailed
         } else if prepared {
             Stage::RequestPersisted
-        } else if reserved {
-            Stage::Reserved
         } else {
             Stage::Pending
         };
@@ -351,7 +330,7 @@ pub(super) fn page_with_connection(
             target_runtime_id,
             target_worker_id,
             last_failure_code: bounded(failure),
-            last_failure_at: bounded(row.get(18)?),
+            last_failure_at: bounded(row.get(17)?),
             retry_candidate,
             model_processing_confirmed: false,
         });

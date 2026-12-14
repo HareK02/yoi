@@ -65,26 +65,21 @@ impl Fixture {
             author: "owner-account".into(),
             at: "1".into(),
         };
+        self.closure_json(
+            id,
+            operation,
+            &serde_json::to_string(&entry).unwrap(),
+            closed,
+        );
+    }
+    fn closure_json(&self, id: &str, operation: &str, judgment: &str, closed: bool) {
         self.authority.store.with_conn(|conn| {
             conn.execute("INSERT INTO typed_ticket_case_history(workspace_id,ticket_id,ordinal,operation_key,request_fingerprint,judgment_json)
                 SELECT 'w',?1,coalesce(max(ordinal),0)+1,?2,'fixture',?3 FROM typed_ticket_case_history WHERE workspace_id='w' AND ticket_id=?1",
-                params![id,operation,serde_json::to_string(&entry).unwrap()])?;
+                params![id,operation,judgment])?;
             conn.execute("INSERT INTO typed_ticket_case_metadata(workspace_id,ticket_id,closure_operation_key) VALUES('w',?1,?2)
                 ON CONFLICT(workspace_id,ticket_id) DO UPDATE SET closure_operation_key=excluded.closure_operation_key",params![id,operation])?;
             conn.execute("UPDATE typed_tickets SET workflow_state=?1 WHERE workspace_id='w' AND ticket_id=?2",params![if closed {"closed"} else {"open"},id])?;
-            Ok(())
-        }).unwrap();
-    }
-    fn assign(&self, id: &str, assignment: &str, status: Option<&str>, current: bool) {
-        self.authority.store.with_conn(|conn| {
-            conn.execute("INSERT INTO ticket_worker_assignments(workspace_id,ticket_id,assignment_id,role,principal_kind,principal_id,assigned_by,assigned_at)
-                VALUES('w',?1,?2,'orchestrator','subject','subject-a','owner-account','1')",params![id,assignment])?;
-            conn.execute("UPDATE ticket_worker_assignments SET tracking_json=?1,tracking_updated_at=?2 WHERE workspace_id='w' AND assignment_id=?3",
-                params![status.map(|s| serde_json::json!({"status":s,"waiting_reason":null,"progress":null,"next_action":null,"result":null}).to_string()),status.map(|_|"1"),assignment])?;
-            if current {
-                conn.execute("INSERT INTO ticket_current_worker_assignments(workspace_id,ticket_id,role,assignment_id,principal_kind,principal_id,updated_at)
-                    VALUES('w',?1,'orchestrator',?2,'subject','subject-a','1')",params![id,assignment])?;
-            }
             Ok(())
         }).unwrap();
     }
@@ -98,11 +93,6 @@ impl Fixture {
             }
             Ok(())
         }).unwrap();
-    }
-}
-fn assigned_subject() -> ticket::TicketAssignmentPrincipalSnapshot {
-    ticket::TicketAssignmentPrincipalSnapshot::Subject {
-        subject_id: "subject-a".into(),
     }
 }
 fn ids(response: &TicketBrowseQueryResponse) -> Vec<String> {
@@ -256,7 +246,6 @@ async fn ticket_browse_all_filters_are_applied_before_limit_and_batch_fields_mat
             TicketClosureReason::Other("custom reason".into()),
             true,
         );
-        f.assign(id, &format!("assignment-{id}"), Some("done"), true);
     }
     f.tag(&one, "b");
     f.tag(&two, "b");
@@ -264,8 +253,6 @@ async fn ticket_browse_all_filters_are_applied_before_limit_and_batch_fields_mat
         query: Some("NEEDLE".into()),
         states: vec![TicketState::Closed],
         tag_ids: vec!["b".into(), "a".into(), "a".into()],
-        assigned_principal: Some(assigned_subject()),
-        handling_status: Some(ticket::TicketAssignmentTrackingStatus::Done),
         closure_reason: Some(TicketClosureReason::Other("custom reason".into())),
         limit: Some(1),
         ..Default::default()
@@ -282,10 +269,6 @@ async fn ticket_browse_all_filters_are_applied_before_limit_and_batch_fields_mat
         vec!["a", "b"]
     );
     let detail = f.authority.ticket(&one).unwrap();
-    assert_eq!(
-        first.items[0].assignment_tracking,
-        detail.assignment_tracking
-    );
     assert_eq!(first.items[0].current_closure, detail.current_closure);
     let second = f.run(TicketBrowseQueryRequest {
         cursor: first.page.next_cursor,
@@ -316,102 +299,6 @@ async fn ticket_browse_all_filters_are_applied_before_limit_and_batch_fields_mat
         })
         .unwrap();
     assert!(f.run(query).items.is_empty());
-}
-
-#[tokio::test]
-async fn ticket_browse_assignment_current_missing_unknown_and_cleared_semantics() {
-    let f = Fixture::new().await;
-    let unassigned = f.ticket("unassigned", Some("1"));
-    let unknown = f.ticket("unknown", Some("1"));
-    let cleared = f.ticket("cleared", Some("1"));
-    let current = f.ticket("current", Some("1"));
-    f.assign(&unknown, "unknown", None, true);
-    f.authority.store.with_conn(|conn| {
-        conn.execute("INSERT INTO ticket_worker_assignment_events(workspace_id,ticket_id,role,event_id,action,assignment_id,actor,created_at) VALUES('w',?1,'orchestrator','legacy-assign','assigned','unknown','owner-account','1')",[&unknown])?;
-        Ok(())
-    }).unwrap();
-    f.assign(&cleared, "cleared", Some("done"), true);
-    f.authority.store.with_conn(|conn| {
-        conn.execute("DELETE FROM ticket_current_worker_assignments WHERE workspace_id='w' AND assignment_id='cleared'",[])?; Ok(())
-    }).unwrap();
-    f.assign(&current, "historical", Some("done"), false);
-    f.assign(&current, "current", Some("waiting"), true);
-    let all = f.run(Default::default());
-    assert_eq!(all.items.len(), 4);
-    for id in [&unassigned, &cleared] {
-        assert!(
-            all.items
-                .iter()
-                .find(|item| &item.id == id)
-                .unwrap()
-                .assignment_tracking
-                .is_empty()
-        );
-    }
-    assert!(
-        all.items
-            .iter()
-            .find(|item| item.id == unknown)
-            .unwrap()
-            .assignment_tracking[0]
-            .tracking
-            .is_none()
-    );
-    let unknown_projection = &all
-        .items
-        .iter()
-        .find(|item| item.id == unknown)
-        .unwrap()
-        .assignment_tracking;
-    assert_eq!(
-        unknown_projection[0].last_event_id.as_deref(),
-        Some("legacy-assign")
-    );
-    assert_eq!(
-        *unknown_projection,
-        f.authority.ticket_assignment_tracking(&unknown).unwrap()
-    );
-    let mut assigned = ids(&f.run(TicketBrowseQueryRequest {
-        assigned_principal: Some(assigned_subject()),
-        ..Default::default()
-    }));
-    assigned.sort();
-    let mut expected = vec![current.clone(), unknown];
-    expected.sort();
-    assert_eq!(assigned, expected);
-    assert!(
-        f.run(TicketBrowseQueryRequest {
-            handling_status: Some(ticket::TicketAssignmentTrackingStatus::Done),
-            ..Default::default()
-        })
-        .items
-        .is_empty()
-    );
-    assert_eq!(
-        ids(&f.run(TicketBrowseQueryRequest {
-            handling_status: Some(ticket::TicketAssignmentTrackingStatus::Waiting),
-            ..Default::default()
-        })),
-        vec![current]
-    );
-    for principal in [
-        ticket::TicketAssignmentPrincipalSnapshot::User {
-            account_id: "missing".into(),
-        },
-        ticket::TicketAssignmentPrincipalSnapshot::Worker {
-            runtime_id: "missing".into(),
-            worker_id: "missing".into(),
-        },
-    ] {
-        assert!(
-            f.run(TicketBrowseQueryRequest {
-                assigned_principal: Some(principal),
-                ..Default::default()
-            })
-            .items
-            .is_empty()
-        );
-    }
 }
 
 #[tokio::test]
@@ -541,57 +428,6 @@ async fn ticket_browse_current_closure_not_prior_or_reopened_and_workspace_isola
 }
 
 #[tokio::test]
-async fn ticket_browse_user_worker_principals_are_exact_current_identity_not_handling() {
-    let f = Fixture::new().await;
-    let id = f.ticket("current roles", Some("1"));
-    f.assign(&id, "orchestrator", Some("waiting"), true);
-    f.authority.store.with_conn(|conn| {
-        conn.execute("INSERT INTO worker_registry(workspace_id,runtime_id,worker_id,display_name,retention_state,created_at,updated_at) VALUES('w','runtime','worker','Fixture','normal','1','1')",[])?;
-        conn.execute("INSERT INTO ticket_worker_assignments(workspace_id,ticket_id,assignment_id,role,principal_kind,principal_id,assigned_by,assigned_at) VALUES('w',?1,'owner','owner','user','owner-account','owner-account','1')",[&id])?;
-        conn.execute("INSERT INTO ticket_current_worker_assignments(workspace_id,ticket_id,assignment_id,role,principal_kind,principal_id,updated_at) VALUES('w',?1,'owner','owner','user','owner-account','1')",[&id])?;
-        conn.execute("INSERT INTO ticket_worker_assignments(workspace_id,ticket_id,assignment_id,role,principal_kind,runtime_id,worker_id,assigned_by,assigned_at) VALUES('w',?1,'worker','worker','worker','runtime','worker','owner-account','1')",[&id])?;
-        conn.execute("INSERT INTO ticket_current_worker_assignments(workspace_id,ticket_id,assignment_id,role,principal_kind,runtime_id,worker_id,updated_at) VALUES('w',?1,'worker','worker','worker','runtime','worker','1')",[&id])?;
-        Ok(())
-    }).unwrap();
-    for principal in [
-        ticket::TicketAssignmentPrincipalSnapshot::User {
-            account_id: "owner-account".into(),
-        },
-        ticket::TicketAssignmentPrincipalSnapshot::Worker {
-            runtime_id: "runtime".into(),
-            worker_id: "worker".into(),
-        },
-    ] {
-        let query = TicketBrowseQueryRequest {
-            assigned_principal: Some(principal),
-            ..Default::default()
-        };
-        let result = f.run(query.clone());
-        assert_eq!(ids(&result), vec![id.clone()]);
-        assert_eq!(result.items[0].assignment_tracking.len(), 1);
-        assert!(
-            f.run(TicketBrowseQueryRequest {
-                handling_status: Some(ticket::TicketAssignmentTrackingStatus::Waiting),
-                ..query
-            })
-            .items
-            .is_empty()
-        );
-    }
-    assert!(
-        f.run(TicketBrowseQueryRequest {
-            assigned_principal: Some(ticket::TicketAssignmentPrincipalSnapshot::Worker {
-                runtime_id: "different-runtime".into(),
-                worker_id: "worker".into()
-            }),
-            ..Default::default()
-        })
-        .items
-        .is_empty()
-    );
-}
-
-#[tokio::test]
 async fn ticket_browse_plain_page_sql_uses_recent_index_without_history_or_graph() {
     let f = Fixture::new().await;
     f.ticket("first", Some("1"));
@@ -601,7 +437,6 @@ async fn ticket_browse_plain_page_sql_uses_recent_index_without_history_or_graph
         "typed_ticket_case_history",
         "typed_ticket_relations",
         "merge_request",
-        "tracking_history",
     ] {
         assert!(!sql.contains(forbidden), "{sql}");
     }
@@ -731,11 +566,7 @@ async fn ticket_browse_numbered_lookup_is_direct_stable_clamped_and_bounded() {
     f.ticket("not selected", Some("9"));
     // A malformed off-page projection would fail rich/all-ticket hydration.
     // Counts must not decode it, and a direct jump must not visit earlier pages.
-    f.assign(&expected[0], "off-page", Some("waiting"), true);
-    f.authority.store.with_conn(|conn| {
-        conn.execute("UPDATE ticket_worker_assignments SET tracking_json=json_object('status','waiting','progress',42) WHERE workspace_id='w' AND assignment_id='off-page'", [])?;
-        Ok(())
-    }).unwrap();
+    f.closure_json(&expected[0], "off-page", "{}", true);
     let query = TicketBrowseQueryRequest {
         query: Some("match".into()),
         page_number: Some(4),
@@ -747,8 +578,8 @@ async fn ticket_browse_numbered_lookup_is_direct_stable_clamped_and_bounded() {
     assert_eq!(
         page.state_totals,
         TicketBrowseStateTotals {
-            open: 13,
-            closed: 0
+            open: 12,
+            closed: 1
         }
     );
     assert_eq!(
@@ -810,7 +641,6 @@ async fn ticket_browse_state_totals_ignore_only_states_and_numbered_total_respec
     let noise = f.ticket("not selected", Some("4"));
     for id in [&open, &closed, &noise] {
         f.tag(id, "selected");
-        f.assign(id, &format!("assign-{id}"), Some("waiting"), true);
         f.backend
             .set_ticket_parent(
                 id.clone().into(),
@@ -835,8 +665,6 @@ async fn ticket_browse_state_totals_ignore_only_states_and_numbered_total_respec
         query: Some("needle".into()),
         states: vec![TicketState::Open],
         tag_ids: vec!["selected".into()],
-        assigned_principal: Some(assigned_subject()),
-        handling_status: Some(ticket::TicketAssignmentTrackingStatus::Waiting),
         page_number: Some(2),
         limit: Some(1),
         ..Default::default()
@@ -869,16 +697,6 @@ async fn ticket_browse_state_totals_ignore_only_states_and_numbered_total_respec
     for filtered in [
         TicketBrowseQueryRequest {
             tag_ids: vec!["missing".into()],
-            ..query.clone()
-        },
-        TicketBrowseQueryRequest {
-            handling_status: Some(ticket::TicketAssignmentTrackingStatus::Done),
-            ..query.clone()
-        },
-        TicketBrowseQueryRequest {
-            assigned_principal: Some(ticket::TicketAssignmentPrincipalSnapshot::Subject {
-                subject_id: "missing".into(),
-            }),
             ..query.clone()
         },
         TicketBrowseQueryRequest {

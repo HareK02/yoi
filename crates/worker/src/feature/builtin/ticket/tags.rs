@@ -103,7 +103,7 @@ pub(super) fn description(name: &str) -> &'static str {
             "Tombstone a Workspace classification tag using its observed last_operation_key and atomically remove current Ticket membership. Prior history remains; recreating the name creates a new identity."
         }
         "TicketTagsSet" => {
-            "Atomically compare and replace a Ticket's entire active classification tag ID set. Compute desired tag_ids from observed expected_tag_ids to attach/remove multiple tags without overwriting unrelated changes. At most 100 unique IDs. Classification does not edit state, content digest, assignment, or grants. A replay is the original receipt, not a fresh observation; reread before further edits."
+            "Atomically compare and replace a Ticket's entire active classification tag ID set. Compute desired tag_ids from observed expected_tag_ids to attach/remove multiple tags without overwriting unrelated changes. At most 100 unique IDs. Classification does not edit state, content digest, or grants. A replay is the original receipt, not a fresh observation; reread before further edits."
         }
         _ => unreachable!("unknown classification tool"),
     }
@@ -354,7 +354,7 @@ pub(super) fn definition(client: Arc<dyn WorkspaceClient>, kind: TagToolKind) ->
 #[cfg(test)]
 mod native_command_tests {
     use super::*;
-    use assignment_tracking::authorization_tests::{AuthorizedClient, ticket};
+    use authorization_support::{AuthorizedClient, ticket};
     use server_api::authorization::PermissionResource;
 
     #[tokio::test]

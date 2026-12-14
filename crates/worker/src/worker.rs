@@ -848,30 +848,8 @@ pub enum WorkspaceServerOperation {
         ticket_id: String,
         request: server_api::TicketRelatedWorkersQuery,
     },
-    TicketAssignmentSet {
-        ticket_id: String,
-        role: server_api::TicketAssignmentRole,
-        request: server_api::SetTicketRoleAssignmentRequest,
-    },
-    TicketAssignmentClear {
-        ticket_id: String,
-        role: server_api::TicketAssignmentRole,
-        query: server_api::ClearTicketRoleAssignmentQuery,
-    },
-    TicketAssignmentsPage {
-        ticket_id: String,
-        query: server_api::TicketAssignmentsQuery,
-    },
     NotificationDiagnostics {
         query: server_api::NotificationDiagnosticsQuery,
-    },
-    TicketAssignmentDiagnostics {
-        ticket_id: String,
-        query: server_api::TicketAssignmentDiagnosticsQuery,
-    },
-    TicketAssignmentAnswer {
-        ticket_id: String,
-        request: server_api::TicketAssignmentAnswerRequest,
     },
     TicketImplementationResult {
         ticket_id: String,
@@ -1018,81 +996,11 @@ fn workspace_server_operation_request(
                 &request,
             )
         }
-        WorkspaceServerOperation::TicketAssignmentSet {
-            ticket_id,
-            role,
-            request,
-        } => {
-            let role = match role {
-                server_api::TicketAssignmentRole::Orchestrator => "orchestrator",
-                server_api::TicketAssignmentRole::Worker => "worker",
-                server_api::TicketAssignmentRole::Owner => "owner",
-                server_api::TicketAssignmentRole::Contributor => "contributor",
-            };
-            Ok(WorkspaceRequest::json(
-                WorkspaceRequestMethod::Put,
-                format!(
-                    "{base}/tickets/{}/assignments/{role}",
-                    encode_workspace_path_segment(&ticket_id)
-                ),
-                serde_json::to_string(&request)
-                    .map_err(|error| WorkspaceClientError::Request(error.to_string()))?,
-            ))
-        }
-        WorkspaceServerOperation::TicketAssignmentClear {
-            ticket_id,
-            role,
-            query,
-        } => {
-            let role = match role {
-                server_api::TicketAssignmentRole::Orchestrator => "orchestrator",
-                server_api::TicketAssignmentRole::Worker => "worker",
-                server_api::TicketAssignmentRole::Owner => "owner",
-                server_api::TicketAssignmentRole::Contributor => "contributor",
-            };
-            workspace_server_query_request(
-                WorkspaceRequestMethod::Delete,
-                format!(
-                    "{base}/tickets/{}/assignments/{role}",
-                    encode_workspace_path_segment(&ticket_id)
-                ),
-                &query,
-            )
-        }
-        WorkspaceServerOperation::TicketAssignmentsPage { ticket_id, query } => {
-            workspace_server_query_request(
-                WorkspaceRequestMethod::Get,
-                format!(
-                    "/workspaces/{workspace_id}/tickets/{}/assignment-tracking/assignments",
-                    encode_workspace_path_segment(&ticket_id)
-                ),
-                &query,
-            )
-        }
         WorkspaceServerOperation::NotificationDiagnostics { query } => {
             workspace_server_query_request(
                 WorkspaceRequestMethod::Get,
                 format!("{base}/notification-diagnostics"),
                 &query,
-            )
-        }
-        WorkspaceServerOperation::TicketAssignmentDiagnostics { ticket_id, query } => {
-            workspace_server_query_request(
-                WorkspaceRequestMethod::Get,
-                format!(
-                    "/workspaces/{workspace_id}/tickets/{}/assignment-diagnostics",
-                    encode_workspace_path_segment(&ticket_id)
-                ),
-                &query,
-            )
-        }
-        WorkspaceServerOperation::TicketAssignmentAnswer { ticket_id, request } => {
-            workspace_server_json_request(
-                format!(
-                    "/workspaces/{workspace_id}/tickets/{}/assignment-answer",
-                    encode_workspace_path_segment(&ticket_id)
-                ),
-                &request,
             )
         }
         WorkspaceServerOperation::TicketImplementationResult { ticket_id, request } => {
@@ -5034,10 +4942,6 @@ pub struct Worker<C: LlmClient, St: Store> {
     /// the registry. Cleanup handles can retain the allocation beyond Worker
     /// drop; only the final shared owner attempts best-effort release.
     scope_allocation: Option<ScopeAllocationGuard>,
-    /// Transient launch role for Ticket role sessions. This is process-local
-    /// runtime identity used by controller policy; it is not model-visible and
-    /// is not persisted into Ticket claim/session records.
-    runtime_ticket_role: Option<String>,
     /// Central catalog of Worker-level prompt strings (compaction system
     /// prompt, notification wrapper, interrupt notes, trailing system
     /// sections, ...). Built from the 4-layer overlay in
@@ -5416,7 +5320,6 @@ impl<C: LlmClient + 'static, St: Store> Worker<C, St> {
             pending_committed_history: Arc::new(Mutex::new(std::collections::VecDeque::new())),
             failed_activation_authority: Mutex::new(None),
             scope_allocation: None,
-            runtime_ticket_role: None,
             prompts,
             inject_resident_summary: true,
             feature_resident_summary_source: None,
@@ -5610,17 +5513,6 @@ impl<C: LlmClient + 'static, St: Store> Worker<C, St> {
     /// The Worker's manifest.
     pub fn manifest(&self) -> &WorkerManifest {
         &self.manifest
-    }
-
-    /// Process-local Ticket role marker supplied by the role launcher.
-    pub fn runtime_ticket_role(&self) -> Option<&str> {
-        self.runtime_ticket_role.as_deref()
-    }
-
-    /// Set the process-local Ticket role marker supplied by the Host at launch,
-    /// not by model-visible prompts or durable claims.
-    pub fn set_runtime_ticket_role(&mut self, role: Option<String>) {
-        self.runtime_ticket_role = role;
     }
 
     /// Explicit filesystem authority held by this Worker.
@@ -9762,7 +9654,6 @@ where
             pending_committed_history: Arc::new(Mutex::new(std::collections::VecDeque::new())),
             failed_activation_authority: Mutex::new(None),
             scope_allocation: Some(scope_allocation),
-            runtime_ticket_role: None,
             prompts: common.prompts,
             inject_resident_summary: true,
             feature_resident_summary_source: None,
@@ -9888,7 +9779,6 @@ where
             pending_committed_history: Arc::new(Mutex::new(std::collections::VecDeque::new())),
             failed_activation_authority: Mutex::new(None),
             scope_allocation: None,
-            runtime_ticket_role: None,
             prompts: common.prompts,
             inject_resident_summary: true,
             feature_resident_summary_source: None,
@@ -10376,7 +10266,6 @@ where
             pending_committed_history: Arc::new(Mutex::new(std::collections::VecDeque::new())),
             failed_activation_authority: Mutex::new(None),
             scope_allocation: None,
-            runtime_ticket_role: None,
             prompts: common.prompts,
             inject_resident_summary: true,
             feature_resident_summary_source: None,

@@ -67,17 +67,13 @@ const tags: readonly WorkspaceTag[] = Object.freeze([
 
 Deno.test("parent filters compose with standard filters without leaking into free text", () => {
   const request = compileTicketSearch(
-    "parent:T-804 state:closed reason:duplicate tag:Ready assignee:orchestrator retain words",
+    "parent:T-804 state:closed reason:duplicate tag:Ready retain words",
     tags,
   );
   assertEquals(request.parent, { kind: "parent", ticket: "T-804" });
   assertEquals(request.states, ["closed"]);
   assertEquals(request.closure_reason, "duplicate");
   assertEquals(request.tag_ids, ["tag-1"]);
-  assertEquals(request.assigned_principal, {
-    kind: "workspace_agent",
-    agent_key: "workspace-orchestrator",
-  });
   assertEquals(request.query, "retain words");
   assertEquals(compileTicketSearch("parent:none parent:none", tags).parent, {
     kind: "none",
@@ -122,8 +118,6 @@ Deno.test("empty search selects all states with bounded first-page defaults", ()
       query: null,
       states: [],
       tag_ids: [],
-      assigned_principal: null,
-      handling_status: null,
       sort: "updated_desc",
       limit: 30,
       cursor: null,
@@ -157,12 +151,11 @@ Deno.test("state filters never leak into backend free text", () => {
 
 Deno.test("unknown qualifiers and URLs remain ordinary free text", () => {
   const input =
-    'https://Example.test/state:closed label:Ready handling:done sort:oldest close:yes field:"Some Text"';
+    'https://Example.test/state:closed label:Ready assignee:example sort:oldest close:yes field:"Some Text"';
   const request = compileTicketSearch(input, tags);
   assertEquals(request.query, input);
   assertEquals(request.states, []);
   assertEquals(request.tag_ids, []);
-  assertEquals(request.handling_status, null);
   assertEquals(request.sort, "updated_desc");
 });
 
@@ -208,49 +201,6 @@ Deno.test("ambiguous tag names require a stable ID and stable IDs take precedenc
   assertEquals(compileTicketSearch("tag:tag-1", catalog).tag_ids, ["tag-1"]);
 });
 
-Deno.test("assignee forms compile to generated principal snapshots without altering case", () => {
-  for (
-    const [input, expected] of [
-      ["orchestrator", {
-        kind: "workspace_agent",
-        agent_key: "workspace-orchestrator",
-      }],
-      ["user/Account-A", { kind: "user", account_id: "Account-A" }],
-      ["worker/Runtime-A/Worker-B", {
-        kind: "worker",
-        runtime_id: "Runtime-A",
-        worker_id: "Worker-B",
-      }],
-    ] as const
-  ) {
-    const request = compileTicketSearch(`assignee:${input}`, tags);
-    assertEquals(request.assigned_principal, expected);
-    assertEquals(request.query, null);
-    assertEquals(request.states, []);
-  }
-});
-
-Deno.test("malformed assignees reject missing extra or whitespace-separated ID components", () => {
-  for (
-    const input of [
-      "user",
-      "user/",
-      "user/a/b",
-      "worker",
-      "worker/r",
-      "worker//w",
-      "worker/r/",
-      "worker/r/w/extra",
-      "orchestrator/extra",
-      "workspace-orchestrator",
-      '"user/Account A"',
-      '"worker/ /w"',
-    ]
-  ) {
-    assertSearchError(`assignee:${input}`, "user/<account-id>");
-  }
-});
-
 Deno.test("built-in reasons remain built-in even when quoted and do not imply closed state", () => {
   for (
     const value of ["completed", "not_planned", "duplicate", "unknown"] as const
@@ -278,7 +228,7 @@ Deno.test("custom reasons require quotes and preserve exact text", () => {
 });
 
 Deno.test("recognized qualifiers reject empty values immediately after the colon", () => {
-  for (const qualifier of ["state", "tag", "assignee", "reason"]) {
+  for (const qualifier of ["state", "tag", "reason"]) {
     for (const suffix of ["", '""', '"   "', " word"]) {
       assertSearchError(`${qualifier}:${suffix}`, `Empty ${qualifier}:`);
     }
@@ -296,8 +246,6 @@ Deno.test("conflicting singleton filters fail rather than applying the last valu
     const [input, qualifier] of [
       ["state:open state:closed", "state"],
       ["state:all state:open", "state"],
-      ["assignee:user/a assignee:user/b", "assignee"],
-      ["assignee:orchestrator assignee:worker/r/w", "assignee"],
       ["reason:completed reason:duplicate", "reason"],
       ['reason:"Custom" reason:"custom"', "reason"],
     ]
@@ -308,11 +256,10 @@ Deno.test("conflicting singleton filters fail rather than applying the last valu
 
 Deno.test("equivalent singleton filters may repeat without changing their meaning", () => {
   const request = compileTicketSearch(
-    'state:closed state:"closed" assignee:user/a assignee:"user/a" reason:completed reason:"completed"',
+    'state:closed state:"closed" reason:completed reason:"completed"',
     tags,
   );
   assertEquals(request.states, ["closed"]);
-  assertEquals(request.assigned_principal, { kind: "user", account_id: "a" });
   assertEquals(request.closure_reason, "completed");
 });
 
@@ -344,19 +291,13 @@ Deno.test("malformed quoted qualifier values fail rather than concatenating frag
 Deno.test("mixed search compiles every supported filter and only remaining words", () => {
   assertEquals<unknown>(
     compileTicketSearch(
-      'Fix state:closed tag:Ready HTTP assignee:worker/Runtime/Worker reason:"Superseded plan"',
+      'Fix state:closed tag:Ready HTTP reason:"Superseded plan"',
       tags,
     ),
     {
       query: "Fix HTTP",
       states: ["closed"],
       tag_ids: ["tag-1"],
-      assigned_principal: {
-        kind: "worker",
-        runtime_id: "Runtime",
-        worker_id: "Worker",
-      },
-      handling_status: null,
       sort: "updated_desc",
       limit: 30,
       cursor: null,
@@ -365,24 +306,8 @@ Deno.test("mixed search compiles every supported filter and only remaining words
   );
 });
 
-Deno.test("Subject search preserves exact identity, rejects blanks and conflicts", () => {
-  for (const subject of ["subject-a", "subject-b"]) {
-    assertEquals(
-      compileTicketSearch("assignee:subject:" + subject, tags)
-        .assigned_principal,
-      { kind: "subject", subject_id: subject },
-    );
-  }
-  assertSearchError("assignee:subject:", "Subject identity");
-  assertSearchError('assignee:"subject:   "', "Subject identity");
-  assertSearchError(
-    "assignee:subject:a assignee:subject:b",
-    "Conflicting assignee:",
-  );
-});
-
 Deno.test("state navigation preserves text and every non-state qualifier and resets page only", () => {
-  const input = 'state:"open" tag:"Needs review" assignee:subject:s parent:T-804 reason:completed "state:closed" HTTP';
+  const input = 'state:"open" tag:"Needs review" parent:T-804 reason:completed "state:closed" HTTP';
   const changed = ticketSearchWithState(input, "closed");
   const before = compileTicketSearch(input, tags);
   const after = compileTicketSearch(changed, tags);

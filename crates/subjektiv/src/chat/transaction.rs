@@ -108,16 +108,5 @@ pub(super) fn local_policy_source(
     connection: &Connection,
     subject: &str,
 ) -> Result<Option<SubjectPolicySource>> {
-    let raw: Option<String> = connection
-        .query_row(
-            "SELECT c.record_json FROM subject_permissions p JOIN subject_permission_changes c
-         ON c.subject_id=p.subject_id AND c.change_id=p.change_id WHERE p.subject_id=?1",
-            [subject],
-            |row| row.get(0),
-        )
-        .optional()?;
-    raw.map(|raw| {
-        serde_json::from_str(&raw).map_err(|error| ChatError::Subject(SubjektivError::from(error)))
-    })
-    .transpose()
+    crate::permissions::stored_source(connection, subject).map_err(ChatError::Subject)
 }

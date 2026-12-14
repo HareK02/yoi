@@ -8,9 +8,6 @@ import {
   fixturePage,
 } from "../../../web/workspace/src/lib/workspace/home/dashboard.test-fixtures.ts";
 import type {
-  TicketAssignmentTracking,
-  TicketAssignmentTrackingHistoryEntry,
-  TicketAssignmentTrackingProjection,
   TicketDetail,
   TicketBrowseQueryItem,
   TicketQueryItem,
@@ -31,11 +28,6 @@ const people: ConversationCandidate[] = [
 ];
 const conversationMembers = new Map<string, ConversationCandidate[]>();
 const bodies: unknown[] = [];
-const retained = new Map<string, TicketAssignmentTrackingProjection>();
-const handlingHistory = new Map<
-  string,
-  TicketAssignmentTrackingHistoryEntry[]
->();
 const receipts = new Map<string, { fingerprint: string; result: unknown }>();
 const tags: WorkspaceTag[] = [
   {
@@ -53,26 +45,7 @@ const tags: WorkspaceTag[] = [
     last_operation_key: "create-ui",
   },
 ];
-let assignmentNumber = 10;
-let failure: "none" | "unknown_saved" | "unknown_unsaved" | "stale" | "denied" =
-  "none";
-function remember(row: TicketAssignmentTrackingProjection) {
-  retained.set(row.assignment_id, row);
-  if (!handlingHistory.has(row.assignment_id)) {
-    handlingHistory.set(
-      row.assignment_id,
-      row.tracking
-        ? [{
-          at: row.updated_at ?? row.assigned_at,
-          event_id: row.last_event_id!,
-          operation_key: `initial-${row.assignment_id}`,
-          source_context: { actor: "fixture-orchestrator" },
-          tracking: structuredClone(row.tracking),
-        }]
-        : [],
-    );
-  }
-}
+let failure: "none" | "unknown_saved" = "none";
 function browseItem(t: TicketDetail): TicketBrowseQueryItem {
   return {
     id: t.id,
@@ -80,7 +53,6 @@ function browseItem(t: TicketDetail): TicketBrowseQueryItem {
     title: t.title,
     state: t.state,
     tags: t.tags,
-    assignment_tracking: t.assignment_tracking,
     current_closure: t.current_closure,
     updated_at: t.updated_at,
   };
@@ -138,10 +110,7 @@ function contentDigest(value: TicketDetail): string {
 }
 function ticket(key: string) {
   if (!tickets.has(key)) {
-    const value: TicketDetail = {
-      ...fixtureDetail(key),
-      assignment_tracking: [],
-    };
+    const value: TicketDetail = fixtureDetail(key);
     value.state = "open";
     value.created_at = "2025-12-31T00:00:00Z";
     value.updated_at = "2026-01-02T00:00:00Z";
@@ -155,58 +124,6 @@ function ticket(key: string) {
       : key === "T-3"
       ? "Implement the change, then independent review before merge."
       : "Return options to the user. Do not draw a conclusion.";
-    value.action_eligibility.can_assign_orchestrator = true;
-    value.action_eligibility.can_unassign_orchestrator = true;
-    value.action_eligibility.can_queue = false;
-    value.action_eligibility.queue_tickets = [];
-    const tracking: TicketDetail["assignment_tracking"][number] = {
-      workspace_id: "tickets",
-      ticket_id: value.id,
-      assignment_id: `assignment-${key}`,
-      role: "orchestrator",
-      principal: {
-        kind: "subject",
-        subject_id: "subject-fixture",
-      },
-      assigned_at: "2026-01-01T00:00:00Z",
-      assigned_by: "fixture-owner",
-      current: true,
-      last_event_id: `handling-${key}`,
-      updated_at: "2026-01-02T00:00:00Z",
-      migration_diagnostic: null,
-      release: null,
-      tracking: key === "T-2"
-        ? {
-          status: "waiting",
-          waiting_reason: "Awaiting the user's policy choice",
-          next_action: "Continue after the answer",
-          progress: null,
-          result: null,
-        }
-        : key === "T-3"
-        ? {
-          status: "inprogress",
-          progress: "Preparing independent review",
-          next_action: "Request review of the exact source",
-          waiting_reason: null,
-          result: null,
-        }
-        : {
-          status: "done",
-          result: "Compared options; returned them without deciding",
-          waiting_reason: null,
-          progress: null,
-          next_action: null,
-        },
-    };
-    value.assignment_tracking = [tracking];
-    value.assignments = [{
-      assignment_id: tracking.assignment_id,
-      role: tracking.role,
-      principal: tracking.principal,
-      assigned_at: tracking.assigned_at,
-      assigned_by: tracking.assigned_by,
-    }];
     value.tags = [structuredClone(tags[0])];
     if (key === "T-3" || key === "T-35") {
       value.tags.push(structuredClone(tags[1]));
@@ -218,7 +135,7 @@ function ticket(key: string) {
           workspace_id: value.related_workers.workspace_id, ticket_id: value.id,
           record_id: "participation-3", runtime_id: "embedded", worker_id: "fixture-worker-3",
           worker_resource_key: "W-3", actor: "fixture-subject", at: "2026-01-01T00:00:00Z",
-          provenance: { kind: "legacy_assignment", assignment_id: "worker-assignment-3", role: "worker" },
+          provenance: { kind: "historical" },
         }], next_cursor: null,
       };
     }
@@ -229,7 +146,7 @@ function ticket(key: string) {
           workspace_id: value.related_workers.workspace_id, ticket_id: value.id,
           record_id: "participation-2", runtime_id: "embedded", worker_id: "fixture-worker-2",
           worker_resource_key: "W-2", actor: "fixture-subject", at: "2026-01-01T00:00:00Z",
-          provenance: { kind: "legacy_assignment", assignment_id: "worker-assignment-2", role: "worker" },
+          provenance: { kind: "added", operation_key: "add-worker-2" },
         }], next_cursor: null,
       };
     }
@@ -237,13 +154,6 @@ function ticket(key: string) {
       value.title = "Completed investigation with retained history";
       value.body =
         "Investigate and deliver the complete findings, then judge case closure separately.";
-      tracking.tracking = {
-        status: "done",
-        result: "Delivered the full requested investigation",
-        waiting_reason: null,
-        progress: null,
-        next_action: null,
-      };
       value.state = "closed";
       value.closure_operation_key = "close-T-4";
       value.current_closure = {
@@ -263,9 +173,7 @@ function ticket(key: string) {
         action: { action: "close", reason: "completed" },
         previous_closure_operation_key: null,
       }];
-      value.action_eligibility.can_start_manual_worker = false;
     }
-    value.action_eligibility.can_start_manual_worker = value.state === "open";
     if (key === "T-2") {
       value.targets = [{
         repository_key: "main",
@@ -291,38 +199,6 @@ function ticket(key: string) {
         integration_evidence_error: null,
         updated_at: "2026-01-02T00:00:00Z",
       }];
-    }
-    remember(tracking);
-    if (["T-1", "T-4"].includes(key)) {
-      const previous: TicketAssignmentTrackingProjection = {
-        ...structuredClone(tracking),
-        assignment_id: `previous-${key}`,
-        current: false,
-        last_event_id: `previous-event-${key}`,
-        release: {
-          action: "replaced",
-          actor: "fixture-owner",
-          at: "2026-01-01T00:00:00Z",
-          event_id: `replace-${key}`,
-          reason: "New request",
-          replacement_assignment_id: tracking.assignment_id,
-          last_tracking: structuredClone(tracking.tracking),
-          operation_key: `replace-op-${key}`,
-        },
-      };
-      remember(previous);
-      if (key === "T-4") {
-        remember({
-          ...structuredClone(previous),
-          assignment_id: "released-T-4",
-          release: {
-            ...previous.release!,
-            action: "unassigned",
-            replacement_assignment_id: null,
-            reason: "Responsibility released without stopping a Worker",
-          },
-        });
-      }
     }
     value.created_by = "Mika";
     value.initial_post = fixturePost(value.body, { at: value.created_at, body_digest: createHash("sha256").update(value.body).digest("hex") });
@@ -351,7 +227,7 @@ function ticket(key: string) {
     if (key === "T-960") {
       const conversation = conversationFixture();
       value.title = "Conversation after Evidence removal (synthetic demo)";
-      value.body = "Read and reply to the conversation. The redundant Evidence panel has been removed; saved reports and handling remain accessible.";
+      value.body = "Read and reply to the conversation. The redundant Evidence panel has been removed; saved reports remain accessible.";
       value.initial_post.body = value.body;
       value.initial_post.body_digest = createHash("sha256").update(value.body).digest("hex");
       value.events = [
@@ -362,9 +238,7 @@ function ticket(key: string) {
         ...conversation.ticket.events,
       ];
       value.event_count = value.events.length;
-      tracking.tracking = conversation.ticket.assignment_tracking[0].tracking;
       value.implementation_reports = [{ event_ref: "post:20", kind: "implementation_report", sequence: 20, author: "Mika", at: "2026-01-01T00:00:00Z", excerpt: "Previously saved report: comparison complete" }];
-      remember(tracking);
     }
     tickets.set(key, value);
   }
@@ -375,24 +249,6 @@ function ticket(key: string) {
     const wire = value as unknown as Record<string, unknown>;
     wire.current_coder = { worker_resource_key: "W-3" };
     delete wire.related_workers;
-    const actions = wire.action_eligibility as Record<string, unknown>;
-    actions.can_start_manual_coder = actions.can_start_manual_worker;
-    delete actions.can_start_manual_worker;
-  }
-  return value;
-}
-function projectedAssignment(
-  row: TicketAssignmentTrackingProjection,
-  workspaceId: string,
-) {
-  const value = { ...structuredClone(row), workspace_id: workspaceId };
-  if (workspaceId === "tickets-unknown") {
-    value.tracking = null;
-    value.updated_at = null;
-    value.last_event_id = `legacy-assign-${value.assignment_id}`;
-    value.migration_diagnostic =
-      "Historical delegation has unknown handling; no status inferred";
-    if (value.release) value.release.last_tracking = null;
   }
   return value;
 }
@@ -409,33 +265,12 @@ function projectedTicket(key: string, workspaceId: string) {
   if (workspaceId === "tickets-readonly") {
     value.initial_post.editable = false;
     value.events = value.events.map((post) => ({ ...post, editable: false }));
-    value.action_eligibility = {
-      blockers: ["Read-only fixture"],
-      can_set_parent: false,
-      can_assign_orchestrator: false,
-      can_unassign_orchestrator: false,
-      can_start_manual_worker: false,
-      can_queue: false,
-      queue_tickets: [],
-    };
+    value.action_eligibility = { can_set_parent: false };
   }
-  value.assignment_tracking = value.assignment_tracking.map((row) =>
-    projectedAssignment(row, workspaceId)
-  );
   if (workspaceId === "tickets-long") {
     value.title +=
       " — Long investigation title with a full comparison and explicit user confirmation "
         .repeat(4);
-    for (const row of value.assignment_tracking) {
-      if (row.tracking) {
-        row.tracking.waiting_reason =
-          "Waiting for a deliberate user choice, not a Worker state change. "
-            .repeat(8);
-        row.tracking.result =
-          "Returned comparison: no Ticket closure, approval or Worker stop inferred.\n"
-            .repeat(8);
-      }
-    }
   }
   return value;
 }
@@ -478,7 +313,6 @@ Deno.serve({ hostname: "127.0.0.1", port }, async (request) => {
   if (url.pathname === "/fixture-snapshot") {
     return Response.json({
       tickets: [...tickets.values()],
-      assignments: [...retained.values()],
       receipts: [...receipts.keys()],
     });
   }
@@ -487,8 +321,6 @@ Deno.serve({ hostname: "127.0.0.1", port }, async (request) => {
     if (control.reset) {
       tickets.clear();
       conversationMembers.clear();
-      retained.clear();
-      handlingHistory.clear();
       receipts.clear();
       bodies.length = 0;
       failure = "none";
@@ -562,17 +394,6 @@ Deno.serve({ hostname: "127.0.0.1", port }, async (request) => {
         }],
         source: "fixture",
         diagnostics: [],
-      });
-    }
-    if (path === "/subjektiv/subjects") {
-      return Response.json({
-        items: ["subject-fixture", "subject-other"].map((subjectId) => ({
-          id: subjectId, role: subjectId === "subject-fixture" ? "Investigation" : "Review",
-          behavior_md: "Synthetic browser fixture", state: "active", memory_fingerprint: "fixture",
-          created_at: "2026-01-01T00:00:00Z", updated_at: "2026-01-01T00:00:00Z",
-          current_body: null, current_worker: null, current_worker_diagnostics: [],
-        })),
-        limit: 100, next_cursor: null, has_more: false,
       });
     }
     if (path === "/orchestrator") {
@@ -714,17 +535,6 @@ Deno.serve({ hostname: "127.0.0.1", port }, async (request) => {
         if (
           body.tag_ids?.some((tagId) => !t.tags.some((tag) => tag.id === tagId))
         ) return false;
-        const rows = t.assignment_tracking.filter((row) =>
-          row.current &&
-          (!body.assigned_principal ||
-            JSON.stringify(row.principal) ===
-              JSON.stringify(body.assigned_principal))
-        );
-        if (body.assigned_principal && !rows.length) return false;
-        if (
-          body.handling_status &&
-          !rows.some((row) => row.tracking?.status === body.handling_status)
-        ) return false;
         return true;
       });
       const state_totals = {
@@ -800,10 +610,7 @@ Deno.serve({ hostname: "127.0.0.1", port }, async (request) => {
       bodies.push({ path, body });
       ticket("T-41");
       const created = tickets.get("T-41")!;
-      created.assignment_tracking = [];
-      created.assignments = [];
       created.tags = [];
-      created.action_eligibility.can_unassign_orchestrator = false;
       created.title = body.title;
       created.body = body.body;
       created.initial_post = fixturePost(body.body, { at: created.created_at, body_digest: createHash("sha256").update(body.body).digest("hex") });
@@ -906,143 +713,18 @@ Deno.serve({ hostname: "127.0.0.1", port }, async (request) => {
         return Response.json(projectedTicket(key, id));
       }
 
-      if (
-        request.method === "GET" &&
-        suffix === "/assignment-tracking/assignments"
-      ) {
-        const rows = [...retained.values()].filter((row) =>
-          row.ticket_id === stored.id
-        );
-        const after = url.searchParams.get("after_assignment_id");
-        const offset = after
-          ? rows.findIndex((row) => row.assignment_id === after) + 1
-          : 0;
-        const items = rows.slice(
-          offset,
-          offset + Number(url.searchParams.get("limit") ?? 20),
-        );
-        return Response.json({
-          items: items.map((row) => projectedAssignment(row, id)),
-          next_assignment_id: offset + items.length < rows.length
-            ? items.at(-1)?.assignment_id
-            : null,
-        });
-      }
-      if (request.method === "GET" && suffix === "/assignment-diagnostics") {
-        const assignmentId = url.searchParams.get("assignment_id");
-        const row = retained.get(assignmentId ?? "");
-        if (!row || row.ticket_id !== stored.id) {
-          return Response.json({ message: "Assignment unavailable" }, {
-            status: 404,
-          });
-        }
-        return Response.json({
-          assignment_id: row.assignment_id,
-          current: row.current,
-          input_origin_known: id !== "tickets-unknown",
-          actionable: id !== "tickets-unknown" && row.current &&
-            stored.state === "open" &&
-            row.tracking?.status !== "done",
-          inputs: id === "tickets-unknown" ? [] : [
-            {
-              input_event_id: `assign-input-${row.assignment_id}`,
-              delivery_id: key === "T-2"
-                ? `delivery-input-${row.assignment_id}`
-                : null,
-              notification: key === "T-2"
-                ? "request_persisted"
-                : "not_reserved",
-              acceptance_outcome_unknown: key === "T-2",
-            },
-            ...stored.events.filter((entry) =>
-              entry.kind === "assignment_answer" &&
-              entry.attributes.orchestrator_assignment_id === row.assignment_id
-            ).map((entry) => ({
-              input_event_id: entry.event_ref,
-              delivery_id: null,
-              notification: "not_reserved",
-              acceptance_outcome_unknown: false,
-            })),
-          ],
-          next_input_event_id: null,
-          starts: key === "T-3" && id !== "tickets-unknown"
-            ? [{
-              operation_id: "start-T-3",
-              claim_state: "committed",
-              assignment_id: "worker-assignment-3",
-              runtime_id: "embedded",
-              worker_id: "running-worker",
-              actual_processing_unknown: true,
-            }]
-            : [],
-          next_start_operation_id: null,
-        });
-      }
-      if (
-        request.method === "GET" && suffix.startsWith("/assignment-tracking")
-      ) {
-        const assignmentId = url.searchParams.get("assignment_id");
-        if (suffix === "/assignment-tracking/history") {
-          const rows = id === "tickets-unknown"
-            ? []
-            : handlingHistory.get(assignmentId ?? "") ?? [];
-          const after = url.searchParams.get("after_event_id");
-          const offset = after
-            ? rows.findIndex((entry) => entry.event_id === after) + 1
-            : 0;
-          const items = rows.slice(
-            offset,
-            offset + Number(url.searchParams.get("limit") ?? 20),
-          );
-          return Response.json({
-            items,
-            next_event_id: offset + items.length < rows.length
-              ? items.at(-1)?.event_id
-              : null,
-          });
-        }
-        return Response.json(
-          assignmentId
-            ? [...retained.values()].filter((row) =>
-              row.ticket_id === stored.id && row.assignment_id === assignmentId
-            ).map((row) => projectedAssignment(row, id))
-            : projectedTicket(key, id).assignment_tracking,
-        );
-      }
-      if (
-        request.method !== "GET" &&
-        ["/state", "/close", "/ready", "/queue"].includes(suffix)
-      ) {
-        return Response.json({
-          message:
-            "Legacy phase actions are unavailable; use a reasoned case judgment or Assign",
-        }, { status: 404 });
+      if (!["", "/events", "/case", "/tags", "/show"].includes(suffix)) {
+        return Response.json({ message: "Unavailable fixture resource" }, { status: 404 });
       }
       if (request.method !== "GET" && id === "tickets-readonly") {
         return Response.json({
           message: "Permission denied; read-only fixture",
         }, { status: 403 });
       }
-      if (
-        request.method !== "GET" &&
-        [
-          "/assignments/orchestrator",
-          "/assignment-answer",
-          "/assignment-tracking",
-          "/case",
-          "/tags",
-        ].includes(suffix)
-      ) {
-        if (id === "tickets-readonly") {
-          return Response.json({
-            message: "Permission denied; read-only fixture",
-          }, { status: 403 });
-        }
-        const body = request.method === "DELETE"
-          ? Object.fromEntries(url.searchParams)
-          : await request.json();
+      if (request.method !== "GET" && ["/case", "/tags"].includes(suffix)) {
+        const body = await request.json();
         bodies.push({ path, method: request.method, body });
-        const operationKey = body.operation_id ?? body.operation_key;
+        const operationKey = body.operation_key;
         if (!operationKey) {
           return Response.json({ message: "Operation identity required" }, {
             status: 400,
@@ -1063,151 +745,8 @@ Deno.serve({ hostname: "127.0.0.1", port }, async (request) => {
         }
         const injected = failure;
         failure = "none";
-        if (injected === "stale") {
-          return Response.json({
-            message: "Assignment changed; refresh before a new operation",
-          }, { status: 409 });
-        }
-        if (injected === "denied") {
-          return Response.json({ message: "Permission denied" }, {
-            status: 403,
-          });
-        }
-        if (injected === "unknown_unsaved") {
-          return Response.json({ message: "Outcome unknown" }, { status: 503 });
-        }
-        const current = stored.assignment_tracking.find((row) =>
-          row.current && row.role === "orchestrator"
-        );
         let result: unknown;
-        if (suffix === "/assignments/orchestrator") {
-          const expected = request.method === "DELETE"
-            ? body.assignment_id
-            : body.expected_assignment_id;
-          if (expected !== (current?.assignment_id ?? null)) {
-            return Response.json({ message: "Stale assignment identity" }, {
-              status: 409,
-            });
-          }
-          const newId = request.method === "DELETE"
-            ? null
-            : `assignment-new-${++assignmentNumber}`;
-          if (current) {
-            current.current = false;
-            current.release = {
-              action: newId ? "replaced" : "unassigned",
-              actor: "fixture-owner",
-              at: "2026-01-03T00:00:00Z",
-              event_id: `release-${assignmentNumber}`,
-              operation_key: operationKey,
-              reason: "Explicit fixture operation",
-              replacement_assignment_id: newId,
-              last_tracking: structuredClone(current.tracking),
-            };
-            retained.set(current.assignment_id, structuredClone(current));
-          }
-          stored.action_eligibility.can_unassign_orchestrator = newId !== null;
-          stored.assignment_tracking = [];
-          stored.assignments = stored.assignments.filter((row) =>
-            row.role !== "orchestrator"
-          );
-          if (newId) {
-            const row: TicketAssignmentTrackingProjection = {
-              workspace_id: id,
-              ticket_id: stored.id,
-              assignment_id: newId,
-              assigned_at: "2026-01-03T00:00:00Z",
-              assigned_by: "fixture-owner",
-              current: true,
-              role: "orchestrator",
-              principal: body.principal,
-              updated_at: "2026-01-03T00:00:00Z",
-              last_event_id: `initial-${newId}`,
-              release: null,
-              migration_diagnostic: null,
-              tracking: {
-                status: "waiting",
-                waiting_reason: "Initial judgment pending",
-                next_action: null,
-                progress: null,
-                result: null,
-              },
-            };
-            stored.assignment_tracking = [row];
-            remember(row);
-            stored.assignments.push({
-              assignment_id: newId,
-              role: row.role,
-              assigned_at: row.assigned_at,
-              assigned_by: row.assigned_by,
-              principal: row.principal,
-            });
-            result = {
-              workspace_id: id,
-              ticket_id: stored.id,
-              assignment: {
-                workspace_id: id,
-                ticket_id: stored.id,
-                ...stored.assignments.at(-1),
-              },
-            };
-          } else {result = {
-              workspace_id: id,
-              ticket_id: stored.id,
-              assignment: null,
-            };}
-        } else if (
-          suffix === "/assignment-answer" || suffix === "/assignment-tracking"
-        ) {
-          if (
-            !current || current.assignment_id !== body.assignment_id ||
-            current.last_event_id !== body.expected_last_event_id
-          ) {
-            return Response.json({
-              message: "Stale assignment or observed handling event",
-            }, { status: 409 });
-          }
-          if (suffix === "/assignment-answer") {
-            if (
-              current.tracking?.status === "done" || stored.state === "closed"
-            ) {
-              return Response.json({
-                message: "Request a new assignment instead",
-              }, { status: 409 });
-            }
-            stored.events.push({
-              is_initial: false, edited_at: null, edited_by: null, author_worker_key: null, edited_by_worker_key: null, body_truncated: false,
-              body_digest: createHash("sha256").update(body.body).digest("hex"), editable: false,
-              event_ref: `ticket-event:${stored.events.length}`,
-              kind: "assignment_answer",
-              body: body.body,
-              sequence: stored.events.length,
-              references: [],
-              attributes: { orchestrator_assignment_id: current.assignment_id },
-            });
-            stored.event_count = stored.events.length;
-            result = {
-              assignment_id: current.assignment_id,
-              input_event_id: `ticket-event:${stored.events.length - 1}`,
-              event_index: stored.events.length - 1,
-            };
-          } else {
-            current.tracking = body.tracking as TicketAssignmentTracking;
-            current.last_event_id = `handling-update-${
-              stored.events.length +
-              (handlingHistory.get(current.assignment_id)?.length ?? 0)
-            }`;
-            current.updated_at = "2026-01-03T00:00:00Z";
-            handlingHistory.get(current.assignment_id)!.push({
-              at: current.updated_at,
-              event_id: current.last_event_id,
-              operation_key: operationKey,
-              source_context: { actor: "fixture-orchestrator" },
-              tracking: structuredClone(current.tracking),
-            });
-            result = current;
-          }
-        } else if (suffix === "/tags") {
+        if (suffix === "/tags") {
           if (
             JSON.stringify(body.expected_tag_ids.toSorted()) !==
               JSON.stringify(stored.tags.map((tag) => tag.id).toSorted())
@@ -1275,8 +814,6 @@ Deno.serve({ hostname: "127.0.0.1", port }, async (request) => {
             event_ref: `event-${stored.events.length}`,
           });
           stored.event_count = stored.events.length;
-          stored.action_eligibility.can_start_manual_worker =
-            stored.state === "open";
           result = {
             id: stored.id,
             resource_key: key,

@@ -442,12 +442,12 @@ mod tests {
     }
 
     #[test]
-    fn ticket_workflow_publishes_tracking_without_retired_operations() {
+    fn ticket_workflow_publishes_reports_without_retired_operations() {
         let tools = ticket_workflow_tools(MergeRequestFeatureConfig::default());
         assert!(
             tools
                 .iter()
-                .any(|meta| meta.name == "TicketAssignmentTrackingUpdate")
+                .any(|meta| meta.name == "TicketImplementationResult")
         );
         assert!(!tools.iter().any(|meta| matches!(
             meta.name.as_str(),
@@ -493,14 +493,6 @@ mod tests {
             (
                 "TicketComment",
                 serde_json::json!({"ticket":"T-743", "body":"Continue option A", "mentions":[{"kind":"subject","subject_id":"subject-a"},{"kind":"user","account_id":"user-b"}], "reply_to":"observed-post", "operation_key":"conversation-continuation"}),
-            ),
-            (
-                "TicketAssignmentTrackingUpdate",
-                serde_json::json!({"ticket":"T-743", "assignment_id":"delegation", "expected_last_event_id":"assigned", "operation_key":"return-options", "tracking":{"status":"done", "result":"Options returned", "next_action":"Human decision"}}),
-            ),
-            (
-                "TicketAssignmentTrackingUpdate",
-                serde_json::json!({"ticket":"T-743", "assignment_id":"delegation", "expected_last_event_id":"assigned", "operation_key":"wait-for-answer", "tracking":{"status":"waiting", "waiting_reason":"User requested confirmation first", "next_action":"Read the user's answer on this assignment"}}),
             ),
             (
                 "TicketCaseUpdate",

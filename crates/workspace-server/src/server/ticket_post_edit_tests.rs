@@ -44,7 +44,7 @@ async fn assert_human_eligibility(
 async fn users_edit_only_their_own_comments_on_browser_and_native_routes() {
     let dir = tempfile::tempdir().unwrap();
     init_clean_git_workspace(dir.path());
-    let (api, _) = assignment_test_api_with_recording_backend(dir.path()).await;
+    let (api, _) = subject_test_api_with_recording_backend(dir.path()).await;
     let owner = seed_test_owner_api_token(&api, "post-owner");
     let other = seed_test_api_token(api.store.as_ref(), "post-other");
     seed_test_workspace_member(&api, "post-other").await;
@@ -188,7 +188,7 @@ async fn users_edit_only_their_own_comments_on_browser_and_native_routes() {
 async fn authenticated_subject_and_worker_identity_not_user_or_other_subject_controls_edit() {
     let dir = tempfile::tempdir().unwrap();
     init_clean_git_workspace(dir.path());
-    let (mut api, _) = assignment_test_api_with_recording_backend(dir.path()).await;
+    let (mut api, _) = subject_test_api_with_recording_backend(dir.path()).await;
     configure_runtime_request_auth(
         &mut api,
         &EMBEDDED_RUNTIME_REQUEST_IDENTITY,
@@ -197,7 +197,7 @@ async fn authenticated_subject_and_worker_identity_not_user_or_other_subject_con
     let (subject, worker) = participant(&api, "post-writer").await;
     let (other_subject, other_worker) = participant(&api, "post-other-subject").await;
     for subject in [&subject, &other_subject] {
-        extend_test_assignment_operations(
+        extend_test_subject_operations(
             &api,
             subject,
             &["ticket.edit_post", "ticket.relation.read"],

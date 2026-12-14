@@ -1,7 +1,7 @@
 //! Native Ticket actions are defined by their subjects and preconditions, not Tool schemas.
 //!
 //! Collection/item separation is retained: discovery and creation have no existing subject;
-//! judgments, authoring, delegation and relationships do. Assignment/post identifiers are
+//! judgments, authoring and relationships do. Post identifiers are
 //! observations within a Ticket, not independently authorized child Objects. Keeping them in
 //! records avoids implying that observing a child grants independent execution authority.
 //! Read and mutation actions remain separate because their permissions and retry safety differ.
@@ -95,32 +95,6 @@ fn page(cursor: &'static str, limit: &'static str) -> Input {
         ],
     )
 }
-fn principal() -> Shape {
-    union(
-        "kind",
-        vec![
-            case(
-                "subject",
-                Some(record(vec![p("subject_id", true, Shape::String)])),
-            ),
-            case(
-                "user",
-                Some(record(vec![p("account_id", true, Shape::String)])),
-            ),
-            case(
-                "worker",
-                Some(record(vec![
-                    p("runtime_id", true, Shape::String),
-                    p("worker_id", true, Shape::String),
-                ])),
-            ),
-            case(
-                "workspace_agent",
-                Some(record(vec![p("agent_key", true, Shape::String)])),
-            ),
-        ],
-    )
-}
 fn reason() -> Shape {
     // An externally tagged domain enum is encoded by this single native union definition.
     Shape::ExternalUnion {
@@ -146,17 +120,6 @@ fn references() -> Shape {
         p("target", true, Shape::String),
     ]))
 }
-fn assignment_observation() -> Input {
-    group(
-        "observed",
-        true,
-        vec![
-            p("assignment_id", true, Shape::String),
-            p("expected_last_event_id", true, Shape::String),
-        ],
-    )
-}
-
 pub(super) fn contract(op: &str) -> Contract {
     let (name, summary, parameters) = match op {
         "query" => (
@@ -170,12 +133,6 @@ pub(super) fn contract(op: &str) -> Contract {
                         p("query", false, Shape::String),
                         p("states", false, list(state())),
                         p("closure_reason", false, reason()),
-                        p("assigned_principal", false, principal()),
-                        p(
-                            "handling_status",
-                            false,
-                            enumeration(&["waiting", "inprogress", "done"]),
-                        ),
                         p("event_kinds", false, strings()),
                         p(
                             "evidence",
@@ -256,10 +213,7 @@ pub(super) fn contract(op: &str) -> Contract {
                         p("title", true, Shape::String),
                         p("body", false, Shape::String),
                         p("state", false, state()),
-                        p("assignee", false, Shape::String),
-                        p("readiness", false, Shape::String),
                         p("risk_flags", false, strings()),
-                        p("queued_at", false, Shape::String),
                     ],
                 ),
                 p("targets", false, list(target())),
@@ -359,7 +313,7 @@ pub(super) fn contract(op: &str) -> Contract {
         ),
         "comment" => (
             "comment",
-            "Post ordinary discussion, a new request or continuation with explicit stable User/Subject mentions and an observed reply_to post. operation_key is required for mentions/replies; retain the full input/key on uncertain outcome. Host authenticates the author and checks recipient/post access. Participation grants neither execution rights nor work obligations; no recipient is inferred from legacy assignment.",
+            "Post ordinary discussion, a new request or continuation with explicit stable User/Subject mentions and an observed reply_to post. operation_key is required for mentions/replies; retain the full input/key on uncertain outcome. Host authenticates the author and checks recipient/post access. Participation grants neither execution rights nor work obligations.",
             vec![
                 p("body", true, Shape::String),
                 p("operation_key", false, Shape::String),
@@ -447,7 +401,7 @@ pub(super) fn contract(op: &str) -> Contract {
         ),
         "related_worker_add" => (
             "related_worker_add",
-            "Append retained Worker participation only; no assignment, execution, resource or control side effect. Exact retries retain the full input and operation key.",
+            "Append retained Worker participation only; no execution, resource or control side effect. Exact retries retain the full input and operation key.",
             vec![
                 p("runtime_id", true, Shape::String),
                 p("worker_id", true, Shape::String),
@@ -458,71 +412,6 @@ pub(super) fn contract(op: &str) -> Contract {
             "related_workers_query",
             "Read retained involvement records, not Worker liveness or execution authority.",
             vec![page("cursor", "limit")],
-        ),
-        "orchestrator_clear" => (
-            "orchestrator_clear",
-            "Release exactly the observed delegation, not Worker lifecycle or handling completion.",
-            vec![
-                p("assignment_id", true, Shape::String),
-                p("operation_id", true, Shape::String),
-            ],
-        ),
-        "assignments_query" => (
-            "assignments_query",
-            "List retained immutable delegation identities; history is not current execution authority.",
-            vec![page("after_assignment_id", "limit")],
-        ),
-        "assignment_tracking_query" => (
-            "assignment_tracking_query",
-            "Read current delegation or the selected retained identity; unknown tracking is not waiting.",
-            vec![p("assignment_id", false, Shape::String)],
-        ),
-        "assignment_tracking_history" => (
-            "assignment_tracking_history",
-            "Read immutable handling history for this delegation.",
-            vec![
-                p("assignment_id", true, Shape::String),
-                page("after_event_id", "limit"),
-            ],
-        ),
-        "assignment_tracking_update" => (
-            "assignment_tracking_update",
-            "Report the complete handling payload for the exact assignment/event observation. Domain validates waiting reasons and authenticated sender. Handling does not alter case state.",
-            vec![
-                assignment_observation(),
-                p("operation_key", true, Shape::String),
-                p(
-                    "tracking",
-                    true,
-                    record(vec![
-                        p(
-                            "status",
-                            true,
-                            enumeration(&["waiting", "inprogress", "done"]),
-                        ),
-                        p("waiting_reason", false, nullable(Shape::String)),
-                        p("progress", false, nullable(Shape::String)),
-                        p("next_action", false, nullable(Shape::String)),
-                        p("result", false, nullable(Shape::String)),
-                    ]),
-                ),
-            ],
-        ),
-        "assignment_diagnostics" => (
-            "assignment_diagnostics",
-            "Read independent delivery/input/start evidence; acceptance is not successful processing.",
-            vec![
-                p("assignment_id", true, Shape::String),
-                group(
-                    "page",
-                    false,
-                    vec![
-                        p("after_input_event_id", false, Shape::String),
-                        p("after_start_operation_id", false, Shape::String),
-                        p("limit", false, Shape::Integer),
-                    ],
-                ),
-            ],
         ),
         "implementation_result" => (
             "implementation_result",
@@ -615,7 +504,6 @@ pub(super) fn contract(op: &str) -> Contract {
                     "filter",
                     false,
                     vec![
-                        p("assignment_id", false, Shape::String),
                         rename("ticket", "ticket", false, ticket_ref()),
                         rename(
                             "merge_request",

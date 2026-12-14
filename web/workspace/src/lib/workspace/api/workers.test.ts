@@ -28,7 +28,6 @@ function assertThrows(
 
 import {
   parseBrowserCreateWorkerResponse,
-  parseBrowserWorkspaceOrchestratorResponse,
   parseCreateWorkspaceWorkerRequest,
   parseWorkerLaunchOptionsResponse,
   parseWorkerLaunchWorkerSummary,
@@ -429,19 +428,6 @@ Deno.test("Worker launch response parsers reject missing and unknown fields", ()
       }),
     Error,
     "unknown field unexpected",
-  );
-
-  assertThrows(
-    () =>
-      parseBrowserWorkspaceOrchestratorResponse({
-        workspace_id: "workspace-a",
-        online: false,
-        disposition: "missing",
-        diagnostics: [],
-        extra: false,
-      }),
-    Error,
-    "unknown field extra",
   );
 });
 

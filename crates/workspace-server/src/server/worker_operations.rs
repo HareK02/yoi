@@ -13,8 +13,8 @@
 //! Backend contexts do not exist in production.
 //!
 //! Worker control converts User input to UserIfIdle, never queuing Submit for a running Worker.
-//! Notify requires separate permission. Normal input is denied to Backend Job Workers and Workers
-//! with unsettled Ticket claims. Only Runtime Accepted Stop closes the current Workdir session
+//! Notify requires separate permission. Normal input is denied to Backend Job Workers.
+//! Only Runtime Accepted Stop closes the current Workdir session
 //! and synchronizes attachments. WorkerRemove is a separate contract: it verifies a target-bound
 //! proof, then rechecks grants and retention in the removal service.
 //!
@@ -896,19 +896,6 @@ impl WorkspaceWorker {
             .store
             .db_executor()
             .run(move || -> ApiResult<()> {
-                if let Some(claim) = worker
-                    .api
-                    .store
-                    .get_pending_ticket_assignment_operation_for_worker(
-                        worker.api.workspace_id(),
-                        &worker.identity,
-                    )?
-                {
-                    return Err(Error::TicketAssignmentConflict(format!(
-                        "Worker has pending Ticket claim {}; reconcile that exact operation before admitting input",
-                        claim.operation_id,
-                    )).into());
-                }
                 if worker
                     .api
                     .store

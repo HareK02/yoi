@@ -811,9 +811,9 @@ fn backend_compensation_is_independent_of_finalize_runtime_cleanup_and_outcomes(
         }
     }
     for stage in [
-        FinalizeStage::TicketAssignmentBind,
-        FinalizeStage::TicketAssignmentCurrent,
-        FinalizeStage::TicketStateAccept,
+        FinalizeStage::WorkerRegistry,
+        FinalizeStage::SessionRegistration,
+        FinalizeStage::InitialInput,
         FinalizeStage::WorkdirRegistry,
     ] {
         assert_eq!(

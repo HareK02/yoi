@@ -9,6 +9,7 @@ pub struct NotificationDiagnosticsQuery {
     pub merge_request_id: Option<String>,
     pub job_id: Option<String>,
     pub source_event_id: Option<String>,
+    /// MR Worker ownership operation ID.
     pub assignment_id: Option<String>,
     pub delivery_id: Option<String>,
     /// Exact source identity for a single-record lookup.
@@ -53,8 +54,9 @@ pub struct NotificationDiagnostic {
     pub merge_request_id: Option<String>,
     pub job_id: Option<String>,
     pub recipient_role: String,
+    /// MR Worker ownership operation ID.
     pub assignment_id: Option<String>,
-    /// Current assignment identity only; null for fixed-worker or absent recipients.
+    /// Current MR Worker ownership only; null for fixed-worker or absent recipients.
     pub recipient_current: Option<bool>,
     pub disposition: Option<String>,
     pub reason: Option<String>,

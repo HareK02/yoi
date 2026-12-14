@@ -280,29 +280,12 @@ impl EvidenceApiFixture {
                 updated_at: evidence_time().to_rfc3339(),
             })
             .unwrap();
-        let assignment_id = "evidence-assignment".to_string();
-        api.store
-            .set_current_ticket_worker_assignment(
-                &TicketWorkerAssignmentRecord {
-                    workspace_id: TEST_WORKSPACE_ID.into(),
-                    ticket_id: ticket_id.clone(),
-                    assignment_id: assignment_id.clone(),
-                    worker: worker.clone(),
-                    assigned_by: "fixture".into(),
-                    assigned_at: evidence_time().to_rfc3339(),
-                },
-                None,
-                "evidence-assigned",
-                "evidence-assignment-operation",
-                false,
-            )
-            .unwrap();
         let auth = MergeRequestAuth {
             workspace_id: TEST_WORKSPACE_ID.into(),
             repository_id: test_repository_id(&api),
             runtime_id: worker.runtime_id,
             worker_id: worker.worker_id,
-            assignment_id,
+            assignment_id: String::new(),
         };
         let store = MergeRequestStore::open(
             api.config.database_path.clone(),
@@ -575,22 +558,6 @@ async fn closed_merged_remote_ticket_uses_immutable_result_in_show_query_list_an
         .update_case(&fixture.ticket_id, fixture.closure())
         .unwrap();
     assert_eq!(ticket::ticket_content_digest(&completion), content_digest);
-    assert!(
-        fixture
-            .api
-            .store
-            .get_active_ticket_worker_assignment(TEST_WORKSPACE_ID, &fixture.ticket_id)
-            .unwrap()
-            .is_none()
-    );
-    assert!(
-        fixture
-            .api
-            .store
-            .get_current_ticket_worker_assignment(TEST_WORKSPACE_ID, &fixture.ticket_id)
-            .unwrap()
-            .is_some()
-    );
 
     let shown = fixture.show().await;
     assert_eq!(shown.state.as_str(), "closed");
@@ -764,39 +731,15 @@ async fn latest_postmerge_approval_requires_exact_content_and_stored_source_resu
 }
 
 #[tokio::test]
-async fn released_assignment_still_observes_provider_and_reports_real_unavailability() {
+async fn independent_mr_observes_provider_and_reports_real_unavailability() {
     let fixture = EvidenceApiFixture::new().await;
     let approval = fixture.approve("open-review");
     fixture.rescope();
-    // Work release must not short-circuit MR provider observation. This fixture
-    // has no live Runtime, so retain the same real provider failure after release.
     let baseline = fixture.detail(approval.sequence, 1).await;
     let source_code = baseline.source.diagnostic.unwrap().code;
     let target_code = baseline.target.diagnostic.unwrap().code;
     assert_ne!(source_code, "source_ref_runtime_unavailable");
     assert_ne!(target_code, "target_ref_runtime_unavailable");
-    let connection = Connection::open(&fixture.api.config.database_path).unwrap();
-    assert_eq!(connection.execute(
-        "INSERT INTO ticket_assignment_work_releases(workspace_id,assignment_id,released_at) VALUES(?1,?2,?3)",
-        params![TEST_WORKSPACE_ID, fixture.auth.assignment_id, evidence_time().to_rfc3339()],
-    ).unwrap(), 1);
-    drop(connection);
-    assert!(
-        fixture
-            .api
-            .store
-            .get_current_ticket_worker_assignment(TEST_WORKSPACE_ID, &fixture.ticket_id)
-            .unwrap()
-            .is_some()
-    );
-    assert!(
-        fixture
-            .api
-            .store
-            .get_active_ticket_worker_assignment(TEST_WORKSPACE_ID, &fixture.ticket_id)
-            .unwrap()
-            .is_none()
-    );
 
     let shown = fixture.show().await;
     let summary = &shown.merge_requests[0];
@@ -1362,7 +1305,7 @@ async fn case_route_rejects_stale_content_state_and_invalid_actions_without_audi
     assert_eq!(backend.show(reference.id.into()).unwrap(), closed);
 }
 
-// Production case transition, assignment adapter, review store and completion
+// Production case transition, review store and completion
 // transaction. Provider refs are supplied at the store boundary in this fixture.
 #[tokio::test]
 async fn closed_and_reopened_tickets_allow_orchestrator_review_and_integration_without_reassignment()
@@ -1392,14 +1335,6 @@ async fn closed_and_reopened_tickets_allow_orchestrator_review_and_integration_w
                 )
                 .unwrap();
         }
-        assert!(
-            fixture
-                .api
-                .store
-                .get_active_ticket_worker_assignment(TEST_WORKSPACE_ID, &fixture.ticket_id)
-                .unwrap()
-                .is_none()
-        );
         // The review owner is not the implementing Coder. Its own attested child
         // still owns the verdict; changing the owner never grants self-review.
         fixture
@@ -1482,24 +1417,6 @@ async fn closed_and_reopened_tickets_allow_orchestrator_review_and_integration_w
             shown.merge_requests[0].state,
             server_api::MergeRequestState::Completed { .. }
         ));
-        assert!(
-            fixture
-                .api
-                .store
-                .get_active_ticket_worker_assignment(TEST_WORKSPACE_ID, &fixture.ticket_id)
-                .unwrap()
-                .is_none()
-        );
-        assert_eq!(
-            fixture
-                .api
-                .store
-                .get_current_ticket_worker_assignment(TEST_WORKSPACE_ID, &fixture.ticket_id)
-                .unwrap()
-                .unwrap()
-                .assignment_id,
-            fixture.auth.assignment_id
-        );
     }
 }
 

@@ -5,11 +5,11 @@
 use super::*;
 
 async fn inventory_fixture() -> (
-    ManualCoderAssignmentFixture,
+    AttachedWorkerFixture,
     worker_runtime::auth::RuntimeIdentityMaterial,
     tokio::net::TcpListener,
 ) {
-    let mut fixture = manual_worker_assignment_fixture().await;
+    let mut fixture = attached_worker_fixture().await;
     let identity =
         worker_runtime::auth::RuntimeIdentityMaterial::generate(&fixture.worker.runtime_id)
             .unwrap();

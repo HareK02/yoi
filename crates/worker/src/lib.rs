@@ -26,7 +26,6 @@ pub mod segment_log_sink;
 mod session_capture;
 mod session_history;
 pub mod shared_state;
-mod shutdown_after_idle;
 mod subject_release;
 mod subjektiv_metadata;
 #[cfg(test)]

@@ -171,7 +171,7 @@ pub fn ticket_comment_reply_to(event: &TicketEvent) -> Option<&str> {
 }
 
 /// Conversation membership is projected from stable authors and mentions, without
-/// an assignment, acceptance, work state or inferred identity from legacy posts.
+/// acceptance, work state or inferred identity from legacy posts.
 pub fn ticket_conversation_members(ticket: &Ticket) -> Vec<TicketConversationPrincipal> {
     let mut members = BTreeSet::new();
     for event in &ticket.events {
@@ -244,7 +244,6 @@ impl SqliteTicketBackend {
             ]);
             self.insert_event(conn, &ticket_id, &TicketEvent {
                 event_ref: String::new(), is_initial: false, edited_at: None, edited_by: None,
-                sent_input: None,
                 kind: TicketEventKind::Comment, author: Some(author.author_label()), at: Some(at.clone()),
                 status: None, from: None, to: None, reason: None, state_field: None,
                 heading: Some(TicketEventKind::Comment.heading()), body: comment.body.clone(), references, attributes,

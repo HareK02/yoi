@@ -14,7 +14,7 @@ pub(super) fn query(
 ) -> ApiResult<server_api::TicketRelatedWorkersResponse> {
     validate_workspace_scope(api, workspace_id)?;
     let ticket_id = resolve_workspace_ticket_reference(api, workspace_id, reference)?;
-    authorize_ticket_assignment_operation(
+    authorize_ticket_resource_operation(
         api,
         &contract_request_headers(context).map_err(|error| Error::Config(error.message))?,
         context,
@@ -39,7 +39,7 @@ pub(super) fn add(
     let ticket_id = resolve_workspace_ticket_reference(api, workspace_id, reference)?;
     let headers =
         contract_request_headers(context).map_err(|error| Error::Config(error.message))?;
-    authorize_ticket_assignment_operation(
+    authorize_ticket_resource_operation(
         api,
         &headers,
         context,

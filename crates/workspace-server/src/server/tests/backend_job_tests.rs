@@ -343,7 +343,6 @@ async fn backend_job_executing_cleanup_restart_fences_original_writers_at_each_c
                     WorkerLifecycleRequest {
                         stop_intent: None,
                         reason: Some("fixture exact execution termination".into()),
-                        ticket_assignment: None,
                     },
                 )
                 .unwrap();
@@ -462,7 +461,6 @@ async fn job_cleanup_policy_staleness_retains_the_first_child_across_retry_and_n
             WorkerLifecycleRequest {
                 stop_intent: None,
                 reason: Some("fixture original scope join".into()),
-                ticket_assignment: None,
             },
         )
         .unwrap();

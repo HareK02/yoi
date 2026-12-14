@@ -44,7 +44,7 @@ fn counts(backend: &SqliteTicketBackend, ticket: &str) -> (i64, i64) {
 }
 
 #[test]
-fn comment_dispatch_persists_stable_members_and_reply_without_assignment_or_work_state() {
+fn comment_dispatch_persists_stable_members_and_reply_without_changing_case_state() {
     let dir = tempdir().unwrap();
     let backend = SqliteTicketBackend::open(dir.path().join("comments.db"), "ws").unwrap();
     let ticket = backend.create(NewTicket::new("Conversation")).unwrap();
@@ -98,21 +98,8 @@ fn comment_dispatch_persists_stable_members_and_reply_without_assignment_or_work
         ticket_content_digest(&after)
     );
     assert_eq!(before.meta.workflow_state, after.meta.workflow_state);
-    assert_eq!(before.meta.assignee, after.meta.assignee);
     assert_eq!(before.meta.targets, after.meta.targets);
     assert_eq!(before.case_history, after.case_history);
-    let conn = reopened.open_connection().unwrap();
-    let assignments: i64 = conn
-        .query_row(
-            "SELECT COUNT(*) FROM ticket_worker_assignments WHERE workspace_id='ws'",
-            [],
-            |row| row.get(0),
-        )
-        .unwrap();
-    assert_eq!(
-        assignments, 0,
-        "conversation membership creates no assignment"
-    );
 }
 
 #[test]

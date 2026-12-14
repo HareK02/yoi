@@ -30,19 +30,6 @@ export function conversationFixture() {
     }),
   ];
   ticket.event_count = 103;
-  ticket.assignment_tracking = [{
-    assignment_id: "assignment-1",
-    role: "orchestrator",
-    ticket_id: ticket.id,
-    workspace_id: "team",
-    assigned_at: "2026-01-01T00:00:00Z",
-    assigned_by: "owner",
-    current: true,
-    principal: { kind: "subject", subject_id: "s-1" },
-    last_event_id: "tracking-1",
-    updated_at: "2026-01-02T00:00:00Z",
-    tracking: { status: "inprogress", progress: "Inspecting the view", result: null },
-  }];
   const directory = {
     candidates: [
       { kind: "user", account_id: "u-1", display_name: "Mika" },

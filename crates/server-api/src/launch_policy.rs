@@ -67,7 +67,9 @@ pub struct WorkerLaunchPolicyObservation {
 impl WorkerLaunchPolicy {
     /// Current authorization projection; historical receipts retain their saved representation.
     pub fn effective_child_permissions(&self) -> PermissionAssignment {
-        self.child_permissions.clone()
+        let mut assignment = self.child_permissions.clone();
+        crate::authorization::prune_retired_ticket_permissions(&mut assignment);
+        assignment
     }
 
     pub fn observation(&self) -> WorkerLaunchPolicyObservation {

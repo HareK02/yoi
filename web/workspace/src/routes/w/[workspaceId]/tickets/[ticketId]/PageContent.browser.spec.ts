@@ -188,7 +188,7 @@ test("same-Ticket route refresh preserves composer and post drafts; a different 
   expect(view.queryByRole("textbox", { name: "Post body" })).toBeNull();
 });
 
-test("route delivery connects latest Subject handling while preserving comment and title drafts", async () => {
+test("route delivery connects the latest conversation while preserving comment and title drafts", async () => {
   const { ticket } = conversationFixture();
   const first = {
     ...data(ticket.id, "Conversation context"),
@@ -196,10 +196,7 @@ test("route delivery connects latest Subject handling while preserving comment a
   };
   const latest = structuredClone(ticket);
   latest.title = "External title update";
-  latest.assignment_tracking[0].tracking = {
-    status: "waiting",
-    progress: "Need the sync interface",
-  };
+  latest.events[0].body = "Need the sync interface";
   vi.stubGlobal(
     "fetch",
     vi.fn(async () => new Response(null, { status: 403 })),
@@ -214,9 +211,8 @@ test("route delivery connects latest Subject handling while preserving comment a
   });
   await view.rerender({ data: { ...first, ticket: { data: latest, error: null } } });
   await waitFor(() =>
-    expect(view.getByText("Self-reported handling: waiting")).toBeTruthy()
+    expect(view.getByText("Need the sync interface")).toBeTruthy()
   );
-  expect(view.getByText("Need the sync interface")).toBeTruthy();
   expect(view.queryByRole("region", { name: "Conversation evidence" })).toBeNull();
   expect(view.getByRole("textbox", { name: "Comment" })).toHaveProperty(
     "value",

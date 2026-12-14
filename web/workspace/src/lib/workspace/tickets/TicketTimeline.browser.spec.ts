@@ -31,8 +31,8 @@ const detail = (events: TicketEventDetail[]): TicketDetail => ({
   events,
   event_count: 205,
 });
-test("comments with retained input context are editable conversation, while plan and implementation reports remain separate kinds", async () => {
-  const comment = { ...post(0, "Input sent to Subject"), attributes: { assignment_id: "assignment-1", input_event_id: "input-1" } };
+test("comments are editable conversation, while plan and implementation reports remain separate kinds", async () => {
+  const comment = post(0, "Question for Subject");
   const plan = { ...post(1, "Plan body"), kind: "plan" };
   const report = { ...post(2, "Report body"), kind: "implementation_report" };
   const activity = { ...post(3, "State activity"), kind: "state_changed" };
@@ -51,7 +51,6 @@ test("comments with retained input context are editable conversation, while plan
   expect(discussion.textContent).toContain(comment.body);
   expect(view.getByRole("article", { name: "plan" }).textContent).toContain(plan.body);
   expect(view.getByRole("article", { name: "implementation report" }).textContent).toContain(report.body);
-  expect(view.queryByText("Assignment answer")).toBeNull();
   await editPost(discussion);
   await waitFor(() => expect(view.getByRole("textbox", { name: "Post body" })).toHaveProperty("value", comment.body));
   expect(load).toHaveBeenCalledWith(comment);

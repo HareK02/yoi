@@ -592,22 +592,6 @@ fn validate_ticket_browser_operations(
         },
         OperationContract {
             error: "RepositoryApiError",
-            path: "/api/w/{workspace_id}/tickets/{id}/assignments/{role}",
-            method: "put",
-            operation_id: "ticket_assignment_set",
-            request: Some("SetTicketRoleAssignmentRequest"),
-            successes: &[("200", "TicketRoleAssignmentMutationResponse")],
-        },
-        OperationContract {
-            error: "RepositoryApiError",
-            path: "/api/w/{workspace_id}/tickets/{id}/implementation-cancellations",
-            method: "post",
-            operation_id: "ticket_implementation_cancel",
-            request: Some("CancelTicketImplementationRequest"),
-            successes: &[("200", "TicketDetail")],
-        },
-        OperationContract {
-            error: "RepositoryApiError",
             path: "/workspaces/{workspace_id}/tickets/{ticket_id}/case",
             method: "post",
             operation_id: "ticket_case_update",
@@ -616,27 +600,11 @@ fn validate_ticket_browser_operations(
         },
         OperationContract {
             error: "RepositoryApiError",
-            path: "/workspaces/{workspace_id}/tickets/{ticket_id}/assignment-tracking/assignments",
-            method: "get",
-            operation_id: "ticket_assignments_page",
-            request: None,
-            successes: &[("200", "TicketAssignmentsPage")],
-        },
-        OperationContract {
-            error: "RepositoryApiError",
             path: "/api/w/{workspace_id}/notification-diagnostics",
             method: "get",
             operation_id: "notification_diagnostics",
             request: None,
             successes: &[("200", "NotificationDiagnosticsPage")],
-        },
-        OperationContract {
-            error: "RepositoryApiError",
-            path: "/workspaces/{workspace_id}/tickets/{ticket_id}/assignment-diagnostics",
-            method: "get",
-            operation_id: "ticket_assignment_diagnostics",
-            request: None,
-            successes: &[("200", "TicketAssignmentDiagnosticsPage")],
         },
         OperationContract {
             error: "RepositoryApiError",
@@ -661,70 +629,6 @@ fn validate_ticket_browser_operations(
             operation_id: "ticket_implementation_result_get",
             request: None,
             successes: &[("200", "TicketImplementationResultReceipt")],
-        },
-        OperationContract {
-            error: "RepositoryApiError",
-            path: "/workspaces/{workspace_id}/tickets/{ticket_id}/assignment-answer",
-            method: "post",
-            operation_id: "ticket_assignment_answer",
-            request: Some("TicketAssignmentAnswer"),
-            successes: &[("200", "TicketAssignmentAnswerReceipt")],
-        },
-        OperationContract {
-            error: "RepositoryApiError",
-            path: "/api/w/{workspace_id}/tickets/{ticket_id}/assignment-tracking/assignments",
-            method: "get",
-            operation_id: "ticket_assignments_page_browser",
-            request: None,
-            successes: &[("200", "TicketAssignmentsPage")],
-        },
-        OperationContract {
-            error: "RepositoryApiError",
-            path: "/api/w/{workspace_id}/tickets/{ticket_id}/assignment-diagnostics",
-            method: "get",
-            operation_id: "ticket_assignment_diagnostics_browser",
-            request: None,
-            successes: &[("200", "TicketAssignmentDiagnosticsPage")],
-        },
-        OperationContract {
-            error: "RepositoryApiError",
-            path: "/api/w/{workspace_id}/tickets/{ticket_id}/assignment-answer",
-            method: "post",
-            operation_id: "ticket_assignment_answer_browser",
-            request: Some("TicketAssignmentAnswer"),
-            successes: &[("200", "TicketAssignmentAnswerReceipt")],
-        },
-        OperationContract {
-            error: "RepositoryApiError",
-            path: "/workspaces/{workspace_id}/tickets/{ticket_id}/assignment-tracking",
-            method: "get",
-            operation_id: "ticket_assignment_tracking_get",
-            request: None,
-            successes: &[("200", "Array_of_TicketAssignmentTrackingProjection")],
-        },
-        OperationContract {
-            error: "RepositoryApiError",
-            path: "/workspaces/{workspace_id}/tickets/{ticket_id}/assignment-tracking",
-            method: "post",
-            operation_id: "ticket_assignment_tracking_update",
-            request: Some("TicketAssignmentTrackingUpdate"),
-            successes: &[("200", "TicketAssignmentTrackingProjection")],
-        },
-        OperationContract {
-            error: "RepositoryApiError",
-            path: "/workspaces/{workspace_id}/tickets/{ticket_id}/assignment-tracking/history",
-            method: "get",
-            operation_id: "ticket_assignment_tracking_history",
-            request: None,
-            successes: &[("200", "TicketAssignmentTrackingHistoryPage")],
-        },
-        OperationContract {
-            error: "RepositoryApiError",
-            path: "/api/w/{workspace_id}/tickets/{id}/ready",
-            method: "post",
-            operation_id: "ticket_ready",
-            request: Some("TicketMarkReadyRequest"),
-            successes: &[("200", "TicketDetail")],
         },
         OperationContract {
             error: "RepositoryApiError",
@@ -781,14 +685,6 @@ fn validate_ticket_browser_operations(
             operation_id: "ticket_event_append",
             request: Some("BrowserAppendTicketEventRequest"),
             successes: &[("200", "TicketDetail")],
-        },
-        OperationContract {
-            error: "RepositoryApiError",
-            path: "/api/w/{workspace_id}/tickets/{id}/queue",
-            method: "post",
-            operation_id: "ticket_queue",
-            request: Some("BrowserQueueTicketRequest"),
-            successes: &[("200", "TicketQueueOutcome")],
         },
         OperationContract {
             error: "RepositoryApiError",
@@ -2554,9 +2450,6 @@ mod tests {
         assert!(output.contains("migration_origin?: TicketMigrationOrigin | null;"));
         assert!(
             output.contains("limit: number & { readonly \"__yoiIntegerRange\": \"0..1000\"; }")
-        );
-        assert!(
-            output.contains("export type BrowserQueueTicketRequest = { [key: string]: never; };")
         );
         assert!(output.contains("attributes: { [key: string]: string; }"));
         for removed in [

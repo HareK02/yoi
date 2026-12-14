@@ -16,103 +16,11 @@ fn registry_record(worker: RuntimeWorkerRef) -> WorkerRegistryRecord {
     }
 }
 
-fn assigned_ticket(fixture: &Fixture) -> String {
-    let record = registry_record(RuntimeWorkerRef::new(
-        EMBEDDED_WORKER_RUNTIME_ID,
-        Uuid::now_v7().to_string(),
-    ));
-    fixture.store.upsert_worker_registry(&record).unwrap();
-    let mut input = ticket::NewTicket::new("cancel this implementation");
-    input.workflow_state = Some(TicketState::Open);
-    let ticket = browser_ticket_backend(&fixture.api)
-        .unwrap()
-        .create(input)
-        .unwrap();
-    fixture
-        .store
-        .set_current_ticket_worker_assignment(
-            &TicketWorkerAssignmentRecord {
-                workspace_id: WORKSPACE.into(),
-                ticket_id: ticket.id.clone(),
-                assignment_id: "current-coder".into(),
-                worker: record.worker,
-                assigned_by: "fixture-user".into(),
-                assigned_at: "2026-01-01T00:00:00Z".into(),
-            },
-            None,
-            "assign-event",
-            "assign-operation",
-            false,
-        )
-        .unwrap();
-    ticket.id
-}
-
 async fn fixture() -> Fixture {
     let fixture = Fixture::new().await;
     fixture.api.worker_projection.shutdown_async().await;
     observed(fixture.executor.drain()).await.unwrap();
     fixture
-}
-
-fn cancel_request() -> serde_json::Value {
-    serde_json::json!({
-        "operation_id": "cancel-operation", "assignment_id": "current-coder", "reason": "use the corrected design"
-    })
-}
-
-#[tokio::test(flavor = "current_thread")]
-async fn cancelled_ticket_implementation_keeps_assignment_commit_owned() {
-    let fixture = fixture().await;
-    let ticket = assigned_ticket(&fixture);
-    let (mut busy, waiting) = BusyObservation::install_store(fixture.store.clone());
-    let mut lock = WriteLock::acquire(fixture.api.config.database_path.clone());
-    let leases = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-    let mut response = Box::pin(crate::db_executor::with_operation_lifetime(
-        Arc::new(CountJobLifetime(leases.clone())),
-        fixture.inner_router().oneshot(Fixture::request(
-            "POST",
-            &format!("/api/w/{WORKSPACE}/tickets/{ticket}/implementation-cancellations"),
-            cancel_request(),
-        )),
-    ));
-    assert!(
-        futures::poll!(&mut response).is_pending(),
-        "cancellation must admit an owned stage, not run SQL on Tokio"
-    );
-    observed(waiting).await.unwrap(); // Actual cancellation transaction, after Runtime/session cleanup.
-    runtime_progress_while_locked(&lock).await;
-    drop(response);
-    assert_eq!(
-        leases.load(Ordering::SeqCst),
-        1,
-        "actual mixed cancellation must keep its authority after the waiter drops"
-    );
-    lock.release();
-    busy.resume();
-    observed(fixture.host_executor.drain()).await.unwrap();
-    observed(fixture.executor.drain()).await.unwrap();
-    assert_eq!(leases.load(Ordering::SeqCst), 0);
-    assert!(
-        fixture
-            .store
-            .get_active_ticket_worker_assignment(WORKSPACE, &ticket)
-            .unwrap()
-            .is_none()
-    );
-    assert!(
-        fixture
-            .store
-            .get_ticket_assignment_operation(WORKSPACE, "cancel-operation")
-            .unwrap()
-            .is_some()
-    );
-    let detail = browser_ticket_detail(&fixture.api, &ticket).unwrap().0;
-    assert!(
-        !detail.related_workers.items.is_empty(),
-        "Cancel releases execution, not participation evidence"
-    );
-    assert_eq!(detail.state.as_str(), TicketState::Open.as_str());
 }
 
 async fn saturated_host(fixture: &Fixture) -> Vec<mpsc::Sender<()>> {
@@ -137,47 +45,6 @@ async fn saturated_host(fixture: &Fixture) -> Vec<mpsc::Sender<()>> {
         })
         .unwrap();
     releases
-}
-
-#[tokio::test(flavor = "current_thread")]
-async fn cancellation_host_overload_leaves_the_coder_assignment_unchanged() {
-    let fixture = fixture().await;
-    let ticket = assigned_ticket(&fixture);
-    let before = fixture
-        .store
-        .get_active_ticket_worker_assignment(WORKSPACE, &ticket)
-        .unwrap()
-        .unwrap();
-    let releases = saturated_host(&fixture).await;
-    let body = response_json(
-        observed(fixture.inner_router().oneshot(Fixture::request(
-            "POST",
-            &format!("/api/w/{WORKSPACE}/tickets/{ticket}/implementation-cancellations"),
-            cancel_request(),
-        )))
-        .await
-        .unwrap(),
-        StatusCode::SERVICE_UNAVAILABLE,
-    )
-    .await;
-    assert!(body.to_string().contains("db_capacity_exceeded"), "{body}");
-    assert_eq!(
-        fixture
-            .store
-            .get_active_ticket_worker_assignment(WORKSPACE, &ticket)
-            .unwrap()
-            .unwrap(),
-        before
-    );
-    assert!(
-        fixture
-            .store
-            .get_ticket_assignment_operation(WORKSPACE, "cancel-operation")
-            .unwrap()
-            .is_none()
-    );
-    drop(releases);
-    observed(fixture.host_executor.drain()).await.unwrap();
 }
 
 fn seed_unrepaired_mr(fixture: &Fixture) {
@@ -210,8 +77,7 @@ fn seed_unrepaired_mr(fixture: &Fixture) {
             updated_at: "2026-01-01T00:00:00Z".into(),
         })
         .unwrap();
-    // Persist the external unrepaired-selector shape. No active assignment:
-    // the real handler must reach its assignment read, then reject without provider dispatch.
+    // Imported MR without an owner or a repaired source selector.
     let conn = Connection::open(&fixture.api.config.database_path).unwrap();
     conn.execute("INSERT INTO merge_requests(workspace_id,merge_request_id,repository_id,state,selector_from,selector_to,created_at,updated_at) VALUES (?1,'repair-fixture','fixture-repo',json_object('kind','implementation'),NULL,'develop',?2,?2)", rusqlite::params![WORKSPACE, "2026-01-01T00:00:00Z"]).unwrap();
     conn.execute("INSERT INTO merge_request_ticket_relations VALUES (?1,'repair-fixture',?2,'implements',?3)", rusqlite::params![WORKSPACE, ticket.id, "2026-01-01T00:00:00Z"]).unwrap();
@@ -447,8 +313,8 @@ async fn post_restore_projection_waits_off_tokio_and_preserves_historical_result
 }
 
 #[tokio::test(flavor = "current_thread")]
-async fn ticket_source_ref_reads_and_ready_publication_leave_sql_and_tokio_free() {
-    for operation in ["detail", "query", "ready"] {
+async fn ticket_source_ref_reads_leave_sql_and_tokio_free() {
+    for operation in ["detail", "query"] {
         let repository_dir = tempfile::tempdir().unwrap();
         let source = server_api::RepositorySource {
             kind: server_api::RepositorySourceKind::LocalPath,
@@ -487,23 +353,6 @@ async fn ticket_source_ref_reads_and_ready_publication_leave_sql_and_tokio_free(
         let ticket = browser_ticket_backend(&fixture.api)
             .unwrap()
             .create(input)
-            .unwrap();
-        fixture
-            .store
-            .set_current_ticket_worker_assignment(
-                &TicketWorkerAssignmentRecord {
-                    workspace_id: WORKSPACE.into(),
-                    ticket_id: ticket.id.clone(),
-                    assignment_id: "ref-assignment".into(),
-                    worker: worker.clone(),
-                    assigned_by: "fixture-user".into(),
-                    assigned_at: "2026-01-01T00:00:00Z".into(),
-                },
-                None,
-                "ref-event",
-                "ref-operation",
-                false,
-            )
             .unwrap();
         // Membership and historical Ticket involvement do not grant execution.
         // This placement fixture binds the narrow current account-issued grant;
@@ -554,7 +403,7 @@ async fn ticket_source_ref_reads_and_ready_publication_leave_sql_and_tokio_free(
                     repository_id: "fixture-repo".into(),
                     runtime_id: worker.runtime_id,
                     worker_id: worker.worker_id,
-                    assignment_id: "ref-assignment".into(),
+                    assignment_id: String::new(),
                 },
                 now: Utc::now(),
             })
@@ -584,29 +433,11 @@ async fn ticket_source_ref_reads_and_ready_publication_leave_sql_and_tokio_free(
                     )
                     .await
                     .map(|_| ()),
-                    _ => scoped_mark_ticket_ready_from_browser(
-                        State(api),
-                        HeaderMap::new(),
-                        AxumPath(ScopedRecordPath {
-                            workspace_id: WORKSPACE.into(),
-                            id: ticket_id,
-                        }),
-                        Json(InternalTicketMarkReadyRequest {
-                            operation_key: "ready-operation".into(),
-                            reason: None,
-                            intake_summary: None,
-                        }),
-                    )
-                    .await
-                    .map(|_| ()),
+                    _ => unreachable!(),
                 }
             },
         ));
         assert!(futures::poll!(&mut response).is_pending());
-        // Ready reaches the source POST only after mutation and best-effort
-        // notification. Bound this multi-stage setup with the fixture watchdog,
-        // not the shorter budget used below to prove timer/independent control
-        // progress while the actual provider request is held.
         let request = tokio::select! {
             request = tokio::time::timeout(WATCHDOG, reply.entered.take().unwrap()) => request.expect("source observation setup did not reach the provider").unwrap(),
             result = &mut response => panic!("{operation} returned before the held source observation: {result:?}"),
@@ -632,33 +463,6 @@ async fn ticket_source_ref_reads_and_ready_publication_leave_sql_and_tokio_free(
             !reply.upstream_released.load(Ordering::SeqCst),
             "watchdog release is not provider progress"
         );
-        if operation == "ready" {
-            let saved = browser_ticket_backend(&fixture.api)
-                .unwrap()
-                .show(TicketIdOrSlug::Id(ticket.id))
-                .unwrap();
-            assert_eq!(
-                saved.meta.readiness.as_deref(),
-                Some("ready"),
-                "Ready mutation must be durable before the held detail source observation"
-            );
-            assert_eq!(
-                saved
-                    .events
-                    .iter()
-                    .filter(
-                        |event| event.attributes.get("operation_key").map(String::as_str)
-                            == Some("ready-operation")
-                    )
-                    .count(),
-                1
-            );
-            assert_eq!(
-                saved.meta.workflow_state,
-                TicketState::Open,
-                "Ready must commit before detail publication"
-            );
-        }
         drop(response);
         assert_eq!(
             leases.load(Ordering::SeqCst),
@@ -758,198 +562,141 @@ async fn worker_control_source_lookup_waits_off_tokio_and_retains_finite_host_ow
 }
 
 #[tokio::test(flavor = "current_thread")]
-async fn ticket_tracking_authority_and_case_audit_use_local_state_without_runtime_lookup() {
-    for operation in ["tracking", "case"] {
-        let fixture = fixture().await;
-        let ticket = browser_ticket_backend(&fixture.api)
-            .unwrap()
-            .create(ticket::NewTicket::new("decision authority"))
-            .unwrap();
-        let mut reply = HeldRuntimeReply::new();
-        let binding = install_remote_fixture(
-            &fixture,
-            "orchestrator-runtime",
-            &format!("http://{}", reply.address),
-            false,
-        );
-        // Keep the legacy singleton to prove it cannot impersonate a Subject,
-        // but issue explicit ordinary-Worker authority through the current owner.
-        let creation = WorkerControlOperation {
-            operation_id: "orch-create".into(),
-            input_fingerprint: "orch-create-fingerprint".into(),
-        };
-        let (_, _, bundle, grant) = core_worker_creation::resolve_creation_profile(
-            &fixture.api,
+async fn ticket_case_authority_and_audit_use_local_state_without_runtime_lookup() {
+    let fixture = fixture().await;
+    let ticket = browser_ticket_backend(&fixture.api)
+        .unwrap()
+        .create(ticket::NewTicket::new("decision authority"))
+        .unwrap();
+    let mut reply = HeldRuntimeReply::new();
+    let binding = install_remote_fixture(
+        &fixture,
+        "case-runtime",
+        &format!("http://{}", reply.address),
+        false,
+    );
+    // Grant ordinary Worker authority through the current workspace owner.
+    let creation = WorkerControlOperation {
+        operation_id: "case-create".into(),
+        input_fingerprint: "case-create-fingerprint".into(),
+    };
+    let (_, _, bundle, grant) = core_worker_creation::resolve_creation_profile(
+        &fixture.api,
+        None,
+        Some(&fixture.owner_account_id),
+        &server_api::launch_policy::WorkerCreationAuthorization::Assignment {
+            assignment: Some(operation_assignment("ticket", &["ticket.case.update"])),
+        },
+        "case-runtime",
+        Some("builtin:coder".into()),
+        Some(&creation),
+        feature_initialization::CreationAuthority::Ordinary,
+    )
+    .unwrap();
+    let reservation = fixture
+        .store
+        .reserve_worker_create_with_core(
+            WORKSPACE,
+            "case-runtime",
+            &creation.operation_id,
+            &creation.input_fingerprint,
+            &creation.input_fingerprint,
             None,
-            Some(&fixture.owner_account_id),
-            &server_api::launch_policy::WorkerCreationAuthorization::Assignment {
-                assignment: Some(operation_assignment(
-                    "ticket",
-                    &[if operation == "tracking" {
-                        "ticket.assignment.update"
-                    } else {
-                        "ticket.case.update"
-                    }],
-                )),
-            },
-            "orchestrator-runtime",
-            Some("builtin:coder".into()),
-            Some(&creation),
-            feature_initialization::CreationAuthority::Ordinary,
+            &grant.unwrap(),
+            &bundle.unwrap(),
         )
         .unwrap();
-        let reservation = fixture
-            .store
-            .reserve_worker_create_with_core(
-                WORKSPACE,
-                "orchestrator-runtime",
-                &creation.operation_id,
-                &creation.input_fingerprint,
-                &creation.input_fingerprint,
-                Some(crate::hosts::WORKSPACE_ORCHESTRATOR_SINGLETON_KEY),
-                &grant.unwrap(),
-                &bundle.unwrap(),
-            )
-            .unwrap();
-        let source =
-            RuntimeWorkerRef::new("orchestrator-runtime", reservation.worker_id.to_string());
-        fixture
-            .store
-            .upsert_worker_registry(&registry_record(source.clone()))
-            .unwrap();
-        fixture
-            .store
-            .complete_worker_create_reservation(WORKSPACE, reservation.worker_id)
-            .unwrap();
-        let context = server_api::ServerRequestContext {
-            actor: None,
-            worker_source: None,
-            runtime_source: Some(server_api::ServerRuntimeSource {
-                authentication_binding_id: binding.binding_id,
-                runtime_id: source.runtime_id.clone(),
-                worker_id: Some(source.worker_id.clone()),
+    let source = RuntimeWorkerRef::new("case-runtime", reservation.worker_id.to_string());
+    fixture
+        .store
+        .upsert_worker_registry(&registry_record(source.clone()))
+        .unwrap();
+    fixture
+        .store
+        .complete_worker_create_reservation(WORKSPACE, reservation.worker_id)
+        .unwrap();
+    let context = server_api::ServerRequestContext {
+        actor: None,
+        worker_source: None,
+        runtime_source: Some(server_api::ServerRuntimeSource {
+            authentication_binding_id: binding.binding_id,
+            runtime_id: source.runtime_id.clone(),
+            worker_id: Some(source.worker_id.clone()),
+        }),
+        origin: None,
+        transport_headers: Vec::new(),
+    };
+    let backend = browser_ticket_backend(&fixture.api).unwrap();
+    let before = backend.show(TicketIdOrSlug::Id(ticket.id.clone())).unwrap();
+    // Hold the Runtime endpoint so an accidental network lookup cannot go unnoticed.
+    let leases = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let api = fixture.api.clone();
+    let ticket_id = ticket.id.clone();
+    let mut decision = Box::pin(crate::db_executor::with_operation_lifetime(
+        Arc::new(CountJobLifetime(leases.clone())),
+        scoped_ticket_case_update_with_context(
+            State(api),
+            HeaderMap::new(),
+            &context,
+            AxumPath((WORKSPACE.into(), ticket_id)),
+            Json(ticket::TicketCaseUpdate {
+                expected_content_digest: ticket::ticket_content_digest(&before),
+                expected_state: before.meta.workflow_state,
+                expected_closure_operation_key: None,
+                operation_key: "case-operation".into(),
+                action: ticket::TicketCaseAction::Close {
+                    reason: ticket::TicketClosureReason::Completed,
+                },
+                explanation: "check current authority".into(),
+                references: Vec::new(),
+                author: None,
             }),
-            origin: None,
-            transport_headers: Vec::new(),
-        };
-        let backend = browser_ticket_backend(&fixture.api).unwrap();
-        let before = backend.show(TicketIdOrSlug::Id(ticket.id.clone())).unwrap();
-        // Tracking authority and case attribution are now local Subject/assignment
-        // reads, not observations of a singleton Runtime Worker. Keep a held
-        // Runtime endpoint to detect an accidental return to network authority.
-        let leases = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-        let api = fixture.api.clone();
-        let ticket_id = ticket.id.clone();
-        let mut decision = Box::pin(crate::db_executor::with_operation_lifetime(
-            Arc::new(CountJobLifetime(leases.clone())),
-            async {
-                if operation == "tracking" {
-                    scoped_ticket_assignment_tracking_update_with_context(
-                        State(api),
-                        HeaderMap::new(),
-                        &context,
-                        AxumPath((WORKSPACE.into(), ticket_id)),
-                        Json(ticket::TicketAssignmentTrackingUpdate {
-                            assignment_id: "no-delegation".into(),
-                            expected_last_event_id: "baseline".into(),
-                            operation_key: "track-operation".into(),
-                            tracking: ticket::TicketAssignmentTracking {
-                                status: ticket::TicketAssignmentTrackingStatus::Inprogress,
-                                waiting_reason: None,
-                                progress: None,
-                                next_action: None,
-                                result: None,
-                            },
-                        }),
-                    )
-                    .await
-                    .map(|_| ())
-                } else {
-                    scoped_ticket_case_update_with_context(
-                        State(api),
-                        HeaderMap::new(),
-                        &context,
-                        AxumPath((WORKSPACE.into(), ticket_id)),
-                        Json(ticket::TicketCaseUpdate {
-                            expected_content_digest: ticket::ticket_content_digest(&before),
-                            expected_state: before.meta.workflow_state,
-                            expected_closure_operation_key: None,
-                            operation_key: "case-operation".into(),
-                            action: ticket::TicketCaseAction::Close {
-                                reason: ticket::TicketClosureReason::Completed,
-                            },
-                            explanation: "check current authority".into(),
-                            references: Vec::new(),
-                            author: None,
-                        }),
-                    )
-                    .await
-                    .map(|_| ())
-                }
-            },
-        ));
-        assert!(futures::poll!(&mut decision).is_pending());
-        let outcome = observed(decision.as_mut()).await;
-        if operation == "tracking" {
-            let error = outcome.unwrap_err();
-            assert!(
-                matches!(&error.error, Error::WorkspacePermissionDenied(message)
-                    if message.contains("Subject body")),
-                "{error:?}"
-            );
-        } else {
-            outcome.unwrap();
-        }
-        assert_eq!(leases.load(Ordering::SeqCst), 0);
-        assert!(
-            matches!(
-                reply.entered.as_mut().unwrap().try_recv(),
-                Err(tokio::sync::oneshot::error::TryRecvError::Empty)
-            ),
-            "local assignment authority/audit must not observe Runtime"
-        );
-        let store = fixture.store.clone();
-        observed(
-            fixture
-                .executor
-                .run(move || store.list_workspace_runtime_bindings(WORKSPACE, false)),
-        )
-        .await
-        .unwrap();
-        assert_eq!(
-            observed(tokio::spawn(async { "control" })).await.unwrap(),
-            "control"
-        );
-        observed(tokio::time::sleep(StdDuration::from_millis(1))).await;
-        assert!(!reply.upstream_released.load(Ordering::SeqCst));
-        drop(decision);
-        reply.finish();
-        observed(fixture.host_executor.drain()).await.unwrap();
-        observed(fixture.executor.drain()).await.unwrap();
-        assert_eq!(leases.load(Ordering::SeqCst), 0);
-        let after = backend.show(TicketIdOrSlug::Id(ticket.id)).unwrap();
-        if operation == "tracking" {
-            assert_eq!(
-                after, before,
-                "tracking still requires live assignment authority"
-            );
-        } else {
-            // Case authority is explicitly granted; neither permission nor audit
-            // attribution depends on a remote singleton lookup.
-            assert_eq!(after.meta.workflow_state, ticket::TicketState::Closed);
-            let event = after.events.last().unwrap();
-            assert_eq!(event.attributes["source_actor_role"], "worker");
-            assert_eq!(
-                event.author.as_deref(),
-                Some(format!("worker:{}/{}", source.runtime_id, source.worker_id).as_str())
-            );
-            assert!(!event.attributes.contains_key("source_assignment_id"));
-            assert_eq!(
-                after.current_closure.unwrap().operation_key,
-                "case-operation"
-            );
-        }
-    }
+        ),
+    ));
+    assert!(futures::poll!(&mut decision).is_pending());
+    let Json(_) = observed(decision.as_mut()).await.unwrap();
+    assert_eq!(leases.load(Ordering::SeqCst), 0);
+    assert!(
+        matches!(
+            reply.entered.as_mut().unwrap().try_recv(),
+            Err(tokio::sync::oneshot::error::TryRecvError::Empty)
+        ),
+        "local case authority/audit must not observe Runtime"
+    );
+    let store = fixture.store.clone();
+    observed(
+        fixture
+            .executor
+            .run(move || store.list_workspace_runtime_bindings(WORKSPACE, false)),
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        observed(tokio::spawn(async { "control" })).await.unwrap(),
+        "control"
+    );
+    observed(tokio::time::sleep(StdDuration::from_millis(1))).await;
+    assert!(!reply.upstream_released.load(Ordering::SeqCst));
+    drop(decision);
+    reply.finish();
+    observed(fixture.host_executor.drain()).await.unwrap();
+    observed(fixture.executor.drain()).await.unwrap();
+    assert_eq!(leases.load(Ordering::SeqCst), 0);
+    let after = backend.show(TicketIdOrSlug::Id(ticket.id)).unwrap();
+    // Case authority is explicitly granted; neither permission nor audit
+    // attribution depends on a remote singleton lookup.
+    assert_eq!(after.meta.workflow_state, ticket::TicketState::Closed);
+    let event = after.events.last().unwrap();
+    assert_eq!(event.attributes["source_actor_role"], "worker");
+    assert_eq!(
+        event.author.as_deref(),
+        Some(format!("worker:{}/{}", source.runtime_id, source.worker_id).as_str())
+    );
+    assert!(!event.attributes.contains_key("source_assignment_id"));
+    assert_eq!(
+        after.current_closure.unwrap().operation_key,
+        "case-operation"
+    );
 }
 
 #[tokio::test(flavor = "current_thread")]

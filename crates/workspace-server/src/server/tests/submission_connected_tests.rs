@@ -343,7 +343,6 @@ async fn exercise(remote: bool) {
                 WorkerLifecycleRequest {
                     stop_intent: None,
                     reason: Some("fixture cleanup".into()),
-                    ticket_assignment: None,
                 },
             )
             .await

@@ -56,28 +56,10 @@ pub(super) fn collect_extension_diagnostics(
 
 fn preimage(connection: &Connection, version: i64) {
     connection.execute_batch("PRAGMA foreign_keys=ON").unwrap();
-    match version {
-        17 => {
-            connection.execute_batch("BEGIN IMMEDIATE").unwrap();
-            migrate_historical_sqlite_ticket_schema_in_transaction(
-                connection,
-                HistoricalTicketSchemaTarget::PlanRetired17,
-            )
-            .unwrap();
-            connection.execute_batch("COMMIT").unwrap();
-        }
-        18 => {
-            connection.execute_batch("BEGIN IMMEDIATE").unwrap();
-            migrate_ticket_schema_to_in_transaction(
-                connection,
-                TicketSchemaShape::RelatedWorkers18,
-            )
-            .unwrap();
-            connection.execute_batch("COMMIT").unwrap();
-        }
-        19 => migrate_sqlite_ticket_schema(connection).unwrap(),
-        _ => unreachable!(),
-    }
+    connection.execute_batch("BEGIN IMMEDIATE").unwrap();
+    migrate_ticket_schema_to_in_transaction(connection, TicketSchemaShape::from_version(version))
+        .unwrap();
+    connection.execute_batch("COMMIT").unwrap();
     connection.execute_batch(
         "INSERT INTO typed_tickets(workspace_id,ticket_id,slug,title,status,kind,priority,workflow_state,workflow_state_explicit)
          VALUES ('one','ticket','ticket','Retained title','open','task','P2','open',1),
@@ -89,8 +71,14 @@ fn preimage(connection: &Connection, version: i64) {
 }
 
 fn rows(connection: &Connection, table: &str) -> Vec<Vec<Value>> {
+    // Compare all surviving columns across the retirement boundary.
+    let projection = if table == "typed_tickets" {
+        "workspace_id,ticket_id,slug,title,status,kind,priority,created_at,updated_at,readiness,workflow_state,workflow_state_explicit,queued_by,queued_at,resolution,created_by"
+    } else {
+        "*"
+    };
     let mut statement = connection
-        .prepare(&format!("SELECT * FROM {table} ORDER BY rowid"))
+        .prepare(&format!("SELECT {projection} FROM {table} ORDER BY rowid"))
         .unwrap();
     let count = statement.column_count();
     statement
@@ -111,7 +99,7 @@ fn schema(connection: &Connection) -> Vec<(String, String, String)> {
 }
 
 fn extend(connection: &Connection) -> Result<()> {
-    migrate_ticket_schema_to_in_transaction(connection, TicketSchemaShape::TestNext20)
+    migrate_ticket_schema_to_in_transaction(connection, TicketSchemaShape::TestNext21)
 }
 
 fn assert_projection(connection: &Connection) {
@@ -142,12 +130,12 @@ fn assert_projection(connection: &Connection) {
             "{sql}: {error}"
         );
     }
-    verify_ticket_schema_shape(connection, TicketSchemaShape::TestNext20).unwrap();
+    verify_ticket_schema_shape(connection, TicketSchemaShape::TestNext21).unwrap();
 }
 
 #[test]
 fn next_step_appends_once_preserves_data_constraints_and_host_commit_ownership() {
-    for version in [17, 18, 19] {
+    for version in [17, 18, 19, 20] {
         let temp = tempdir().unwrap();
         let path = temp.path().join("ticket.db");
         let connection = Connection::open(&path).unwrap();
@@ -175,7 +163,8 @@ fn next_step_appends_once_preserves_data_constraints_and_host_commit_ownership()
         let expected: Vec<_> = [
             (18, "Ticket related Worker evidence"),
             (19, "Consolidate Ticket user posts into comments"),
-            (20, EXTENSION_NAME),
+            (20, "Retire Ticket assignment and handling storage"),
+            (21, EXTENSION_NAME),
         ]
         .into_iter()
         .filter(|(next, _)| *next > version)
@@ -220,7 +209,7 @@ fn next_step_receipt_failure_rolls_back_all_steps_and_allows_host_retry_or_rollb
     connection
         .execute_batch(
             "CREATE TRIGGER reject_next_receipt BEFORE INSERT ON ticket_schema_migrations
-         WHEN NEW.version=20 BEGIN SELECT RAISE(ABORT,'injected next receipt failure'); END;",
+         WHEN NEW.version=21 BEGIN SELECT RAISE(ABORT,'injected next receipt failure'); END;",
         )
         .unwrap();
     let before = schema(&connection);
@@ -253,7 +242,7 @@ fn next_step_receipt_failure_rolls_back_all_steps_and_allows_host_retry_or_rollb
         .unwrap();
     extend(&connection).unwrap();
     let applied = rows(&connection, MIGRATION_TABLE);
-    assert_eq!(applied.len(), history.len() + 3);
+    assert_eq!(applied.len(), history.len() + 4);
     assert_eq!(&applied[..history.len()], history);
     connection.execute_batch("COMMIT").unwrap();
     drop(connection);
@@ -278,7 +267,7 @@ fn next_step_fresh_install_uses_direct_baseline_and_verification_rejects_weakene
     extend(&connection).unwrap();
     let history = rows(&connection, MIGRATION_TABLE);
     assert_eq!(history.len(), 1);
-    assert_eq!(history[0][0], Value::Integer(20));
+    assert_eq!(history[0][0], Value::Integer(21));
     assert_eq!(history[0][1], Value::Text(BASELINE_MIGRATION_NAME.into()));
     connection.execute_batch("COMMIT").unwrap();
     connection

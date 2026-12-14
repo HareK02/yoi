@@ -125,7 +125,6 @@ async fn restore_keeps_offline_external_and_unmaterialized_repository_attachment
             WorkerLifecycleRequest {
                 stop_intent: None,
                 reason: None,
-                ticket_assignment: None,
             },
         )
         .unwrap();
@@ -196,7 +195,6 @@ async fn restore_keeps_offline_external_and_unmaterialized_repository_attachment
             WorkerLifecycleRequest {
                 stop_intent: None,
                 reason: None,
-                ticket_assignment: None,
             },
         )
         .unwrap();
@@ -224,7 +222,6 @@ async fn durable_managed_intent_blocks_new_and_owned_restore_before_execution() 
                 WorkerLifecycleRequest {
                     stop_intent: None,
                     reason: None,
-                    ticket_assignment: None,
                 },
             )
             .unwrap();

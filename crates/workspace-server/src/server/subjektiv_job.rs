@@ -118,7 +118,6 @@ pub(super) async fn retire_legacy_worker(api: &WorkspaceApi, subject_id: &str) -
                                 "Retire legacy subjektiv consolidator after foreground completion"
                                     .into(),
                             ),
-                            ticket_assignment: None,
                         },
                     )
                     .map_err(|e| e.into_error())?;
