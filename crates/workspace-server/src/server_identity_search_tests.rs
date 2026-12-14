@@ -21,12 +21,23 @@ async fn identity_search_pages_namesakes_and_passes_exact_identities_to_comments
         }
     }
     let store = open_subjektiv_store(&api).unwrap();
+    // A prefiltered first page must not masquerade as the whole directory.
+    let mut preceding = Vec::new();
+    for _ in 0..201 {
+        preceding.push(
+            store
+                .create_subject(crate::subjektiv::SubjectRole::new("unrelated").unwrap())
+                .unwrap()
+                .id,
+        );
+    }
     let other = store
         .create_subject_with_behavior(
             crate::subjektiv::SubjectRole::new("Test User").unwrap(),
             "private-behavior".into(),
         )
         .unwrap();
+    assert!(preceding.iter().all(|id| id < &other.id));
     set_test_subject_policy_as_owner(
         &api,
         &other.id,
@@ -115,7 +126,7 @@ async fn identity_search_pages_namesakes_and_passes_exact_identities_to_comments
     .await
     .unwrap();
     let native = execute_tool(wip.tools["Invoke"].clone(),json!({"path":"/tickets","interface":entry["interfaces"][0]["reference"],"operation":"identity_search","arguments":{"query":other.id,"kind":"subject","page":{"limit":1}}}),context("invoke")).await.unwrap();
-    assert_eq!(TicketSurface::native_data(native, "/tickets"), by_id);
+    assert_eq!(native, by_id);
 
     set_test_subject_policy_as_owner(&api, &subject, Default::default(), Default::default());
     let denied = search(json!({})).await.unwrap_err();
