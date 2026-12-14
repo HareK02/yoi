@@ -20,10 +20,10 @@ pub(in crate::store) fn install_current(conn: &Connection) -> Result<()> {
         "CREATE TABLE notification_sources_job_upgrade (
         sequence INTEGER PRIMARY KEY AUTOINCREMENT,
         workspace_id TEXT NOT NULL, ticket_id TEXT, input_event_id TEXT NOT NULL,
-        role TEXT NOT NULL, assignment_id TEXT NOT NULL, kind TEXT NOT NULL,
+        role TEXT NOT NULL, mr_owner_operation_id TEXT NOT NULL, kind TEXT NOT NULL,
         actor TEXT, event_index INTEGER, facts_json TEXT NOT NULL CHECK(json_valid(facts_json)),
         CHECK(ticket_id IS NOT NULL OR role='backend_job'),
-        UNIQUE(workspace_id,ticket_id,input_event_id,role,assignment_id),
+        UNIQUE(workspace_id,ticket_id,input_event_id,role,mr_owner_operation_id),
         FOREIGN KEY(workspace_id,ticket_id) REFERENCES typed_tickets(workspace_id,ticket_id));
         INSERT INTO notification_sources_job_upgrade SELECT * FROM notification_sources;
         DROP TABLE notification_sources;
@@ -127,7 +127,7 @@ fn capture_result(
         delivery_id: id.into(),
     };
     let facts = serde_json::json!({"principal_kind":if target.is_some(){Some("worker")}else{None}, "principal_id":null,"runtime_id":target.as_ref().map(|w|&w.runtime_id),"worker_id":target.as_ref().map(|w|&w.worker_id),"status":null,"case_state":"open","released":false,"backend_job":source,"recipient_kind":"fixed_worker","job_purpose":purpose,"result_digest":result_digest});
-    conn.execute("INSERT OR IGNORE INTO notification_sources(workspace_id,ticket_id,input_event_id,role,assignment_id,kind,facts_json) VALUES(?1,NULL,?2,'backend_job','','backend_job_result',?3)",params![workspace,id,json(&facts)?])?;
+    conn.execute("INSERT OR IGNORE INTO notification_sources(workspace_id,ticket_id,input_event_id,role,mr_owner_operation_id,kind,facts_json) VALUES(?1,NULL,?2,'backend_job','','backend_job_result',?3)",params![workspace,id,json(&facts)?])?;
     Ok(())
 }
 

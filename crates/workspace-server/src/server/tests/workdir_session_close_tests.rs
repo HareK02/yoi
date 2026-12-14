@@ -511,7 +511,6 @@ impl Fixture {
                 WorkerLifecycleRequest {
                     stop_intent: None,
                     reason: Some("prepare removal".into()),
-                    ticket_assignment: None,
                 },
             )
             .unwrap();
@@ -1064,7 +1063,6 @@ async fn worker_removal_close_failure_retains_attachment_and_retry_releases_runt
             WorkerLifecycleRequest {
                 stop_intent: None,
                 reason: Some("prepare removal".into()),
-                ticket_assignment: None,
             },
         )
         .unwrap();
@@ -1559,7 +1557,6 @@ async fn dropped_unregistered_remote_session_does_not_strand_runtime_use_after_w
             WorkerLifecycleRequest {
                 stop_intent: None,
                 reason: Some("prepare removal".into()),
-                ticket_assignment: None,
             },
         )
         .unwrap();
@@ -1708,7 +1705,6 @@ async fn concurrent_detach_failure_and_worker_remove_retry_close_the_same_owned_
             WorkerLifecycleRequest {
                 stop_intent: None,
                 reason: Some("prepare concurrent teardown".into()),
-                ticket_assignment: None,
             },
         )
         .unwrap();

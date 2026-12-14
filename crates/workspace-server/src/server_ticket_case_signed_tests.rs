@@ -34,7 +34,7 @@ fn signed_case_request(
 }
 
 #[tokio::test]
-async fn signed_unassigned_worker_can_close_correct_and_reopen_without_orchestration() {
+async fn signed_worker_can_close_correct_and_reopen_without_dispatching_work() {
     let dir = tempfile::tempdir().unwrap();
     let (mut api, execution) = test_api_with_recording_backend(dir.path()).await;
     let identity = RuntimeIdentityMaterial::generate("runtime-case").unwrap();
@@ -43,7 +43,7 @@ async fn signed_unassigned_worker_can_close_correct_and_reopen_without_orchestra
     let backend = browser_ticket_backend(&api).unwrap();
     let reference = backend
         .create(ticket::NewTicket::new(
-            "Case permission is independent of assignment",
+            "Case decisions do not dispatch work",
         ))
         .unwrap();
     let authority = case_authority_snapshot(&api);
@@ -122,34 +122,12 @@ async fn signed_runtime_without_worker_cannot_make_case_judgments() {
     assert_eq!(backend.show(reference.id.into()).unwrap(), before);
 }
 
-fn seed_case_assignment(api: &WorkspaceApi, ticket: &str, worker: &RuntimeWorkerRef, key: &str) {
-    seed_worker_source_member(api, &worker.runtime_id, &worker.worker_id);
-    api.store
-        .set_current_ticket_worker_assignment(
-            &TicketWorkerAssignmentRecord {
-                workspace_id: TEST_WORKSPACE_ID.into(),
-                ticket_id: ticket.into(),
-                assignment_id: key.into(),
-                worker: worker.clone(),
-                assigned_by: "test".into(),
-                assigned_at: TEST_CREATED_AT.into(),
-            },
-            None,
-            &format!("event-{key}"),
-            &format!("operation-{key}"),
-            false,
-        )
-        .unwrap();
-}
-
 fn case_authority_snapshot(api: &WorkspaceApi) -> Vec<Vec<Vec<rusqlite::types::Value>>> {
     let conn = rusqlite::Connection::open(&api.config.database_path).unwrap();
     [
         "worker_registry",
         "worker_control_grants",
-        "ticket_current_worker_assignments",
-        "ticket_assignment_operations",
-        "ticket_assignment_work_releases",
+        "typed_ticket_related_workers",
         "backend_jobs",
     ]
     .into_iter()
@@ -174,18 +152,17 @@ fn case_authority_snapshot(api: &WorkspaceApi) -> Vec<Vec<Vec<rusqlite::types::V
 }
 
 #[tokio::test]
-async fn signed_assigned_worker_case_replay_keeps_original_actor_after_release_without_restoring_grant()
- {
+async fn signed_worker_case_replay_binds_the_actor_not_the_transport_proof() {
     let dir = tempfile::tempdir().unwrap();
     let (mut api, execution) = test_api_with_recording_backend(dir.path()).await;
     let identity = RuntimeIdentityMaterial::generate("runtime-case").unwrap();
     configure_runtime_request_auth(&mut api, &identity, "runtime-case");
-    let source = RuntimeWorkerRef::new("runtime-case", "owner");
     let backend = browser_ticket_backend(&api).unwrap();
     let reference = backend
         .create(ticket::NewTicket::new("Source-bound case receipt"))
         .unwrap();
-    seed_case_assignment(&api, &reference.id, &source, "original-work");
+    seed_worker_source_member(&api, "runtime-case", "owner");
+    let authority = case_authority_snapshot(&api);
     let before = backend.show(reference.id.clone().into()).unwrap();
     let input = case_test_request(
         &before,
@@ -210,29 +187,15 @@ async fn signed_assigned_worker_case_replay_keeps_original_actor_after_release_w
     for (key, expected) in [
         ("source_runtime_id", "runtime-case"),
         ("source_worker_id", "owner"),
-        ("source_actor_role", "ticket_worker"),
-        ("source_assignment_id", "original-work"),
+        ("source_actor_role", "worker"),
+        ("source_operation_kind", "case_update"),
     ] {
         assert_eq!(
             event.attributes.get(key).map(String::as_str),
             Some(expected)
         );
     }
-    assert!(
-        api.store
-            .get_active_ticket_worker_assignment(TEST_WORKSPACE_ID, &reference.id)
-            .unwrap()
-            .is_none()
-    );
-    assert_eq!(
-        api.store
-            .get_current_ticket_worker_assignment(TEST_WORKSPACE_ID, &reference.id)
-            .unwrap()
-            .unwrap()
-            .worker,
-        source
-    );
-    let released = case_authority_snapshot(&api);
+    assert_eq!(case_authority_snapshot(&api), authority);
     // Proof tokens are single-use; operation receipts survive fresh signatures.
     let mut reused_proof = signed_case_request(&identity, Some("owner"), &reference.id, &input);
     reused_proof.headers_mut().insert(
@@ -257,10 +220,9 @@ async fn signed_assigned_worker_case_replay_keeps_original_actor_after_release_w
         StatusCode::CONFLICT,
     )
     .await;
-    // Releasing execution grants does not revoke Profile case-decision access.
     let correction = case_test_request(
         &closed,
-        "released-worker-correction",
+        "worker-correction",
         ticket::TicketCaseAction::CorrectClosure {
             reason: ticket::TicketClosureReason::NotPlanned,
         },
@@ -281,7 +243,7 @@ async fn signed_assigned_worker_case_replay_keeps_original_actor_after_release_w
     let corrected = backend.show(reference.id.clone().into()).unwrap();
     let reopen = case_test_request(
         &corrected,
-        "released-worker-reopen",
+        "worker-reopen",
         ticket::TicketCaseAction::Reopen,
     );
     case_response(
@@ -296,7 +258,7 @@ async fn signed_assigned_worker_case_replay_keeps_original_actor_after_release_w
         reopened.events.last().unwrap().attributes["source_actor_role"],
         "worker"
     );
-    assert_eq!(case_authority_snapshot(&api), released);
+    assert_eq!(case_authority_snapshot(&api), authority);
 
     assert!(execution.protocol_methods().is_empty());
 }
@@ -311,12 +273,7 @@ async fn signed_case_hints_cannot_replace_verified_worker_or_human_identity() {
     let reference = backend
         .create(ticket::NewTicket::new("Hints are assertions"))
         .unwrap();
-    seed_case_assignment(
-        &api,
-        &reference.id,
-        &RuntimeWorkerRef::new("runtime-case", "owner"),
-        "hint-owner",
-    );
+    seed_worker_source_member(&api, "runtime-case", "owner");
     seed_worker_source_member(&api, "runtime-case", "other");
     let before = backend.show(reference.id.clone().into()).unwrap();
     let authority = case_authority_snapshot(&api);
@@ -387,12 +344,7 @@ async fn case_receipt_cannot_be_replayed_by_different_authenticated_worker() {
     let reference = backend
         .create(ticket::NewTicket::new("Distinct Worker receipt identity"))
         .unwrap();
-    seed_case_assignment(
-        &api,
-        &reference.id,
-        &RuntimeWorkerRef::new("runtime-case", "first"),
-        "first-work",
-    );
+    seed_worker_source_member(&api, "runtime-case", "first");
     let before = backend.show(reference.id.clone().into()).unwrap();
     let input = case_test_request(
         &before,
@@ -415,23 +367,7 @@ async fn case_receipt_cannot_be_replayed_by_different_authenticated_worker() {
             case_test_request(&closed, "fixture-reopen", ticket::TicketCaseAction::Reopen),
         )
         .unwrap();
-    api.store
-        .clear_current_ticket_worker_assignment(
-            TEST_WORKSPACE_ID,
-            &reference.id,
-            Some("first-work"),
-            "replace-operation",
-            "replace-event",
-            "test",
-            TEST_CREATED_AT,
-        )
-        .unwrap();
-    seed_case_assignment(
-        &api,
-        &reference.id,
-        &RuntimeWorkerRef::new("runtime-case", "second"),
-        "second-work",
-    );
+    seed_worker_source_member(&api, "runtime-case", "second");
     let reopened = backend.show(reference.id.clone().into()).unwrap();
     let authority = case_authority_snapshot(&api);
     case_response(
@@ -489,12 +425,11 @@ async fn typed_and_generic_case_dispatch_keep_the_same_verified_worker_and_recei
     let mut api = test_api(dir.path()).await;
     let identity = RuntimeIdentityMaterial::generate("runtime-case").unwrap();
     configure_runtime_request_auth(&mut api, &identity, "runtime-case");
-    let source = RuntimeWorkerRef::new("runtime-case", "owner");
     let backend = browser_ticket_backend(&api).unwrap();
     let reference = backend
         .create(ticket::NewTicket::new("Dispatch parity"))
         .unwrap();
-    seed_case_assignment(&api, &reference.id, &source, "dispatch-work");
+    seed_worker_source_member(&api, "runtime-case", "owner");
     seed_worker_source_member(&api, "runtime-case", "other");
     let before = backend.show(reference.id.clone().into()).unwrap();
     let mut input = case_test_request(
@@ -682,12 +617,7 @@ async fn public_case_route_requires_valid_authentication_and_workspace_scope_bef
     let reference = backend
         .create(ticket::NewTicket::new("Authenticated route"))
         .unwrap();
-    seed_case_assignment(
-        &api,
-        &reference.id,
-        &RuntimeWorkerRef::new("runtime-case", "owner"),
-        "auth-work",
-    );
+    seed_worker_source_member(&api, "runtime-case", "owner");
     let before = backend.show(reference.id.clone().into()).unwrap();
     let authority = case_authority_snapshot(&api);
     let input = case_test_request(
@@ -732,12 +662,7 @@ async fn catalog_case_dispatch_authenticates_and_routes_the_canonical_workspace_
     let reference = backend
         .create(ticket::NewTicket::new("Catalog routing boundary"))
         .unwrap();
-    seed_case_assignment(
-        &api,
-        &reference.id,
-        &RuntimeWorkerRef::new("runtime-case", "owner"),
-        "catalog-work",
-    );
+    seed_worker_source_member(&api, "runtime-case", "owner");
     let before = backend.show(reference.id.clone().into()).unwrap();
     let input = case_test_request(
         &before,
@@ -748,7 +673,7 @@ async fn catalog_case_dispatch_authenticates_and_routes_the_canonical_workspace_
     );
     let catalog = WorkspaceServerApi::new_for_test(api.config.clone(), api.store.clone());
     // Retain only this in-process fixture: do not create a real Runtime or a
-    // background Orchestrator hook while testing catalog authentication/routing.
+    // background notification hook while testing catalog authentication/routing.
     catalog
         .apis
         .lock()

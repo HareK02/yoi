@@ -1,7 +1,6 @@
 import type {
   BrowserCreateWorkerResponse,
   BrowserWorkerWorkingDirectorySelection,
-  BrowserWorkspaceOrchestratorResponse,
   CreateWorkspaceWorkerRequest,
   Diagnostic,
   DiagnosticSeverity,
@@ -810,24 +809,6 @@ export function parseBrowserCreateWorkerResponse(
     worker_id: string(item.worker_id, "worker_id"),
     console_href: string(item.console_href, "console_href"),
     worker: workerSummary(item.worker, "worker"),
-    diagnostics: array(item.diagnostics, "diagnostics", diagnostic),
-  };
-}
-
-export function parseBrowserWorkspaceOrchestratorResponse(
-  value: unknown,
-): BrowserWorkspaceOrchestratorResponse {
-  const item = record(value, "Workspace Orchestrator response");
-  exact(
-    item,
-    ["workspace_id", "online", "disposition", "worker", "diagnostics"],
-    "Workspace Orchestrator response",
-  );
-  return {
-    workspace_id: string(item.workspace_id, "workspace_id"),
-    online: boolean(item.online, "online"),
-    disposition: string(item.disposition, "disposition"),
-    worker: optional(item.worker, "worker", workerSummary),
     diagnostics: array(item.diagnostics, "diagnostics", diagnostic),
   };
 }

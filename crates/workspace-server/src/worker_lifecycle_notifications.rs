@@ -60,19 +60,25 @@ pub(super) fn install(conn: &Connection) -> Result<()> {
     for (name, _) in &triggers {
         conn.execute_batch(&format!("DROP TRIGGER \"{}\"", name.replace('"', "\"\"")))?;
     }
-    conn.execute_batch(
+    // Frozen pre-retirement fixtures retain their original ledger column until upgrade.
+    let owner_column = if column_exists(conn, "notification_sources", "mr_owner_operation_id")? {
+        "mr_owner_operation_id"
+    } else {
+        "assignment_id"
+    };
+    conn.execute_batch(&format!(
         "CREATE TABLE notification_sources_lifecycle_upgrade (
         sequence INTEGER PRIMARY KEY AUTOINCREMENT,
         workspace_id TEXT NOT NULL, ticket_id TEXT, input_event_id TEXT NOT NULL,
-        role TEXT NOT NULL, assignment_id TEXT NOT NULL, kind TEXT NOT NULL,
+        role TEXT NOT NULL, {owner_column} TEXT NOT NULL, kind TEXT NOT NULL,
         actor TEXT, event_index INTEGER, facts_json TEXT NOT NULL CHECK(json_valid(facts_json)),
         CHECK(ticket_id IS NOT NULL OR role IN ('backend_job','worker_lifecycle')),
-        UNIQUE(workspace_id,ticket_id,input_event_id,role,assignment_id),
+        UNIQUE(workspace_id,ticket_id,input_event_id,role,{owner_column}),
         FOREIGN KEY(workspace_id,ticket_id) REFERENCES typed_tickets(workspace_id,ticket_id));
         INSERT INTO notification_sources_lifecycle_upgrade SELECT * FROM notification_sources;
         DROP TABLE notification_sources;
-        ALTER TABLE notification_sources_lifecycle_upgrade RENAME TO notification_sources;",
-    )?;
+        ALTER TABLE notification_sources_lifecycle_upgrade RENAME TO notification_sources;"
+    ))?;
     if let Some((rowid, seq)) = sequence {
         let updated = conn.execute(
             "UPDATE sqlite_sequence SET rowid=?1,seq=MAX(seq,?2) WHERE name='notification_sources'",
@@ -189,7 +195,7 @@ pub(super) fn capture(
             if saved != facts { return Err(Error::InvalidInput("Worker lifecycle source identity reused with different facts".into())); }
             tx.commit()?; return Ok(());
         }
-        tx.execute("INSERT INTO notification_sources(workspace_id,ticket_id,input_event_id,role,assignment_id,kind,facts_json) VALUES(?1,NULL,?2,'worker_lifecycle','','worker_lifecycle',?3)",params![workspace,id,facts])?;
+        tx.execute("INSERT INTO notification_sources(workspace_id,ticket_id,input_event_id,role,mr_owner_operation_id,kind,facts_json) VALUES(?1,NULL,?2,'worker_lifecycle','','worker_lifecycle',?3)",params![workspace,id,facts])?;
         let (disposition, reason) = if origin.revoked_at.is_some() { ("suppress","historical_only") } else { ("deliver","attention") };
         tx.execute("INSERT INTO notification_decisions(source_sequence,workspace_id,delivery_id,disposition,reason,purpose) SELECT sequence,workspace_id,input_event_id,?3,?4,'attention' FROM notification_sources WHERE workspace_id=?1 AND input_event_id=?2 AND role='worker_lifecycle'",params![workspace,id,disposition,reason])?;
         tx.commit()?;

@@ -14,7 +14,7 @@ import {
 // 実Web buildと既存shell fixtureを接続する。Backendの認可・配送の証拠とは区別する。
 const phase = Deno.args[0] ?? "after";
 const scenarioPath =
-  new URL("./subject-handling-light.json", import.meta.url).pathname;
+  new URL("./ticket-conversation.json", import.meta.url).pathname;
 const scenario = await loadScenario(scenarioPath);
 const listener = Deno.listen({ hostname: "127.0.0.1", port: 0 });
 const port = (listener.addr as Deno.NetAddr).port;

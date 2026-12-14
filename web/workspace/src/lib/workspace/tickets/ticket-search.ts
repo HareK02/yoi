@@ -1,5 +1,4 @@
 import type {
-  TicketAssignmentPrincipalSnapshot,
   TicketBrowseQueryRequest,
   TicketClosureReason,
   TicketParentFilter,
@@ -114,31 +113,6 @@ function tagId(value: string, tags: readonly WorkspaceTag[]): string {
   return ids[0];
 }
 
-function principal(value: string): TicketAssignmentPrincipalSnapshot {
-  if (value.startsWith("subject:")) {
-    const subject_id = value.slice("subject:".length);
-    if (!subject_id.trim()) {
-      throw new Error("Enter a Subject identity after subject:");
-    }
-    return { kind: "subject", subject_id };
-  }
-  if (value === "orchestrator") {
-    return { kind: "workspace_agent", agent_key: "workspace-orchestrator" };
-  }
-  const parts = value.split("/");
-  if (parts.every((part) => part.length > 0 && !/\s/.test(part))) {
-    if (parts[0] === "user" && parts.length === 2) {
-      return { kind: "user", account_id: parts[1] };
-    }
-    if (parts[0] === "worker" && parts.length === 3) {
-      return { kind: "worker", runtime_id: parts[1], worker_id: parts[2] };
-    }
-  }
-  throw new Error(
-    "Invalid assignee: value; use subject:<subject-id>. Audit-only legacy filters: orchestrator, user/<account-id>, or worker/<runtime-id>/<worker-id>.",
-  );
-}
-
 function reason(value: string, quoted: boolean): TicketClosureReason {
   // 引用符は組込み理由をcustomへ変換しない。非組込みの完全一致テキストだけをotherへ送る。
   switch (value) {
@@ -164,8 +138,6 @@ export function compileTicketSearch(
     query: null,
     states: [],
     tag_ids: [],
-    assigned_principal: null,
-    handling_status: null,
     sort: "updated_desc",
     limit: 30 as TicketBrowseQueryRequest["limit"],
     cursor: null,
@@ -174,7 +146,7 @@ export function compileTicketSearch(
   const tagIds = new Set<string>();
   const singletons = new Map<string, string>();
   for (const token of tokens(input)) {
-    const match = /^(state|tag|assignee|reason|parent):(.*)$/s.exec(token);
+    const match = /^(state|tag|reason|parent):(.*)$/s.exec(token);
     if (!match) {
       // 未知のqualifierやURLはそのまま残す。引用された通常文もfilterとして解釈しない。
       text.push(
@@ -214,10 +186,6 @@ export function compileTicketSearch(
         canonical = JSON.stringify(parent);
         break;
       }
-      case "assignee":
-        request.assigned_principal = principal(value);
-        canonical = JSON.stringify(request.assigned_principal);
-        break;
       default:
         request.closure_reason = reason(value, quoted);
         canonical = JSON.stringify(request.closure_reason);

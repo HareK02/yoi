@@ -738,7 +738,6 @@ async fn worker_removal_preserves_drive_reference_for_explicitly_granted_replace
             WorkerLifecycleRequest {
                 stop_intent: None,
                 reason: Some("Drive lifetime test".into()),
-                ticket_assignment: None,
             },
         )
         .await
@@ -838,7 +837,6 @@ async fn worker_removal_preserves_drive_reference_for_explicitly_granted_replace
                 WorkerLifecycleRequest {
                     stop_intent: None,
                     reason: None,
-                    ticket_assignment: None,
                 },
             )
             .unwrap();

@@ -1,5 +1,5 @@
 //! Work decomposition between ordinary Tickets, independent of dependencies, case
-//! judgments, assignments and grants. Only the child's parent link is authoritative;
+//! judgments and grants. Only the child's parent link is authoritative;
 //! children are a bounded reverse query, never another independently maintained list.
 //!
 //! A null parent retains its last mutation key. Parent identity alone cannot fence
@@ -353,7 +353,7 @@ impl SqliteTicketBackend {
     ) -> Result<TicketParentLink> {
         validate_required_event_value("operation_key", &request.operation_key)?;
         self.with_write(|conn| {
-            // Mutable assignment/role context is audit data, not replay identity.
+            // Mutable role context is audit data, not replay identity.
             let identity: BTreeMap<_, _> = self.event_attributes.iter().filter(|(key, _)| {
                 matches!(key.as_str(), "source_account_id" | "source_user_id" | "source_runtime_id" | "source_worker_id")
             }).collect();
@@ -372,7 +372,6 @@ impl SqliteTicketBackend {
                 };
             }
             let ticket_id = self.resolve_parent_link_ticket(conn, id)?;
-            self.require_active_source_assignment(conn, &ticket_id)?;
             let before = self.load_parent_observation(conn, &ticket_id)?;
             if before != request.expected {
                 return Err(TicketError::Conflict("stale Ticket parent observation; reread before editing".into()));
@@ -394,7 +393,6 @@ impl SqliteTicketBackend {
                     params![self.workspace_id, ticket_id, observation.parent_ticket_id, request.operation_key],
                 ).map_err(sqlite_err)?;
                 self.insert_event(conn, &ticket_id, &TicketEvent {
-                    sent_input: None,
                     event_ref: String::new(), is_initial: false, edited_at: None, edited_by: None,
                     kind: TicketEventKind::ParentChanged,
                     author: Some(default_author()), at: Some(at.clone()), status: None,

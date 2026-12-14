@@ -131,7 +131,7 @@ async fn classification_tool_schemas_require_observations_and_reject_actor_claim
 
 #[tokio::test]
 async fn classification_reads_forward_id_filters_and_preserve_tag_observations() {
-    let item = json!({"resource_key":"T-740", "title":"Classify", "state":"open", "closure_operation_key":null, "current_closure":null, "legacy_handoff":null, "closure_history":[], "assignment_tracking":[], "tags":[tag()], "matched_fields":[], "relation_count":0, "blocker_count":0, "unresolved_blocker_count":0, "unresolved_review_count":0, "merge_requests":[]});
+    let item = json!({"resource_key":"T-740", "title":"Classify", "state":"open", "closure_operation_key":null, "current_closure":null, "closure_history":[], "tags":[tag()], "matched_fields":[], "relation_count":0, "blocker_count":0, "unresolved_blocker_count":0, "unresolved_review_count":0, "merge_requests":[]});
     let client = recording(
         json!({"items":[item], "page":{"has_more":false, "next_cursor":null}}),
         [expected_authorization("ticket.query", None)],
@@ -150,7 +150,7 @@ async fn classification_reads_forward_id_filters_and_preserve_tag_observations()
     let value: Value = serde_json::from_str(output.content.as_deref().unwrap()).unwrap();
     assert_eq!(value["tickets"][0]["tags"], json!([tag()]));
     assert_eq!(value["tickets"][0]["state"], "open");
-    for field in ["closure_operation_key", "current_closure", "legacy_handoff"] {
+    for field in ["closure_operation_key", "current_closure"] {
         assert!(
             value["tickets"][0].as_object().unwrap().contains_key(field),
             "{field}"
@@ -190,7 +190,7 @@ async fn classification_reads_forward_id_filters_and_preserve_tag_observations()
     assert_eq!(value["content_digest"], "content-1");
     assert_eq!(value["state"], "open");
     assert_eq!(value["closure_history"], json!([]));
-    for field in ["closure_operation_key", "current_closure", "legacy_handoff"] {
+    for field in ["closure_operation_key", "current_closure"] {
         assert!(value.as_object().unwrap().contains_key(field), "{field}");
         assert_eq!(value[field], Value::Null);
     }
@@ -322,7 +322,7 @@ async fn classification_tools_require_backend_workspace_and_bound_list_results()
 
 #[tokio::test]
 async fn classification_wip_requires_host_authority_and_route_bound_ticket_identity() {
-    use assignment_tracking::authorization_tests::{AuthorizedClient, ticket};
+    use authorization_support::{AuthorizedClient, ticket};
 
     let client = AuthorizedClient::new(json!([tag()]));
     let tools =

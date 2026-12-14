@@ -170,6 +170,146 @@ fn candidate(
     Ok(TicketConversationCandidate::new(principal, display_name))
 }
 
+// Shared with Ticket candidates. Only the visible account label is searchable;
+// a private field must not even influence whether a row matches.
+fn directory_users(
+    api: &WorkspaceApi,
+    workspace: &str,
+    query: &str,
+    after: Option<&str>,
+    limit: usize,
+) -> ApiResult<Vec<(String, String)>> {
+    Ok(api.config_store.with_conn(|conn| {
+        let mut statement = conn.prepare(
+            "SELECT a.account_id, COALESCE(NULLIF(a.display_name,''),a.handle)
+             FROM workspaces w JOIN accounts a ON a.kind='user' AND (
+                 a.account_id=w.owner_account_id OR EXISTS (
+                     SELECT 1 FROM workspace_members m WHERE m.workspace_id=w.workspace_id AND m.account_id=a.account_id))
+             WHERE w.workspace_id=?1 AND w.state='active' AND a.account_id>?2
+               AND NOT EXISTS (SELECT 1 FROM users u JOIN user_activations p ON p.user_id=u.user_id WHERE u.account_id=a.account_id)
+               AND (instr(lower(COALESCE(NULLIF(a.display_name,''),a.handle)),lower(?3)) OR instr(lower(a.account_id),lower(?3)))
+             ORDER BY a.account_id LIMIT ?4")?;
+        Ok(statement.query_map(rusqlite::params![workspace, after.unwrap_or_default(), query, limit], |row| {
+            Ok((row.get(0)?,row.get(1)?))
+        })?.collect::<std::result::Result<Vec<_>,_>>()?)
+    })?)
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SearchCursor {
+    workspace: String,
+    query: String,
+    kind: Option<server_api::WorkspaceIdentityKind>,
+    after: TicketConversationPrincipal,
+}
+
+// Workspace discovery has its own read grant. Eligibility for a particular
+// post is neither disclosed nor cached here; append_on_host checks it at use.
+pub(super) fn search_on_host(
+    api: &WorkspaceApi,
+    context: &server_api::ServerRequestContext,
+    workspace: &str,
+    request: server_api::WorkspaceIdentityQuery,
+) -> ApiResult<server_api::WorkspaceIdentityPage> {
+    use server_api::{WorkspaceIdentity, WorkspaceIdentityKind as Kind, WorkspaceIdentityPage};
+    use ticket::TicketConversationPrincipal::{Subject, User};
+    const CURSOR: &str = "workspace-identities";
+    validate_workspace_scope(api, workspace)?;
+    let headers =
+        contract_request_headers(context).map_err(|error| Error::Config(error.message))?;
+    let denied = || Error::WorkspacePermissionDenied("Current Subject body required".into());
+    let worker = authenticated_ticket_worker_source(&headers, context)?.ok_or_else(denied)?;
+    subject_authorization::authorize(
+        api,
+        &worker,
+        &server_api::authorization::OperationAuthorizationRequest {
+            operation: "ticket.identity.search".into(),
+            resource: server_api::authorization::PermissionResource::Workspace {
+                workspace_id: workspace.into(),
+            },
+        },
+    )?;
+    subject_authorization::current_body_subject(api, &worker)?.ok_or_else(denied)?;
+
+    let limit = request
+        .page_size()
+        .map_err(|msg| Error::InvalidInput(msg.into()))?;
+    let query = request.query.unwrap_or_default();
+    let kind = request.kind;
+    let after = if let Some(token) = request.cursor {
+        let invalid = || Error::InvalidInput("Invalid directory cursor or filters".into());
+        let cursor =
+            decode_subjektiv_cursor::<SearchCursor>(CURSOR, &token).map_err(|_| invalid())?;
+        if cursor.workspace != workspace
+            || cursor.query != query
+            || cursor.kind != kind
+            || matches!(
+                (&cursor.after, kind),
+                (User { .. }, Some(Kind::Subject)) | (Subject { .. }, Some(Kind::User))
+            )
+        {
+            return Err(invalid().into());
+        }
+        Some(cursor.after)
+    } else {
+        None
+    };
+
+    // One lookahead across both stores, ordered by (kind, stable ID). The
+    // cursor always refers to a returned row, never an undisclosed candidate.
+    let mut items = Vec::new();
+    let unavailable = |_| Error::Config("Workspace directory unavailable".into());
+    if kind != Some(Kind::Subject) && !matches!(after, Some(Subject { .. })) {
+        let start = match &after {
+            Some(User { account_id }) => Some(account_id.as_str()),
+            _ => None,
+        };
+        let users =
+            directory_users(api, workspace, &query, start, limit + 1).map_err(unavailable)?;
+        items.extend(
+            users
+                .into_iter()
+                .map(|(account_id, display_name)| WorkspaceIdentity {
+                    display_name,
+                    identity: User { account_id },
+                }),
+        );
+    }
+    if kind != Some(Kind::User) && items.len() <= limit {
+        let start = match &after {
+            Some(Subject { subject_id }) => Some(subject_id.as_str()),
+            _ => None,
+        };
+        let subjects = open_subjektiv_store(api)?
+            .search_active_subjects(&query, start, limit + 1 - items.len())
+            .map_err(|_| Error::Config("Workspace directory unavailable".into()))?;
+        items.extend(
+            subjects
+                .into_iter()
+                .map(|(subject_id, display_name)| WorkspaceIdentity {
+                    display_name,
+                    identity: Subject { subject_id },
+                }),
+        );
+    }
+    let next_cursor = if items.len() > limit {
+        items.truncate(limit);
+        Some(encode_subjektiv_cursor(
+            CURSOR,
+            &SearchCursor {
+                workspace: workspace.into(),
+                query,
+                kind,
+                after: items[limit - 1].identity.clone(),
+            },
+        )?)
+    } else {
+        None
+    };
+    Ok(WorkspaceIdentityPage { items, next_cursor })
+}
+
 pub(super) fn directory_on_host(
     api: &WorkspaceApi,
     context: &server_api::ServerRequestContext,
@@ -216,10 +356,7 @@ pub(super) fn directory_on_host(
     if !cursor.users_done {
         // Purpose-specific minimal directory: no owner flag, membership grant,
         // email, management CAS, or owner-only member-list response is exposed.
-        let users = api.config_store.with_conn(|conn| {
-            let mut statement = conn.prepare("SELECT a.account_id,COALESCE(NULLIF(a.display_name,''),a.handle) FROM workspaces w JOIN accounts a ON a.kind='user' AND (a.account_id=w.owner_account_id OR EXISTS(SELECT 1 FROM workspace_members m WHERE m.workspace_id=w.workspace_id AND m.account_id=a.account_id)) WHERE w.workspace_id=?1 AND w.state='active' AND (?2 IS NULL OR a.account_id>?2) AND NOT EXISTS(SELECT 1 FROM users u JOIN user_activations p ON p.user_id=u.user_id WHERE u.account_id=a.account_id) ORDER BY a.account_id LIMIT 51")?;
-            Ok(statement.query_map(rusqlite::params![workspace, cursor.user_after], |row| Ok((row.get::<_,String>(0)?,row.get::<_,String>(1)?)))?.collect::<std::result::Result<Vec<_>,_>>()?)
-        })?;
+        let users = directory_users(api, workspace, "", cursor.user_after.as_deref(), 51)?;
         cursor.users_done = users.len() <= 50;
         for (account_id, display_name) in users.into_iter().take(50) {
             cursor.user_after = Some(account_id.clone());

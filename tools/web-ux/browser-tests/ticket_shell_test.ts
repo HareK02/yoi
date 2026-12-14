@@ -133,13 +133,11 @@ Deno.test("single Ticket query searches beyond loaded rows and preserves qualifi
     assertEquals(await page.getByRole("checkbox").count(), 0);
     assertEquals((await queryRequests(base)).length, 1);
     const filtered = queryResponse(page, (body) => (body.tag_ids as string[])?.includes("tag-ui"));
-    await search(page, 'state:open tag:"UI" assignee:subject:subject-fixture');
+    await search(page, 'state:open tag:"UI"');
     assertEquals((await filtered).request().postDataJSON(), {
       query: null,
       states: ["open"],
       tag_ids: ["tag-ui"],
-      assigned_principal: { kind: "subject", subject_id: "subject-fixture" },
-      handling_status: null,
       sort: "updated_desc",
       limit: 30,
       cursor: null,
@@ -150,7 +148,7 @@ Deno.test("single Ticket query searches beyond loaded rows and preserves qualifi
     assertEquals((await queryRequests(base)).length, 2);
     await page.goto(
       `${base}/w/tickets-pages/tickets?q=${
-        encodeURIComponent("state:open assignee:subject:subject-fixture tag:tag-investigation")
+        encodeURIComponent("state:open tag:tag-investigation")
       }`,
     );
     await page.getByRole("link", { name: "Next page", exact: true }).waitFor();
@@ -159,10 +157,6 @@ Deno.test("single Ticket query searches beyond loaded rows and preserves qualifi
     const nextRequest = (await next).request().postDataJSON();
     assertEquals(nextRequest.tag_ids, ["tag-investigation"]);
     assertEquals(nextRequest.states, ["open"]);
-    assertEquals(nextRequest.assigned_principal, {
-      kind: "subject",
-      subject_id: "subject-fixture",
-    });
     await ticketKey(page, "T-40").waitFor();
     assertEquals(await page.locator(".ticket-list-row").count(), 9);
     assertEquals(new Set(await page.locator(".ticket-list-key").allTextContents()).size, 9);
@@ -173,42 +167,6 @@ Deno.test("single Ticket query searches beyond loaded rows and preserves qualifi
     await finalRow.press("Enter");
     await page.waitForURL((url) => url.pathname === new URL(href, base).pathname);
     await page.locator(".ticket-detail-header").waitFor();
-  });
-});
-
-Deno.test("Orchestrator retains handling filters and assignment pagination independently of Ticket search", async () => {
-  await withFixture(async (browser, base) => {
-    const page = await browser.newPage();
-    await page.goto(`${base}/w/tickets-pages/orchestrator?handling=done&principal=subject&subject=subject-fixture`);
-    await page.getByRole("button", { name: "Load more assignments" }).waitFor();
-    const moreHandling = queryResponse(
-      page,
-      (body) => body.cursor === "30" && body.handling_status === "done",
-      "/tickets/query",
-    );
-    await page.getByRole("button", { name: "Load more assignments" }).click();
-    const handlingRequest = (await moreHandling).request().postDataJSON();
-    assertEquals(handlingRequest.assigned_principal, {
-      kind: "subject",
-      subject_id: "subject-fixture",
-    });
-    assertEquals(handlingRequest.states, []);
-    await page.locator(".orchestrator-assignment").filter({ hasText: "T-40" }).waitFor();
-    assertEquals(await page.locator(".orchestrator-assignment").count(), 38);
-    await page.getByRole("combobox", { name: "Handling (self-reported)", exact: true })
-      .selectOption("waiting");
-    const waiting = queryResponse(
-      page,
-      (body) => body.handling_status === "waiting" && body.cursor === null,
-      "/tickets/query",
-    );
-    await page.getByRole("button", { name: "Apply filters", exact: true }).click();
-    await waiting;
-    await page.locator(".orchestrator-assignment").filter({
-      hasText: "Awaiting the user's policy choice",
-    }).waitFor();
-    assertEquals(await page.locator(".orchestrator-assignment").count(), 1);
-    assertEquals(await page.getByRole("link", { name: /T-1 / }).count(), 0);
   });
 });
 
@@ -310,8 +268,6 @@ Deno.test("recognized invalid qualifiers show an error without issuing a broad T
       const value of [
         "state:close",
         "state:waiting",
-        "assignee:user/",
-        "assignee:worker/embedded",
         "tag:",
         'reason:"',
       ]
@@ -358,35 +314,6 @@ Deno.test("current close-reason query sends canonical known/custom reasons and n
   });
 });
 
-Deno.test("assignee qualifiers send exact user and runtime-worker identities, not Worker liveness", async () => {
-  await withFixture(async (browser, base) => {
-    const page = await browser.newPage();
-    await page.goto(`${base}/w/tickets/tickets`);
-    await page.locator(".ticket-list-row").first().waitFor();
-    for (
-      const [value, principal] of [
-        ["assignee:user/alice", { kind: "user", account_id: "alice" }],
-        ["assignee:worker/embedded/running-worker", {
-          kind: "worker",
-          runtime_id: "embedded",
-          worker_id: "running-worker",
-        }],
-      ] as const
-    ) {
-      const response = queryResponse(
-        page,
-        (body) => JSON.stringify(body.assigned_principal) === JSON.stringify(principal),
-      );
-      await search(page, value);
-      assertEquals((await response).request().postDataJSON().assigned_principal, principal);
-      // All fixture delegations are to the Workspace agent. T-3's Running
-      // Worker observation must not masquerade as an assigned principal.
-      await page.getByText("No tickets match this query.", { exact: true }).waitFor();
-      assertEquals(await page.locator(".ticket-list-row").count(), 0);
-    }
-  });
-});
-
 async function assertThreadLayout(page: Page) {
   const main = page.getByRole("main", { name: "Ticket thread", exact: true });
   const rail = page.getByRole("complementary", { name: "Ticket details" });
@@ -394,37 +321,32 @@ async function assertThreadLayout(page: Page) {
   assertEquals(await main.locator(".ticket-thread > *").evaluateAll((elements) =>
     elements.map((element) => element.className)
   ), ["ticket-timeline", "ticket-control-form ticket-thread-composer"]);
-  assertEquals(await main.locator(".ticket-timeline > :first-child").getAttribute("class"), "ticket-thread-event");
+  assertEquals(await main.locator(".ticket-description .ticket-thread-event[data-initial=true]").count(), 1);
   assertEquals(await main.locator(".ticket-thread-event[data-initial=true] header strong").textContent(), "Mika");
   assert((await main.locator(".ticket-thread-event[data-initial=true] time").textContent())?.trim());
   assertEquals(await main.getByRole("heading", { name: /^(Intent|Timeline)$/ }).count(), 0);
-  assertEquals(await main.locator(".ticket-timeline > *").evaluateAll((elements) =>
-    elements.every((element, index) => index === 0
-      ? element.matches("article.ticket-thread-event[data-initial=true]")
-      : index % 2 === 1 ? element.matches(".bevel-line") : element.matches("article.ticket-thread-event"))
-  ), true);
+  assertEquals(await main.locator(".ticket-timeline > section").evaluateAll((sections) =>
+    sections.map((section) => section.className)
+  ), ["ticket-description", "ticket-discussion"]);
   assert(await main.locator(".ticket-thread-composer").evaluate((element) =>
     element.previousElementSibling?.matches(".ticket-timeline") &&
     element.firstElementChild?.matches(".bevel-line")
   ));
-  const metadata = ".ticket-handling, .ticket-tags, .ticket-relations, .ticket-subject-worker, .ticket-worker-observation, .ticket-worker-card, .ticket-resources";
+  const metadata = ".ticket-tags, .ticket-relations, .ticket-related-workers, .ticket-resources";
   assertEquals(await main.locator(metadata).count(), 0);
-  assertEquals(await rail.locator(metadata).count(), 7);
+  assertEquals(await rail.locator(metadata).count(), 4);
   assertEquals(await page.locator(".ticket-delivery").count(), 0);
   assertEquals(await page.getByText("Delivery and execution", { exact: true }).count(), 0);
   assertEquals(await rail.locator(".ticket-thread-event[data-initial=true], .ticket-thread-event, .ticket-thread-composer").count(), 0);
-  for (const selector of [".ticket-subject-worker", ".ticket-worker-observation", ".ticket-worker-card"]) {
-    const details = rail.locator(selector);
-    assertEquals(await details.evaluate((element) => element.tagName), "DETAILS");
-    assertEquals(await details.getAttribute("open"), null);
-    assert(await details.locator(":scope > summary").isVisible());
-  }
-  assertEquals(await rail.locator(".ticket-worker-card > summary").textContent(), "Role assignments and manual Workers");
+  const workers = rail.locator("details.ticket-related-workers");
+  assertEquals(await workers.getAttribute("open"), null);
+  assert(await workers.locator(":scope > summary").isVisible());
+  assertEquals(await workers.locator(":scope > summary").textContent(), "Involved Workers");
   assert(await rail.getByRole("heading", { name: "Repository resources", exact: true }).isVisible());
   assert(await rail.locator(".ticket-resource-summary").isVisible());
   assertEquals(await rail.locator(":scope > section").first().getAttribute("aria-label"), "Repository resources");
   assert(await rail.locator(".ticket-resources").evaluate((element) =>
-    element.getBoundingClientRect().bottom <= element.parentElement!.querySelector(".ticket-handling")!.getBoundingClientRect().top
+    element.getBoundingClientRect().bottom <= element.parentElement!.querySelector(".ticket-tags")!.getBoundingClientRect().top
   ));
   assert(await rail.getByRole("button", { name: "Add repository resource", exact: true }).isVisible());
   for (const actions of await rail.locator(".ticket-resource-row-actions").all()) {
@@ -436,8 +358,8 @@ async function assertThreadLayout(page: Page) {
 }
 
 async function assertThreadDividers(page: Page) {
-  const lines = page.locator(".ticket-timeline > .bevel-line, .ticket-thread-composer > .bevel-line");
-  assertEquals(await lines.count(), await page.locator(".ticket-thread-event").count());
+  const lines = page.locator(".ticket-thread-composer > .bevel-line");
+  assertEquals(await lines.count(), 1);
   for (const line of await lines.all()) {
     await line.scrollIntoViewIfNeeded();
     assert(await line.isVisible());
@@ -512,104 +434,13 @@ Deno.test("late old-query pagination cannot append rows after query navigation",
   });
 });
 
-Deno.test("waiting answers retain a delegation, done reissue retains results, and reasoned close/reopen leaves handling separate", async () => {
+Deno.test("reasoned reopen and close preserve classification and case history", async () => {
   await withFixture(async (browser, base) => {
     const page = await browser.newPage();
-    await page.goto(`${base}/w/tickets/tickets/T-2`);
-    await page.getByText("Self-reported handling: waiting", { exact: true })
-      .waitFor();
-    const before = await detail(base, "T-2");
-    const row = before.assignment_tracking[0];
-    await page.getByLabel("Comment", { exact: true }).fill(
-      "Ordinary retained discussion, not an answer input",
-    );
-    const eventResponse = page.waitForResponse((response) =>
-      response.url().endsWith("/events") &&
-      response.request().method() === "POST"
-    );
-    await page.getByRole("button", { name: "Add comment", exact: true })
-      .click();
-    assertEquals((await eventResponse).request().postDataJSON(), {
-      role: "comment",
-      body: "Ordinary retained discussion, not an answer input",
-    });
-    await page.getByText("Ordinary retained discussion, not an answer input", {
-      exact: true,
-    }).waitFor();
-    assertEquals((await detail(base, "T-2")).assignment_tracking[0], row);
-    await page.getByLabel("Answer / continue this handling", { exact: true })
-      .fill("Choose read-only comparison; keep the same delegation");
-    const answerResponse = page.waitForResponse((response) =>
-      response.url().endsWith("/assignment-answer") &&
-      response.request().method() === "POST"
-    );
-    await page.getByRole("button", {
-      name: "Send answer to this assignment",
-      exact: true,
-    }).click();
-    const answer = (await answerResponse).request().postDataJSON();
-    assertEquals(answer.assignment_id, row.assignment_id);
-    assertEquals(answer.expected_last_event_id, row.last_event_id);
-    assertEquals(
-      answer.body,
-      "Choose read-only comparison; keep the same delegation",
-    );
-    assert(typeof answer.operation_key === "string");
-    assertEquals(Object.keys(answer).toSorted(), [
-      "assignment_id",
-      "body",
-      "expected_last_event_id",
-      "operation_key",
-    ]);
-    await page.getByRole("status").filter({
-      hasText: "Answer saved to assignment",
-    }).waitFor();
-    const after = await detail(base, "T-2");
-    assertEquals(after.assignment_tracking[0].assignment_id, row.assignment_id);
-    assertEquals(after.assignment_tracking[0].tracking.status, "waiting");
-    assertEquals(after.events.at(-1).kind, "assignment_answer");
-    await page.goto(`${base}/w/tickets/tickets/T-1`);
-    await page.getByText("Self-reported handling: done", { exact: true })
-      .waitFor();
-    const original = (await detail(base, "T-1")).assignment_tracking[0];
-    await page.getByRole("button", { name: "Change responsible Subject", exact: true }).click();
-    const reissueResponse = page.waitForResponse((response) =>
-      response.url().endsWith("/assignments/orchestrator") &&
-      response.request().method() === "PUT"
-    );
-    await page.getByRole("button", {
-      name: "Request again (new assignment)",
-      exact: true,
-    }).click();
-    const request = (await reissueResponse).request().postDataJSON();
-    assertEquals(request.expected_assignment_id, original.assignment_id);
-    assertEquals(request.principal, {
-      kind: "subject",
-      subject_id: "subject-fixture",
-    });
-    assert(typeof request.operation_id === "string");
-    await page.getByText("Self-reported handling: waiting", { exact: true })
-      .waitFor();
-    const reissued = await detail(base, "T-1");
-    assert(
-      reissued.assignment_tracking[0].assignment_id !== original.assignment_id,
-    );
-    assertEquals(reissued.state, "open");
-    await page.getByText("Past assignment and release history", { exact: true })
-      .click();
-    await page.getByLabel("Assignment identity", { exact: true }).fill(
-      original.assignment_id,
-    );
-    await page.getByRole("button", { name: "Read assignment", exact: true })
-      .click();
-    await page.getByText(/Previous result: Compared options/).waitFor();
-    await page.getByText(/replaced by fixture-owner/).waitFor();
     await page.goto(`${base}/w/tickets/tickets/T-4`);
-    await page.getByText("Self-reported handling: done", { exact: true })
-      .waitFor();
     await page.locator(".ticket-thread-composer").getByLabel("Comment", {
       exact: true,
-    }).fill("Reconsider the case without delegating again");
+    }).fill("Reconsider the investigation");
     const reopenResponse = page.waitForResponse((response) =>
       response.url().endsWith("/case") && response.request().method() === "POST"
     );
@@ -623,7 +454,7 @@ Deno.test("waiting answers retain a delegation, done reissue retains results, an
       .waitFor();
     const reopened = await detail(base, "T-4");
     assertEquals(reopened.state, "open");
-    assertEquals(reopened.assignment_tracking[0].tracking.status, "done");
+    assertEquals(reopened.current_closure, null);
     assertEquals(reopened.closure_history.length, 2);
     await page.locator(".ticket-thread-composer").getByLabel("Comment", {
       exact: true,
@@ -645,30 +476,9 @@ Deno.test("waiting answers retain a delegation, done reissue retains results, an
     const closed = await detail(base, "T-4");
     assertEquals(closed.current_closure.reason, "completed");
     assertEquals(closed.tags, reopened.tags);
-    assertEquals(
-      closed.assignment_tracking[0].assignment_id,
-      reopened.assignment_tracking[0].assignment_id,
-    );
-    await page.getByText("Past assignment and release history", { exact: true })
-      .click();
-    await page.getByLabel("Assignment identity", { exact: true }).fill(
-      "released-T-4",
-    );
-    await page.getByRole("button", { name: "Read assignment", exact: true })
-      .click();
-    await page.getByText(/unassigned by fixture-owner/).waitFor();
-    await page.getByText(
-      "Previous result: Delivered the full requested investigation",
-      {
-        exact: true,
-      },
-    ).waitFor();
-    assert(
-      await page.getByText("Self-reported handling: done", { exact: true })
-        .isVisible(),
-    );
+    assertEquals(closed.closure_history.length, 3);
+    assertEquals(closed.closure_history.slice(0, 2), reopened.closure_history);
     const requests = await (await fetch(`${base}/fixture-state`)).json();
-    assert(!requests.some((r: { path: string }) => r.path.includes("assignment-diagnostics")));
     assertEquals(await page.locator(".ticket-delivery").count(), 0);
     assertEquals(await page.getByText("Delivery and execution", { exact: true }).count(), 0);
     assert(
@@ -717,6 +527,7 @@ Deno.test("timeline footer comments and closes with one case request, renders th
     await page.locator(".ticket-detail-header").getByText("Case: closed", {
       exact: true,
     }).waitFor();
+    await page.locator(".ticket-timeline .ticket-activity > summary").click();
     const rendered = page.locator(".ticket-timeline").getByText(text, { exact: true });
     await rendered.waitFor();
     assertEquals(await rendered.count(), 1);
@@ -729,20 +540,20 @@ Deno.test("timeline footer comments and closes with one case request, renders th
     assertEquals(closed.events.at(-1).reason, text);
     const requests = await (await fetch(`${base}/fixture-state`)).json();
     assertEquals(requests.filter((row: { path: string }) => row.path.endsWith("/case")).length, 1);
-    assertEquals(requests.filter((row: { path: string }) => row.path.endsWith("/events")).length, 0);
+    assertEquals(requests.filter((row: { path: string }) => row.path.endsWith("/conversation-comments")).length, 0);
     assertEquals(await comment.inputValue(), "");
     assert(await add.isDisabled());
     const reopen = composer.getByRole("button", { name: "Reopen ticket", exact: true });
     assert(await reopen.isDisabled());
     await comment.fill("A retained comment after closure does not reopen the case.");
     const eventResponse = page.waitForResponse((response) =>
-      response.url().endsWith("/events") && response.request().method() === "POST"
+      response.url().endsWith("/conversation-comments") && response.request().method() === "POST"
     );
     await add.click();
-    assertEquals((await eventResponse).request().postDataJSON(), {
-      role: "comment",
-      body: "A retained comment after closure does not reopen the case.",
-    });
+    const saved = (await eventResponse).request().postDataJSON();
+    assertEquals(saved.body, "A retained comment after closure does not reopen the case.");
+    assertEquals(saved.mentions, []);
+    assertEquals(saved.reply_to, null);
     await page.locator(".ticket-timeline").getByText(
       "A retained comment after closure does not reopen the case.",
       { exact: true },
@@ -770,6 +581,7 @@ Deno.test("ambiguous comment-and-close retries exact case JSON without a duplica
     await page.locator(".ticket-detail-header").getByText("Case: closed", {
       exact: true,
     }).waitFor();
+    await page.locator(".ticket-timeline .ticket-activity > summary").click();
     const rendered = page.locator(".ticket-timeline").getByText(text, { exact: true });
     await rendered.waitFor();
     assertEquals(await rendered.count(), 1);
@@ -777,14 +589,14 @@ Deno.test("ambiguous comment-and-close retries exact case JSON without a duplica
     const attempts = requests.filter((row: { path: string }) => row.path.endsWith("/case"));
     assertEquals(attempts.length, 2);
     assertEquals(attempts[0].body, attempts[1].body);
-    assertEquals(requests.filter((row: { path: string }) => row.path.endsWith("/events")).length, 0);
+    assertEquals(requests.filter((row: { path: string }) => row.path.endsWith("/conversation-comments")).length, 0);
     const closed = await detail(base, "T-1");
     assertEquals(closed.events.length, before.events.length + 1);
     assertEquals(closed.closure_history.length, before.closure_history.length + 1);
   });
 });
 
-Deno.test("repository-free creation and canonical tag create/attach/rename/delete do not close or delegate the case", async () => {
+Deno.test("repository-free creation and canonical tag create/attach/rename/delete do not close the case", async () => {
   await withFixture(async (browser, base) => {
     const page = await browser.newPage();
     await page.goto(`${base}/w/tickets/tickets`);
@@ -809,8 +621,6 @@ Deno.test("repository-free creation and canonical tag create/attach/rename/delet
       name: "Repository-free investigation",
       exact: true,
     }).waitFor();
-    await page.getByText("No current Subject assignment.", { exact: true })
-      .waitFor();
     await page.getByText("Manage Workspace tags", { exact: true }).click();
     await page.getByLabel("New tag name", { exact: true }).fill("Comparisons");
     const tagCreate = page.waitForResponse((response) =>
@@ -877,124 +687,13 @@ Deno.test("repository-free creation and canonical tag create/attach/rename/delet
     }).waitFor({ state: "hidden" });
     const ticket = await detail(base, "T-41");
     assertEquals(ticket.state, "open");
-    assertEquals(ticket.assignment_tracking, []);
     assertEquals(ticket.tags.map((tag: { id: string }) => tag.id), [
       "tag-investigation",
     ]);
     const requests = await (await fetch(`${base}/fixture-state`)).json();
     assert(
-      !requests.some((row: { path: string }) => /assignment|\/case$/.test(row.path)),
+      !requests.some((row: { path: string }) => /\/case$/.test(row.path)),
     );
-  });
-});
-
-Deno.test("ambiguous saved Assign retries exact JSON once, while stale and permission denials never claim success", async () => {
-  await withFixture(async (browser, base) => {
-    const page = await browser.newPage();
-    await page.goto(`${base}/w/tickets/tickets/T-1`);
-    await page.getByRole("button", { name: "Change responsible Subject", exact: true }).click();
-    await page.getByRole("button", {
-      name: "Request again (new assignment)",
-      exact: true,
-    }).waitFor();
-    await control(base, { failure: "unknown_saved" });
-    await page.getByRole("button", {
-      name: "Request again (new assignment)",
-      exact: true,
-    }).click();
-    await page.getByRole("alert").filter({ hasText: "Outcome unknown" })
-      .waitFor();
-    assertEquals(
-      await page.getByRole("status").filter({
-        hasText: "Assignment operation saved",
-      }).count(),
-      0,
-    );
-    const saved = (await detail(base, "T-1")).assignment_tracking[0].assignment_id;
-    const beforeRetry = await (await fetch(`${base}/fixture-state`)).json();
-    const first = beforeRetry.filter((item: { path: string }) =>
-      item.path.endsWith("/assignments/orchestrator")
-    );
-    assertEquals(first.length, 1);
-    await page.getByRole("button", {
-      name: "Retry exact operation",
-      exact: true,
-    }).click();
-    await page.getByRole("status").filter({
-      hasText: "Assignment operation saved",
-    }).waitFor();
-    const requests = await (await fetch(`${base}/fixture-state`)).json();
-    const assignmentRequests = requests.filter((item: { path: string }) =>
-      item.path.endsWith("/assignments/orchestrator")
-    );
-    assertEquals(assignmentRequests.length, 2);
-    assertEquals(assignmentRequests[0].body, assignmentRequests[1].body);
-    assertEquals(
-      (await detail(base, "T-1")).assignment_tracking[0].assignment_id,
-      saved,
-    );
-    for (const failure of ["stale", "denied", "unknown_unsaved"] as const) {
-      await control(base, {
-        reset: true,
-        failure: failure === "stale" ? "none" : failure,
-      });
-      await page.goto(`${base}/w/tickets/tickets/T-1`);
-      await page.getByRole("button", { name: "Change responsible Subject", exact: true }).click();
-      await page.getByRole("button", {
-        name: "Request again (new assignment)",
-        exact: true,
-      }).waitFor();
-      let expectedAssignment = "assignment-T-1";
-      if (failure === "stale") {
-        const replacement = await fetch(
-          `${base}/api/w/tickets/tickets/internal-T-1/assignments/orchestrator`,
-          {
-            method: "PUT",
-            body: JSON.stringify({
-              operation_id: "concurrent-replacement",
-              expected_assignment_id: "assignment-T-1",
-              principal: {
-                kind: "subject",
-                subject_id: "subject-fixture",
-              },
-            }),
-          },
-        );
-        assert(replacement.ok);
-        expectedAssignment = (await replacement.json()).assignment.assignment_id;
-      }
-      await page.getByRole("button", {
-        name: "Request again (new assignment)",
-        exact: true,
-      }).click();
-      await page.getByRole("alert").filter({
-        hasText: failure === "stale"
-          ? "Stale observation"
-          : failure === "denied"
-          ? "Permission denied"
-          : "Outcome unknown",
-      }).waitFor();
-      assertEquals(
-        (await detail(base, "T-1")).assignment_tracking[0].assignment_id,
-        expectedAssignment,
-      );
-      assertEquals(
-        await page.getByRole("status").filter({
-          hasText: "Assignment operation saved",
-        }).count(),
-        0,
-      );
-      const attempts = await (await fetch(`${base}/fixture-state`)).json();
-      assertEquals(
-        attempts.filter((
-          r: { path: string; body: { operation_id?: string } },
-        ) =>
-          r.path.endsWith("/assignments/orchestrator") &&
-          r.body.operation_id !== "concurrent-replacement"
-        ).length,
-        1,
-      );
-    }
   });
 });
 
@@ -1203,7 +902,7 @@ Deno.test("Ticket metadata stays in the rail with flat links, wrapping labels an
   });
 });
 
-Deno.test("case and handling matrix renders without overflow in both themes and empty/error/unknown states stay distinct", async () => {
+Deno.test("Ticket list and case matrix renders without overflow in both themes and empty/error states stay distinct", async () => {
   await withFixture(async (browser, base) => {
     const output = artifactPath("matrix");
     await Deno.mkdir(output, { recursive: true });
@@ -1221,10 +920,8 @@ Deno.test("case and handling matrix renders without overflow in both themes and 
           for (
             const [workspace, route, ready] of [
               ["tickets", "tickets?q=", ".ticket-list-row"],
-              ["tickets", "orchestrator", ".orchestrator-assignment"],
               ["tickets-long", "tickets?q=", ".ticket-list-row"],
-              ["tickets-empty", "orchestrator", ".orchestrator-assignments"],
-              ["tickets-unknown", "orchestrator", ".orchestrator-assignment"],
+              ["tickets-empty", "tickets", ".ticket-list-empty"],
               ["tickets-error", "tickets", "[role=alert]"],
               ["tickets", "tickets/T-1", ".ticket-detail-header"],
               ["tickets", "tickets/T-2", ".ticket-detail-header"],
@@ -1271,7 +968,7 @@ Deno.test("case and handling matrix renders without overflow in both themes and 
             if (workspace === "tickets-empty") {
               assert(
                 await page.getByText(
-                  "No current assignments match these filters.",
+                  "No tickets match this query.",
                   { exact: true },
                 ).isVisible(),
               );
@@ -1287,62 +984,16 @@ Deno.test("case and handling matrix renders without overflow in both themes and 
                 0,
               );
             }
-            if (workspace === "tickets-unknown") {
-              assertEquals(
-                await page.getByText("Handling: Unknown (not reported)", {
-                  exact: true,
-                }).count(),
-                4,
-              );
-            }
             if (["tickets/T-2", "tickets/T-3"].includes(route)) {
-              await page.locator("aside .ticket-worker-observation > summary").click();
-              await page.locator("aside .ticket-worker-observation strong").waitFor();
-            }
-            if (route === "tickets/T-2") {
-              assert(
-                await page.getByText("Self-reported handling: waiting", {
-                  exact: true,
-                }).isVisible(),
-              );
-              assertEquals(
-                await page.locator(".ticket-worker-observation strong")
-                  .textContent(),
-                "Stopped",
-              );
-              if (workspace === "tickets-readonly") {
-                assertEquals(
-                  await page.getByRole("button", {
-                    name: "Replace assignment",
-                    exact: true,
-                  }).count(),
-                  0,
-                );
-              }
-              if (workspace === "tickets-running") {
-                await page.locator("aside .ticket-subject-worker > summary").click();
-                const subjectLink = page.locator(".ticket-subject-worker").getByRole("link", {
-                  name: "Open responsible Subject and current Worker", exact: true,
-                });
-                assert(await subjectLink.isVisible());
-                assert((await subjectLink.getAttribute("href"))?.endsWith("/subjektiv/subject-fixture"));
-                assertEquals(await page.locator(".ticket-orchestrator-worker").count(), 0);
-              }
+              const workers = page.locator("aside .ticket-related-workers");
+              await workers.locator("summary").click();
+              const key = route === "tickets/T-2" ? "W-2" : "W-3";
+              const link = workers.getByRole("link", { name: key, exact: true });
+              assertEquals(await link.getAttribute("href"), `/w/${workspace}/workers/${key}`);
+              await workers.getByText(key === "W-2" ? /Added involvement/ : /Historical involvement/).waitFor();
             }
             if (route === "tickets/T-3") {
-              assert(
-                await page.getByText("Self-reported handling: inprogress", {
-                  exact: true,
-                }).isVisible(),
-              );
-              assertEquals(
-                await page.locator(".ticket-worker-observation strong")
-                  .textContent(),
-                "Running",
-              );
-              assert(
-                await page.getByText("main: open", { exact: true }).isVisible(),
-              );
+              assert(await page.getByText("main: implementation", { exact: true }).isVisible());
             }
             await page.screenshot({
               path: `${output}/${colorScheme}-${width}-${workspace}-${

@@ -37,6 +37,11 @@ pub(crate) const DECLARATION: BuiltinPermissionDeclaration = BuiltinPermissionDe
             sets: &["implementer", "companion"],
         },
         BuiltinPermissionOperation {
+            key: "ticket.identity.search",
+            description: "Read Workspace User and Subject display names and stable IDs for conversation.",
+            sets: &["companion", "work-coordination"],
+        },
+        BuiltinPermissionOperation {
             key: "ticket.tag.list",
             description: "Read Workspace classification tags.",
             sets: &["implementer", "companion", "work-coordination"],
@@ -137,16 +142,6 @@ pub(crate) const DECLARATION: BuiltinPermissionDeclaration = BuiltinPermissionDe
             sets: &["implementer", "companion", "work-coordination"],
         },
         BuiltinPermissionOperation {
-            key: "ticket.mark_ready",
-            description: "Record an intake readiness change; does not grant execution authority.",
-            sets: &["implementer", "companion"],
-        },
-        BuiltinPermissionOperation {
-            key: "ticket.queue",
-            description: "Retained legacy Ticket queue operation identity only; QueueReady/new queue requests are retired and create no assignment or execution authority.",
-            sets: &["implementer", "companion"],
-        },
-        BuiltinPermissionOperation {
             key: "ticket.related_worker.read",
             description: "Read retained Worker involvement records without querying Runtime state.",
             sets: &[
@@ -159,41 +154,6 @@ pub(crate) const DECLARATION: BuiltinPermissionDeclaration = BuiltinPermissionDe
         BuiltinPermissionOperation {
             key: "ticket.related_worker.add",
             description: "Append Worker involvement evidence; does not start, rebind, control or grant authority to a Worker.",
-            sets: &["implementer", "companion", "work-coordination"],
-        },
-        BuiltinPermissionOperation {
-            key: "ticket.assignment.assign",
-            description: "Legacy assignment exact replay only; new requests use comments. Existing source/current-body authorization remains required and no execution authority is granted.",
-            sets: &["implementer", "companion", "work-coordination"],
-        },
-        BuiltinPermissionOperation {
-            key: "ticket.assignment.clear",
-            description: "Release the observed current Subject assignment; does not stop Workers.",
-            sets: &["implementer", "companion", "work-coordination"],
-        },
-        BuiltinPermissionOperation {
-            key: "ticket.assignment.update",
-            description: "Report handling only for the authenticated authorized current delegation with event CAS.",
-            sets: &["implementer", "companion", "work-coordination"],
-        },
-        BuiltinPermissionOperation {
-            key: "ticket.assignment.answer",
-            description: "Legacy continuing-input exact replay only; new continuation uses comments. Existing source, recipient and replay authorization remains required.",
-            sets: &["implementer", "companion", "work-coordination"],
-        },
-        BuiltinPermissionOperation {
-            key: "ticket.assignment.query",
-            description: "Read selected Ticket assignment tracking.",
-            sets: &["implementer", "companion", "work-coordination"],
-        },
-        BuiltinPermissionOperation {
-            key: "ticket.assignment.history",
-            description: "Read retained assignment tracking events.",
-            sets: &["implementer", "companion", "work-coordination"],
-        },
-        BuiltinPermissionOperation {
-            key: "ticket.assignment.diagnostics",
-            description: "Read retained delivery and start evidence, not execution authority.",
             sets: &["implementer", "companion", "work-coordination"],
         },
         BuiltinPermissionOperation {

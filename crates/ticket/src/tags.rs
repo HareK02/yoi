@@ -19,7 +19,7 @@
 //! returning the saved response without another audit event. It is not fresh observation:
 //! reread before a new edit, and retain the original key/input after an uncertain outcome.
 //! A no-op set saves a receipt without a tags-changed event. Tag edits change neither
-//! editable requirements nor case judgments, handling, grants, routing, or MR evidence.
+//! editable requirements nor case judgments, grants, routing, or MR evidence.
 
 use super::*;
 
@@ -138,8 +138,8 @@ impl SqliteTicketBackend {
     }
 
     fn tag_input(&self, kind: &str, target: &str, request: &impl Serialize) -> Result<String> {
-        // Bind authenticated identity, not its mutable assignment/role context:
-        // a receipt is still the same request after the Worker is reassigned.
+        // Bind authenticated identity, not its mutable role context:
+        // a receipt is still the same request after a role change.
         // The complete original context is retained separately in the audit row.
         let identity: BTreeMap<_, _> = self
             .event_attributes
@@ -201,7 +201,6 @@ impl SqliteTicketBackend {
             conn,
             ticket_id,
             &TicketEvent {
-                sent_input: None,
                 event_ref: String::new(),
                 is_initial: false,
                 edited_at: None,
@@ -318,7 +317,6 @@ impl SqliteTicketBackend {
             let input = self.tag_input("set_ticket_tags", "", &(&id,&request))?;
             if let Some(result) = self.replay_tag_operation(conn,&request.operation_key,&input)? { return Ok(result); }
             let ticket_id = self.resolve_ticket_id(conn,id)?;
-            self.require_active_source_assignment(conn,&ticket_id)?;
             let before = self.load_ticket_tags(conn,&ticket_id)?;
             let expected = sorted_ids(&request.expected_tag_ids)?;
             let desired = sorted_ids(&request.tag_ids)?;

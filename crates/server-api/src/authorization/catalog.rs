@@ -83,7 +83,7 @@ pub struct PermissionOperationDescriptor {
 }
 
 /// Available means the operation/resource contract is implemented, not that the
-/// current Profile, provider, target, assignment or Job permits its execution.
+/// current Profile, provider, target or Job permits its execution.
 /// Body execution and delegation ceilings use the same descriptors, independently.
 pub fn subject_permission_operations() -> Vec<PermissionOperationDescriptor> {
     use PermissionResourceKind as K;
@@ -318,16 +318,6 @@ pub fn subject_permission_operations() -> Vec<PermissionOperationDescriptor> {
                 "Remove an exact relation or observed parent link on the authorized endpoints.",
             ),
             (
-                "ticket.mark_ready",
-                "Update intake readiness",
-                "Record an intake readiness change; does not grant execution authority.",
-            ),
-            (
-                "ticket.queue",
-                "Request Ticket queueing",
-                "Use the existing authorized Ticket queue route; does not bypass actor restrictions.",
-            ),
-            (
                 "ticket.related_worker.read",
                 "Read Ticket Worker participation",
                 "Read retained Worker involvement records without querying Runtime state.",
@@ -336,41 +326,6 @@ pub fn subject_permission_operations() -> Vec<PermissionOperationDescriptor> {
                 "ticket.related_worker.add",
                 "Record Ticket Worker participation",
                 "Append Worker involvement evidence; does not start, rebind, control or grant authority to a Worker.",
-            ),
-            (
-                "ticket.assignment.assign",
-                "Delegate Ticket",
-                "Assign to an authorized Subject; current body, Ticket targets and execution grants are checked separately. Assignment does not start a Worker.",
-            ),
-            (
-                "ticket.assignment.clear",
-                "Release Ticket delegation",
-                "Release the observed current Subject assignment; does not stop Workers.",
-            ),
-            (
-                "ticket.assignment.update",
-                "Report assignment handling",
-                "Report handling only for the authenticated authorized current delegation with event CAS.",
-            ),
-            (
-                "ticket.assignment.answer",
-                "Answer assignment",
-                "Append fenced continuing input to the current assignment; not a new assignment.",
-            ),
-            (
-                "ticket.assignment.query",
-                "Read current assignment",
-                "Read selected Ticket assignment tracking.",
-            ),
-            (
-                "ticket.assignment.history",
-                "Read assignment history",
-                "Read retained assignment tracking events.",
-            ),
-            (
-                "ticket.assignment.diagnostics",
-                "Read assignment diagnostics",
-                "Read retained delivery and start evidence, not execution authority.",
             ),
             (
                 "ticket.implementation_result.write",
@@ -410,7 +365,7 @@ pub fn subject_permission_operations() -> Vec<PermissionOperationDescriptor> {
             (
                 "merge_request.assign",
                 "Assign MR Worker",
-                "Set the current MR Worker without changing phase, approval or Ticket assignment.",
+                "Set the current MR Worker without changing phase or approval.",
             ),
             (
                 "merge_request.comment",

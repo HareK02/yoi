@@ -12,7 +12,7 @@ const detailPath = "/api/w/team/tickets/T-1";
 const casePath = "/workspaces/team/tickets/T-1/case";
 function pageData(ticket: TicketDetail) {
   return { workspaceId: "team", ticketId: "T-1", ticket: { data: ticket, error: null },
-    repositories: { data: { items: [] }, error: null }, orchestrator: { data: null, error: null },
+    repositories: { data: { items: [] }, error: null },
   } as unknown as ComponentProps<typeof PageContent>["data"];
 }
 function initial(): TicketDetail { return fixtureDetail("T-1"); }
@@ -36,7 +36,6 @@ function savedSummary(ticket: TicketDetail) {
 function installFetch(handle: (path: string, init?: RequestInit) => Response | Promise<Response>) {
   const fetcher = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
     const path = String(input);
-    if (path.endsWith("/assignment-tracking/assignments?limit=20")) return Response.json({ items: [], next_assignment_id: null });
     if (path.endsWith("/conversation-members")) return Response.json({ candidates: [], next_cursor: null });
     if (path.endsWith("/tags")) return Response.json([]);
     return await handle(path, init);
@@ -79,13 +78,14 @@ test("canonical initial post and discussion share markup and editing while all m
   expect(timeline.querySelector(".ticket-activity")?.hasAttribute("open")).toBe(false);
   expect(timeline.nextElementSibling).toBe(view.form);
   expect(view.form.firstElementChild?.matches(".bevel-line")).toBe(true);
-  for (const selector of [".ticket-metadata", ".ticket-handling", ".ticket-tags", ".ticket-relations", ".ticket-related-workers", ".ticket-resources"]) {
+  for (const selector of [".ticket-metadata", ".ticket-tags", ".ticket-relations", ".ticket-related-workers", ".ticket-resources"]) {
     expect(main.querySelector(selector)).toBeNull();
     expect(rail.querySelector(selector)).not.toBeNull();
   }
   expect(view.container.querySelector(".ticket-delivery")).toBeNull();
   expect(view.queryByText("Delivery and execution")).toBeNull();
-  expect(rail.querySelector(".ticket-orchestrator-worker")).toBeNull();
+  expect(rail.querySelector(".ticket-handling")).toBeNull();
+  expect(view.container.textContent).not.toContain("Legacy handling and assignment history");
   for (const selector of [".ticket-related-workers", ".ticket-resources"]) {
     expect(rail.querySelector(selector)?.hasAttribute("open")).toBe(false);
   }

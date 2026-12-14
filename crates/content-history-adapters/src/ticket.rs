@@ -10,7 +10,7 @@
 //! identity and cannot retarget content to a different Ticket. Original authors participate in the
 //! snapshot; authenticated history editors and edit times belong to a separate History record.
 //!
-//! These local types exclude state, assignment, relations, evidence and the existing content_digest.
+//! These local types exclude state, relations, evidence and the existing content_digest.
 //! Restoration returns only a document candidate; it cannot rewind business events or replace the
 //! existing API's CAS. A caller restoring an old root must append a new history with current parent
 //! and authenticated editor facts, and adopt content under its own business authorization/CAS.

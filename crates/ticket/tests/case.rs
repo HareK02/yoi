@@ -1,5 +1,5 @@
 //! Public Ticket case authority contracts over isolated SQLite stores.
-use rusqlite::{Connection, params};
+use rusqlite::Connection;
 use std::collections::BTreeMap;
 use std::sync::{Arc, Barrier};
 use tempfile::TempDir;
@@ -27,8 +27,7 @@ fn close(reason: TicketClosureReason) -> TicketCaseAction {
     TicketCaseAction::Close { reason }
 }
 fn create(backend: &SqliteTicketBackend) -> Ticket {
-    let mut input = NewTicket::new("Independent case");
-    input.assignee = Some("historical-assignee".into());
+    let input = NewTicket::new("Independent case");
     backend.create_with_snapshot(input).unwrap().1
 }
 
@@ -86,7 +85,6 @@ fn close_reopen_and_correction_preserve_reason_actor_references_and_identity() {
     assert!(reopened.resolution.is_none());
     assert_eq!(reopened.closure_operation_key.as_deref(), Some("correct"));
     assert_eq!(reopened.case_history.len(), 3);
-    assert_eq!(reopened.meta.assignee, initial.meta.assignee);
     assert_eq!(reopened.meta.resource_key, initial.meta.resource_key);
     assert_eq!(
         &reopened.events[..initial.events.len()],
@@ -617,104 +615,6 @@ fn external_case_json_rejects_six_state_authority_and_round_trips_typed_action()
             serde_json::json!({"action": "reopen", "reason": "completed"})
         )
         .is_err()
-    );
-}
-
-fn assignment_source() -> BTreeMap<String, String> {
-    BTreeMap::from([
-        ("source_runtime_id".into(), "runtime-a".into()),
-        ("source_worker_id".into(), "worker-a".into()),
-        ("source_actor_role".into(), "ticket_worker".into()),
-        ("source_assignment_id".into(), "assignment-a".into()),
-    ])
-}
-fn assignment_fixture(temp: &TempDir, id: &str) -> Connection {
-    let conn = Connection::open(temp.path().join("tickets.db")).unwrap();
-    conn.execute_batch("CREATE TABLE test_worker_assignments (workspace_id TEXT, ticket_id TEXT, runtime_id TEXT, worker_id TEXT, assignment_id TEXT, status TEXT);
-        CREATE VIEW ticket_active_worker_assignments AS SELECT workspace_id, ticket_id, runtime_id, worker_id, assignment_id FROM test_worker_assignments WHERE status = 'active';").unwrap();
-    conn.execute("INSERT INTO test_worker_assignments VALUES ('workspace', ?1, 'runtime-a', 'worker-a', 'assignment-a', 'active')", params![id]).unwrap();
-    conn
-}
-
-#[test]
-fn assigned_worker_requires_exact_live_identity_but_recorded_replay_survives_release() {
-    let temp = TempDir::new().unwrap();
-    let store = backend(&temp);
-    let initial = create(&store);
-    let conn = assignment_fixture(&temp, &initial.meta.id);
-    let operation = request(&initial, "close", close(TicketClosureReason::Completed));
-    for key in [
-        "source_runtime_id",
-        "source_worker_id",
-        "source_assignment_id",
-        "source_actor_role",
-    ] {
-        let mut wrong = assignment_source();
-        wrong.insert(key.into(), "mismatch".into());
-        assert!(
-            store
-                .clone()
-                .with_event_attributes(wrong)
-                .update_case(&initial.meta.id, operation.clone())
-                .is_err()
-        );
-    }
-    for key in [
-        "source_runtime_id",
-        "source_worker_id",
-        "source_assignment_id",
-    ] {
-        let mut missing = assignment_source();
-        missing.remove(key);
-        assert!(
-            store
-                .clone()
-                .with_event_attributes(missing)
-                .update_case(&initial.meta.id, operation.clone())
-                .is_err()
-        );
-    }
-    assert_eq!(store.show(initial.meta.id.clone().into()).unwrap(), initial);
-    let source = store.clone().with_event_attributes(assignment_source());
-    let closed = source
-        .update_case(&initial.meta.id, operation.clone())
-        .unwrap();
-    // The Ticket domain does not itself release or stop workers. Parent Workspace triggers own this.
-    assert_eq!(
-        conn.query_row("SELECT status FROM test_worker_assignments", [], |r| r
-            .get::<_, String>(
-            0
-        ))
-        .unwrap(),
-        "active"
-    );
-    conn.execute("UPDATE test_worker_assignments SET status = 'released'", [])
-        .unwrap();
-    let reopened = store
-        .update_case(
-            &initial.meta.id,
-            request(&closed, "reopen", TicketCaseAction::Reopen),
-        )
-        .unwrap();
-    assert_eq!(
-        source.update_case(&initial.meta.id, operation).unwrap(),
-        reopened
-    );
-    assert!(
-        source
-            .update_case(
-                &initial.meta.id,
-                request(&reopened, "new-close", close(TicketClosureReason::Unknown))
-            )
-            .is_err()
-    );
-    assert_eq!(
-        conn.query_row("SELECT status FROM test_worker_assignments", [], |r| r
-            .get::<_, String>(
-            0
-        ))
-        .unwrap(),
-        "released"
     );
 }
 

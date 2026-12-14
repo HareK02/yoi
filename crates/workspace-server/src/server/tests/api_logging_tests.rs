@@ -165,7 +165,6 @@ async fn cleanup_retention_failures_preserve_cause_on_execution_and_recovery() {
             WorkerLifecycleRequest {
                 stop_intent: None,
                 reason: Some("retention diagnostic fixture".into()),
-                ticket_assignment: None,
             },
         )
         .unwrap();
@@ -403,167 +402,6 @@ fn generated_control_error_preserves_command_observation_in_problem() {
 }
 
 #[tokio::test]
-async fn generated_cancellation_errors_preserve_response_and_log_details() {
-    let dir = tempfile::tempdir().unwrap();
-    let (api, execution) = test_api_with_recording_backend(dir.path()).await;
-    let worker = api
-        .runtime
-        .spawn_worker(
-            EMBEDDED_WORKER_RUNTIME_ID,
-            test_create_binding(),
-            WorkerSpawnRequest {
-                requested_worker_name: Some("logging-coder".to_string()),
-                intent: WorkerSpawnIntent::WorkspaceCoding,
-                singleton_key: None,
-                acceptance: WorkerSpawnAcceptanceRequirement::RunAccepted {
-                    expected_segments: 0,
-                },
-                profile: ProfileSelector::Builtin("builtin:coder".to_string()),
-                initial_submit: Vec::new(),
-                workdir_attachment_requests: Vec::new(),
-                resolved_workdir_attachment_requests: Vec::new(),
-                resolved_workdir_attachments: Vec::new(),
-                resolved_config_bundle: None,
-                resolved_worker_observation_enabled: false,
-                resolved_worker_observation_grants: Vec::new(),
-                resolved_workspace_api: Some(test_worker_workspace_api(EMBEDDED_WORKER_RUNTIME_ID)),
-                resolved_subjektiv_memory_settings: None,
-                feature_connections: Default::default(),
-                resolved_feature_initialization: Default::default(),
-                resolved_control_operation: None,
-                resolved_execution_grant: None,
-                authorization: None,
-                resolved_core_execution_grant: None,
-            },
-        )
-        .unwrap()
-        .worker
-        .unwrap()
-        .worker;
-    let worker = RuntimeWorkerRef::new(EMBEDDED_WORKER_RUNTIME_ID, worker.worker_id);
-    api.store
-        .upsert_worker_registry(&WorkerRegistryRecord {
-            workspace_id: TEST_WORKSPACE_ID.to_string(),
-            worker: worker.clone(),
-            display_name: "Logging Coder".to_string(),
-            profile: Some("builtin:coder".to_string()),
-            retention_state: "normal".to_string(),
-            transcript_ref: None,
-            session_ref: None,
-            summary_ref: None,
-            diagnostics_ref: None,
-            created_at: TEST_CREATED_AT.to_string(),
-            updated_at: TEST_CREATED_AT.to_string(),
-        })
-        .unwrap();
-    let backend = browser_ticket_backend(&api).unwrap();
-    let input = ticket::NewTicket::new("Cancellation logging");
-    let ticket = backend.create(input).unwrap();
-    api.store
-        .set_current_ticket_worker_assignment(
-            &TicketWorkerAssignmentRecord {
-                workspace_id: TEST_WORKSPACE_ID.to_string(),
-                ticket_id: ticket.id.clone(),
-                assignment_id: "logging-assignment".to_string(),
-                worker,
-                assigned_by: "test-user".to_string(),
-                assigned_at: TEST_CREATED_AT.to_string(),
-            },
-            None,
-            "logging-assignment-event",
-            "logging-assignment-operation",
-            false,
-        )
-        .unwrap();
-    *execution.cancel_failure.lock().unwrap() = Some("fixture cancellation rejected".to_string());
-    // The real generated route, service conversion, and logging middleware; no live Runtime needed.
-    let app = build_inner_router(api.clone());
-    let path = format!(
-        "/api/w/{TEST_WORKSPACE_ID}/tickets/{}/implementation-cancellations",
-        ticket.id
-    );
-    let request = |reason: &str| {
-        Request::builder()
-            .method(Method::POST)
-            .uri(format!("{path}?access_token=query-secret"))
-            .header(CONTENT_TYPE, "application/json")
-            .header(axum::http::header::AUTHORIZATION, "Bearer bearer-secret")
-            .body(Body::from(
-                serde_json::to_vec(&json!({
-                    "operation_id": "logging-cancel",
-                    "assignment_id": "logging-assignment",
-                    "reason": reason,
-                }))
-                .unwrap(),
-            ))
-            .unwrap()
-    };
-
-    let (status, body, events) = request_with_logs(app.clone(), request("body-secret")).await;
-    assert_eq!(status, StatusCode::CONFLICT, "{body}");
-    assert_eq!(body["yoi_failure"]["domain"], "runtime_control");
-    assert_eq!(body["yoi_failure"]["reason"], "execution_rejected");
-    assert_eq!(body["yoi_failure"]["details"], "execution_rejected");
-    assert_eq!(events.len(), 1, "{events:?}");
-    assert_eq!(events[0]["method"], "POST");
-    assert_eq!(events[0]["path"], path);
-    assert_eq!(events[0]["status"], 409);
-    assert_eq!(events[0]["kind"], "embedded_worker_execution_rejected");
-    let diagnostics = events[0]["diagnostics"].as_str().unwrap();
-    assert!(
-        diagnostics.contains("fixture cancellation rejected"),
-        "{diagnostics}"
-    );
-    assert_eq!(
-        api.authority.ticket(&ticket.id).unwrap().state.as_str(),
-        "open"
-    );
-
-    // Errors without diagnostics still carry a useful kind and message.
-    let (status, body, events) = request_with_logs(app.clone(), request(&"r".repeat(513))).await;
-    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
-    assert_eq!(body["diagnostics"], json!([]));
-    assert_eq!(events.len(), 1, "{events:?}");
-    assert_eq!(events[0]["kind"], "bad_request");
-    assert_eq!(events[0]["message"], body["message"]);
-    assert!(!events[0]["message"].as_str().unwrap().is_empty());
-
-    *execution.cancel_failure.lock().unwrap() = None;
-    let (status, body, events) = request_with_logs(app, request("body-secret")).await;
-    assert_eq!(status, StatusCode::OK, "{body}");
-    assert_eq!(body["state"], "open");
-    assert!(
-        api.store
-            .get_active_ticket_worker_assignment(TEST_WORKSPACE_ID, &ticket.id)
-            .unwrap()
-            .is_none()
-    );
-    assert!(
-        api.store
-            .get_current_ticket_worker_assignment(TEST_WORKSPACE_ID, &ticket.id)
-            .unwrap()
-            .is_none()
-    );
-    let assignment_history = api
-        .store
-        .list_ticket_worker_assignment_events(TEST_WORKSPACE_ID, &ticket.id, 10)
-        .unwrap();
-    assert!(
-        assignment_history
-            .iter()
-            .any(|event| event.action == "unassigned"
-                && event.previous_assignment_id.as_deref() == Some("logging-assignment"))
-    );
-    let after = backend.show(ticket.id.into()).unwrap();
-    assert!(after.case_history.is_empty());
-    assert!(after.current_closure.is_none());
-    assert!(
-        events.is_empty(),
-        "successful cancellation logged as failure: {events:?}"
-    );
-}
-
-#[tokio::test]
 async fn legacy_api_errors_keep_their_log_metadata() {
     let app = Router::new()
         .route(
@@ -597,7 +435,7 @@ async fn legacy_api_errors_keep_their_log_metadata() {
 async fn generated_workdir_provider_errors_preserve_response_and_log_details() {
     use workdir::http::WorkdirTransportErrorCode as Code;
 
-    let mut fixture = manual_worker_assignment_fixture().await;
+    let mut fixture = attached_worker_fixture().await;
     let identity =
         worker_runtime::auth::RuntimeIdentityMaterial::generate(&fixture.worker.runtime_id)
             .unwrap();
@@ -890,7 +728,7 @@ async fn generated_workdir_provider_errors_preserve_response_and_log_details() {
 
 #[tokio::test]
 async fn generated_workdir_api_errors_preserve_response_and_log_details() {
-    let mut fixture = manual_worker_assignment_fixture().await;
+    let mut fixture = attached_worker_fixture().await;
     let identity =
         worker_runtime::auth::RuntimeIdentityMaterial::generate(&fixture.worker.runtime_id)
             .unwrap();
@@ -938,7 +776,7 @@ async fn generated_workdir_api_errors_preserve_response_and_log_details() {
 
 fn assert_workdir_log_identity(
     event: &Value,
-    fixture: &ManualCoderAssignmentFixture,
+    fixture: &AttachedWorkerFixture,
     alias: &str,
     workdir_id: Option<&str>,
 ) {
@@ -956,7 +794,7 @@ fn assert_workdir_log_identity(
 #[tokio::test]
 async fn self_workdir_provider_refusals_log_operation_identity_without_request_text() {
     use workdir::{WorkdirDenialReason as Reason, WorkdirSessionCapabilities as Caps};
-    let mut fixture = manual_worker_assignment_fixture().await;
+    let mut fixture = attached_worker_fixture().await;
     let root = tempfile::tempdir().unwrap();
     let provider_root = root.path().to_path_buf();
     // Scoped forwarding asks the provider to authorize the attachment-relative
@@ -1105,7 +943,7 @@ async fn self_workdir_provider_refusals_log_operation_identity_without_request_t
 
 #[tokio::test]
 async fn self_workdir_attachment_rejection_hashes_oversized_alias_and_omits_unknown_workdir() {
-    let mut fixture = manual_worker_assignment_fixture().await;
+    let mut fixture = attached_worker_fixture().await;
     let identity =
         worker_runtime::auth::RuntimeIdentityMaterial::generate(&fixture.worker.runtime_id)
             .unwrap();
@@ -1148,7 +986,7 @@ async fn self_workdir_session_open_refusals_keep_reason_before_registry_conversi
         (Reason::ReadOnlySession, false),
         (Reason::OsPermissionDenied, true),
     ] {
-        let mut fixture = manual_worker_assignment_fixture().await;
+        let mut fixture = attached_worker_fixture().await;
         fixture.runtime.workdir_session_factory = Some(Arc::new(move |_| {
             Err(if os_error {
                 workdir::WorkdirError::Io {
@@ -1204,7 +1042,7 @@ async fn self_workdir_session_open_refusals_keep_reason_before_registry_conversi
 
 #[tokio::test]
 async fn self_workdir_post_start_registration_failure_does_not_claim_pre_dispatch_refusal() {
-    let mut fixture = manual_worker_assignment_fixture().await;
+    let mut fixture = attached_worker_fixture().await;
     let identity =
         worker_runtime::auth::RuntimeIdentityMaterial::generate(&fixture.worker.runtime_id)
             .unwrap();
@@ -1317,7 +1155,7 @@ async fn self_workdir_post_start_registration_failure_does_not_claim_pre_dispatc
 
 #[tokio::test]
 async fn saturated_host_before_command_start_returns_availability_without_a_provider_operation() {
-    let mut fixture = manual_worker_assignment_fixture().await;
+    let mut fixture = attached_worker_fixture().await;
     let identity =
         worker_runtime::auth::RuntimeIdentityMaterial::generate(&fixture.worker.runtime_id)
             .unwrap();
@@ -1492,7 +1330,7 @@ async fn session_open_failure_causes_survive_registry_api_conversion_without_raw
         Reason::WorkingDirectoryRecordInvalid,
         Reason::OperationResultMismatch,
     ] {
-        let mut fixture = manual_worker_assignment_fixture().await;
+        let mut fixture = attached_worker_fixture().await;
         fixture.runtime.workdir_session_factory = Some(Arc::new(move |_| {
             Err(workdir::WorkdirError::Unavailable(
                 "/host/private body-secret proof-secret key-secret credential-secret".into(),

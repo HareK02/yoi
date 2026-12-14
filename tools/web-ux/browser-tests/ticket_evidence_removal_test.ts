@@ -148,10 +148,11 @@ Deno.test("Evidence removal retains conversation, reply/mention, history, report
       await absent(page);
       await capture("empty");
       await navigate(`${base}/w/tickets/tickets/T-4`);
-      await page.locator(".ticket-handling").waitFor();
+      const closure = page.getByRole("heading", { name: "Current closure", exact: true });
+      await closure.waitFor();
       await absent(page);
-      await page.locator(".ticket-handling").scrollIntoViewIfNeeded();
-      await capture("handling");
+      await closure.scrollIntoViewIfNeeded();
+      await capture("closed-case");
       await page.route(
         "**/conversation-members",
         (route) => route.fulfill({ status: 403, body: "PRIVATE_DETAIL" }),

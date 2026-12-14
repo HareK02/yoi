@@ -381,23 +381,6 @@ impl SqliteWorkspaceStore {
                 params![operation.workspace_id, operation.working_directory_id],
                 |row| row.get(0),
             )?;
-            let unfinished_work: bool = conn.query_row(
-                r#"SELECT EXISTS(
-                    SELECT 1 FROM worker_workdir_links AS link
-                    JOIN ticket_active_worker_assignments AS current
-                      ON current.workspace_id=link.workspace_id
-                    JOIN ticket_worker_assignments AS assignment
-                      ON assignment.workspace_id=current.workspace_id
-                     AND assignment.ticket_id=current.ticket_id
-                     AND assignment.role=current.role
-                     AND assignment.assignment_id=current.assignment_id
-                     AND assignment.runtime_id=link.runtime_id
-                     AND assignment.worker_id=link.worker_id
-                    WHERE link.workspace_id=?1 AND link.workdir_id=?2 AND link.unlinked_at IS NULL
-                )"#,
-                params![operation.workspace_id, operation.working_directory_id],
-                |row| row.get(0),
-            )?;
             let retention_hold: bool = conn.query_row(
                 r#"SELECT EXISTS(
                     SELECT 1 FROM worker_workdir_links AS link
@@ -427,12 +410,6 @@ impl SqliteWorkspaceStore {
                 guards.push(WorkdirRemovalGuard {
                     category: "pending_attachment",
                     detail: "Workdir has a pending Worker attachment reservation",
-                });
-            }
-            if unfinished_work {
-                guards.push(WorkdirRemovalGuard {
-                    category: "unfinished_work",
-                    detail: "Workdir is bound to a Worker with unfinished Ticket work",
                 });
             }
             if retention_hold {
@@ -1399,51 +1376,49 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn terminal_assignments_release_unfinished_work_guard_but_not_attachment_or_hold() {
+    async fn workdir_removal_respects_attachment_and_hold_and_preserves_ticket_involvement() {
         let (store, workdir) = seeded_store().await;
-        store
-                .with_conn(|conn| {
-                    conn.execute(
-                        "INSERT INTO worker_registry (
-                            workspace_id, runtime_id, worker_id, display_name, retention_state,
-                            created_at, updated_at
-                         ) VALUES ('workspace-a', 'runtime-a', 'worker-a', 'Worker A', 'pinned', '1', '1')",
-                        [],
-                    )?;
-                    conn.execute(
-                        "INSERT INTO worker_workdir_links (
-                            workspace_id, runtime_id, worker_id, workdir_id, alias, capabilities, linked_at
-                         ) VALUES ('workspace-a', 'runtime-a', 'worker-a', 'workdir-a', 'main', 'read_write', '1')",
-                        [],
-                    )?;
-                    conn.execute(
-                        "INSERT INTO typed_tickets (
-                            workspace_id, ticket_id, slug, title, status, kind, priority,
-                            workflow_state, workflow_state_explicit
-                         ) VALUES ('workspace-a', 'ticket-a', 'ticket-a', 'Ticket A', 'open',
-                                   'task', 'normal', 'open', 1)",
-                        [],
-                    )?;
-                    conn.execute(
-                        "INSERT INTO typed_ticket_events(workspace_id,ticket_id,event_index,event_ref,kind,body) VALUES('workspace-a','ticket-a',-1,'ticket-a:-1','comment','')",
-                        [],
-                    )?;
-                    conn.execute(
-                        "INSERT INTO ticket_worker_assignments (
-                            workspace_id, ticket_id, assignment_id, runtime_id, worker_id,
-                            assigned_by, assigned_at
-                         ) VALUES ('workspace-a', 'ticket-a', 'assignment-a', 'runtime-a', 'worker-a', 'test', '1')",
-                        [],
-                    )?;
-                    conn.execute(
-                        "INSERT INTO ticket_current_worker_assignments (
-                            workspace_id, ticket_id, assignment_id, runtime_id, worker_id, updated_at
-                         ) VALUES ('workspace-a', 'ticket-a', 'assignment-a', 'runtime-a', 'worker-a', '1')",
-                        [],
-                    )?;
-                    Ok(())
-                })
-                .unwrap();
+        let related = store
+            .with_immediate_transaction(|conn| {
+                conn.execute(
+                    "INSERT INTO worker_registry (
+                        workspace_id, runtime_id, worker_id, display_name, retention_state,
+                        created_at, updated_at
+                     ) VALUES ('workspace-a', 'runtime-a', 'worker-a', 'Worker A', 'pinned', '1', '1')",
+                    [],
+                )?;
+                conn.execute(
+                    "INSERT INTO worker_workdir_links (
+                        workspace_id, runtime_id, worker_id, workdir_id, alias, capabilities, linked_at
+                     ) VALUES ('workspace-a', 'runtime-a', 'worker-a', 'workdir-a', 'main', 'read_write', '1')",
+                    [],
+                )?;
+                conn.execute(
+                    "INSERT INTO typed_tickets (
+                        workspace_id, ticket_id, slug, title, status, kind, priority,
+                        workflow_state, workflow_state_explicit
+                     ) VALUES ('workspace-a', 'ticket-a', 'ticket-a', 'Ticket A', 'open',
+                               'task', 'normal', 'open', 1)",
+                    [],
+                )?;
+                conn.execute(
+                    "INSERT INTO typed_ticket_events(workspace_id,ticket_id,event_index,event_ref,kind,body) VALUES('workspace-a','ticket-a',-1,'ticket-a:-1','comment','')",
+                    [],
+                )?;
+                Ok(ticket::sqlite_ticket_add_related_worker_in_transaction(
+                    conn,
+                    "workspace-a",
+                    "ticket-a",
+                    &ticket::TicketRelatedWorkerAddRequest {
+                        runtime_id: "runtime-a".into(),
+                        worker_id: "worker-a".into(),
+                        operation_key: "related-worker".into(),
+                    },
+                    &serde_json::json!({"fixture": "workdir-removal"}),
+                    "test",
+                )?)
+            })
+            .unwrap();
         let intent = workdir_removal_intent(
             &workdir,
             "workspace-api",
@@ -1460,36 +1435,7 @@ mod tests {
         };
         assert_eq!(
             categories(store.workdir_removal_guards(&operation).unwrap()),
-            vec!["active_attachment", "unfinished_work", "retention_hold"]
-        );
-        store
-            .with_conn(|conn| {
-                conn.execute(
-                    "UPDATE typed_tickets SET status='closed', workflow_state='closed'
-                         WHERE workspace_id='workspace-a' AND ticket_id='ticket-a'",
-                    [],
-                )?;
-                Ok(())
-            })
-            .unwrap();
-        assert_eq!(
-            categories(store.workdir_removal_guards(&operation).unwrap()),
             vec!["active_attachment", "retention_hold"]
-        );
-        store
-            .with_conn(|conn| {
-                conn.execute(
-                    "UPDATE typed_tickets SET status='open', workflow_state='open'
-                         WHERE workspace_id='workspace-a' AND ticket_id='ticket-a'",
-                    [],
-                )?;
-                Ok(())
-            })
-            .unwrap();
-        assert_eq!(
-            categories(store.workdir_removal_guards(&operation).unwrap()),
-            vec!["active_attachment", "retention_hold"],
-            "reopening must not restore unfinished work on the retained assignment"
         );
         assert!(matches!(
             store.commit_workdir_removal_removed(&operation),
@@ -1541,33 +1487,17 @@ mod tests {
                 .unwrap()
                 .is_none()
         );
-        let retained: i64 = store
+        let retained = store
             .with_conn(|conn| {
-                conn.query_row(
-                    "SELECT COUNT(*) FROM ticket_current_worker_assignments
-                         WHERE workspace_id='workspace-a' AND assignment_id='assignment-a'",
-                    [],
-                    |row| row.get(0),
-                )
-                .map_err(Error::from)
+                Ok(ticket::sqlite_ticket_related_workers(
+                    conn,
+                    "workspace-a",
+                    "ticket-a",
+                    Default::default(),
+                )?)
             })
             .unwrap();
-        assert_eq!(retained, 1);
-        let released: i64 = store
-            .with_conn(|conn| {
-                conn.query_row(
-                    "SELECT COUNT(*) FROM ticket_assignment_work_releases
-                    WHERE workspace_id='workspace-a' AND assignment_id='assignment-a'",
-                    [],
-                    |row| row.get(0),
-                )
-                .map_err(Error::from)
-            })
-            .unwrap();
-        assert_eq!(
-            released, 1,
-            "reopening and cleanup must preserve the work release"
-        );
+        assert_eq!(retained.items, vec![related]);
     }
 
     #[tokio::test]

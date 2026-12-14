@@ -1,17 +1,17 @@
-// Production Subject creation/connection, Ticket assignment persistence, notification
+// Production Subject creation/connection, ordinary Ticket mention, notification
 // delivery authorization, Runtime admission and subsequent reads. Only the Runtime
 // Controller/model is substituted by the recording backend; acceptance is not work.
 use super::*;
 
 #[tokio::test]
-async fn shared_subject_set_accepts_new_ticket_assignment_without_id_enrollment() {
+async fn shared_subject_set_allows_ticket_reads_and_mentions_without_id_enrollment() {
     use server_api::authorization::{
         OperationAuthorizationRequest, PermissionResource, SubjectPolicySource,
     };
     use session_store::WorkerMetadataStore;
     let dir = tempfile::tempdir().unwrap();
     init_clean_git_workspace(dir.path());
-    let (mut api, execution) = assignment_test_api_with_recording_backend(dir.path()).await;
+    let (mut api, execution) = subject_test_api_with_recording_backend(dir.path()).await;
     configure_runtime_request_auth(
         &mut api,
         &EMBEDDED_RUNTIME_REQUEST_IDENTITY,
@@ -27,7 +27,7 @@ async fn shared_subject_set_accepts_new_ticket_assignment_without_id_enrollment(
         Json(server_api::SubjektivSubjectCreateRequest {
             operation_id: "create-shared-set-recipient".into(),
             role: "shared-set-recipient".into(),
-            behavior_md: "Handle the assigned Ticket; admission is not completion.".into(),
+            behavior_md: "Read the Ticket when mentioned.".into(),
         }),
     )
     .await
@@ -39,15 +39,18 @@ async fn shared_subject_set_accepts_new_ticket_assignment_without_id_enrollment(
         .unwrap()
     {
         SubjectPolicySource::Feature(policy) => policy,
-        _ => panic!("new Subjects must save the shared assignment, not a fixed scoped copy"),
+        _ => panic!("new Subjects must save the shared policy, not a fixed scoped copy"),
     };
     assert_eq!(
         policy.execution,
         server_api::authorization::subject_default_permission_assignment()
     );
-    assert_eq!(policy.delegation, server_api::authorization::subject_default_delegation_assignment());
+    assert_eq!(
+        policy.delegation,
+        server_api::authorization::subject_default_delegation_assignment()
+    );
     assert!(policy.legacy_constraints.is_none());
-    let body = create_test_assignment_body(&api, EMBEDDED_WORKER_RUNTIME_ID, &subject.id).await;
+    let body = create_test_subject_body(&api, EMBEDDED_WORKER_RUNTIME_ID, &subject.id).await;
 
     // The recording Runtime substitutes Controller startup; attach real canonical
     // pending Session metadata and writer identity without altering policy.
@@ -106,92 +109,76 @@ async fn shared_subject_set_accepts_new_ticket_assignment_without_id_enrollment(
             "Created after Subject permission enrollment",
         ))
         .unwrap();
-    api.store
-        .set_current_ticket_role_assignment(
-            &TicketRoleAssignmentRecord {
-                workspace_id: TEST_WORKSPACE_ID.into(),
-                ticket_id: ticket.id.clone(),
-                assignment_id: "shared-set-assignment".into(),
-                role: TicketAssignmentRole::Orchestrator,
-                principal: TicketAssignmentPrincipal::Subject {
-                    subject_id: subject.id.clone(),
-                },
-                assigned_by: "fixture-owner".into(),
-                assigned_at: TEST_CREATED_AT.into(),
-            },
-            None,
-            "shared-set-event",
-            "shared-set-assign",
-            false,
-        )
-        .unwrap();
-    let saved = api
-        .store
-        .list_pending_ticket_assignment_deliveries(TEST_WORKSPACE_ID, 10)
-        .unwrap();
-    assert_eq!(saved.len(), 1);
-    assert_eq!(saved[0].ticket_id, ticket.id);
-    authorize_assignment_delivery(&api, &body, &ticket.id).unwrap();
-    notification_delivery::recover_ticket_notifications(&api);
-    let inputs = execution.take_inputs();
-    assert_eq!(inputs.len(), 1);
-    assert_eq!(inputs[0].0.worker_id.to_string(), body.worker_id);
-    assert!(inputs[0].1.contains("shared-set-assignment"));
-    assert!(
-        api.store
-            .list_pending_ticket_assignment_deliveries(TEST_WORKSPACE_ID, 10)
-            .unwrap()
-            .is_empty()
-    );
-    for operation in [
-        "ticket.read",
-        "ticket.assignment.query",
-        "ticket.assignment.history",
-    ] {
+    let read = |workspace_id: &str| {
         subject_authorization::authorize(
             &api,
             &body,
             &OperationAuthorizationRequest {
-                operation: operation.into(),
+                operation: "ticket.read".into(),
                 resource: PermissionResource::Ticket {
-                    workspace_id: api.workspace_id().into(),
+                    workspace_id: workspace_id.into(),
                     ticket_id: ticket.id.clone(),
                 },
             },
         )
+    };
+    // Reading a new Ticket does not require a mention. Conversely, shared
+    // permissions never authorize the same ID in another Workspace.
+    read(api.workspace_id()).unwrap();
+    assert!(matches!(
+        read("other-workspace").unwrap_err().error,
+        Error::WorkspacePermissionDenied(_)
+    ));
+
+    let app = build_router(api.clone());
+    let path = format!("/api/w/{TEST_WORKSPACE_ID}/tickets/{}", ticket.id);
+    let token = seed_test_owner_api_token(&api, "shared-set-owner");
+    let post = request_json_authenticated(
+        app.clone(),
+        "POST",
+        &format!("{path}/conversation-comments"),
+        Some(json!({
+            "operation_key": "shared-set-mention",
+            "body": "Please read the new Ticket.",
+            "mentions": [{"kind":"subject", "subject_id":subject.id}],
+            "reply_to": null
+        })),
+        &token,
+        StatusCode::OK,
+    )
+    .await;
+    let event_ref = post["event_ref"].as_str().unwrap();
+    let inputs = execution.take_inputs();
+    assert_eq!(inputs.len(), 1);
+    assert_eq!(inputs[0].0.worker_id.to_string(), body.worker_id);
+    assert!(inputs[0].1.contains(event_ref));
+
+    let request = runtime_source_request(
+        &EMBEDDED_RUNTIME_REQUEST_IDENTITY,
+        Some(&body.worker_id),
+        "POST",
+        &format!("{path}/show"),
+        b"{}".to_vec(),
+    );
+    let response = app.oneshot(request).await.unwrap();
+    let status = response.status();
+    let bytes = to_bytes(response.into_body(), 2 * 1024 * 1024)
+        .await
         .unwrap();
-    }
-    for (method, path, input) in [
-        (
-            "POST",
-            format!("/api/w/{TEST_WORKSPACE_ID}/tickets/{}/show", ticket.id),
-            b"{}".to_vec(),
-        ),
-        (
-            "GET",
-            format!(
-                "/workspaces/{TEST_WORKSPACE_ID}/tickets/{}/assignment-tracking",
-                ticket.id
-            ),
-            vec![],
-        ),
-    ] {
-        let request = runtime_source_request(
-            &EMBEDDED_RUNTIME_REQUEST_IDENTITY,
-            Some(&body.worker_id),
-            method,
-            &path,
-            input,
-        );
-        let response = build_router(api.clone()).oneshot(request).await.unwrap();
-        let status = response.status();
-        let bytes = to_bytes(response.into_body(), 2 * 1024 * 1024)
-            .await
-            .unwrap();
-        let text = String::from_utf8(bytes.to_vec()).unwrap();
-        assert_eq!(status, StatusCode::OK, "{method} {path}: {text}");
-        assert!(text.contains("shared-set-assignment"), "{text}");
-    }
+    assert_eq!(
+        status,
+        StatusCode::OK,
+        "{}",
+        String::from_utf8_lossy(&bytes)
+    );
+    let detail: server_api::TicketDetail = serde_json::from_slice(&bytes).unwrap();
+    assert_eq!(detail.id, ticket.id);
+    assert!(
+        detail
+            .events
+            .iter()
+            .any(|event| event.event_ref == event_ref)
+    );
     assert_eq!(
         subjects.subject_policy_source(&subject.id).unwrap(),
         Some(SubjectPolicySource::Feature(policy))

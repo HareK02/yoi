@@ -461,7 +461,6 @@ impl Fixture {
                     "worker.list",
                     "worker.observe",
                     "worker.workdir_connections",
-                    "ticket.assignment.assign",
                 ],
             ),
             child_assignment.clone(),
@@ -596,19 +595,6 @@ impl Fixture {
             .create(input)
             .unwrap()
             .id;
-        let (status, delegated) = request(
-            &api,
-            owner_request(
-                &owner,
-                "PUT",
-                &format!("/api/w/{TEST_WORKSPACE_ID}/tickets/{ticket}/assignments/orchestrator"),
-                json!({"operation_id":"ticket-subject-delegation", "expected_assignment_id":null,
-                    "principal":{"kind":"subject", "subject_id":subject}}),
-            ),
-        )
-        .await;
-        assert_eq!(status, StatusCode::OK, "Subject delegation: {delegated}");
-        assert!(delegated["assignment"]["assignment_id"].is_string());
         // Actual public Ticket-related Worker addition. Ticket participation is
         // evidence, not a new grant, and must not silently conclude the case.
         let before_links = api
@@ -757,9 +743,7 @@ impl Fixture {
     }
 
     fn ticket_snapshot(&self) -> Value {
-        json!({"case": self.api.authority.ticket(&self.ticket).unwrap(),
-            "tracking":self.api.store.list_current_ticket_assignment_tracking(TEST_WORKSPACE_ID, &self.ticket).unwrap(),
-            "worker":self.api.store.get_active_ticket_worker_assignment(TEST_WORKSPACE_ID, &self.ticket).unwrap()})
+        json!({"case": self.api.authority.ticket(&self.ticket).unwrap()})
     }
 
     fn current_link(&self, alias: &str) -> Connection {
@@ -824,10 +808,6 @@ fn owner_request(token: &str, method: &str, path: &str, body: Value) -> Request<
 async fn production_subject_spawn_ticket_addition_public_upgrade_and_exact_replay() {
     let f = Fixture::new(true).await;
     let before = f.ticket_snapshot();
-    assert!(
-        !before["tracking"].as_array().unwrap().is_empty(),
-        "compare an actual Subject handling row, not an absent assignment"
-    );
     assert_eq!(
         f.api.authority.ticket(&f.ticket).unwrap().state,
         server_api::BrowserTicketState::Open
@@ -879,7 +859,7 @@ async fn production_subject_spawn_ticket_addition_public_upgrade_and_exact_repla
     assert_eq!(
         f.ticket_snapshot(),
         before,
-        "connection mutation is not case, delegation or handling judgment"
+        "connection mutation is not a case judgment"
     );
     assert_eq!(
         f.runtime.calls(),
@@ -1290,19 +1270,8 @@ async fn retired_worker_assignment_cannot_create_a_new_compound_resource_intent(
             "workdir_bindings":[]
         })).unwrap(),
     )).await;
-    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
-    assert!(
-        body.to_string().contains("Worker assignment is retired"),
-        "{body}"
-    );
+    assert_eq!(status, StatusCode::NOT_FOUND, "{body}");
     assert_eq!(f.ticket_snapshot(), before);
     assert_eq!(f.current_link("checkout"), link);
     assert_eq!(f.runtime.calls(), calls);
-    assert!(
-        f.api
-            .store
-            .get_ticket_assignment_operation(TEST_WORKSPACE_ID, "retired-compound-intent")
-            .unwrap()
-            .is_none()
-    );
 }

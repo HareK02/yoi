@@ -23,7 +23,7 @@ test.each([false, true])("permalink read failure=%s does not block route deliver
   const { ticket, data } = setup();
   data.postRef = "outside:7";
   const fresh = structuredClone(ticket);
-  fresh.assignment_tracking[0].tracking = { status: "waiting", progress: "Latest progress" };
+  fresh.events[0].body = "Latest progress";
   const older = fixturePost("Loaded earlier probe range", { event_ref: "post:80", sequence: 80, is_initial: false });
   const reference = fixturePost("Referenced outside the current range", { event_ref: "outside:7", sequence: 7, is_initial: false });
   let referenceReads = 0;
@@ -60,7 +60,6 @@ test.each([false, true])("permalink read failure=%s does not block route deliver
   const beforeHistoryCount = historyCursors.length;
   await view.rerender({ data: { ...data, ticket: { data: fresh, error: null } } });
   await waitFor(() => expect(view.getByText("Latest progress")).toBeTruthy());
-  expect(view.getByText("Self-reported handling: waiting")).toBeTruthy();
   // Successfully loaded references stay cached. Rejected references are not
   // loaded posts; route delivery may retry them, so do not impose a one-read
   // cache contract on failures. Their rejection was verified before paging.
@@ -97,5 +96,5 @@ test("equal-detail route delivery fences late pagination from an earlier same-Ti
   await pending;
   await new Promise(resolve => setTimeout(resolve, 0));
   expect(view.container.textContent).not.toContain("Obsolete history must not display");
-  expect(view.getByText("Inspecting the view")).toBeTruthy();
+  expect(view.getByText("Can you check the frontend?")).toBeTruthy();
 });

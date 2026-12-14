@@ -21,18 +21,24 @@ fn converted(op: &str, value: Value, bound: Option<&str>) -> Value {
 }
 
 #[test]
-fn query_rejects_retired_objective_filter() {
-    assert!(
-        input(
-            "query",
-            &arguments(json!({"filter":{"objective":"/goals/O-9"}})),
-            None,
-            None,
-            "/cases",
-            "/changes"
-        )
-        .is_err()
-    );
+fn query_rejects_retired_filters() {
+    for filter in [
+        json!({"objective":"/goals/O-9"}),
+        json!({"assigned_principal":{"kind":"subject","subject_id":"old"}}),
+        json!({"handling_status":"waiting"}),
+    ] {
+        assert!(
+            input(
+                "query",
+                &arguments(json!({"filter":filter})),
+                None,
+                None,
+                "/cases",
+                "/changes"
+            )
+            .is_err()
+        );
+    }
 }
 
 #[test]

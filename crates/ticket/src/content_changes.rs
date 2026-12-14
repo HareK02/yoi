@@ -1,6 +1,5 @@
 //! Immutable facts of committed edits, not notification decisions. The caller's write
-//! transaction owns both the edit and this INSERT; hosts may capture assignment identity
-//! with an INSERT trigger. No text snapshots or processing state are retained here.
+//! transaction owns both the edit and this INSERT. No text snapshots or processing state are retained here.
 
 use rusqlite::{Connection, params};
 

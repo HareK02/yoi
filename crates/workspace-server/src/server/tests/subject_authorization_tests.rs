@@ -36,8 +36,6 @@ mod subject_body_cleanup_connected;
 mod subject_body_connected;
 #[path = "subject_body_tests.rs"]
 mod subject_body_tests;
-#[path = "subject_handling_authority_tests.rs"]
-mod subject_handling_authority;
 #[path = "subject_job_model_supply_tests.rs"]
 mod subject_job_model_supply;
 #[path = "subject_mr_completion_admission_tests.rs"]
@@ -4325,158 +4323,6 @@ impl Drop for ConnectedRuntimeServer {
     }
 }
 
-#[tokio::test]
-async fn delegated_subject_child_with_operation_key_cannot_report_parent_subject_handling() {
-    let f = Fixture::new().await;
-    let grandchild_policy = seed_owner_launch_policy(
-        &f.api,
-        &f.owner,
-        "ticket-grandchild",
-        &["builtin:coder"],
-        key_assignment(&[]),
-    )
-    .await;
-    let child_policy = seed_owner_launch_policy(
-        &f.api,
-        &f.owner,
-        "ticket-parent",
-        &["builtin:coder"],
-        key_assignment(&[
-            "worker.create",
-            "worker.launch.ticket-grandchild",
-            "ticket.assignment.update",
-        ]),
-    )
-    .await;
-    owner_subject_policy(
-        &f.api,
-        &f.owner,
-        &f.subject,
-        key_assignment(&[
-            "worker.create",
-            "worker.launch.ticket-parent",
-            "ticket.assignment.update",
-        ]),
-    )
-    .await;
-    let request = policy_create_request(
-        &f.source.runtime_id,
-        "ticket-initiation-source",
-        &child_policy,
-    );
-    let (status, created) = f.spawn(&f.source, request).await;
-    assert_eq!(status, StatusCode::OK, "{created}");
-    let child = RuntimeWorkerRef::new(
-        created["runtime_id"].as_str().unwrap(),
-        created["worker_id"].as_str().unwrap(),
-    );
-    // Ordinary redelegation remains valid. A handling self-report additionally
-    // requires the assigned Subject's current body; the child's key is not that identity.
-    let (status, ordinary) = f
-        .spawn(
-            &child,
-            policy_create_request(&child.runtime_id, "ordinary-grandchild", &grandchild_policy),
-        )
-        .await;
-    assert_eq!(status, StatusCode::OK, "{ordinary}");
-
-    let ticket = browser_ticket_backend(&f.api)
-        .unwrap()
-        .create(NewTicket::new("Another Subject's Ticket"))
-        .unwrap();
-    assign_test_orchestrator(&f.api, &ticket.id);
-    let spawns = f.runtime.spawn_requests().len();
-    let before = f
-        .api
-        .store
-        .get_current_ticket_role_assignment(
-            TEST_WORKSPACE_ID,
-            &ticket.id,
-            TicketAssignmentRole::Orchestrator,
-        )
-        .unwrap()
-        .unwrap();
-    let tracking_before = f
-        .api
-        .store
-        .get_ticket_assignment_tracking(TEST_WORKSPACE_ID, &ticket.id, &before.assignment_id)
-        .unwrap()
-        .unwrap();
-    assert!(
-        subject_authorization::authorize_scope(
-            &f.api,
-            &child,
-            &server_api::authorization::OperationAuthorizationRequest {
-                operation: "ticket.assignment.update".into(),
-                resource: PermissionResource::Ticket {
-                    workspace_id: TEST_WORKSPACE_ID.into(),
-                    ticket_id: ticket.id.clone()
-                },
-            }
-        )
-        .unwrap()
-        .is_some(),
-        "operation key alone cannot replace current-body ownership"
-    );
-    let request = json!({
-        "operation_key":"child-ticket-start-without-assignment", "assignment_id":before.assignment_id,
-        "expected_last_event_id":tracking_before.last_event_id,
-        "tracking":{"status":"done","waiting_reason":null,"progress":"forged parent handling","next_action":null,"result":"not authorized"},
-    });
-    let (status, denied) = response(
-        &f.api,
-        runtime_source_request(
-            &f.identity,
-            Some(&child.worker_id),
-            "POST",
-            &format!(
-                "/workspaces/{TEST_WORKSPACE_ID}/tickets/{}/assignment-tracking",
-                ticket.id
-            ),
-            serde_json::to_vec(&request).unwrap(),
-        ),
-    )
-    .await;
-    assert_eq!(status, StatusCode::FORBIDDEN, "{denied}");
-    assert_eq!(
-        f.api
-            .store
-            .get_current_ticket_role_assignment(
-                TEST_WORKSPACE_ID,
-                &ticket.id,
-                TicketAssignmentRole::Orchestrator,
-            )
-            .unwrap()
-            .unwrap(),
-        before
-    );
-    assert_eq!(denied["error"], "Forbidden", "{denied}");
-    assert_eq!(
-        denied["message"],
-        "Workspace permission denied: Assignment self-report requires current Subject body ownership",
-        "{denied}"
-    );
-    assert_eq!(
-        f.api
-            .store
-            .get_ticket_assignment_tracking(TEST_WORKSPACE_ID, &ticket.id, &before.assignment_id,)
-            .unwrap()
-            .unwrap(),
-        tracking_before
-    );
-    assert_eq!(f.runtime.spawn_requests().len(), spawns);
-    assert!(
-        f.api
-            .store
-            .get_ticket_assignment_operation(
-                TEST_WORKSPACE_ID,
-                "child-ticket-start-without-assignment",
-            )
-            .unwrap()
-            .is_none()
-    );
-}
-
 pub(super) const CONNECTED_RUNTIME: &str = "connected-subject-authorization";
 
 /// Shared signed Backend/Runtime connection. Only the supplied model is replaced;
@@ -5496,7 +5342,6 @@ async fn connected_two_subjects_delegate_distinct_tickets_concurrently_on_separa
         workdir: String,
         root: PathBuf,
         source: RuntimeWorkerRef,
-        delegation: String,
         content: String,
         assignment: feature_permissions::PermissionAssignment,
         change: String,
@@ -5636,16 +5481,6 @@ async fn connected_two_subjects_delegate_distinct_tickets_concurrently_on_separa
             lease.key,
             crate::subjektiv::subject_worker_singleton_key(&subject).unwrap()
         );
-        let (status, assigned) = f.human(reqwest::Method::PUT,
-            &format!("/api/w/{TEST_WORKSPACE_ID}/tickets/{}/assignments/orchestrator", ticket.id),
-            json!({"operation_id":format!("parallel-{label}-assign"), "expected_assignment_id":null,
-                "principal":{"kind":"subject", "subject_id":subject}})).await;
-        assert_eq!(status, StatusCode::OK, "{assigned}");
-        assert_eq!(assigned["assignment"]["principal"]["subject_id"], subject);
-        let delegation = assigned["assignment"]["assignment_id"]
-            .as_str()
-            .unwrap()
-            .to_owned();
         let content = format!("connected {label} result");
         let request = json!({"runtime_id":CONNECTED_RUNTIME,
             "display_name":format!("{label} delegated Ticket editor"), "profile":"project:authority-editor",
@@ -5660,7 +5495,6 @@ async fn connected_two_subjects_delegate_distinct_tickets_concurrently_on_separa
             workdir,
             root,
             source,
-            delegation,
             content,
             assignment,
             change: policy.change_id,
@@ -5729,13 +5563,6 @@ async fn connected_two_subjects_delegate_distinct_tickets_concurrently_on_separa
                 .unwrap()
                 .is_none()
         );
-        assert!(
-            api.store
-                .get_current_ticket_worker_assignment(TEST_WORKSPACE_ID, &case.ticket)
-                .unwrap()
-                .is_none(),
-            "ordinary creation must not claim the Ticket"
-        );
         assert_eq!(
             api.runtime.worker(&child).unwrap().state,
             "idle",
@@ -5792,13 +5619,6 @@ async fn connected_two_subjects_delegate_distinct_tickets_concurrently_on_separa
             .iter()
             .position(|other| other.ticket == case.ticket)
             .unwrap()];
-        assert!(
-            api.store
-                .get_current_ticket_worker_assignment(TEST_WORKSPACE_ID, &case.ticket)
-                .unwrap()
-                .is_none(),
-            "involvement must not recreate retired Worker assignment"
-        );
         let record = &receipt["assigned"];
         assert_eq!(record["ticket_id"], case.ticket);
         assert_eq!(record["runtime_id"], child.runtime_id);
@@ -5877,23 +5697,6 @@ async fn connected_two_subjects_delegate_distinct_tickets_concurrently_on_separa
                 .implementation_result(TEST_WORKSPACE_ID, &cases[1 - i].ticket, &row.2)
                 .is_err(),
             "the other Ticket cannot read this result"
-        );
-        let current = api
-            .store
-            .list_current_ticket_assignment_tracking(TEST_WORKSPACE_ID, &case.ticket)
-            .unwrap()
-            .remove(0);
-        assert_eq!(current.assignment_id, case.delegation);
-        assert_eq!(
-            current.principal,
-            ticket::TicketAssignmentPrincipalSnapshot::Subject {
-                subject_id: case.subject.clone()
-            }
-        );
-        assert_eq!(
-            current.tracking.unwrap().status,
-            ticket::TicketAssignmentTrackingStatus::Waiting,
-            "child result is not a Subject self-report"
         );
         assert_eq!(
             api.authority.ticket(&case.ticket).unwrap().state,

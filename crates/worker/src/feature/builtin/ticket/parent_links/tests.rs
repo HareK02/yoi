@@ -2,7 +2,7 @@
 //! the Workspace HTTP endpoint is a fixture, not evidence of server authorization or persistence.
 use super::*;
 use crate::worker::{WorkspaceClientError, WorkspaceResponse};
-use assignment_tracking::authorization_tests::{AuthorizedClient, ticket};
+use authorization_support::{AuthorizedClient, ticket};
 use server_api::authorization::PermissionResource;
 
 #[derive(Debug)]

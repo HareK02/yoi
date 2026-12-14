@@ -4,8 +4,8 @@
 use super::*;
 use server_api::WorkerListState;
 
-async fn fixture() -> (ManualCoderAssignmentFixture, RuntimeWorkerRef) {
-    let f = manual_worker_assignment_fixture().await;
+async fn fixture() -> (AttachedWorkerFixture, RuntimeWorkerRef) {
+    let f = attached_worker_fixture().await;
     let owner = seed_test_orchestrator_as_owner(&f.api, &[("worker", &["worker.list"])]);
     let owner = owner.worker.unwrap();
     let controller = RuntimeWorkerRef::new(owner.runtime_id, owner.worker_id);
@@ -28,7 +28,7 @@ async fn fixture() -> (ManualCoderAssignmentFixture, RuntimeWorkerRef) {
 }
 
 async fn list(
-    f: &ManualCoderAssignmentFixture,
+    f: &AttachedWorkerFixture,
     controller: &RuntimeWorkerRef,
 ) -> server_api::WorkerControlListResponse {
     list_known_workers(
@@ -44,7 +44,7 @@ async fn list(
 }
 
 async fn details(
-    f: &ManualCoderAssignmentFixture,
+    f: &AttachedWorkerFixture,
     controller: &RuntimeWorkerRef,
 ) -> server_api::WorkerControlDetails {
     let worker_key = f
@@ -258,164 +258,6 @@ async fn known_list_projects_live_state_without_launch_or_workdir_details() {
     .await
     .unwrap_err();
     assert_eq!(error.into_response().status(), StatusCode::NOT_FOUND);
-}
-
-#[tokio::test]
-async fn details_observed_empty_bindings_feed_workdirless_assignment() {
-    let (f, controller) = fixture().await;
-    for id in [&f.main_workdir_id, &f.docs_workdir_id] {
-        f.api
-            .store
-            .detach_worker_workdir(TEST_WORKSPACE_ID, &f.worker, Some(id), TEST_CREATED_AT)
-            .unwrap();
-    }
-    sync_runtime_worker_workdir_attachments(&f.api, &f.worker).unwrap();
-    browser_ticket_backend(&f.api)
-        .unwrap()
-        .edit_item(
-            f.ticket_id.clone().into(),
-            TicketItemEdit {
-                targets: Some(TicketTargetsEdit::Clear),
-                ..Default::default()
-            },
-        )
-        .unwrap();
-    let listed = list(&f, &controller).await;
-    let observed = details(&f, &controller).await;
-    assert_eq!(observed.worker, listed.items[0].worker);
-    let connections = observed.workdir_connections.unwrap();
-    assert!(
-        connections.is_empty(),
-        "an authorized empty observation is not null"
-    );
-    let mut request = manual_worker_assignment_request(&f, "assign-empty-from-details");
-    request.workdir_bindings = connections
-        .into_iter()
-        .map(|item| server_api::TicketWorkerAttachmentBinding {
-            alias: item.alias,
-            working_directory_id: item.working_directory_id,
-            connection_id: item.connection_id,
-        })
-        .collect();
-    let Json(accepted) = scoped_set_ticket_assignment(
-        State(f.api.clone()),
-        AxumPath((
-            TEST_WORKSPACE_ID.into(),
-            f.ticket_id.clone(),
-            "worker".into(),
-        )),
-        Json(request),
-    )
-    .await
-    .unwrap();
-    let saved = f
-        .api
-        .store
-        .get_current_ticket_worker_assignment(TEST_WORKSPACE_ID, &f.ticket_id)
-        .unwrap()
-        .unwrap();
-    assert_eq!(
-        accepted.assignment.unwrap().assignment_id,
-        saved.assignment_id
-    );
-    assert_eq!(saved.worker, f.worker);
-    assert!(
-        f.runtime
-            .logical_attachments(&f.worker.worker_id)
-            .is_empty()
-    );
-    assert_eq!(*f.runtime.restore_attempts.lock().unwrap(), 0);
-}
-
-#[tokio::test]
-async fn details_bindings_feed_assignment_and_stale_rebind_is_rejected() {
-    let (f, controller) = fixture().await;
-    let observed = details(&f, &controller).await;
-    assert_eq!(observed.worker, list(&f, &controller).await.items[0].worker);
-    let connections = observed.workdir_connections.unwrap();
-    assert_eq!(connections.len(), 2);
-    let mut request = manual_worker_assignment_request(&f, "assign-from-details");
-    request.workdir_bindings = connections
-        .into_iter()
-        .map(|item| server_api::TicketWorkerAttachmentBinding {
-            alias: item.alias,
-            working_directory_id: item.working_directory_id,
-            connection_id: item.connection_id,
-        })
-        .collect();
-    let old = f
-        .api
-        .store
-        .list_worker_workdir_links(TEST_WORKSPACE_ID, &f.worker)
-        .unwrap()
-        .into_iter()
-        .find(|link| link.workdir_id == f.docs_workdir_id && link.unlinked_at.is_none())
-        .unwrap();
-    f.api
-        .store
-        .detach_worker_workdir(
-            TEST_WORKSPACE_ID,
-            &f.worker,
-            Some(&f.docs_workdir_id),
-            &now_registry_timestamp(),
-        )
-        .unwrap();
-    f.api
-        .store
-        .attach_worker_workdir(&WorkerWorkdirLinkRecord {
-            connection_id: String::new(),
-            linked_at: now_registry_timestamp(),
-            ..old
-        })
-        .unwrap();
-    let rejected = scoped_set_ticket_assignment(
-        State(f.api.clone()),
-        AxumPath((
-            TEST_WORKSPACE_ID.into(),
-            f.ticket_id.clone(),
-            "worker".into(),
-        )),
-        Json(request.clone()),
-    )
-    .await
-    .unwrap_err();
-    assert_eq!(rejected.into_response().status(), StatusCode::CONFLICT);
-    assert!(
-        f.api
-            .store
-            .get_current_ticket_worker_assignment(TEST_WORKSPACE_ID, &f.ticket_id)
-            .unwrap()
-            .is_none()
-    );
-    let refreshed = details(&f, &controller).await.workdir_connections.unwrap();
-    request.workdir_bindings = refreshed
-        .into_iter()
-        .map(|item| server_api::TicketWorkerAttachmentBinding {
-            alias: item.alias,
-            working_directory_id: item.working_directory_id,
-            connection_id: item.connection_id,
-        })
-        .collect();
-    let _ = scoped_set_ticket_assignment(
-        State(f.api.clone()),
-        AxumPath((
-            TEST_WORKSPACE_ID.into(),
-            f.ticket_id.clone(),
-            "worker".into(),
-        )),
-        Json(request),
-    )
-    .await
-    .unwrap();
-    assert_eq!(
-        f.api
-            .store
-            .get_current_ticket_worker_assignment(TEST_WORKSPACE_ID, &f.ticket_id)
-            .unwrap()
-            .unwrap()
-            .worker,
-        f.worker
-    );
 }
 
 #[tokio::test]

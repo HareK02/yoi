@@ -9,7 +9,7 @@ import {
 // notification delivery or real Subject/model processing.
 const phase = Deno.args[0] ?? "after";
 const scenarioPath =
-  new URL("./subject-handling-light.json", import.meta.url).pathname;
+  new URL("./ticket-conversation.json", import.meta.url).pathname;
 const scenario = await loadScenario(scenarioPath);
 function port() {
   const listener = Deno.listen({ hostname: "127.0.0.1", port: 0 });
@@ -26,7 +26,7 @@ scenario.processes![1].args![3] = String(proxy);
 scenario.processes![1].args![4] = `http://127.0.0.1:${upstream}`;
 scenario.processes![1].readyUrl = `http://127.0.0.1:${proxy}/health`;
 const output =
-  new URL(`../../.svelte-kit/t961/${phase}/`, import.meta.url).pathname;
+  new URL(`../../.svelte-kit/ticket-conversation/${phase}/`, import.meta.url).pathname;
 await Deno.mkdir(output, { recursive: true });
 const processes = await startOwnedProcesses(
   scenario.processes!,
@@ -78,18 +78,20 @@ try {
         ),
     );
     page.on("request", (request) => {
-      if (["POST", "PUT", "DELETE"].includes(request.method())) {
+      if (["POST", "PUT", "DELETE"].includes(request.method()) || request.url().includes("assignment-tracking")) {
         writes.push(new URL(request.url()).pathname);
       }
     });
     const response = await page.goto(
       `http://127.0.0.1:${proxy}/w/tickets/tickets/T-2`,
     );
-    await page.locator(".ticket-handling").waitFor();
+    await page.locator(".ticket-timeline").waitFor();
+    await page.locator(".ticket-participants li").first().waitFor();
     if (phase === "after") {
       if (
-        await page.getByRole("button", { name: "Change responsible Subject" })
-          .count()
+        await page.locator(".ticket-handling").count() ||
+        await page.getByText("Legacy handling and assignment history", { exact: true }).count() ||
+        await page.getByRole("button", { name: "Change responsible Subject" }).count()
       ) throw new Error("Active assignment surface remains");
       await page.getByLabel("Actions for initial post").click();
       await page.getByRole("button", { name: "Reply", exact: true }).click();
@@ -176,12 +178,12 @@ try {
       ).waitFor();
       if (
         writes.some((path) =>
-          /assignment-answer|assignments\/orchestrator/.test(path)
+          /assignment-answer|assignment-tracking|assignments\/orchestrator/.test(path)
         )
-      ) throw new Error("Retired assignment write emitted");
+      ) throw new Error("Retired assignment request emitted");
     }
     await context.close();
-    if (overflow || pageErrors.length) {
+    if (overflow || pageErrors.length || consoleErrors.length || requestFailures.length) {
       throw new Error(`Browser regression at ${width}`);
     }
   }

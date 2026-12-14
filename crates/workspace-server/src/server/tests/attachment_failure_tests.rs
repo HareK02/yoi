@@ -132,7 +132,7 @@ impl WorkspaceWorkerRuntime for AttachmentRuntime {
 }
 
 fn install_runtime(
-    fixture: &ManualCoderAssignmentFixture,
+    fixture: &AttachedWorkerFixture,
     status: RuntimeOperationStatus,
     cause: C,
 ) -> Replacements {
@@ -146,7 +146,7 @@ fn install_runtime(
     replacements
 }
 
-fn checkout_link(fixture: &ManualCoderAssignmentFixture) -> WorkerWorkdirLinkRecord {
+fn checkout_link(fixture: &AttachedWorkerFixture) -> WorkerWorkdirLinkRecord {
     fixture
         .api
         .store
@@ -157,7 +157,7 @@ fn checkout_link(fixture: &ManualCoderAssignmentFixture) -> WorkerWorkdirLinkRec
         .unwrap()
 }
 
-fn assert_detached(fixture: &ManualCoderAssignmentFixture, original: &WorkerWorkdirLinkRecord) {
+fn assert_detached(fixture: &AttachedWorkerFixture, original: &WorkerWorkdirLinkRecord) {
     assert!(
         fixture
             .api
@@ -278,7 +278,7 @@ fn related_management(
 #[tokio::test]
 async fn signed_self_detach_unknown_preserves_runtime_cause_and_does_not_restore_or_retry() {
     tokio::time::timeout(WATCHDOG, async {
-        let mut fixture = manual_worker_assignment_fixture().await;
+        let mut fixture = attached_worker_fixture().await;
         let identity =
             worker_runtime::auth::RuntimeIdentityMaterial::generate(&fixture.worker.runtime_id)
                 .unwrap();
@@ -349,7 +349,7 @@ async fn signed_self_detach_unknown_preserves_runtime_cause_and_does_not_restore
 #[tokio::test]
 async fn signed_self_detach_runtime_rejection_keeps_failed_sqlite_restore_independent() {
     tokio::time::timeout(WATCHDOG, async {
-        let mut fixture = manual_worker_assignment_fixture().await;
+        let mut fixture = attached_worker_fixture().await;
         let identity =
             worker_runtime::auth::RuntimeIdentityMaterial::generate(&fixture.worker.runtime_id)
                 .unwrap();
@@ -386,7 +386,7 @@ async fn signed_self_detach_runtime_rejection_keeps_failed_sqlite_restore_indepe
 async fn detach_compensation_preserves_recreated_same_alias_connection_and_original_session_cause()
 {
     tokio::time::timeout(WATCHDOG, async {
-        let fixture = manual_worker_assignment_fixture().await;
+        let fixture = attached_worker_fixture().await;
         let original = checkout_link(&fixture);
         let replacements = install_runtime(
             &fixture,
@@ -554,7 +554,7 @@ forward_close_fault_provider! {
 #[tokio::test]
 async fn signed_self_detach_retains_every_provider_close_cause_and_same_unconfirmed_sessions() {
     tokio::time::timeout(WATCHDOG, async {
-        let mut fixture = manual_worker_assignment_fixture().await;
+        let mut fixture = attached_worker_fixture().await;
         let identity =
             worker_runtime::auth::RuntimeIdentityMaterial::generate(&fixture.worker.runtime_id)
                 .unwrap();

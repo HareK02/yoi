@@ -1350,7 +1350,6 @@ mod tests {
                 created_at: None,
                 created_by: None,
                 updated_at: None,
-                assignee: None,
                 readiness: None,
                 risk_flags: vec![],
                 workflow_state: TicketState::Open,

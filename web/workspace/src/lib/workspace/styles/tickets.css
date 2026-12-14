@@ -61,8 +61,7 @@
   .ticket-detail-header,
   .ticket-detail-kicker,
   .ticket-section-heading,
-  .ticket-control-card > header,
-  .ticket-role-actions {
+  .ticket-control-card > header {
     display: flex;
     align-items: center;
   }
@@ -82,38 +81,6 @@
     align-items: center;
     max-width: 100%;
     gap: var(--space-3);
-  }
-  .orchestrator-status {
-    display: flex;
-    flex-wrap: wrap;
-    align-items: center;
-    gap: 0.65rem;
-    border: 1px solid var(--line);
-    border-radius: 0.65rem;
-    background: var(--bg-raised);
-    padding: 0.55rem 0.65rem;
-  }
-  .orchestrator-status > div {
-    display: grid;
-    gap: 0.08rem;
-    min-width: 5.5rem;
-  }
-  .orchestrator-status strong {
-    color: var(--text-strong);
-    font-size: var(--font-size-compact);
-  }
-  .orchestrator-status span {
-    color: var(--text-muted);
-    font-size: var(--font-size-compact);
-  }
-  .orchestrator-status-dot {
-    width: 0.55rem;
-    height: 0.55rem;
-    border-radius: 50%;
-    background: var(--danger);
-  }
-  .orchestrator-status[data-online="true"] .orchestrator-status-dot {
-    background: var(--success);
   }
   .ticket-detail-page {
     container: ticket-detail / inline-size;
@@ -249,21 +216,6 @@
     color: var(--text-strong);
     padding: 0.55rem;
     font: inherit;
-  }
-  .ticket-worker-card p {
-    color: var(--text-muted);
-    font-size: var(--font-size-body);
-    line-height: var(--line-height-body);
-  }
-  .ticket-role-actions {
-    gap: 0.55rem;
-  }
-  .ticket-role-actions > * {
-    flex: 1;
-  }
-  .ticket-queue-button {
-    width: 100%;
-    margin-top: 0.75rem;
   }
   details.ticket-control-card summary {
     cursor: pointer;
@@ -429,7 +381,6 @@
   .ticket-control-rail details[open] > summary { margin-bottom: var(--space-3); }
   .ticket-control-rail p { margin-block: var(--space-2); }
   .ticket-control-rail .ticket-section-heading { flex-wrap: wrap; }
-  .ticket-control-rail .ticket-handling details { margin-block: var(--space-2); }
   .ticket-detail-page .workspace-primary-button {
     border-color: var(--text-strong);
     background: var(--text-strong);

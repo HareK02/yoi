@@ -6,7 +6,7 @@
   let { data }: PageProps = $props();
 </script>
 
-<DeferredPage {data} title="New Worker" identity={`${data.workspaceId}:${JSON.stringify(data.ticketContext)}`}>
+<DeferredPage {data} title="New Worker" identity={data.workspaceId}>
   {#snippet children(resolved)}
     <PageContent data={resolved} />
   {/snippet}

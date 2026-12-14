@@ -316,7 +316,6 @@ mod plugin_remote_controller_tests {
                     WorkerLifecycleRequest {
                         stop_intent: None,
                         reason: None,
-                        ticket_assignment: None,
                     },
                 )
             }),

@@ -10,7 +10,7 @@ use server_api::{
 use ticket::{
     MarkdownText, NewTicket, NewTicketEvent, NewTicketRelation, Ticket, TicketBackend,
     TicketDependencyCheck, TicketDoctorReport, TicketError, TicketIdOrSlug, TicketIntakeSummary,
-    TicketItemEdit, TicketListQuery, TicketListState, TicketMarkReady, TicketRef, TicketRelation,
+    TicketItemEdit, TicketListQuery, TicketListState, TicketRef, TicketRelation,
     TicketRelationKind, TicketRelationView, TicketStateChange, TicketStateSelector, TicketSummary,
 };
 
@@ -746,37 +746,25 @@ impl TicketBackend for BackendWorkspaceProductClient {
         .map_err(ticket_client_error)
     }
 
-    fn mark_ready(&self, id: TicketIdOrSlug, request: TicketMarkReady) -> ticket::Result<Ticket> {
-        let workspace_id = self.workspace_id.clone();
-        let id = ticket_reference(&id);
-        let request = server_api::TicketMarkReadyRequest {
-            operation_key: request.operation_key,
-            reason: request.reason,
-            intake_summary: request.intake_summary,
-        };
-        self.generated(move |client| async move {
-            client
-                .ticket_mark_ready_record(workspace_id, id, request)
-                .await
-                .map(|response| response.0)
-        })
-        .map_err(ticket_client_error)
+    // Local TicketBackend requires these methods. Neither operation is exposed by the Workspace API.
+    fn mark_ready(
+        &self,
+        _id: TicketIdOrSlug,
+        _request: ticket::TicketMarkReady,
+    ) -> ticket::Result<Ticket> {
+        Err(TicketError::Conflict(
+            "Unsupported Workspace Ticket operation".into(),
+        ))
     }
 
     fn queue_ready(
         &self,
-        id: TicketIdOrSlug,
+        _id: TicketIdOrSlug,
         _queued_by: &str,
     ) -> ticket::Result<ticket::TicketQueueOutcome> {
-        let workspace_id = self.workspace_id.clone();
-        let id = ticket_reference(&id);
-        self.generated(move |client| async move {
-            client
-                .ticket_queue_record(workspace_id, id)
-                .await
-                .map(|response| response.0)
-        })
-        .map_err(ticket_client_error)
+        Err(TicketError::Conflict(
+            "Unsupported Workspace Ticket operation".into(),
+        ))
     }
 
     fn add_ticket_relation(

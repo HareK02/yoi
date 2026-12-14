@@ -378,3 +378,71 @@ fn canonical_binding_honors_current_delegation_constraints_scope_replay_and_reop
             .is_err()
     );
 }
+
+#[test]
+fn saved_retired_keys_do_not_disable_or_expand_other_permissions() {
+    let temp = tempfile::tempdir().unwrap();
+    let (_manager, _scope, store) = open_store(temp.path(), "workspace-a");
+    let subject = store.create_subject(role()).unwrap().id;
+    let (host, _feature, _namespace) = host("workspace-a");
+    let mut saved = policy("before-retirement");
+    saved
+        .execution
+        .grants
+        .push(reference("ticket", "ticket.assignment.query"));
+    saved
+        .execution
+        .exclusions
+        .push(reference("file", "file.read.text"));
+    saved
+        .delegation
+        .exclusions
+        .push(reference("ticket", "ticket.assignment.assign"));
+    install_feature_fixture(&store, &subject, &saved);
+
+    // The generic resolver still rejects unknown keys in untrusted input.
+    assert!(
+        host.resolve(Some(&saved.execution))
+            .projection()
+            .allowed
+            .is_empty()
+    );
+    let current = store.current_subject_policy(&subject).unwrap().unwrap();
+    assert_eq!(current.change_id, saved.change_id);
+    assert_eq!(current.execution.exclusions, saved.execution.exclusions);
+    let resolved = host.resolve(Some(&current.execution));
+    assert_eq!(resolved.projection().allowed.len(), 1);
+    assert!(
+        resolved
+            .projection()
+            .allowed
+            .contains_key(&PermissionKey::parse("file.read").unwrap())
+    );
+    let mut child = grant(&subject, &current.change_id, "child");
+    store
+        .bind_worker_execution_grant_with_host(&child, &host)
+        .unwrap();
+    child.worker_id = "other".into();
+    child.permissions[0].operation = "ticket.assignment.assign".into();
+    assert!(
+        store
+            .bind_worker_execution_grant_with_host(&child, &host)
+            .is_err()
+    );
+
+    saved.change_id = "unrecognized-key".into();
+    saved
+        .execution
+        .grants
+        .push(reference("ticket", "ticket.assignment.unknown"));
+    saved.delegation.revoked = true;
+    install_feature_fixture(&store, &subject, &saved);
+    let current = store.current_subject_policy(&subject).unwrap().unwrap();
+    assert!(
+        host.resolve(Some(&current.execution))
+            .projection()
+            .allowed
+            .is_empty()
+    );
+    assert!(current.delegation.revoked);
+}

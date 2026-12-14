@@ -53,6 +53,8 @@ async fn ticket_browse_http_projects_only_list_fields_and_rejects_evidence_queri
         .await;
     }
     for invalid in [
+        json!({"assigned_principal":{"kind":"subject","subject_id":"subject-a"}}),
+        json!({"handling_status":"done"}),
         json!({"page_number":-1}),
         json!({"page_number":1.5}),
         json!({"page_number":"2"}),
@@ -68,6 +70,7 @@ async fn ticket_browse_http_projects_only_list_fields_and_rejects_evidence_queri
         .await;
     }
     for absent in [
+        "assignment_tracking",
         "evidence",
         "merge_requests",
         "body",

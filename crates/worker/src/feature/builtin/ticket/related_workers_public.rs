@@ -1,5 +1,5 @@
 //! Tool and WIP share a typed relation-only boundary. No attachment, execution,
-//! control or handling operation is composed with participation recording.
+//! control operation is composed with participation recording.
 use super::*;
 use crate::worker::WorkspaceServerOperation;
 
@@ -42,10 +42,10 @@ impl Kind {
 pub(super) fn description(name: &str) -> &'static str {
     match name {
         "TicketRelatedWorkerAdd" => {
-            "Append a retained Worker involvement record to this Ticket. Supply stable runtime_id/worker_id and operation_key. Backend authenticates the actor and validates Workspace identity; no live Runtime lookup is required. Exact retry retains the full input/key; an unknown response is not failure and must not prompt a new key. Historical assignments retain their original provenance. This does not assign responsibility, start/stop/restore a Worker, change attachments, grant execution/control, approve an MR or conclude the Ticket."
+            "Append a retained Worker involvement record to this Ticket. Supply stable runtime_id/worker_id and operation_key. Backend authenticates the actor and validates Workspace identity; no live Runtime lookup is required. Exact retry retains the full input/key; an unknown response is not failure and must not prompt a new key. This does not start/stop/restore a Worker, change attachments, grant execution/control, approve an MR or conclude the Ticket."
         }
         "TicketRelatedWorkersQuery" => {
-            "Read bounded retained Worker involvement records for this Ticket, including original assignment provenance. These are not current execution/availability/management claims. Continue with next_cursor and unchanged Ticket/Workspace; limit is 1..100. Stopped/deleted Workers retain their records. No Runtime state is queried or synchronized."
+            "Read bounded retained Worker involvement records for this Ticket. These are not current execution/availability/management claims. Continue with next_cursor and unchanged Ticket/Workspace; limit is 1..100. Stopped/deleted Workers retain their records. No Runtime state is queried or synchronized."
         }
         _ => unreachable!("unknown related Worker tool"),
     }
@@ -154,7 +154,7 @@ fn execute(client: Arc<dyn WorkspaceClient>, kind: Kind, input: Value) -> Result
             )
         }
     };
-    assignment_tracking::authorize_ticket_target(
+    authorize_ticket_target(
         client.as_ref(),
         match kind {
             Kind::Add => "ticket.related_worker.add",

@@ -23,10 +23,6 @@ use crate::ipc::notify_buffer::NotifyBuffer;
 use crate::runtime::dir::RuntimeDir;
 use crate::segment_log_sink::SegmentLogSink;
 use crate::shared_state::{WorkerCommandAdmission, WorkerSharedState, WorkerStateOwner};
-use crate::shutdown_after_idle::{
-    ShutdownAfterIdleRequest, TicketIntakeReadyShutdownHook, is_ticket_intake_role,
-    take_shutdown_request_after_status,
-};
 use crate::spawn::registry::{PreparedSpawnedWorkerRegistryLoad, SpawnedWorkerRegistry};
 use crate::worker::{
     PendingSubmissionHandle, SystemItemCommitter, Worker, WorkerError, WorkerRunResult,
@@ -923,7 +919,6 @@ pub(crate) struct InitializedWorkerController<C: LlmClient, St: Store> {
     shutdown_rx: ShutdownReceiver,
     registry_reclaim: Option<PreparedSpawnedWorkerRegistryLoad<St>>,
     observer: Option<ControllerObserver>,
-    shutdown_after_idle: ShutdownAfterIdleRequest,
     command_events: Option<PreparedWorkdirCommandEvents>,
 }
 
@@ -1213,18 +1208,6 @@ impl WorkerController {
             worker.workdir_session()
         };
 
-        // Intake role Workers self-terminate only after a successful
-        // TicketIntakeReady turn has fully settled back to Idle. The request
-        // is transient controller state, not model-visible context or ticket
-        // claim metadata.
-        let shutdown_after_idle = ShutdownAfterIdleRequest::default();
-        if internal.is_none() {
-            worker.add_post_tool_call_hook(TicketIntakeReadyShutdownHook::new(
-                shutdown_after_idle.clone(),
-                is_ticket_intake_role(worker.runtime_ticket_role()),
-            ));
-        }
-
         // Materialise pending tool factories so the greeting reflects
         // the actual registered set instead of a hand-maintained mirror.
         worker.engine().tool_server_handle().flush_pending();
@@ -1375,7 +1358,6 @@ impl WorkerController {
             shutdown_rx,
             registry_reclaim,
             observer: internal.map(|config| config.observer),
-            shutdown_after_idle,
             command_events,
         })
     }
@@ -1430,7 +1412,6 @@ where
             drop_next_submission_reply,
             shutdown_tx,
             shutdown_rx,
-            shutdown_after_idle,
             observer,
             ..
         } = self;
@@ -1460,7 +1441,6 @@ where
             notify_buffer,
             spawned_registry,
             shutdown_tx,
-            shutdown_after_idle,
             command_observer,
             observer,
             #[cfg(test)]
@@ -2587,7 +2567,6 @@ async fn controller_loop<C, St>(
     notify_buffer: NotifyBuffer,
     spawned_registry: Arc<SpawnedWorkerRegistry>,
     shutdown_tx: oneshot::Sender<ControllerShutdownReport>,
-    shutdown_after_idle: ShutdownAfterIdleRequest,
     mut command_observer: Option<tokio::task::JoinHandle<()>>,
     observer: Option<ControllerObserver>,
     #[cfg(test)] drop_next_submission_reply: Arc<std::sync::atomic::AtomicBool>,
@@ -2800,10 +2779,6 @@ async fn controller_loop<C, St>(
                     });
                     tokio::time::sleep(Duration::from_millis(50)).await;
                 }
-                let _ = working_event_tx.send(Event::Shutdown);
-                break;
-            }
-            if take_shutdown_request_after_status(&shutdown_after_idle, new_status) {
                 let _ = working_event_tx.send(Event::Shutdown);
                 break;
             }

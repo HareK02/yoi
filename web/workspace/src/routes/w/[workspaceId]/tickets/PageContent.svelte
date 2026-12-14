@@ -21,7 +21,7 @@
   } from "#lib/generated/ticket-api.ts";
   import { ticketHref } from "#lib/workspace/resource-links.ts";
   import {
-    currentOrchestratorAssignment, assignmentPrincipalLabel, handlingLabel, closureReasonLabel,
+    closureReasonLabel,
   } from "#lib/workspace/tickets/ticket-panel.ts";
   import type { PageData as RouteData } from "./$types";
   import type { ResolvedPageData } from "#lib/workspace/navigation/deferred.ts";
@@ -291,15 +291,13 @@
     <details class="ticket-search-help">
       <summary>Search syntax</summary>
       <p>Combine text with <code>state:open</code> or <code>state:closed</code>. Omit state to search both.</p>
-      <p><code>tag:"UI bug"</code> · <code>assignee:subject:SUBJECT_ID</code> · <code>reason:completed</code></p>
+      <p><code>tag:"UI bug"</code> · <code>reason:completed</code></p>
       <p>
         <code>parent:none</code> finds Tickets without a parent;
         <code>parent:T-804</code> finds direct children.
       </p>
-      <p>Other principals: <code>assignee:user/account-id</code> or <code>assignee:worker/runtime-id/worker-id</code>.
-        Custom close reason: <code>reason:"Superseded plan"</code>.</p>
+      <p>Custom close reason: <code>reason:"Superseded plan"</code>.</p>
     </details>
-    <a href={'/w/' + encodeURIComponent(data.workspaceId) + '/orchestrator'}>Subject handling</a>
   </div>
   {#if navigationError}<p class="workspace-callout is-error" role="alert">{navigationError}</p>{/if}
 
@@ -316,7 +314,6 @@
     {/if}
     <ul class="ticket-list-rows">
       {#each response.data?.items ?? [] as ticket (ticket.id)}
-        {@const assignment = currentOrchestratorAssignment(ticket)}
         <li>
           <a class="ticket-list-row" data-state={ticket.state} href={ticketHref(data.workspaceId, ticket)}>
             <span class="ticket-list-state">{ticket.state === "open" ? "Open" : "Closed"}</span>
@@ -327,7 +324,6 @@
                 <time datetime={ticket.updated_at ?? undefined}>{prettyDate(ticket.updated_at)}</time>
                 {#each ticket.tags as tag (tag.id)}<span class="ticket-list-tag">{tag.name}</span>{/each}
                 {#if ticket.current_closure}<span>Close reason: {closureReasonLabel(ticket.current_closure.reason)}</span>{/if}
-                {#if assignment}<span title={assignmentPrincipalLabel(assignment.principal)}>Handling: {handlingLabel(assignment.tracking?.status)} ({assignment.tracking ? "self-reported" : "not reported"})</span>{/if}
               </div>
             </div>
           </a>
@@ -381,7 +377,6 @@
   .ticket-query-form input { flex: 1; min-width: 0; padding: var(--space-2) var(--space-3); color: var(--text); background: var(--bg); border: 1px solid var(--line); border-radius: var(--radius-soft); font: inherit; }
   .ticket-query-form input:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
   .ticket-search-context { display: flex; align-items: start; justify-content: space-between; flex-wrap: wrap; gap: var(--space-2); margin-block: var(--space-2) var(--space-4); color: var(--text-muted); font-size: var(--font-size-compact); }
-  .ticket-search-context a { color: inherit; }
   .ticket-search-help { min-width: 0; max-width: 100%; }
   .ticket-search-help summary { cursor: pointer; width: fit-content; }
   .ticket-search-help p { margin-block: var(--space-2); overflow-wrap: anywhere; }

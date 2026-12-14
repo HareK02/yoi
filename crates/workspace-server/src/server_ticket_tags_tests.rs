@@ -75,8 +75,7 @@ fn tag_execution_authority_snapshot(api: &WorkspaceApi) -> Vec<Vec<Vec<rusqlite:
     [
         "worker_registry",
         "worker_control_grants",
-        "ticket_current_worker_assignments",
-        "ticket_assignment_operations",
+        "typed_ticket_related_workers",
         "backend_jobs",
     ]
     .into_iter()
@@ -128,24 +127,16 @@ async fn runtime_tag_mutations_replay_original_receipts_and_preserve_execution_a
             .workflow_state,
         ticket::TicketState::Open
     );
-    api.store
-        .set_current_ticket_role_assignment(
-            &TicketRoleAssignmentRecord {
-                workspace_id: TEST_WORKSPACE_ID.into(),
-                ticket_id: reference.id.clone(),
-                assignment_id: "existing-assignment".into(),
-                role: TicketAssignmentRole::Worker,
-                principal: TicketAssignmentPrincipal::Worker {
-                    runtime_id: recipient.runtime_id.clone(),
-                    worker_id: recipient.worker_id.clone(),
-                },
-                assigned_by: "test".into(),
-                assigned_at: TEST_CREATED_AT.into(),
+    backend
+        .add_related_worker(
+            TicketIdOrSlug::Id(reference.id.clone()),
+            ticket::TicketRelatedWorkerAddRequest {
+                runtime_id: recipient.runtime_id.clone(),
+                worker_id: recipient.worker_id.clone(),
+                operation_key: "existing-participation".into(),
             },
-            None,
-            "existing-assignment-event",
-            "existing-assignment-operation",
-            false,
+            &json!({"kind":"fixture"}),
+            "fixture",
         )
         .unwrap();
     let authority_before = tag_execution_authority_snapshot(&api);
@@ -654,13 +645,13 @@ async fn ticket_tags_round_trip_filter_and_preserve_execution_and_decision_proje
     .await;
     let ready_id = ready["id"].as_str().unwrap();
     let bug_id = bug["id"].as_str().unwrap();
-    let assignment =
+    let membership =
         json!({"operation_key":"classify", "expected_tag_ids":[], "tag_ids":[ready_id,bug_id]});
     let attached = request_json(
         app.clone(),
         "PUT",
         &format!("{ticket_path}/tags"),
-        Some(assignment.clone()),
+        Some(membership.clone()),
         StatusCode::OK,
     )
     .await;
@@ -669,7 +660,7 @@ async fn ticket_tags_round_trip_filter_and_preserve_execution_and_decision_proje
         app.clone(),
         "PUT",
         &format!("{ticket_path}/tags"),
-        Some(assignment),
+        Some(membership),
         StatusCode::OK,
     )
     .await;
@@ -681,8 +672,7 @@ async fn ticket_tags_round_trip_filter_and_preserve_execution_and_decision_proje
         "closure_operation_key",
         "legacy_handoff",
         "content_digest",
-        "current_worker",
-        "assignments",
+        "related_workers",
         "action_eligibility",
         "targets",
         "evidence",

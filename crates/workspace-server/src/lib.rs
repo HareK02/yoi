@@ -222,8 +222,6 @@ pub enum Error {
     BrowserReopenConfirmationRequired,
     #[error("workspace id does not match this Workspace backend")]
     WorkspaceIdMismatch,
-    #[error("Ticket assignment conflict: {0}")]
-    TicketAssignmentConflict(String),
     #[error("Workdir attachment conflict: {0}")]
     WorkdirAttachmentConflict(String),
     #[error("Workdir {workdir_id} is already attached to Worker {runtime_id}:{worker_id}")]

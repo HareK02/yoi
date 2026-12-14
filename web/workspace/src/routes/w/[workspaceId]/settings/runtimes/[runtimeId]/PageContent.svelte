@@ -629,7 +629,7 @@
         <h2 id="runtime-delete-heading">Delete Runtime registration</h2>
         <p>
           The Backend removes Workspace trust and this Runtime registration as one guarded operation.
-          Active Workers, Workdirs, assignments, pending create or removal work, configuration references,
+          Active Workers, Workdirs, pending create or removal work, configuration references,
           or another Workspace binding block the operation without changing trust.
         </p>
         <p class="section-state warning">

@@ -14,9 +14,7 @@ CREATE TABLE typed_ticket_related_workers (
     UNIQUE(workspace_id, operation_key),
     FOREIGN KEY(workspace_id, ticket_id) REFERENCES typed_tickets(workspace_id, ticket_id),
     CHECK((operation_key IS NULL AND input_json IS NULL AND source_context_json IS NULL
-        AND COALESCE(json_extract(provenance_json,'$.kind')='legacy_assignment'
-          AND json_type(provenance_json,'$.assignment_id')='text'
-          AND json_type(provenance_json,'$.role')='text',0))
+        AND provenance_json=json_object('kind','historical'))
       OR (operation_key IS NOT NULL AND input_json IS NOT NULL AND source_context_json IS NOT NULL
         AND json_valid(input_json) AND json_valid(source_context_json)
         AND COALESCE(json_extract(provenance_json,'$.kind')='added'
@@ -31,10 +29,3 @@ CREATE TRIGGER typed_ticket_related_workers_no_update BEFORE UPDATE ON typed_tic
 BEGIN SELECT RAISE(ABORT,'Ticket related Worker evidence is immutable'); END;
 CREATE TRIGGER typed_ticket_related_workers_no_delete BEFORE DELETE ON typed_ticket_related_workers
 BEGIN SELECT RAISE(ABORT,'Ticket related Worker evidence is immutable'); END;
-CREATE TRIGGER typed_ticket_related_workers_capture_assignment AFTER INSERT ON ticket_worker_assignments
-WHEN NEW.principal_kind='worker'
-BEGIN
-    INSERT INTO typed_ticket_related_workers(workspace_id,record_id,ticket_id,runtime_id,worker_id,actor,at,provenance_json)
-    VALUES(NEW.workspace_id,'legacy-assignment:' || NEW.assignment_id,NEW.ticket_id,NEW.runtime_id,NEW.worker_id,NEW.assigned_by,NEW.assigned_at,
-        json_object('kind','legacy_assignment','assignment_id',NEW.assignment_id,'role',NEW.role));
-END;

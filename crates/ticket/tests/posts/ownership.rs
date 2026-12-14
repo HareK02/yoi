@@ -166,7 +166,6 @@ fn typed_conversation_edit_preserves_original_receipt_and_rejects_other_principa
     assert_eq!(edited.at, post.at);
     assert_eq!(edited.attributes, post.attributes);
     assert_eq!(edited.references, post.references);
-    assert_eq!(edited.sent_input, post.sent_input);
     assert_eq!(
         ticket_content_digest(&after),
         ticket_content_digest(&before)

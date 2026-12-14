@@ -74,7 +74,7 @@ struct Context {
     spawned: Option<RuntimeWorkerRef>,
     ticket: Option<String>,
     denials: Vec<(String, String, Value, String)>,
-    assignment_refusals: std::collections::BTreeMap<String, (StatusCode, Value)>,
+    resource_refusals: std::collections::BTreeMap<String, (StatusCode, Value)>,
 }
 #[derive(Clone)]
 struct DelegationModel {
@@ -89,11 +89,11 @@ struct DelegationModel {
     lose_spawn_ack: bool,
 }
 impl DelegationModel {
-    fn assert_assignment_refusal(&self, error: bool, text: &str, operation: &str, reason: &str) {
+    fn assert_resource_refusal(&self, error: bool, text: &str, operation: &str, reason: &str) {
         assert!(error, "public {operation} must refuse: {text}");
         let context = self.context.lock().unwrap();
         let (status, response) = context
-            .assignment_refusals
+            .resource_refusals
             .get(operation)
             .unwrap_or_else(|| panic!("missing Backend refusal for {operation}: {text}"));
         assert!(
@@ -323,7 +323,7 @@ impl agen::llm_client::LlmClient for DelegationModel {
                     let mut next = None;
                     for (id, tool, overrides, reason) in denials {
                         if let Some((error, text)) = output(&request, &id) {
-                            self.assert_assignment_refusal(error, &text, &id, &reason);
+                            self.assert_resource_refusal(error, &text, &id, &reason);
                         } else {
                             let mut input = if tool == "TicketRelatedWorkerAdd" {
                                 self.related(&request, &id)
@@ -407,29 +407,8 @@ impl agen::llm_client::LlmClient for DelegationModel {
             } else if ticket.is_some() && phase == 10 {
                 let current = value(&request, "ticket-publication-recheck");
                 let initial = value(&request, "ticket-current");
-                if current["assignment_tracking"][0]["assignment_id"]
-                    != initial["assignment_tracking"][0]["assignment_id"]
-                {
-                    if let Some((error, text)) = output(&request, "old-report-claim") {
-                        self.assert_assignment_refusal(
-                            error,
-                            &text,
-                            "old-ticket-report-new-attempt",
-                            "assignment",
-                        );
-                        self.body_phase.fetch_add(1, Ordering::SeqCst);
-                        self.completed.try_send(()).unwrap();
-                        Some(done())
-                    } else {
-                        Some(call(
-                            "old-report-claim",
-                            "TicketOrchestratorAssign",
-                            json!({"ticket":ticket,"operation_id":"old-ticket-report-new-attempt",
-                                "expected_assignment_id":initial["assignment_tracking"][0]["assignment_id"],
-                                "principal":initial["assignment_tracking"][0]["principal"]}),
-                        ))
-                    }
-                } else if output(&request, "a-send").is_none() {
+                assert_eq!(current["content_digest"], initial["content_digest"]);
+                if output(&request, "a-send").is_none() {
                     Some(call(
                         "a-send",
                         "ConversationSend",
@@ -444,7 +423,7 @@ impl agen::llm_client::LlmClient for DelegationModel {
                 if let Some((error, text)) = output(&request, "revoked-workdir-inspect") {
                     assert!(error, "revoked connection inspection must fail: {text}");
                     let (status, _) =
-                        self.context.lock().unwrap().assignment_refusals["inspect"].clone();
+                        self.context.lock().unwrap().resource_refusals["inspect"].clone();
                     assert!(status.is_client_error(), "real Backend refusal required");
                     None
                 } else {
@@ -772,12 +751,10 @@ enum Scenario {
     Workdir,
     Workdirless,
     Ticket,
-    ReassignedTicket,
 }
 async fn connected_chat_delegation(scenario: Scenario) {
     let explicit_workdir = !matches!(scenario, Scenario::Workdirless);
-    let ticket_mode = matches!(scenario, Scenario::Ticket | Scenario::ReassignedTicket);
-    let reassign_before_evaluation = matches!(scenario, Scenario::ReassignedTicket);
+    let ticket_mode = matches!(scenario, Scenario::Ticket);
     let lose_spawn_ack = matches!(scenario, Scenario::Workdir | Scenario::Ticket);
     let context = Arc::new(Mutex::new(Context::default()));
     let (started, mut start) = tokio::sync::mpsc::channel(1);
@@ -811,8 +788,7 @@ async fn connected_chat_delegation(scenario: Scenario) {
                             == format!("/api/w/{TEST_WORKSPACE_ID}/worker-control/workers");
                     let claim = (request.method() == axum::http::Method::PUT || request.method() == axum::http::Method::POST)
                         && (request.uri().path().contains("/related-workers")
-                            || request.uri().path().contains("/workdir-connections/")
-                            || request.uri().path().ends_with("/assignments/orchestrator"));
+                            || request.uri().path().contains("/workdir-connections/"));
                     if !spawn && !claim {
                         return next.run(request).await;
                     }
@@ -825,7 +801,7 @@ async fn connected_chat_delegation(scenario: Scenario) {
                     if claim && response.status().is_client_error() {
                         let (parts, body) = response.into_parts();
                         let bytes = to_bytes(body, 2 * 1024 * 1024).await.unwrap();
-                        observed.lock().unwrap().assignment_refusals.insert(
+                        observed.lock().unwrap().resource_refusals.insert(
                             input["operation_id"].as_str().or_else(||input["operation_key"].as_str()).unwrap_or("inspect").into(),
                             (parts.status, serde_json::from_slice(&bytes).unwrap()),
                         );
@@ -965,16 +941,12 @@ async fn connected_chat_delegation(scenario: Scenario) {
             .create(input)
             .unwrap()
             .id;
-        let assigned = account_request(&h,"PUT",&format!("/api/w/{TEST_WORKSPACE_ID}/tickets/{other_ticket}/assignments/orchestrator"),Some(json!({"operation_id":"other-ticket-assign","expected_assignment_id":null,"principal":{"kind":"subject","subject_id":other_subject}}))).await;
-        assert!(assigned["assignment"]["assignment_id"].is_string());
         for (id, name) in [
             (&ticket, "ticket.read"),
             (&ticket, "ticket.relation.read"),
-            (&ticket, "ticket.assignment.assign"),
             (&ticket, "ticket.related_worker.add"),
             (&ticket, "ticket.implementation_result.read"),
             (&other_ticket, "ticket.read"),
-            (&other_ticket, "ticket.assignment.assign"),
         ] {
             execution.push(ScopedPermission {
                 operation: name.into(),
@@ -1067,9 +1039,6 @@ async fn connected_chat_delegation(scenario: Scenario) {
         source["runtime_id"].as_str().unwrap(),
         source["worker_id"].as_str().unwrap(),
     );
-    if let Some(ticket) = context.lock().unwrap().ticket.clone() {
-        account_request(&h,"PUT",&format!("/api/w/{TEST_WORKSPACE_ID}/tickets/{ticket}/assignments/orchestrator"),Some(json!({"operation_id":"chat-ticket-assign","expected_assignment_id":null,"principal":{"kind":"subject","subject_id":subject}}))).await;
-    }
     let mut events = h.runtime.subscribe_worker_observation().unwrap();
     let first = account_request(&h,"POST",&messages(&a),Some(json!({"operation_id":"request-a","text":"Please perform bounded background work for A"}))).await;
     assert_eq!(first["delivery"]["state"], "accepted");
@@ -1142,17 +1111,6 @@ async fn connected_chat_delegation(scenario: Scenario) {
             "background changed after real Read\n"
         );
     }
-    if reassign_before_evaluation {
-        let ticket = context.lock().unwrap().ticket.clone().unwrap();
-        let current = h
-            .api
-            .store
-            .list_current_ticket_assignment_tracking(TEST_WORKSPACE_ID, &ticket)
-            .unwrap()
-            .remove(0);
-        let (other, _) = foreign.as_ref().unwrap();
-        account_request(&h,"PUT",&format!("/api/w/{TEST_WORKSPACE_ID}/tickets/{ticket}/assignments/orchestrator"),Some(json!({"operation_id":"reassign-before-chat-result-evaluation","expected_assignment_id":current.assignment_id,"principal":{"kind":"subject","subject_id":other}}))).await;
-    }
     release_send.add_permits(1);
     tokio::time::timeout(std::time::Duration::from_secs(60), completion.recv())
         .await
@@ -1160,17 +1118,9 @@ async fn connected_chat_delegation(scenario: Scenario) {
         .unwrap();
     idle(&mut events, &source.worker_id, &body_phase, 11).await;
     let page_a = account_request(&h, "GET", &messages(&a), None).await;
-    if reassign_before_evaluation {
-        assert_eq!(
-            page_a["messages"].as_array().unwrap().len(),
-            1,
-            "old report does not automatically publish or grant a new Ticket attempt"
-        );
-    } else {
-        assert_eq!(page_a["messages"].as_array().unwrap().len(), 2);
-        assert_eq!(page_a["messages"][1]["text"], PUBLIC_A);
-        assert_eq!(page_a["messages"][1]["reply_to"], first["message"]["id"]);
-    }
+    assert_eq!(page_a["messages"].as_array().unwrap().len(), 2);
+    assert_eq!(page_a["messages"][1]["text"], PUBLIC_A);
+    assert_eq!(page_a["messages"][1]["reply_to"], first["message"]["id"]);
     assert_eq!(
         account_request(&h, "GET", &messages(&b), None).await,
         page_b,
@@ -1243,14 +1193,6 @@ async fn connected_chat_delegation(scenario: Scenario) {
     );
     if ticket_mode {
         let ticket = context.lock().unwrap().ticket.clone().unwrap();
-        assert!(
-            h.api
-                .store
-                .get_current_ticket_worker_assignment(TEST_WORKSPACE_ID, &ticket)
-                .unwrap()
-                .is_none(),
-            "involvement never installs exclusive implementation responsibility"
-        );
         let related = browser_ticket_backend(&h.api)
             .unwrap()
             .related_workers(
@@ -1287,35 +1229,18 @@ async fn connected_chat_delegation(scenario: Scenario) {
             h.api.authority.ticket(&ticket).unwrap().state,
             server_api::BrowserTicketState::Open
         );
-        let current = h
-            .api
-            .store
-            .list_current_ticket_assignment_tracking(TEST_WORKSPACE_ID, &ticket)
-            .unwrap()
-            .remove(0);
-        assert_eq!(
-            current.principal,
-            ticket::TicketAssignmentPrincipalSnapshot::Subject {
-                subject_id: if reassign_before_evaluation {
-                    foreign.as_ref().unwrap().0.clone()
-                } else {
-                    subject.clone()
-                }
-            }
-        );
-        assert_eq!(
-            current.tracking.unwrap().status,
-            ticket::TicketAssignmentTrackingStatus::Waiting
-        );
         let (other, other_ticket) = foreign.as_ref().unwrap();
         assert_ne!(&subject, other);
         assert!(
-            h.api
-                .store
-                .get_current_ticket_worker_assignment(TEST_WORKSPACE_ID, other_ticket)
+            browser_ticket_backend(&h.api)
                 .unwrap()
-                .is_none(),
-            "wrong Subject request has no Ticket execution effect"
+                .related_workers(
+                    other_ticket.clone().into(),
+                    ticket::TicketRelatedWorkersQuery::default()
+                )
+                .unwrap()
+                .items
+                .is_empty()
         );
         assert_eq!(
             h.runtime.list_workers().unwrap().len(),
@@ -1381,7 +1306,7 @@ async fn connected_chat_delegation(scenario: Scenario) {
             .as_array()
             .unwrap()
             .len(),
-        if reassign_before_evaluation { 2 } else { 3 },
+        3,
         "failed Notify creates no automatic success publication"
     );
     assert_eq!(dropped.load(Ordering::SeqCst), lose_spawn_ack);
@@ -1400,10 +1325,4 @@ async fn restricted_workdirless_chat_delegates_bounded_query_and_refuses_revoked
 async fn restricted_chat_records_involvement_connects_and_submits_work_before_saved_result_publication()
  {
     connected_chat_delegation(Scenario::Ticket).await;
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
-async fn reassignment_during_private_chat_result_evaluation_refuses_old_report_as_execution_authority()
- {
-    connected_chat_delegation(Scenario::ReassignedTicket).await;
 }

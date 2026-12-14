@@ -62,7 +62,7 @@
         {:else}
           <span>Retained Worker identity — management link unavailable</span>
         {/if}
-        <span class="related-worker-origin">{record.provenance.kind === "added" ? "Added involvement" : "Legacy assignment record"} · <time datetime={record.at}>{record.at}</time></span>
+        <span class="related-worker-origin">{record.provenance.kind === "added" ? "Added involvement" : "Historical involvement"} · <time datetime={record.at}>{record.at}</time></span>
       </li>
     {:else}
       <li class="workspace-empty-copy">No related Worker records.</li>

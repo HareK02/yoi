@@ -533,10 +533,6 @@ pub async fn restore_backend_worker(
             target.workspace_id.clone(),
             target.runtime_id.clone(),
             target.worker_id.clone(),
-            server_api::RestoreTicketAssignmentQuery {
-                ticket_id: None,
-                assignment_operation_id: None,
-            },
             request,
         )
         .await

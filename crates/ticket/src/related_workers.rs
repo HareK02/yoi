@@ -2,14 +2,11 @@
 //! registry existence, execution, attachments and grants. Repeated relations are distinct.
 //! Host authentication and Ticket authorization must precede reads and writes, including
 //! replay. The trusted source passed here must be a stable authenticated identity, not
-//! mutable assignment/liveness context or a field accepted from a public request.
+//! mutable liveness context or a field accepted from a public request.
 //!
 //! A single immutable row is both relation and exact-replay receipt. No pending claim
-//! or external side effect exists. Legacy assignment identities/roles retain their own
-//! provenance and original actor/time; assignment operations are never read as success.
-//! While legacy assignment writers remain, an owning AFTER INSERT trigger captures
-//! each new Worker-principal identity in the same transaction. Migration backfills
-//! pre-existing identities only; neither path infers current responsibility or liveness.
+//! or external side effect exists. Historical rows retain Worker identity and actor/time
+//! only, without implying any current authority or liveness.
 
 use super::*;
 
@@ -33,11 +30,8 @@ pub enum TicketRelatedWorkerProvenance {
     Added {
         operation_key: String,
     },
-    /// Historical role is evidence only, never a current responsibility/review grant.
-    LegacyAssignment {
-        assignment_id: String,
-        role: String,
-    },
+    /// Earlier participation with no replayable addition request.
+    Historical,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
@@ -80,7 +74,7 @@ struct Cursor {
 
 impl SqliteTicketBackend {
     /// Trusted callers supply the authenticated actor/source after Host authorization.
-    /// This does not require or create a live Worker or current Ticket assignment.
+    /// This does not require or create a live Worker.
     pub fn add_related_worker(
         &self,
         id: TicketIdOrSlug,
@@ -235,7 +229,7 @@ pub fn sqlite_ticket_add_related_worker_in_transaction(
     Ok(record)
 }
 
-/// Host authorizes the addressed Ticket before calling. No current-assignment or
+/// Host authorizes the addressed Ticket before calling. No
 /// live-registry join is performed. Limits outside 1..=100 and foreign cursors fail.
 pub fn sqlite_ticket_related_workers(
     conn: &Connection,
@@ -302,16 +296,4 @@ pub fn sqlite_ticket_related_workers(
         items,
         next_cursor,
     })
-}
-
-pub(crate) fn migrate(conn: &Connection) -> Result<()> {
-    conn.execute_batch(SCHEMA_SQL).map_err(sqlite_err)?;
-    // Immutable identities only: no current assignment, release or operation claim is
-    // used to infer success. Orphaned historical Tickets fail the FK and roll back.
-    conn.execute_batch(
-        "INSERT INTO typed_ticket_related_workers(workspace_id,record_id,ticket_id,runtime_id,worker_id,actor,at,provenance_json)
-         SELECT workspace_id,'legacy-assignment:' || assignment_id,ticket_id,runtime_id,worker_id,assigned_by,assigned_at,
-           json_object('kind','legacy_assignment','assignment_id',assignment_id,'role',role)
-         FROM ticket_worker_assignments WHERE principal_kind='worker';"
-    ).map_err(sqlite_err)
 }

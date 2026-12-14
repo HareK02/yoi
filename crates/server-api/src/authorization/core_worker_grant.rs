@@ -73,7 +73,9 @@ pub struct CoreWorkerExecutionGrant {
 impl CoreWorkerExecutionGrant {
     /// Current authorization projection only; immutable binding/replay uses the raw grant.
     pub fn effective_assignment(&self) -> PermissionAssignment {
-        self.assignment.clone()
+        let mut assignment = self.assignment.clone();
+        super::prune_retired_ticket_permissions(&mut assignment);
+        assignment
     }
 
     pub fn validate(&self) -> Result<(), String> {

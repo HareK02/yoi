@@ -16,16 +16,6 @@ pub struct TicketBrowseQueryRequest {
     /// Every supplied active tag ID must match (AND).
     #[serde(default)]
     pub tag_ids: Vec<String>,
-    #[cfg_attr(
-        feature = "typescript",
-        ts(type = "TicketAssignmentPrincipalSnapshot | null")
-    )]
-    pub assigned_principal: Option<ticket::TicketAssignmentPrincipalSnapshot>,
-    #[cfg_attr(
-        feature = "typescript",
-        ts(type = "TicketAssignmentTrackingStatus | null")
-    )]
-    pub handling_status: Option<ticket::TicketAssignmentTrackingStatus>,
     /// Exact current closed-case reason; historical reasons do not match this filter.
     #[cfg_attr(feature = "typescript", ts(type = "TicketClosureReason | null"))]
     pub closure_reason: Option<ticket::TicketClosureReason>,
@@ -100,11 +90,6 @@ pub struct TicketBrowseQueryItem {
     pub tags: Vec<ticket::WorkspaceTag>,
     #[cfg_attr(feature = "typescript", ts(type = "TicketClosureJudgment | null"))]
     pub current_closure: Option<ticket::TicketClosureJudgment>,
-    #[cfg_attr(
-        feature = "typescript",
-        ts(type = "Array<TicketAssignmentTrackingProjection>")
-    )]
-    pub assignment_tracking: Vec<ticket::TicketAssignmentTrackingProjection>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, JsonSchema)]

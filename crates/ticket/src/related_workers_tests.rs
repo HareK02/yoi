@@ -49,13 +49,7 @@ fn additions_are_multiple_immutable_evidence_and_exact_replay_survives_reopen() 
     let before = backend.show(ticket.clone().into()).unwrap();
     let before_side_effects = {
         let conn = backend.open_connection().unwrap();
-        [
-            "ticket_worker_assignments",
-            "ticket_current_worker_assignments",
-            "ticket_assignment_operations",
-            "typed_ticket_service_outbox",
-        ]
-        .map(|table| (table, rows(&conn, table)))
+        ["typed_ticket_service_outbox"].map(|table| (table, rows(&conn, table)))
     };
     let first = backend
         .add_related_worker(ticket.clone().into(), request("one"), &source(), "actor")
@@ -141,9 +135,6 @@ fn same_worker_can_be_related_to_two_tickets_without_moving_either_record() {
         page(&reopened, &second_ticket, None, 100).unwrap().items,
         vec![second]
     );
-    let conn = reopened.open_connection().unwrap();
-    assert!(rows(&conn, "ticket_worker_assignments").is_empty());
-    assert!(rows(&conn, "ticket_current_worker_assignments").is_empty());
 }
 
 #[test]
@@ -340,33 +331,25 @@ fn historical(conn: &Connection) {
 }
 
 #[test]
-fn migration_preserves_each_legacy_identity_role_actor_time_and_ignores_operation_claims() {
+fn migration_preserves_each_worker_actor_time_and_ignores_operation_claims() {
     let conn = Connection::open_in_memory().unwrap();
     historical(&conn);
-    let assignments = rows(&conn, "ticket_worker_assignments");
-    let operations = rows(&conn, "ticket_assignment_operations");
     migrate_sqlite_ticket_schema(&conn).unwrap();
     verify_sqlite_ticket_schema(&conn).unwrap();
     let page = sqlite_ticket_related_workers(&conn, "w", "t", TicketRelatedWorkersQuery::default())
         .unwrap();
     assert_eq!(page.items.len(), 3);
-    for (record, (id, role, actor, at)) in page.items.iter().zip([
-        ("a", "worker", "original-actor", "original-time"),
-        ("b", "contributor", "second-actor", "second-time"),
-        ("old-orchestrator", "orchestrator", "old-actor", "old-time"),
-    ]) {
-        assert_eq!(
-            record.provenance,
-            TicketRelatedWorkerProvenance::LegacyAssignment {
-                assignment_id: id.into(),
-                role: role.into()
-            }
-        );
-        assert_eq!(record.actor, actor);
+    for (actor, at, worker) in [
+        ("original-actor", "original-time", "removed-worker"),
+        ("second-actor", "second-time", "removed-worker"),
+        ("old-actor", "old-time", "old-worker"),
+    ] {
+        let record = page.items.iter().find(|r| r.actor == actor).unwrap();
+        assert_eq!(record.provenance, TicketRelatedWorkerProvenance::Historical);
+        assert!(record.record_id.starts_with("historical:"));
+        assert_eq!(record.worker_id, worker);
         assert_eq!(record.at, at);
     }
-    assert_eq!(page.items[0].runtime_id, "removed-runtime");
-    assert_eq!(page.items[0].worker_id, page.items[1].worker_id);
     assert_eq!(
         sqlite_ticket_related_workers(&conn, "other", "t", TicketRelatedWorkersQuery::default())
             .unwrap()
@@ -374,9 +357,6 @@ fn migration_preserves_each_legacy_identity_role_actor_time_and_ignores_operatio
             .len(),
         1
     );
-    assert_eq!(rows(&conn, "ticket_worker_assignments"), assignments);
-    assert_eq!(rows(&conn, "ticket_assignment_operations"), operations);
-    assert!(rows(&conn, "ticket_current_worker_assignments").is_empty());
     let records = rows(&conn, "typed_ticket_related_workers");
     migrate_sqlite_ticket_schema(&conn).unwrap();
     assert_eq!(rows(&conn, "typed_ticket_related_workers"), records);
@@ -397,7 +377,6 @@ fn migration_preserves_each_legacy_identity_role_actor_time_and_ignores_operatio
         added.provenance,
         TicketRelatedWorkerProvenance::Added { .. }
     ));
-    assert_eq!(rows(&conn, "ticket_assignment_operations"), operations);
 }
 
 #[test]
@@ -433,159 +412,6 @@ fn migration_receipt_failure_rolls_back_backfill_and_does_not_commit_host_work()
     );
 }
 
-fn post_migration_database() -> Connection {
-    let conn = Connection::open_in_memory().unwrap();
-    conn.execute_batch("PRAGMA foreign_keys=ON").unwrap();
-    conn.execute_batch(include_str!("../tests/fixtures/schema16.sql"))
-        .unwrap();
-    conn.execute_batch(
-        "INSERT INTO typed_tickets(workspace_id,ticket_id,slug,title,status,kind,priority,workflow_state,workflow_state_explicit)
-         VALUES('w','t','t','Evidence','open','task','P2','open',1);",
-    ).unwrap();
-    conn.execute_batch("BEGIN IMMEDIATE").unwrap();
-    migrate_historical_sqlite_ticket_schema_in_transaction(
-        &conn,
-        HistoricalTicketSchemaTarget::PlanRetired17,
-    )
-    .unwrap();
-    conn.execute_batch("COMMIT").unwrap();
-    migrate_sqlite_ticket_schema(&conn).unwrap();
-    conn
-}
-
-fn insert_worker_assignment(
-    conn: &Connection,
-    id: &str,
-    role: &str,
-    actor: &str,
-    at: &str,
-) -> rusqlite::Result<usize> {
-    conn.execute(
-        "INSERT INTO ticket_worker_assignments(workspace_id,ticket_id,assignment_id,role,principal_kind,runtime_id,worker_id,assigned_by,assigned_at)
-         VALUES('w','t',?1,?2,'worker','removed-runtime','removed-worker',?3,?4)",
-        params![id,role,actor,at],
-    )
-}
-
-#[test]
-fn post_migration_assignments_capture_each_worker_identity_but_not_other_principals_or_pending_operations()
- {
-    let conn = post_migration_database();
-    insert_worker_assignment(&conn, "first", "worker", "first-actor", "first-time").unwrap();
-    insert_worker_assignment(
-        &conn,
-        "second",
-        "contributor",
-        "second-actor",
-        "second-time",
-    )
-    .unwrap();
-    conn.execute_batch(
-        "INSERT INTO ticket_worker_assignments(workspace_id,ticket_id,assignment_id,role,principal_kind,principal_id,assigned_by,assigned_at)
-           VALUES('w','t','subject','orchestrator','subject','subject-id','subject-actor','subject-time'),
-                 ('w','t','owner','owner','user','user-id','user-actor','user-time');
-         INSERT INTO ticket_assignment_operations(workspace_id,operation_id,action,ticket_id,role,principal_kind,runtime_id,worker_id,created_at,claim_state)
-           VALUES('w','pending','assign','t','worker','worker','pending-runtime','pending-worker','pending-time','pending');",
-    ).unwrap();
-    let related =
-        sqlite_ticket_related_workers(&conn, "w", "t", TicketRelatedWorkersQuery::default())
-            .unwrap();
-    assert_eq!(related.items.len(), 2);
-    for (record, (id, role, actor, at)) in related.items.iter().zip([
-        ("first", "worker", "first-actor", "first-time"),
-        ("second", "contributor", "second-actor", "second-time"),
-    ]) {
-        assert_eq!(
-            record,
-            &TicketRelatedWorkerRecord {
-                workspace_id: "w".into(),
-                ticket_id: "t".into(),
-                record_id: format!("legacy-assignment:{id}"),
-                runtime_id: "removed-runtime".into(),
-                worker_id: "removed-worker".into(),
-                actor: actor.into(),
-                at: at.into(),
-                provenance: TicketRelatedWorkerProvenance::LegacyAssignment {
-                    assignment_id: id.into(),
-                    role: role.into()
-                },
-            }
-        );
-    }
-    assert!(rows(&conn, "ticket_current_worker_assignments").is_empty());
-    assert_eq!(rows(&conn, "ticket_assignment_operations").len(), 1);
-    for sql in [
-        "UPDATE typed_ticket_related_workers SET actor='changed'",
-        "DELETE FROM typed_ticket_related_workers",
-        "UPDATE ticket_worker_assignments SET assigned_by='changed' WHERE assignment_id='first'",
-    ] {
-        assert!(conn.execute(sql, []).is_err(), "{sql}");
-    }
-    migrate_sqlite_ticket_schema(&conn).unwrap();
-    verify_sqlite_ticket_schema(&conn).unwrap();
-    assert_eq!(
-        sqlite_ticket_related_workers(&conn, "w", "t", TicketRelatedWorkersQuery::default())
-            .unwrap(),
-        related
-    );
-}
-
-#[test]
-fn post_migration_assignment_capture_rolls_back_with_assignment_and_rejects_partial_inserts() {
-    let conn = post_migration_database();
-    conn.execute_batch("BEGIN IMMEDIATE").unwrap();
-    insert_worker_assignment(&conn, "rolled-back", "worker", "actor", "time").unwrap();
-    assert_eq!(rows(&conn, "ticket_worker_assignments").len(), 1);
-    assert_eq!(
-        sqlite_ticket_related_workers(&conn, "w", "t", TicketRelatedWorkersQuery::default())
-            .unwrap()
-            .items
-            .len(),
-        1
-    );
-    conn.execute_batch("ROLLBACK").unwrap();
-    assert!(rows(&conn, "ticket_worker_assignments").is_empty());
-    assert!(
-        sqlite_ticket_related_workers(&conn, "w", "t", TicketRelatedWorkersQuery::default())
-            .unwrap()
-            .items
-            .is_empty()
-    );
-
-    conn.execute_batch(
-        "CREATE TABLE host_work(value TEXT);
-         CREATE TRIGGER reject_captured_relation BEFORE INSERT ON typed_ticket_related_workers
-         WHEN NEW.record_id='legacy-assignment:rejected'
-         BEGIN SELECT RAISE(ABORT,'injected assignment capture failure'); END;
-         BEGIN IMMEDIATE; INSERT INTO host_work VALUES('pending');",
-    )
-    .unwrap();
-    let error = insert_worker_assignment(&conn, "rejected", "worker", "actor", "time").unwrap_err();
-    assert!(
-        error
-            .to_string()
-            .contains("injected assignment capture failure")
-    );
-    assert!(!conn.is_autocommit());
-    assert!(rows(&conn, "ticket_worker_assignments").is_empty());
-    assert!(rows(&conn, "typed_ticket_related_workers").is_empty());
-    assert_eq!(rows(&conn, "host_work").len(), 1);
-    conn.execute_batch("DROP TRIGGER reject_captured_relation")
-        .unwrap();
-    insert_worker_assignment(&conn, "rejected", "worker", "actor", "time").unwrap();
-    assert_eq!(rows(&conn, "ticket_worker_assignments").len(), 1);
-    assert_eq!(rows(&conn, "typed_ticket_related_workers").len(), 1);
-    conn.execute_batch("COMMIT").unwrap();
-    assert_eq!(
-        sqlite_ticket_related_workers(&conn, "w", "t", TicketRelatedWorkersQuery::default())
-            .unwrap()
-            .items
-            .len(),
-        1
-    );
-    verify_sqlite_ticket_schema(&conn).unwrap();
-}
-
 #[test]
 fn verification_rejects_weakened_owned_guards_receipt_uniqueness_and_foreign_keys() {
     for (from, to) in [
@@ -602,11 +428,10 @@ fn verification_rejects_weakened_owned_guards_receipt_uniqueness_and_foreign_key
             "SELECT RAISE(ABORT,'Ticket related Worker evidence cannot be replaced')",
             "SELECT 1",
         ),
-        ("WHEN NEW.principal_kind='worker'", "WHEN 0"),
     ] {
         let conn = Connection::open_in_memory().unwrap();
         migrate_sqlite_ticket_schema(&conn).unwrap();
-        conn.execute_batch("DROP TRIGGER typed_ticket_related_workers_capture_assignment; DROP TABLE typed_ticket_related_workers")
+        conn.execute_batch("DROP TABLE typed_ticket_related_workers")
             .unwrap();
         conn.execute_batch(&SCHEMA_SQL.replace(from, to)).unwrap();
         let error = verify_sqlite_ticket_schema(&conn).unwrap_err();
