@@ -439,6 +439,15 @@ pub(super) fn contract(op: &str) -> Contract {
             "Read one retained result; it is historical evidence, not new execution authority.",
             vec![p("result_id", true, Shape::String)],
         ),
+        "identity_search" => (
+            "identity_search",
+            "Search Workspace Users and Subjects by display name or stable ID. Use the exact identity for mentions, not the label. Follow next_cursor with unchanged filters. Discovery grants no access.",
+            vec![
+                p("query", false, Shape::String),
+                p("kind", false, enumeration(&["user", "subject"])),
+                page("cursor", "limit"),
+            ],
+        ),
         "tag_list" => (
             "tag_list",
             "List active Workspace classification tags, not Ticket states.",

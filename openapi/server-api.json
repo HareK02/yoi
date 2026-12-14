@@ -24918,6 +24918,93 @@
         ],
         "type": "object"
       },
+      "WorkspaceIdentity": {
+        "additionalProperties": false,
+        "properties": {
+          "display_name": {
+            "type": "string"
+          },
+          "identity": {
+            "$ref": "#/components/schemas/TicketConversationPrincipal"
+          }
+        },
+        "required": [
+          "display_name",
+          "identity"
+        ],
+        "type": "object"
+      },
+      "WorkspaceIdentityKind": {
+        "enum": [
+          "user",
+          "subject"
+        ],
+        "type": "string"
+      },
+      "WorkspaceIdentityPage": {
+        "additionalProperties": false,
+        "properties": {
+          "items": {
+            "items": {
+              "$ref": "#/components/schemas/WorkspaceIdentity"
+            },
+            "type": "array"
+          },
+          "next_cursor": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "items"
+        ],
+        "type": "object"
+      },
+      "WorkspaceIdentityQuery": {
+        "additionalProperties": false,
+        "properties": {
+          "cursor": {
+            "description": "Opaque next_cursor from this Workspace with unchanged filters.",
+            "maxLength": 4096,
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "kind": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/WorkspaceIdentityKind"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Omit for both Users and Subjects."
+          },
+          "limit": {
+            "description": "Page size, defaults to 20.",
+            "format": "uint",
+            "maximum": 50,
+            "minimum": 1,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "query": {
+            "description": "Literal display name or stable ID substring (ASCII case-insensitive); omit to list.",
+            "maxLength": 256,
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "type": "object"
+      },
       "WorkspaceListQuery": {
         "additionalProperties": false,
         "properties": {
@@ -26311,7 +26398,7 @@
   "info": {
     "title": "Yoi Server API",
     "version": "0.1.0",
-    "x-yoi-source-digest": "sha256:bd5ad5c3da4cc053ca119ac45ddf11f8a1412fa278c98c8615d170b7495b0ad9"
+    "x-yoi-source-digest": "sha256:6fbc401802b59eb0b65aba31bf4d524fc0e884bd2a18d15f298e30beba94c8ee"
   },
   "openapi": "3.1.0",
   "paths": {
@@ -35551,6 +35638,100 @@
           },
           {
             "browserSession": []
+          }
+        ]
+      }
+    },
+    "/api/w/{workspace_id}/identities/search": {
+      "post": {
+        "operationId": "workspace_identity_search",
+        "parameters": [
+          {
+            "explode": false,
+            "in": "path",
+            "name": "workspace_id",
+            "required": true,
+            "schema": {
+              "$ref": "#/components/schemas/string"
+            },
+            "style": "simple"
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/WorkspaceIdentityQuery"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/WorkspaceIdentityPage"
+                }
+              }
+            },
+            "description": "Successful response"
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RepositoryApiError"
+                }
+              }
+            },
+            "description": "Error response"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RepositoryApiError"
+                }
+              }
+            },
+            "description": "Error response"
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RepositoryApiError"
+                }
+              }
+            },
+            "description": "Error response"
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RepositoryApiError"
+                }
+              }
+            },
+            "description": "Error response"
+          },
+          "500": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RepositoryApiError"
+                }
+              }
+            },
+            "description": "Error response"
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
           }
         ]
       }

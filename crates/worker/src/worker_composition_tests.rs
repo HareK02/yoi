@@ -155,6 +155,7 @@ async fn ordinary_subject_profile_exposes_coordination_without_execution_or_poli
         "TicketRelatedWorkersQuery",
         "TicketImplementationResult",
         "TicketImplementationResultQuery",
+        "WorkspaceIdentitySearch",
         "NotificationDiagnostics",
         "ShowMergeRequest",
         "WorkdirList",

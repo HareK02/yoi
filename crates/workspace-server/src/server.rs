@@ -8682,6 +8682,9 @@ fn generated_workspace_contract_router(service: ServerApiContractService) -> Rou
         .merge(server_api::server_api_axum::ticket_conversation_comment(
             service.clone(),
         ))
+        .merge(server_api::server_api_axum::workspace_identity_search(
+            service.clone(),
+        ))
         .merge(server_api::server_api_axum::ticket_conversation_candidates(
             service.clone(),
         ))
@@ -13715,6 +13718,26 @@ impl server_api::ServerApi for ServerApiContractService {
                 )
                 .map(server_api::TicketConversationCommentResponse)
                 .map_err(ApiError::into_repository_api_error)
+            })
+            .await
+    }
+
+    async fn workspace_identity_search(
+        &self,
+        context: server_api::ServerRequestContext,
+        workspace_id: String,
+        request: server_api::WorkspaceIdentityQuery,
+    ) -> std::result::Result<server_api::WorkspaceIdentityPage, server_api::RepositoryApiError>
+    {
+        let api = self.workspace_api()?.clone();
+        api.clone()
+            .host_executors
+            .host()
+            .map_err(ApiError::from)
+            .map_err(ApiError::into_repository_api_error)?
+            .run(move || {
+                ticket_conversation::search_on_host(&api, &context, &workspace_id, request)
+                    .map_err(ApiError::into_repository_api_error)
             })
             .await
     }

@@ -800,6 +800,36 @@ impl SubjektivStore {
         })
     }
 
+    // Directory reads must not fetch behavior, permission policy, or deleted identities.
+    // Apply the filter before the keyset limit, including the caller's lookahead row.
+    pub fn search_active_subjects(
+        &self,
+        query: &str,
+        after: Option<&str>,
+        limit: usize,
+    ) -> Result<Vec<(String, String)>> {
+        if !(1..=100).contains(&limit) {
+            return Err(SubjektivError::InvalidRecord(
+                "invalid subject directory limit".into(),
+            ));
+        }
+        self.database.try_with_connection(|connection| {
+            let mut statement = connection.prepare(
+                "SELECT subject_id, role FROM subjects
+                 WHERE state='active' AND NOT EXISTS (
+                    SELECT 1 FROM subject_deletions d WHERE d.subject_id=subjects.subject_id)
+                   AND subject_id > ?1
+                   AND (instr(lower(role),lower(?2)) OR instr(lower(subject_id),lower(?2)))
+                 ORDER BY subject_id LIMIT ?3",
+            )?;
+            Ok(statement
+                .query_map(params![after.unwrap_or_default(), query, limit], |row| {
+                    Ok((row.get(0)?, row.get(1)?))
+                })?
+                .collect::<std::result::Result<Vec<_>, _>>()?)
+        })
+    }
+
     /// Lists the first deterministic bounded page of subjects. Ordering uses
     /// immutable creation time with the host-issued subject id as a total-order
     /// tie breaker.

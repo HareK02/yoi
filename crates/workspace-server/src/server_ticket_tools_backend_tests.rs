@@ -851,3 +851,7 @@ async fn conversation_tool_signed_roundtrip_preserves_reply_and_exact_unknown_re
             .is_err()
     );
 }
+
+mod identity_search {
+    include!("server_identity_search_tests.rs");
+}

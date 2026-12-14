@@ -45,6 +45,7 @@ pub(crate) mod permission_declaration;
 mod authorization_mapping_tests;
 #[cfg(test)]
 mod authorization_support;
+mod identity_search;
 mod implementation_reports;
 fn authorize_ticket_target(
     client: &dyn WorkspaceClient,
@@ -614,6 +615,7 @@ fn workspace_ticket_decision_definition(
 fn workspace_ticket_tool_description(name: &str) -> String {
     match name {
         "TicketCaseUpdate" => TICKET_CASE_UPDATE_DESCRIPTION.into(),
+        identity_search::NAME => identity_search::DESCRIPTION.into(),
         "NotificationDiagnostics" => notification_diagnostics::DESCRIPTION.into(),
         name if related_workers_public::TOOL_NAMES.contains(&name) => {
             related_workers_public::description(name).into()
@@ -785,6 +787,9 @@ impl TicketFeatureAccess {
                     }),
             )
             .chain(
+                std::iter::once(identity_search::NAME).filter(|_| self.authoring || self.workflow),
+            )
+            .chain(
                 std::iter::once(notification_diagnostics::NAME)
                     .filter(|_| self.reads_coordination()),
             )
@@ -847,6 +852,7 @@ const WORKSPACE_AUTHORING_TOOL_NAMES: &[&str] = &[
     "TicketImplementationResultQuery",
     "TicketRelatedWorkerAdd",
     "TicketRelatedWorkersQuery",
+    "WorkspaceIdentitySearch",
     "NotificationDiagnostics",
     "TicketParentSet",
     "TicketChildrenQuery",
@@ -870,6 +876,7 @@ const WORKFLOW_TOOL_NAMES: &[&str] = &[
     "TicketImplementationResultQuery",
     "TicketRelatedWorkerAdd",
     "TicketRelatedWorkersQuery",
+    "WorkspaceIdentitySearch",
     "NotificationDiagnostics",
     "TicketParentSet",
     "TicketChildrenQuery",
@@ -1924,6 +1931,12 @@ fn native_ticket_operation(tool_name: &str) -> Option<NativeTicketOperation> {
             identity_field: Some("ticket"),
             mutating: false,
         },
+        identity_search::NAME => NativeTicketOperation {
+            operation: "identity_search",
+            surface: NativeTicketSurface::Collection,
+            identity_field: None,
+            mutating: false,
+        },
         "NotificationDiagnostics" => NativeTicketOperation {
             operation: "notification_diagnostics",
             surface: NativeTicketSurface::Collection,
@@ -2032,6 +2045,9 @@ pub(crate) fn enabled_ticket_definitions(
         if allowed.contains(&kind.name()) {
             definitions.push(related_workers_public::definition(client.clone(), kind));
         }
+    }
+    if allowed.contains(&identity_search::NAME) {
+        definitions.push(identity_search::definition(client.clone()));
     }
     if allowed.contains(&notification_diagnostics::NAME) {
         definitions.push(notification_diagnostics::definition(client.clone()));
@@ -2349,6 +2365,14 @@ async fn execute_native_ticket_tool(
     .await
     {
         return value.map_err(map_ticket_tool_error);
+    }
+    if tool.name == identity_search::NAME {
+        let query = serde_json::from_value(input).map_err(|error| {
+            map_ticket_tool_error(ToolError::InvalidArgument(error.to_string()))
+        })?;
+        return identity_search::search(tool.client.clone(), query)
+            .await
+            .map_err(map_ticket_tool_error);
     }
     if let Some(value) = notification_diagnostics::execute_native_value(
         tool.client.clone(),

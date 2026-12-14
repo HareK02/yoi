@@ -207,6 +207,7 @@ const WORK_COORDINATION_KEYS: &[&str] = &[
     "ticket.event.add",
     "ticket.case.update",
     "ticket.dependency.check",
+    "ticket.identity.search",
     "ticket.tag.list",
     "ticket.tag.create",
     "ticket.tag.rename",

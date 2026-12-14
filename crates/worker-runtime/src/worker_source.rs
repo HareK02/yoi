@@ -720,6 +720,9 @@ impl WorkspaceClient for RuntimeOwnedWorkspaceClient {
                         WorkspaceServerOperation::WorkerControlWorkdirStatus(request) => generated_workspace_response(
                             client.worker_workdir_status(workspace_id, request).await,
                         ),
+                        WorkspaceServerOperation::IdentitySearch(request) => generated_workspace_response(
+                            client.workspace_identity_search(workspace_id, request).await,
+                        ),
                         WorkspaceServerOperation::TicketRelatedWorkerAdd { ticket_id, request } => {
                             generated_workspace_response(
                                 client
