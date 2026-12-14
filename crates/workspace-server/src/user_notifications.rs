@@ -153,7 +153,7 @@ mod tests {
                         [],
                         |r| r.get::<_, i64>(0)
                     )?,
-                    156
+                    crate::store::LATEST_SCHEMA_VERSION
                 );
                 assert_eq!(
                     c.query_row("SELECT COUNT(*) FROM user_notifications", [], |r| r
@@ -165,5 +165,56 @@ mod tests {
             .unwrap();
         drop(store);
         drop(crate::SqliteWorkspaceStore::open_for_test(&path).unwrap());
+    }
+    #[test]
+    fn retained_user_mention_imports_once_through_ticket_retirement() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("workspace.db");
+        crate::store::prepare_retained_test_schema(&path, 155);
+        Connection::open(&path).unwrap().execute_batch(r#"
+            INSERT INTO accounts(account_id,kind,handle,display_name,created_at,updated_at)
+            VALUES('owner','user','owner','Owner','1','1');
+            INSERT INTO workspaces(workspace_id,owner_account_id,display_name,state,created_at,updated_at)
+            VALUES('w','owner','Workspace','active','1','1');
+            INSERT INTO typed_tickets(workspace_id,ticket_id,slug,title,status,kind,priority,workflow_state,workflow_state_explicit,updated_at)
+            VALUES('w','t','t','Ticket','open','task','normal','open',1,'1');
+            INSERT INTO typed_ticket_events(workspace_id,ticket_id,event_index,event_ref,kind,heading,body,author,at)
+            VALUES('w','t',0,'ref','comment','Comment','Mention','author','1');
+            INSERT INTO notification_sources(workspace_id,ticket_id,input_event_id,role,assignment_id,kind,event_index,facts_json)
+            VALUES('w','t','event','conversation_user','','comment',0,
+                '{"principal_id":"owner","principal_kind":"user","conversation":{"post_ref":"ref"}}');
+        "#).unwrap();
+        for _ in 0..2 {
+            let store = crate::SqliteWorkspaceStore::open_for_test(&path).unwrap();
+            store
+                .with_conn(|c| {
+                    let versions: i64 = c.query_row(
+                        "SELECT count(*) FROM __yoi_schema_migrations WHERE version IN (156,157)",
+                        [],
+                        |r| r.get(0),
+                    )?;
+                    assert_eq!(versions, 2);
+                    let changes: i64 =
+                        c.query_row("SELECT count(*) FROM user_notification_changes", [], |r| {
+                            r.get(0)
+                        })?;
+                    assert_eq!(changes, 1);
+                    let target: String = c.query_row(
+                        "SELECT target_json FROM user_notifications
+                     WHERE workspace_id='w' AND account_id='owner' AND source_event_id='event'",
+                        [],
+                        |r| r.get(0),
+                    )?;
+                    assert_eq!(
+                        serde_json::from_str::<Target>(&target).unwrap(),
+                        Target::TicketPost {
+                            ticket_id: "t".into(),
+                            event_ref: "ref".into()
+                        }
+                    );
+                    Ok(())
+                })
+                .unwrap();
+        }
     }
 }

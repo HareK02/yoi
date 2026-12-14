@@ -172,7 +172,7 @@ mod passkey_addition_code;
 mod workspace_members;
 use protocol::feature_initialization::FeatureInitializations;
 pub(crate) use workspace_members::require_member;
-const LATEST_SCHEMA_VERSION: i64 = 157;
+pub(crate) const LATEST_SCHEMA_VERSION: i64 = 157;
 #[path = "store/branch_convergence.rs"]
 mod branch_convergence;
 #[path = "store/external_workdir_owner.rs"]
@@ -16087,6 +16087,12 @@ mod tests {
         }
         if version >= 154 {
             backend_job_result_handling::converge(&conn).unwrap();
+        }
+        if version >= 155 {
+            job_repository_convergence::migrate(&conn).unwrap();
+        }
+        if version >= 156 {
+            crate::user_notifications::migrate(&conn).unwrap();
         }
         storage_formats::verify_history(&conn, version).unwrap();
     }
