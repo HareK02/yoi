@@ -14,8 +14,8 @@
 | Committed origin | Capture / decision owner | Recipient and negative outcomes | Delivery / recovery / evidence |
 | --- | --- | --- | --- |
 | Ticketの会話 | 投稿時に上記の専用経路で保存 | 明示したUser・Subject | 個人通知とSubjectの受付証拠を区別する。 |
-| MR review・担当変更・コメント・merge・source観測・公開操作の保存結果 | MR transaction／source観測／publication保存trigger → 共通routing | MR担当WorkerはTicketの会話参加者から推測しない。コメントはattentionであり、承認・完了・結果へ分類し直さない。 | 保存した宛先・MR担当の操作IDと配送時の権限を再確認する。受信者は現在のMR・担当・公開結果を再読する。 |
-| 実装結果・引継ぎ・阻害要因 | 認証されたWorkspace Workerの`TicketImplementationResult` | 通常コメントから推定しない。MRは必須でない。 | 結果と通知元を一緒に保存する。宛先や受付の有無と報告の成立は別である。 |
+| MR review・担当変更・コメント・merge・source観測・公開操作の保存結果 | MR transaction／source観測／publication保存trigger → 共通routing | 保存時点のMR担当Workerを記録し、Ticketの会話参加者から推測しない。コメントはattentionであり、承認・完了・結果へ分類し直さない。 | 保存した宛先・MR担当の操作IDと配送時の権限を再確認する。受信者は現在のMR・担当・公開結果を再読する。 |
+| 実装結果・引継ぎ・阻害要因 | 認証されたWorkspace Workerの`TicketImplementationResult` | 通常コメントから推定しない。MRは必須でない。 | 結果と通知元を一緒に保存する。会話参加者を暗黙の宛先にせず、宛先なし（`no_recipient`）でも報告は成立する。 |
 | Backend Job accepted result | Result transaction → `notification_routing::jobs` | Fixed recipient, not selected anew during recovery. No target, checker no-findings and stale content suppress without ACK. Domain validation/rendering remains in the adapter. | Common request/ACK/failure ledger, fixed bytes/recipient, startup and periodic recovery; `job_notification_tests.rs` and `server_job_notification_tests.rs`. |
 | Explicit WorkerNotify/WorkerSendInput | Authenticated caller | Explicit communication, not automatic business routing. | Existing Worker control boundary; not inferred from Ticket activity. |
 | Internal SubWorker → parent / Web subscriptions | Parent-owned execution / UI synchronization | Separate ownership and authorization. | Not migrated into business-notification routing. |
@@ -103,7 +103,7 @@ Useful focused checks:
 cargo test -p yoi-workspace-server --lib notification_diagnostics
 cargo test -p yoi-workspace-server --lib job_notification
 cargo test -p yoi-workspace-server --lib implementation_result
-cargo test -p yoi-workspace-server --lib mr_result_recovery_and_handoff
+cargo test -p yoi-workspace-server --lib mr_notification_
 cargo test -p yoi-workspace-server --lib notification_registration
 cargo test -p yoi-workspace-server --lib ticket_conversation_delivery::tests
 cargo test -p yoi-workspace-server --lib server::tests::ticket_conversation_tests::

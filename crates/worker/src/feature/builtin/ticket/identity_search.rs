@@ -5,7 +5,7 @@ use server_api::{
 };
 
 pub(super) const NAME: &str = "WorkspaceIdentitySearch";
-pub(super) const DESCRIPTION: &str = "Search Workspace Users and Subjects by display name or stable ID (not just Ticket participants). Requires current Subject body and directory read permission. Continue with next_cursor and unchanged filters until null. Confirm ambiguous names; copy only the chosen item's identity into TicketComment.mentions with a stable operation_key. Discovery does not establish Ticket eligibility, assign work or grant access.";
+pub(super) const DESCRIPTION: &str = "Search Workspace Users and Subjects by display name or stable ID (not just Ticket participants). Requires current Subject body and Workspace ticket.identity.search. Query is limited to 256 UTF-8 bytes without controls. Pass next_cursor as cursor with unchanged filters until null. Confirm ambiguous names; copy only the chosen item's identity into TicketComment.mentions with a stable operation_key. Discovery does not establish Ticket eligibility, assign work or grant access.";
 
 struct Search(Arc<dyn WorkspaceClient>);
 

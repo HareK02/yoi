@@ -441,7 +441,7 @@ pub(super) fn contract(op: &str) -> Contract {
         ),
         "identity_search" => (
             "identity_search",
-            "Search Workspace Users and Subjects by display name or stable ID. Use the exact identity for mentions, not the label. Follow next_cursor with unchanged filters. Discovery grants no access.",
+            "Search Workspace Users and Subjects by display name or stable ID. Requires current Subject body and ticket.identity.search. Use page.limit (1..50, default 20); pass next_cursor as page.cursor with unchanged filters. Copy each chosen identity, not the label, into comment mentions. Discovery grants no access.",
             vec![
                 p("query", false, Shape::String),
                 p("kind", false, enumeration(&["user", "subject"])),
