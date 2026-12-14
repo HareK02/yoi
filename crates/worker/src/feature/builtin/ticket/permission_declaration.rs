@@ -37,6 +37,11 @@ pub(crate) const DECLARATION: BuiltinPermissionDeclaration = BuiltinPermissionDe
             sets: &["implementer", "companion"],
         },
         BuiltinPermissionOperation {
+            key: "ticket.identity.search",
+            description: "Read Workspace User and Subject display names and stable IDs for conversation.",
+            sets: &["companion", "work-coordination"],
+        },
+        BuiltinPermissionOperation {
             key: "ticket.tag.list",
             description: "Read Workspace classification tags.",
             sets: &["implementer", "companion", "work-coordination"],

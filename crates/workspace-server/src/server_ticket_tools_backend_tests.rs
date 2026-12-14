@@ -983,3 +983,7 @@ async fn conversation_tool_signed_roundtrip_preserves_reply_and_exact_unknown_re
     let mut changed = input; changed["body"] = "Not the original input".into();
     assert!(surface.call("TicketComment",changed,context("conversation-changed")).await.is_err());
 }
+
+mod identity_search {
+    include!("server_identity_search_tests.rs");
+}

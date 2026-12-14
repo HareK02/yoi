@@ -727,6 +727,8 @@ impl_openapi_schema!(
     TicketThreadEventRequest,
     TicketConversationCommentRequest,
     TicketConversationCommentResponse,
+    WorkspaceIdentityQuery,
+    WorkspaceIdentityPage,
     TicketConversationDirectoryQuery,
     TicketConversationDirectory,
     WorkspaceTicketTagListRequest,
@@ -4179,6 +4181,13 @@ pub trait ServerApi {
         #[path] id: String,
         #[body] request: TicketConversationCommentRequest,
     ) -> Result<TicketConversationCommentResponse, RepositoryApiError>;
+    #[post("/api/w/{workspace_id}/identities/search", status = 200, error_status = 400, additional_error_statuses = [401, 403, 404, 500], bearer_auth = true)]
+    async fn workspace_identity_search(
+        &self,
+        #[extension] context: ServerRequestContext,
+        #[path] workspace_id: String,
+        #[body] request: WorkspaceIdentityQuery,
+    ) -> Result<WorkspaceIdentityPage, RepositoryApiError>;
     #[get("/api/w/{workspace_id}/tickets/{id}/conversation-candidates", status = 200, error_status = 400, additional_error_statuses = [401, 403, 404, 500], bearer_auth = true, browser_auth = true)]
     async fn ticket_conversation_candidates(
         &self,
@@ -9563,6 +9572,67 @@ pub struct TicketConversationCommentRequest {
     pub mentions: Vec<ticket::TicketConversationPrincipal>,
     #[serde(default)]
     pub reply_to: Option<String>,
+}
+
+#[derive(Debug, Copy, Clone, Serialize, Deserialize, PartialEq, Eq, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum WorkspaceIdentityKind {
+    User,
+    Subject,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct WorkspaceIdentityQuery {
+    /// Literal display name or stable ID substring (ASCII case-insensitive); omit to list.
+    #[schemars(length(max = 256))]
+    pub query: Option<String>,
+    /// Omit for both Users and Subjects.
+    pub kind: Option<WorkspaceIdentityKind>,
+    /// Page size, defaults to 20.
+    #[schemars(range(min = 1, max = 50))]
+    pub limit: Option<usize>,
+    /// Opaque next_cursor from this Workspace with unchanged filters.
+    #[schemars(length(max = 4096))]
+    pub cursor: Option<String>,
+}
+
+impl WorkspaceIdentityQuery {
+    pub fn page_size(&self) -> Result<usize, &'static str> {
+        let limit = self.limit.unwrap_or(20);
+        if !(1..=50).contains(&limit) {
+            return Err("limit must be 1..50");
+        }
+        if self
+            .query
+            .as_ref()
+            .is_some_and(|s| s.len() > 256 || s.chars().any(char::is_control))
+        {
+            return Err("query must be at most 256 UTF-8 bytes without controls");
+        }
+        if self
+            .cursor
+            .as_ref()
+            .is_some_and(|s| s.is_empty() || s.len() > 4096)
+        {
+            return Err("invalid directory cursor length");
+        }
+        Ok(limit)
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct WorkspaceIdentity {
+    pub display_name: String,
+    pub identity: ticket::TicketConversationPrincipal,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct WorkspaceIdentityPage {
+    pub items: Vec<WorkspaceIdentity>,
+    pub next_cursor: Option<String>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq, JsonSchema)]

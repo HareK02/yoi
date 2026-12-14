@@ -840,6 +840,7 @@ pub struct WorkspaceWorkerDiscoveryRequest {
 
 #[derive(Debug, Clone)]
 pub enum WorkspaceServerOperation {
+    IdentitySearch(server_api::WorkspaceIdentityQuery),
     TicketRelatedWorkerAdd {
         ticket_id: String,
         request: server_api::TicketRelatedWorkerAddRequest,
@@ -1000,6 +1001,9 @@ fn workspace_server_operation_request(
     let workspace_id = encode_workspace_path_segment(workspace_id);
     let base = format!("/api/w/{workspace_id}");
     match operation {
+        WorkspaceServerOperation::IdentitySearch(request) => {
+            workspace_server_json_request(format!("{base}/identities/search"), &request)
+        }
         WorkspaceServerOperation::TicketRelatedWorkerAdd { ticket_id, request } => {
             workspace_server_json_request(
                 format!(
