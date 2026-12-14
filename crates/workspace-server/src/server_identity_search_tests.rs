@@ -6,8 +6,7 @@ use serde_json::json;
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn identity_search_pages_namesakes_and_passes_exact_identities_to_comments() {
     let dir = tempfile::tempdir().unwrap();
-    let (api, _, identity, source, ticket) = tracking_fixture(dir.path()).await;
-    let subject = current_assignment_subject_source(&api, &source).unwrap();
+    let (api, subject, identity, source, ticket) = ticket_tools_fixture(dir.path(), &[]).await;
     set_test_subject_policy_as_owner(
         &api,
         &subject,
