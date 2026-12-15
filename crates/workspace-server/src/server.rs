@@ -3258,10 +3258,19 @@ impl WorkerRemovalService {
                 // Only an observed inactive lifecycle can authorize preparation.
                 let stopped = worker.state.eq_ignore_ascii_case("stopped");
                 match (worker.lifecycle, stopped) {
+                    (Some(Stopped | NotStarted), true)
+                        if worker.observation
+                            != runtime_api::WorkerObservationState::Unavailable
+                            || worker.worker_state.is_some() =>
+                    {
+                        C::InvalidResponse
+                    }
                     (Some(Active), true) | (Some(Stopped | NotStarted), false) => {
                         C::InvalidResponse
                     }
-                    (Some(Active | Stopped | NotStarted), _) if worker.availability == Observed => {
+                    (Some(Active), false) | (Some(Stopped | NotStarted), true)
+                        if worker.availability == Observed =>
+                    {
                         return Ok(worker);
                     }
                     _ => C::ExecutionUnavailable,

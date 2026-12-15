@@ -128,6 +128,43 @@ async fn worker_remove_lookup_distinguishes_missing_unobserved_and_denied() {
                     detail["worker"]["lifecycle"] = json!("recovery_required");
                 } else if mode == 15 {
                     detail["worker"]["status"] = json!("running");
+                } else if mode == 16 {
+                    use workdir::management_failure::{
+                        WorkdirManagementFailure, WorkdirManagementOperation,
+                        WorkdirManagementReason,
+                    };
+                    let problem = runtime_api::management_failure::management_problem(
+                        WorkdirManagementFailure {
+                            operation: WorkdirManagementOperation::Cleanup,
+                            reason: WorkdirManagementReason::NotFound,
+                        },
+                    )
+                    .unwrap();
+                    assert_eq!(problem.status, 404);
+                    return Response::builder()
+                        .status(problem.status)
+                        .header("content-type", problem.content_type)
+                        .body(axum::body::Body::from(problem.body.to_vec()))
+                        .unwrap();
+                } else if matches!(mode, 17..=19) {
+                    if mode != 19 {
+                        detail["worker"]["observation"] =
+                            json!(runtime_api::WorkerObservationState::Current {
+                                state_sequence: 1
+                            });
+                    }
+                    if mode != 18 {
+                        detail["worker"]["worker_state"] = json!(protocol::WorkerStateSnapshot {
+                            state_sequence: 1,
+                            state: protocol::WorkerState::Busy(protocol::WorkerBusyState::Run(
+                                protocol::WorkerRunState::Running
+                            )),
+                            ..protocol::WorkerStateSnapshot::initial()
+                        });
+                    }
+                    if mode == 18 {
+                        detail["worker"]["lifecycle"] = json!("not_started");
+                    }
                 }
                 let worker = detail.to_string();
                 let (status, media, body) = match mode {
@@ -188,6 +225,10 @@ async fn worker_remove_lookup_distinguishes_missing_unobserved_and_denied() {
         Cause::InvalidResponse,
         Cause::ExecutionUnavailable,
         Cause::InvalidResponse,
+        Cause::InvalidResponse, // A Workdir NotFound is not Worker absence.
+        Cause::InvalidResponse, // Stopped with current running snapshot.
+        Cause::InvalidResponse, // NotStarted claiming a current execution.
+        Cause::InvalidResponse, // Stopped with a stray controller snapshot.
     ];
     for (mode, expected) in failures.into_iter().enumerate() {
         index.store(mode, SeqCst);

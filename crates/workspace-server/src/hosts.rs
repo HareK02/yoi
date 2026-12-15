@@ -9848,9 +9848,19 @@ fn embedded_control_cause(error: &EmbeddedRuntimeError) -> RuntimeControlCause {
 fn remote_lookup_cause(
     error: &runtime_api::client_support::ClientError<runtime_api::RuntimeApiError>,
 ) -> RuntimeControlCause {
-    if matches!(error, runtime_api::client_support::ClientError::Public { status, error } if *status == StatusCode::NOT_FOUND && error.control_cause().is_none() && error.create_failure().is_none())
-    {
-        return RuntimeControlCause::WorkerMissing;
+    if let runtime_api::client_support::ClientError::Public { status, error } = error {
+        // The shared decoder also accepts Workdir Problems. They are never
+        // evidence about a Worker, even when the other resource is missing.
+        if error.management_cause().is_some() {
+            return RuntimeControlCause::InvalidResponse;
+        }
+        if *status == StatusCode::NOT_FOUND
+            && error.control_cause().is_none()
+            && error.create_failure().is_none()
+            && error.error.startup.is_none()
+        {
+            return RuntimeControlCause::WorkerMissing;
+        }
     }
     remote_control_cause(error)
 }
