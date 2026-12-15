@@ -94,6 +94,7 @@ async fn deletion_owner_scope_exact_retry_and_subject_isolation() {
     assert_eq!(status, StatusCode::OK, "{body}");
     assert_eq!(body["completed"], true);
     assert!(store.subject(&subject.id).unwrap().is_none());
+    assert!(body.get("removal_lookup").is_none());
     assert_eq!(
         store.subject(&other.id).unwrap().unwrap().behavior_md,
         "unchanged"
@@ -263,6 +264,7 @@ async fn unconfirmed_worker_shutdown_is_not_completion_and_exact_retry_converges
     .await;
     assert_eq!(status, StatusCode::OK, "{body}");
     assert_eq!(body["completed"], false);
+    assert!(body.get("removal_lookup").is_none());
     assert!(store.subject(&subject.id).unwrap().is_none());
     assert!(
         !store
@@ -1816,4 +1818,149 @@ async fn body_archive_subject_deletion(completed_metadata_purge: bool, partial_r
             .unwrap()
             .completed
     );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 3)]
+async fn removal_lookup_subject_fence_survives_child_failure_and_authorized_replay() {
+    use crate::hosts::{RemoteRuntimeConfig, RemoteWorkerRuntime};
+    use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
+
+    let temp = tempfile::tempdir().unwrap();
+    let (api, _execution) = test_api_with_recording_backend(temp.path()).await;
+    let store = open_subjektiv_store(&api).unwrap();
+    let subject = store
+        .create_subject(crate::subjektiv::SubjectRole::new("pending lookup").unwrap())
+        .unwrap();
+    let owner = seed_test_workspace_owner_token(api.store.as_ref(), "lookup-owner").await;
+    let stranger = seed_test_api_token(api.store.as_ref(), "lookup-stranger");
+    register_test_runtime(&api, "runtime-test").await;
+    let reserved = api
+        .config_store
+        .reserve_worker_create(
+            TEST_WORKSPACE_ID,
+            "runtime-test",
+            "subject-lookup",
+            &"f".repeat(64),
+            Some(&format!("subjektiv:{}", subject.id)),
+        )
+        .unwrap();
+    let worker = RuntimeWorkerRef::new("runtime-test", reserved.worker_id.to_string());
+    let fences = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let gets = Arc::new(AtomicUsize::new(0));
+    let other = Arc::new(AtomicUsize::new(0));
+    // Only substitute the Runtime: echo its exact fence, confirm an inactive
+    // Worker twice, then fail the fresh WorkerRemove observation on each attempt.
+    let router = axum::Router::new()
+        .route("/v1/subject-delete-worker", axum::routing::post({
+            let fences = fences.clone();
+            move |Json(request): Json<runtime_api::SubjectDeleteWorkerRequest>| async move {
+                fences.lock().unwrap().push(request.clone());
+                Json(runtime_api::SubjectDeleteWorkerResponse {
+                    workspace_id: request.workspace_id, worker_id: request.worker_id,
+                    create_fingerprint: request.create_fingerprint, operation_id: request.operation_id,
+                    originals_absent: false, completed_removal: None, pending_removal: None,
+                })
+            }
+        }))
+        .fallback({
+            let (gets, other) = (gets.clone(), other.clone());
+            let path = format!("/v1/workers/{}", worker.worker_id);
+            let detail = json!({"worker": {
+                "worker_ref":{"worker_id":worker.worker_id},"worker_id":worker.worker_id,
+                "status":"stopped","lifecycle":"stopped","execution_metadata_available":true,
+                "workspace_id":TEST_WORKSPACE_ID,"profile":{"kind":"builtin","value":"companion"},
+                "profile_source":{"id":"fixture","digest":"digest","size_bytes":0,
+                "source_graph":{"source_count":0,"total_source_bytes":0,"entrypoints":{},"import_count":0}}
+            }});
+            move |method: axum::http::Method, uri: axum::http::Uri| {
+                let (gets, other, path, detail) = (gets.clone(), other.clone(), path.clone(), detail.clone());
+                async move {
+                    if method != axum::http::Method::GET || uri.path() != path {
+                        other.fetch_add(1, SeqCst);
+                        return StatusCode::BAD_REQUEST.into_response();
+                    }
+                    match gets.fetch_add(1, SeqCst) {
+                        2 => (StatusCode::NOT_FOUND, axum::response::Html("private-canary")).into_response(),
+                        5 => (StatusCode::NOT_FOUND, Json(json!({"error":{"code":"changed","message":"private-canary"}}))).into_response(),
+                        _ => Json(detail).into_response(),
+                    }
+                }
+            }
+        });
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    let peer = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+    api.runtime.register_or_replace(
+        RemoteWorkerRuntime::new(
+            RemoteRuntimeConfig::new(
+                "runtime-test",
+                "subject lookup",
+                url,
+                Some("fixture".into()),
+            ),
+            TEST_WORKSPACE_ID.into(),
+            "http://127.0.0.1:8787".into(),
+        )
+        .unwrap(),
+    );
+    let operation = "delete-lookup";
+    let mut references = std::collections::HashSet::new();
+    for (index, cause) in ["invalid_response", "worker_missing"]
+        .into_iter()
+        .enumerate()
+    {
+        let (status, body) = delete_request(
+            &api,
+            &subject.id,
+            operation,
+            Some(&owner),
+            TEST_WORKSPACE_ID,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(gets.load(SeqCst), 3 * (index + 1), "{body}");
+        let correlation = body["removal_lookup"]["correlation"].as_str().unwrap();
+        assert_eq!(
+            uuid::Uuid::parse_str(correlation)
+                .unwrap()
+                .get_version_num(),
+            7
+        );
+        assert!(references.insert(correlation.to_owned()));
+        assert_eq!(
+            body,
+            json!({"subject_id":subject.id,"operation_id":operation,"completed":false,
+            "removal_lookup":{"stage":"target_lookup","cause":cause,"correlation":correlation}})
+        );
+        let saved = store.subject_deletion(&subject.id).unwrap().unwrap();
+        assert_eq!(saved.operation_id, operation);
+        assert!(!saved.completed);
+        assert!(store.subject(&subject.id).unwrap().is_none());
+        assert!(
+            api.store
+                .recover_worker_removal_plan(TEST_WORKSPACE_ID, &worker)
+                .unwrap()
+                .is_none()
+        );
+        for (token, key, expected) in [
+            (&stranger, operation, StatusCode::FORBIDDEN),
+            (&owner, "changed-operation", StatusCode::CONFLICT),
+        ] {
+            let (status, denied) =
+                delete_request(&api, &subject.id, key, Some(token), TEST_WORKSPACE_ID).await;
+            assert_eq!(status, expected, "{denied}");
+            assert!(denied.get("removal_lookup").is_none());
+            assert!(!denied.to_string().contains(correlation));
+        }
+        assert_eq!(gets.load(SeqCst), 3 * (index + 1));
+        assert_eq!(
+            other.load(SeqCst),
+            0,
+            "no inventory, retention or unrelated call"
+        );
+    }
+    let fences = fences.lock().unwrap();
+    assert_eq!(fences.len(), 2);
+    assert_eq!(fences[0], fences[1]);
+    peer.abort();
 }

@@ -76,7 +76,7 @@ export type SubjektivSubjectCreateRequest = { operation_id: string, role: string
 
 export type SubjektivSubjectDeleteRequest = { operation_id: string, };
 
-export type SubjektivSubjectDeleteResponse = { subject_id: string, operation_id: string, completed: boolean, };
+export type SubjektivSubjectDeleteResponse = { subject_id: string, operation_id: string, completed: boolean, removal_lookup?: { stage: "target_lookup", cause: import("./runtime-api.ts").RuntimeControlCause, correlation: string, }, };
 
 export type SubjektivSubjectBehaviorUpdateRequest = { expected_behavior_md: string, behavior_md: string, };
 

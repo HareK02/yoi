@@ -48,6 +48,57 @@ Deno.test("Subject deletion uses DELETE with the same request after fence-only s
     body: '{"operation_id":"same-operation"}',
   }]);
 });
+Deno.test("Subject deletion only accepts a bounded Worker lookup on the matching pending fence", async () => {
+  const correlation = "019b0012-9cab-7fff-9d33-9a33bd103abb";
+  const lookup = { stage: "target_lookup", cause: "timed_out", correlation };
+  const pending = {
+    subject_id: "s",
+    operation_id: "op",
+    completed: false,
+    removal_lookup: lookup,
+  };
+  const receive = (payload: unknown) =>
+    deleteSubjektivSubject(
+      (() => Promise.resolve(Response.json(payload))) as typeof fetch,
+      "w",
+      "s",
+      { operation_id: "op" },
+    );
+  equal(await receive(pending), pending);
+  for (
+    const payload of [
+      { ...pending, completed: true },
+      { ...pending, subject_id: "other" },
+      { ...pending, operation_id: "other" },
+      ...[
+        null,
+        [],
+        { ...lookup, stage: "delete" },
+        { ...lookup, cause: null },
+        { ...lookup, cause: "private cause" },
+        { ...lookup, raw: "private body" },
+        { stage: lookup.stage, cause: lookup.cause },
+        { ...lookup, correlation: [correlation] },
+        { ...lookup, correlation: correlation.toUpperCase() },
+        { ...lookup, correlation: correlation.replace("-7", "-4") },
+        { ...lookup, correlation: correlation.replace("-9d", "-cd") },
+        { ...lookup, correlation: correlation + "\n" },
+      ].map((removal_lookup) => ({ ...pending, removal_lookup })),
+    ]
+  ) {
+    try {
+      await receive(payload);
+    } catch (error) {
+      if (!(error instanceof SubjektivSubjectDeleteError)) throw error;
+      equal(error.kind, "unknown_outcome");
+      equal(error.message.includes("private"), false);
+      continue;
+    }
+    throw new Error(
+      `Accepted malformed pending lookup: ${JSON.stringify(payload)}`,
+    );
+  }
+});
 Deno.test("Subject deletion never confirms a malformed or wrong-target response", () => {
   for (
     const payload of [
@@ -76,7 +127,10 @@ Deno.test("Subject deletion classifies rejection separately from unknown transpo
       {
         fetcher: () =>
           Promise.resolve(
-            Response.json({ error: "forbidden" }, { status: 403 }),
+            Response.json(
+              { error: "private body", message: "private message" },
+              { status: 403 },
+            ),
           ),
         kind: "rejected",
       },
@@ -114,6 +168,7 @@ Deno.test("Subject deletion classifies rejection separately from unknown transpo
     } catch (error) {
       if (!(error instanceof SubjektivSubjectDeleteError)) throw error;
       equal(error.kind, item.kind);
+      equal(error.message.includes("private"), false);
       continue;
     }
     throw new Error("Unexpected success");

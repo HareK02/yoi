@@ -3,7 +3,7 @@
   import { untrack } from 'svelte';
   import { deleteSubjektivSubject, SubjektivSubjectDeleteError } from './api.ts';
   import { clearSubjectDeleteAttempt, readSubjectDeleteAttempt, saveSubjectDeleteAttempt, type SubjectDeleteAttempt } from './subject-delete.ts';
-  import type { SubjektivSubjectResponse } from '#lib/generated/memory-api.ts';
+  import type { SubjektivSubjectDeleteResponse, SubjektivSubjectResponse } from '#lib/generated/memory-api.ts';
 
   let { workspaceId, subjectId, subject, onstarted }: {
     workspaceId: string;
@@ -12,6 +12,7 @@
     onstarted: () => void;
   } = $props();
   let attempt = $state<SubjectDeleteAttempt | null>(null);
+  let removalLookup = $state<SubjektivSubjectDeleteResponse['removal_lookup']>();
   let phase = $state<'idle' | 'confirming' | 'running' | 'pending' | 'unknown' | 'failed' | 'completed'>('idle');
   let confirmed = $state(false);
   let error = $state<string | null>(null);
@@ -26,6 +27,7 @@
       identity = next;
       generation += 1;
       attempt = null;
+      removalLookup = undefined;
       phase = 'idle';
       confirmed = false;
       error = null;
@@ -36,9 +38,9 @@
           phase = 'unknown';
           onstarted();
         }
-      } catch (cause) {
+      } catch {
         storageError = true;
-        error = cause instanceof Error ? cause.message : 'Cannot read the saved deletion request. Do not start a new request.';
+        error = 'Cannot read the saved deletion request. Do not start a new request.';
       }
     });
   });
@@ -57,6 +59,7 @@
       return;
     }
     attempt = request;
+    removalLookup = undefined;
     phase = 'running';
     error = null;
     onstarted();
@@ -68,11 +71,12 @@
         catch { /* 消去できなくても残るのは同一keyだけ。本文や成功状態は保存しない。 */ }
       }
       if (!current()) return;
+      removalLookup = result.removal_lookup;
       phase = result.completed ? 'completed' : 'pending';
     } catch (cause) {
       if (!current()) return;
       phase = cause instanceof SubjektivSubjectDeleteError && cause.kind === 'rejected' ? 'failed' : 'unknown';
-      error = cause instanceof Error ? cause.message : 'The deletion outcome is unknown.';
+      error = cause instanceof SubjektivSubjectDeleteError ? cause.message : 'The deletion outcome is unknown.';
     }
   }
 </script>
@@ -101,7 +105,16 @@
     {:else if phase === 'running'}
       <p role="status">Deleting… Waiting for stop and erasure confirmation. Do not treat this as completed.</p>
     {:else if phase === 'pending'}
-      <p role="status"><strong>Deletion started; completion unconfirmed.</strong> The deletion fence is saved and the Subject is hidden from reads/lists. External stopping or erasure is not yet confirmed. Retry the same request to continue.</p>
+      <p role="status">
+        <strong>Deletion started; completion unconfirmed.</strong> The deletion fence is saved and the Subject is hidden from reads/lists. External stopping or erasure is not yet confirmed. Retry the same request to continue.
+        {#if removalLookup}
+          <span class="removal-lookup">
+            The Worker could not be verified for removal.<br />
+            Stage: <code>{removalLookup.stage}</code>. Cause: <code>{removalLookup.cause}</code>.<br />
+            Support reference: <code>{removalLookup.correlation}</code>
+          </span>
+        {/if}
+      </p>
     {:else if phase === 'unknown'}
       <p role="status"><strong>Deletion outcome unknown.</strong> The request may already have taken effect. The saved target and operation ID are retained; retry the same request, not a new deletion.</p>
     {:else if phase === 'failed'}
@@ -126,6 +139,8 @@
   h2 { font-size: var(--font-size-body); margin: 0; }
   p { line-height: 1.6; }
   code, .delete-target { overflow-wrap: anywhere; }
+  .removal-lookup { display: block; margin-top: var(--space-2); }
+  .removal-lookup code { display: inline-block; max-width: 100%; vertical-align: top; }
   .delete-confirm { display: flex; align-items: flex-start; gap: .6rem; line-height: 1.5; }
   input { margin-top: .25rem; flex: 0 0 auto; }
   .delete-actions { display: flex; gap: .75rem; flex-wrap: wrap; margin-top: 1rem; }

@@ -9,6 +9,7 @@ import {
 } from "@testing-library/svelte";
 import { afterEach, expect, test, vi } from "vitest";
 import type { WorkspaceResponse } from "#lib/generated/legacy-server-api.ts";
+import { subjectDeleteStorageKey } from "#lib/workspace/memory/subject-delete.ts";
 
 // SubjectPage inherits this validated projection from the Workspace layout.
 // No deletion grant is implied by these behavior/Memory read fixtures.
@@ -461,6 +462,90 @@ function subjectPageData(record = subject(), workspaceId = "workspace-1") {
     memories: result({ items: [], has_more: false }),
   };
 }
+
+test("Worker lookup stays on the authorized pending Subject fence; unknown and re-entry replay only its request", async () => {
+  const data = subjectPageData();
+  data.workspace.permissions.delete_subjects = true;
+  const key = subjectDeleteStorageKey(data.workspaceId, data.subjectId);
+  const lookup = {
+    stage: "target_lookup",
+    cause: "invalid_response",
+    correlation: "019b0012-9cab-7fff-9d33-9a33bd103abb",
+  };
+  const requests: [string, RequestInit][] = [];
+  const fetchMock = vi.fn(async (path: string, init: RequestInit) => {
+    requests.push([path, init]);
+    const { operation_id } = JSON.parse(String(init.body));
+    const fence = {
+      subject_id: data.subjectId,
+      operation_id,
+      completed: false,
+    };
+    switch (requests.length) {
+      case 1:
+        return Response.json({ ...fence, removal_lookup: lookup });
+      case 2:
+        return Response.json({
+          ...fence,
+          removal_lookup: { ...lookup, message: "private body" },
+        });
+      default:
+        return Response.json({ ...fence, completed: true });
+    }
+  });
+  vi.stubGlobal("fetch", fetchMock);
+  const retry = () =>
+    screen.getByRole("button", { name: "Retry same deletion request" });
+  try {
+    const view = render(SubjectPage, { data } as never);
+    await fireEvent.click(
+      screen.getByRole("button", { name: "Delete Subject…" }),
+    );
+    await fireEvent.click(screen.getByRole("checkbox"));
+    await fireEvent.click(
+      screen.getByRole("button", { name: "Permanently delete Subject" }),
+    );
+    await screen.findByText("Deletion started; completion unconfirmed.");
+    const status = screen.getByRole("status").textContent;
+    for (const value of Object.values(lookup)) expect(status).toContain(value);
+    expect(screen.queryByRole("alert")).toBeNull();
+    expect(requests).toHaveLength(1);
+    const [path, init] = requests[0];
+    expect(path).toBe("/api/w/workspace-1/subjektiv/subjects/subject-1");
+    expect(init.method).toBe("DELETE");
+    const { operation_id } = JSON.parse(String(init.body));
+    expect(JSON.parse(sessionStorage.getItem(key)!)).toEqual({
+      subjectId: data.subjectId,
+      operationId: operation_id,
+    });
+
+    await view.rerender({ data: subjectPageData() } as never);
+    expect(screen.queryByText(lookup.correlation)).toBeNull();
+    expect(screen.queryByRole("heading", { name: "Delete Subject" }))
+      .toBeNull();
+    const other = subjectPageData({ ...subject(), id: "subject-2" });
+    other.workspace.permissions.delete_subjects = true;
+    await view.rerender({ data: other } as never);
+    expect(screen.queryByText(lookup.correlation)).toBeNull();
+    expect(screen.queryByText(operation_id)).toBeNull();
+    await view.rerender({ data: { ...data, subject: result(null) } } as never);
+    await screen.findByText("Deletion outcome unknown.");
+    expect(screen.queryByText(lookup.correlation)).toBeNull();
+    expect(requests).toHaveLength(1);
+
+    await fireEvent.click(retry());
+    await screen.findByRole("alert");
+    expect(screen.getByText("Deletion outcome unknown.")).not.toBeNull();
+    expect(screen.queryByText(lookup.correlation)).toBeNull();
+    expect(document.body.textContent).not.toContain("private body");
+    await fireEvent.click(retry());
+    await screen.findByText("Subject deletion completed.");
+    expect(requests).toEqual([requests[0], requests[0], requests[0]]);
+    expect(sessionStorage.getItem(key)).toBeNull();
+  } finally {
+    sessionStorage.removeItem(key);
+  }
+});
 
 test("same-identity refresh updates Subject projection without rebasing an active behavior draft", async () => {
   const fetchMock = vi.fn(async (_path: string, _init?: RequestInit) =>

@@ -2066,7 +2066,9 @@ pub trait ServerApi {
         "/api/w/{workspace_id}/subjektiv/consolidation",
         status = 200,
         error_status = 400,
-        additional_error_statuses = [401, 403, 404, 409, 500],
+        additional_error_statuses = [401, 403, 404, 409, 500, 502, 503, 504],
+        additional_error_content_types = ["application/problem+json"],
+        client_error_hook = true,
         openapi = false,
     )]
     async fn subjektiv_memory_consolidation(
@@ -6104,6 +6106,18 @@ pub struct SubjektivSubjectDeleteResponse {
     pub operation_id: String,
     /// False confirms the deletion fence, not external stop or erasure completion.
     pub completed: bool,
+    /// A fresh observation for this pending response, not a child receipt or retry key.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub removal_lookup: Option<SubjectRemovalLookup>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, JsonSchema)]
+#[serde(tag = "stage", rename_all = "snake_case", deny_unknown_fields)]
+pub enum SubjectRemovalLookup {
+    TargetLookup {
+        cause: protocol::control_failure::RuntimeControlCause,
+        correlation: String,
+    },
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, JsonSchema)]
@@ -11978,7 +11992,7 @@ export type SubjektivSubjectCreateRequest = { operation_id: string, role: string
 
 export type SubjektivSubjectDeleteRequest = { operation_id: string, };
 
-export type SubjektivSubjectDeleteResponse = { subject_id: string, operation_id: string, completed: boolean, };
+export type SubjektivSubjectDeleteResponse = { subject_id: string, operation_id: string, completed: boolean, removal_lookup?: { stage: "target_lookup", cause: import("./runtime-api.ts").RuntimeControlCause, correlation: string, }, };
 
 export type SubjektivSubjectBehaviorUpdateRequest = { expected_behavior_md: string, behavior_md: string, };
 

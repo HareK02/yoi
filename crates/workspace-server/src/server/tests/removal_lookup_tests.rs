@@ -120,6 +120,14 @@ async fn worker_remove_lookup_distinguishes_missing_unobserved_and_denied() {
                         .as_object_mut()
                         .unwrap()
                         .remove("workspace_id");
+                } else if mode == 12 {
+                    detail["worker"]["lifecycle"] = json!("restoring");
+                } else if mode == 13 {
+                    detail["worker"]["lifecycle"] = json!("active");
+                } else if mode == 14 {
+                    detail["worker"]["lifecycle"] = json!("recovery_required");
+                } else if mode == 15 {
+                    detail["worker"]["status"] = json!("running");
                 }
                 let worker = detail.to_string();
                 let (status, media, body) = match mode {
@@ -175,6 +183,10 @@ async fn worker_remove_lookup_distinguishes_missing_unobserved_and_denied() {
         Cause::ExecutionUnavailable,
         Cause::InvalidResponse,
         Cause::InvalidResponse,
+        Cause::InvalidResponse,
+        Cause::ExecutionUnavailable,
+        Cause::InvalidResponse,
+        Cause::ExecutionUnavailable,
         Cause::InvalidResponse,
     ];
     for (mode, expected) in failures.into_iter().enumerate() {
@@ -408,4 +420,43 @@ async fn removal_lookup_legacy_cutover_preserves_observation_before_replacement_
         target
     );
     peer.abort();
+}
+
+#[tokio::test]
+async fn removal_lookup_generated_consolidation_client_preserves_problem() {
+    let lookup = server_api::removal_lookup::RemovalLookup::new(Cause::TimedOut);
+    let router = axum::Router::new().route(
+        "/api/w/{workspace_id}/subjektiv/consolidation",
+        axum::routing::post(move || async move {
+            let problem = server_api::removal_lookup::problem(lookup);
+            Response::builder()
+                .status(problem.status)
+                .header("content-type", problem.content_type)
+                .body(axum::body::Body::from(problem.body.to_vec()))
+                .unwrap()
+        }),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let origin = format!("http://{}", listener.local_addr().unwrap());
+    let peer = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+    let client = server_api::ServerApiClient::with_client(
+        origin.as_str().try_into().unwrap(),
+        reqwest::Client::builder()
+            .no_proxy()
+            .timeout(std::time::Duration::from_secs(5))
+            .build()
+            .unwrap(),
+    );
+    let result = client
+        .subjektiv_memory_consolidation(
+            TEST_WORKSPACE_ID.into(),
+            server_api::MemoryConsolidateStagingRequest { force: false },
+        )
+        .await;
+    peer.abort();
+    let Err(server_api::client_support::ClientError::Public { status, error }) = result else {
+        panic!("expected the generated client to retain the typed lookup problem");
+    };
+    assert_eq!(status, 504);
+    assert_eq!(error.removal_lookup, Some(lookup));
 }

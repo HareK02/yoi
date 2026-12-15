@@ -31,6 +31,7 @@ import type {
   SubjektivSubjectState,
 } from "#lib/generated/memory-api.ts";
 import { parseWorkerLaunchWorkerSummary } from "#lib/workspace/api/workers.ts";
+import { parseRuntimeControl } from "#lib/workspace/failure/runtime-control.ts";
 
 const MAX_EVIDENCE_PER_RECORD = MEMORY_API_LIMITS.maxCollectionItems;
 const MAX_SOURCE_REFS_PER_RECORD = MEMORY_API_LIMITS.maxCollectionItems;
@@ -184,7 +185,12 @@ export function parseSubjektivSubjectDeleteResponse(
   subjectId: string,
   operationId: string,
 ): SubjektivSubjectDeleteResponse {
-  const record = strictRecord(value, ["subject_id", "operation_id", "completed"], "Subject deletion");
+  const record = strictRecord(
+    value,
+    ["subject_id", "operation_id", "completed", "removal_lookup"],
+    "Subject deletion",
+    ["removal_lookup"],
+  );
   const response = {
     subject_id: requiredIdentifier(record, "subject_id"),
     operation_id: requiredIdentifier(record, "operation_id"),
@@ -193,7 +199,22 @@ export function parseSubjektivSubjectDeleteResponse(
   if (response.subject_id !== subjectId || response.operation_id !== operationId) {
     invalid("Subject deletion response does not match the request");
   }
-  return response;
+  if (!("removal_lookup" in record)) return response;
+  if (response.completed) invalid("Completed deletion cannot have a pending lookup");
+
+  const { stage, cause, correlation } = strictRecord(
+    record.removal_lookup,
+    ["stage", "cause", "correlation"],
+    "Worker removal lookup",
+  );
+  const { control } = parseRuntimeControl(cause);
+  if (
+    stage !== "target_lookup" || !control || typeof correlation !== "string" ||
+    !/^[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/.test(correlation)
+  ) {
+    invalid("Invalid Worker removal lookup");
+  }
+  return { ...response, removal_lookup: { stage, cause: control, correlation } };
 }
 
 /** HTTP success can confirm only the deletion fence. Every retry retains this request. */
@@ -215,9 +236,10 @@ export async function deleteSubjektivSubject(
     throw new SubjektivSubjectDeleteError("unknown_outcome", "The deletion outcome is unknown. Retry the same request.");
   }
   if (!response.ok) {
+    void response.body?.cancel().catch(() => {});
     throw new SubjektivSubjectDeleteError(
       response.status >= 500 ? "unknown_outcome" : "rejected",
-      await subjektivSubjectCreateErrorMessage(response),
+      `Subject deletion request returned HTTP ${response.status}.`,
       response.status,
     );
   }

@@ -134,6 +134,7 @@ async fn resume(
         subject_id: subject.into(),
         operation_id: operation.into(),
         completed,
+        removal_lookup: None,
     };
     if receipt.completed {
         return Ok(response(true));
@@ -145,8 +146,21 @@ async fn resume(
             .list_subject_deletion_workers(api.workspace_id(), subject, operation)?;
     for (worker, _is_job) in workers {
         if let Err(error) = remove_worker(api, subject, operation, &worker).await {
-            tracing::warn!(%error.error, subject_id=subject, operation_id=operation, "Subject deletion remains incomplete; exact retry required");
-            return Ok(response(false));
+            // The parent fence is already durable. Even a decoded child 404 is
+            // an observation for this attempt, not a rejection of the parent.
+            let mut pending = response(false);
+            if let Error::RemovalLookup(lookup) = &error.error {
+                tracing::warn!(subject_id=subject, operation_id=operation,
+                    stage="target_lookup", cause=lookup.cause.reason(), correlation=%lookup.correlation,
+                    "Subject deletion remains pending at Worker removal lookup");
+                pending.removal_lookup = Some(server_api::SubjectRemovalLookup::TargetLookup {
+                    cause: lookup.cause,
+                    correlation: lookup.correlation.to_string(),
+                });
+            } else {
+                tracing::warn!(%error.error, subject_id=subject, operation_id=operation, "Subject deletion remains incomplete; exact retry required");
+            }
+            return Ok(pending);
         }
     }
     {
@@ -394,6 +408,9 @@ async fn execute_removal(
         )
         .await
         .map_err(Error::Store)?;
+    if let Some(lookup) = removal_lookup_failure(&response) {
+        return Err(Error::RemovalLookup(lookup).into());
+    }
     if response.status != StatusCode::OK.as_u16() {
         return Err(Error::RepositoryConflict(
             "Subject Worker archival/Purge remains unconfirmed".into(),

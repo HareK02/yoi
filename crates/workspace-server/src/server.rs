@@ -3252,7 +3252,20 @@ impl WorkerRemovalService {
             } else if worker.state == "execution_unavailable" {
                 C::ExecutionUnavailable
             } else {
-                return Ok(worker);
+                use protocol::WorkerLifecycleState::{Active, NotStarted, Stopped};
+                use protocol::subscription::SubscriptionWorkerAvailability::Observed;
+                // Restore and recovery may still report the last settled status.
+                // Only an observed inactive lifecycle can authorize preparation.
+                let stopped = worker.state.eq_ignore_ascii_case("stopped");
+                match (worker.lifecycle, stopped) {
+                    (Some(Active), true) | (Some(Stopped | NotStarted), false) => {
+                        C::InvalidResponse
+                    }
+                    (Some(Active | Stopped | NotStarted), _) if worker.availability == Observed => {
+                        return Ok(worker);
+                    }
+                    _ => C::ExecutionUnavailable,
+                }
             };
             Err(RuntimeRegistryError::RuntimeControlFailed {
                 runtime_id: target.runtime_id.clone(),
