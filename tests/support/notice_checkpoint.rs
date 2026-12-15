@@ -1,4 +1,4 @@
-//! Failure-only projection shared by the Server fixture and lightweight protocol tests.
+//! Failure-only diagnostics shared by the Server fixture and lightweight protocol tests.
 //!
 //! This observes a retained snapshot after the original timeout; it never decides
 //! delivery, model processing, authorization, or the outcome of the original case.
@@ -183,6 +183,27 @@ pub(crate) fn project_worker(
         matching_entries: Some(entries),
         matching_count: Some(count),
     })
+}
+
+/// Reads and emits only after the caller's original delivery wait failed.
+/// The borrowed result is neither consumed nor rendered; the caller keeps its assertion.
+pub(crate) fn emit_on_delivery_failure<T, E, W: ?Sized>(
+    delivered: &Result<T, E>,
+    notice: &str,
+    workers: [&W; 2],
+    mut read: impl FnMut(Role, &W) -> Result<WorkerCheckpoint, Invalid>,
+    emit: impl FnOnce(String),
+) {
+    if delivered.is_ok() {
+        return;
+    }
+    let checkpoints = [(Role::Subject, workers[0]), (Role::MrWorker, workers[1])]
+        .map(|(role, worker)| read(role, worker));
+    let checkpoint = project_checkpoint(notice, checkpoints);
+    emit(format!(
+        "{PREFIX}{}",
+        serde_json::to_string(&checkpoint).unwrap()
+    ));
 }
 
 pub(crate) fn project_checkpoint(

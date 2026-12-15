@@ -1,9 +1,12 @@
-//! Exercises the same pure projection included by the Server failure-only fixture.
-//! No Worker factory, storage, delivery, or original Server assertion is exercised.
+//! Exercises the Server fixture's lazy failure gate, emission, and snapshot projection.
+//! Snapshot reads and the output sink are fixture adapters, not a Worker factory or stderr.
+//! Storage, notification delivery, and the original Server assertion are not exercised.
 #[path = "../../../tests/support/notice_checkpoint.rs"]
 mod notice_checkpoint;
 
-use notice_checkpoint::{PREFIX, ReadSnapshot, Role, project_checkpoint, project_worker};
+use notice_checkpoint::{
+    PREFIX, ReadSnapshot, Role, emit_on_delivery_failure, project_checkpoint, project_worker,
+};
 use protocol::{
     SessionEntryProvenance, SessionSnapshot, SessionSnapshotEntry, SessionSnapshotEntryData,
 };
@@ -61,6 +64,83 @@ fn output(snapshot: &SessionSnapshot) -> Value {
     // The bounded real Rust output is consumed by the offline decoder/redactor check.
     println!("\n{PREFIX}{value}");
     value
+}
+
+#[test]
+fn delivery_success_does_not_read_snapshots_or_emit_diagnostics() {
+    let delivered: Result<(), &str> = Ok(());
+    emit_on_delivery_failure(
+        &delivered,
+        NOTICE,
+        [SUBJECT, CODER],
+        |_, _| panic!("successful delivery must not read diagnostic snapshots"),
+        |_| panic!("successful delivery must not emit a failure checkpoint"),
+    );
+    assert!(delivered.is_ok());
+}
+
+#[test]
+fn delivery_failure_emits_one_redacted_checkpoint_even_if_notice_arrives_late() {
+    for late_notice in [false, true] {
+        let snap = snapshot(if late_notice {
+            vec![entry(
+                "notification",
+                &format!("{NOTICE} {SECRET}"),
+                Some(
+                    json!({"presentation":{"message":format!("{NOTICE} {SECRET}")},"prompt":SECRET}),
+                ),
+            )]
+        } else {
+            Vec::new()
+        });
+        let delivered: Result<(), &str> = Err(SECRET);
+        let mut reads = Vec::new();
+        let mut lines = Vec::new();
+        emit_on_delivery_failure(
+            &delivered,
+            NOTICE,
+            [SUBJECT, CODER],
+            |role, worker| {
+                reads.push((role, worker.to_owned()));
+                let retained = match role {
+                    Role::Subject => available(&snap),
+                    Role::MrWorker => ReadSnapshot::Failed,
+                };
+                project_worker(NOTICE, role, worker, retained)
+            },
+            |line| lines.push(line),
+        );
+        assert!(
+            delivered.is_err(),
+            "diagnostics must not replace the verdict"
+        );
+        assert_eq!(
+            reads,
+            [
+                (Role::Subject, SUBJECT.into()),
+                (Role::MrWorker, CODER.into())
+            ]
+        );
+        assert_eq!(lines.len(), 1);
+        assert!(!lines[0].contains(SECRET));
+        let value: Value = serde_json::from_str(lines[0].strip_prefix(PREFIX).unwrap()).unwrap();
+        assert_eq!(value["notice_id"], NOTICE);
+        assert_eq!(value["event_kind"], "mr_comment");
+        assert_eq!(value["observation_phase"], "after_original_timeout");
+        assert_eq!(value["volatile_staging_observed"], false);
+        assert_eq!(value["workers"].as_array().unwrap().len(), 2);
+        assert_eq!(value["workers"][0]["role"], "subject");
+        assert_eq!(value["workers"][0]["worker_id"], SUBJECT);
+        assert_eq!(value["workers"][0]["read_failed"], false);
+        assert_eq!(
+            value["workers"][0]["matching_count"],
+            u64::from(late_notice)
+        );
+        assert_eq!(
+            value["workers"][1],
+            json!({"role":"mr_worker","worker_id":CODER,"read_failed":true})
+        );
+    }
 }
 
 #[test]
