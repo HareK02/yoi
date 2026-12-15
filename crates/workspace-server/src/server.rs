@@ -3245,7 +3245,9 @@ impl WorkerRemovalService {
 
         let worker = match runtime.worker(target).and_then(|worker| {
             use protocol::control_failure::RuntimeControlCause as C;
-            let cause = if &worker.worker != target {
+            let cause = if &worker.worker != target
+                || worker.workspace.workspace_id.as_deref() != Some(self.workspace_id.as_str())
+            {
                 C::InvalidResponse
             } else if worker.state == "execution_unavailable" {
                 C::ExecutionUnavailable

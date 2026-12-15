@@ -75,6 +75,7 @@ async fn worker_remove_lookup_distinguishes_missing_unobserved_and_denied() {
         "source_graph":{"source_count":0,"total_source_bytes":0,"entrypoints":{},"import_count":0}}
     }})
     .to_string();
+    const FOREIGN_SCOPE: &str = "private-canary-other-workspace";
     let router = axum::Router::new().fallback({
         let calls = calls.clone();
         let index = index.clone();
@@ -108,6 +109,17 @@ async fn worker_remove_lookup_distinguishes_missing_unobserved_and_denied() {
                     }
                 } else if mode == 8 {
                     detail["worker"]["execution_metadata_available"] = json!(false);
+                } else if mode == 9 || mode == 10 {
+                    detail["worker"]["workspace_id"] = json!(FOREIGN_SCOPE);
+                    if mode == 10 {
+                        detail["worker"]["status"] = json!("running");
+                        detail["worker"]["lifecycle"] = json!("active");
+                    }
+                } else if mode == 11 {
+                    detail["worker"]
+                        .as_object_mut()
+                        .unwrap()
+                        .remove("workspace_id");
                 }
                 let worker = detail.to_string();
                 let (status, media, body) = match mode {
@@ -151,7 +163,7 @@ async fn worker_remove_lookup_distinguishes_missing_unobserved_and_denied() {
     assert!(!denied.body.contains("target_lookup"));
     assert_eq!(calls.lookup.load(SeqCst), 0);
     seed_worker_control_grant(&api, &source, &target, "removal-lookup");
-    for (mode, expected) in [
+    let failures = [
         Cause::WorkerMissing,
         Cause::InvalidResponse,
         Cause::InvalidResponse,
@@ -161,10 +173,11 @@ async fn worker_remove_lookup_distinguishes_missing_unobserved_and_denied() {
         Cause::InvalidResponse,
         Cause::InvalidResponse,
         Cause::ExecutionUnavailable,
-    ]
-    .into_iter()
-    .enumerate()
-    {
+        Cause::InvalidResponse,
+        Cause::InvalidResponse,
+        Cause::InvalidResponse,
+    ];
+    for (mode, expected) in failures.into_iter().enumerate() {
         index.store(mode, SeqCst);
         let response = remove();
         let lookup =
@@ -175,6 +188,7 @@ async fn worker_remove_lookup_distinguishes_missing_unobserved_and_denied() {
             .unwrap();
         assert_eq!(removal_lookup_failure(&remote), Some(lookup));
         for result in [response, remote] {
+            assert!(!result.body.contains(FOREIGN_SCOPE));
             let agen::tool::ToolError::ExecutionFailure(output) =
                 worker_remove_tool_test::consume(result).await.unwrap_err()
             else {
@@ -189,6 +203,12 @@ async fn worker_remove_lookup_distinguishes_missing_unobserved_and_denied() {
             assert!(context["operations"][0]["operation_ref"].is_null());
             assert_eq!(context["correlation"], lookup.correlation.to_string());
         }
+        assert!(
+            api.store
+                .recover_worker_removal_plan(TEST_WORKSPACE_ID, &target)
+                .unwrap()
+                .is_none()
+        );
         assert_eq!(calls.lookup.load(SeqCst), mode + 1);
         assert_eq!(calls.inventory.load(SeqCst), 0);
         assert_eq!(calls.deletes.load(SeqCst), 0);
@@ -216,11 +236,13 @@ async fn worker_remove_lookup_distinguishes_missing_unobserved_and_denied() {
         running_linked: false,
         estimated_reclaim_bytes: None,
     };
-    for (offset, expected) in [Cause::WorkerMissing, Cause::InvalidResponse]
-        .into_iter()
-        .enumerate()
-    {
-        index.store(offset, SeqCst);
+    let cleanup_cases = [
+        (0, Cause::WorkerMissing),
+        (1, Cause::InvalidResponse),
+        (9, Cause::InvalidResponse),
+    ];
+    for (offset, (mode, expected)) in cleanup_cases.into_iter().enumerate() {
+        index.store(mode, SeqCst);
         let error = WorkerRemovalService::new(&api)
             .execute_cleanup_removal(&candidate)
             .await
@@ -236,18 +258,19 @@ async fn worker_remove_lookup_distinguishes_missing_unobserved_and_denied() {
         assert_eq!(lookup.cause, expected);
         assert_eq!(Some(lookup), error.removal_lookup);
         assert!(!String::from_utf8_lossy(projected.body.as_ref()).contains("private-canary"));
-        assert_eq!(calls.lookup.load(SeqCst), 10 + offset);
+        assert_eq!(calls.lookup.load(SeqCst), failures.len() + offset + 1);
         assert_eq!(calls.inventory.load(SeqCst), 0);
         assert_eq!(calls.deletes.load(SeqCst), 0);
         assert_eq!(calls.other.load(SeqCst), 0);
     }
 
-    index.store(9, SeqCst);
+    let total_lookups = failures.len() + cleanup_cases.len() + 1;
+    index.store(failures.len(), SeqCst);
     let found = remove();
     assert_eq!(calls.inventory.load(SeqCst), 1, "{found:?}");
     assert_eq!(found.status, 503);
     assert!(removal_lookup_failure(&found).is_none());
-    assert_eq!(calls.lookup.load(SeqCst), 12);
+    assert_eq!(calls.lookup.load(SeqCst), total_lookups);
     assert_eq!(calls.deletes.load(SeqCst), 0);
     assert_eq!(calls.other.load(SeqCst), 0);
     assert!(
@@ -274,7 +297,7 @@ async fn worker_remove_lookup_distinguishes_missing_unobserved_and_denied() {
     let revoked = remove();
     assert_eq!(revoked.status, denied.status);
     assert_eq!(revoked.body, denied.body);
-    assert_eq!(calls.lookup.load(SeqCst), 12);
+    assert_eq!(calls.lookup.load(SeqCst), total_lookups);
     assert_eq!(calls.inventory.load(SeqCst), 1);
     assert_eq!(calls.deletes.load(SeqCst), 0);
     assert_eq!(calls.other.load(SeqCst), 0);
