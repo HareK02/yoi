@@ -9851,7 +9851,10 @@ fn remote_lookup_cause(
     if let runtime_api::client_support::ClientError::Public { status, error } = error {
         // The shared decoder also accepts Workdir Problems. They are never
         // evidence about a Worker, even when the other resource is missing.
-        if error.management_cause().is_some() {
+        if error.management_cause().is_some()
+            || error.command_result().is_some()
+            || error.submission_receipt().is_some()
+        {
             return RuntimeControlCause::InvalidResponse;
         }
         if *status == StatusCode::NOT_FOUND
@@ -9862,7 +9865,34 @@ fn remote_lookup_cause(
             return RuntimeControlCause::WorkerMissing;
         }
     }
-    remote_control_cause(error)
+    // The shared decoder recognizes Problems for mutations too. A read cannot
+    // establish a command result, a retention decision or a change to storage.
+    use RuntimeControlCause as C;
+    let cause = remote_control_cause(error);
+    match cause {
+        C::RuntimeMissing
+        | C::WorkerMissing
+        | C::InvalidWorkerIdentifier
+        | C::RuntimeStopped
+        | C::ExecutionUnavailable
+        | C::InvalidRequest
+        | C::WorkspaceBindingMismatch
+        | C::ConfigurationUnavailable
+        | C::StoreUnavailable
+        | C::StateUnavailable
+        | C::AuthorizationFailed
+        | C::ConnectionFailed
+        | C::TransportFailed
+        | C::TimedOut
+        | C::RequestEncodingFailed
+        | C::ClientSetupFailed
+        | C::ResponseTooLarge
+        | C::InvalidResponse
+        | C::ResultUnavailable
+        | C::UnsupportedOperation
+        | C::RemoteRejected => cause,
+        _ => C::InvalidResponse,
+    }
 }
 
 fn remote_control_cause(

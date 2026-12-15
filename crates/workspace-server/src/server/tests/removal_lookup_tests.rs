@@ -166,6 +166,19 @@ async fn worker_remove_lookup_distinguishes_missing_unobserved_and_denied() {
                         detail["worker"]["lifecycle"] = json!("not_started");
                     }
                 }
+                if mode == 20 || mode == 21 {
+                    let cause = if mode == 20 {
+                        Cause::RemovalHeld
+                    } else {
+                        Cause::StopTerminatedPersistenceFailed
+                    };
+                    let problem = runtime_api::control_failure::control_problem(cause).unwrap();
+                    return Response::builder()
+                        .status(problem.status)
+                        .header("content-type", problem.content_type)
+                        .body(axum::body::Body::from(problem.body.to_vec()))
+                        .unwrap();
+                }
                 let worker = detail.to_string();
                 let (status, media, body) = match mode {
                     0 => (404, "application/json", public),
@@ -229,6 +242,8 @@ async fn worker_remove_lookup_distinguishes_missing_unobserved_and_denied() {
         Cause::InvalidResponse, // Stopped with current running snapshot.
         Cause::InvalidResponse, // NotStarted claiming a current execution.
         Cause::InvalidResponse, // Stopped with a stray controller snapshot.
+        Cause::InvalidResponse, // A GET cannot establish a removal hold.
+        Cause::InvalidResponse, // Nor can it prove termination.
     ];
     for (mode, expected) in failures.into_iter().enumerate() {
         index.store(mode, SeqCst);
@@ -242,6 +257,12 @@ async fn worker_remove_lookup_distinguishes_missing_unobserved_and_denied() {
         assert_eq!(removal_lookup_failure(&remote), Some(lookup));
         for result in [response, remote] {
             assert!(!result.body.contains(FOREIGN_SCOPE));
+            assert!(!result.body.contains(Cause::RemovalHeld.explanation()));
+            assert!(
+                !result
+                    .body
+                    .contains(Cause::StopTerminatedPersistenceFailed.explanation())
+            );
             let agen::tool::ToolError::ExecutionFailure(output) =
                 worker_remove_tool_test::consume(result).await.unwrap_err()
             else {
@@ -267,6 +288,17 @@ async fn worker_remove_lookup_distinguishes_missing_unobserved_and_denied() {
         assert_eq!(calls.deletes.load(SeqCst), 0);
         assert_eq!(calls.other.load(SeqCst), 0);
     }
+
+    // Only the retention owner can attest a pre-dispatch hold.
+    let held = WorkerRemovalFailure::before_retention_response(
+        crate::retention::WorkerRetentionError::Blocked(vec![
+            crate::retention::WorkerRemovalBlocker::Hold,
+        ]),
+    )
+    .ok()
+    .expect("retention hold response");
+    assert!(removal_lookup_failure(&held).is_none());
+    worker_remove_tool_test::assert_rejection(held, "removal_held").await;
 
     // Browser cleanup has a different HTTP adapter from WorkerRemove. Exercise
     // the same lookup with a resolved candidate, not a saved operation retry.
