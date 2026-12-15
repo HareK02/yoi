@@ -65,21 +65,21 @@ export function visibleWorkersForSidebar<T extends SidebarWorkerLink>(
   return visible;
 }
 
-type SortableWorker = Pick<
+type SortableWorker = WorkerActivitySource & Pick<
   Worker,
-  'state' | 'display_name' | 'runtime_id' | 'worker_id'
+  'display_name' | 'runtime_id' | 'worker_id'
 >;
 
-function workerStateRank(state: Worker['state']): number {
-  switch (state) {
-    case 'running':
+function sidebarWorkerRank(worker: WorkerActivitySource): number {
+  switch (sidebarWorkerActivity(worker)) {
+    case 'worker-running':
       return 0;
-    case 'idle':
+    case 'subworker-running':
       return 1;
-    case 'stopped':
+    case 'idle':
       return 2;
-    default:
-      return 3;
+    case 'none':
+      return worker.state === 'stopped' ? 3 : 4;
   }
 }
 
@@ -87,8 +87,8 @@ export function compareWorkersForSidebar(
   left: SortableWorker,
   right: SortableWorker,
 ): number {
-  const stateOrder = workerStateRank(left.state) - workerStateRank(right.state);
-  if (stateOrder !== 0) return stateOrder;
+  const rankOrder = sidebarWorkerRank(left) - sidebarWorkerRank(right);
+  if (rankOrder !== 0) return rankOrder;
   return (left.display_name ?? left.worker_id).localeCompare(
     right.display_name ?? right.worker_id,
   ) || left.runtime_id.localeCompare(right.runtime_id) ||

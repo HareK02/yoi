@@ -463,3 +463,45 @@ test("unconfirmed identity never gets an Idle dot; ordered observations still re
   expect(states.mock.lastCall?.[0].workers[0].state).toBe("running");
   unsubscribe();
 });
+
+test("SubWorker updates move the idle parent and its spinner together", async () => {
+  const workspaceId = "workspace-a";
+  render(WorkersNavSection, {
+    workspaceId,
+    currentPath: `/w/${workspaceId}/workers/W-2-worker-2/console`,
+  });
+  const listener = latestListener(workspaceId);
+  const parent: SubscriptionWorker = {
+    ...worker(workspaceId, "2"),
+    lifecycle: "active",
+    worker_state: {
+      flow: { kind: "none" },
+      state_sequence: 1,
+      last_command_id: 0,
+      state: { kind: "idle" },
+    },
+  };
+  const idle = {
+    ...worker(workspaceId, "1"),
+    lifecycle: parent.lifecycle,
+    worker_state: parent.worker_state,
+  };
+  listener.onFrame(snapshot(workspaceId, "first", [parent, idle]));
+  const selected = (await screen.findByText("Worker 2")).closest("a");
+  const rows = () => screen.getAllByRole("listitem");
+  expect(rows()[1].contains(selected)).toBe(true);
+  expect(screen.getAllByLabelText("Idle")).toHaveLength(2);
+
+  listener.onFrame(
+    upsert("first", { ...parent, has_running_internal_workers: true }),
+  );
+  const spinner = await screen.findByRole("img", { name: "SubWorker running" });
+  expect(rows()[0].contains(selected)).toBe(true);
+  expect(selected?.contains(spinner)).toBe(true);
+  expect(selected?.getAttribute("aria-current")).toBe("page");
+
+  listener.onFrame(upsert("first", parent));
+  await waitFor(() => expect(screen.getAllByLabelText("Idle")).toHaveLength(2));
+  expect(screen.queryByRole("img", { name: "SubWorker running" })).toBeNull();
+  expect(rows()[1].contains(selected)).toBe(true);
+});

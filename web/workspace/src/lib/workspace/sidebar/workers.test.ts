@@ -76,17 +76,28 @@ Deno.test("Backend Job Workers are hidden only from the sidebar View", () => {
   assertEquals(canOpenWorkerConsole(jobWorker), true);
 });
 
-Deno.test("sidebar workers sort running then idle then stopped", () => {
+Deno.test("sidebar ranks SubWorker spinners between running and idle, preserving tie-breakers", () => {
+  const parent = {
+    state: "idle",
+    has_running_internal_workers: true,
+    display_name: "Parent",
+    runtime_id: "a",
+  };
+  const inactive = { ...parent, has_running_internal_workers: false };
   const workers = [
-    worker({ worker_id: "3", display_name: "Stopped", state: "stopped" }),
-    worker({ worker_id: "2", display_name: "Running", state: "running" }),
-    worker({ worker_id: "4", display_name: "Idle B", state: "idle" }),
-    worker({ worker_id: "1", display_name: "Idle A", state: "idle" }),
+    { ...inactive, worker_id: "1", state: "stopped" },
+    { ...parent, worker_id: "2", runtime_id: "b" },
+    { ...inactive, worker_id: "3", display_name: "Idle B" },
+    { ...parent, worker_id: "5" },
+    { ...inactive, worker_id: "6", state: "paused", display_name: "A" },
+    { ...parent, worker_id: "4" },
+    { ...parent, worker_id: "7", state: "running", display_name: "Running" },
+    { ...inactive, worker_id: "8", display_name: "Idle A" },
   ];
   workers.sort(compareWorkersForSidebar);
   assertEquals(
     workers.map((candidate) => candidate.worker_id).join(","),
-    "2,1,4,3",
+    "7,4,5,2,8,3,1,6",
   );
 });
 
