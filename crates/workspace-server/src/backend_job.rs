@@ -135,6 +135,13 @@ pub(crate) fn operation_failure_cause(
     fallback: BackgroundJobCause,
 ) -> std::result::Result<BackgroundFailure, error_contract::ContractError> {
     match error {
+        Error::RemovalLookup(lookup) => {
+            let facts = error_contract::FailureFacts::new(*lookup)?;
+            BackgroundFailure::from_projected(&error_contract::project_failure::<
+                error_contract::Storage,
+                _,
+            >(&facts, &())?)
+        }
         Error::BackendJobFailure { failure_cause, .. } => failure_cause
             .clone()
             .ok_or(error_contract::ContractError::ProjectionUnavailable),
@@ -425,6 +432,11 @@ fn project_background_failure<A: error_contract::Audience>(
     current: &BackgroundJobFailureVisibility,
 ) -> BackendJobFailureObservation<A>
 where
+    protocol::control_failure::RemovalLookup: error_contract::ProjectFor<
+            A,
+            Authorization = (),
+            Details = protocol::control_failure::RuntimeControlCause,
+        >,
     BackgroundJobCause: error_contract::ProjectFor<
             A,
             Authorization = BackgroundJobFailureVisibility,
@@ -472,6 +484,18 @@ where
         Session
     );
     known!(protocol::startup_failure::RuntimeStartupCause, &(), Startup);
+    if let DecodeFailure::Known(received) =
+        stored.decode::<protocol::control_failure::RuntimeControlCause>()
+        && let Some(lookup) =
+            protocol::control_failure::RemovalLookup::from_received(received.facts())
+    {
+        return match error_contract::FailureFacts::new(lookup)
+            .and_then(|facts| error_contract::project_failure::<A, _>(&facts, &()))
+        {
+            Ok(projected) => O::Control(projected),
+            Err(_) => O::NotVisible,
+        };
+    }
     known!(protocol::control_failure::RuntimeControlCause, &(), Control);
     match stored.decode::<BackgroundJobCause>() {
         DecodeFailure::Known(_) => match stored.project_for::<A, BackgroundJobCause>(current) {

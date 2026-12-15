@@ -81,6 +81,18 @@ impl error_contract::ProjectFor<error_contract::Browser> for RemovalLookup {
     }
 }
 
+impl error_contract::ProjectFor<error_contract::Storage> for RemovalLookup {
+    type Authorization = ();
+    type Details = RuntimeControlCause;
+    fn disclose(
+        &self,
+        _: &FailureFacts<Self>,
+        _: &(),
+    ) -> Result<Disclosure<Self::Details>, ContractError> {
+        self.disclosure()
+    }
+}
+
 impl error_contract::ProjectFor<error_contract::Tool> for RemovalLookup {
     type Authorization = ();
     type Details = RuntimeControlCause;

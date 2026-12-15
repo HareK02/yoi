@@ -3243,7 +3243,21 @@ impl WorkerRemovalService {
                 .await;
         }
 
-        let worker = match runtime.worker(target) {
+        let worker = match runtime.worker(target).and_then(|worker| {
+            use protocol::control_failure::RuntimeControlCause as C;
+            let cause = if &worker.worker != target {
+                C::InvalidResponse
+            } else if worker.state == "execution_unavailable" {
+                C::ExecutionUnavailable
+            } else {
+                return Ok(worker);
+            };
+            Err(RuntimeRegistryError::RuntimeControlFailed {
+                runtime_id: target.runtime_id.clone(),
+                cause,
+                diagnostics: vec![],
+            })
+        }) {
             Ok(worker) => worker,
             Err(error) => {
                 use protocol::control_failure::{RemovalLookup, RuntimeControlCause as C};
@@ -3726,7 +3740,9 @@ impl WorkspaceServerApi {
                         .map(|operation| operation.child_operation_ids)
                 })
                 .await?;
-            if response.status != 200 {
+            if let Some(lookup) = removal_lookup_failure(&response) {
+                blockers.push(workspace_removal_lookup_blocker(worker_key, lookup));
+            } else if response.status != 200 {
                 blockers.push(WorkspaceDeletionBlocker {
                     kind: WorkspaceDeletionBlockerKind::WorkerRemovalBlocked,
                     resource_kind: Some("worker".to_string()),
@@ -6478,6 +6494,12 @@ impl WorkspaceApi {
         };
         if response.status == StatusCode::OK.as_u16() {
             return complete();
+        }
+        if let Some(lookup) = removal_lookup_failure(&response) {
+            return fail_with_error(
+                "backend_job_cleanup_target_lookup",
+                Error::RemovalLookup(lookup),
+            );
         }
         fail("backend_job_cleanup_removal_rejected", response.body)
     }
@@ -26375,6 +26397,23 @@ async fn worker_remove_contract(
         });
     }
     Err(worker_remove_api_error(&response))
+}
+
+pub(crate) fn workspace_removal_lookup_blocker(
+    key: String,
+    lookup: protocol::control_failure::RemovalLookup,
+) -> WorkspaceDeletionBlocker {
+    WorkspaceDeletionBlocker {
+        kind: WorkspaceDeletionBlockerKind::CleanupUnavailable,
+        resource_kind: Some("worker".into()),
+        resource_key: Some(key),
+        message: format!(
+            "Worker removal target lookup ({}): {} No removal outcome confirmed. Support reference: {}.",
+            lookup.cause.reason(),
+            lookup.cause.explanation(),
+            lookup.correlation
+        ),
+    }
 }
 
 fn removal_lookup_failure(

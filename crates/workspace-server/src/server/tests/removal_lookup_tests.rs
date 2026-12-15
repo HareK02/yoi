@@ -99,6 +99,17 @@ async fn worker_remove_lookup_distinguishes_missing_unobserved_and_denied() {
                 }
                 calls.lookup.fetch_add(1, SeqCst);
                 let public = r#"{"error":{"code":"changed","message":"private-canary"}}"#;
+                let mut detail: Value = serde_json::from_str(&worker).unwrap();
+                if mode == 6 || mode == 7 {
+                    let other = json!(WorkerId::now_v7().to_string());
+                    detail["worker"]["worker_ref"]["worker_id"] = other.clone();
+                    if mode == 6 {
+                        detail["worker"]["worker_id"] = other;
+                    }
+                } else if mode == 8 {
+                    detail["worker"]["execution_metadata_available"] = json!(false);
+                }
+                let worker = detail.to_string();
                 let (status, media, body) = match mode {
                     0 => (404, "application/json", public),
                     1 => (404, "text/html", "<html>private-canary</html>"),
@@ -147,6 +158,9 @@ async fn worker_remove_lookup_distinguishes_missing_unobserved_and_denied() {
         Cause::TimedOut,
         Cause::RemoteRejected,
         Cause::AuthorizationFailed,
+        Cause::InvalidResponse,
+        Cause::InvalidResponse,
+        Cause::ExecutionUnavailable,
     ]
     .into_iter()
     .enumerate()
@@ -222,18 +236,18 @@ async fn worker_remove_lookup_distinguishes_missing_unobserved_and_denied() {
         assert_eq!(lookup.cause, expected);
         assert_eq!(Some(lookup), error.removal_lookup);
         assert!(!String::from_utf8_lossy(projected.body.as_ref()).contains("private-canary"));
-        assert_eq!(calls.lookup.load(SeqCst), 7 + offset);
+        assert_eq!(calls.lookup.load(SeqCst), 10 + offset);
         assert_eq!(calls.inventory.load(SeqCst), 0);
         assert_eq!(calls.deletes.load(SeqCst), 0);
         assert_eq!(calls.other.load(SeqCst), 0);
     }
 
-    index.store(6, SeqCst);
+    index.store(9, SeqCst);
     let found = remove();
     assert_eq!(calls.inventory.load(SeqCst), 1, "{found:?}");
     assert_eq!(found.status, 503);
     assert!(removal_lookup_failure(&found).is_none());
-    assert_eq!(calls.lookup.load(SeqCst), 9);
+    assert_eq!(calls.lookup.load(SeqCst), 12);
     assert_eq!(calls.deletes.load(SeqCst), 0);
     assert_eq!(calls.other.load(SeqCst), 0);
     assert!(
@@ -260,7 +274,7 @@ async fn worker_remove_lookup_distinguishes_missing_unobserved_and_denied() {
     let revoked = remove();
     assert_eq!(revoked.status, denied.status);
     assert_eq!(revoked.body, denied.body);
-    assert_eq!(calls.lookup.load(SeqCst), 9);
+    assert_eq!(calls.lookup.load(SeqCst), 12);
     assert_eq!(calls.inventory.load(SeqCst), 1);
     assert_eq!(calls.deletes.load(SeqCst), 0);
     assert_eq!(calls.other.load(SeqCst), 0);

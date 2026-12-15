@@ -880,6 +880,81 @@ mod tests {
     }
 
     #[test]
+    fn removal_lookup_cleanup_readback_preserves_terminal_primary() {
+        use crate::backend_job::{
+            BackendJobFailureObservation as O, BackgroundJobFailureVisibility,
+        };
+        let (_dir, store, reserved) = fixture();
+        let owner = bind_fixture_owner(&store, &reserved);
+        let primary = crate::backend_job::BackgroundJobCause::ExecutionFailed
+            .storage()
+            .unwrap();
+        let terminal = store
+            .finish_backend_job_attempt_with_cause(
+                "workspace",
+                "accepted",
+                &owner.attempt_id,
+                BackendJobAttemptState::Failed,
+                "execution_failed",
+                "Original failure",
+                Some(&primary),
+                NOW,
+            )
+            .unwrap();
+        let history = || {
+            store
+                .list_backend_job_attempts("workspace", "accepted")
+                .unwrap()
+        };
+        let (claimed, acquired) = store
+            .claim_backend_job_worker_cleanup_owned("workspace", &history(), &terminal, NOW)
+            .unwrap();
+        assert!(acquired);
+        let lookup = protocol::control_failure::RemovalLookup::new(
+            protocol::control_failure::RuntimeControlCause::TimedOut,
+        );
+        let cleanup =
+            crate::backend_job::worker_cleanup_failure_cause(&crate::Error::RemovalLookup(lookup))
+                .unwrap();
+        store
+            .finish_backend_job_worker_cleanup_owned_with_cause(
+                "workspace",
+                &history(),
+                &claimed,
+                BackendJobWorkerCleanupState::Failed,
+                Some("backend_job_cleanup_target_lookup"),
+                Some("Lookup"),
+                Some(&cleanup),
+                NOW,
+            )
+            .unwrap();
+        let saved = history().pop().unwrap();
+        assert_eq!(saved.failure_cause, terminal.failure_cause);
+        let O::Control(cause) = saved
+            .failure_for_tool(&BackgroundJobFailureVisibility {
+                can_view_cause: true,
+            })
+            .cleanup
+        else {
+            panic!("missing control lookup")
+        };
+        assert_eq!(*cause.details(), lookup.cause);
+        assert_eq!(cause.context().operations[0].stage, "target_lookup");
+        assert_eq!(
+            cause.context().correlation.as_ref().unwrap().as_str(),
+            lookup.correlation.to_string()
+        );
+        assert!(matches!(
+            saved
+                .failure_for_browser(&BackgroundJobFailureVisibility {
+                    can_view_cause: false
+                })
+                .cleanup,
+            O::NotVisible
+        ));
+    }
+
+    #[test]
     fn structured_cleanup_preflight_and_completion_do_not_replace_terminal_primary() {
         let (dir, store, reserved) = fixture();
         let owner = bind_fixture_owner(&store, &reserved);

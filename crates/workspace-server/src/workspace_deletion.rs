@@ -1052,6 +1052,48 @@ mod tests {
     }
 
     #[test]
+    fn removal_lookup_parent_blocker_survives_readback() {
+        let (store, owner, id) = setup();
+        let preflight = store.workspace_deletion_preflight(&owner, &id).unwrap();
+        assert!(preflight.can_delete);
+        let op = store
+            .reserve_workspace_deletion(
+                &owner,
+                &id,
+                &WorkspaceDeletionRequest {
+                    operation_id: "lookup-parent".into(),
+                    expected_workspace_updated_at: preflight.expected_workspace_updated_at,
+                    confirmation: preflight.display_name,
+                },
+            )
+            .unwrap()
+            .operation;
+        let lookup = protocol::control_failure::RemovalLookup::new(
+            protocol::control_failure::RuntimeControlCause::TimedOut,
+        );
+        let blocker = crate::server::workspace_removal_lookup_blocker("W-123".into(), lookup);
+        store
+            .update_workspace_deletion_operation(
+                &op.operation_id,
+                WorkspaceDeletionState::Blocked,
+                &[],
+                &[blocker],
+                Some("cleanup_unavailable"),
+            )
+            .unwrap();
+        let saved = store
+            .workspace_deletion_operation_for_recovery(&op.operation_id)
+            .unwrap()
+            .unwrap();
+        assert_eq!(saved.state, WorkspaceDeletionState::Blocked);
+        let b = &saved.blockers[0];
+        assert_eq!(b.kind, WorkspaceDeletionBlockerKind::CleanupUnavailable);
+        assert_eq!(b.resource_key.as_deref(), Some("W-123"));
+        assert!(b.message.contains("target lookup (timed_out)"));
+        assert!(b.message.contains(&lookup.correlation.to_string()));
+    }
+
+    #[test]
     fn workspace_purge_erases_launch_authority_and_publication_evidence_atomically() {
         let (store, owner, workspace_id) = setup();
         let tables = [

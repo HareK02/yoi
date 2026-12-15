@@ -4022,6 +4022,11 @@ impl WorkspaceWorkerRuntime for EmbeddedWorkerRuntime {
             );
         };
         match self.runtime.worker_detail(&worker_ref) {
+            Ok(detail)
+                if detail.worker_ref != worker_ref || detail.worker_id != worker_ref.worker_id =>
+            {
+                WorkerLookupResult::failed(RuntimeControlCause::InvalidResponse, vec![])
+            }
             Ok(detail) => WorkerLookupResult::found(self.map_worker_detail(detail)),
             Err(error) => WorkerLookupResult::from_cause(
                 embedded_control_cause(&error),
@@ -7128,6 +7133,12 @@ impl WorkspaceWorkerRuntime for RemoteWorkerRuntime {
             MAX_REMOTE_RUNTIME_RESPONSE_BYTES,
             move |client| async move { client.get_worker(worker_id_owned).await },
         ) {
+            Ok(value)
+                if value.worker.worker_id != value.worker.worker_ref.worker_id
+                    || value.worker.worker_id.to_string() != worker_id =>
+            {
+                WorkerLookupResult::failed(RuntimeControlCause::InvalidResponse, vec![])
+            }
             Ok(value) => {
                 match runtime_contract_convert::<_, worker_runtime::catalog::WorkerDetail>(
                     value.worker,
