@@ -166,12 +166,13 @@ async fn worker_remove_lookup_distinguishes_missing_unobserved_and_denied() {
                         detail["worker"]["lifecycle"] = json!("not_started");
                     }
                 }
-                if mode == 20 || mode == 21 {
-                    let cause = if mode == 20 {
-                        Cause::RemovalHeld
-                    } else {
-                        Cause::StopTerminatedPersistenceFailed
-                    };
+                if let Some(cause) = match mode {
+                    20 => Some(Cause::RemovalHeld),
+                    21 => Some(Cause::StopTerminatedPersistenceFailed),
+                    22 => Some(Cause::PersistenceFailed),
+                    23 => Some(Cause::PersistenceOutcomeUnknown),
+                    _ => None,
+                } {
                     let problem = runtime_api::control_failure::control_problem(cause).unwrap();
                     return Response::builder()
                         .status(problem.status)
@@ -244,6 +245,8 @@ async fn worker_remove_lookup_distinguishes_missing_unobserved_and_denied() {
         Cause::InvalidResponse, // Stopped with a stray controller snapshot.
         Cause::InvalidResponse, // A GET cannot establish a removal hold.
         Cause::InvalidResponse, // Nor can it prove termination.
+        Cause::PersistenceFailed,
+        Cause::PersistenceOutcomeUnknown,
     ];
     for (mode, expected) in failures.into_iter().enumerate() {
         index.store(mode, SeqCst);

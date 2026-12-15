@@ -9866,7 +9866,8 @@ fn remote_lookup_cause(
         }
     }
     // The shared decoder recognizes Problems for mutations too. A read cannot
-    // establish a command result, a retention decision or a change to storage.
+    // establish command or removal settlement. Scoped GET itself persists a
+    // Runtime snapshot, so its storage failure or uncertain commit is evidence.
     use RuntimeControlCause as C;
     let cause = remote_control_cause(error);
     match cause {
@@ -9878,6 +9879,8 @@ fn remote_lookup_cause(
         | C::InvalidRequest
         | C::WorkspaceBindingMismatch
         | C::ConfigurationUnavailable
+        | C::PersistenceFailed
+        | C::PersistenceOutcomeUnknown
         | C::StoreUnavailable
         | C::StateUnavailable
         | C::AuthorizationFailed
