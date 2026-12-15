@@ -64,6 +64,8 @@ pub struct SubjektivHostSettings {
 
 #[derive(Debug, thiserror::Error)]
 pub enum SubjektivHostError {
+    #[error("Worker removal target lookup: {} No removal outcome confirmed. Support reference: {}.", .0.cause.explanation(), .0.correlation)]
+    RemovalLookup(protocol::control_failure::RemovalLookup),
     #[error("{cause}")]
     SessionRegistration {
         cause: protocol::session_failure::SessionRegistrationCause,
@@ -109,6 +111,18 @@ impl From<SubjektivHostError> for ToolError {
         match error {
             SubjektivHostError::Conflict { code, message } => {
                 Self::StructuredConflict { code, message }
+            }
+            SubjektivHostError::RemovalLookup(lookup) => {
+                let facts = error_contract::FailureFacts::new(lookup).expect("validated lookup");
+                let failure =
+                    error_contract::project_failure::<error_contract::Tool, _>(&facts, &())
+                        .expect("bounded lookup");
+                tools::failure::execution_failure(
+                    &failure,
+                    tools::failure::ToolFailureBoundary::Observation,
+                    &(),
+                    64 * 1024,
+                )
             }
             SubjektivHostError::InvalidArgument(message) => Self::InvalidArgument(message),
             SubjektivHostError::PermissionDenied(message) => {
@@ -361,6 +375,21 @@ pub(crate) fn validate_session_registration(
         });
     }
     Ok(output)
+}
+
+fn decode_consolidation(
+    response: crate::WorkspaceResponse,
+) -> Result<MemoryConsolidationResponse, SubjektivHostError> {
+    if !response.is_success()
+        && let Some(lookup) = server_api::removal_lookup::decode(
+            response.body.as_bytes(),
+            response.status,
+            response.content_type.as_deref().unwrap_or(""),
+        )
+    {
+        return Err(SubjektivHostError::RemovalLookup(lookup));
+    }
+    decode(response)
 }
 
 fn decode<T: serde::de::DeserializeOwned>(
@@ -621,7 +650,7 @@ impl SubjektivHost for BackendSubjektivHost {
                 .map_err(|error| SubjektivHostError::Unavailable(error.to_string()))?,
             ))
             .map_err(|error| SubjektivHostError::Unavailable(error.to_string()))?;
-        let response: MemoryConsolidationResponse = decode(response)?;
+        let response = decode_consolidation(response)?;
         Ok(MemoryConsolidationOutput {
             status: response.status,
             summary: response.summary,
@@ -943,6 +972,42 @@ mod tests {
     use session_store::{CombinedStore, FsStore, FsWorkerStore, WorkerMetadataStore};
     use std::pin::Pin;
     use std::sync::Mutex;
+
+    #[test]
+    fn consolidation_removal_lookup_is_an_observation_not_invalid_argument() {
+        use protocol::control_failure::{RemovalLookup, RuntimeControlCause as C};
+        for cause in [
+            C::WorkerMissing,
+            C::TimedOut,
+            C::AuthorizationFailed,
+            C::InvalidResponse,
+        ] {
+            let lookup = RemovalLookup::new(cause);
+            let problem = server_api::removal_lookup::problem(lookup);
+            let error = decode_consolidation(crate::WorkspaceResponse {
+                status: problem.status,
+                content_type: Some(problem.content_type.into()),
+                body: String::from_utf8(problem.body.to_vec()).unwrap(),
+            })
+            .unwrap_err();
+            assert!(matches!(&error,SubjektivHostError::RemovalLookup(v) if *v==lookup));
+            assert!(error.to_string().contains(&lookup.correlation.to_string()));
+            let ToolError::ExecutionFailure(out) = ToolError::from(error) else {
+                panic!("lookup lost")
+            };
+            let body: serde_json::Value =
+                serde_json::from_str(out.content.as_deref().unwrap()).unwrap();
+            assert_eq!(body["boundary"], "observation");
+            assert_eq!(
+                body["failure"]["context"]["operations"][0]["stage"],
+                "target_lookup"
+            );
+            assert_eq!(
+                body["failure"]["context"]["correlation"],
+                lookup.correlation.to_string()
+            );
+        }
+    }
 
     #[test]
     fn non_chat_local_hosts_do_not_inherit_public_conversation_access() {

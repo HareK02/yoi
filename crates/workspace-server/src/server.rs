@@ -3743,7 +3743,18 @@ impl WorkspaceServerApi {
                 })
                 .await?;
             if let Some(lookup) = removal_lookup_failure(&response) {
-                blockers.push(workspace_removal_lookup_blocker(worker_key, lookup));
+                let workspace = operation.workspace_id.clone();
+                blockers.push(
+                    self.execute_store_stage(move |store| {
+                        workspace_removal_lookup_blocker(
+                            store.as_ref(),
+                            &workspace,
+                            &target,
+                            lookup,
+                        )
+                    })
+                    .await?,
+                );
             } else if response.status != 200 {
                 blockers.push(WorkspaceDeletionBlocker {
                     kind: WorkspaceDeletionBlockerKind::WorkerRemovalBlocked,
@@ -26402,20 +26413,22 @@ async fn worker_remove_contract(
 }
 
 pub(crate) fn workspace_removal_lookup_blocker(
-    key: String,
+    store: &dyn ControlPlaneStore,
+    workspace_id: &str,
+    worker: &RuntimeWorkerRef,
     lookup: protocol::control_failure::RemovalLookup,
-) -> WorkspaceDeletionBlocker {
-    WorkspaceDeletionBlocker {
+) -> Result<WorkspaceDeletionBlocker> {
+    Ok(WorkspaceDeletionBlocker {
         kind: WorkspaceDeletionBlockerKind::CleanupUnavailable,
         resource_kind: Some("worker".into()),
-        resource_key: Some(key),
+        resource_key: store.worker_resource_key(workspace_id, worker)?,
         message: format!(
             "Worker removal target lookup ({}): {} No removal outcome confirmed. Support reference: {}.",
             lookup.cause.reason(),
             lookup.cause.explanation(),
             lookup.correlation
         ),
-    }
+    })
 }
 
 fn removal_lookup_failure(

@@ -85,9 +85,9 @@ impl JournalCompactionFailure {
             SubjektivHostError::PermissionDenied(_) => Self::SnapshotPermissionDenied,
             SubjektivHostError::Conflict { .. } => Self::SnapshotConflict,
             SubjektivHostError::InvalidArgument(_) => Self::SnapshotInvalidArgument,
-            SubjektivHostError::Unavailable(_) | SubjektivHostError::SessionRegistration { .. } => {
-                Self::SnapshotUnavailable
-            }
+            SubjektivHostError::RemovalLookup(_)
+            | SubjektivHostError::Unavailable(_)
+            | SubjektivHostError::SessionRegistration { .. } => Self::SnapshotUnavailable,
         }
     }
 

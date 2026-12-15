@@ -1054,6 +1054,27 @@ mod tests {
     #[test]
     fn removal_lookup_parent_blocker_survives_readback() {
         let (store, owner, id) = setup();
+        let worker = worker_runtime::identity::RuntimeWorkerRef::new(
+            "runtime-a",
+            protocol::WorkerId::now_v7().to_string(),
+        );
+        store
+            .upsert_worker_registry(&crate::store::WorkerRegistryRecord {
+                workspace_id: id.clone(),
+                worker: worker.clone(),
+                display_name: "not-a-stable-key".into(),
+                profile: None,
+                retention_state: "normal".into(),
+                transcript_ref: None,
+                session_ref: None,
+                summary_ref: None,
+                diagnostics_ref: None,
+                created_at: "1".into(),
+                updated_at: "1".into(),
+            })
+            .unwrap();
+        let key = store.worker_resource_key(&id, &worker).unwrap().unwrap();
+        assert_ne!(key, "not-a-stable-key");
         let preflight = store.workspace_deletion_preflight(&owner, &id).unwrap();
         assert!(preflight.can_delete);
         let op = store
@@ -1071,7 +1092,8 @@ mod tests {
         let lookup = protocol::control_failure::RemovalLookup::new(
             protocol::control_failure::RuntimeControlCause::TimedOut,
         );
-        let blocker = crate::server::workspace_removal_lookup_blocker("W-123".into(), lookup);
+        let blocker =
+            crate::server::workspace_removal_lookup_blocker(&store, &id, &worker, lookup).unwrap();
         store
             .update_workspace_deletion_operation(
                 &op.operation_id,
@@ -1088,7 +1110,7 @@ mod tests {
         assert_eq!(saved.state, WorkspaceDeletionState::Blocked);
         let b = &saved.blockers[0];
         assert_eq!(b.kind, WorkspaceDeletionBlockerKind::CleanupUnavailable);
-        assert_eq!(b.resource_key.as_deref(), Some("W-123"));
+        assert_eq!(b.resource_key.as_deref(), Some(key.as_str()));
         assert!(b.message.contains("target lookup (timed_out)"));
         assert!(b.message.contains(&lookup.correlation.to_string()));
     }

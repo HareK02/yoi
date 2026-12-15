@@ -149,6 +149,9 @@ pub(super) async fn retire_legacy_worker(api: &WorkspaceApi, subject_id: &str) -
         )
         .await
         .map_err(Error::Store)?;
+    if let Some(lookup) = removal_lookup_failure(&removal) {
+        return Err(Error::RemovalLookup(lookup).into());
+    }
     if removal.status != StatusCode::OK.as_u16() {
         return Err(Error::Store(format!(
             "legacy consolidation cleanup rejected: {}",

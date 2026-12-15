@@ -303,3 +303,109 @@ async fn worker_remove_lookup_distinguishes_missing_unobserved_and_denied() {
     assert_eq!(calls.other.load(SeqCst), 0);
     server.abort();
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 3)]
+async fn removal_lookup_legacy_cutover_preserves_observation_before_replacement_job() {
+    let temp = tempfile::tempdir().unwrap();
+    let (api, _execution) = test_api_with_recording_backend(temp.path()).await;
+    register_test_runtime(&api, "runtime-test").await;
+    let subject = open_subjektiv_store(&api)
+        .unwrap()
+        .create_subject(crate::subjektiv::SubjectRole::new("lookup-cutover").unwrap())
+        .unwrap();
+    let key = format!("{SUBJEKTIV_CONSOLIDATION_SINGLETON_PREFIX}{}", subject.id);
+    let db = SqliteWorkspaceStore::open_for_test(&api.config.database_path).unwrap();
+    let reservation = db
+        .reserve_worker_create(
+            TEST_WORKSPACE_ID,
+            "runtime-test",
+            "lookup-cutover",
+            &"f".repeat(64),
+            Some(&key),
+        )
+        .unwrap();
+    let target = RuntimeWorkerRef::new("runtime-test", reservation.worker_id.to_string());
+    let calls = Arc::new(Calls::default());
+    let router=axum::Router::new().fallback({
+        let calls=calls.clone();
+        let path=format!("/v1/workers/{}",target.worker_id);
+        let detail=json!({"worker": {
+            "worker_ref":{"worker_id":target.worker_id},"worker_id":target.worker_id,
+            "status":"stopped","lifecycle":"stopped","execution_metadata_available":true,
+            "workspace_id":TEST_WORKSPACE_ID,"profile":{"kind":"builtin","value":SUBJEKTIV_MEMORY_CONSOLIDATION_PROFILE},
+            "profile_source":{"id":"fixture","digest":"digest","size_bytes":0,
+            "source_graph":{"source_count":0,"total_source_bytes":0,"entrypoints":{},"import_count":0}}
+        }});
+        move |method: axum::http::Method, uri:axum::http::Uri| {
+            let (calls,path,detail)=(calls.clone(),path.clone(),detail.clone());
+            async move {
+                if method != axum::http::Method::GET || uri.path()!=path {
+                    calls.other.fetch_add(1,SeqCst);
+                    return StatusCode::BAD_REQUEST.into_response();
+                }
+                if calls.lookup.fetch_add(1,SeqCst)<2 {return Json(detail).into_response();}
+                (StatusCode::NOT_FOUND,axum::response::Html("private-canary")).into_response()
+            }
+        }
+    });
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    let peer = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+    api.runtime.register_or_replace(
+        RemoteWorkerRuntime::new(
+            RemoteRuntimeConfig::new("runtime-test", "lookup", url, Some("fixture".into())),
+            TEST_WORKSPACE_ID.into(),
+            "http://127.0.0.1:8787".into(),
+        )
+        .unwrap(),
+    );
+    let job_count = || {
+        db.with_conn(|conn| {
+            Ok(conn.query_row(
+                "SELECT count(*) FROM backend_jobs WHERE workspace_id=?1",
+                [TEST_WORKSPACE_ID],
+                |r| r.get::<_, i64>(0),
+            )?)
+        })
+        .unwrap()
+    };
+    let before = job_count();
+    let error = start_subjektiv_staging_consolidation(
+        api.clone(),
+        &subject.id,
+        None,
+        MemoryConsolidateStagingOperation { force: true },
+    )
+    .await
+    .err()
+    .expect("lookup must stop cutover");
+    assert_eq!(calls.lookup.load(SeqCst), 3, "{}", error.error);
+    let error = error.into_repository_api_error();
+    let problem = api_macros::HttpError::custom_response(&error).unwrap();
+    let lookup = server_api::removal_lookup::decode(
+        problem.body.as_ref(),
+        problem.status,
+        problem.content_type,
+    )
+    .unwrap();
+    assert_eq!(lookup.cause, Cause::InvalidResponse);
+    let text = String::from_utf8(problem.body.to_vec()).unwrap();
+    assert!(!text.contains("private-canary") && !text.contains("rejected"));
+    assert_eq!(calls.other.load(SeqCst), 0);
+    assert_eq!(job_count(), before);
+    assert!(
+        api.store
+            .recover_worker_removal_plan(TEST_WORKSPACE_ID, &target)
+            .unwrap()
+            .is_none()
+    );
+    assert_eq!(
+        api.store
+            .current_worker_singleton_owner(TEST_WORKSPACE_ID, &key)
+            .unwrap()
+            .unwrap()
+            .worker,
+        target
+    );
+    peer.abort();
+}

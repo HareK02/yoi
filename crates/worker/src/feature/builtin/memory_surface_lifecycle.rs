@@ -783,6 +783,7 @@ fn safe_worker_diagnostic(error: &WorkerError) -> String {
 
 fn safe_host_diagnostic(stage: &'static str, error: &SubjektivHostError) -> String {
     let category = match error {
+        SubjektivHostError::RemovalLookup(_) => "target_lookup",
         SubjektivHostError::SessionRegistration { .. } => "session_registration",
         SubjektivHostError::Conflict { .. } => "conflict",
         SubjektivHostError::InvalidArgument(_) => "invalid_argument",
