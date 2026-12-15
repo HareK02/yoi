@@ -15,6 +15,7 @@
     canStopSidebarWorker,
     canDeleteSidebarWorker,
     deleteSidebarWorker,
+    deletionErrorNotice,
     stopSidebarWorker,
     stopCleanupMessage,
   } from './worker-actions';
@@ -185,9 +186,8 @@
       pushWorkspaceAlert(notice.level, notice.message, { title: notice.title });
     } catch (cause) {
       if (!scope.isCurrent()) return;
-      pushWorkspaceAlert('error', cause instanceof Error ? cause.message : 'Worker deletion failed', {
-        title: 'Worker deletion failed',
-      });
+      const notice = deletionErrorNotice(cause, worker.resource_key);
+      pushWorkspaceAlert('error', notice.message, { title: notice.title });
     } finally {
       if (scope.isCurrent()) busyAction = null;
     }

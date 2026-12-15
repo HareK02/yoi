@@ -1699,6 +1699,27 @@ fn tool_output(
             #[serde(skip_serializing_if = "Option::is_none")]
             submission: Option<runtime_api::WorkerSubmissionAck>,
         }
+        if operation == WorkerOperation::Remove
+            && let Some(lookup) = server_api::removal_lookup::decode(
+                response.body.as_bytes(),
+                response.status,
+                response.content_type.as_deref().unwrap_or(""),
+            )
+        {
+            let facts = error_contract::FailureFacts::new(lookup).expect("validated lookup");
+            let failure = error_contract::project_failure::<error_contract::Tool, _>(&facts, &())
+                .expect("bounded removal lookup");
+            return Err(tools::failure::execution_failure(
+                &failure,
+                B::Observation,
+                &HttpObservation {
+                    status: response.status,
+                    command: None,
+                    submission: None,
+                },
+                64 * 1024,
+            ));
+        }
         let details = match error_contract::problem::decode_problem_details::<
             protocol::control_failure::RuntimeControlFailure,
         >(

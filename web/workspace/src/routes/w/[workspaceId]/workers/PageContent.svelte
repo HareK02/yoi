@@ -3,7 +3,8 @@
   import WorkerRemovalStatus from '#lib/workspace/workers/WorkerRemovalStatus.svelte';
   import { workerDeletionOutcome, deletionNotice } from '#lib/workspace/workers/worker-removal.ts';
   import WorkerDriveGrants from '#lib/workspace/drive-grants/WorkerDriveGrants.svelte';
-  import { canDeleteSidebarWorker as canDeleteWorker, canRestoreWorker, createRestoreRequest, restoreWorkspaceWorker, restoreNotice, restoreErrorNotice, type RestoreRequest } from '#lib/workspace/sidebar/worker-actions.ts';
+  import { runtimeControlHttpError } from '#lib/workspace/failure/runtime-control.ts';
+  import { deletionErrorNotice, canDeleteSidebarWorker as canDeleteWorker, canRestoreWorker, createRestoreRequest, restoreWorkspaceWorker, restoreNotice, restoreErrorNotice, type RestoreRequest } from '#lib/workspace/sidebar/worker-actions.ts';
   import { workspaceWorkersStore, refreshWorkspaceWorkers } from '#lib/workspace/sidebar/worker-subscription.ts';
   import { pushWorkspaceAlert } from '#lib/workspace/alerts/store.ts';
   import { workspaceApiPath } from '#lib/workspace/api/http.ts';
@@ -234,6 +235,9 @@
           }),
         },
       );
+      if (!response.ok && response.headers.get('content-type')?.split(';')[0].trim().toLowerCase() === 'application/problem+json') {
+        throw await runtimeControlHttpError(response);
+      }
       const payload = await response.json().catch(() => null);
       if (!scope.isCurrent()) return;
       if (!response.ok) throw new Error(errorMessage(payload, response.statusText));
@@ -247,9 +251,8 @@
       await refreshCleanupPlan(worker.runtime_id, scope);
     } catch (error) {
       if (!scope.isCurrent()) return;
-      pushWorkspaceAlert('error', error instanceof Error ? error.message : 'Worker deletion failed', {
-        title: 'Worker deletion failed',
-      });
+      const notice = deletionErrorNotice(error, worker.resource_key);
+      pushWorkspaceAlert('error', notice.message, { title: notice.title });
     } finally {
       if (scope.isCurrent()) busyAction = null;
     }

@@ -208,6 +208,20 @@ export function stopCleanupMessage(receipts: WorkdirCleanupReceipt[]): string {
   }. Stop remains accepted. Inspect retained Workdir sessions before recovery; do not repeat Stop to retry cleanup.`;
 }
 
+export function deletionErrorNotice(error: unknown, key: Worker["resource_key"]) {
+  const receipt = error instanceof RuntimeControlHttpError ? error.receipt : null;
+  const lookup = receipt?.kind === "problem" &&
+    receipt.problem.yoi_failure.context.operations.some((op) =>
+      op.operation === "worker_remove" && op.stage === "target_lookup"
+    );
+  return {
+    title: lookup
+      ? (key ? key + ": deletion unconfirmed" : "Worker deletion unconfirmed")
+      : "Worker deletion failed",
+    message: error instanceof Error ? error.message : "Worker deletion failed",
+  };
+}
+
 export async function deleteSidebarWorker(
   workspaceId: string,
   worker: WorkerActionTarget,

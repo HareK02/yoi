@@ -69,3 +69,21 @@ export function controlProblemResponse(problem = controlProblem()) {
     headers: { "content-type": "application/problem+json" },
   });
 }
+
+export function removalLookupProblem() {
+  const correlation = "01900000-0000-7000-8000-000000000001";
+  const explanation = `Worker removal target lookup: The Runtime did not find the requested Worker. No removal outcome is confirmed. Check the saved removal in the cleanup plan before retrying. Support reference: ${correlation}.`;
+  const problem = controlProblem("worker_missing", explanation, 404);
+  return {
+    ...problem,
+    yoi_failure: {
+      ...problem.yoi_failure,
+      category: "dependency",
+      context: {
+        ...problem.yoi_failure.context,
+        operations: [{ operation: "worker_remove", stage: "target_lookup", operation_ref: null }],
+        correlation,
+      },
+    },
+  };
+}

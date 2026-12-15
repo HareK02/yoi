@@ -107,6 +107,7 @@ pub struct SubjectPermissionInterruption {
 }
 
 pub use runtime_api::control_failure;
+pub mod removal_lookup;
 
 pub type ServerApiError = runtime_api::RuntimeApiError;
 pub type ServerApiClientError = client_support::ClientError<ServerApiError>;
@@ -115,6 +116,8 @@ pub type ServerApiClientError = client_support::ClientError<ServerApiError>;
 #[derive(Clone, Debug, Deserialize, Serialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct RepositoryApiError {
+    #[serde(skip)]
+    pub removal_lookup: Option<removal_lookup::RemovalLookup>,
     /// Closed Host proof diagnostics; no proof, raw claims or store causes.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub authorization: Option<workdir::authorization::HostAuthorizationFailure>,
@@ -196,6 +199,19 @@ const fn default_repository_error_status() -> u16 {
 }
 
 impl RepositoryApiError {
+    pub fn from_removal_lookup(lookup: removal_lookup::RemovalLookup) -> Self {
+        let cause = lookup.cause;
+        let mut error = Self::new(
+            removal_lookup::status(lookup),
+            cause.reason(),
+            cause.explanation(),
+            Vec::new(),
+        )
+        .with_control(cause);
+        error.removal_lookup = Some(lookup);
+        error
+    }
+
     pub fn command_result(&self) -> Option<&protocol::WorkerCommandResult> {
         self.command.as_ref()
     }
@@ -220,6 +236,7 @@ impl RepositoryApiError {
     ) -> Self {
         Self {
             error: error.into(),
+            removal_lookup: None,
             message: message.into(),
             diagnostics,
             authorization: None,
@@ -244,6 +261,9 @@ impl RepositoryApiError {
 
 impl api_macros::HttpError for RepositoryApiError {
     fn custom_response(&self) -> Option<api_macros::HttpErrorResponse> {
+        if let Some(lookup) = self.removal_lookup {
+            return Some(removal_lookup::problem(lookup));
+        }
         if let Some(body) = &self.repository_problem {
             return Some(api_macros::HttpErrorResponse {
                 status: self.status,
@@ -275,6 +295,11 @@ impl api_macros::reqwest::HttpClientError for RepositoryApiError {
             .unwrap_or("")
             .trim();
         if media.eq_ignore_ascii_case("application/problem+json") {
+            if let Some(lookup) =
+                removal_lookup::decode(response.body(), response.status().as_u16(), media)
+            {
+                return Ok(Self::from_removal_lookup(lookup));
+            }
             match response.decode_problem::<repository_failure::RepositoryFailureDetails>(
                 &RepositoryBoundary,
                 repository_error::budget(),
@@ -11065,6 +11090,8 @@ impl api_macros::HttpSuccess for WorkerRemoveResponse {
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct WorkerRemoveApiError {
+    #[serde(skip)]
+    pub removal_lookup: Option<removal_lookup::RemovalLookup>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -11083,6 +11110,20 @@ pub struct WorkerRemoveApiError {
 }
 
 impl WorkerRemoveApiError {
+    pub fn from_removal_lookup(lookup: removal_lookup::RemovalLookup) -> Self {
+        let cause = lookup.cause;
+        let mut error = Self::new(
+            removal_lookup::status(lookup),
+            None,
+            Some(cause.reason().into()),
+            Some(cause.explanation().into()),
+            None,
+        )
+        .with_control(cause);
+        error.removal_lookup = Some(lookup);
+        error
+    }
+
     pub fn new(
         status: u16,
         error: Option<String>,
@@ -11092,6 +11133,7 @@ impl WorkerRemoveApiError {
     ) -> Self {
         Self {
             error,
+            removal_lookup: None,
             code,
             message,
             diagnostics,
@@ -11125,6 +11167,9 @@ impl std::fmt::Display for WorkerRemoveApiError {
 impl std::error::Error for WorkerRemoveApiError {}
 impl api_macros::HttpError for WorkerRemoveApiError {
     fn custom_response(&self) -> Option<api_macros::HttpErrorResponse> {
+        if let Some(lookup) = self.removal_lookup {
+            return Some(removal_lookup::problem(lookup));
+        }
         self.control
             .and_then(|cause| control_failure::control_problem(cause).ok())
     }
@@ -11144,6 +11189,11 @@ impl api_macros::reqwest::HttpClientError for WorkerRemoveApiError {
             .unwrap_or("")
             .trim();
         if media.eq_ignore_ascii_case(error_contract::problem::PROBLEM_CONTENT_TYPE) {
+            if let Some(lookup) =
+                removal_lookup::decode(response.body(), response.status().as_u16(), media)
+            {
+                return Ok(Self::from_removal_lookup(lookup));
+            }
             let error = runtime_api::RuntimeApiError::decode_error(response)?;
             let cause = error
                 .control_cause()

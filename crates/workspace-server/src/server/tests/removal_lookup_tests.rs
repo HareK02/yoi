@@ -1,0 +1,268 @@
+//! Real removal admission, generated Runtime GET and installed Tool. The only
+//! Runtime HTTP peer is loopback; count all dispatches, never execute retention.
+use super::*;
+use crate::hosts::{RemoteRuntimeConfig, RemoteWorkerRuntime};
+use protocol::control_failure::RuntimeControlCause as Cause;
+use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
+
+#[derive(Default)]
+struct Calls {
+    lookup: AtomicUsize,
+    inventory: AtomicUsize,
+    deletes: AtomicUsize,
+    other: AtomicUsize,
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 3)]
+async fn worker_remove_lookup_distinguishes_missing_unobserved_and_denied() {
+    let temp = tempfile::tempdir().unwrap();
+    let config = test_server_config(temp.path());
+    let store = Arc::new(test_control_store(&config));
+    seed_test_registered_workspace(store.as_ref(), &config)
+        .await
+        .unwrap();
+    let dispatcher = Arc::new(
+        crate::worker_source::EmbeddedServerWorkerMutationDispatcher::new(
+            config.clone(),
+            store.clone(),
+        ),
+    );
+    let api = WorkspaceApi::new_with_execution_backend_and_broker(
+        config,
+        store,
+        Arc::new(DeterministicExecutionBackend::default()),
+        BackendResourceBroker::default(),
+        HostExecutors::default(),
+        Some(dispatcher.clone()),
+    )
+    .await
+    .unwrap();
+    let source = seed_test_orchestrator_as_owner(&api, &[("worker", &["worker.remove"])])
+        .worker
+        .unwrap();
+    let source = RuntimeWorkerRef::new(&source.runtime_id, &source.worker_id);
+    let forwarder = worker_runtime::worker_source::RuntimeWorkerMutationForwarder::embedded(
+        &source.runtime_id,
+        worker_runtime::RuntimeWorkspaceScope::new(TEST_WORKSPACE_ID, "embedded-backend"),
+        &source.worker_id,
+        dispatcher,
+    );
+    let target = RuntimeWorkerRef::new("runtime-test", WorkerId::now_v7().to_string());
+    register_test_runtime(&api, &target.runtime_id).await;
+    let now = now_registry_timestamp();
+    api.store
+        .upsert_worker_registry(&WorkerRegistryRecord {
+            workspace_id: TEST_WORKSPACE_ID.into(),
+            worker: target.clone(),
+            display_name: "lookup".into(),
+            profile: None,
+            retention_state: "normal".into(),
+            transcript_ref: None,
+            session_ref: None,
+            summary_ref: None,
+            diagnostics_ref: None,
+            created_at: now.clone(),
+            updated_at: now,
+        })
+        .unwrap();
+    let calls = Arc::new(Calls::default());
+    let index = Arc::new(AtomicUsize::new(0));
+    let worker = json!({"worker": {
+        "worker_ref":{"worker_id":target.worker_id},"worker_id":target.worker_id,
+        "status":"stopped","lifecycle":"stopped","execution_metadata_available":true,
+        "workspace_id":TEST_WORKSPACE_ID,"profile":{"kind":"builtin","value":"coder"},
+        "profile_source":{"id":"fixture","digest":"digest","size_bytes":0,
+        "source_graph":{"source_count":0,"total_source_bytes":0,"entrypoints":{},"import_count":0}}
+    }})
+    .to_string();
+    let router = axum::Router::new().fallback({
+        let calls = calls.clone();
+        let index = index.clone();
+        let path = format!("/v1/workers/{}", target.worker_id);
+        move |method: axum::http::Method, uri: axum::http::Uri| {
+            let (calls, path, worker) = (calls.clone(), path.clone(), worker.clone());
+            let mode = index.load(SeqCst);
+            async move {
+                if method == axum::http::Method::DELETE {
+                    calls.deletes.fetch_add(1, SeqCst);
+                    return StatusCode::BAD_REQUEST.into_response();
+                }
+                if method == axum::http::Method::GET
+                    && uri.path() == format!("{path}/retention/inventory")
+                {
+                    calls.inventory.fetch_add(1, SeqCst);
+                    return StatusCode::SERVICE_UNAVAILABLE.into_response();
+                }
+                if method != axum::http::Method::GET || uri.path() != path {
+                    calls.other.fetch_add(1, SeqCst);
+                    return StatusCode::BAD_REQUEST.into_response();
+                }
+                calls.lookup.fetch_add(1, SeqCst);
+                let public = r#"{"error":{"code":"changed","message":"private-canary"}}"#;
+                let (status, media, body) = match mode {
+                    0 => (404, "application/json", public),
+                    1 => (404, "text/html", "<html>private-canary</html>"),
+                    2 => (404, "application/json", "{"),
+                    3 => return std::future::pending().await,
+                    4 => (503, "application/json", public),
+                    5 => (403, "application/json", public),
+                    _ => (200, "application/json", worker.as_str()),
+                };
+                Response::builder()
+                    .status(status)
+                    .header("content-type", media)
+                    .body(axum::body::Body::from(body.to_owned()))
+                    .unwrap()
+            }
+        }
+    });
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    let server = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+    api.runtime.register_or_replace(
+        RemoteWorkerRuntime::new(
+            RemoteRuntimeConfig::new(&target.runtime_id, "lookup", url, Some("fixture".into()))
+                .with_timeout(std::time::Duration::from_millis(750)),
+            TEST_WORKSPACE_ID.into(),
+            "http://127.0.0.1:8787".into(),
+        )
+        .unwrap(),
+    );
+    let remove = || {
+        forwarder
+            .execute_worker_remove(&target.runtime_id, &target.worker_id, "lookup regression")
+            .unwrap()
+    };
+    let denied = remove();
+    assert_eq!(denied.status, 404, "{denied:?}");
+    assert!(removal_lookup_failure(&denied).is_none());
+    assert!(!denied.body.contains(&target.worker_id));
+    assert!(!denied.body.contains("target_lookup"));
+    assert_eq!(calls.lookup.load(SeqCst), 0);
+    seed_worker_control_grant(&api, &source, &target, "removal-lookup");
+    for (mode, expected) in [
+        Cause::WorkerMissing,
+        Cause::InvalidResponse,
+        Cause::InvalidResponse,
+        Cause::TimedOut,
+        Cause::RemoteRejected,
+        Cause::AuthorizationFailed,
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        index.store(mode, SeqCst);
+        let response = remove();
+        let lookup =
+            removal_lookup_failure(&response).unwrap_or_else(|| panic!("{mode}: {response:?}"));
+        assert_eq!(lookup.cause, expected, "{mode}");
+        let remote = worker_remove_tool_test::remote(response.clone())
+            .await
+            .unwrap();
+        assert_eq!(removal_lookup_failure(&remote), Some(lookup));
+        for result in [response, remote] {
+            let agen::tool::ToolError::ExecutionFailure(output) =
+                worker_remove_tool_test::consume(result).await.unwrap_err()
+            else {
+                panic!("expected lookup failure")
+            };
+            assert!(!format!("{output:?}").contains("private-canary"));
+            let report: Value = serde_json::from_str(output.content.as_deref().unwrap()).unwrap();
+            assert_eq!(report["boundary"], "observation");
+            assert_eq!(report["failure"]["reason"], expected.reason());
+            let context = &report["failure"]["context"];
+            assert_eq!(context["operations"][0]["stage"], "target_lookup");
+            assert!(context["operations"][0]["operation_ref"].is_null());
+            assert_eq!(context["correlation"], lookup.correlation.to_string());
+        }
+        assert_eq!(calls.lookup.load(SeqCst), mode + 1);
+        assert_eq!(calls.inventory.load(SeqCst), 0);
+        assert_eq!(calls.deletes.load(SeqCst), 0);
+        assert_eq!(calls.other.load(SeqCst), 0);
+    }
+
+    // Browser cleanup has a different HTTP adapter from WorkerRemove. Exercise
+    // the same lookup with a resolved candidate, not a saved operation retry.
+    let candidate = server_api::CleanupWorkerCandidate {
+        target_id: "lookup-target".into(),
+        action: server_api::CleanupTargetKind::WorkerDelete,
+        worker_id: api
+            .store
+            .worker_resource_key(TEST_WORKSPACE_ID, &target)
+            .unwrap()
+            .unwrap(),
+        runtime_worker_id: target.worker_id.clone(),
+        runtime_id: target.runtime_id.clone(),
+        removal_operation_id: None,
+        reason: "lookup regression".into(),
+        blocking_reason: None,
+        pinned: false,
+        retention_state: "normal".into(),
+        linked_workdir_ids: vec![],
+        running_linked: false,
+        estimated_reclaim_bytes: None,
+    };
+    for (offset, expected) in [Cause::WorkerMissing, Cause::InvalidResponse]
+        .into_iter()
+        .enumerate()
+    {
+        index.store(offset, SeqCst);
+        let error = WorkerRemovalService::new(&api)
+            .execute_cleanup_removal(&candidate)
+            .await
+            .unwrap_err()
+            .into_repository_api_error();
+        let projected = api_macros::HttpError::custom_response(&error).unwrap();
+        let lookup = server_api::removal_lookup::decode(
+            projected.body.as_ref(),
+            projected.status,
+            projected.content_type,
+        )
+        .unwrap();
+        assert_eq!(lookup.cause, expected);
+        assert_eq!(Some(lookup), error.removal_lookup);
+        assert!(!String::from_utf8_lossy(projected.body.as_ref()).contains("private-canary"));
+        assert_eq!(calls.lookup.load(SeqCst), 7 + offset);
+        assert_eq!(calls.inventory.load(SeqCst), 0);
+        assert_eq!(calls.deletes.load(SeqCst), 0);
+        assert_eq!(calls.other.load(SeqCst), 0);
+    }
+
+    index.store(6, SeqCst);
+    let found = remove();
+    assert_eq!(calls.inventory.load(SeqCst), 1, "{found:?}");
+    assert_eq!(found.status, 503);
+    assert!(removal_lookup_failure(&found).is_none());
+    assert_eq!(calls.lookup.load(SeqCst), 9);
+    assert_eq!(calls.deletes.load(SeqCst), 0);
+    assert_eq!(calls.other.load(SeqCst), 0);
+    assert!(
+        api.store
+            .get_worker_registry(TEST_WORKSPACE_ID, &target)
+            .unwrap()
+            .is_some()
+    );
+    assert!(
+        api.store
+            .recover_worker_removal_plan(TEST_WORKSPACE_ID, &target)
+            .unwrap()
+            .is_none()
+    );
+    assert!(
+        api.store
+            .revoke_worker_control_grant(
+                TEST_WORKSPACE_ID,
+                "grant-removal-lookup",
+                &now_registry_timestamp(),
+            )
+            .unwrap()
+    );
+    let revoked = remove();
+    assert_eq!(revoked.status, denied.status);
+    assert_eq!(revoked.body, denied.body);
+    assert_eq!(calls.lookup.load(SeqCst), 9);
+    assert_eq!(calls.inventory.load(SeqCst), 1);
+    assert_eq!(calls.deletes.load(SeqCst), 0);
+    assert_eq!(calls.other.load(SeqCst), 0);
+    server.abort();
+}

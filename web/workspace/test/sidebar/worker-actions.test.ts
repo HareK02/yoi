@@ -1,6 +1,7 @@
 import {
   controlProblem,
   controlProblemResponse,
+  removalLookupProblem,
   startupObservations,
 } from "../../src/lib/workspace/failure/runtime-control.test-fixtures.ts";
 import { RuntimeControlHttpError } from "../../src/lib/workspace/failure/runtime-control.ts";
@@ -10,6 +11,7 @@ import {
   canStopSidebarWorker,
   createRestoreRequest,
   deleteSidebarWorker,
+  deletionErrorNotice,
   restoreErrorNotice,
   restoreNotice,
   restoreWorkspaceWorker,
@@ -952,6 +954,59 @@ Deno.test("Stop acceptance and primary explanation are independent of diagnostic
           () => stopSidebarWorker("team", worker, fetchFn),
           "Owner rejected Stop admission",
         );}
+    }
+  }
+});
+
+Deno.test("sidebar Delete keeps target lookup observation distinct from an opaque 404", async () => {
+  const problem = removalLookupProblem();
+  const plan = {
+    workspace_id: "team",
+    runtime_id: worker.runtime_id,
+    generated_at: "2026-01-01T00:00:00Z",
+    digest: "lookup-digest",
+    workers: [{
+      target_id: "target",
+      action: "worker_delete",
+      worker_id: worker.worker_id,
+      runtime_id: worker.runtime_id,
+      runtime_worker_id: worker.worker_id,
+      reason: "stopped",
+      blocking_reason: null,
+      pinned: false,
+      retention_state: "normal",
+      linked_workdir_ids: [],
+      running_linked: false,
+      removal_operation_id: null,
+    }],
+    workdirs: [],
+    diagnostics: [],
+  };
+  for (const typed of [true, false]) {
+    let posts = 0;
+    const request = (async (_input: RequestInfo | URL, init?: RequestInit) => {
+      if (init?.method !== "POST") return jsonResponse(plan);
+      posts++;
+      return typed
+        ? Response.json(problem, {
+          status: 404,
+          headers: { "content-type": "application/problem+json" },
+        })
+        : jsonResponse({ message: "private-canary" }, 404);
+    }) as typeof fetch;
+    const error = await deleteSidebarWorker("team", { ...worker, state: "stopped" }, request)
+      .catch((cause: unknown) => cause);
+    assert(error instanceof RuntimeControlHttpError, "expected a control error");
+    const notice = deletionErrorNotice(error, "W-1");
+    assertEquals(posts, 1);
+    if (typed) {
+      assertEquals(notice.title, "W-1: deletion unconfirmed");
+      assertEquals(notice.message, problem.detail);
+      assert(error.receipt.kind === "problem", "expected lookup evidence");
+      assertEquals(error.receipt.problem.yoi_failure.context.correlation, problem.yoi_failure.context.correlation);
+    } else {
+      assertEquals(notice.title, "Worker deletion failed");
+      assert(!notice.message.includes("private-canary"), "opaque 404 leaked text");
     }
   }
 });

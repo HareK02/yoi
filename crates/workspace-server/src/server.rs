@@ -2596,6 +2596,9 @@ impl WorkerRemovalService {
                 )
             })?;
         if !(200..300).contains(&response.status) {
+            if let Some(lookup) = removal_lookup_failure(&response) {
+                return Err(Error::RemovalLookup(lookup).into());
+            }
             return Err(cleanup_api_error(
                 candidate.runtime_id.as_str(),
                 "workspace_cleanup_worker_removal_rejected",
@@ -3240,14 +3243,31 @@ impl WorkerRemovalService {
                 .await;
         }
 
-        let worker = match runtime.worker(&target) {
+        let worker = match runtime.worker(target) {
             Ok(worker) => worker,
-            Err(_) => {
-                return Ok(worker_remove_error_response(
-                    StatusCode::NOT_FOUND,
-                    "worker_not_found",
-                    "Worker was not found in this Workspace",
-                ));
+            Err(error) => {
+                use protocol::control_failure::{RemovalLookup, RuntimeControlCause as C};
+                let cause = match error {
+                    RuntimeRegistryError::UnknownWorker { .. } => C::WorkerMissing,
+                    RuntimeRegistryError::RuntimeControlFailed { cause, .. } => cause,
+                    RuntimeRegistryError::UnknownRuntime(_) => C::RuntimeMissing,
+                    RuntimeRegistryError::InvalidIdentifier { .. } => C::InvalidWorkerIdentifier,
+                    _ => C::ResultUnavailable,
+                };
+                let lookup = RemovalLookup::new(cause);
+                tracing::warn!(
+                    correlation = %lookup.correlation,
+                    runtime_id = %target.runtime_id,
+                    worker_id = %target.worker_id,
+                    cause = cause.reason(),
+                    "Worker removal target lookup"
+                );
+                let response = server_api::removal_lookup::problem(lookup);
+                return Ok(worker::WorkspaceResponse {
+                    content_type: Some(response.content_type.into()),
+                    status: response.status,
+                    body: String::from_utf8(response.body.to_vec()).expect("problem JSON is UTF-8"),
+                });
             }
         };
         if !worker.state.eq_ignore_ascii_case("stopped") {
@@ -26357,9 +26377,22 @@ async fn worker_remove_contract(
     Err(worker_remove_api_error(&response))
 }
 
+fn removal_lookup_failure(
+    response: &worker::WorkspaceResponse,
+) -> Option<protocol::control_failure::RemovalLookup> {
+    server_api::removal_lookup::decode(
+        response.body.as_bytes(),
+        response.status,
+        response.content_type.as_deref().unwrap_or(""),
+    )
+}
+
 fn worker_remove_api_error(
     response: &worker::WorkspaceResponse,
 ) -> server_api::WorkerRemoveApiError {
+    if let Some(lookup) = removal_lookup_failure(response) {
+        return server_api::WorkerRemoveApiError::from_removal_lookup(lookup);
+    }
     if let error_contract::DecodeFailure::Known(failure) =
         error_contract::problem::decode_problem_details::<
             protocol::control_failure::RuntimeControlCause,
@@ -39172,6 +39205,9 @@ impl ApiError {
     }
 
     fn into_repository_api_error(self) -> server_api::RepositoryApiError {
+        if let Error::RemovalLookup(lookup) = &self.error {
+            return server_api::RepositoryApiError::from_removal_lookup(*lookup);
+        }
         use crate::repository_failure::{
             RepositoryFailureDetails, RepositoryFailureOperation, RepositoryFailureReason,
             RepositoryFailureVisibility,
@@ -39405,7 +39441,8 @@ fn api_error_status(error: &Error) -> StatusCode {
         Error::RuntimeOperationFailed { code, .. } if code == "skill_not_found" => {
             StatusCode::NOT_FOUND
         }
-        Error::RuntimeControlFailed { cause, .. } => {
+        Error::RuntimeControlFailed { cause, .. }
+        | Error::RemovalLookup(protocol::control_failure::RemovalLookup { cause, .. }) => {
             use api_macros::http::ApiBoundary;
             StatusCode::from_u16(
                 runtime_api::control_failure::ControlBoundary
@@ -39814,6 +39851,7 @@ mod tests {
     mod external_checkout_tests;
     mod feature_initialization_connected_tests;
     mod protocol_backpressure_tests;
+    mod removal_lookup_tests;
     mod repository_http_contract_tests;
     mod restore_workdir_tests;
     mod restored_parent_control_tests;

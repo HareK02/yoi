@@ -19,6 +19,7 @@ import {
   workspaceAlerts,
 } from "#lib/workspace/alerts/store.ts";
 import { canDeleteSidebarWorker } from "#lib/workspace/sidebar/worker-actions.ts";
+import { removalLookupProblem } from "#lib/workspace/failure/runtime-control.test-fixtures.ts";
 import WorkersPage from "./PageContent.svelte";
 
 const shared = vi.hoisted(() => ({
@@ -720,3 +721,35 @@ test.each(["switch", "dispose"] as const)(
     unsubscribe();
   },
 );
+
+test("Delete preserves the lookup cause and reference without deleting the row or resending", async () => {
+  const store = catalog();
+  const problem = removalLookupProblem();
+  const request = vi.fn(async (input: RequestInfo | URL) =>
+    String(input).endsWith("/cleanup-executions")
+      ? Response.json(problem, {
+        status: problem.status,
+        headers: { "content-type": "application/problem+json; charset=utf-8" },
+      })
+      : Response.json(plan())
+  );
+  vi.stubGlobal("fetch", request);
+  const item = worker({ pinned: false });
+  render(WorkersPage, { data: data("page-test", item) });
+  publish(store, [item]);
+  let alerts: unknown[] = [];
+  const unsubscribe = workspaceAlerts.subscribe((value) => { alerts = value; });
+  try {
+    await fireEvent.click(await screen.findByRole("button", { name: "Delete Catalog worker" }));
+    await waitFor(() => expect(alerts).toEqual([expect.objectContaining({
+      level: "error",
+      title: "W-1: deletion unconfirmed",
+      message: problem.detail,
+    })]));
+    expect(request.mock.calls.filter(([url]) => String(url).endsWith("/cleanup-executions"))).toHaveLength(1);
+    expect(screen.getByText("Catalog worker")).toBeTruthy();
+    expect(shared.refresh).not.toHaveBeenCalled();
+  } finally {
+    unsubscribe();
+  }
+});

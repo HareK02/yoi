@@ -5,6 +5,9 @@
 //! deliberately small domain is not a replacement for Restore/Stop/command result types.
 use error_contract::{Category, ContractError, FailureCause, FailureIdentity, WireDetails};
 use serde::{Deserialize, Serialize};
+#[path = "removal_lookup.rs"]
+mod removal_lookup;
+pub use removal_lookup::RemovalLookup;
 
 // One table owns wire identity, category and explanation. Adding a reason does not require
 // synchronizing a second decoder allowlist or audience-specific explanation templates.

@@ -140,6 +140,8 @@ pub enum Error {
     InvalidRuntimeIdentifier { kind: String, value: String },
     #[error("worker name is reserved for a dedicated Workspace service: {0}")]
     ReservedWorkerName(String),
+    #[error("Worker removal target lookup: {}", .0.cause.explanation())]
+    RemovalLookup(protocol::control_failure::RemovalLookup),
     #[error("{}", cause.explanation())]
     RuntimeControlFailed {
         runtime_id: String,
