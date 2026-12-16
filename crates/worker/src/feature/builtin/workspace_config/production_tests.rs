@@ -48,6 +48,7 @@ struct State {
     lose_postcommit_observe_reply: bool,
     fail_commit: bool,
     fail_current: Option<usize>,
+    contradictory_current: bool,
     lose_commit_reply: bool,
     attach_fault: Option<AttachFault>,
     race_commit: bool,
@@ -91,6 +92,7 @@ impl Router {
                 lose_postcommit_observe_reply: false,
                 fail_commit: false,
                 fail_current: None,
+                contradictory_current: false,
                 lose_commit_reply: false,
                 attach_fault: None,
                 race_commit: false,
@@ -234,6 +236,11 @@ impl WorkspaceClient for Router {
         let suffix = request.path.strip_prefix(prefix).unwrap();
         if suffix.is_empty() {
             if request.method == WorkspaceRequestMethod::Get {
+                if state.contradictory_current {
+                    let mut error = denied(403, WorkspaceConfigFailureClassification::NotCommitted);
+                    error.status = 503;
+                    return Ok(error);
+                }
                 if state.fail_current == Some(state.requests.len()) {
                     return Ok(WorkspaceResponse {
                         content_type: None,
@@ -1901,4 +1908,87 @@ async fn stale_config_root_rejects_attach_before_another_post() {
     let error = invoke_attach(&runtime, true).await.unwrap_err().to_string();
     assert!(error.contains("ValidatorMismatch"), "{error}");
     assert_eq!(attach_failure_tests::attach_posts(&client), 1);
+}
+
+#[tokio::test]
+async fn malformed_current_identity_is_inconclusive_during_discovery_and_cached_call() {
+    for full in [true, false] {
+        let client = Router::new();
+        let runtime = entrance(client.clone(), full);
+        observe_interface(&runtime, CONTENT_ROOT, false).await;
+        // Inject a malformed HTTP 200 snapshot without attaching or changing grants.
+        client.state.lock().unwrap().active = Some(WorkspaceConfigAttachment {
+            workspace_id: client.workspace.into(),
+            alias: ATTACHMENT_ALIAS.into(),
+            content_path: CONTENT_ROOT.into(),
+            connection_id: String::new(),
+            working_directory_id: "secret-token".into(),
+            name: "secret-token".into(),
+            purpose: "secret-token".into(),
+            access: WorkspaceConfigAccess::ReadOnly,
+            already_attached: true,
+        });
+        let discovery = Capture::default();
+        let error = runtime
+            .tree("/".into(), 1, true)
+            .with_subscriber(discovery.dispatch())
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("discovery") && !error.contains("workspace-config"));
+        let first = assert_diagnostic(&error, &discovery, "Identity");
+
+        let call = Capture::default();
+        let error = invoke_attach(&runtime, false)
+            .with_subscriber(call.dispatch())
+            .await
+            .unwrap_err();
+        let public = error.to_string();
+        let history = crate::test_support::reopen_result(agen::tool::ToolResult::from_error(
+            "config-attach",
+            error,
+        ));
+        let agen::Item::ToolResult {
+            summary,
+            content: None,
+            is_error: true,
+            ..
+        } = history
+        else {
+            panic!("expected opaque projection failure")
+        };
+        assert_eq!(summary, public);
+        assert!(summary.contains("pre-call projection") && !summary.contains("workspace-config"));
+        assert_ne!(first, assert_diagnostic(&summary, &call, "Identity"));
+        assert_eq!(
+            runtime.audit().last().unwrap().outcome,
+            crate::wip::WipAuditOutcome::Rejected
+        );
+        assert!(
+            client
+                .state
+                .lock()
+                .unwrap()
+                .requests
+                .iter()
+                .all(|r| r.method == WorkspaceRequestMethod::Get)
+        );
+    }
+}
+
+#[tokio::test]
+async fn current_denial_body_in_service_outage_does_not_hide_the_failure() {
+    let client = Router::new();
+    let runtime = entrance(client.clone(), true);
+    observe_interface(&runtime, CONTENT_ROOT, false).await;
+    client.state.lock().unwrap().contradictory_current = true;
+    let capture = Capture::default();
+    let error = invoke_attach(&runtime, false)
+        .with_subscriber(capture.dispatch())
+        .await
+        .unwrap_err()
+        .to_string();
+    assert!(error.contains("pre-call projection"));
+    assert_diagnostic(&error, &capture, "UnrecognizedResponse");
+    assert_eq!(attach_failure_tests::attach_posts(&client), 0);
 }

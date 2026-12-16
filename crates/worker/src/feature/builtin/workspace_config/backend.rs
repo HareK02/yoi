@@ -222,7 +222,10 @@ impl WorkspaceConfigBackend {
             });
         }
         if !response.is_success() {
-            if let Ok(error) = serde_json::from_str::<WorkspaceConfigApiError>(&response.body) {
+            if let Ok(error) = serde_json::from_str::<WorkspaceConfigApiError>(&response.body)
+                // Do not infer a denied publication from a contradictory error body.
+                && (!matches!(operation, Operation::Current | Operation::Observe) || error.status == response.status)
+            {
                 if error.classification == WorkspaceConfigFailureClassification::Unknown {
                     diagnostic.record(
                         Stage::Response,

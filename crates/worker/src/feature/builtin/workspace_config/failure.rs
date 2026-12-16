@@ -178,6 +178,17 @@ impl ConfigFailure {
     pub(super) fn correlation(&self) -> Option<&str> {
         self.correlation.as_deref()
     }
+    // PermissionDenied also fences malformed attachment identities. Only a
+    // Host denial or a denial status from the Backend establishes absence.
+    pub(super) fn hides_publication(&self) -> bool {
+        use ConfigFailureReason::{AuthorizationDenied, BackendRejected, UnrecognizedResponse};
+        use ConfigFailureStage::{Request, Response};
+        matches!(
+            (self.details.stage, self.details.reason),
+            (Request, AuthorizationDenied) | (Response, BackendRejected | UnrecognizedResponse)
+        ) && matches!(&self.source, WipOperationError::Protocol(error)
+            if error.code == wip_protocol::ProtocolErrorCode::PermissionDenied)
+    }
     pub fn details(&self) -> &ConfigFailureDetails {
         &self.details
     }

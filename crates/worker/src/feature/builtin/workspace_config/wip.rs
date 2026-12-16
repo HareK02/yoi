@@ -147,9 +147,7 @@ impl ProjectionStage {
     ) -> Result<Option<T>, ProtocolError> {
         match result {
             Ok(value) => Ok(Some(value)),
-            Err(error) if matches!(error.source_error(), WipOperationError::Protocol(e) if e.code == ProtocolErrorCode::PermissionDenied) => {
-                Ok(None)
-            }
+            Err(error) if error.hides_publication() => Ok(None),
             Err(error) => Err(self.unavailable(error.correlation())),
         }
     }
