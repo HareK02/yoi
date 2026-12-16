@@ -917,6 +917,9 @@ fn failure(code: ProtocolErrorCode, message: impl Into<String>) -> WipOperationE
     })
 }
 fn map_lifecycle_error(error: super::LifecycleError) -> WipOperationError {
+    if let Some(observation) = error.unverified {
+        return WipOperationError::OutcomeUnknown(observation.message());
+    }
     let original = map_tool_error(error.source);
     match (original, error.report) {
         (WipOperationError::Protocol(error), Some(report)) => {
@@ -1604,6 +1607,55 @@ pub(crate) mod tests {
         }
         for invalid in ["~", "~xx", "~é", "~6162", "a.b", "..", "~C3A9"] {
             assert!(decode_identity(invalid).is_none(), "{invalid}");
+        }
+    }
+
+    #[tokio::test]
+    async fn catalog_create_only_reports_denial_for_verified_legacy_objects() {
+        for (media, body, denied) in [
+            ("text/html", "<html>SECRET</html>", false),
+            (
+                "application/json",
+                r#"[null,null,"Forbidden","SECRET"]"#,
+                false,
+            ),
+            (
+                "application/json",
+                r#"  {"error":"Forbidden","message":"SECRET"}"#,
+                true,
+            ),
+        ] {
+            let client = Arc::new(CatalogClient::default());
+            client.state.lock().unwrap().create_failure = Some(WorkspaceResponse {
+                status: 403,
+                content_type: Some(media.into()),
+                body: body.into(),
+            });
+            let handler = CollectionHandler {
+                provider: provider(client.clone(), true, true),
+                domain: Domain::Workdir,
+            };
+            let result = handler
+                .call(
+                    "create",
+                    &arguments(json!({"repository_key":"registered-key"})),
+                    context(),
+                )
+                .await;
+            let message = match result {
+                Err(WipOperationError::Protocol(ProtocolError {
+                    code: ProtocolErrorCode::PermissionDenied,
+                    message,
+                })) if denied => message,
+                Err(WipOperationError::OutcomeUnknown(message)) if !denied => {
+                    assert!(message.contains("HTTP 403"));
+                    assert!(message.contains("Do not resend"));
+                    message
+                }
+                _ => panic!("unexpected create disposition"),
+            };
+            assert!(!message.contains("SECRET"));
+            assert_eq!(client.state.lock().unwrap().requests.len(), 1);
         }
     }
 

@@ -479,9 +479,8 @@ impl WorkspaceHttpWorkdirBackend {
     ) -> Result<WorkdirSessionAttachmentResponse, LifecycleError> {
         let workspace_id = encode_path_segment(self.workspace_id()?);
         self.authorize_workdir("workdir.attach", working_directory_id)?;
-        let response = self
-            .client
-            .execute(WorkspaceRequest::json(
+        self.execute_json(
+            WorkspaceRequest::json(
                 WorkspaceRequestMethod::Post,
                 format!("/api/w/{workspace_id}/workers/self/workdir-attachments"),
                 serde_json::to_string(&WorkdirAttachRequest {
@@ -489,22 +488,9 @@ impl WorkspaceHttpWorkdirBackend {
                     working_directory_id: working_directory_id.to_string(),
                 })
                 .map_err(decode_error)?,
-            ))
-            .map_err(|_| {
-                ToolError::ExecutionFailed("Workspace Workdir transport failed; outcome unknown; inspect current state and do not resend automatically".into())
-            })?;
-        if response.status == 409
-            && let Ok(error) =
-                serde_json::from_str::<server_api::RepositoryApiError>(&response.body)
-            && error.error == "workdir_occupied"
-        {
-            return Err(ToolError::StructuredConflict {
-                code: "workdir_occupied".into(),
-                message: "Workdir is occupied by another Worker".into(),
-            }
-            .into());
-        }
-        decode_response(response, Some(WorkdirManagementOperation::Attach))
+            ),
+            Some(WorkdirManagementOperation::Attach),
+        )
     }
 
     fn detach_expected(
@@ -672,9 +658,10 @@ impl WorkspaceHttpWorkdirBackend {
         request: WorkspaceRequest,
         expected: Option<WorkdirManagementOperation>,
     ) -> Result<T, LifecycleError> {
-        let response = self.client.execute(request).map_err(|_| {
-            ToolError::ExecutionFailed("Workspace Workdir transport failed; outcome unknown; inspect current state and do not resend automatically".into())
-        })?;
+        let response = self
+            .client
+            .execute(request)
+            .map_err(|_| LifecycleError::unverified(expected, None))?;
         decode_response(response, expected)
     }
 }
@@ -774,55 +761,62 @@ fn decode_response<T: for<'de> Deserialize<'de>>(
     response: WorkspaceResponse,
     expected: Option<WorkdirManagementOperation>,
 ) -> Result<T, LifecycleError> {
-    if !response.is_success() {
-        let source = ToolError::ExecutionFailed(format!(
-            "Workspace Workdir API returned HTTP {}; execution outcome is not established; inspect current state before retrying",
-            response.status,
-        ));
-        if let Some(expected) = expected
-            && let Some(media) = &response.content_type
-            && let Ok(received) = server_api::WorkdirManagementApiError::decode_received(
-                response.status,
-                media,
-                response.body.as_bytes(),
-            )
-            && let Some(cause) = received.cause()
-            && match cause {
-                WorkdirManagementCause::Management(cause) => cause.operation == expected,
-                WorkdirManagementCause::Session(_) | WorkdirManagementCause::Runtime(_) => {
-                    matches!(
-                        expected,
-                        WorkdirManagementOperation::Attach | WorkdirManagementOperation::Detach
-                    )
-                }
-            }
-        {
-            let reason = received.details().map(|cause| cause.reason);
-            let source = lifecycle_http_source(response.status, reason);
-            return Err(LifecycleError::received(
-                source,
-                response.status,
-                *cause,
-                received.related_failures(),
-                received.related_failures_unavailable(),
-            ));
-        }
-        let is_problem = response.content_type.as_deref().is_some_and(|media| {
-            media
-                .split(';')
-                .next()
-                .unwrap_or("")
-                .trim()
-                .eq_ignore_ascii_case(error_contract::problem::PROBLEM_CONTENT_TYPE)
-        });
-        if !is_problem {
-            if matches!(response.status, 401 | 403 | 404 | 409) {
-                return Err(lifecycle_http_source(response.status, None).into());
-            }
-        }
-        return Err(source.into());
+    let status = response.status;
+    let unverified = || LifecycleError::unverified(expected, Some(status));
+    if response.is_success() {
+        // Serde errors can quote untrusted values from the body.
+        return serde_json::from_str(&response.body).map_err(|_| unverified());
     }
-    serde_json::from_str(&response.body).map_err(|error| decode_error(error).into())
+    let media = response.content_type.as_deref().ok_or_else(unverified)?;
+    let received = server_api::WorkdirManagementApiError::decode_received(
+        status,
+        media,
+        response.body.as_bytes(),
+    )
+    .map_err(|_| unverified())?;
+    // Serde also decodes structs from positional arrays. Both error contracts
+    // require an object; check the root token after bounded JSON validation.
+    if !response.body.trim_ascii_start().starts_with('{') {
+        return Err(unverified());
+    }
+    if let Some(cause) = received.cause() {
+        let matches_operation = match cause {
+            WorkdirManagementCause::Management(cause) => Some(cause.operation) == expected,
+            WorkdirManagementCause::Session(_) | WorkdirManagementCause::Runtime(_) => {
+                matches!(
+                    expected,
+                    Some(WorkdirManagementOperation::Attach | WorkdirManagementOperation::Detach)
+                )
+            }
+        };
+        if !matches_operation {
+            return Err(unverified());
+        }
+        let reason = received.details().map(|cause| cause.reason);
+        return Err(LifecycleError::received(
+            lifecycle_http_source(status, reason),
+            status,
+            *cause,
+            received.related_failures(),
+            received.related_failures_unavailable(),
+        ));
+    }
+
+    // Only the bounded application/json RepositoryApiError contract reaches
+    // here. Match the Backend's legacy codes, never its free-form message.
+    match (status, received.legacy().error.as_str()) {
+        (409, "workdir_occupied") if expected == Some(WorkdirManagementOperation::Attach) => {
+            Err(ToolError::StructuredConflict {
+                code: "workdir_occupied".into(),
+                message: "Workdir is occupied by another Worker".into(),
+            }
+            .into())
+        }
+        (401, "Unauthorized") | (403, "Forbidden") | (404, "Not Found") | (409, "Conflict") => {
+            Err(lifecycle_http_source(status, None).into())
+        }
+        _ => Err(unverified()),
+    }
 }
 
 fn lifecycle_http_source(
@@ -1614,7 +1608,7 @@ mod tests {
     #[test]
     fn attach_reports_other_worker_occupancy_without_exposing_backend_details() {
         let client = Arc::new(RecordingWorkspaceClient::new(vec![WorkspaceResponse {
-            content_type: None,
+            content_type: Some("application/json".into()),
             status: 409,
             body: serde_json::to_string(&server_api::RepositoryApiError::new(
                 409,
