@@ -1,9 +1,9 @@
 import type { ChatMessage } from "#lib/generated/chat-api.ts";
-import type { ConversationAttempt } from "./conversation-attempt.ts";
+import { compareConversationInput, type ConversationAttempt } from "./conversation-attempt.ts";
 
 export type ConversationOutgoing = {
   request: ConversationAttempt;
-  state: "sending" | "delivered" | "retry";
+  state: "sending" | "delivered" | "retry" | "conflict";
 };
 
 export type ConversationMessageView = {
@@ -43,7 +43,7 @@ export function conversationHistoryView(
   const rows = messages.map(message => {
     const row = conversationMessageView(message, accountId, subjectName);
     const sent = row.own ? outgoing.find(({ request }) =>
-      request.conversationId === message.conversation_id && request.operationId === message.operation_id
+      compareConversationInput(message, accountId, request) === "match"
     ) : undefined;
     if (sent) {
       row.delivery = { operationId: sent.request.operationId, state: sent.state };

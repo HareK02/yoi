@@ -98,6 +98,8 @@ export class ConversationMessagingClient {
     const cursor = this.#messages.at(-1)?.sequence ?? 0;
     const saved = new Map(this.#messages.map(m => [m.id, m]));
     const sequences = new Set(this.#messages.map(m => m.sequence));
+    // 本人の一つの操作に別の履歴行があれば、到着順で保存・競合のどちらかを選ばない。
+    const userOperations = new Set(this.#messages.filter(m => m.sender.kind === 'user').map(m => m.operation_id));
     const incoming: ChatMessage[] = [];
     for (const m of page.messages) {
       if (older && m.sequence >= older.before) throw new ConversationApiError(null);
@@ -106,6 +108,10 @@ export class ConversationMessagingClient {
         if (JSON.stringify(previous) !== JSON.stringify(m)) throw new ConversationApiError(null);
       } else {
         if (sequences.has(m.sequence) || (!older && m.sequence <= cursor)) throw new ConversationApiError(null);
+        if (m.sender.kind === 'user') {
+          if (userOperations.has(m.operation_id)) throw new ConversationApiError(null);
+          userOperations.add(m.operation_id);
+        }
         incoming.push(m);
       }
     }

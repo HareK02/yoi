@@ -10,7 +10,7 @@
   import { ConversationApiError } from './conversation-api.ts';
   import { ConversationMessagingClient } from './conversation-messaging.ts';
   import { workspaceMultiplexer } from '#lib/workspace/multiplexer.ts';
-  import { clearConversationAttempt, readConversationAttempt, saveConversationAttempt, type ConversationAttempt, type ConversationScope } from './conversation-attempt.ts';
+  import { compareConversationInput, clearConversationAttempt, readConversationAttempt, saveConversationAttempt, type ConversationAttempt, type ConversationScope } from './conversation-attempt.ts';
 
   // 本体の現在状態・起動停止はroute側の共有SubjectBodyが所有する。会話ACKから推測しない。
   let { workspaceId, subjectId, accountId, subjectName }: {
@@ -40,6 +40,18 @@
     } catch { draftStorageError = 'Your draft is editable but could not be saved in this tab. Keep this page open or copy the text before leaving.'; }
   }
   let attempt = $state<ConversationAttempt | null>(null);
+  // 復元・購読・明示更新のどの順でも、現在の検証済み履歴だけで照合する。
+  // 部分pageで見つからないことは未保存の証拠ではなく、保存は配送の証拠ではない。
+  const historyEvidence = $derived.by(() => {
+    const request = attempt;
+    if (request && request.conversationId === conversation?.id) {
+      for (const message of messages) {
+        const result = compareConversationInput(message, accountId, request);
+        if (result !== 'unrelated') return result;
+      }
+    }
+    return null;
+  });
   let outgoing = $state<ConversationOutgoing[]>([]);
   function updateOutgoing(request: ConversationAttempt, state: ConversationOutgoing['state']): void {
     const previous = outgoing.findIndex(item => item.request.operationId === request.operationId);
@@ -197,12 +209,17 @@
   async function send(retry = false): Promise<void> {
     const context = active;
     if (!context || !current(context) || sending || inaccessible || storageBlocked || !conversation) return;
+    if (retry && historyEvidence === 'conflict') return;
     if (!retry && (attempt || !chatHasText(draft) || draftBytes > CHAT_LIMITS.maxTextBytes)) return;
     const request = retry ? attempt : Object.freeze({ conversationId: conversation.id, operationId: crypto.randomUUID(), text: draft, replyTo: null, workRef: null });
     if (!request || request.conversationId !== conversation.id) return;
     // 同期保存が成功するまで送信しない。unknownでの編集や再訪でも同じ全入力を使う。
     try { saveConversationAttempt(sessionStorage, context.scope, request); }
-    catch { storageBlocked = true; sendError = 'Message could not be saved in this tab. Nothing was sent.'; return; }
+    catch {
+      storageBlocked = true;
+      sendError = retry ? 'Local storage could not be updated. Sending is paused.' : 'Message could not be saved in this tab. Nothing was sent.';
+      return;
+    }
     attempt = request;
     updateOutgoing(request, 'sending');
     if (!retry) {
@@ -211,7 +228,7 @@
       editDraft('');
     }
     sending = true;
-    delivery = null;
+    if (!retry) delivery = null;
     sendError = null;
     try {
       const response = await context.client!.post(request);
@@ -231,7 +248,6 @@
     } catch (error) {
       if (!current(context)) return;
       updateOutgoing(request, 'retry');
-      sendError = 'Delivery could not be confirmed.';
       if (error instanceof ConversationApiError && [401, 403, 404].includes(error.status ?? 0)) {
         sendError = error.message;
         withdrawAccess(context);
@@ -272,11 +288,22 @@
     {#key draftKey}
       <ConversationHistory {messages} {accountId} {subjectName}
         hasOlder={hasMore && !inaccessible} {loadingOlder} onloadolder={loadOlder}
-        outgoing={outgoing.filter(item => item.request.conversationId === conversation?.id)}
+        outgoing={outgoing.filter(item => item.request.conversationId === conversation?.id)
+          .map(item => historyEvidence === 'conflict' && item.request.operationId === attempt?.operationId
+            ? { ...item, state: 'conflict' } : item)}
         onretry={retryMessage} retryDisabled={sending || storageBlocked || inaccessible} />
     {/key}
   {/if}
 
+  {#if attempt && attempt.conversationId === conversation?.id && !sending && !storageBlocked}
+    {#if historyEvidence === 'conflict'}
+      <p class="error" role="alert">Save conflict: this operation already saved a different message. Your input is retained. Do not resend it.</p>
+    {:else if historyEvidence === 'match' || delivery}
+      <p role="status">Message saved. Delivery not confirmed.</p>
+    {:else}
+      <p class="error" role="alert">Save not confirmed. Refresh history to check without resending.</p>
+    {/if}
+  {/if}
   {#if sendError}<p class="error" role="alert">{sendError}</p>{/if}
   {#if storageBlocked}<button class="workspace-secondary-button" type="button" onclick={recheckStorage} disabled={sending}>Recheck local storage</button>{/if}
   {#if !inaccessible && conversation}

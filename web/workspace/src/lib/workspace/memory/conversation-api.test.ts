@@ -233,13 +233,102 @@ Deno.test("HTTP rejection and saved-message delivery failure never become an acc
 });
 
 Deno.test("saved timestamp is passed through without replacing null or accepting a missing wire field", () => {
-  for (const created_at of ["2026-11-01T05:30:00.000Z", null, "", "invalid timestamp"]) {
-    const parsed = parseConversationMessage({ ...message(), created_at }, scope, conversation.id);
+  for (
+    const created_at of [
+      "2026-11-01T05:30:00.000Z",
+      null,
+      "",
+      "invalid timestamp",
+    ]
+  ) {
+    const parsed = parseConversationMessage(
+      { ...message(), created_at },
+      scope,
+      conversation.id,
+    );
     assert(parsed.created_at === created_at);
   }
   const missing: Record<string, unknown> = message();
   delete missing.created_at;
-  for (const invalid of [missing, { ...message(), created_at: 42 }, { ...message(), created_at: {} }]) {
+  for (
+    const invalid of [missing, { ...message(), created_at: 42 }, {
+      ...message(),
+      created_at: {},
+    }]
+  ) {
     rejects(() => parseConversationMessage(invalid, scope, conversation.id));
+  }
+});
+
+Deno.test("HTTP status without operation identity cannot confirm a save conflict", async () => {
+  for (
+    const response of [
+      new Response("<html>private</html>", { status: 409 }),
+      Response.json(
+        { error: "Conflict", message: "private", diagnostics: [] },
+        { status: 409 },
+      ),
+      Response.json({ operation_id: attempt.operationId, text: "private" }, {
+        status: 409,
+      }),
+    ]
+  ) {
+    try {
+      await sendConversationInput(
+        async () => response,
+        scope,
+        attempt,
+        new AbortController().signal,
+      );
+      throw new Error("expected unconfirmed outcome");
+    } catch (error) {
+      assert(error instanceof ConversationApiError && error.status === 409);
+      assert(!/conflict|retry|private|not sent/i.test(error.message));
+    }
+  }
+});
+
+Deno.test("unreadable or mismatched ACK preserves observed status without exposing response data", async () => {
+  const delivery = { state: "accepted", runtime_id: "r", worker_id: "w" };
+  for (
+    const response of [
+      new Response("private"),
+      new Response(
+        new ReadableStream({
+          start(c) {
+            c.error(Error("private"));
+          },
+        }),
+      ),
+      new Response(new Uint8Array(16 * 1024 * 1024 + 1)),
+      ...[
+        { last_user_message_id: "private" },
+        { operation_id: "private" },
+        { text: "private" },
+        { reply_to: "private" },
+        { work_ref: "private" },
+        { conversation_id: "private" },
+        { sender: { kind: "user", account_id: "private" } },
+        { sender: { kind: "subject", subject_id: scope.subjectId } },
+      ].map((fields) =>
+        Response.json({ message: { ...message(), ...fields }, delivery })
+      ),
+    ]
+  ) {
+    try {
+      await sendConversationInput(
+        async () => response,
+        scope,
+        attempt,
+        new AbortController().signal,
+      );
+      throw new Error("expected unconfirmed outcome");
+    } catch (error) {
+      assert(
+        error instanceof ConversationApiError && error.status === 200 &&
+          error.invalidResponse,
+      );
+      assert(!/conflict|retry|private|not sent/i.test(error.message));
+    }
   }
 });

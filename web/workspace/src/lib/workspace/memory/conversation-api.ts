@@ -10,21 +10,25 @@ import type {
 } from "#lib/generated/chat-api.ts";
 import { readBoundedJson, workspaceApiPath } from "#lib/workspace/api/http.ts";
 import {
+  compareConversationInput,
   type ConversationAttempt,
   conversationOperationId,
   type ConversationScope,
 } from "./conversation-attempt.ts";
 
 export class ConversationApiError extends Error {
-  constructor(readonly status: number | null) {
+  constructor(
+    readonly status: number | null,
+    readonly invalidResponse = false,
+  ) {
     super(
-      status === 401 || status === 403
+      invalidResponse
+        ? "The response could not be verified. Check conversation history."
+        : status === 401 || status === 403
         ? "You do not have access to this conversation."
         : status === 404
         ? "The Subject or conversation is no longer available."
-        : status === 409
-        ? "The saved operation conflicts with another input. Keep the original request; do not send it under a new ID."
-        : "The request outcome could not be confirmed. Keep the saved input and retry the same request.",
+        : "The request outcome could not be confirmed. Check conversation history.",
     );
   }
 }
@@ -103,7 +107,9 @@ export function parseConversationMessage(
   let sender: ChatMessage["sender"];
   if (kind === "user") {
     const s = object(v.sender, ["kind", "account_id"]);
-    if (s.account_id !== scope.accountId) invalid();
+    if (s.account_id !== scope.accountId || v.last_user_message_id !== v.id) {
+      invalid();
+    }
     sender = { kind, account_id: scope.accountId };
   } else if (kind === "subject") {
     const s = object(v.sender, ["kind", "subject_id"]);
@@ -201,18 +207,20 @@ function parseDelivery(value: unknown): ChatDelivery {
   };
 }
 
-async function request(
+async function request<T>(
   fetchFn: typeof fetch,
   path: string,
   signal: AbortSignal,
+  parse: (value: unknown) => T,
   body?: unknown,
-): Promise<unknown> {
+): Promise<T> {
   let response: Response;
   try {
     response = await fetchFn(path, {
       signal,
       credentials: "same-origin",
       cache: "no-store",
+      redirect: "error",
       ...(body === undefined ? {} : {
         method: "POST",
         headers: { "Content-Type": "application/json" },
@@ -222,16 +230,21 @@ async function request(
   } catch {
     throw new ConversationApiError(null);
   }
-  if (!response.ok) {
-    await response.body?.cancel();
-    throw new ConversationApiError(response.status);
-  }
   try {
     // 100件×16KiBの有効な本文はJSON escapeで6倍になり得る。
-    return await readBoundedJson(response, 16 * 1024 * 1024);
+    const value = await readBoundedJson(response, 16 * 1024 * 1024);
+    if (response.status === 200) return parse(value);
+    // Chatの汎用エラーに操作identityはない。409でも本文やstatusから保存競合を推定しない。
+    const error = object(value, ["error", "message", "diagnostics"]);
+    if (
+      response.ok || typeof error.error !== "string" ||
+      typeof error.message !== "string" ||
+      !Array.isArray(error.diagnostics)
+    ) invalid();
   } catch {
-    throw new ConversationApiError(null);
+    throw new ConversationApiError(response.status, true);
   }
+  throw new ConversationApiError(response.status);
 }
 
 function base(scope: ConversationScope): string {
@@ -246,9 +259,12 @@ export async function openSubjectConversation(
     operation_id: conversationOperationId(scope.subjectId),
     subject_id: scope.subjectId,
   };
-  return parseConversation(
-    await request(fetchFn, base(scope), signal, body),
-    scope,
+  return request(
+    fetchFn,
+    base(scope),
+    signal,
+    (value) => parseConversation(value, scope),
+    body,
   );
 }
 export async function getConversationPage(
@@ -262,15 +278,11 @@ export async function getConversationPage(
     after_sequence: String(after),
     limit: String(CHAT_LIMITS.maxPageLimit),
   });
-  return parseConversationPage(
-    await request(
-      fetchFn,
-      `${base(scope)}/${encodeURIComponent(conversationId)}/messages?${query}`,
-      signal,
-    ),
-    scope,
-    conversationId,
-    after,
+  return request(
+    fetchFn,
+    `${base(scope)}/${encodeURIComponent(conversationId)}/messages?${query}`,
+    signal,
+    (value) => parseConversationPage(value, scope, conversationId, after),
   );
 }
 export async function sendConversationInput(
@@ -285,27 +297,28 @@ export async function sendConversationInput(
     reply_to: attempt.replyTo,
     work_ref: attempt.workRef,
   };
-  const value = await request(
-      fetchFn,
-      `${base(scope)}/${encodeURIComponent(attempt.conversationId)}/messages`,
-      signal,
-      body,
-    );
-  return parseConversationReceive(value, scope, attempt);
+  return request(
+    fetchFn,
+    `${base(scope)}/${encodeURIComponent(attempt.conversationId)}/messages`,
+    signal,
+    (value) => parseConversationReceive(value, scope, attempt),
+    body,
+  );
 }
 
-export function parseConversationReceive(value: unknown, scope: ConversationScope, attempt: ConversationAttempt): ChatReceiveResponse {
-  const body: ChatUserMessageRequest = { operation_id: attempt.operationId, text: attempt.text, reply_to: attempt.replyTo, work_ref: attempt.workRef };
+export function parseConversationReceive(
+  value: unknown,
+  scope: ConversationScope,
+  attempt: ConversationAttempt,
+): ChatReceiveResponse {
   const v = object(value, ["message", "delivery"]);
   const message = parseConversationMessage(
     v.message,
     scope,
     attempt.conversationId,
   );
-  if (
-    message.sender.kind !== "user" ||
-    message.operation_id !== body.operation_id || message.text !== body.text ||
-    message.reply_to !== body.reply_to || message.work_ref !== body.work_ref
-  ) invalid();
+  if (compareConversationInput(message, scope.accountId, attempt) !== "match") {
+    invalid();
+  }
   return { message, delivery: parseDelivery(v.delivery) };
 }
