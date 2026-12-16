@@ -1125,3 +1125,56 @@ async fn http_long_utf8_search_refuses_incomplete_line_and_preserves_line_pagina
     )
     .await;
 }
+
+// Exercise the registered factories against both local and HTTP dispatch and
+// persist the actual failure. Requires a user for whom mode 000 denies access.
+#[cfg(unix)]
+#[tokio::test]
+async fn scan_denial_survives_tool_projection_and_session_reopen_after_later_success() {
+    use agen::tool::{ToolExecutionContext, ToolResult};
+    use std::os::unix::fs::PermissionsExt;
+    let fixture = HttpFixture::new(WorkdirSessionCapabilities::ALL).await;
+    let path = fixture.dir.path().join("src/private-entry.txt");
+    std::fs::write(&path, "needle").unwrap();
+    let remote: WorkdirSessionHandle = Arc::new(fixture.open(TOKEN).await.unwrap());
+    for session in [fixture.state.session.clone(), remote] {
+        for (factory, pattern) in [
+            (tools::glob_tool(session.clone()), "**/*.txt"),
+            (tools::grep_tool(session.clone()), "needle"),
+        ] {
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0)).unwrap();
+            if std::fs::File::open(&path).is_ok() {
+                eprintln!("mode 000 is readable; OS denial unavailable");
+                return;
+            }
+            let (meta, tool) = factory();
+            let input = json!({"path":"src","pattern":pattern}).to_string();
+            let call = |id| tool.execute(&input, ToolExecutionContext::new(id, "scan-test", 0));
+            let result = ToolResult::from_error("scan", call("scan").await.unwrap_err());
+            assert!(
+                result.summary.contains("operating system"),
+                "{}: {}",
+                meta.name,
+                result.summary
+            );
+            let report: serde_json::Value =
+                serde_json::from_str(result.content.as_deref().unwrap()).unwrap();
+            let failure = &report["failure"];
+            assert_eq!(failure["reason"], "os_permission_denied");
+            assert_eq!(failure["details"]["operation"], meta.name.to_lowercase());
+            let reference = failure["context"]["correlation"].as_str().unwrap();
+            assert!(result.summary.contains(reference));
+            let text = serde_json::to_string(&result).unwrap();
+            fixture.public_output(&text);
+            assert!(!text.contains("private-entry"));
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+            let later = call("later").await.unwrap();
+            assert!(!later.summary.contains(reference));
+            assert!(later.content.unwrap().contains("private-entry.txt"));
+            let saved = crate::test_support::reopen_result(result.clone());
+            assert!(
+                matches!(saved,agen::Item::ToolResult{call_id,summary,content,is_error:true,..} if call_id=="scan" && summary==result.summary && content==result.content)
+            );
+        }
+    }
+}

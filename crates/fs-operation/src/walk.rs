@@ -4,12 +4,52 @@
 use crate::{FsAccessPolicy, FsError, FsTraversalFilter};
 use std::path::{Path, PathBuf};
 
+// Neither walker follows links below the authorized base. Use the projected
+// identity only to attribute failures on ordinary entries. It cannot authorize
+// an open or establish visibility of an unresolved link target.
+#[derive(Clone, Copy)]
+pub(crate) struct ScanScope<'a> {
+    pub access: &'a dyn FsAccessPolicy,
+    pub base: &'a Path,
+    pub resolved_base: &'a Path,
+}
+impl ScanScope<'_> {
+    fn visible(&self, path: &Path) -> bool {
+        path.strip_prefix(self.base).is_ok_and(|relative| {
+            relative.to_str().is_some()
+                && self
+                    .access
+                    .is_readable_paths(path, &self.resolved_base.join(relative))
+        })
+    }
+    pub fn resolve(&self, path: &Path, link: bool) -> Result<Option<PathBuf>, FsError> {
+        match self.access.resolve_access_path(path) {
+            Ok(resolved) => Ok(self
+                .access
+                .is_readable_paths(path, &resolved)
+                .then_some(resolved)),
+            Err(_) if link || !self.visible(path) => Ok(None),
+            Err(error) => Err(FsError::io(path, error)),
+        }
+    }
+    fn walk_error(&self, error: ignore::Error) -> Option<FsError> {
+        match error {
+            ignore::Error::WithPath { path, err } if self.visible(&path) => {
+                err.into_io_error().map(|source| FsError::io(path, source))
+            }
+            // A read_dir stream failure can have no entry name at all.
+            ignore::Error::Io(source) => Some(FsError::io(self.base, source)),
+            _ => None,
+        }
+    }
+}
+
 pub(crate) struct Entry {
     pub path: PathBuf,
     pub kind: Option<std::fs::FileType>,
 }
 pub(crate) enum Walk<'a> {
-    Plain(ignore::Walk),
+    Plain(ignore::Walk, ScanScope<'a>),
     Descriptor(DescriptorWalk<'a>),
 }
 impl<'a> Walk<'a> {
@@ -36,7 +76,7 @@ impl Iterator for Walk<'_> {
     type Item = Result<Entry, FsError>;
     fn next(&mut self) -> Option<Self::Item> {
         match self {
-            Self::Plain(walk) => loop {
+            Self::Plain(walk, scope) => loop {
                 match walk.next()? {
                     Ok(entry) => {
                         return Some(Ok(Entry {
@@ -44,7 +84,11 @@ impl Iterator for Walk<'_> {
                             kind: entry.file_type(),
                         }));
                     }
-                    Err(_) => continue,
+                    Err(error) => {
+                        if let Some(error) = scope.walk_error(error) {
+                            return Some(Err(error));
+                        }
+                    }
                 }
             },
             Self::Descriptor(walk) => walk.next(),
@@ -126,7 +170,22 @@ impl DescriptorWalk<'_> {
                 continue;
             }
             let path = parent.join(entry.file_name());
-            let kind = entry.file_type().map_err(|e| FsError::io(&path, e))?;
+            // On filesystems without d_type the type lookup itself can fail.
+            // Do not surface an error for a name rejected in both roles.
+            let kind = match entry.file_type() {
+                Ok(kind) => kind,
+                Err(error) => {
+                    if self
+                        .filter
+                        .as_ref()
+                        .is_some_and(|filter| !filter(&path, false) && !filter(&path, true))
+                        || !self.access.is_readable_paths(&path, &path)
+                    {
+                        continue;
+                    }
+                    return Err(FsError::io(&path, error));
+                }
+            };
             let selected = self
                 .filter
                 .as_ref()
@@ -134,14 +193,20 @@ impl DescriptorWalk<'_> {
             if !selected {
                 continue;
             }
-            let resolved = match self.access.resolve_access_path(&path) {
-                Ok(path) => path,
-                Err(_) => continue,
-            };
-            if !self.access.is_readable_paths(&path, &resolved) {
+            // Files are resolved by the consumer after ignore/type selection.
+            // Confined traversal never follows links, including file links.
+            if !kind.is_dir() && !kind.is_file() {
                 continue;
             }
             if kind.is_dir() {
+                let scope = ScanScope {
+                    access: self.access,
+                    base: parent,
+                    resolved_base: parent,
+                };
+                if scope.resolve(&path, false)?.is_none() {
+                    continue;
+                }
                 self.pending = Some((path.clone(), depth.saturating_add(1)));
             }
             return Ok(Some(Entry {

@@ -833,3 +833,52 @@ async fn checkout_search_preserves_current_provider_scope_and_rejects_symlink_es
     request.output_root = path("child");
     assert!(source.checkout_search(request).await.is_err());
 }
+
+#[tokio::test]
+async fn scoped_scan_propagates_only_authorized_os_denials() {
+    use std::os::unix::fs::PermissionsExt;
+    let root = fixture();
+    let parent = WorkdirToolBroker::new(Arc::new(LocalWorkdirSession::new(
+        manifest::Scope::writable(root.path()).unwrap(),
+        root.path().into(),
+    )));
+    let child = parent
+        .scope(scope(
+            vec![rule("child", false), rule("child/keep", true)],
+            "child",
+        ))
+        .await
+        .unwrap();
+    let session = child.tool_session();
+    for name in ["denied/deep/secret.txt", "keep/yes.txt"] {
+        let path = root.path().join("child").join(name);
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0)).unwrap();
+        if name.starts_with("denied") {
+            verify_sparse(&*session).await;
+            continue;
+        }
+        if std::fs::File::open(&path).is_ok() {
+            eprintln!("mode 000 is readable; OS denial unavailable");
+            return;
+        }
+        let glob = session
+            .glob(GlobRequest {
+                path: WorkdirPath::root(),
+                pattern: "**/*.txt".into(),
+                limit: 100,
+            })
+            .await
+            .unwrap_err();
+        let grep = session
+            .grep(grep(GrepOutputMode::Content))
+            .await
+            .unwrap_err();
+        for error in [glob, grep] {
+            assert_eq!(
+                error.denial_reason(),
+                Some(WorkdirDenialReason::OsPermissionDenied)
+            );
+            assert!(!error.to_string().contains("yes.txt"));
+        }
+    }
+}
