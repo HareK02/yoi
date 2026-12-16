@@ -2,6 +2,11 @@
   // 接続テストはWorkspace／Runtime／現在bindingが一致する結果だけを表示する。
   // 同じpublic keyでも再登録したbindingへ古い成功を適用しない。route世代は遅延応答の
   // 除外用であり、binding identityやBackendの変更受理条件を代替しない。
+  import { onDestroy, tick } from 'svelte';
+  import { loadJson, workspaceApiPath } from '#lib/workspace/api/http.ts';
+  import { parseWorkspaceResponse } from '#lib/workspace/api/workspace-model.ts';
+  import { browserSession } from '#lib/workspace/auth/session-state.ts';
+  import { _loadRuntimeDetail } from './+page.ts';
   import { goto } from '$app/navigation';
   import { refreshPageData } from '#lib/workspace/navigation/refresh.ts';
   import type {
@@ -20,6 +25,7 @@
     RuntimeTrustRouteFence,
     RuntimeRemovalAttempt,
     RuntimeTrustRequestError,
+    type RuntimeTrustConflictKind,
     type RuntimeTrustRouteOperation,
   } from '#lib/workspace/api/runtime-management.ts';
   import { testRuntimeConnection } from '#lib/workspace/api/runtime-connection.ts';
@@ -29,7 +35,22 @@
   type PageData = ResolvedPageData<GeneratedPageData>;
   type TrustAction = 'create' | 'replace' | 'reactivate';
 
-  let { data }: { data: PageData } = $props();
+  let { data: routeData }: { data: PageData } = $props();
+  type Conflict = {
+    source: PageData;
+    reason: RuntimeTrustConflictKind;
+  } & (
+    | { state: 'loading' | 'failed'; fresh?: never }
+    | { state: 'loaded' | 'dismissed'; fresh: PageData }
+  );
+  let recovery = $state.raw<Conflict | null>(null);
+  const conflict = $derived(recovery?.source === routeData ? recovery : null);
+  const data = $derived(conflict?.fresh ?? routeData);
+  const unavailable = $derived(conflict && !conflict.fresh);
+  const title = $derived(unavailable ? 'Runtime' : data.runtimeDetail?.runtime.label ?? data.runtimeId);
+  let notice = $state<HTMLDivElement>();
+  let disposed = false;
+  onDestroy(() => { disposed = true; });
   let showPublicKey = $state(false);
   let revealedPublicKey = $state<string | null>(null);
   let publicKey = $state('');
@@ -146,7 +167,50 @@
   }
 
   function isCurrentRoute(operation: RuntimeTrustRouteOperation): boolean {
-    return routeFence.isCurrent(operation, data.runtimeId);
+    return !disposed && routeFence.isCurrent(operation, data.runtimeId);
+  }
+
+  // 全体のinvalidateではWorkspace失敗時にこの画面ごと破棄される。
+  // 競合の確認は詳細と権限の読取りに限定し、以前の値やエラー本文を表示しない。
+  async function reloadTrust(reason: RuntimeTrustConflictKind): Promise<void> {
+    const source = routeData;
+    const { workspaceId, runtimeId } = source;
+    const request: Conflict = { source, reason, state: 'loading' };
+    recovery = request;
+    showPublicKey = false;
+    revealedPublicKey = null;
+    connectionResult = null;
+    connectionError = null;
+    const generation = browserSession.authenticationGeneration;
+    const stamp = browserSession.authenticationStamp;
+    const current = () => !disposed && recovery === request && routeData === source;
+    await tick();
+    if (!current()) return;
+    notice?.focus();
+    const init: RequestInit = { cache: 'no-store', signal: AbortSignal.timeout(30000) };
+    const detail = await _loadRuntimeDetail(fetch, workspaceId, runtimeId, init);
+    if (!current()) return;
+    const workspace = detail.data && await loadJson(
+      fetch, workspaceApiPath(workspaceId, '/workspace'), init, parseWorkspaceResponse,
+      { diagnosticLabel: 'Workspace API', maxResponseBytes: 1024 * 1024 },
+    );
+    if (!current()) return;
+    if (!detail.data || workspace?.data?.workspace_id !== workspaceId ||
+        generation !== browserSession.authenticationGeneration || stamp !== browserSession.authenticationStamp) {
+      publicKey = '';
+      recovery = { source, reason, state: 'failed' };
+      return;
+    }
+    if (!workspace.data.permissions.manage_runtimes) publicKey = '';
+    if (!editingMetadata || !workspace.data.permissions.manage_runtimes) {
+      displayName = detail.data.runtime.label;
+      endpoint = detail.data.endpoint ?? '';
+      editingMetadata = false;
+    }
+    recovery = {
+      source, reason, state: 'loaded',
+      fresh: { ...source, workspace: workspace.data, runtimeDetail: detail.data, runtimeDetailError: null },
+    };
   }
 
   function cancelRuntimeMetadataEdit(): void {
@@ -222,6 +286,7 @@
     const action = trustAction(trust.status);
 
     const operation = routeFence.capture(data.runtimeId);
+    if (conflict?.state === 'loaded') recovery = { ...conflict, state: 'dismissed' };
     busyAction = 'trust';
     try {
       const binding = data.runtimeDetail.runtime.management.binding;
@@ -252,8 +317,7 @@
     } catch (error) {
       if (!isCurrentRoute(operation)) return;
       if (error instanceof RuntimeTrustConflictError) {
-        requestError = `${error.message} Authoritative Runtime trust has been reloaded.`;
-        await reloadAuthority();
+        await reloadTrust(error.conflict.error);
       } else if (error instanceof RuntimeTrustRequestError && error.field === 'public_key') {
         fieldError = error.message;
       } else {
@@ -280,6 +344,7 @@
     requestError = null;
     successMessage = null;
     const operation = routeFence.capture(data.runtimeId);
+    if (conflict?.state === 'loaded') recovery = { ...conflict, state: 'dismissed' };
     busyAction = 'revoke';
     const request: RevokeRuntimeTrustKeyRequest = {
       expected_binding_id: trust.binding_id,
@@ -302,8 +367,7 @@
     } catch (error) {
       if (!isCurrentRoute(operation)) return;
       if (error instanceof RuntimeTrustConflictError) {
-        requestError = `${error.message} Authoritative Runtime trust has been reloaded.`;
-        await reloadAuthority();
+        await reloadTrust(error.conflict.error);
       } else {
         requestError = error instanceof Error ? error.message : 'Runtime trust revoke failed.';
       }
@@ -402,7 +466,7 @@
 </script>
 
 <svelte:head>
-  <title>{data.runtimeDetail?.runtime.label ?? data.runtimeId} · Runtime Settings · Yoi Workspace</title>
+  <title>{title} · Runtime Settings · Yoi Workspace</title>
   <meta name="description" content="Runtime identity and Workspace trust settings" />
 </svelte:head>
 
@@ -410,15 +474,36 @@
   <header class="page-header-row">
     <div>
       <a class="inline-link" href={`/w/${encodeURIComponent(data.workspaceId)}/settings/runtimes`}>Runtimes</a>
-      <h1 id="runtime-detail-heading">{data.runtimeDetail?.runtime.label ?? data.runtimeId}</h1>
-      <p><code>{data.runtimeId}</code></p>
+      <h1 id="runtime-detail-heading">{title}</h1>
+      {#if !unavailable}<p><code>{data.runtimeId}</code></p>{/if}
     </div>
-    <a class="button-link" href={`/w/${encodeURIComponent(data.workspaceId)}/settings/runtimes/${encodeURIComponent(data.runtimeId)}/workdirs`}>
-      Workdirs
-    </a>
+    {#if !unavailable}
+      <a class="button-link" href={`/w/${encodeURIComponent(data.workspaceId)}/settings/runtimes/${encodeURIComponent(data.runtimeId)}/workdirs`}>
+        Workdirs
+      </a>
+    {/if}
   </header>
 
-  {#if data.runtimeDetailError}
+  {#if conflict && conflict.state !== 'dismissed'}
+    <div class="runtime-detail-section" bind:this={notice} tabindex="-1">
+      <p class="section-state error" role="alert">Trust conflict: {conflict.reason === 'stale_binding'
+        ? 'The Runtime binding changed.' : 'The key fingerprint is already in use.'}</p>
+      <p class="section-state" role="status">
+        {#if conflict.state === 'loading'}Reloading Runtime trust…
+        {:else if conflict.state === 'loaded'}Runtime trust has been reloaded.
+        {:else}Runtime trust could not be reloaded.{/if}
+      </p>
+      {#if conflict.state === 'failed'}
+        <div class="settings-action-row">
+          <button type="button" onclick={() => conflict && reloadTrust(conflict.reason)}>Reload Runtime trust</button>
+        </div>
+      {/if}
+    </div>
+  {/if}
+
+  {#if unavailable}
+    <!-- Only the conflict and its read status are current. -->
+  {:else if data.runtimeDetailError}
     <p class="section-state error">{data.runtimeDetailError}</p>
   {:else if !data.runtimeDetail}
     <p class="section-state">Loading Runtime…</p>
