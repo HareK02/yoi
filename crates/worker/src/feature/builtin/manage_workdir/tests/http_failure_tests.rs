@@ -1305,6 +1305,14 @@ async fn unverified_lifecycle_response_never_establishes_rejection_or_repeats_th
                 Some("application/json"),
                 r#"{"error":"other","message":"provider-secret"}"#,
             ),
+            (
+                Some("application/json"),
+                r#"[null,null,"workdir_occupied","provider-secret",[],null]"#,
+            ),
+            (
+                Some("application/json"),
+                r#"{"error":"other","error":"workdir_occupied","message":"provider-secret"}"#,
+            ),
             (Some("application/problem+json"), occupied),
             (Some("text/plain"), occupied),
             (None, occupied),

@@ -1611,31 +1611,52 @@ pub(crate) mod tests {
     }
 
     #[tokio::test]
-    async fn catalog_create_does_not_turn_unverified_http_into_protocol_rejection() {
-        let client = Arc::new(CatalogClient::default());
-        client.state.lock().unwrap().create_failure = Some(WorkspaceResponse {
-            status: 403,
-            content_type: Some("text/html".into()),
-            body: "<html>SECRET</html>".into(),
-        });
-        let handler = CollectionHandler {
-            provider: provider(client.clone(), true, true),
-            domain: Domain::Workdir,
-        };
-        let result = handler
-            .call(
-                "create",
-                &arguments(json!({"repository_key":"registered-key"})),
-                context(),
-            )
-            .await;
-        let Err(WipOperationError::OutcomeUnknown(message)) = result else {
-            panic!("expected unknown")
-        };
-        assert!(message.contains("HTTP 403"));
-        assert!(message.contains("Do not resend"));
-        assert!(!message.contains("SECRET"));
-        assert_eq!(client.state.lock().unwrap().requests.len(), 1);
+    async fn catalog_create_only_reports_denial_for_verified_legacy_objects() {
+        for (media, body, denied) in [
+            ("text/html", "<html>SECRET</html>", false),
+            (
+                "application/json",
+                r#"[null,null,"Forbidden","SECRET"]"#,
+                false,
+            ),
+            (
+                "application/json",
+                r#"  {"error":"Forbidden","message":"SECRET"}"#,
+                true,
+            ),
+        ] {
+            let client = Arc::new(CatalogClient::default());
+            client.state.lock().unwrap().create_failure = Some(WorkspaceResponse {
+                status: 403,
+                content_type: Some(media.into()),
+                body: body.into(),
+            });
+            let handler = CollectionHandler {
+                provider: provider(client.clone(), true, true),
+                domain: Domain::Workdir,
+            };
+            let result = handler
+                .call(
+                    "create",
+                    &arguments(json!({"repository_key":"registered-key"})),
+                    context(),
+                )
+                .await;
+            let message = match result {
+                Err(WipOperationError::Protocol(ProtocolError {
+                    code: ProtocolErrorCode::PermissionDenied,
+                    message,
+                })) if denied => message,
+                Err(WipOperationError::OutcomeUnknown(message)) if !denied => {
+                    assert!(message.contains("HTTP 403"));
+                    assert!(message.contains("Do not resend"));
+                    message
+                }
+                _ => panic!("unexpected create disposition"),
+            };
+            assert!(!message.contains("SECRET"));
+            assert_eq!(client.state.lock().unwrap().requests.len(), 1);
+        }
     }
 
     #[tokio::test]

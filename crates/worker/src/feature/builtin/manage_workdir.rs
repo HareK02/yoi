@@ -774,6 +774,11 @@ fn decode_response<T: for<'de> Deserialize<'de>>(
         response.body.as_bytes(),
     )
     .map_err(|_| unverified())?;
+    // Serde also decodes structs from positional arrays. Both error contracts
+    // require an object; check the root token after bounded JSON validation.
+    if !response.body.trim_ascii_start().starts_with('{') {
+        return Err(unverified());
+    }
     if let Some(cause) = received.cause() {
         let matches_operation = match cause {
             WorkdirManagementCause::Management(cause) => Some(cause.operation) == expected,
