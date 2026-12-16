@@ -510,3 +510,37 @@ async fn signed_edit_distinguishes_editor_denial_from_denied_projection_after_co
         assert!(!projected.to_string().contains(private));
     }
 }
+
+#[tokio::test]
+async fn native_edit_without_ticket_permissions_returns_identical_missing_post_responses() {
+    let dir = tempfile::tempdir().unwrap();
+    init_clean_git_workspace(dir.path());
+    let (mut api, _) = subject_test_api_with_recording_backend(dir.path()).await;
+    configure_runtime_request_auth(
+        &mut api,
+        &EMBEDDED_RUNTIME_REQUEST_IDENTITY,
+        EMBEDDED_WORKER_RUNTIME_ID,
+    );
+    let (subject, worker) = participant(&api, "no-ticket-permissions").await;
+    set_test_subject_policy_as_owner(&api, &subject, Default::default(), Default::default());
+    let id = browser_ticket_backend(&api)
+        .unwrap()
+        .create(ticket::NewTicket::new("Restricted"))
+        .unwrap()
+        .id;
+    let request = |reference: &str| {
+        runtime_source_request(
+        &EMBEDDED_RUNTIME_REQUEST_IDENTITY,
+        Some(&worker.worker_id),
+        "PATCH",
+        &format!("/api/w/{TEST_WORKSPACE_ID}/tickets/{reference}/posts"),
+        serde_json::to_vec(&json!({
+            "event_ref":"unknown-post", "expected_body":"unknown", "body":"change", "author":"ignored",
+        })).unwrap(),
+    )
+    };
+    let missing_ticket = response(&api, request("T-999999"), StatusCode::NOT_FOUND).await;
+    let missing_post = response(&api, request(&id), StatusCode::NOT_FOUND).await;
+    assert_eq!(missing_post["diagnostics"][0]["code"], "ticket_not_found");
+    assert_eq!(missing_ticket, missing_post);
+}

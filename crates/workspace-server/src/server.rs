@@ -18246,7 +18246,7 @@ fn execute_ticket_rest_operation_on_host(
         // Unlike notification context, this read is mandatory for editor authorization.
         let observed = backend
             .show(id.clone())
-            .map_err(ticket_post_edit::preimage_error)?;
+            .map_err(|error| ticket_post_edit::preimage_error(error, &edit.event_ref))?;
         let post = observed
             .events
             .iter()

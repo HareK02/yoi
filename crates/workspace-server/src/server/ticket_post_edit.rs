@@ -119,10 +119,14 @@ pub(super) fn project<'a>(
     }
 }
 
-pub(super) fn preimage_error(error: ticket::TicketError) -> ApiError {
+pub(super) fn preimage_error(error: ticket::TicketError, event_ref: &str) -> ApiError {
     match error {
-        ticket::TicketError::NotFound(_)
-        | ticket::TicketError::AuthorizationDenied(_)
+        // Native callers have not yet passed the per-Ticket editor check. Keep
+        // unresolved Ticket references indistinguishable from an absent post.
+        ticket::TicketError::NotFound(_) | ticket::TicketError::Ambiguous { .. } => {
+            Error::Ticket(ticket::TicketError::NotFound(event_ref.to_owned())).into()
+        }
+        ticket::TicketError::AuthorizationDenied(_)
         | ticket::TicketError::AuthorizationUnconfirmed(_) => Error::Ticket(error).into(),
         _ => read_failure(
             "ticket_post_preimage_unavailable",
