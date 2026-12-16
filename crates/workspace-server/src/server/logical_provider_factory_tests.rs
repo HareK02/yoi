@@ -1315,6 +1315,46 @@ async fn signed_subject_external_provider_enforces_current_profile_at_real_pinne
     .expect("finite production External provider policy test");
 }
 
+// The cleanup receipt alone cannot show that the original grant's audit
+// history survived retirement, or that completion was not reported early.
+fn assert_expiry_audit(api: &WorkspaceApi, grant_id: &str, operation_id: &str, settled: bool) {
+    let events = api
+        .config_store
+        .with_conn(|conn| {
+            let mut statement = conn.prepare(
+                "SELECT action, outcome, request_id FROM audit_events
+                 WHERE workspace_id = ?1 AND target_kind = 'external_workdir_grant'
+                   AND target_id = ?2",
+            )?;
+            let rows =
+                statement.query_map(rusqlite::params![TEST_WORKSPACE_ID, grant_id], |row| {
+                    Ok((
+                        row.get::<_, String>(0)?,
+                        row.get::<_, String>(1)?,
+                        row.get::<_, Option<String>>(2)?,
+                    ))
+                })?;
+            Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+        })
+        .unwrap();
+    assert!(events.iter().any(|(action, outcome, _)| {
+        action == "external_workdir_grant_expired" && outcome == "expired"
+    }));
+    assert!(events.iter().any(|(action, outcome, request)| {
+        action == "external_workdir_cleanup_attention_required"
+            && outcome == "attention_required"
+            && request.as_deref() == Some(operation_id)
+    }));
+    let mut completed = events
+        .iter()
+        .filter(|(action, _, _)| action == "external_workdir_cleanup_completed");
+    if settled {
+        assert!(completed.any(|(_, outcome, _)| outcome == "completed"));
+    } else {
+        assert_eq!(completed.count(), 0, "cleanup is still pending");
+    }
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn expired_external_provider_recovers_same_cleanup_after_durable_release() {
     tokio::time::timeout(Duration::from_secs(120), async {
@@ -1345,6 +1385,7 @@ async fn expired_external_provider_recovers_same_cleanup_after_durable_release()
         assert!(f.api.store.completed_external_workdir_receipt(TEST_WORKSPACE_ID, &grant.grant_id).unwrap().is_none(),
             "failed cleanup must retain its recoverable live registration, not manufacture completion history");
         assert!(f.api.store.list_workdir_worker_links(TEST_WORKSPACE_ID, &grant.working_directory_id).unwrap().iter().all(|link| link.unlinked_at.is_some()));
+        assert_expiry_audit(&f.api, &grant.grant_id, &owner.operation().request.operation_id, false);
         // Seed a known owner observation through its production writer. The
         // in-process provider fixture does not drive socket shutdown logging.
         let terminal = f.api.store.get_external_workdir_grant(TEST_WORKSPACE_ID, &grant.grant_id).unwrap().unwrap();
@@ -1385,6 +1426,7 @@ async fn expired_external_provider_recovers_same_cleanup_after_durable_release()
             )?)
         }).unwrap();
         assert_eq!(saved_creator, creator);
+        assert_expiry_audit(&f.api, &grant.grant_id, &owner.operation().request.operation_id, true);
         assert!(serde_json::from_str::<Value>(&document).unwrap().is_object());
         let history: Value = serde_json::from_str(&history).unwrap();
         let history = history.as_array().unwrap();
