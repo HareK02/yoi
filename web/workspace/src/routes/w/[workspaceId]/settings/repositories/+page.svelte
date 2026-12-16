@@ -8,6 +8,8 @@
 
 <DeferredPage {data} title="Repositories">
   {#snippet children(resolved)}
-    <PageContent data={resolved} />
+    {#key resolved.authentication}
+      <PageContent data={resolved} />
+    {/key}
   {/snippet}
 </DeferredPage>

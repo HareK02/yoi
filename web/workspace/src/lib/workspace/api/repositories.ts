@@ -33,6 +33,7 @@ export const REPOSITORY_API_MAX_RESPONSE_BYTES = 2 * 1024 * 1024;
 
 export type RepositoryApiResult<T> = ApiResult<T> & {
   /** 公開契約の検証済みreceipt。HTTP statusや復旧判断を説明文から作らない。 */
+  legacyCreateError?: boolean;
   receipt?: FailureReceipt<DomainFailureDetails>;
 };
 
@@ -237,7 +238,12 @@ async function repositoryResponseError(
       const legacy = parseRepositoryApiError(
         await readBoundedJson(response, REPOSITORY_API_MAX_RESPONSE_BYTES),
       );
-      return { data: null, error: legacy.message, status: response.status };
+      return {
+        data: null,
+        error: legacy.message,
+        status: response.status,
+        legacyCreateError: true,
+      };
     } catch {
       return {
         data: null,
