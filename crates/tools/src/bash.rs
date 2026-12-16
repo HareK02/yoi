@@ -108,8 +108,14 @@ impl ActiveCommand {
 struct BashExecutionState {
     active: HashMap<String, ActiveCommand>,
     cancellation_requested: HashSet<String>,
-    legacy_cancellation_requested: HashSet<String>,
+    // A call-wide request targets this snapshot, not the next matching start.
+    starting: HashMap<u64, StartingCommand>,
     next_execution_nonce: u64,
+}
+
+struct StartingCommand {
+    call_id: String,
+    cancel_requested: bool,
 }
 
 struct CommandGuard {
@@ -125,6 +131,12 @@ struct CommandGuard {
 impl Drop for CommandGuard {
     fn drop(&mut self) {
         let Some(handle) = self.handle.take() else {
+            // Release registrations even if the start failed or was dropped.
+            self.state
+                .lock()
+                .unwrap()
+                .starting
+                .remove(&self.execution_nonce);
             return;
         };
         let cleanup = cleanup::Cleanup {
@@ -256,7 +268,15 @@ impl BashTool {
         let execution_nonce = {
             let mut state = self.state.lock().unwrap();
             state.next_execution_nonce = state.next_execution_nonce.wrapping_add(1);
-            state.next_execution_nonce
+            let nonce = state.next_execution_nonce;
+            state.starting.insert(
+                nonce,
+                StartingCommand {
+                    call_id: call_id.clone(),
+                    cancel_requested: false,
+                },
+            );
+            nonce
         };
         let mut guard = CommandGuard {
             session: session.clone(),
@@ -300,7 +320,11 @@ impl BashTool {
                     cancellation: startup_cancellation,
                 };
                 let exact = state.cancellation_requested.remove(&guard.execution_id);
-                let legacy = state.legacy_cancellation_requested.remove(&call_id);
+                let legacy = state
+                    .starting
+                    .remove(&execution_nonce)
+                    .expect("start registration")
+                    .cancel_requested;
                 let pending = (exact || legacy).then(|| active.request());
                 state.active.insert(guard.execution_id.clone(), active);
                 pending
@@ -579,23 +603,24 @@ impl Tool for BashTool {
     async fn cancel(&self, call_id: &str) -> Result<(), ToolError> {
         let handles = {
             let mut state = self.state.lock().unwrap();
-            let handles = state
+            for start in state
+                .starting
+                .values_mut()
+                .filter(|start| start.call_id == call_id)
+            {
+                start.cancel_requested = true;
+            }
+            state
                 .active
                 .values()
                 .filter(|active| active.call_id == call_id)
                 .map(ActiveCommand::request)
-                .collect::<Vec<_>>();
-            if handles.is_empty() {
-                state
-                    .legacy_cancellation_requested
-                    .insert(call_id.to_owned());
-            }
-            handles
+                .collect::<Vec<_>>()
         };
-        for active in handles {
-            active.cancel().await?;
-        }
-        Ok(())
+        // A slow or failed acknowledgement must not prevent sibling requests.
+        let replies =
+            futures::future::join_all(handles.into_iter().map(ActiveCommand::cancel)).await;
+        replies.into_iter().collect()
     }
 
     async fn cancel_execution(

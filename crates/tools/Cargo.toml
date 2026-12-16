@@ -8,6 +8,7 @@ license.workspace = true
 async-trait = { workspace = true }
 flate2 = "1"
 fs-operation.workspace = true
+futures.workspace = true
 html5ever = "0.26"
 agen = { workspace = true }
 error-contract = { workspace = true, features = ["json-schema"] }
@@ -29,7 +30,6 @@ workdir = { workspace = true }
 uuid = { workspace = true, features = ["v7"] }
 
 [dev-dependencies]
-futures.workspace = true
 axum.workspace = true
 workdir = { workspace = true, features = ["http-client"] }
 jsonschema = { version = "0.33.0", default-features = false }

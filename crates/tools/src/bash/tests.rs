@@ -25,6 +25,8 @@ struct Provider {
     starts: AtomicUsize,
     reads: AtomicUsize,
     cancels: AtomicUsize,
+    cancelled_handles: Mutex<Vec<CommandHandle>>,
+    entered_output: tokio::sync::Notify,
     output: OutputMode,
     hold_start: std::sync::atomic::AtomicBool,
     entered_start: tokio::sync::Notify,
@@ -70,7 +72,11 @@ impl WorkdirSession for Provider {
         while self.hold_start.load(Ordering::SeqCst) {
             self.release_start.notified().await;
         }
-        Ok(CommandHandle("owned".into()))
+        Ok(if matches!(self.output, OutputMode::Immediate(_)) {
+            CommandHandle("owned".into())
+        } else {
+            CommandHandle(request.start_id)
+        })
     }
     async fn command_status(&self, _: CommandHandle) -> Result<CommandStatus, WorkdirError> {
         Ok(CommandStatus::Running)
@@ -80,6 +86,7 @@ impl WorkdirSession for Provider {
         request: CommandOutputRequest,
     ) -> Result<CommandOutput, WorkdirError> {
         self.reads.fetch_add(1, Ordering::SeqCst);
+        self.entered_output.notify_one();
         match &self.output {
             OutputMode::Hung => return std::future::pending().await,
             OutputMode::Terminal { page, hold } => {
@@ -120,8 +127,9 @@ impl WorkdirSession for Provider {
             }),
         })
     }
-    async fn cancel_command(&self, _: CommandHandle) -> Result<(), WorkdirError> {
+    async fn cancel_command(&self, handle: CommandHandle) -> Result<(), WorkdirError> {
         self.cancels.fetch_add(1, Ordering::SeqCst);
+        self.cancelled_handles.lock().unwrap().push(handle);
         self.cancelled.notify_one();
         if self.hold_ack.load(Ordering::SeqCst) {
             return std::future::pending().await;
@@ -161,6 +169,8 @@ fn fixture_with_output(
         starts: AtomicUsize::new(0),
         reads: AtomicUsize::new(0),
         cancels: AtomicUsize::new(0),
+        cancelled_handles: Default::default(),
+        entered_output: Default::default(),
         output,
         hold_start: std::sync::atomic::AtomicBool::new(false),
         entered_start: tokio::sync::Notify::new(),

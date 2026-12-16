@@ -210,3 +210,47 @@ async fn unconfirmed_legacy_cancel_does_not_claim_acknowledgement_or_stop() {
     assert_eq!(body["cancel_acknowledged"], false);
     assert_eq!(provider.starts.load(Ordering::SeqCst), 1);
 }
+
+#[tokio::test(start_paused = true)]
+async fn legacy_cancel_signals_only_matching_live_attempts_including_pending_starts() {
+    for both_starting in [false, true] {
+        let (_dir, provider, bash) = fixture(0, false);
+        let bash = Arc::new(bash);
+        let launch = |batch| {
+            let bash = bash.clone();
+            let ctx = ToolExecutionContext::new("shared", batch, 0);
+            tokio::spawn(async move { bash.execute(INPUT, ctx).await })
+        };
+        tokio::time::timeout(Duration::from_secs(5), async {
+            provider.hold_start.store(both_starting, Ordering::SeqCst);
+            let first = launch("first");
+            provider.entered_start.notified().await;
+            if !both_starting {
+                // The delayed output cannot finish until paused time advances.
+                provider.entered_output.notified().await;
+            }
+            provider.hold_start.store(true, Ordering::SeqCst);
+            let second = launch("second");
+            provider.entered_start.notified().await;
+            bash.cancel("shared").await.unwrap();
+            provider.hold_start.store(false, Ordering::SeqCst);
+            provider.release_start.notify_waiters();
+            for execution in [first, second] {
+                let Err(ToolError::Interrupted(output)) = execution.await.unwrap() else {
+                    panic!("live call missed interruption")
+                };
+                assert!(output.summary.contains("exit 0"));
+                assert!(output.summary.contains("request acknowledged"));
+            }
+            // An unmatched legacy notification is not a reservation on a future call.
+            bash.cancel("shared").await.unwrap();
+            assert!(launch("later").await.unwrap().is_ok());
+            assert_eq!(provider.starts.load(Ordering::SeqCst), 3);
+            let handles = provider.cancelled_handles.lock().unwrap();
+            assert_eq!(handles.len(), 2);
+            assert_ne!(handles[0], handles[1]);
+        })
+        .await
+        .unwrap();
+    }
+}
