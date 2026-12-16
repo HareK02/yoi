@@ -2768,6 +2768,8 @@ async fn unset_subject_local_task_startup_create_update_and_history_replay_make_
             .unwrap(),
     );
     assert_eq!(updated["status"], "completed");
+    assert_eq!(created["mutation_order"], 1);
+    assert_eq!(updated["mutation_order"], 2);
     boot.handle
         .send(protocol::Method::Shutdown {
             command: protocol::WorkerCommandEnvelope::new(1),
@@ -2810,7 +2812,12 @@ async fn unset_subject_local_task_startup_create_update_and_history_replay_make_
             .await
             .unwrap(),
     );
-    assert_eq!(task, updated, "replay preserves local Task state");
+    let mut expected_state = updated;
+    expected_state
+        .as_object_mut()
+        .unwrap()
+        .remove("mutation_order");
+    assert_eq!(task, expected_state, "replay preserves local Task state");
     assert!(
         client.requests.lock().unwrap().is_empty(),
         "startup, Tools and replay must make zero activation or operation HTTP calls"
