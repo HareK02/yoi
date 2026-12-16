@@ -26,6 +26,7 @@ function fixture() {
   };
   const controller = new AbortController();
   const client = new ConversationMessagingClient(scope, controller.signal, {
+    onAccessLost: () => { throw new Error('unexpected access loss'); },
     onPage: (_, restored, hasOlder) => { pages.push(restored); olderFlags.push(hasOlder); }, onStatus: () => {}, onError: e => errors.push(e.status ?? 0),
   }, l => {
     listener = l;
@@ -51,7 +52,7 @@ Deno.test('messaging restores sparse saved sequences, deduplicates repeated page
 Deno.test('saved ACK never skips an unobserved reply and post retry retains the complete request', async () => {
   const f = fixture(); f.listener.onStatus('open'); await flush();
   const attempt = { conversationId: 'c', operationId: 'retry-op', text: 'same input', replyTo: null, workRef: null };
-  const saved = { ...message(10), sender: { kind: 'user' as const, account_id: 'a' }, operation_id: attempt.operationId, text: attempt.text };
+  const saved = { ...message(10), last_user_message_id: 'm-10', sender: { kind: 'user' as const, account_id: 'a' }, operation_id: attempt.operationId, text: attempt.text };
   f.handler = async command => {
     if (command.kind === 'post') return { kind: 'saved', response: { message: saved, delivery: { state: 'no_current_body' } } };
     throw new Error('not subscribed');
@@ -235,4 +236,18 @@ Deno.test('refresh while the initial subscription ACK is pending does not create
   release({ kind: 'subscribed', subscription_id: 'sub', selector: { subject_id: 's', conversation_id: 'c', after_sequence: 30 }, page: page([message(40)]) }); await flush();
   assertEquals(f.pages.at(-1)?.map(m => m.sequence), [30, 40]);
   assertEquals(f.errors, []); f.client.close();
+});
+
+Deno.test('two user rows claiming the same operation cannot establish history evidence', async () => {
+  const f = fixture();
+  f.listener.onStatus('open');
+  await flush();
+  const rows = [1, 2].map(n => ({
+    ...message(n), sender: { kind: 'user' as const, account_id: 'a' },
+    operation_id: 'same', last_user_message_id: `m-${n}`,
+  }));
+  f.listener.onEvent({ kind: 'messages', subscription_id: 'sub', page: page(rows) });
+  assertEquals(f.errors, [0]);
+  assertEquals(f.pages.at(-1), []);
+  f.client.close();
 });
