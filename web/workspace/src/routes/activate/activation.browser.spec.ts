@@ -13,6 +13,7 @@ import {
 } from "#lib/workspace/auth/session-state.ts";
 import { SESSION_CHANGED_EVENT } from "#lib/workspace/auth/hosting.ts";
 import Activate from "./+page.svelte";
+import Redeem from "../account/add-passkey/+page.svelte";
 import {
   authUser,
   credentialFixture,
@@ -165,7 +166,9 @@ for (const mode of ["cancel", "unknown"] as const) {
     render(Activate);
     await submit();
     await waitFor(() =>
-      expect(screen.getByRole("alert").textContent).toContain(mode === "cancel" ? "completion was not sent" : "Do not register again")
+      expect(screen.getByRole("alert").textContent).toContain(
+        mode === "cancel" ? "completion was not sent" : "Do not register again",
+      )
     );
     expect(screen.getByRole("alert").textContent).not.toContain(
       "private diagnostic",
@@ -277,4 +280,58 @@ for (const phase of ["prompt", "confirmation"] as const) {
       ).toHaveLength(phase === "prompt" ? 0 : 1);
     });
   }
+}
+
+for (const activation of [true, false]) {
+  test(`cancel after ${activation ? "activation" : "redemption"} commit keeps saved but ignores a late matching session`, async () => {
+    const { fetcher } = boundary("success");
+    const started = gate<void>(), confirmation = gate<Response>();
+    const original = fetcher.getMockImplementation()!;
+    fetcher.mockImplementation((input, init) => {
+      const path = String(input);
+      if (path.endsWith("whoami")) {
+        started.resolve();
+        return confirmation.promise;
+      }
+      return original(
+        path.replace("passkeys/addition-code", "activation"),
+        init,
+      );
+    });
+    if (activation) {
+      render(Activate);
+      await submit();
+    } else {
+      render(Redeem);
+      for (const id of ["addition-handle", "addition-code"]) {
+        await fireEvent.input(document.getElementById(id)!, {
+          target: { value: "alice" },
+        });
+      }
+      await fireEvent.click(
+        screen.getByRole("button", { name: "Add passkey to existing account" }),
+      );
+    }
+    await started.promise;
+    await fireEvent.click(
+      screen.getByRole("button", {
+        name: activation ? "Cancel registration" : "Stop waiting",
+      }),
+    );
+    expect(screen.getByRole("alert").textContent).toContain("Passkey saved");
+    const late = Response.json(confirmedSession());
+    const read = vi.spyOn(late.body!, "getReader");
+    confirmation.resolve(late);
+    await waitFor(() => {
+      expect(read).toHaveBeenCalledOnce();
+      expect(late.body!.locked).toBe(false);
+    });
+    expect(screen.getByRole("alert").textContent).toContain(
+      "Do not register again",
+    );
+    expect(screen.queryByText(/You are signed in/)).toBeNull();
+    expect(
+      fetcher.mock.calls.filter(([path]) => String(path).endsWith("/complete")),
+    ).toHaveLength(1);
+  });
 }

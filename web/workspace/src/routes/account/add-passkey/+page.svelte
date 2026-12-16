@@ -1,12 +1,13 @@
 <script lang="ts">
   import { onDestroy, onMount } from 'svelte';
+  import { savedPasskeyMessage } from '#lib/workspace/auth/operation.ts';
   import { AdditionCodeError, redeemAdditionCode } from '#lib/workspace/auth/addition-code.ts';
   import { notifySessionChanged } from '#lib/workspace/auth/hosting.ts';
   import type { AuthUser } from '#lib/workspace/auth/model.ts';
   import '#lib/workspace/auth/auth-page.css';
   let handle = $state('');
   let code = $state('');
-  let completionSent = false;
+  let completion: 'not-sent' | 'sent' | 'saved' = 'not-sent';
   let busy = $state(false);
   let error = $state('');
   let user = $state<AuthUser | null>(null);
@@ -18,8 +19,8 @@
     const current = ++serial;
     const abort = new AbortController(); controller = abort;
     busy = true; error = '';
-    completionSent = false;
-    const pending = redeemAdditionCode(handle, code, abort.signal, () => { completionSent = true; }); code = '';
+    completion = 'not-sent';
+    const pending = redeemAdditionCode(handle, code, abort.signal, (state) => { completion = state; }); code = '';
     try {
       const confirmed = await pending;
       if (current !== serial) return;
@@ -32,7 +33,7 @@
   }
   function cancel() {
     ++serial; controller?.abort(); controller = null; code = ''; busy = false;
-    error = completionSent
+    error = completion === 'saved' ? savedPasskeyMessage : completion === 'sent'
       ? 'Stopped waiting. The registration result is unknown. Do not register again. Check Registered keys in Account.'
       : 'Registration stopped. Completion was not sent.';
   }

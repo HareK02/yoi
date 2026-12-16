@@ -9,7 +9,7 @@
 
   let handle = $state('');
   let code = $state('');
-  let completionSent = false;
+  let completion: 'not-sent' | 'sent' | 'saved' = 'not-sent';
   let busy = $state(false);
   let error = $state('');
   let user = $state<AuthUser | null>(null);
@@ -25,8 +25,8 @@
     const authGeneration = browserSession.authenticationGeneration;
     const authStamp = browserSession.authenticationStamp;
     controller = new AbortController(); busy = true; error = '';
-    completionSent = false;
-    const pending = activateWithPasskey(handle, code, controller.signal, () => { completionSent = true; });
+    completion = 'not-sent';
+    const pending = activateWithPasskey(handle, code, controller.signal, (state) => { completion = state; });
     code = '';
     try {
       const confirmed = await pending;
@@ -45,7 +45,7 @@
   }
   function cancel() {
     ++generation; controller?.abort(); controller = null; code = ''; busy = false;
-    error = completionSent
+    error = completion === 'saved' ? savedPasskeyMessage : completion === 'sent'
       ? 'Stopped waiting. The registration result is unknown. Do not register again. Check Registered keys in Account.'
       : 'Registration stopped. Completion was not sent.';
   }

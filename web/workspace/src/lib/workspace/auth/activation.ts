@@ -25,7 +25,7 @@ export async function activateWithPasskey(
   handle: string,
   code: string,
   signal: AbortSignal,
-  onCompleteSend?: () => void,
+  progress?: (state: "sent" | "saved") => void,
 ): Promise<AuthUser> {
   let outcome: ActivationError["outcome"] = "not-sent";
   const generation = browserSession.authenticationGeneration;
@@ -49,7 +49,7 @@ export async function activateWithPasskey(
     ): Promise<unknown> => {
       assertCurrent();
       if (path === "/api/auth/activation/complete") {
-        onCompleteSend?.();
+        progress?.("sent");
         outcome = "unknown";
       }
       const response = await fetch(path, {
@@ -93,6 +93,7 @@ export async function activateWithPasskey(
       throw new Error("Activation target mismatch");
     }
     outcome = "saved";
+    progress?.("saved");
     const current = await loadWhoami(signal);
     assertCurrent();
     if (

@@ -12,6 +12,7 @@ import {
   type AuthStage,
   observeAuthOperation,
   operationErrorMessage,
+  savedPasskeyMessage,
 } from "./operation.ts";
 
 export type BrowserSession =
@@ -187,14 +188,25 @@ export class BrowserAuth {
       acceptedGeneration = confirmationGeneration;
       const confirmationStamp = browserSession.authenticationStamp;
       acceptedStamp = confirmationStamp;
+      // 保存済みの資格情報は、続くsession確認を中止しても未送信・不明に戻さない。
+      const saved = submittedAddition || intent === "registration";
+      const showSaved = () => {
+        if (saved && !this.disposed) {
+          this.status = "";
+          this.error = savedPasskeyMessage;
+        }
+      };
+      controller.signal.addEventListener("abort", showSaved, { once: true });
       this.status = "Confirming the expected browser session…";
       await browserSession.refresh();
+      controller.signal.removeEventListener("abort", showSaved);
       if (
         this.disposed || controller.signal.aborted ||
         confirmationGeneration !== browserSession.authenticationGeneration ||
         confirmationStamp !== browserSession.authenticationStamp
       ) {
         if (!this.disposed) this.status = "";
+        showSaved();
         return false;
       }
       const snapshot = browserSession.snapshot;

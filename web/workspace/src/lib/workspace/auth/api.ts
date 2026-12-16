@@ -11,6 +11,7 @@ import {
   authenticationCredentialToJson,
   AuthPayloadError,
   type DeviceApprovalResponse,
+  normalizeActivationHandle,
   parseAdditionResult,
   parseAuthUserResponse,
   parseDeviceApprovalResponse,
@@ -264,6 +265,12 @@ async function createPasskey(
         signal,
       }),
     );
+    // DTOが正しくても、別の対象への応答は元の保存の証拠にならない。
+    const matches = "handle" in optionsRequest
+      ? result.user.handle === normalizeActivationHandle(optionsRequest.handle)
+      : result.user.user_id === optionsRequest.expected_user_id &&
+        result.user.account_id === optionsRequest.expected_account_id;
+    if (!matches) throw new AuthResponseError();
     signal?.throwIfAborted();
     return result;
   } catch (error) {

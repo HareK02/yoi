@@ -215,7 +215,7 @@ export async function redeemAdditionCode(
   handle: string,
   code: string,
   signal: AbortSignal,
-  onCompleteSend?: () => void,
+  progress?: (state: "sent" | "saved") => void,
 ): Promise<AuthUser> {
   const check = guard(signal);
   let completionSent = false;
@@ -245,7 +245,7 @@ export async function redeemAdditionCode(
       challenge_id,
       credential: registrationCredentialToJson(credential),
     };
-    onCompleteSend?.();
+    progress?.("sent");
     completionSent = true;
     const result = parseAuthUserResponse(
       await request("/api/auth/passkeys/addition-code/complete", signal, body),
@@ -253,6 +253,7 @@ export async function redeemAdditionCode(
     check();
     if (result.user.handle !== handle) throw new Error();
     saved = true;
+    progress?.("saved");
     const current = await loadWhoami(signal);
     check();
     if (
