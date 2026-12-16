@@ -3328,6 +3328,25 @@ async fn journal_three_compactions_freeze_one_snapshot_preserve_full_summary_tai
         .unwrap(),
     );
     let legacy_id = legacy_startup.metadata.entry_id.clone();
+    let actor = session_store::LoggedWorkerSubject {
+        workspace_id: None,
+        runtime_id: None,
+        worker_id: fixture.worker.session_id().to_string(),
+    };
+    let task_item = |item: Item| {
+        let is_result = item.is_tool_result();
+        let mut entry = annotated(item);
+        entry.metadata.origin = if is_result {
+            session_store::LoggedSessionHistoryOrigin::ToolOutput {
+                worker: actor.clone(),
+            }
+        } else {
+            session_store::LoggedSessionHistoryOrigin::ModelOutput {
+                worker: actor.clone(),
+            }
+        };
+        entry
+    };
     fixture
         .restore_seed_with_system(
             vec![
@@ -3339,12 +3358,12 @@ async fn journal_three_compactions_freeze_one_snapshot_preserve_full_summary_tai
                     Item::system_message("OLD_COMPACTION_JOURNAL"),
                     JournalContext,
                 ),
-                annotated(Item::tool_call(
+                task_item(Item::tool_call(
                     "seed-task",
                     "TaskCreate",
                     r#"{"subject":"JOURNAL_TASK","description":"Keep the unfinished task"}"#,
                 )),
-                annotated(Item::tool_result("seed-task", "created")),
+                task_item(Item::tool_result_with_content("seed-task","created",r#"{"taskid":1,"status":"pending","subject":"JOURNAL_TASK","description":"Keep the unfinished task"}"#)),
             ],
             true,
             vec![legacy_startup],

@@ -2782,7 +2782,9 @@ async fn unset_subject_local_task_startup_create_update_and_history_replay_make_
     // Replay uses the Feature's production history boundary, not a test store.
     let history = [
         agen::Item::tool_call("local-create", "TaskCreate", create_args),
+        agen::Item::tool_result_with_content("local-create", "created", created.to_string()),
         agen::Item::tool_call("local-update", "TaskUpdate", update_args),
+        agen::Item::tool_result_with_content("local-update", "updated", updated.to_string()),
     ];
     let replay = worker::feature::builtin::TaskFeature::from_history(&history);
     let mut prepared = local_bootstrap(

@@ -9,11 +9,11 @@ use serde::Deserialize;
 use super::store::{DEFAULT_TASK_LIST_LIMIT, TaskEntry, TaskStatus, TaskStore, snapshot_overview};
 
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
-struct TaskCreateParams {
+pub(super) struct TaskCreateParams {
     /// One-line task subject.
-    subject: String,
+    pub(super) subject: String,
     /// Detailed task description.
-    description: String,
+    pub(super) description: String,
 }
 
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
@@ -29,14 +29,14 @@ struct TaskGetParams {
 }
 
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
-struct TaskUpdateParams {
-    taskid: u64,
+pub(super) struct TaskUpdateParams {
+    pub(super) taskid: u64,
     #[serde(default)]
-    status: Option<TaskStatus>,
+    pub(super) status: Option<TaskStatus>,
     #[serde(default)]
-    subject: Option<String>,
+    pub(super) subject: Option<String>,
     #[serde(default)]
-    description: Option<String>,
+    pub(super) description: Option<String>,
 }
 
 struct TaskCreateTool {
@@ -87,14 +87,17 @@ impl Tool for TaskCreateTool {
     ) -> Result<ToolOutput, ToolError> {
         let params: TaskCreateParams = serde_json::from_str(input_json)
             .map_err(|e| ToolError::InvalidArgument(format!("invalid TaskCreate input: {e}")))?;
-        let created = self.store.create(params.subject, params.description);
+        let created = self
+            .store
+            .create(params.subject, params.description)
+            .map_err(|e| ToolError::ExecutionFailed(self.store.describe(e.to_string())))?;
         let tasks = self.store.list();
         Ok(task_output(
             format!(
                 "Created task {} ({})\n{}",
                 created.taskid,
                 created.status,
-                snapshot_overview(&tasks)
+                self.store.describe(snapshot_overview(&tasks))
             ),
             &created,
         ))
@@ -114,7 +117,9 @@ impl Tool for TaskListTool {
         let retained_tasks = self.store.list();
         let tasks: Vec<_> = retained_tasks.iter().take(limit).cloned().collect();
         Ok(ToolOutput {
-            summary: list_overview(retained_tasks.len(), tasks.len()),
+            summary: self
+                .store
+                .describe(list_overview(retained_tasks.len(), tasks.len())),
             content: Some(render_task_list(&tasks)),
 
             attachments: Vec::new(),
@@ -132,11 +137,17 @@ impl Tool for TaskGetTool {
         let params: TaskGetParams = serde_json::from_str(input_json)
             .map_err(|e| ToolError::InvalidArgument(format!("invalid TaskGet input: {e}")))?;
         let task = self.store.get(params.taskid).ok_or_else(|| {
-            ToolError::ExecutionFailed(format!("taskid {} not found", params.taskid))
+            ToolError::ExecutionFailed(
+                self.store
+                    .describe(format!("taskid {} not found", params.taskid)),
+            )
         })?;
         let content = serde_json::to_string_pretty(&task).unwrap_or_else(|_| format!("{task:?}"));
         Ok(ToolOutput {
-            summary: format!("Task {} ({}) {}", task.taskid, task.status, task.subject),
+            summary: self.store.describe(format!(
+                "Task {} ({}) {}",
+                task.taskid, task.status, task.subject
+            )),
             content: Some(content),
 
             attachments: Vec::new(),
@@ -161,14 +172,14 @@ impl Tool for TaskUpdateTool {
                 params.subject,
                 params.description,
             )
-            .map_err(|e| ToolError::ExecutionFailed(e.to_string()))?;
+            .map_err(|e| ToolError::ExecutionFailed(self.store.describe(e.to_string())))?;
         let tasks = self.store.list();
         Ok(task_output(
             format!(
                 "Updated task {} ({})\n{}",
                 updated.taskid,
                 updated.status,
-                snapshot_overview(&tasks)
+                self.store.describe(snapshot_overview(&tasks))
             ),
             &updated,
         ))
@@ -414,7 +425,7 @@ mod tests {
     #[tokio::test]
     async fn task_update_validates_existing_and_at_least_one_field() {
         let store = TaskStore::new();
-        store.create("s".into(), "d".into());
+        store.create("s".into(), "d".into()).unwrap();
         let update = tool(task_update_tool(store));
 
         let err = update

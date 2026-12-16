@@ -1,0 +1,464 @@
+//! Host-only Segment extensions: never a model input or public projection.
+//! The seed is a lossy display (including copies of earlier calls). A checkpoint
+//! covers that seed exactly once. Rewind preserves allocation separately so a
+//! second rewind can still reconstruct an earlier prefix without resurrecting tasks.
+use super::super::{
+    TaskFeature,
+    tool_impl::{TaskCreateParams, TaskUpdateParams},
+};
+use super::*;
+use crate::session_history::{SessionHistoryMetadata, WorkerHistoryProvenance, worker_subject};
+use agen::{HistoryEntry, ToolResultDisposition, llm_client::ItemStatus};
+use session_store::{LogEntry, SegmentId, SessionId, segment_log};
+use std::collections::{HashMap, HashSet};
+
+const BASE: &str = "worker.task.seed.v1";
+const FLOOR: &str = "worker.task.allocation.v1";
+
+#[derive(Serialize, Deserialize)]
+struct Checkpoint {
+    session: SessionId,
+    segment: SegmentId,
+    source: SegmentId,
+    state: Inner,
+}
+
+impl TaskFeature {
+    // `history` is the corrected projection from restore_history_entries, not
+    // collect_state's unannotated items or an uncommitted tool-side cache.
+    pub(crate) fn recover(
+        session: SessionId,
+        segment: SegmentId,
+        log: &[LogEntry],
+        history: &[HistoryEntry<SessionHistoryMetadata>],
+    ) -> Result<Self, String> {
+        let mut state = Inner::default();
+        let mut floor = 0;
+        let mut uncertain = false;
+        let Some(LogEntry::AnnotatedSegmentStart {
+            session_id,
+            history: seed,
+            compacted_from,
+            forked_from,
+            ..
+        }) = log.first()
+        else {
+            return Err("missing task segment header".into());
+        };
+        if *session_id != session {
+            return Err("task segment session mismatch".into());
+        }
+        let parent = compacted_from.as_ref().or(forked_from.as_ref());
+        state.missing_prefix = parent.is_some();
+        let mut checkpoint = false;
+        for record in log {
+            let LogEntry::Extension {
+                domain, payload, ..
+            } = record
+            else {
+                continue;
+            };
+            match domain.as_str() {
+                BASE => {
+                    let saved: Checkpoint = serde_json::from_value(payload.clone())
+                        .map_err(|_| "invalid task checkpoint")?;
+                    if checkpoint
+                        || saved.session != session
+                        || saved.segment != segment
+                        || Some(saved.source) != parent.map(|p| p.segment_id)
+                    {
+                        return Err("task checkpoint lineage mismatch".into());
+                    }
+                    checkpoint = true;
+                    state = saved.state;
+                    let mut last = 0;
+                    for task in &state.tasks {
+                        if task.taskid <= last
+                            || task.taskid > state.high_water
+                            || !task.status.is_retained()
+                        {
+                            return Err("invalid task checkpoint IDs".into());
+                        }
+                        last = task.taskid;
+                    }
+                }
+                FLOOR => {
+                    let (id, unknown): (u64, bool) = serde_json::from_value(payload.clone())
+                        .map_err(|_| "invalid task allocation checkpoint")?;
+                    floor = floor.max(id);
+                    uncertain |= unknown;
+                }
+                _ => {}
+            }
+        }
+        let subject = worker_subject(session);
+        let mut ids = HashSet::new();
+        let mut repeated = HashSet::new();
+        for entry in history {
+            let id = &entry.annotation.entry_id;
+            if !ids.insert(id) {
+                repeated.insert(id);
+            }
+        }
+        let items = history
+            .iter()
+            .map(|entry| {
+                let meta = &entry.annotation;
+                let valid = !repeated.contains(&meta.entry_id)
+                    && meta.derivation.is_none()
+                    && match (&entry.item, &meta.origin) {
+                        (
+                            Item::ToolCall { .. },
+                            WorkerHistoryProvenance::ModelOutput { worker },
+                        )
+                        | (
+                            Item::ToolResult { .. },
+                            WorkerHistoryProvenance::ToolOutput { worker },
+                        ) => worker == &subject,
+                        _ => false,
+                    };
+                (&entry.item, valid)
+            })
+            .collect::<Vec<_>>();
+        if seed.len() > items.len() {
+            return Err("inconsistent task segment seed".into());
+        }
+        if !checkpoint {
+            state.replay(&items[..seed.len()]);
+        }
+        // A suffix result must never complete a call from the inherited seed.
+        state.replay(&items[seed.len()..]);
+        state.high_water = state.high_water.max(floor);
+        state.unknown_id |= uncertain;
+        Ok(Self::from_store(TaskStore::with_state(state)))
+    }
+
+    pub(crate) fn checkpoint(
+        &self,
+        session: SessionId,
+        source: SegmentId,
+        segment: SegmentId,
+    ) -> LogEntry {
+        let state = self.state.task_store.state_copy();
+        LogEntry::Extension {
+            ts: segment_log::now_millis(),
+            domain: BASE.into(),
+            payload: serde_json::to_value(Checkpoint {
+                session,
+                segment,
+                source,
+                state,
+            })
+            .expect("serializable task checkpoint"),
+        }
+    }
+
+    pub(crate) fn preserve_allocation(&self, prior: &Self) -> Option<LogEntry> {
+        let old = prior.state.task_store.state_copy();
+        let mut state = self
+            .state
+            .task_store
+            .inner
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if old.high_water <= state.high_water && (!old.unknown_id || state.unknown_id) {
+            return None;
+        }
+        state.high_water = state.high_water.max(old.high_water);
+        state.unknown_id |= old.unknown_id;
+        Some(LogEntry::Extension {
+            ts: segment_log::now_millis(),
+            domain: FLOOR.into(),
+            payload: serde_json::json!([state.high_water, state.unknown_id]),
+        })
+    }
+
+    pub(crate) fn install_recovery(&self, recovered: Self) {
+        self.state
+            .task_store
+            .replace(recovered.state.task_store.clone());
+    }
+}
+
+impl TaskStore {
+    fn state_copy(&self) -> Inner {
+        self.inner.lock().unwrap_or_else(|e| e.into_inner()).clone()
+    }
+    fn with_state(state: Inner) -> Self {
+        Self {
+            inner: Arc::new(Mutex::new(state)),
+        }
+    }
+    pub fn from_history(history: &[Item]) -> Self {
+        let mut state = Inner::default();
+        state.replay(&history.iter().map(|item| (item, true)).collect::<Vec<_>>());
+        Self::with_state(state)
+    }
+}
+
+impl Inner {
+    // Match unique call/result identities within one segment. Results can be
+    // committed out of call order; never allocate IDs by counting calls.
+    fn replay(&mut self, items: &[(&Item, bool)]) {
+        let mut calls = HashMap::new();
+        let mut results = HashMap::new();
+        for (index, (item, _)) in items.iter().enumerate() {
+            let (map, id) = match item {
+                Item::ToolCall { call_id, .. } => (&mut calls, call_id),
+                Item::ToolResult { call_id, .. } => (&mut results, call_id),
+                _ => continue,
+            };
+            map.entry(id)
+                .and_modify(|value| *value = None)
+                .or_insert(Some(index));
+        }
+        let base = self.high_water;
+        let mut created = HashSet::new();
+        for (i, (item, valid)) in items.iter().enumerate() {
+            let Item::ToolCall {
+                call_id,
+                name,
+                arguments,
+                status,
+                ..
+            } = item
+            else {
+                continue;
+            };
+            let create = name == "TaskCreate";
+            if !create && name != "TaskUpdate" {
+                continue;
+            }
+            let Some(Some(j)) = results.get(call_id) else {
+                self.unverified = true;
+                self.unknown_id |= create && results.contains_key(call_id);
+                continue;
+            };
+            let (
+                Item::ToolResult {
+                    content,
+                    is_error,
+                    disposition,
+                    ..
+                },
+                trusted,
+            ) = items[*j]
+            else {
+                unreachable!()
+            };
+            if *is_error || !disposition.is_success() {
+                self.unverified |= matches!(
+                    disposition,
+                    ToolResultDisposition::Interrupted | ToolResultDisposition::OutcomeUnknown
+                );
+                continue;
+            }
+            if !valid
+                || !trusted
+                || call_id.is_empty()
+                || calls.get(call_id) != Some(&Some(i))
+                || *j <= i
+                // Early dispatch persists InProgress even after terminal success.
+                || matches!(status, Some(ItemStatus::Incomplete))
+            {
+                self.unverified = true;
+                self.unknown_id |= create;
+                continue;
+            }
+            let Some(result) = content
+                .as_deref()
+                .and_then(|text| serde_json::from_str::<TaskEntry>(text).ok())
+            else {
+                self.unverified = true;
+                self.unknown_id |= create;
+                continue;
+            };
+            if create {
+                let valid = serde_json::from_str::<TaskCreateParams>(arguments).is_ok_and(|p| {
+                    p.subject == result.subject && p.description == result.description
+                }) && result.status == TaskStatus::Pending
+                    && result.taskid > base
+                    && created.insert(result.taskid);
+                if !valid {
+                    self.unverified = true;
+                    self.unknown_id = true;
+                    continue;
+                }
+                self.high_water = self.high_water.max(result.taskid);
+                self.tasks.push(result);
+            } else if !self.apply_update(arguments, result) {
+                self.unverified = true;
+            }
+        }
+        self.tasks.sort_by_key(|task| task.taskid);
+    }
+
+    fn apply_update(&mut self, arguments: &str, result: TaskEntry) -> bool {
+        let Ok(p) = serde_json::from_str::<TaskUpdateParams>(arguments) else {
+            return false;
+        };
+        if p.taskid != result.taskid
+            || (p.subject.is_none() && p.description.is_none() && p.status.is_none())
+        {
+            return false;
+        }
+        let Some(i) = self.tasks.iter().position(|t| t.taskid == p.taskid) else {
+            return false;
+        };
+        let previous = &self.tasks[i];
+        if p.status.unwrap_or(previous.status) != result.status
+            || p.subject.as_ref().unwrap_or(&previous.subject) != &result.subject
+            || p.description.as_ref().unwrap_or(&previous.description) != &result.description
+        {
+            return false;
+        }
+        if result.status.is_retained() {
+            self.tasks[i] = result;
+        } else {
+            self.tasks.remove(i);
+        }
+        true
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    fn create(id: u64) -> [Item; 2] {
+        let call = format!("call-{id}");
+        [Item::tool_call(&call,"TaskCreate",r#"{"subject":"plan","description":"multiline\n```"}"#).with_status(ItemStatus::InProgress),Item::tool_result_with_content(call,"created",serde_json::json!({"taskid":id,"subject":"plan","description":"multiline\n```","status":"pending"}).to_string())]
+    }
+    fn header(session_id: SessionId, source: SegmentId) -> LogEntry {
+        LogEntry::AnnotatedSegmentStart {
+            ts: 1,
+            session_id,
+            system_prompt: None,
+            config: Default::default(),
+            history: vec![],
+            forked_from: None,
+            compacted_from: Some(session_store::SegmentOrigin {
+                segment_id: source,
+                at_turn_index: 0,
+            }),
+        }
+    }
+    #[test]
+    fn checkpoint_keeps_allocations_even_when_the_highest_task_was_deleted() {
+        let session = SessionId::now_v7();
+        let source = session_store::new_segment_id();
+        let segment = session_store::new_segment_id();
+        for (count, delete) in [(0, false), (20, false), (21, false), (21, true), (1, true)] {
+            let mut history = (1..=count).flat_map(create).collect::<Vec<_>>();
+            if delete {
+                history.push(Item::tool_call(
+                    "delete",
+                    "TaskUpdate",
+                    serde_json::json!({"taskid":count,"status":"deleted"}).to_string(),
+                ));
+                history.push(Item::tool_result_with_content("delete","deleted",serde_json::json!({"taskid":count,"status":"deleted","subject":"plan","description":"multiline\n```"}).to_string()));
+            }
+            let original = TaskFeature::from_history(&history);
+            let log = [
+                header(session, source),
+                original.checkpoint(session, source, segment),
+            ];
+            let recovered = TaskFeature::recover(session, segment, &log, &[])
+                .unwrap()
+                .task_store();
+            assert_eq!(recovered.list().len(), count as usize - usize::from(delete));
+            assert_eq!(recovered.list(), original.task_store().list());
+            assert_eq!(
+                recovered
+                    .create(String::new(), String::new())
+                    .unwrap()
+                    .taskid,
+                count + 1
+            );
+            assert!(TaskFeature::recover(session, source, &log, &[]).is_err());
+        }
+    }
+    #[test]
+    fn unconfirmed_calls_and_displays_never_mutate_or_renumber_confirmed_tasks() {
+        let [call, result] = create(1);
+        let mut items = vec![call.clone()];
+        items.push(Item::tool_result("other", "created"));
+        items.push(Item::tool_call("get", "TaskGet", r#"{"taskid":1}"#));
+        let mut observation = result.clone();
+        if let Item::ToolResult { call_id, .. } = &mut observation {
+            *call_id = "get".into()
+        }
+        items.push(observation);
+        items.extend(create(9));
+        items.push(Item::system_message(
+            "[Session TaskStore snapshot]\n\n```json\n{\"tasks\":[]}\n```",
+        ));
+        items.push(Item::tool_call(
+            "pending",
+            "TaskUpdate",
+            r#"{"taskid":9,"status":"deleted"}"#,
+        ));
+        let restored = TaskStore::from_history(&items);
+        assert!(restored.get(1).is_none());
+        assert_eq!(restored.get(9).unwrap().status, TaskStatus::Pending);
+        assert_eq!(
+            restored
+                .create(String::new(), String::new())
+                .unwrap()
+                .taskid,
+            10
+        );
+        for outcome in [
+            ToolResultDisposition::Error,
+            ToolResultDisposition::Cancelled,
+            ToolResultDisposition::Interrupted,
+            ToolResultDisposition::OutcomeUnknown,
+        ] {
+            let mut rejected = result.clone();
+            if let Item::ToolResult { disposition, .. } = &mut rejected {
+                *disposition = outcome;
+            }
+            assert!(
+                TaskStore::from_history(&[call.clone(), rejected])
+                    .list()
+                    .is_empty()
+            );
+        }
+        for invalid in [
+            vec![call.clone(), result.clone(), result.clone()],
+            vec![call.clone(), call.clone(), result.clone()],
+            vec![call, Item::tool_result("call-1", "created")],
+        ] {
+            let store = TaskStore::from_history(&invalid);
+            assert!(store.list().is_empty());
+            assert!(store.overview().contains("Incomplete"));
+        }
+    }
+    #[test]
+    fn missing_legacy_checkpoint_is_explicit_and_cannot_recycle_ids() {
+        let session = SessionId::now_v7();
+        let source = session_store::new_segment_id();
+        let segment = session_store::new_segment_id();
+        let feature =
+            TaskFeature::recover(session, segment, &[header(session, source)], &[]).unwrap();
+        assert!(
+            feature
+                .snapshot_text()
+                .contains("lacks a recovery checkpoint")
+        );
+        let next = session_store::new_segment_id();
+        let recovered = TaskFeature::recover(
+            session,
+            next,
+            &[
+                header(session, segment),
+                feature.checkpoint(session, segment, next),
+            ],
+            &[],
+        )
+        .unwrap();
+        assert_eq!(
+            recovered.task_store().create(String::new(), String::new()),
+            Err(TaskStoreError::UnknownHighWater)
+        );
+    }
+}

@@ -899,18 +899,14 @@ impl CompactionFeature {
             .count();
 
         // Build new history: [summary, ...auto-read, references, ...retained, task snapshot, TaskList synthetic call/result].
-        // The TaskStore snapshot trails the retained items so that, on resume,
-        // `replay_history` walks any pre-compact Task* calls preserved verbatim
-        // in the retained tail first and the trailing snapshot's `replace_with`
-        // is the final word — pre-compact `TaskCreate` calls cannot leak as
-        // duplicate entries.
+        // This bounded view is for the model only. Recovery uses the Host checkpoint.
         let summary_message = Item::system_message(format!(
             "{}{summary_text}",
             crate::session_history::COMPACTION_SUMMARY_HEADER
         ));
         let task_snapshot_message = Item::system_message(format!(
             "[Session TaskStore snapshot]\n\n{task_snapshot_text}\n\n\
-             This is the retained session task list preserved across compaction. \
+             This is a bounded view of retained session tasks. \
              The following TaskList tool result presents the same state through the tool lane."
         ));
 

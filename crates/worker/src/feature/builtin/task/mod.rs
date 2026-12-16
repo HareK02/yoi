@@ -17,7 +17,6 @@ mod tool_impl;
 pub(crate) use self::tool_impl::task_tools;
 #[cfg(test)]
 pub(crate) use store::TaskStatus;
-use store::snapshot_overview;
 pub(crate) use store::{TaskEntry, TaskStore};
 
 use crate::feature::{
@@ -78,21 +77,21 @@ impl TaskFeature {
     /// pointing at the same feature-owned store after rewind.
     pub fn restore_from_history(&self, history: &[Item]) {
         let restored = TaskStore::from_history(history);
-        self.state.task_store.replace_with(restored.list());
+        self.state.task_store.replace(restored);
     }
 
-    /// Feature-owned snapshot text used by compaction to preserve Task state.
+    /// Feature-owned bounded display for compaction.
     pub fn snapshot_text(&self) -> String {
         self.state.task_store.snapshot_text()
     }
 
     /// Feature-owned compact summary used for the synthetic TaskList result.
     pub fn snapshot_overview(&self) -> String {
-        snapshot_overview(&self.state.task_store.list())
+        self.state.task_store.overview()
     }
 
     #[cfg(test)]
-    fn task_store(&self) -> TaskStore {
+    pub(crate) fn task_store(&self) -> TaskStore {
         self.state.task_store.clone()
     }
 }
@@ -258,10 +257,16 @@ fn render_task_reminder_body(tasks: &[TaskEntry]) -> String {
     let mut body = String::from(
         "Current session steps are listed below. Call TaskUpdate at each natural boundary: keep the current step inprogress, mark it completed when finished, and delete older completed steps once their result is no longer useful context.\n",
     );
-    for task in tasks {
+    for task in tasks.iter().take(store::DEFAULT_TASK_LIST_LIMIT) {
         body.push_str(&format!(
             "- taskid {} ({}) {}\n",
             task.taskid, task.status, task.subject
+        ));
+    }
+    if tasks.len() > store::DEFAULT_TASK_LIST_LIMIT {
+        body.push_str(&format!(
+            "{} additional tasks omitted.\n",
+            tasks.len() - store::DEFAULT_TASK_LIST_LIMIT
         ));
     }
     body.trim_end_matches('\n').to_string()
@@ -303,7 +308,8 @@ mod tests {
         let feature = TaskFeature::new();
         feature
             .task_store()
-            .create("keep going".into(), "long task description".into());
+            .create("keep going".into(), "long task description".into())
+            .unwrap();
         let hook = TaskReminderPreRequestHook {
             state: Arc::clone(&feature.state),
         };
@@ -329,7 +335,10 @@ mod tests {
     #[tokio::test]
     async fn task_reminder_hook_retains_source() {
         let feature = TaskFeature::new();
-        feature.task_store().create("typed".into(), String::new());
+        feature
+            .task_store()
+            .create("typed".into(), String::new())
+            .unwrap();
         let hook = TaskReminderPreRequestHook {
             state: Arc::clone(&feature.state),
         };
@@ -350,7 +359,10 @@ mod tests {
     #[test]
     fn render_task_reminder_body_includes_task_identity() {
         let feature = TaskFeature::new();
-        let task = feature.task_store().create("body".into(), String::new());
+        let task = feature
+            .task_store()
+            .create("body".into(), String::new())
+            .unwrap();
         let body = render_task_reminder_body(&[task]);
 
         assert!(body.contains("taskid 1"));
@@ -377,7 +389,8 @@ mod tests {
         let feature = TaskFeature::new();
         feature
             .task_store()
-            .create("track me".into(), String::new());
+            .create("track me".into(), String::new())
+            .unwrap();
         let pre_request = TaskReminderPreRequestHook {
             state: Arc::clone(&feature.state),
         };
@@ -411,7 +424,8 @@ mod tests {
         let feature = TaskFeature::new();
         feature
             .task_store()
-            .create("cooldown".into(), String::new());
+            .create("cooldown".into(), String::new())
+            .unwrap();
         let hook = TaskReminderPreRequestHook {
             state: Arc::clone(&feature.state),
         };
@@ -435,6 +449,7 @@ mod tests {
         let done = feature
             .task_store()
             .create("done".into(), String::new())
+            .unwrap()
             .taskid;
         feature
             .task_store()
@@ -471,7 +486,8 @@ mod tests {
 
         feature
             .task_store()
-            .create("new active".into(), String::new());
+            .create("new active".into(), String::new())
+            .unwrap();
         for _ in 0..TASK_REMINDER_REQUEST_THRESHOLD - 1 {
             let _ = hook.call(&pre_request_context(Arc::clone(&pending))).await;
             assert!(pending.lock().expect("pending queue poisoned").is_empty());
@@ -501,7 +517,8 @@ mod tests {
         let _ = pre_tool.call(&tool_summary("TaskCreate")).await;
         feature
             .task_store()
-            .create("created after idle".into(), String::new());
+            .create("created after idle".into(), String::new())
+            .unwrap();
         assert_eq!(
             feature
                 .state
@@ -527,7 +544,10 @@ mod tests {
     #[tokio::test]
     async fn missing_system_item_handle_does_not_mark_reminder_sent() {
         let feature = TaskFeature::new();
-        feature.task_store().create("handle".into(), String::new());
+        feature
+            .task_store()
+            .create("handle".into(), String::new())
+            .unwrap();
         let hook = TaskReminderPreRequestHook {
             state: Arc::clone(&feature.state),
         };
@@ -559,12 +579,19 @@ mod tests {
     fn restore_from_history_keeps_existing_store_handle_for_installed_tools() {
         let feature = TaskFeature::new();
         let handle = feature.task_store();
-        handle.create("old".into(), String::new());
-        let history = vec![Item::tool_call(
-            "c1",
-            "TaskCreate",
-            r#"{"subject":"restored","description":"from history"}"#,
-        )];
+        handle.create("old".into(), String::new()).unwrap();
+        let history = vec![
+            Item::tool_call(
+                "c1",
+                "TaskCreate",
+                r#"{"subject":"restored","description":"from history"}"#,
+            ),
+            Item::tool_result_with_content(
+                "c1",
+                "created",
+                r#"{"taskid":1,"status":"pending","subject":"restored","description":"from history"}"#,
+            ),
+        ];
 
         feature.restore_from_history(&history);
 

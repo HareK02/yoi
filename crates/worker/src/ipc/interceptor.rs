@@ -2318,11 +2318,18 @@ mod tests {
 
     #[tokio::test]
     async fn task_reminder_hook_append_is_counted_in_usage_request_len() {
-        let feature = TaskFeature::from_history(&[Item::tool_call(
-            "task-create-call",
-            "TaskCreate",
-            r#"{"subject":"track active work","description":"exercise reminder path"}"#,
-        )]);
+        let feature = TaskFeature::from_history(&[
+            Item::tool_call(
+                "task-create-call",
+                "TaskCreate",
+                r#"{"subject":"track active work","description":"exercise reminder path"}"#,
+            ),
+            Item::tool_result_with_content(
+                "task-create-call",
+                "created",
+                r#"{"taskid":1,"status":"pending","subject":"track active work","description":"exercise reminder path"}"#,
+            ),
+        ]);
         let mut hook_builder = HookRegistryBuilder::new();
         let mut pending_tools = Vec::new();
         FeatureRegistryBuilder::new()
