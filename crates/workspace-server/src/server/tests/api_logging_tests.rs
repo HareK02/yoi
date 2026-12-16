@@ -124,9 +124,32 @@ async fn request_with_logs(app: Router, request: Request<Body>) -> (StatusCode, 
 
 #[tokio::test]
 async fn cleanup_retention_failures_preserve_cause_on_execution_and_recovery() {
-    // Real cleanup route, removal store, embedded Runtime and retention I/O.
-    // Only Worker execution is substituted. Receipt identity is read before any
-    // write: a file in place of its directory fails that read in both phases.
+    assert_cleanup_retention_failure(
+        "runtime store read Worker retention receipt",
+        |operations| {
+            fs::write(operations, b"not a directory").unwrap();
+        },
+    )
+    .await;
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn cleanup_retention_pending_write_failure_preserves_cause_and_allows_retry() {
+    assert_cleanup_retention_failure(
+        "runtime store commit pending Worker retention receipt",
+        |operations| {
+            // Lookup of the child returns NotFound, but atomic_write_json cannot
+            // create its parent over a dangling link, even as root.
+            std::os::unix::fs::symlink("missing-directory", operations).unwrap();
+        },
+    )
+    .await;
+}
+
+// Real cleanup route, removal store, embedded Runtime and retention I/O.
+// Only Worker execution is substituted.
+async fn assert_cleanup_retention_failure(expected_cause: &str, inject: impl FnOnce(&Path)) {
     let dir = tempfile::tempdir().unwrap();
     let api = test_api(dir.path()).await;
     let spawned = spawn_workspace_worker_as_owner(
@@ -175,17 +198,13 @@ async fn cleanup_retention_failures_preserve_cause_on_execution_and_recovery() {
     let session_manifest = fs::read(worker_root.join("session/session.json")).unwrap();
     sync_worker_observation(&api, &api.runtime.worker(&worker).unwrap()).unwrap();
     fs::create_dir_all(runtime_root.join("retention")).unwrap();
-    fs::write(
-        runtime_root.join("retention/operations"),
-        b"not a directory",
-    )
-    .unwrap();
+    let operations = runtime_root.join("retention/operations");
+    inject(&operations);
     let app = authenticated_protocol_fixture_router(api.clone());
     let path = format!(
         "/api/w/{TEST_WORKSPACE_ID}/runtimes/{EMBEDDED_WORKER_RUNTIME_ID}/cleanup-executions"
     );
-    let mut operation_id = None;
-    for phase in ["execution", "recovery"] {
+    let cleanup = || {
         let plan = build_runtime_cleanup_plan(&api, EMBEDDED_WORKER_RUNTIME_ID).unwrap();
         let candidate = plan
             .workers
@@ -198,7 +217,7 @@ async fn cleanup_retention_failures_preserve_cause_on_execution_and_recovery() {
             workdir_target_ids: Vec::new(),
             confirm_dirty_discard_target_ids: Vec::new(),
         };
-        let (status, body, events) = request_with_logs(
+        request_with_logs(
             app.clone(),
             Request::builder()
                 .method(Method::POST)
@@ -207,7 +226,10 @@ async fn cleanup_retention_failures_preserve_cause_on_execution_and_recovery() {
                 .body(Body::from(serde_json::to_vec(&request).unwrap()))
                 .unwrap(),
         )
-        .await;
+    };
+    let mut operation_id = None;
+    for phase in ["execution", "recovery"] {
+        let (status, body, events) = cleanup().await;
         assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
         assert_eq!(events.len(), 1, "{events:?}");
         let prepared = api
@@ -229,10 +251,7 @@ async fn cleanup_retention_failures_preserve_cause_on_execution_and_recovery() {
                 text.contains(&format!("retention {phase} failed")),
                 "{text}"
             );
-            assert!(
-                text.contains("runtime store read Worker retention receipt"),
-                "{text}"
-            );
+            assert!(text.contains(expected_cause), "{text}");
             assert!(text.contains("os error"), "{text}");
             assert!(text.contains(&worker.worker_id), "{text}");
             assert!(text.contains(&prepared.plan.operation_id), "{text}");
@@ -251,12 +270,18 @@ async fn cleanup_retention_failures_preserve_cause_on_execution_and_recovery() {
         );
     }
     // Repair only the injected fault: the same saved removal can still complete.
-    fs::remove_file(runtime_root.join("retention/operations")).unwrap();
-    let result = WorkerRemovalService::new(&api)
-        .execute_target_removal(&api.runtime, &worker, "retry diagnostic fixture", None)
-        .await
-        .unwrap();
-    assert_eq!(result.status, StatusCode::OK.as_u16(), "{}", result.body);
+    fs::remove_file(&operations).unwrap();
+    let operation_id = operation_id.unwrap();
+    let receipt = operations.join(format!("{operation_id}.json"));
+    assert!(!receipt.try_exists().unwrap());
+    let (status, body, events) = cleanup().await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["results"][0]["status"], "deleted", "{body}");
+    assert!(events.is_empty(), "{events:?}");
+    let saved: Value = serde_json::from_slice(&fs::read(receipt).unwrap()).unwrap();
+    assert_eq!(saved["result"]["operation_id"], operation_id);
+    assert_eq!(saved["result"]["source_removed"], true);
+    assert!(!worker_root.try_exists().unwrap());
     assert!(
         api.store
             .get_worker_registry(TEST_WORKSPACE_ID, &worker)
