@@ -1062,6 +1062,22 @@ async fn terminal_backend_job_cleanup_removes_only_bound_worker_and_retains_resu
     );
     let delivery_id =
         crate::backend_job::delivery_id(&request.job_id, &dispatched.attempt.attempt_id);
+    // The cleanup row and removal event precede finalization and delivery.
+    // Even a replay can return while the job is still Finalizing. Join the
+    // attempt owner first; its return alone is not evidence of delivery.
+    tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        while api
+            .backend_job_recovery
+            .cleanup_owner_ids()
+            .contains(&dispatched.attempt.attempt_id)
+        {
+            api.backend_job_recovery
+                .pause(std::time::Duration::from_millis(10))
+                .await;
+        }
+    })
+    .await
+    .expect("cleanup owner must finish the notification attempt");
     let evidence = job_notification_evidence(&api, &delivery_id);
     assert_eq!(evidence.0, "deliver");
     assert!(!evidence.2);
