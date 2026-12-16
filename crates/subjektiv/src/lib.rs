@@ -997,6 +997,34 @@ impl SubjektivStore {
         })
     }
 
+    // A malformed row outside the standalone binding must look just like a miss.
+    // Filter before decoding; the caller still checks the decoded owner and Worker.
+    pub fn local_session_attribution(
+        &self,
+        subject_id: &str,
+        session_id: &str,
+    ) -> Result<Option<SubjectSessionAttribution>> {
+        validate_label("subject id", subject_id)?;
+        validate_label("session id", session_id)?;
+        self.database.try_with_connection(|connection| {
+            // Keep the deletion fence in the same statement: short-circuiting on
+            // a tombstone would reveal it when the attribution table is unavailable.
+            let raw = connection
+                .query_row(
+                    "SELECT record_json FROM subject_session_attributions
+                 WHERE session_id = ?1 AND subject_id = ?2 AND runtime_id = ?3
+                   AND NOT EXISTS (SELECT 1 FROM subject_deleted_sessions WHERE session_id = ?1)",
+                    params![session_id, subject_id, self.scope_id()],
+                    |row| row.get::<_, String>(0),
+                )
+                .optional()?;
+            let Some(raw) = raw else { return Ok(None) };
+            let record = parse_session_attribution(&raw)?;
+            deletion::require_not_deleting(connection, &record.subject_id)?;
+            Ok(Some(record))
+        })
+    }
+
     pub fn subject_session_attributions(
         &self,
         subject_id: &str,
@@ -1029,6 +1057,38 @@ impl SubjektivStore {
         after: Option<(&str, &str)>,
         limit: usize,
     ) -> Result<SubjectSessionAttributionPage> {
+        self.attribution_page(subject_id, session_id, snapshot_at, after, limit, None)
+    }
+
+    // In standalone storage the local scope is also the attribution runtime.
+    // Exclude foreign rows even from the lookahead before decoding any JSON.
+    pub fn local_session_attribution_page(
+        &self,
+        subject_id: &str,
+        session_id: Option<&str>,
+        snapshot_at: &str,
+        after: Option<(&str, &str)>,
+        limit: usize,
+    ) -> Result<SubjectSessionAttributionPage> {
+        self.attribution_page(
+            subject_id,
+            session_id,
+            snapshot_at,
+            after,
+            limit,
+            Some(self.scope_id()),
+        )
+    }
+
+    fn attribution_page(
+        &self,
+        subject_id: &str,
+        session_id: Option<&str>,
+        snapshot_at: &str,
+        after: Option<(&str, &str)>,
+        limit: usize,
+        runtime: Option<&str>,
+    ) -> Result<SubjectSessionAttributionPage> {
         validate_label("subject id", subject_id)?;
         validate_label("attribution snapshot", snapshot_at)?;
         if let Some(session_id) = session_id {
@@ -1051,11 +1111,18 @@ impl SubjektivStore {
                     let mut statement = connection.prepare(
                         "SELECT record_json FROM subject_session_attributions
                          WHERE subject_id = ?1 AND session_id = ?2 AND attributed_at <= ?3
+                           AND (?4 IS NULL OR runtime_id = ?4)
                          ORDER BY attributed_at DESC, session_id ASC
-                         LIMIT ?4",
+                         LIMIT ?5",
                     )?;
                     let rows = statement.query_map(
-                        params![subject_id, session_id, snapshot_at, query_limit as i64],
+                        params![
+                            subject_id,
+                            session_id,
+                            snapshot_at,
+                            runtime,
+                            query_limit as i64
+                        ],
                         |row| row.get::<_, String>(0),
                     )?;
                     rows.collect::<std::result::Result<Vec<_>, _>>()?
@@ -1065,8 +1132,9 @@ impl SubjektivStore {
                         "SELECT record_json FROM subject_session_attributions
                          WHERE subject_id = ?1 AND attributed_at <= ?2
                            AND (attributed_at < ?3 OR (attributed_at = ?3 AND session_id > ?4))
+                           AND (?5 IS NULL OR runtime_id = ?5)
                          ORDER BY attributed_at DESC, session_id ASC
-                         LIMIT ?5",
+                         LIMIT ?6",
                     )?;
                     let rows = statement.query_map(
                         params![
@@ -1074,6 +1142,7 @@ impl SubjektivStore {
                             snapshot_at,
                             after_at,
                             after_session_id,
+                            runtime,
                             query_limit as i64
                         ],
                         |row| row.get::<_, String>(0),
@@ -1084,11 +1153,12 @@ impl SubjektivStore {
                     let mut statement = connection.prepare(
                         "SELECT record_json FROM subject_session_attributions
                          WHERE subject_id = ?1 AND attributed_at <= ?2
+                           AND (?3 IS NULL OR runtime_id = ?3)
                          ORDER BY attributed_at DESC, session_id ASC
-                         LIMIT ?3",
+                         LIMIT ?4",
                     )?;
                     let rows = statement.query_map(
-                        params![subject_id, snapshot_at, query_limit as i64],
+                        params![subject_id, snapshot_at, runtime, query_limit as i64],
                         |row| row.get::<_, String>(0),
                     )?;
                     rows.collect::<std::result::Result<Vec<_>, _>>()?
