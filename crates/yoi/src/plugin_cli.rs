@@ -12,6 +12,7 @@ use manifest::plugin::{
     read_plugin_directory, read_plugin_package_file, write_plugin_package_file,
 };
 use serde::Serialize;
+use sha2::{Digest, Sha256};
 
 type Result<T> = std::result::Result<T, Box<dyn Error>>;
 
@@ -464,7 +465,14 @@ pub(crate) fn run(command: PluginCliCommand) -> Result<()> {
             template,
             destination,
             args,
-        } => render_new(&template, &destination, &args)?,
+        } => {
+            let report = build_new_report(&template, &destination, write_resource)?;
+            print!("{}", render_new_report(&report, &args)?);
+            if report.failure.is_some() {
+                return Err("plugin new failed; see resource report above".into());
+            }
+            return Ok(());
+        }
         PluginCliCommand::Check { .. } => unreachable!("handled above"),
         PluginCliCommand::Pack {
             input,
@@ -479,34 +487,77 @@ pub(crate) fn run(command: PluginCliCommand) -> Result<()> {
     Ok(())
 }
 
-fn render_new(template: &str, destination: &Path, args: &PluginCliArgs) -> Result<String> {
+fn build_new_report(
+    template: &str,
+    destination: &Path,
+    write: impl FnMut(&Path, &[u8]) -> io::Result<()>,
+) -> Result<NewReport> {
     let (template_name, resources) = embedded_template_resources(template)?;
-    materialize_template(destination, resources)?;
+    // Pin the comparison to this invocation's embedded bytes. Do not reopen
+    // arbitrary destination entries (including links) to diagnose a write.
+    let mut plan = Vec::new();
+    for resource in resources {
+        let path = resource.path;
+        if path.split('/').any(|part| {
+            part.is_empty()
+                || matches!(part, "." | "..")
+                || !part
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b"-_.".contains(&b))
+        }) {
+            return Err("unsafe embedded plugin template path".into());
+        }
+        plan.push(ResourceReport {
+            path,
+            contents: resource.contents,
+            expected_bytes: resource.contents.len(),
+            expected_sha256: Sha256::digest(resource.contents)
+                .iter()
+                .map(|b| format!("{b:02x}"))
+                .collect(),
+            status: WriteStatus::NotStarted,
+        });
+    }
+    let failure = materialize_template(destination, &mut plan, write).err();
+    let files = plan
+        .iter()
+        .filter(|entry| entry.status == WriteStatus::Created)
+        .map(|entry| entry.path)
+        .collect();
+    Ok(NewReport {
+        command: "new",
+        template: template_name,
+        files,
+        resources: plan,
+        safety: AuthoringSafetyReport::default(),
+        reconciliation: "At the original destination, compare each listed regular file read-only by byte length and SHA-256, only within current permissions. Do not follow links, regenerate, overwrite or delete. Leave inaccessible or unsafe entries unknown. Current matches do not prove who wrote them; write_unknown may include partial writes.",
+        next_steps: if failure.is_none() {
+            new_next_steps(template_name)
+        } else {
+            Vec::new()
+        },
+        failure,
+    })
+}
+
+fn new_next_steps(template_name: &str) -> Vec<String> {
     let core_name = match template_name {
         "rust-component-https-tool" => "yoi_rust_component_https_template",
         _ => "yoi_rust_component_tool_template",
     };
-    let next_steps = vec![
+    vec![
         "Review plugin.toml and generated Rust source. In Cargo.toml, replace the repository-relative yoi-plugin-pdk dependency path with an absolute local crates/plugin-pdk path or a pinned Yoi Git commit.".to_string(),
         "In the generated directory, install the wasm32-unknown-unknown Rust target and wasm-tools, then run `cargo build --release --target wasm32-unknown-unknown --target-dir ../guest-target`. Keep build output outside the package input directory so check/pack do not include build files.".to_string(),
         format!("Run `wasm-tools component new ../guest-target/wasm32-unknown-unknown/release/{core_name}.wasm -o plugin.component.wasm` to create the actual Component; cargo check alone does not build it."),
         "Run `yoi plugin check <path>` and then `yoi plugin pack <path>`; static validation does not establish Host implementation or execution support.".to_string(),
-    ];
-    let report = NewReport {
-        command: "new",
-        template: template_name,
-        destination: destination.display().to_string(),
-        files: resources
-            .iter()
-            .map(|resource| resource.path.to_string())
-            .collect(),
-        safety: AuthoringSafetyReport::default(),
-        next_steps,
-    };
+    ]
+}
+
+fn render_new_report(report: &NewReport, args: &PluginCliArgs) -> Result<String> {
     if args.json {
-        return Ok(format!("{}\n", serde_json::to_string_pretty(&report)?));
+        return Ok(format!("{}\n", serde_json::to_string_pretty(report)?));
     }
-    render_new_human(&report)
+    render_new_human(report)
 }
 
 fn embedded_template_resources(
@@ -518,68 +569,74 @@ fn embedded_template_resources(
             "rust-component-https-tool",
             RUST_COMPONENT_HTTPS_TOOL_TEMPLATE,
         )),
-        _ => Err(format!(
-            "unsupported plugin template `{template}` (supported: rust-component-tool, rust-component-https-tool); Service and other surfaces are not supported"
-        )
-        .into()),
+        _ => Err(
+            "unsupported plugin template (supported: rust-component-tool, rust-component-https-tool); Service and other surfaces are not supported".into()),
     }
+}
+
+fn prepare_destination(destination: &Path) -> std::result::Result<(), NewFailure> {
+    let reject = |reason| NewFailure {
+        stage: "destination_check",
+        path: None,
+        reason,
+    };
+    let check_error = |error: io::Error| reject(error.kind().to_string());
+    match fs::symlink_metadata(destination) {
+        Ok(metadata) => {
+            if metadata.is_symlink() {
+                return Err(reject("destination is a symlink".into()));
+            }
+            if !metadata.is_dir() {
+                return Err(reject("destination is not a directory".into()));
+            }
+            if fs::read_dir(destination)
+                .map_err(check_error)?
+                .next()
+                .transpose()
+                .map_err(check_error)?
+                .is_some()
+            {
+                return Err(reject("destination is not empty".into()));
+            }
+            Ok(())
+        }
+        Err(error) if error.kind() == io::ErrorKind::NotFound => fs::create_dir_all(destination)
+            .map_err(|error| NewFailure {
+                stage: "create_destination",
+                path: None,
+                reason: error.kind().to_string(),
+            }),
+        Err(error) => Err(check_error(error)),
+    }
+}
+
+fn write_resource(path: &Path, contents: &[u8]) -> io::Result<()> {
+    use std::io::Write;
+    fs::File::create_new(path)?.write_all(contents)
 }
 
 fn materialize_template(
     destination: &Path,
-    resources: &'static [PluginTemplateResource],
-) -> Result<()> {
-    match fs::symlink_metadata(destination) {
-        Ok(metadata) => {
-            if metadata.file_type().is_symlink() {
-                return Err(format!(
-                    "plugin template destination `{}` is a symlink; refusing to follow it",
-                    destination.display()
-                )
-                .into());
-            }
-            if !metadata.is_dir() {
-                return Err(format!(
-                    "plugin template destination `{}` already exists and is not a directory",
-                    destination.display()
-                )
-                .into());
-            }
-            if fs::read_dir(destination)?.next().is_some() {
-                return Err(format!(
-                    "plugin template destination `{}` is not empty",
-                    destination.display()
-                )
-                .into());
-            }
-        }
-        Err(error) if error.kind() == io::ErrorKind::NotFound => {
-            fs::create_dir_all(destination)?;
-        }
-        Err(error) => return Err(error.into()),
-    }
-
-    for resource in resources {
-        let relative = safe_template_relative_path(resource.path)?;
-        let path = destination.join(relative);
+    plan: &mut [ResourceReport],
+    mut write: impl FnMut(&Path, &[u8]) -> io::Result<()>,
+) -> std::result::Result<(), NewFailure> {
+    prepare_destination(destination)?;
+    for entry in plan {
+        let path = destination.join(entry.path);
+        let failure = |stage, error: io::Error| NewFailure {
+            stage,
+            path: Some(entry.path),
+            reason: error.kind().to_string(),
+        };
         if let Some(parent) = path.parent() {
-            fs::create_dir_all(parent)?;
+            fs::create_dir_all(parent).map_err(|e| failure("create_parent", e))?;
         }
-        fs::write(path, resource.contents)?;
+        // An I/O error after opening the file may leave any prefix behind.
+        entry.status = WriteStatus::WriteUnknown;
+        write(&path, entry.contents.as_bytes()).map_err(|e| failure("write", e))?;
+        entry.status = WriteStatus::Created;
     }
     Ok(())
-}
-
-fn safe_template_relative_path(path: &str) -> Result<&Path> {
-    let relative = Path::new(path);
-    if relative.is_absolute()
-        || relative
-            .components()
-            .any(|component| !matches!(component, std::path::Component::Normal(_)))
-    {
-        return Err(format!("embedded plugin template path `{path}` is unsafe").into());
-    }
-    Ok(relative)
 }
 
 #[cfg(test)]
@@ -678,14 +735,31 @@ fn plugin_diagnostic_error(context: &str, diagnostic: PluginDiagnostic) -> Strin
 
 fn render_new_human(report: &NewReport) -> Result<String> {
     let mut out = String::new();
-    writeln!(
-        out,
-        "created plugin template `{}` at {}",
-        report.template, report.destination
-    )?;
-    writeln!(out, "files:")?;
-    for file in &report.files {
-        writeln!(out, "  - {file}")?;
+    if let Some(failure) = &report.failure {
+        writeln!(
+            out,
+            "plugin template {} failed at {} {}: {}",
+            report.template,
+            failure.stage,
+            failure.path.unwrap_or("(destination)"),
+            failure.reason
+        )?;
+    } else {
+        writeln!(out, "created plugin template {}", report.template)?;
+    }
+    for entry in &report.resources {
+        writeln!(
+            out,
+            "  - {} {} expected_bytes={} expected_sha256={}",
+            entry.path,
+            <&str>::from(entry.status),
+            entry.expected_bytes,
+            entry.expected_sha256
+        )?;
+    }
+    writeln!(out, "{}", report.reconciliation)?;
+    if report.failure.is_some() {
+        return Ok(out);
     }
     writeln!(
         out,
@@ -812,10 +886,47 @@ impl Default for AuthoringSafetyReport {
 struct NewReport {
     command: &'static str,
     template: &'static str,
-    destination: String,
-    files: Vec<String>,
+    files: Vec<&'static str>,
+    resources: Vec<ResourceReport>,
+    failure: Option<NewFailure>,
+    reconciliation: &'static str,
     safety: AuthoringSafetyReport,
     next_steps: Vec<String>,
+}
+
+#[derive(Serialize)]
+struct NewFailure {
+    stage: &'static str,
+    path: Option<&'static str>,
+    reason: String,
+}
+
+#[derive(Serialize)]
+struct ResourceReport {
+    #[serde(skip)]
+    contents: &'static str,
+    path: &'static str,
+    expected_bytes: usize,
+    expected_sha256: String,
+    status: WriteStatus,
+}
+
+#[derive(Clone, Copy, PartialEq, Serialize)]
+#[serde(into = "&'static str")]
+enum WriteStatus {
+    NotStarted,
+    WriteUnknown,
+    Created,
+}
+
+impl From<WriteStatus> for &'static str {
+    fn from(status: WriteStatus) -> Self {
+        match status {
+            WriteStatus::NotStarted => "not_started",
+            WriteStatus::WriteUnknown => "write_unknown",
+            WriteStatus::Created => "created",
+        }
+    }
 }
 
 #[derive(Serialize)]
@@ -1510,6 +1621,122 @@ mod tests {
         );
     }
 
+    fn render_new(template: &str, destination: &Path, args: &PluginCliArgs) -> Result<String> {
+        let report = build_new_report(template, destination, write_resource)?;
+        assert!(report.failure.is_none());
+        render_new_report(&report, args)
+    }
+
+    #[test]
+    fn nonempty_destination_reports_the_entire_plan_without_reading_or_replacing_files() {
+        for template in ["rust-component-tool", "rust-component-https-tool"] {
+            let dir = tempdir().unwrap();
+            let existing = dir.path().join("Cargo.toml");
+            fs::write(&existing, "private contents").unwrap();
+            let report = build_new_report(template, dir.path(), write_resource).unwrap();
+            let output = render_new_report(&report, &PluginCliArgs { json: true }).unwrap();
+            assert!(!output.contains("private contents"));
+            assert!(!output.contains(dir.path().to_str().unwrap()));
+            let json: serde_json::Value = serde_json::from_str(&output).unwrap();
+            assert_eq!(json["failure"]["stage"], "destination_check");
+            assert_eq!(json["files"], serde_json::json!([]));
+            let (_, resources) = embedded_template_resources(template).unwrap();
+            let entries = json["resources"].as_array().unwrap();
+            assert_eq!(entries.len(), resources.len());
+            for (entry, resource) in entries.iter().zip(resources) {
+                assert_eq!(entry["path"], resource.path);
+                assert_eq!(entry["status"], "not_started");
+            }
+            assert_eq!(fs::read_to_string(existing).unwrap(), "private contents");
+            assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 1);
+        }
+    }
+
+    #[test]
+    fn parent_failure_leaves_the_blocked_write_not_started() {
+        for template in ["rust-component-tool", "rust-component-https-tool"] {
+            let dir = tempdir().unwrap();
+            let (_, resources) = embedded_template_resources(template).unwrap();
+            let blocker = dir
+                .path()
+                .join(resources[1].path)
+                .parent()
+                .unwrap()
+                .to_owned();
+            let report = build_new_report(template, dir.path(), |path, bytes| {
+                write_resource(path, bytes)?;
+                fs::create_dir_all(blocker.parent().unwrap())?;
+                fs::write(&blocker, "private contents")
+            })
+            .unwrap();
+            let json = serde_json::to_value(report).unwrap();
+            assert_eq!(json["failure"]["stage"], "create_parent");
+            assert_eq!(json["failure"]["path"], resources[1].path);
+            assert_eq!(json["resources"][0]["status"], "created");
+            assert!(
+                json["resources"].as_array().unwrap()[1..]
+                    .iter()
+                    .all(|r| r["status"] == "not_started")
+            );
+            assert_eq!(fs::read_to_string(blocker).unwrap(), "private contents");
+        }
+    }
+
+    #[test]
+    fn write_error_preserves_prefix_and_reports_uncertainty_even_without_visible_bytes() {
+        for template in ["rust-component-tool", "rust-component-https-tool"] {
+            let (_, resources) = embedded_template_resources(template).unwrap();
+            for partial in [false, true] {
+                let dir = tempdir().unwrap();
+                let failed = dir.path().join(resources[1].path);
+                let report = build_new_report(template, dir.path(), |path, bytes| {
+                    if path == failed {
+                        if partial {
+                            write_resource(path, &bytes[..5])?;
+                        }
+                        return Err(io::Error::other("private detail"));
+                    }
+                    write_resource(path, bytes)
+                })
+                .unwrap();
+                let human = render_new_report(&report, &PluginCliArgs::default()).unwrap();
+                let output = render_new_report(&report, &PluginCliArgs { json: true }).unwrap();
+                for text in [&human, &output] {
+                    assert!(!text.contains(dir.path().to_str().unwrap()));
+                    assert!(!text.contains("private detail"));
+                    assert!(text.contains("read-only"));
+                    assert!(!text.contains("cargo build"));
+                }
+                let json: serde_json::Value = serde_json::from_str(&output).unwrap();
+                assert_eq!(json["template"], template);
+                assert_eq!(json["failure"]["stage"], "write");
+                assert_eq!(json["failure"]["path"], resources[1].path);
+                assert_eq!(json["files"], serde_json::json!([resources[0].path]));
+                for (index, resource) in resources.iter().enumerate() {
+                    let status = match index {
+                        0 => "created",
+                        1 => "write_unknown",
+                        _ => "not_started",
+                    };
+                    let entry = &json["resources"][index];
+                    assert_eq!(entry["status"], status);
+                    assert_eq!(entry["path"], resource.path);
+                    assert!(human.contains(&format!("{} {status}", resource.path)));
+                    assert!(human.contains(entry["expected_sha256"].as_str().unwrap()));
+                    assert_eq!(entry["expected_bytes"], resource.contents.len());
+                    let file = dir.path().join(resource.path);
+                    match index {
+                        0 => assert_eq!(fs::read(file).unwrap(), resource.contents.as_bytes()),
+                        1 if partial => {
+                            assert_eq!(fs::read(file).unwrap(), &resource.contents.as_bytes()[..5])
+                        }
+                        _ => assert!(!file.try_exists().unwrap()),
+                    }
+                }
+            }
+        }
+    }
+
     fn built_tool_package(destination: &Path) {
         render_new(
             "rust-component-tool",
@@ -1533,6 +1760,14 @@ mod tests {
                 render_new(template, &destination, &PluginCliArgs { json: true }).unwrap();
             let report: serde_json::Value = serde_json::from_str(&rendered).unwrap();
             assert_eq!(report["template"], template);
+            assert!(report["failure"].is_null());
+            assert!(
+                report["resources"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .all(|entry| entry["status"] == "created")
+            );
             assert!(destination.join("plugin.toml").is_file());
             assert!(destination.join("src/lib.rs").is_file());
             assert!(!destination.join("plugin.component.wasm").exists());
