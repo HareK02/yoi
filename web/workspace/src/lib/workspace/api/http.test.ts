@@ -1,6 +1,10 @@
 import {
+  HttpResponseError,
+  loadJson,
   loadWorkspaceSkillCatalog,
   loadWorkspaceSkillDetail,
+  workspaceApiJson,
+  workspaceApiJsonWithBody,
   workspaceApiPath,
   workspaceRoute,
   workspaceSkillActivationPath,
@@ -194,4 +198,257 @@ Deno.test("Skill loaders retain only matched codes and the observed tree", async
     assertEquals(result.skillFailure, known ? { code, treeDigest } : undefined);
     assert(!JSON.stringify(result).includes("private"), "raw HTTP failure");
   }
+});
+
+const policy = { diagnosticLabel: "Test", maxResponseBytes: 1024 };
+const jsonHeaders = { "content-type": "application/json" };
+const diagnostic = (code: string) => ({
+  error: "Conflict",
+  message: "PRIVATE",
+  diagnostics: [{ severity: "error", code, message: "PRIVATE" }],
+});
+function fail(body: BodyInit) {
+  return new Response(body, { status: 409, headers: jsonHeaders });
+}
+
+Deno.test("same HTTP status preserves distinct allowlisted diagnostics, never arbitrary fields or ambiguous JSON", async () => {
+  for (const code of ["ticket_conflict", "ticket_locked"] as const) {
+    const result = await loadJson(
+      async () => Response.json(diagnostic(code), { status: 409 }),
+      "/PRIVATE",
+      undefined,
+      undefined,
+      policy,
+    );
+    assertEquals(result.failure, { status: 409, kind: "diagnostic", code });
+    assert(
+      result.error?.includes(code === "ticket_locked" ? "locked" : "conflicts"),
+      "Missing cause",
+    );
+    assert(!JSON.stringify(result).includes("PRIVATE"), "Free text exposed");
+  }
+  const good = diagnostic("ticket_locked");
+  for (
+    const body of [
+      JSON.stringify(diagnostic("PRIVATE")),
+      JSON.stringify(diagnostic("ticket_not_found")),
+      JSON.stringify({
+        ...good,
+        diagnostics: [...good.diagnostics, ...good.diagnostics],
+      }),
+      JSON.stringify(good).replace('"code":', '"code":"PRIVATE","code":'),
+    ]
+  ) {
+    const result = await loadJson(async () => fail(body), "/PRIVATE");
+    assertEquals(result.status, 409);
+    assert(
+      result.failure?.kind !== "diagnostic" &&
+        !JSON.stringify(result).includes("PRIVATE"),
+      "Untrusted diagnostic",
+    );
+  }
+});
+
+Deno.test("only validated Problems retain closed reason and safe support UUID", async () => {
+  const correlation = "01900000-0000-7000-8000-000000000001";
+  const failure = {
+    version: 1,
+    required_extensions: [],
+    domain: "repository",
+    category: "invalid_input",
+    reason: "unknown_repository",
+    details_version: 1,
+    details: { reason: "unknown_repository", operation: "summary_by_key" },
+    explanation: "PRIVATE",
+    context: {
+      operations: [],
+      diagnostics: [],
+      causes: [],
+      correlation,
+      supplementary_omitted: false,
+    },
+  };
+  const receive = async (yoi_failure: unknown, status = 404) => {
+    const result = await loadJson(
+      async () =>
+        Response.json({
+          type: "urn:yoi:problem:repository",
+          instance: "/PRIVATE",
+          title: "PRIVATE",
+          detail: "PRIVATE",
+          status,
+          yoi_failure,
+        }, {
+          status: 404,
+          headers: {
+            "content-type": "application/problem+json; charset=utf-8",
+          },
+        }),
+      "/PRIVATE",
+    );
+    assert(!JSON.stringify(result).includes("PRIVATE"), "Problem leaked");
+    assertEquals(result.status, 404);
+    return result.failure;
+  };
+  const safe = {
+    status: 404,
+    kind: "problem" as const,
+    domain: failure.domain,
+    reason: failure.reason,
+  };
+  assertEquals(await receive(failure), { ...safe, correlation });
+  assertEquals(
+    await receive({
+      ...failure,
+      context: { ...failure.context, correlation: "/PRIVATE" },
+    }),
+    safe,
+  );
+  assertEquals((await receive(failure, 409))?.kind, "invalid");
+  assertEquals(
+    (await receive({
+      ...failure,
+      details: { ...failure.details, reason: "PRIVATE" },
+    }))?.kind,
+    "invalid",
+  );
+  assertEquals(
+    (await receive({ ...failure, required_extensions: ["PRIVATE"] }))?.kind,
+    "unsupported",
+  );
+});
+
+Deno.test("read, decode, limit and cleanup failures preserve status in loaders and thrown receipts; no resends", async () => {
+  const brokenCancel = () => {
+    throw new Error("PRIVATE");
+  };
+  const original = globalThis.fetch;
+  try {
+    for (
+      const [kind, response, discardFailed] of [
+        ["invalid_utf8", () => fail(new Uint8Array([255]))],
+        ["invalid_json", () => fail("{PRIVATE")],
+        ["too_large", () => fail("x".repeat(32769))],
+        ["read_failed", () =>
+          fail(
+            new ReadableStream({
+              start(c) {
+                c.error(Error("PRIVATE"));
+              },
+            }),
+          )],
+        ["other_media", () =>
+          new Response("<p>PRIVATE</p>", {
+            status: 409,
+            headers: { "content-type": "text/html" },
+          })],
+        [
+          "other_media",
+          () =>
+            new Response(new ReadableStream({ cancel: brokenCancel }), {
+              status: 409,
+            }),
+          true,
+        ],
+        [
+          "too_large",
+          () =>
+            new Response(new ReadableStream({ cancel: brokenCancel }), {
+              status: 409,
+              headers: { ...jsonHeaders, "content-length": "999999" },
+            }),
+          true,
+        ],
+        ["too_large", () =>
+          fail(
+            new ReadableStream({
+              start(c) {
+                c.enqueue(new Uint8Array(32769));
+              },
+              cancel: brokenCancel,
+            }),
+          ), true],
+      ] as const
+    ) {
+      let calls = 0;
+      globalThis.fetch = async () => {
+        calls++;
+        return response();
+      };
+      const result = await loadJson(
+        fetch,
+        "/PRIVATE",
+        undefined,
+        undefined,
+        policy,
+      );
+      assertEquals(result.status, 409);
+      assertEquals(result.failure?.kind, kind);
+      assertEquals(result.failure?.discardFailed, discardFailed);
+      assert(
+        !JSON.stringify(result).includes("PRIVATE"),
+        "Raw response exposed",
+      );
+      for (const max of [undefined, 1024]) {
+        const thrown = await workspaceApiJsonWithBody(
+          "/PRIVATE",
+          { method: "POST", body: "PRIVATE" },
+          undefined,
+          max,
+        ).catch((e) => e);
+        assert(thrown instanceof HttpResponseError, "Missing typed response");
+        assertEquals(thrown.status, 409);
+        assertEquals(thrown.failure, result.failure);
+        assert(
+          !String(thrown).includes("PRIVATE"),
+          "Raw error or path exposed",
+        );
+      }
+      assertEquals(calls, 3);
+    }
+    globalThis.fetch = async () => {
+      throw Error("PRIVATE (409)");
+    };
+    const result = await loadJson(fetch, "/PRIVATE");
+    assertEquals(result.status, undefined);
+    assertEquals(result.failure, undefined);
+    const thrown = await workspaceApiJson("/PRIVATE").catch((e) => e);
+    assert(
+      thrown instanceof Error && !(thrown instanceof HttpResponseError),
+      "Invented response",
+    );
+    assert(!`${thrown}${result.error}`.includes("PRIVATE"), "Transport leaked");
+  } finally {
+    globalThis.fetch = original;
+  }
+});
+
+Deno.test("the smaller policy bound applies to errors; 2xx validation and size stay distinct", async () => {
+  const small = { ...policy, maxResponseBytes: 3 };
+  const load = (response: Response) =>
+    loadJson(async () => response, "/PRIVATE", undefined, undefined, small);
+  assertEquals(await load(Response.json(123)), { data: 123, error: null });
+  assertEquals(
+    (await load(Response.json(1234))).error,
+    "Test response exceeds its byte limit",
+  );
+  assertEquals(
+    (await load(new Response("{"))).error,
+    "Test response could not be decoded as JSON",
+  );
+  assertEquals(
+    (await load(Response.json(diagnostic("ticket_locked"), { status: 409 })))
+      .failure?.kind,
+    "too_large",
+  );
+  const invalid = await loadJson(
+    async () => Response.json(123),
+    "/PRIVATE",
+    undefined,
+    () => {
+      throw Error("PRIVATE");
+    },
+    small,
+  );
+  assertEquals(invalid.error, "Test response is invalid");
 });

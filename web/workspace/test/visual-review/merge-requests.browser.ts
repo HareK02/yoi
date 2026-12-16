@@ -185,7 +185,7 @@ try {
             assertEquals(visibleErrors, []);
           } else {
             assertEquals(visibleErrors, [
-              "Ticket Browser API request failed with HTTP 403",
+              "Ticket Browser API request failed with HTTP 403: Unsupported error response.",
             ]);
           }
           assert(

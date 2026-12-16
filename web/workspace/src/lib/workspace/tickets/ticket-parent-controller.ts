@@ -1,3 +1,4 @@
+import { HttpResponseError } from "#lib/workspace/api/http.ts";
 import type {
   TicketChildrenPage,
   TicketLinkSummary,
@@ -54,22 +55,37 @@ const empty = (): TicketParentState => ({
   reconciled: false,
   saved: false,
 });
+// Only a closed rejection from this endpoint can release a pending change
+// after rereading. A status (even 409) also occurs on unreadable responses.
 function rejected(cause: unknown): boolean {
-  return cause instanceof Error &&
-    /\((400|401|403|404|409|422)\)/.test(cause.message);
+  if (
+    !(cause instanceof HttpResponseError) || cause.failure.kind !== "diagnostic"
+  ) return false;
+  return [
+    "ticket_conflict",
+    "ticket_locked",
+    "ticket_not_found",
+    "ticket_ambiguous",
+    "invalid_ticket_request",
+    "host_authorization_denied",
+  ].includes(cause.failure.code);
+}
+function accessDenied(cause: unknown): boolean {
+  return cause instanceof HttpResponseError &&
+    (cause.status === 401 || cause.status === 403);
 }
 function failure(cause: unknown): string {
-  const message = cause instanceof Error
-    ? cause.message
-    : "Request could not be completed.";
-  if (/\(401\)|\(403\)/.test(message)) {
-    return "Permission denied. No parent change is confirmed.";
-  }
-  if (/\(409\)/.test(message)) {
-    return "Parent update conflict. Reread the parent before choosing a new change.";
-  }
-  if (rejected(cause)) {
-    return "Parent request rejected. Reread the parent before trying a new change.";
+  if (cause instanceof HttpResponseError) {
+    const context = accessDenied(cause)
+      ? "Permission denied."
+      : cause.status === 409
+      ? "Parent update conflict."
+      : "";
+    return [
+      context,
+      cause.message,
+      "No parent change is confirmed. Reread the parent to reconcile.",
+    ].filter(Boolean).join(" ");
   }
   return "Outcome unavailable or unknown. No success is inferred; retain the exact request for retry.";
 }
@@ -231,9 +247,7 @@ export class TicketParentController {
       if (epoch === this.epoch) {
         this.patch({
           parentError: failure(cause),
-          ...(cause instanceof Error && /\(401\)|\(403\)/.test(cause.message)
-            ? { canSetParent: false }
-            : {}),
+          ...(accessDenied(cause) ? { canSetParent: false } : {}),
         });
       }
     } finally {
@@ -380,9 +394,7 @@ export class TicketParentController {
         this.patch({
           pending: updated,
           operationError: failure(cause),
-          ...(cause instanceof Error && /\(401\)|\(403\)/.test(cause.message)
-            ? { canSetParent: false }
-            : {}),
+          ...(accessDenied(cause) ? { canSetParent: false } : {}),
         });
       }
     } finally {

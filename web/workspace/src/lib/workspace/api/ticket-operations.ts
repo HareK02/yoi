@@ -1,3 +1,4 @@
+import { HttpResponseError } from "#lib/workspace/api/http.ts";
 import type { WorkspaceTag } from "#lib/generated/ticket-api.ts";
 import { parseWorkspaceTag } from "./ticket-browser.ts";
 
@@ -25,15 +26,13 @@ export function observeOperation(
 }
 export function operationError(error: unknown): string {
   const text = error instanceof Error ? error.message : String(error);
-  if (/\(409\)/.test(text)) {
-    return `Stale observation / conflict. Refresh and reconcile; do not overwrite or retry as a new operation. ${text}`;
-  }
-  if (/\(401\)|\(403\)/.test(text)) {
-    return `Permission denied. No access was granted. ${text}`;
-  }
-  if (/\(404\)/.test(text)) {
-    return `Resource unavailable. ${text}`;
-  }
-  if (/\(400\)|\(422\)/.test(text)) return `Input rejected. ${text}`;
-  return `Outcome unknown. This may already be saved; retain the same operation key for exact retry. ${text}`;
+  const status = error instanceof HttpResponseError ? error.status : undefined;
+  const context = status === 409
+    ? "Stale observation / conflict. "
+    : status === 401 || status === 403
+    ? "Permission denied. "
+    : status === 404
+    ? "Resource unavailable. "
+    : "";
+  return `${context}Outcome unknown. This may already be saved; refresh and reconcile. ${text}`;
 }

@@ -596,7 +596,8 @@ test.each([403, 409])("parent save rejection %s preserves recovery and never cla
   vi.stubGlobal("fetch", vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
     if (init?.method === "PUT") {
       bodies.push(String(init.body));
-      return new Response(null, { status });
+      const code = status === 403 ? "host_authorization_denied" : "ticket_conflict";
+      return Response.json({ error: status === 403 ? "Forbidden" : "Conflict", message: "private", diagnostics: [{ severity: "error", code, message: "private" }] }, { status });
     }
     return reads(ticket, String(input));
   }));
@@ -631,4 +632,42 @@ test.each([403, 409])("parent save rejection %s preserves recovery and never cla
     expect(view.getByRole("button", { name: "Set selected parent" }).hasAttribute("disabled"))
       .toBe(false);
   }
+});
+
+test("unreadable 409 keeps the exact attempt until a permitted GET confirms its own key", async () => {
+  const ticket = detail(true);
+  const bodies: string[] = [];
+  let permitted = false;
+  vi.stubGlobal("fetch", vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+    if (init?.method === "PUT") {
+      bodies.push(String(init.body));
+      return new Response("private", { status: 409, headers: { "content-type": "application/json" } });
+    }
+    if (String(input).endsWith("/parent") && bodies.length) {
+      if (!permitted) return new Response(null, { status: 403 });
+      return Response.json({
+        ...ticket.parent_link, parent: candidate,
+        observation: { parent_ticket_id: candidate.id, last_operation_key: JSON.parse(bodies[0]).operation_key },
+      });
+    }
+    return reads(ticket, String(input));
+  }));
+  const view = render(TicketHierarchy, { workspaceId: "ws", routeTicketId: ticket.id, ticket });
+  await waitFor(() => expect(view.getByText("No children.")).toBeTruthy());
+  await fireEvent.click(view.getByRole("button", { name: "Edit parent" }));
+  await chooseCandidate(view);
+  await fireEvent.click(view.getByRole("button", { name: "Set selected parent" }));
+  await waitFor(() => expect(view.getByRole("alert").textContent).toContain("HTTP 409"));
+  expect(view.container.textContent).not.toContain("private");
+  const retained = sessionStorage.getItem(sessionStorage.key(0)!)!;
+  expect(JSON.parse(retained)).toMatchObject({ rejected: false, operation: { body: bodies[0] } });
+  await fireEvent.click(view.getByRole("button", { name: "Reread and reconcile parent" }));
+  await waitFor(() => expect(view.container.textContent).toContain("HTTP 403"));
+  expect(view.queryByRole("button", { name: "Retry exact parent operation" })).toBeNull();
+  expect(sessionStorage.getItem(sessionStorage.key(0)!)).toBe(retained);
+  permitted = true;
+  await view.rerender({ workspaceId: "ws", routeTicketId: ticket.id, ticket: { ...ticket } });
+  await waitFor(() => expect(view.getByText("Parent change saved.")).toBeTruthy());
+  expect(bodies).toHaveLength(1);
+  expect(sessionStorage.length).toBe(0);
 });

@@ -11,6 +11,7 @@
   import RichMarkdown from "#lib/workspace/console/RichMarkdown.svelte";
   import BevelLine from "#lib/workspace/ui/BevelLine.svelte";
   import {
+    HttpResponseError,
     workspaceApiJson,
     workspaceApiJsonWithBody,
     workspaceApiPath,
@@ -149,9 +150,10 @@
 
   function ticketMutationError(error: unknown): string {
     const message = error instanceof Error ? error.message : String(error);
-    if (/\(409\)/.test(message)) return `Update conflict. Refresh the Ticket and resolve the current content or resource binding before retrying. ${message}`;
-    if (/\(401\)|\(403\)/.test(message)) return `Permission denied. This action did not grant access. ${message}`;
-    if (/\(404\)/.test(message)) return `Resource unavailable or not connected. Check the Ticket and authorized resource connection. ${message}`;
+    const status = error instanceof HttpResponseError ? error.status : undefined;
+    if (status === 409) return `Update conflict. Refresh the Ticket and resolve the current content or resource binding before retrying. ${message}`;
+    if (status === 401 || status === 403) return `Permission denied. This action did not grant access. ${message}`;
+    if (status === 404) return `Resource unavailable or not connected. Check the Ticket and authorized resource connection. ${message}`;
     return `Outcome unknown or request rejected. Refresh before retrying; no success is inferred. ${message}`;
   }
 

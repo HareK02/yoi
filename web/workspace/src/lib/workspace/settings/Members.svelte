@@ -75,9 +75,7 @@
         snapshot = null; showAdd = false; loadState = 'denied'; return;
       }
       blocked = true;
-      error = result.status === 409 ? 'Membership changed. Reload members and review the current list before trying again.'
-        : result.status === 404 ? 'No active account with that ID was found. Reload members and check the Account ID.'
-        : 'The change could not be confirmed. Reload members to check the result before making another change.';
+      error = 'The change could not be confirmed. Reload members to check the result before making another change. ' + (result.error ?? '');
       return;
     }
     status = 'Change recorded. Current membership is shown below.';

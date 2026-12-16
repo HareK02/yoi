@@ -8,7 +8,7 @@ import {
   readBoundedText,
   ResponseByteLimitError,
   ResponseTextDecodeError,
-} from "#lib/workspace/api/http.ts";
+} from "#lib/workspace/api/response-body.ts";
 
 // domain固有detailsの検証は公開schemaを所有するadapterへ渡す。
 // この受信結果は操作結果でも、別audienceへの再公開の許可でもない。
