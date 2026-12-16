@@ -581,33 +581,33 @@ fn prepare_destination(destination: &Path) -> std::result::Result<(), NewFailure
         reason,
     };
     let check_error = |error: io::Error| reject(error.kind().to_string());
-    match fs::symlink_metadata(destination) {
-        Ok(metadata) => {
-            if metadata.is_symlink() {
-                return Err(reject("destination is a symlink".into()));
-            }
-            if !metadata.is_dir() {
-                return Err(reject("destination is not a directory".into()));
-            }
-            if fs::read_dir(destination)
-                .map_err(check_error)?
-                .next()
-                .transpose()
-                .map_err(check_error)?
-                .is_some()
-            {
-                return Err(reject("destination is not empty".into()));
-            }
-            Ok(())
-        }
-        Err(error) if error.kind() == io::ErrorKind::NotFound => fs::create_dir_all(destination)
-            .map_err(|error| NewFailure {
+    if destination.as_os_str().is_empty() {
+        return Err(reject("empty destination".into()));
+    }
+    let metadata = match fs::symlink_metadata(destination) {
+        Ok(metadata) => metadata,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {
+            fs::create_dir_all(destination).map_err(|error| NewFailure {
                 stage: "create_destination",
                 path: None,
                 reason: error.kind().to_string(),
-            }),
-        Err(error) => Err(check_error(error)),
+            })?;
+            // Successful creation can resolve to an existing directory (e.g. missing/..).
+            fs::symlink_metadata(destination).map_err(check_error)?
+        }
+        Err(error) => return Err(check_error(error)),
+    };
+    if metadata.is_symlink() {
+        return Err(reject("destination is a symlink".into()));
     }
+    if !metadata.is_dir() {
+        return Err(reject("destination is not a directory".into()));
+    }
+    let mut entries = fs::read_dir(destination).map_err(check_error)?;
+    if entries.next().transpose().map_err(check_error)?.is_some() {
+        return Err(reject("destination is not empty".into()));
+    }
+    Ok(())
 }
 
 fn write_resource(path: &Path, contents: &[u8]) -> io::Result<()> {
@@ -1649,6 +1649,30 @@ mod tests {
             }
             assert_eq!(fs::read_to_string(existing).unwrap(), "private contents");
             assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 1);
+        }
+    }
+
+    #[test]
+    fn empty_destination_cannot_default_to_the_working_directory() {
+        // Exercise only preflight: even a regression must not write in the test process cwd.
+        let failure = prepare_destination(Path::new("")).unwrap_err();
+        assert_eq!(failure.stage, "destination_check");
+    }
+
+    #[test]
+    fn newly_resolved_nonempty_destination_rejects_all_writes() {
+        for template in ["rust-component-tool", "rust-component-https-tool"] {
+            let dir = tempdir().unwrap();
+            let marker = dir.path().join("existing");
+            fs::write(&marker, "preserve").unwrap();
+            let destination = dir.path().join("missing/..");
+            let report = build_new_report(template, &destination, write_resource).unwrap();
+            assert_eq!(report.failure.unwrap().stage, "destination_check");
+            for entry in report.resources {
+                assert!(entry.status == WriteStatus::NotStarted);
+                assert!(!dir.path().join(entry.path).try_exists().unwrap());
+            }
+            assert_eq!(fs::read_to_string(marker).unwrap(), "preserve");
         }
     }
 
