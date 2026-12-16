@@ -1371,6 +1371,31 @@ fn memory_operation_name(operation: &SubjektivMemoryBackendOperation) -> &'stati
     }
 }
 
+impl LocalSubjectHost {
+    fn session_with_diagnostics(
+        &self,
+        context: &SubjektivHostContext,
+        operation: SubjektivSessionBackendOperation,
+        out: &mut impl std::io::Write,
+    ) -> Result<SubjektivSessionBackendResponse, SubjektivHostError> {
+        let operation_name = match &operation {
+            SubjektivSessionBackendOperation::List(_) => "session.list",
+            SubjektivSessionBackendOperation::Search(_) => "session.search",
+            SubjektivSessionBackendOperation::Read(_) => "session.read",
+        };
+        self.authorize_operation(context, operation_name)?;
+        let response = crate::subjektiv_sessions::execute(
+            &self.catalog.state_root,
+            &self.binding.scope_id,
+            &self.binding.subject_id,
+            &self.catalog.store,
+            operation,
+        );
+        self.authorize_operation(context, operation_name)?;
+        Ok(response.unwrap_or_else(|error| error.response(out)))
+    }
+}
+
 impl SubjektivHost for LocalSubjectHost {
     fn authorize_operation(
         &self,
@@ -1571,21 +1596,7 @@ impl SubjektivHost for LocalSubjectHost {
         context: &SubjektivHostContext,
         operation: SubjektivSessionBackendOperation,
     ) -> Result<SubjektivSessionBackendResponse, SubjektivHostError> {
-        let operation_name = match &operation {
-            SubjektivSessionBackendOperation::List(_) => "session.list",
-            SubjektivSessionBackendOperation::Search(_) => "session.search",
-            SubjektivSessionBackendOperation::Read(_) => "session.read",
-        };
-        self.authorize_operation(context, operation_name)?;
-        let response = crate::subjektiv_sessions::execute(
-            &self.catalog.state_root,
-            &self.binding.scope_id,
-            &self.binding.subject_id,
-            &self.catalog.store,
-            operation,
-        )?;
-        self.authorize_operation(context, operation_name)?;
-        Ok(response)
+        self.session_with_diagnostics(context, operation, &mut std::io::stderr())
     }
     fn stage_candidate(
         &self,

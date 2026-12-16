@@ -732,6 +732,55 @@ async fn enabled_profile_without_subject_is_inert_and_disabled_selection_is_reje
 }
 
 #[tokio::test]
+async fn session_tool_results_carry_distinct_opaque_failure_references_by_call() {
+    let temp = tempfile::tempdir().unwrap();
+    let state = temp.path().join("state");
+    let subject = StandaloneSubjects::open(&state)
+        .unwrap()
+        .create("owner", None)
+        .unwrap();
+    let model = ScriptedClient::new(vec![
+        tool("first", "SubjektivSessionList", json!({})),
+        tool("second", "SubjektivSessionList", json!({})),
+        prose(),
+    ]);
+    let host = StandaloneHost::start_with_model_client(
+        launch(temp.path(), &state, &subject.id, "session-test"),
+        model,
+    )
+    .await
+    .unwrap();
+    // Inject an unreadable sibling row, never touching the live body's registration.
+    let scope = &host.record().subject.as_ref().unwrap().scope_id;
+    let path = state
+        .join("subjektiv/features")
+        .join(scope)
+        .join("features/subjektiv.sqlite");
+    rusqlite::Connection::open_with_flags(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE)
+        .unwrap()
+        .execute(
+            "INSERT INTO subject_session_attributions
+            (subject_id, runtime_id, session_id, worker_id, attributed_at, record_json)
+            VALUES (?1, ?2, 'sibling', 'worker', '2025-01-01T00:00:00Z', 'private-invalid')",
+            [&subject.id, scope],
+        )
+        .unwrap();
+    let results = run(&host, "Compare two list calls.").await;
+    let references = ["first", "second"].map(|call| {
+        let error = &results[call]["error"];
+        assert_eq!(error["code"], "subject_unavailable");
+        let reference = error["message"]
+            .as_str()
+            .unwrap()
+            .strip_prefix("Bound Subject storage is unavailable. Support reference: ")
+            .unwrap();
+        uuid::Uuid::parse_str(reference).unwrap()
+    });
+    assert_ne!(references[0], references[1]);
+    host.shutdown().await.unwrap();
+}
+
+#[tokio::test]
 async fn explicit_remember_is_committed_staging_and_sessions_follow_subject_across_workers() {
     let temp = tempfile::tempdir().unwrap();
     let state = temp.path().join("state");

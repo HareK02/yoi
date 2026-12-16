@@ -8,6 +8,8 @@ use super::*;
 mod admission_tests;
 #[path = "authority_tests.rs"]
 mod authority_tests;
+#[path = "session_diagnostics_tests.rs"]
+mod session_diagnostics_tests;
 
 struct ConsolidationRecoveryFixture {
     body: SubjectConnection,
