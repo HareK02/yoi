@@ -297,3 +297,81 @@ async fn direct_consumer_dependency_is_typed_declared_and_required() {
     let output = read.execute(&serde_json::json!({"source":{"kind":"session_attachment","artifact_id":file.artifact_id}}).to_string(), Default::default()).await.unwrap();
     assert!(output.content.unwrap().contains("雪と原本"));
 }
+
+#[tokio::test]
+async fn input_tools_diagnose_attachment_fallback_only_with_current_authority() {
+    use crate::paste_artifact_tool::{
+        read_input_artifact_tool_with_attachments, search_input_artifact_tool_with_attachments,
+    };
+    let (dir, mut worker) = rewind_test_worker().await;
+    let file = commit_original(
+        &worker,
+        "private.pdf",
+        "application/pdf",
+        b"%PDF-1.7\nprivate",
+    );
+    let authority = Arc::new(AttachmentAuthority(std::sync::atomic::AtomicU8::new(0)));
+    worker.workspace_context = WorkerWorkspaceContext::with_client(
+        Some(WorkspaceId::new("workspace-test").unwrap()),
+        authority.clone(),
+    );
+    let service = worker.attachment_reader();
+    let (_, read) = read_input_artifact_tool_with_attachments(
+        worker.store.clone(),
+        worker.session_id(),
+        service.clone(),
+    )();
+    let (_, search) = search_input_artifact_tool_with_attachments(
+        worker.store.clone(),
+        worker.session_id(),
+        service,
+    )();
+    let failure = async |id: &str| {
+        let input = serde_json::json!({"artifact_id": id, "query": "needle"}).to_string();
+        let error = read
+            .execute(&input, Default::default())
+            .await
+            .unwrap_err()
+            .to_string();
+        assert_eq!(
+            error,
+            search
+                .execute(&input, Default::default())
+                .await
+                .unwrap_err()
+                .to_string()
+        );
+        assert!(!error.contains("private"));
+        error
+    };
+    let id = &file.artifact_id;
+    let pdf = failure(id).await;
+    assert!(
+        pdf.contains(id)
+            && pdf.contains("paste not found")
+            && pdf.contains("could not load the document")
+    );
+    let unknown = uuid::Uuid::now_v7().to_string();
+    let path = dir
+        .path()
+        .join("sessions")
+        .join(worker.session_id().to_string())
+        .join("artifacts/paste")
+        .join(format!("{id}.file.json"));
+    std::fs::write(&path, b"private").unwrap();
+    let corrupt = failure(id).await;
+    assert!(corrupt.contains(id) && corrupt.contains("integrity"));
+    std::fs::remove_file(&path).unwrap();
+    let missing = failure(id).await;
+    assert!(missing.contains(id) && missing.contains("original is missing"));
+    let absent = failure(&unknown).await;
+    assert!(absent.contains("no current Session input attachment reference"));
+    assert_eq!(absent, failure("../private").await);
+    authority.0.store(1, Ordering::SeqCst);
+    let denied = failure(id).await;
+    assert!(denied.contains("permission denied") && !denied.contains("PDF"));
+    assert_eq!(denied, failure(&unknown).await);
+    authority.0.store(2, Ordering::SeqCst);
+    let unavailable = failure(id).await;
+    assert!(unavailable.contains("unavailable") && !unavailable.contains("missing"));
+}
