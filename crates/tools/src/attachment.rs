@@ -13,6 +13,17 @@
 use agen::tool::ToolError;
 use std::sync::Arc;
 
+// Keep parser diagnostics (which may include document data) out of tool and WIP errors.
+#[derive(Debug, thiserror::Error)]
+pub enum PdfExtractionError {
+    #[error("could not load the document")]
+    Load,
+    #[error("could not decrypt the document without a password")]
+    Decrypt,
+    #[error("could not extract all pages")]
+    Incomplete,
+}
+
 #[derive(Debug, thiserror::Error)]
 pub enum AttachmentReadError {
     #[error("attachment permission denied: {0}")]
@@ -23,10 +34,18 @@ pub enum AttachmentReadError {
     Missing,
     #[error("attachment original failed its integrity check")]
     Corrupt,
+    #[error("PDF source exceeds the 2 MiB extraction input limit")]
+    PdfSourceTooLarge,
+    #[error("PDF text extraction failed: {0}")]
+    PdfExtraction(#[from] PdfExtractionError),
+    #[error("PDF extracted text exceeds the 1 MiB limit including page labels")]
+    PdfTextTooLarge,
     #[error("PDF has no readable embedded text; scanned/image-only PDFs are not OCRed")]
     NoReadableText,
     #[error("attachment source or converted content exceeds its size limit")]
     TooLarge,
+    #[error("attachment read or content conversion task failed")]
+    ReadTaskFailed,
     #[error("attachment storage is unavailable: {0}")]
     Unavailable(String),
     #[error("unsupported attachment content: {0}")]
@@ -73,5 +92,5 @@ pub async fn read_attachment_text(
 ) -> Result<String, AttachmentReadError> {
     tokio::task::spawn_blocking(move || service.read(&artifact_id)?.into_text())
         .await
-        .map_err(|_| AttachmentReadError::Unavailable("content conversion task failed".into()))?
+        .map_err(|_| AttachmentReadError::ReadTaskFailed)?
 }
