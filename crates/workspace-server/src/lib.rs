@@ -122,6 +122,13 @@ pub enum Error {
     Configuration(#[from] configuration_failure::ConfigurationFailure),
     #[error("workspace backend config error: {0}")]
     Config(String),
+    // Correlate internally by the Server reservation, never the capability
+    // (even its audit ID contains the nonce). Keep public Display uniform.
+    #[error("Plugin Profile archive unavailable")]
+    PluginProfileArchive {
+        worker_id: worker_runtime::identity::WorkerId,
+        cause: resource_broker::ProfileArchiveFailure,
+    },
     #[error(
         "Automatic Workspace configuration reevaluation failed after a system update; the Workspace owner must update the configuration"
     )]
