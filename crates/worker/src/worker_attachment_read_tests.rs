@@ -12,13 +12,22 @@ fn commit_attachment(
     worker: &Worker<NoopClient, session_store::FsStore>,
     name: &str,
 ) -> protocol::UploadedFileRef {
+    commit_original(worker, name, "text/plain", "雪と原本".as_bytes())
+}
+
+fn commit_original(
+    worker: &Worker<NoopClient, session_store::FsStore>,
+    name: &str,
+    media_type: &str,
+    bytes: &[u8],
+) -> protocol::UploadedFileRef {
     let file = worker
         .store
         .write_uploaded_file(
             worker.session_id(),
             name,
-            "text/plain",
-            "雪と原本".as_bytes(),
+            media_type,
+            bytes,
             session_store::UploadedFileLimits::default(),
         )
         .unwrap();
@@ -144,6 +153,37 @@ impl WorkspaceClient for AttachmentAuthority {
     fn execute(&self, _: WorkspaceRequest) -> Result<WorkspaceResponse, WorkspaceClientError> {
         unreachable!("only attachment authorization is expected")
     }
+}
+
+#[tokio::test]
+async fn pdf_extraction_diagnostics_require_current_authority_even_for_the_same_original() {
+    use tools::attachment::{PdfExtractionError, read_attachment_text};
+    let (_dir, mut worker) = rewind_test_worker().await;
+    let file = commit_original(
+        &worker,
+        "sample.pdf",
+        "application/pdf",
+        b"%PDF-1.7\nprivate",
+    );
+    let authority = Arc::new(AttachmentAuthority(std::sync::atomic::AtomicU8::new(0)));
+    worker.workspace_context = WorkerWorkspaceContext::with_client(
+        Some(WorkspaceId::new("workspace-test").unwrap()),
+        authority.clone(),
+    );
+    let service = worker.attachment_reader();
+    assert!(matches!(
+        read_attachment_text(service.clone(), file.artifact_id.clone()).await,
+        Err(E::PdfExtraction(PdfExtractionError::Load))
+    ));
+    authority.0.store(1, Ordering::SeqCst);
+    let mut denied = Vec::new();
+    for id in [file.artifact_id, uuid::Uuid::now_v7().to_string()] {
+        let error = read_attachment_text(service.clone(), id).await.unwrap_err();
+        assert!(matches!(error, E::PermissionDenied(_)));
+        denied.push(error.to_string());
+    }
+    assert_eq!(denied[0], denied[1]);
+    assert!(!denied[0].contains("PDF") && !denied[0].contains("private"));
 }
 
 #[tokio::test]

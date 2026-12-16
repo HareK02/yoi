@@ -945,12 +945,73 @@ async fn extract_pdf_document(bytes: Vec<u8>) -> Result<PdfDocument, &'static st
     tokio::task::spawn_blocking(move || extract_pdf_document_sync(&bytes))
         .await
         .map_err(|_| "PDF text extraction task failed")?
+        .map_err(|_| "PDF text extraction failed")
 }
 
-fn extract_pdf_document_sync(bytes: &[u8]) -> Result<PdfDocument, &'static str> {
-    let pages = pdf_extract::extract_text_from_mem_by_pages(bytes)
-        .map_err(|_| "PDF text extraction failed")?;
-    Ok(render_pdf_pages(pages))
+fn extract_pdf_document_sync(
+    bytes: &[u8],
+) -> Result<PdfDocument, crate::attachment::PdfExtractionError> {
+    use crate::attachment::PdfExtractionError as E;
+    use pdf_extract::{Document, PlainTextOutput, output_doc_page};
+
+    // pdf-extract's by-pages convenience loop treats any page error as EOF.
+    // Preserve its empty-password attempt and per-page text output, but require
+    // every declared page and propagate errors instead of returning a prefix.
+    let mut doc = Document::load_mem(bytes).map_err(|_| E::Load)?;
+    if doc.is_encrypted() {
+        doc.decrypt("").map_err(|_| E::Decrypt)?;
+    }
+    let declared = doc
+        .catalog()
+        .and_then(|root| root.get_deref(b"Pages", &doc))
+        .and_then(|pages| pages.as_dict())
+        .and_then(|pages| pages.get_deref(b"Count", &doc))
+        .and_then(|count| count.as_i64())
+        .map_err(|_| E::Incomplete)?;
+    let pages = doc.get_pages();
+    if usize::try_from(declared).ok() != Some(pages.len()) {
+        return Err(E::Incomplete);
+    }
+    let mut texts = Vec::with_capacity(pages.len());
+    for (number, id) in pages {
+        check_pdf_page_contents(&doc, id).map_err(|_| E::Incomplete)?;
+        let mut text = String::new();
+        output_doc_page(&doc, &mut PlainTextOutput::new(&mut text), number)
+            .map_err(|_| E::Incomplete)?;
+        texts.push(text);
+    }
+    Ok(render_pdf_pages(texts))
+}
+
+// lopdf silently skips missing streams and falls back to raw bytes on decoder
+// errors. Check explicit contents before rendering; absent contents are valid
+// for blank pages. This is not validation of every PDF operator or glyph.
+fn check_pdf_page_contents(
+    doc: &pdf_extract::Document,
+    id: pdf_extract::ObjectId,
+) -> Result<(), pdf_extract::Error> {
+    use pdf_extract::Object;
+    let page = doc.get_dictionary(id)?;
+    if !page.has(b"Contents") {
+        return Ok(());
+    }
+    let check_stream = |object: &Object| {
+        let stream = object.as_stream()?;
+        if stream.dict.has(b"Filter") {
+            stream.decompressed_content()?;
+        }
+        Ok(())
+    };
+    match page.get_deref(b"Contents", doc)? {
+        Object::Null => Ok(()),
+        Object::Array(objects) => {
+            for object in objects {
+                check_stream(doc.get_object(object.as_reference()?)?)?;
+            }
+            Ok(())
+        }
+        stream => check_stream(stream),
+    }
 }
 
 // Shared with Session originals: source and returned-text caps do not bound the
@@ -960,14 +1021,14 @@ pub(crate) fn attachment_pdf_text(
 ) -> Result<String, crate::attachment::AttachmentReadError> {
     use crate::attachment::AttachmentReadError as E;
     if bytes.len() > 2 * 1024 * 1024 {
-        return Err(E::TooLarge);
+        return Err(E::PdfSourceTooLarge);
     }
-    let document = extract_pdf_document_sync(bytes).map_err(|_| E::Corrupt)?;
+    let document = extract_pdf_document_sync(bytes)?;
     if !document.metadata.readable {
         return Err(E::NoReadableText);
     }
     if document.text.len() > 1024 * 1024 {
-        return Err(E::TooLarge);
+        return Err(E::PdfTextTooLarge);
     }
     Ok(format!(
         "[PDF embedded text; pdf_text_by_pages; {} pages; no OCR or native document input]\n{}",
@@ -1967,16 +2028,18 @@ mod tests {
     }
 
     fn two_page_pdf(page_1: &str, page_2: &str) -> Vec<u8> {
-        let content_1 = page_stream(page_1);
-        let content_2 = page_stream(page_2);
+        two_page_streams(&page_stream(page_1), &page_stream(page_2))
+    }
+
+    fn two_page_streams(content_1: &str, content_2: &str) -> Vec<u8> {
         let objects = vec![
             b"<< /Type /Catalog /Pages 2 0 R >>".to_vec(),
             b"<< /Type /Pages /Kids [3 0 R 4 0 R] /Count 2 >>".to_vec(),
             b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Resources << /Font << /F1 5 0 R >> >> /Contents 6 0 R >>".to_vec(),
             b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Resources << /Font << /F1 5 0 R >> >> /Contents 7 0 R >>".to_vec(),
             b"<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>".to_vec(),
-            stream_object(&content_1),
-            stream_object(&content_2),
+            stream_object(content_1),
+            stream_object(content_2),
         ];
 
         let mut pdf = b"%PDF-1.4\n%\xE2\xE3\xCF\xD3\n".to_vec();
@@ -3115,25 +3178,89 @@ mod tests {
         assert!(err.to_string().contains("HTTP 200"));
     }
     #[test]
-    fn attachment_pdf_extracts_embedded_pages_and_distinguishes_unreadable_corrupt_and_large_sources()
-     {
+    fn attachment_pdf_source_limit_preserves_page_labels_at_the_boundary() {
+        let mut bytes = two_page_pdf("First embedded text", "Second embedded text");
+        let limit = 2 * 1024 * 1024;
+        // Keep startxref near EOF so padding doesn't hide it from the parser.
+        let trailer = bytes.windows(9).position(|s| s == b"startxref").unwrap();
+        bytes.splice(
+            trailer..trailer,
+            std::iter::repeat_n(b' ', limit - 1 - bytes.len()),
+        );
+        for size in [limit - 1, limit] {
+            bytes.resize(size, b' ');
+            let text = attachment_pdf_text(&bytes).unwrap();
+            assert!(text.contains("## Page 1\n\nFirst embedded text"));
+            assert!(text.contains("## Page 2\n\nSecond embedded text"));
+            assert!(text.contains("no OCR"));
+        }
+        bytes.push(b' ');
+        let error = attachment_pdf_text(&bytes).unwrap_err().to_string();
+        assert!(
+            error.contains("PDF source") && error.contains("2 MiB"),
+            "{error}"
+        );
+    }
+
+    #[test]
+    fn attachment_pdf_result_limit_counts_page_labels_before_the_display_header() {
+        let labels = "## Page 1\n\n\n\n## Page 2\n\nB";
+        let limit = 1024 * 1024;
+        for size in [limit - 1, limit, limit + 1] {
+            let bytes = two_page_pdf(&"A".repeat(size - labels.len()), "B");
+            assert!(bytes.len() < 2 * 1024 * 1024);
+            let result = attachment_pdf_text(&bytes);
+            if size <= limit {
+                let text = result.unwrap();
+                assert_eq!(text.split_once('\n').unwrap().1.len(), size);
+                assert!(text.ends_with("## Page 2\n\nB"));
+            } else {
+                let error = result.unwrap_err().to_string();
+                assert!(
+                    error.contains("PDF extracted text") && error.contains("1 MiB"),
+                    "{error}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn attachment_pdf_image_only_is_not_an_extractor_failure() {
         use crate::attachment::AttachmentReadError as E;
-        let bytes = two_page_pdf("First embedded text", "Second embedded text");
-        let text = attachment_pdf_text(&bytes).unwrap();
-        assert!(text.contains("## Page 1") && text.contains("## Page 2"));
-        assert!(text.contains("First embedded text") && text.contains("Second embedded text"));
-        assert!(text.contains("no OCR"));
+        let image = "BI /W 1 /H 1 /BPC 8 /CS /DeviceGray ID X EI";
         assert!(matches!(
-            attachment_pdf_text(&two_page_pdf("", "")),
+            attachment_pdf_text(&two_page_streams(image, image)),
             Err(E::NoReadableText)
         ));
-        assert!(matches!(
-            attachment_pdf_text(b"%PDF-not a document"),
-            Err(E::Corrupt)
-        ));
-        assert!(matches!(
-            attachment_pdf_text(&vec![0; 2 * 1024 * 1024 + 1]),
-            Err(E::TooLarge)
-        ));
+    }
+
+    #[test]
+    fn attachment_pdf_extractor_failure_does_not_claim_corruption_or_echo_input() {
+        let error = attachment_pdf_text(b"%PDF-not a document /private/data")
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("PDF text extraction failed"), "{error}");
+        assert!(!error.contains("integrity") && !error.contains("private"));
+    }
+
+    #[test]
+    fn attachment_pdf_missing_second_page_is_not_a_successful_prefix() {
+        let mut bytes = two_page_pdf("private first page", "second page");
+        for (marker, replacement) in [
+            (b"/Kids [3 0 R 4".as_slice(), b'9'),
+            (b"/Contents 7", b'9'),
+            (b"/Contents 7", b'5'),
+        ] {
+            let start = bytes
+                .windows(marker.len())
+                .position(|s| s == marker)
+                .unwrap();
+            let reference = start + marker.len() - 1;
+            let saved = bytes[reference];
+            bytes[reference] = replacement;
+            let error = attachment_pdf_text(&bytes).unwrap_err().to_string();
+            assert!(error.contains("could not extract all pages") && !error.contains("private"));
+            bytes[reference] = saved;
+        }
     }
 }
