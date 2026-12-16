@@ -1341,3 +1341,26 @@ fn query_reader_reenters_native_authority_without_writes_or_writer_escalation() 
         "a reader is not a frozen policy receipt"
     );
 }
+
+#[test]
+fn deletion_fence_overrides_current_receipt_before_and_after_consumer_access() {
+    let temp = tempfile::tempdir().unwrap();
+    let (manager, registration) = registered(temp.path());
+    let scoped = manager.scope(SCOPE).unwrap();
+    let database = scoped.open(&registration).unwrap();
+    let catalog = Connection::open(temp.path().join(".owner.sqlite")).unwrap();
+    // Inject an out-of-band change behind the lease. The post-check must not
+    // reuse a pre-operation result, even though the receipt still matches.
+    let result = database.with_connection(|_| {
+        catalog.execute("INSERT INTO storage_deletions(scope) VALUES (?1)", [SCOPE])?;
+        Ok(())
+    });
+    assert!(matches!(
+        result,
+        Err(FeatureStorageError::OutcomeUnknown { .. })
+    ));
+    assert!(matches!(
+        database.with_connection(|_| -> Result<()> { panic!("fenced consumer entered") }),
+        Err(FeatureStorageError::ScopeMaintenance(_))
+    ));
+}

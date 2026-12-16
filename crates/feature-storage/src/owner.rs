@@ -45,6 +45,12 @@ pub(super) struct Lifecycle {
     pub observation: Arc<lifecycle_observation::Counters>,
 }
 
+enum ScopeCatalog {
+    Fenced,
+    Missing,
+    Available(Connection),
+}
+
 impl Lifecycle {
     pub fn lock(&self, exclusive: bool) -> Result<File> {
         self.lock_with_sync(exclusive, &mut sync_directory)
@@ -77,17 +83,28 @@ CREATE TABLE IF NOT EXISTS storage_restores (scope TEXT PRIMARY KEY, evidence TE
     }
 
     pub fn fenced(&self, scope: &str) -> Result<bool> {
+        Ok(matches!(self.scope_catalog(scope)?, ScopeCatalog::Fenced))
+    }
+
+    // The lifecycle lease protects this scope across both reads. Open the
+    // owner DB only once per lookup, never across a consumer operation: its
+    // closing verification must observe a fresh fence and ownership receipt.
+    fn scope_catalog(&self, scope: &str) -> Result<ScopeCatalog> {
         if legacy_owner::fenced(&self.root, scope)? {
-            return Ok(true);
+            return Ok(ScopeCatalog::Fenced);
         }
         if !self.root.join(".owner.sqlite").try_exists()? {
-            return Ok(false);
+            return Ok(ScopeCatalog::Missing);
         }
-        Ok(self.catalog(false)?.query_row(
+        let catalog = self.catalog(false)?;
+        if catalog.query_row(
             "SELECT EXISTS(SELECT 1 FROM storage_deletions WHERE scope=?1)",
             [scope],
-            |r| r.get(0),
-        )?)
+            |r| r.get::<_, bool>(0),
+        )? {
+            return Ok(ScopeCatalog::Fenced);
+        }
+        Ok(ScopeCatalog::Available(catalog))
     }
 
     /// Reserve the entire restore before creating staging. An unfinished copy
@@ -183,13 +200,13 @@ CREATE TABLE IF NOT EXISTS storage_restores (scope TEXT PRIMARY KEY, evidence TE
     }
 
     pub fn lookup(&self, scope: &str, feature: &str) -> Result<Option<Binding>> {
-        if self.fenced(scope)? {
-            return Err(FeatureStorageError::ScopeMaintenance(scope.into()));
-        }
-        if !self.root.join(".owner.sqlite").try_exists()? {
-            return Ok(None);
-        }
-        let catalog = self.catalog(false)?;
+        let catalog = match self.scope_catalog(scope)? {
+            ScopeCatalog::Fenced => {
+                return Err(FeatureStorageError::ScopeMaintenance(scope.into()));
+            }
+            ScopeCatalog::Missing => return Ok(None),
+            ScopeCatalog::Available(catalog) => catalog,
+        };
         Ok(catalog.query_row("SELECT physical,device,inode,request FROM storage_requests WHERE scope=?1 AND feature=?2 AND completed=1 AND current=1", params![scope,feature], |r| Ok(Binding {
             identity: DatabaseIdentity { scope: scope.into(), feature: feature.into(), physical: r.get(0)? },
             device: r.get(1)?, inode: r.get(2)?, request: r.get(3)?,
