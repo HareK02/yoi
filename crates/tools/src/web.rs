@@ -997,6 +997,14 @@ fn check_pdf_page_contents(
     }
     let check_stream = |object: &Object| {
         let stream = object.as_stream()?;
+        // An unresolved Length can leave an empty placeholder after load_mem.
+        // A real zero-length stream still has a resolvable length.
+        let length = stream.dict.get_deref(b"Length", doc)?.as_i64()?;
+        if usize::try_from(length).ok() != Some(stream.content.len()) {
+            return Err(pdf_extract::Error::InvalidStream(
+                "incomplete page stream".into(),
+            ));
+        }
         if stream.dict.has(b"Filter") {
             check_pdf_filters(stream)?;
         }
@@ -2116,15 +2124,27 @@ mod tests {
     }
 
     fn two_page_objects(first: Vec<u8>, second: Vec<u8>) -> Vec<u8> {
-        let objects = vec![
+        two_page_pdf_objects(first, second, "/Contents 7 0 R", None)
+    }
+
+    fn two_page_pdf_objects(
+        first: Vec<u8>,
+        second: Vec<u8>,
+        contents: &str,
+        length: Option<usize>,
+    ) -> Vec<u8> {
+        let mut objects = vec![
             b"<< /Type /Catalog /Pages 2 0 R >>".to_vec(),
             b"<< /Type /Pages /Kids [3 0 R 4 0 R] /Count 2 >>".to_vec(),
             b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Resources << /Font << /F1 5 0 R >> >> /Contents 6 0 R >>".to_vec(),
-            b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Resources << /Font << /F1 5 0 R >> >> /Contents 7 0 R >>".to_vec(),
+            format!("<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Resources << /Font << /F1 5 0 R >> >> {contents} >>").into_bytes(),
             b"<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>".to_vec(),
             first,
             second,
         ];
+        if let Some(length) = length {
+            objects.push(length.to_string().into_bytes());
+        }
 
         let mut pdf = b"%PDF-1.4\n%\xE2\xE3\xCF\xD3\n".to_vec();
         let mut offsets = Vec::new();
@@ -3398,6 +3418,38 @@ mod tests {
                         bad.len()
                     );
                 }
+            }
+        }
+    }
+
+    #[test]
+    fn attachment_pdf_requires_resolvable_stream_length_but_accepts_blank_pages() {
+        use crate::attachment::{AttachmentReadError, PdfExtractionError};
+        let first = stream_object(&page_stream("First"));
+        let text = page_stream("Second");
+        let second =
+            |length: &str| format!("<< {length} >>\nstream\n{text}\nendstream").into_bytes();
+        let valid = two_page_pdf_objects(
+            first.clone(),
+            second("/Length 8 0 R"),
+            "/Contents 7 0 R",
+            Some(text.len()),
+        );
+        assert!(attachment_pdf_text(&valid).unwrap().ends_with("Second"));
+        for contents in ["/Contents 7 0 R", ""] {
+            let blank = two_page_pdf_objects(first.clone(), stream_object(""), contents, None);
+            let output = attachment_pdf_text(&blank).unwrap();
+            assert!(output.contains("First") && output.contains("## Page 2"));
+        }
+        for missing in ["", "/Length 9 0 R"] {
+            let broken = second(missing);
+            for page_one in [first.clone(), broken.clone()] {
+                assert!(matches!(
+                    attachment_pdf_text(&two_page_objects(page_one, broken.clone())),
+                    Err(AttachmentReadError::PdfExtraction(
+                        PdfExtractionError::Incomplete
+                    ))
+                ));
             }
         }
     }
