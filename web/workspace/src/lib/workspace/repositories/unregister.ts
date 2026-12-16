@@ -10,6 +10,12 @@ export type PendingUnregister = {
   request: UnregisterWorkspaceRepositoryRequest;
 };
 
+export type UnregisterOutcome =
+  | UnregisterWorkspaceRepositoryResponse["outcome"]
+  | "denied"
+  | "rejected";
+type LocalRecord = PendingUnregister & { observed?: UnregisterOutcome };
+
 export type UnregisterStorage = Pick<
   Storage,
   "getItem" | "setItem" | "removeItem"
@@ -17,36 +23,67 @@ export type UnregisterStorage = Pick<
 const storageKey = (workspaceId: string) =>
   `yoi.repository-unregister.v1:${workspaceId}`;
 
-// Persist before sending. A reload/navigation during a request is an unknown
-// outcome, never permission to manufacture another operation key.
+// 先行操作の上書きや別世代の清掃を避ける。storage は照会結果でも送信許可でもない。
 export function savePendingUnregister(
   storage: UnregisterStorage,
   operation: PendingUnregister,
 ): void {
-  storage.setItem(storageKey(operation.workspaceId), JSON.stringify(operation));
+  const key = storageKey(operation.workspaceId);
+  if (storage.getItem(key) !== null) throw new Error();
+  storage.setItem(key, JSON.stringify(operation));
+  if (storage.getItem(key) !== JSON.stringify(operation)) throw new Error();
 }
+
+// 清掃不能・遷移中の再入に備え、元要求に表示用の分類だけを書き添える。
+export function recordUnregisterOutcome(
+  storage: UnregisterStorage,
+  operation: PendingUnregister,
+  observed: UnregisterOutcome,
+): void {
+  const key = storageKey(operation.workspaceId);
+  if (storage.getItem(key) !== JSON.stringify(operation)) throw new Error();
+  storage.setItem(key, JSON.stringify({ ...operation, observed }));
+}
+
 export function clearPendingUnregister(
   storage: UnregisterStorage,
-  workspaceId: string,
+  operation: PendingUnregister,
+  observed: UnregisterOutcome,
 ): void {
-  storage.removeItem(storageKey(workspaceId));
+  const key = storageKey(operation.workspaceId);
+  if (storage.getItem(key) !== JSON.stringify({ ...operation, observed })) {
+    throw new Error();
+  }
+  storage.removeItem(key);
+  if (storage.getItem(key) !== null) throw new Error();
 }
+
+export function validUnregisterId(value: unknown): value is string {
+  return typeof value === "string" && value.length > 0 &&
+    new TextEncoder().encode(value).length <= 128 && !/\p{Cc}/u.test(value);
+}
+
 export function loadPendingUnregister(
   storage: UnregisterStorage,
   workspaceId: string,
-): PendingUnregister | null {
+): LocalRecord | null {
   const saved = storage.getItem(storageKey(workspaceId));
   if (saved === null) return null;
+  if (saved.length > 4096) throw new Error();
   const value = JSON.parse(saved);
   if (
     !value || value.workspaceId !== workspaceId ||
     typeof value.repositoryKey !== "string" ||
     !/^[a-z0-9](?:[a-z0-9-]{0,62}[a-z0-9])?$/.test(value.repositoryKey) ||
-    typeof value.request?.expected_registration_id !== "string" ||
-    !value.request.expected_registration_id ||
-    typeof value.request?.operation_key !== "string" ||
-    !value.request.operation_key ||
-    Object.keys(value).sort().join() !== "repositoryKey,request,workspaceId" ||
+    !validUnregisterId(value.request?.expected_registration_id) ||
+    !validUnregisterId(value.request?.operation_key) ||
+    (value.observed !== undefined &&
+      !["denied", "rejected", "blocked", "conflict", "unregistered"].includes(
+        value.observed,
+      )) ||
+    Object.keys(value).some((k) =>
+      !["workspaceId", "repositoryKey", "request", "observed"].includes(k)
+    ) ||
     Object.keys(value.request).sort().join() !==
       "expected_registration_id,operation_key"
   ) {

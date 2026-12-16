@@ -153,6 +153,7 @@
 {#key data.workspace.workspace_id}
   <RepositoryUnregister
     workspaceId={data.workspace.workspace_id}
+    displayedRegistration={data.repository?.registration_id ?? null}
     canManage={canUnregister}
     bind:selectedKey={selectedUnregisterKey}
     bind:locked={unregisterLocked}
