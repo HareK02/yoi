@@ -974,7 +974,27 @@ impl SubjektivStore {
         &self,
         session_id: &str,
     ) -> Result<Option<SubjectSessionAttribution>> {
-        self.lookup_attribution(session_id, None)
+        validate_label("session id", session_id)?;
+        self.database.try_with_connection(|connection| {
+            if let Some(subject) = deletion::deleted_session_subject(connection, session_id)? {
+                return Err(SubjektivError::SubjectNotFound(subject));
+            }
+
+            let raw = connection
+                .query_row(
+                    "SELECT record_json FROM subject_session_attributions
+                     WHERE session_id = ?1",
+                    [session_id],
+                    |row| row.get::<_, String>(0),
+                )
+                .optional()?;
+            raw.map(|raw| {
+                let record = parse_session_attribution(&raw)?;
+                deletion::require_not_deleting(connection, &record.subject_id)?;
+                Ok(record)
+            })
+            .transpose()
+        })
     }
 
     // A malformed row outside the standalone binding must look just like a miss.
@@ -985,34 +1005,23 @@ impl SubjektivStore {
         session_id: &str,
     ) -> Result<Option<SubjectSessionAttribution>> {
         validate_label("subject id", subject_id)?;
-        self.lookup_attribution(session_id, Some(subject_id))
-    }
-
-    fn lookup_attribution(
-        &self,
-        session_id: &str,
-        local_subject: Option<&str>,
-    ) -> Result<Option<SubjectSessionAttribution>> {
         validate_label("session id", session_id)?;
         self.database.try_with_connection(|connection| {
-            if let Some(subject) = deletion::deleted_session_subject(connection, session_id)? {
-                return Err(SubjektivError::SubjectNotFound(subject));
-            }
-
+            // Keep the deletion fence in the same statement: short-circuiting on
+            // a tombstone would reveal it when the attribution table is unavailable.
             let raw = connection
                 .query_row(
                     "SELECT record_json FROM subject_session_attributions
-                     WHERE session_id = ?1 AND (?2 IS NULL OR (subject_id = ?2 AND runtime_id = ?3))",
-                    params![session_id, local_subject, self.scope_id()],
+                 WHERE session_id = ?1 AND subject_id = ?2 AND runtime_id = ?3
+                   AND NOT EXISTS (SELECT 1 FROM subject_deleted_sessions WHERE session_id = ?1)",
+                    params![session_id, subject_id, self.scope_id()],
                     |row| row.get::<_, String>(0),
                 )
                 .optional()?;
-            raw.map(|raw| {
-                let record = parse_session_attribution(&raw)?;
-                deletion::require_not_deleting(connection, &record.subject_id)?;
-                Ok(record)
-            })
-            .transpose()
+            let Some(raw) = raw else { return Ok(None) };
+            let record = parse_session_attribution(&raw)?;
+            deletion::require_not_deleting(connection, &record.subject_id)?;
+            Ok(Some(record))
         })
     }
 

@@ -63,33 +63,44 @@ fn attribution_faults_correlate_to_individual_calls_without_disclosing_records()
         (
             &other.id,
             &catalog.scope_id,
-            Some("private-foreign".into()),
+            Some(b"private-foreign".to_vec()),
             None,
         ),
         (
             &subject.id,
             &String::from("other-scope"),
-            Some("private-foreign".into()),
+            Some(b"private-foreign".to_vec()),
             None,
         ),
         (
             &subject.id,
             &catalog.scope_id,
-            Some("private-broken-json".into()),
+            Some(b"private-broken-json".to_vec()),
             Some("Decode"),
         ),
         (
             &subject.id,
             &catalog.scope_id,
-            Some(serde_json::to_string(&record).unwrap()),
+            Some(serde_json::to_vec(&record).unwrap()),
             Some("Validation"),
+        ),
+        (
+            &subject.id,
+            &catalog.scope_id,
+            Some(vec![0xff]),
+            Some("Decode"),
         ),
         (&subject.id, &catalog.scope_id, None, Some("Storage")),
     ] {
         db.with_connection(|c| {
             if let Some(raw) = raw {
                 c.execute_batch("CREATE TEMP TABLE subject_session_attributions AS SELECT * FROM main.subject_session_attributions WHERE 0")?;
-                c.execute("INSERT INTO subject_session_attributions (subject_id, runtime_id, session_id, worker_id, attributed_at, record_json) VALUES (?1, ?2, ?3, ?4, '2026-01-01T00:00:00Z', ?5)", rusqlite::params![owner, scope, context.session_id, record.worker_id, raw])?;
+                c.execute(
+                    "INSERT INTO subject_session_attributions
+                     (subject_id, runtime_id, session_id, worker_id, attributed_at, record_json)
+                     VALUES (?1, ?2, ?3, ?4, '2026-01-01T00:00:00Z', CAST(?5 AS TEXT))",
+                    rusqlite::params![owner, scope, context.session_id, record.worker_id, raw],
+                )?;
             } else {
                 c.execute_batch("ALTER TABLE subject_session_attributions RENAME TO private_unreadable")?;
             }
@@ -123,25 +134,7 @@ fn attribution_faults_correlate_to_individual_calls_without_disclosing_records()
                 }
                 continue;
             };
-            let SubjektivSessionBackendResponse::Error { error } = response else {
-                panic!("missing failure")
-            };
-            assert_eq!(
-                error.code,
-                SubjektivSessionDiagnosticCode::SubjectUnavailable
-            );
-            let reference = error
-                .message
-                .strip_prefix("Bound Subject storage is unavailable. Support reference: ")
-                .unwrap();
-            let id = uuid::Uuid::parse_str(reference).unwrap();
-            assert!(seen.insert(id));
-            assert_eq!(
-                String::from_utf8(trace).unwrap(),
-                format!(
-                    "standalone.session.attribution reference={id} stage={stage} cause={cause}\n"
-                )
-            );
+            assert!(seen.insert(assert_diagnostic(response, trace, stage, cause)));
         }
         db.with_connection(|c| {
             c.execute_batch("DROP TABLE IF EXISTS temp.subject_session_attributions")?;
@@ -150,6 +143,31 @@ fn attribution_faults_correlate_to_individual_calls_without_disclosing_records()
         .unwrap();
     }
     connection.close().unwrap();
+}
+
+fn assert_diagnostic(
+    response: SubjektivSessionBackendResponse,
+    trace: Vec<u8>,
+    stage: &str,
+    cause: &str,
+) -> uuid::Uuid {
+    let SubjektivSessionBackendResponse::Error { error } = response else {
+        panic!("missing failure")
+    };
+    assert_eq!(
+        error.code,
+        SubjektivSessionDiagnosticCode::SubjectUnavailable
+    );
+    let reference = error
+        .message
+        .strip_prefix("Bound Subject storage is unavailable. Support reference: ")
+        .unwrap();
+    let id = uuid::Uuid::parse_str(reference).unwrap();
+    assert_eq!(
+        String::from_utf8(trace).unwrap(),
+        format!("standalone.session.attribution reference={id} stage={stage} cause={cause}\n")
+    );
+    id
 }
 
 // Substitute only current-policy timing. Admission sees the real granted policy;
@@ -215,6 +233,73 @@ fn revocation_at_supply_or_before_access_withholds_failure_and_reference() {
             Err(SubjektivHostError::PermissionDenied(_))
         ));
         assert!(trace.is_empty());
+    }
+    connection.close().unwrap();
+}
+
+#[test]
+fn deleted_foreign_and_unknown_selectors_stay_indistinguishable_during_storage_failure() {
+    let temp = tempfile::tempdir().unwrap();
+    let catalog = StandaloneSubjects::open(temp.path().join("state")).unwrap();
+    let subject = catalog.create("owner", None).unwrap();
+    let id = protocol::WorkerId::now_v7();
+    let mut connection = catalog.connect(&subject.id, id).unwrap();
+    let host = &connection.host;
+    let context = SubjektivHostContext {
+        worker_id: id.to_string(),
+        session_id: session_store::SessionId::now_v7().to_string(),
+    };
+    let catalog = &host.catalog;
+    let db = catalog
+        .manager
+        .scope(&catalog.scope_id)
+        .unwrap()
+        .open(&catalog.registration)
+        .unwrap();
+    db.with_connection(|c| {
+        c.execute_batch("INSERT INTO subject_deletions (subject_id, operation_id, completed, started_at)
+            VALUES ('foreign', 'deletion', 1, '2026-01-01T00:00:00Z');
+            INSERT INTO subject_deleted_sessions (subject_id, session_id) VALUES ('foreign', 'deleted');")?;
+        Ok(())
+    }).unwrap();
+    for unavailable in [false, true] {
+        if unavailable {
+            db.with_connection(|c| {
+                c.execute_batch(
+                    "ALTER TABLE subject_session_attributions RENAME TO private_unreadable",
+                )?;
+                Ok(())
+            })
+            .unwrap();
+        }
+        for selector in ["deleted", "unknown"] {
+            let mut trace = Vec::new();
+            let op = SubjektivSessionBackendOperation::List(SubjektivSessionListRequest {
+                session_id: Some(selector.into()),
+                storage: SubjektivSessionStorageFilter::All,
+                cursor: None,
+                limit: Some(1),
+            });
+            let response = host
+                .session_with_diagnostics(&context, op, &mut trace)
+                .unwrap();
+            if unavailable {
+                assert_diagnostic(response, trace, "Attribution", "Storage");
+            } else {
+                let SubjektivSessionBackendResponse::Error { error } = response else {
+                    panic!("selector was visible")
+                };
+                assert_eq!(
+                    error.code,
+                    SubjektivSessionDiagnosticCode::NotFoundOrNotAuthorized
+                );
+                assert_eq!(
+                    error.message,
+                    "Session entry was not found or is not authorized"
+                );
+                assert!(trace.is_empty());
+            }
+        }
     }
     connection.close().unwrap();
 }

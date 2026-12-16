@@ -65,8 +65,13 @@ impl Failure {
     fn attribution(stage: Stage, error: subjektiv::SubjektivError) -> Self {
         use subjektiv::SubjektivError;
         let cause = match error {
+            // Reading record_json as String can fail before serde sees the row.
+            SubjektivError::Json(_)
+            | SubjektivError::Storage(feature_storage::FeatureStorageError::Sqlite(
+                rusqlite::Error::FromSqlConversionFailure(..)
+                | rusqlite::Error::InvalidColumnType(..),
+            )) => Cause::Decode,
             SubjektivError::Storage(_) => Cause::Storage,
-            SubjektivError::Json(_) => Cause::Decode,
             SubjektivError::InvalidRecord(_) => Cause::Validation,
             SubjektivError::SubjectNotFound(_) => return denied(),
             _ => return subject_unavailable(),
