@@ -52,14 +52,43 @@ Deno.test("Runtime trust distinguishes conflict and fresh reads", async () => {
         ["denied", 1440, "dark"],
         ["wrong", 390, "dark"],
         ["auth-change", 390, "dark"],
+        ["late-replace", 768, "light"],
+        ["late-revoke", 390, "dark"],
+        ["retry-change", 1440, "light"],
+        ["whoami-change", 768, "dark"],
         ["navigate", 768, "light"],
       ] as const
     ) {
-      const page = await browser.newPage({
+      const late = scenario === "late-replace" || scenario === "late-revoke";
+      if (
+        before &&
+        (late || scenario === "retry-change" || scenario === "whoami-change")
+      ) continue;
+      const context = await browser.newContext({
         viewport: { width, height: 900 },
         colorScheme: theme,
       });
-      page.setDefaultTimeout(5000);
+      const page = await context.newPage();
+      context.setDefaultTimeout(5000);
+      let changed = false;
+      let checked = false;
+      async function switchAccount() {
+        changed = true;
+        const peer = await context.newPage();
+        await peer.goto(origin + "/health");
+        await page.evaluate(() =>
+          window.addEventListener("storage", () => {
+            document.body.dataset.changed = "yes";
+          }, { once: true })
+        );
+        await peer.evaluate(() =>
+          localStorage.setItem(
+            "yoi.browser-auth-generation",
+            JSON.stringify({ id: "b", reason: "authentication" }),
+          )
+        );
+        await page.waitForSelector("body[data-changed=yes]");
+      }
       const errors: string[] = [];
       page.on("pageerror", (e) => errors.push(e.message));
       page.on("console", (m) => {
@@ -76,7 +105,7 @@ Deno.test("Runtime trust distinguishes conflict and fresh reads", async () => {
       const hold = Promise.withResolvers<void>();
       const writes: string[] = [];
       const replace = scenario === "replace" || scenario === "success" ||
-        scenario === "wrong";
+        scenario === "wrong" || scenario === "late-replace";
       const normal = scenario === "replace" || scenario === "revoke";
       let reads = 0;
       await page.route("**/*", async (route) => {
@@ -85,6 +114,7 @@ Deno.test("Runtime trust distinguishes conflict and fresh reads", async () => {
         if (!url.pathname.startsWith("/api/")) return route.continue();
         if (req.method() !== "GET") {
           writes.push(`${req.method()} ${url.pathname}`);
+          if (late) await hold.promise;
           if (normal) {
             return route.fulfill({ json: replace ? runtime() : detail() });
           }
@@ -96,12 +126,19 @@ Deno.test("Runtime trust distinguishes conflict and fresh reads", async () => {
             },
           });
         }
+        if (changed && url.pathname.endsWith("/whoami")) {
+          checked = true;
+          const json = await (await route.fetch()).json();
+          Object.assign(json.actor, { user_id: "b", account_id: "b" });
+          json.authentication_reference = "second-session";
+          return route.fulfill({ json });
+        }
         if (url.pathname.endsWith("/workspace") && writes.length) {
           if (scenario === "denied") {
             await hold.promise;
             return route.fulfill({ status: 403, body: "PRIVATE" });
           }
-          if (scenario === "member") {
+          if (scenario === "member" || changed) {
             const json = await (await route.fetch()).json();
             json.permissions.manage_runtimes = false;
             return route.fulfill({ json });
@@ -119,10 +156,14 @@ Deno.test("Runtime trust distinguishes conflict and fresh reads", async () => {
         const json = detail();
         if (++reads > 1) {
           if (!normal) await hold.promise;
-          if (scenario === "failure" && reads === 2) {
+          if (
+            (scenario === "failure" || scenario === "retry-change") &&
+            reads === 2
+          ) {
             return route.fulfill({ status: 503, body: "PRIVATE" });
           }
           if (scenario === "wrong") json.runtime.runtime_id = "different";
+          if (changed) json.runtime.label = "Second account";
           json.trust_key.fingerprint = "SHA256:new";
           json.recent_audit = [];
           if (scenario === "revoke") {
@@ -169,6 +210,28 @@ Deno.test("Runtime trust distinguishes conflict and fresh reads", async () => {
         }
         const button = (name: string) =>
           page.getByRole("button", { name, exact: true });
+        const writing = page.waitForRequest((r) =>
+          r.method() === (replace ? "POST" : "DELETE")
+        );
+        async function checkSwitch() {
+          await has("Your session changed");
+          assert(
+            !/has been reloaded|Second account|SHA256:|Revoke trust/.test(
+              await region.innerText(),
+            ),
+          );
+          await capture("session-changed");
+          checked = false;
+          await button("Reload page").click();
+          await has("Second account");
+          assert(checked);
+          assert(
+            !/conflict|has been reloaded|Revoke trust/i.test(
+              await region.innerText(),
+            ),
+          );
+          await capture("new-account");
+        }
         if (replace) {
           await page.getByLabel("Runtime public key", { exact: true }).fill(
             `yoi-ed25519-pub:v1:${"A".repeat(43)}`,
@@ -176,7 +239,13 @@ Deno.test("Runtime trust distinguishes conflict and fresh reads", async () => {
           await has("sha256:66687");
           await button("Replace trusted key").click();
         } else await button("Revoke trust").click();
-        if (normal) {
+        await writing;
+        if (late) {
+          await switchAccount();
+          hold.resolve();
+          await checkSwitch();
+          assertEquals(reads, 2);
+        } else if (normal) {
           await has("SHA256:new");
           await has(
             replace
@@ -210,8 +279,17 @@ Deno.test("Runtime trust distinguishes conflict and fresh reads", async () => {
               )
             );
           }
+          if (scenario === "whoami-change") changed = true;
           hold.resolve();
-          if (scenario === "navigate") {
+          if (scenario === "retry-change") {
+            await has("could not be reloaded");
+            await switchAccount();
+            await button("Reload Runtime trust").click();
+            await checkSwitch();
+            assertEquals(reads, 3);
+          } else if (scenario === "whoami-change") {
+            await checkSwitch();
+          } else if (scenario === "navigate") {
             await capture("other");
             assert(!/conflict|SHA256:new/i.test(await region.innerText()));
           } else if (before) {
@@ -221,7 +299,7 @@ Deno.test("Runtime trust distinguishes conflict and fresh reads", async () => {
             await capture("settled");
           } else {
             if (
-              ["failure", "wrong", "denied", "auth-change"].includes(scenario)
+              ["failure", "wrong", "denied"].includes(scenario)
             ) {
               await has("could not be reloaded");
               await button("Reload Runtime trust").focus();
@@ -232,6 +310,10 @@ Deno.test("Runtime trust distinguishes conflict and fresh reads", async () => {
                 ),
               );
               if (scenario === "failure") await page.keyboard.press("Enter");
+            }
+            if (scenario === "auth-change") {
+              await has("Your session changed");
+              await capture("session-changed");
             }
             if (["failure", "member", "success"].includes(scenario)) {
               await has("has been reloaded");
@@ -253,7 +335,7 @@ Deno.test("Runtime trust distinguishes conflict and fresh reads", async () => {
         ]);
       } finally {
         hold.resolve();
-        await page.close();
+        await context.close();
       }
     }
   } finally {

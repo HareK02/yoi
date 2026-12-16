@@ -5,6 +5,7 @@
   import { onDestroy, tick } from 'svelte';
   import { loadJson, workspaceApiPath } from '#lib/workspace/api/http.ts';
   import { parseWorkspaceResponse } from '#lib/workspace/api/workspace-model.ts';
+  import { loadWhoami } from '#lib/workspace/auth/api.ts';
   import { browserSession } from '#lib/workspace/auth/session-state.ts';
   import { _loadRuntimeDetail } from './+page.ts';
   import { goto } from '$app/navigation';
@@ -36,11 +37,27 @@
   type TrustAction = 'create' | 'replace' | 'reactivate';
 
   let { data: routeData }: { data: PageData } = $props();
+  function captureAuth() {
+    const snapshot = browserSession.snapshot;
+    return {
+      generation: browserSession.authenticationGeneration,
+      stamp: browserSession.authenticationStamp,
+      session: snapshot.kind === 'ready' ? snapshot.value : null,
+    };
+  }
+
+  type TrustAuth = ReturnType<typeof captureAuth>;
+  function changed(auth: TrustAuth): boolean {
+    return auth.generation !== browserSession.authenticationGeneration ||
+      auth.stamp !== browserSession.authenticationStamp;
+  }
+
   type Conflict = {
+    auth: TrustAuth;
     source: PageData;
     reason: RuntimeTrustConflictKind;
   } & (
-    | { state: 'loading' | 'failed'; fresh?: never }
+    | { state: 'loading' | 'failed' | 'session-changed'; fresh?: never }
     | { state: 'loaded' | 'dismissed'; fresh: PageData }
   );
   let recovery = $state.raw<Conflict | null>(null);
@@ -172,21 +189,26 @@
 
   // 全体のinvalidateではWorkspace失敗時にこの画面ごと破棄される。
   // 競合の確認は詳細と権限の読取りに限定し、以前の値やエラー本文を表示しない。
-  async function reloadTrust(reason: RuntimeTrustConflictKind): Promise<void> {
+  async function reloadTrust(reason: RuntimeTrustConflictKind, auth: TrustAuth): Promise<void> {
     const source = routeData;
     const { workspaceId, runtimeId } = source;
-    const request: Conflict = { source, reason, state: 'loading' };
+    const request = { source, reason, auth, state: 'loading' } as const;
     recovery = request;
     showPublicKey = false;
     revealedPublicKey = null;
     connectionResult = null;
     connectionError = null;
-    const generation = browserSession.authenticationGeneration;
-    const stamp = browserSession.authenticationStamp;
-    const current = () => !disposed && recovery === request && routeData === source;
+    // 409や読取りの待機中に別タブで認証が変わった場合、元の操作に新主体の結果を結合しない。
+    function current(): boolean {
+      if (disposed || recovery !== request || routeData !== source) return false;
+      if (!changed(auth)) return true;
+      publicKey = '';
+      recovery = { ...request, state: 'session-changed' };
+      return false;
+    }
     await tick();
+    if (!disposed && recovery === request) notice?.focus();
     if (!current()) return;
-    notice?.focus();
     const init: RequestInit = { cache: 'no-store', signal: AbortSignal.timeout(30000) };
     const detail = await _loadRuntimeDetail(fetch, workspaceId, runtimeId, init);
     if (!current()) return;
@@ -195,10 +217,19 @@
       { diagnosticLabel: 'Workspace API', maxResponseBytes: 1024 * 1024 },
     );
     if (!current()) return;
-    if (!detail.data || workspace?.data?.workspace_id !== workspaceId ||
-        generation !== browserSession.authenticationGeneration || stamp !== browserSession.authenticationStamp) {
+    const session = workspace?.data && await loadWhoami(init.signal ?? undefined).catch(() => null);
+    if (!current()) return;
+    if (!detail.data || workspace?.data?.workspace_id !== workspaceId || !session) {
       publicKey = '';
-      recovery = { source, reason, state: 'failed' };
+      recovery = { ...request, state: 'failed' };
+      return;
+    }
+    if (!session.actor || !auth.session?.actor ||
+        session.authentication_reference !== auth.session.authentication_reference ||
+        session.actor.account_id !== auth.session.actor.account_id ||
+        session.actor.user_id !== auth.session.actor.user_id) {
+      publicKey = '';
+      recovery = { ...request, state: 'session-changed' };
       return;
     }
     if (!workspace.data.permissions.manage_runtimes) publicKey = '';
@@ -208,7 +239,7 @@
       editingMetadata = false;
     }
     recovery = {
-      source, reason, state: 'loaded',
+      source, reason, auth, state: 'loaded',
       fresh: { ...source, workspace: workspace.data, runtimeDetail: detail.data, runtimeDetailError: null },
     };
   }
@@ -286,6 +317,7 @@
     const action = trustAction(trust.status);
 
     const operation = routeFence.capture(data.runtimeId);
+    const auth = captureAuth();
     if (conflict?.state === 'loaded') recovery = { ...conflict, state: 'dismissed' };
     busyAction = 'trust';
     try {
@@ -317,7 +349,7 @@
     } catch (error) {
       if (!isCurrentRoute(operation)) return;
       if (error instanceof RuntimeTrustConflictError) {
-        await reloadTrust(error.conflict.error);
+        await reloadTrust(error.conflict.error, auth);
       } else if (error instanceof RuntimeTrustRequestError && error.field === 'public_key') {
         fieldError = error.message;
       } else {
@@ -344,6 +376,7 @@
     requestError = null;
     successMessage = null;
     const operation = routeFence.capture(data.runtimeId);
+    const auth = captureAuth();
     if (conflict?.state === 'loaded') recovery = { ...conflict, state: 'dismissed' };
     busyAction = 'revoke';
     const request: RevokeRuntimeTrustKeyRequest = {
@@ -367,7 +400,7 @@
     } catch (error) {
       if (!isCurrentRoute(operation)) return;
       if (error instanceof RuntimeTrustConflictError) {
-        await reloadTrust(error.conflict.error);
+        await reloadTrust(error.conflict.error, auth);
       } else {
         requestError = error instanceof Error ? error.message : 'Runtime trust revoke failed.';
       }
@@ -491,11 +524,16 @@
       <p class="section-state" role="status">
         {#if conflict.state === 'loading'}Reloading Runtime trust…
         {:else if conflict.state === 'loaded'}Runtime trust has been reloaded.
+        {:else if conflict.state === 'session-changed'}Your session changed. Reload the page to check Runtime trust.
         {:else}Runtime trust could not be reloaded.{/if}
       </p>
       {#if conflict.state === 'failed'}
         <div class="settings-action-row">
-          <button type="button" onclick={() => conflict && reloadTrust(conflict.reason)}>Reload Runtime trust</button>
+          <button type="button" onclick={() => conflict && reloadTrust(conflict.reason, conflict.auth)}>Reload Runtime trust</button>
+        </div>
+      {:else if conflict.state === 'session-changed'}
+        <div class="settings-action-row">
+          <button type="button" onclick={() => location.reload()}>Reload page</button>
         </div>
       {/if}
     </div>
