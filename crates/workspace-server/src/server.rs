@@ -14622,8 +14622,9 @@ impl server_api::ServerApi for ServerApiContractService {
         event_ref: String,
         request: server_api::TicketPostEditRequest,
     ) -> std::result::Result<TicketDetail, server_api::RepositoryApiError> {
+        let api = self.workspace_api()?;
         let Json(mut detail) = scoped_edit_ticket_post(
-            self.workspace_api()?.clone(),
+            api.clone(),
             context.clone(),
             workspace_id.clone(),
             id,
@@ -14632,14 +14633,10 @@ impl server_api::ServerApi for ServerApiContractService {
         )
         .await
         .map_err(ApiError::into_repository_api_error)?;
-        project_ticket_viewer_eligibility(
-            self.workspace_api()?,
-            &workspace_id,
-            &context,
-            &mut detail,
-        )
-        .await
-        .map_err(ApiError::into_repository_api_error)?;
+        project_ticket_viewer_eligibility(api, &workspace_id, &context, &mut detail)
+            .await
+            .map_err(ticket_post_edit::projection_error)
+            .map_err(ApiError::into_repository_api_error)?;
         Ok(detail)
     }
 
@@ -17928,7 +17925,7 @@ async fn scoped_edit_ticket_post(
                     },
                 },
             )?;
-            browser_ticket_detail(&api, &id).map_err(|_| ticket_post_edit::projection_error())
+            browser_ticket_detail(&api, &id).map_err(ticket_post_edit::projection_error)
         })
         .await
 }

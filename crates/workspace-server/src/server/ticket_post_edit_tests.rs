@@ -429,3 +429,84 @@ async fn browser_edit_distinguishes_required_read_failure_from_missing_post_and_
     assert_eq!(current["body"], "saved");
     assert_eq!(current["body_truncated"], false);
 }
+
+#[tokio::test]
+async fn signed_edit_distinguishes_editor_denial_from_denied_projection_after_commit() {
+    let dir = tempfile::tempdir().unwrap();
+    init_clean_git_workspace(dir.path());
+    let (mut api, _) = subject_test_api_with_recording_backend(dir.path()).await;
+    configure_runtime_request_auth(
+        &mut api,
+        &EMBEDDED_RUNTIME_REQUEST_IDENTITY,
+        EMBEDDED_WORKER_RUNTIME_ID,
+    );
+    let (subject, writer) = participant(&api, "projection-writer").await;
+    // Allow the post itself, not the independent relation read required by detail.
+    set_test_subject_policy_as_owner(
+        &api,
+        &subject,
+        test_operation_assignment(&api, &["ticket.read", "ticket.edit_post"]),
+        Default::default(),
+    );
+    let backend = browser_ticket_backend(&api).unwrap();
+    let id = backend
+        .create(ticket::NewTicket::new("Private detail"))
+        .unwrap()
+        .id;
+    let mut event = ticket::NewTicketEvent::new(TicketEventKind::Comment, "Original text");
+    event.author = Some(format!("worker:{}/{}", writer.runtime_id, writer.worker_id));
+    backend.add_event(id.clone().into(), event).unwrap();
+    let ticket = backend.show(id.clone().into()).unwrap();
+    let post = ticket.events.last().unwrap();
+    let path = post_route(&id, &post.event_ref);
+    let signed = |worker: &RuntimeWorkerRef, method: &str, body: Vec<u8>| {
+        runtime_source_request(
+            &EMBEDDED_RUNTIME_REQUEST_IDENTITY,
+            Some(&worker.worker_id),
+            method,
+            &path,
+            body,
+        )
+    };
+    let patch = |worker: &RuntimeWorkerRef, body: &str| {
+        signed(worker, "PATCH", serde_json::to_vec(&json!({
+        "expected_body_digest": crate::authority::ticket_post_body_digest(post.body.as_str()), "body": body,
+    })).unwrap())
+    };
+    let (other_subject, other) = participant(&api, "projection-other").await;
+    extend_test_subject_operations(&api, &other_subject, &["ticket.edit_post"]);
+    let denied = response(&api, patch(&other, "not allowed"), StatusCode::FORBIDDEN).await;
+    assert!(
+        !denied
+            .to_string()
+            .contains("ticket_post_projection_unavailable")
+    );
+    let before = response(&api, signed(&writer, "GET", vec![]), StatusCode::OK).await;
+    assert_eq!(before["body"], "Original text");
+    let projected = response(
+        &api,
+        patch(&writer, "Saved privately"),
+        StatusCode::FORBIDDEN,
+    )
+    .await;
+    let current = response(&api, signed(&writer, "GET", vec![]), StatusCode::OK).await;
+    assert_eq!(current["event_ref"], post.event_ref);
+    assert_eq!(current["body"], "Saved privately");
+    assert_eq!(current["body_truncated"], false);
+    assert_eq!(
+        projected["diagnostics"][0]["code"], "ticket_post_projection_unavailable",
+        "{projected}"
+    );
+    let message = projected["message"].as_str().unwrap();
+    assert!(message.contains("transaction succeeded"));
+    assert!(Uuid::parse_str(message.split_whitespace().last().unwrap()).is_ok());
+    for private in [
+        id.as_str(),
+        "Private detail",
+        "Saved privately",
+        "parent_link",
+        "ticket.relation.read",
+    ] {
+        assert!(!projected.to_string().contains(private));
+    }
+}
