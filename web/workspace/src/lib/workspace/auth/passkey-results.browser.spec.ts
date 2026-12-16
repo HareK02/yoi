@@ -6,6 +6,7 @@ import { BrowserAuth } from "./browser-session.svelte.ts";
 import { browserSession, sessionMutation } from "./session-state.ts";
 import { addPasskey, loginWithPasskey, logout } from "./api.ts";
 import {
+  authDenial,
   authUser,
   credentialFixture,
   loginOptions,
@@ -540,7 +541,7 @@ for (const phase of ["options", "complete"] as const) {
 }
 for (
   const code of [
-    "passkey_authentication_changed",
+    "passkey_registration_binding_mismatch",
     "webauthn_registration_verification_failed",
   ] as const
 ) {
@@ -551,21 +552,20 @@ for (
     fetcher.mockImplementation((input, init) =>
       String(input).endsWith("/complete")
         ? Promise.resolve(
-          Response.json({
-            message: `${code}: RAW-EXCEPTION-BODY`,
-            secret: "RAW-TOKEN",
-          }, { status: 401 }),
+          Response.json(authDenial(code, "RAW-EXCEPTION-BODY"), {
+            status: 400,
+          }),
         )
         : request(input, init)
     );
     expect(await auth.run("Waiting", "Added", addPasskey)).toBe(false);
     expect(auth.error).not.toContain("RAW-");
     expect(auth.error).toContain(
-      code === "passkey_authentication_changed"
+      code === "passkey_registration_binding_mismatch"
         ? "session-changed"
         : "rejected",
     );
-    expect(auth.error).toContain("HTTP-401");
+    expect(auth.error).toContain("HTTP-400");
     expect(auth.error).not.toContain("Completion was not sent");
   });
 }
@@ -645,4 +645,27 @@ test("session failure after saved addition is not rejection or login; keep recei
   expect(auth.additionAttempt).not.toBeNull();
   expect(auth.additionSaved).toBe(false);
   expect(completions).toBe(1);
+});
+
+test("current authenticated whoami cannot confirm a login with a message-only refusal", async () => {
+  const { auth, fetcher, state } = harness();
+  state.user = null;
+  await auth.refresh();
+  const original = fetcher.getMockImplementation()!;
+  fetcher.mockImplementation(async (input, init) => {
+    if (!String(input).endsWith("/complete")) return original(input, init);
+    state.user = authUser;
+    return Response.json({
+      message: "webauthn_login_verification_failed: RAW-EXCEPTION-BODY",
+      secret: "RAW-TOKEN",
+    }, { status: 400 });
+  });
+  expect(await auth.run("Waiting", "Logged in", loginWithPasskey)).toBe(false);
+  expect(auth.actor?.user_id).toBe(authUser.user_id);
+  expect(auth.status).toBe("");
+  expect(auth.error).toContain("result is unknown");
+  expect(auth.error).not.toMatch(/RAW-|rejected|did not accept/);
+  expect(
+    fetcher.mock.calls.filter(([path]) => String(path).endsWith("/complete")),
+  ).toHaveLength(1);
 });

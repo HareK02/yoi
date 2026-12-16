@@ -153,19 +153,19 @@ test("pending ceremony never exposes activation or workspace actions and explici
   await fireEvent.click(
     screen.getByRole("button", { name: "Cancel registration" }),
   );
-  await screen.findByRole("alert");
+  await screen.findByText(/Completion was not sent/);
   expect(fetcher.mock.calls.length).toBe(1);
   expect(
     (screen.getByLabelText("Activation code") as HTMLInputElement).disabled,
   ).toBe(false);
 });
 for (const mode of ["cancel", "unknown"] as const) {
-  test(`${mode} does not claim active or echo diagnostics and offers login-first recovery`, async () => {
+  test(`${mode} does not claim active or echo diagnostics and distinguishes dispatch`, async () => {
     boundary(mode);
     render(Activate);
     await submit();
     await waitFor(() =>
-      expect(screen.getByRole("alert").textContent).toContain("Passkey login")
+      expect(screen.getByRole("alert").textContent).toContain(mode === "cancel" ? "completion was not sent" : "Do not register again")
     );
     expect(screen.getByRole("alert").textContent).not.toContain(
       "private diagnostic",

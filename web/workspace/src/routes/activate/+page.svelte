@@ -9,6 +9,7 @@
 
   let handle = $state('');
   let code = $state('');
+  let completionSent = false;
   let busy = $state(false);
   let error = $state('');
   let user = $state<AuthUser | null>(null);
@@ -24,7 +25,8 @@
     const authGeneration = browserSession.authenticationGeneration;
     const authStamp = browserSession.authenticationStamp;
     controller = new AbortController(); busy = true; error = '';
-    const pending = activateWithPasskey(handle, code, controller.signal);
+    completionSent = false;
+    const pending = activateWithPasskey(handle, code, controller.signal, () => { completionSent = true; });
     code = '';
     try {
       const confirmed = await pending;
@@ -36,13 +38,16 @@
       if (current !== generation) return;
       const outcome = failure instanceof ActivationError ? failure.outcome : 'unknown';
       error = outcome === 'saved' ? savedPasskeyMessage
-        : outcome === 'rejected' ? 'The server rejected the request. Check the ID and code. If a previous attempt was uncertain, try Passkey login first.'
-        : 'Registration completion could not be confirmed. If you completed the Passkey prompt, check the Passkey login page first. Otherwise re-enter the ID and code to restart. Ask your administrator to reissue if the code expired, was locked or was replaced.';
+        : outcome === 'not-sent' ? 'Registration completion was not sent. Check the ID, code and passkey prompt.'
+        : outcome === 'rejected' ? 'The server rejected the request. Check the ID and code. This does not confirm any earlier attempt.'
+        : 'Registration completion could not be confirmed. Do not register again. Check Registered keys in Account or ask your administrator. Passkey login only checks current access.';
     } finally { if (current === generation) { code = ''; busy = false; controller = null; } }
   }
   function cancel() {
     ++generation; controller?.abort(); controller = null; code = ''; busy = false;
-    error = 'Registration stopped; completion is not confirmed. If you completed the Passkey prompt, check the Passkey login page first. Otherwise re-enter the ID and code to restart.';
+    error = completionSent
+      ? 'Stopped waiting. The registration result is unknown. Do not register again. Check Registered keys in Account.'
+      : 'Registration stopped. Completion was not sent.';
   }
   onMount(() => {
     const clear = () => { ++generation; controller?.abort(); code = ''; busy = false; };
@@ -60,7 +65,7 @@
     <p>Choose your saved Passkey for future logins; no account ID is needed. The activation code can no longer be used.</p>
     <a href="/account">Open Account</a>
   {:else}
-    <p>Enter the ID and one-time code provided by your hosting administrator. You must register a discoverable Passkey before this account can be used. Use a device or key that can save passkeys and verify you with a PIN or biometrics. If unsupported or cancelled, the account stays pending; retry with a supported device.</p>
+    <p>Enter the ID and one-time code provided by your hosting administrator. You must register a discoverable Passkey before this account can be used. Use a device or key that can save passkeys and verify you with a PIN or biometrics. If your device is unsupported, use a supported device.</p>
     <form onsubmit={(event) => { event.preventDefault(); void activate(); }} autocomplete="off">
       <label for="activation-handle">Account ID (handle)</label>
       <input id="activation-handle" bind:value={handle} required maxlength="128" autocomplete="off" autocapitalize="off" spellcheck="false" disabled={busy} />
@@ -74,8 +79,8 @@
     </form>
     {#if busy}<p role="status">Passkey registration pending. Account activation has not been confirmed.</p>{/if}
     {#if error}<p role="alert" class="error">{error}</p>{/if}
-    <a href="/login">Already registered or completion uncertain? Log in with a Passkey</a>
-    <details><summary>Restart or get a new code</summary><p>Allow the browser’s Passkey prompt and save a Passkey. Only a confirmed completion signs you in; checking the code alone gives no normal session, Workspace access or device approval. After cancellation or reload, enter the ID and code again. A correct code is not consumed by starting the prompt. If a request lost its response, try Passkey login before restarting. If no Passkey works, ask your administrator to reissue for the pending ID; reissue invalidates the old code and prompt. This works even when self-registration is disabled.</p></details>
+    <a href="/login">Log in with a Passkey for current access</a>
+    <details><summary>Restart or get a new code</summary><p>Allow the browser’s Passkey prompt and save a Passkey. Only a confirmed completion signs you in; checking the code alone gives no normal session, Workspace access or device approval. If completion was not sent, enter the ID and code again. A correct code is not consumed by starting the prompt. A new login checks current access only, not an earlier registration. If no Passkey works, ask your administrator to reissue for the pending ID; reissue invalidates the old code and prompt. This works even when self-registration is disabled.</p></details>
   {/if}
 </div>
 

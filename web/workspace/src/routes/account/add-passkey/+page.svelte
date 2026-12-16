@@ -6,6 +6,7 @@
   import '#lib/workspace/auth/auth-page.css';
   let handle = $state('');
   let code = $state('');
+  let completionSent = false;
   let busy = $state(false);
   let error = $state('');
   let user = $state<AuthUser | null>(null);
@@ -17,7 +18,8 @@
     const current = ++serial;
     const abort = new AbortController(); controller = abort;
     busy = true; error = '';
-    const pending = redeemAdditionCode(handle, code, abort.signal); code = '';
+    completionSent = false;
+    const pending = redeemAdditionCode(handle, code, abort.signal, () => { completionSent = true; }); code = '';
     try {
       const confirmed = await pending;
       if (current !== serial) return;
@@ -30,7 +32,9 @@
   }
   function cancel() {
     ++serial; controller?.abort(); controller = null; code = ''; busy = false;
-    error = 'Stopped waiting; completion is not confirmed. If you saved a key, try passkey login first. Otherwise re-enter your ID and code to restart.';
+    error = completionSent
+      ? 'Stopped waiting. The registration result is unknown. Do not register again. Check Registered keys in Account.'
+      : 'Registration stopped. Completion was not sent.';
   }
   onMount(() => {
     origin = window.location.origin;
@@ -62,7 +66,7 @@
       {#if busy}<button type="button" onclick={cancel}>Stop waiting</button>{/if}
     </form>
     {#if error}<p role="alert" class="error">{error}</p>{/if}
-    <p class="muted">After cancellation, re-enter the ID and code. If completion is uncertain, try normal passkey login first. For an expired, revoked or replaced code, return to the original Account page to generate another. If this browser is signed in to another account, use a separate profile or private window.</p>
+    <p class="muted">If completion was not sent, re-enter the ID and code. A new login checks current access only. For an expired, revoked or replaced code, return to the original Account page to generate another. If this browser is signed in to another account, use a separate profile or private window.</p>
     <a href="/login">Already saved a key? Log in with a passkey</a>
   {/if}
 </div>

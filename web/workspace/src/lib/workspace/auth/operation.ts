@@ -109,7 +109,7 @@ export function classifyAuthFailure(
   );
 }
 export const savedPasskeyMessage =
-  "Passkey saved. The expected browser session is not confirmed. Do not register again. Use Passkey login with this key, then check Registered keys in Account.";
+  "Passkey saved. The expected browser session is not confirmed. Do not register again. Use Passkey login for current access, then check Registered keys in Account.";
 
 export function operationErrorMessage(
   error: AuthOperationError,
@@ -145,8 +145,8 @@ export function operationErrorMessage(
     : enrollment === "addition"
     ? "The addition result is unknown. Use Check addition result or review Registered keys in Account before adding another key."
     : enrollment === "registration"
-    ? "The registration result is unknown. Do not register again. Try Passkey login with this key, then check Registered keys in Account."
-    : "Completion may already have reached the server. Its result is unknown; check the operation result before adding another key. Stopping the browser does not undo a submitted request.";
+    ? "The registration result is unknown. Do not register again. Check Registered keys in Account. A new login only checks current access."
+    : "Completion may already have reached the server. Its result is unknown. Checking the current session cannot confirm this login.";
   return `${reason[error.reason]} ${outcome} [${error.stage}/${error.reason}${
     error.httpStatus ? `/HTTP-${error.httpStatus}` : ""
   }]`;

@@ -22,7 +22,9 @@ export type BrowserSession =
 export function authErrorMessage(error: unknown): string {
   if (error instanceof AuthOperationError) return operationErrorMessage(error);
   if (error instanceof AuthRequestError) {
-    return `Authentication request was rejected (${error.status}). Check your session or restart the operation.`;
+    return error.evidence === "rejected" || error.evidence === "session-changed"
+      ? `Authentication request was rejected (${error.status}). Check your session.`
+      : `Authentication result could not be confirmed (${error.status}). Check your current session.`;
   }
   // 例外本文/causeや外部応答は表示にも診断にも複写しない。
   return "Authentication could not be confirmed. Check your session and the operation result before retrying.";

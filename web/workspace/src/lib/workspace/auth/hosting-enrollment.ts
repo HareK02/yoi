@@ -2,7 +2,7 @@ import type {
   PasskeyAdditionOptionsRequest,
   PasskeyRegistrationCompleteRequest,
 } from "#lib/generated/auth-api.ts";
-import { passkeySaved, readBoundedAuthResponseJson } from "./api.ts";
+import { AuthRequestError, readAuthJson } from "./api.ts";
 import {
   type AuthUser,
   parseAuthUserResponse,
@@ -59,17 +59,18 @@ export async function enrollHostingPasskey(
         },
         body: JSON.stringify(body),
       });
-      if (!response.ok) {
-        if (response.status >= 400 && response.status < 500) {
-          outcome = "rejected";
+      try {
+        return await readAuthJson(path, response, body ? "POST" : "GET");
+      } catch (error) {
+        if (error instanceof AuthRequestError) {
+          if (error.evidence === "saved") return saved;
+          if (
+            error.evidence === "rejected" ||
+            error.evidence === "session-changed"
+          ) outcome = "rejected";
         }
-        if (completing && response.status === 500) {
-          const body = await readBoundedAuthResponseJson(response);
-          if (passkeySaved(response.status, body)) return saved;
-        } else await response.body?.cancel();
-        throw new Error("Setup request rejected");
+        throw error;
       }
-      return await readBoundedAuthResponseJson(response);
     };
     const identity = parseWhoamiResponse(await request("/api/auth/whoami"));
     if (
@@ -105,8 +106,13 @@ export async function enrollHostingPasskey(
         sessionUnconfirmed: true,
       };
     }
+    const { user } = parseAuthUserResponse(result);
+    if (
+      user.user_id !== identity.actor.user_id ||
+      user.account_id !== identity.actor.account_id
+    ) throw new Error("Setup identity mismatch");
     return {
-      user: parseAuthUserResponse(result).user,
+      user,
       sessionUnconfirmed: false,
     };
   } catch {

@@ -324,6 +324,7 @@ test("normal login needs no account ID and links separate registration and code 
     .toBe(false);
   await submit("Log in with passkey");
   await waitFor(() => expect(posted(fetcher)).toHaveLength(2));
+  await waitFor(() => expect(goto).toHaveBeenCalledOnce());
   expect(posted(fetcher)[0].body).toEqual({
     browser_origin: window.location.origin,
   });
@@ -483,7 +484,7 @@ for (const policy of [false, "error", "loading"] as const) {
   });
 }
 
-test("policy disabled during WebAuthn rejects registration, reloads policy and never falls back to addition", async () => {
+test("empty response when policy disabled during WebAuthn leaves registration unknown, reloads policy and never falls back to addition", async () => {
   const { fetcher, create, state } = boundary();
   const credential = gate<Credential | null>();
   create.mockReturnValueOnce(credential.promise);
@@ -493,7 +494,7 @@ test("policy disabled during WebAuthn rejects registration, reloads policy and n
   await waitFor(() => expect(create).toHaveBeenCalledOnce());
   state.completeStatus = 403;
   credential.resolve(credentialFixture());
-  await screen.findByText(/\[complete\/rejected\/HTTP-403\]/);
+  await screen.findByText(/\[complete\/invalid-response\/HTTP-403\]/);
   await screen.findByText(/New account registration is disabled/);
   expect(screen.queryByRole("button", { name: "Register new account" }))
     .toBeNull();
@@ -659,7 +660,7 @@ test("expired addition revokes stale identity without silently retrying as regis
   await fireEvent.click(
     await screen.findByRole("button", { name: "Add passkey to alice" }),
   );
-  await screen.findByText(/server rejected the request or verification/);
+  await screen.findByText(/addition result is unknown/);
   await screen.findByRole("link", { name: "Log in to your account" });
   expect(screen.queryByRole("button", { name: /Add passkey/ })).toBeNull();
   expect(
@@ -854,7 +855,7 @@ for (const status of [401, 410]) {
       (await screen.findByRole("button", { name: "Approve device login" }))
         .closest("form")!,
     );
-    await screen.findByText(/Authentication request was rejected/);
+    await screen.findByText(/Authentication result could not be confirmed/);
     expect(screen.getByRole("alert").textContent).toContain("(" + status + ")");
     expect(
       screen.queryByText("Device login approved. You can return to the CLI."),
@@ -881,7 +882,7 @@ test("Account identity verification rejects a different selected owner without i
   const bob = { ...authUser, user_id: "user-bob", account_id: "account-bob", handle: "bob", display_name: "Bob" };
   fetcher.mockImplementation(async (input, init) => {
     const path = String(input);
-    if (path === "/api/auth/passkeys/addition-code/status") return Response.json({ user: switched ? bob : authUser, public_urls: [window.location.origin], active: null });
+    if (path === "/api/auth/passkeys/addition-code") return Response.json({ user: switched ? bob : authUser, public_urls: [window.location.origin], active: null });
     if (path === "/api/auth/passkeys/login/complete") {
       switched = true;
       return Response.json({ user: bob, authentication_reference: "bob-session" });
@@ -894,8 +895,9 @@ test("Account identity verification rejects a different selected owner without i
   await waitFor(() => expect((verify as HTMLButtonElement).disabled).toBe(false));
   await fireEvent.click(verify);
   await waitFor(() => expect(switched).toBe(true));
-  await screen.findByRole("alert");
+  await screen.findByText(/expected browser session is not confirmed/);
+  await screen.findByText(/Registered keys could not be confirmed/);
   expect(screen.queryByText("Identity verified. You can now generate an addition code.")).toBeNull();
-  expect(posted(fetcher).some(entry => entry.path === "/api/auth/passkeys/addition-code/issue")).toBe(false);
+  expect(posted(fetcher).some(entry => entry.path === "/api/auth/passkeys/addition-code")).toBe(false);
   expect(posted(fetcher).find(entry => entry.path === "/api/auth/passkeys/login/options")?.body).toEqual({ browser_origin: window.location.origin });
 });

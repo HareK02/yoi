@@ -33,8 +33,13 @@ import {
   recordAdditionAttempt,
 } from "./operation.ts";
 
+import { type AuthEvidence, authEvidence } from "./response.ts";
+
 export class AuthRequestError extends Error {
-  constructor(readonly status: number, readonly code: string | null = null) {
+  constructor(
+    readonly status: number,
+    readonly evidence: AuthEvidence = "unknown",
+  ) {
     super(`Auth request failed (${status}).`);
   }
 }
@@ -50,7 +55,7 @@ export async function readBoundedAuthResponseJson(
   if (contentLength !== null) {
     const parsed = Number(contentLength);
     if (
-      !Number.isSafeInteger(parsed) || parsed < 0 ||
+      !/^\d+$/.test(contentLength) || !Number.isSafeInteger(parsed) ||
       parsed > MAX_AUTH_RESPONSE_BYTES
     ) {
       await response.body?.cancel();
@@ -85,6 +90,12 @@ export async function readBoundedAuthResponseJson(
     reader.releaseLock();
   }
 
+  if (
+    contentLength !== null && !response.headers.has("content-encoding") &&
+    Number(contentLength) !== totalBytes
+  ) {
+    throw new AuthResponseError("Invalid auth response length.");
+  }
   const bytes = new Uint8Array(totalBytes);
   let offset = 0;
   for (const chunk of chunks) {
@@ -102,10 +113,34 @@ export async function readBoundedAuthResponseJson(
   }
 }
 
-// complete の専用エラーだけが登録の確定を示す。本文の文言や一般の 5xx は根拠にしない。
-export function passkeySaved(status: number, body: unknown): boolean {
-  return status === 500 && typeof body === "object" && body !== null &&
-    (body as { error?: unknown }).error === "passkey_saved_session_unconfirmed";
+export async function readAuthJson(
+  path: string,
+  response: Response,
+  method = "POST",
+): Promise<unknown> {
+  const { status } = response;
+  let value: unknown;
+  try {
+    if (
+      !/^application\/json(?:\s*;\s*charset=utf-8)?$/i.test(
+        response.headers.get("content-type") ?? "",
+      )
+    ) {
+      await response.body?.cancel();
+      throw new AuthResponseError();
+    }
+    value = await readBoundedAuthResponseJson(response);
+  } catch {
+    // 読取り中の例外にも本文が含まれ得る。statusは診断用で、拒否の根拠ではない。
+    throw new AuthRequestError(status);
+  }
+  if (status !== 200) {
+    throw new AuthRequestError(
+      status,
+      authEvidence(path, status, value, method),
+    );
+  }
+  return value;
 }
 
 async function requestJson(path: string, init?: RequestInit): Promise<unknown> {
@@ -120,33 +155,7 @@ async function requestJson(path: string, init?: RequestInit): Promise<unknown> {
       ...(init?.headers ?? {}),
     },
   });
-  if (!response.ok) {
-    let code: string | null = null;
-    try {
-      const value = await readBoundedAuthResponseJson(response);
-      if (passkeySaved(response.status, value)) {
-        code = "passkey_saved_session_unconfirmed";
-      }
-      const message = typeof value === "object" && value !== null
-        ? (value as { message?: unknown }).message
-        : null;
-      if (!code && typeof message === "string") {
-        code = [
-          "auth_required",
-          "passkey_authentication_changed",
-          "passkey_registration_binding_mismatch",
-          "webauthn_registration_verification_failed",
-          "webauthn_login_verification_failed",
-          "invalid_passkey_challenge",
-          "expired_passkey_challenge",
-          "self_registration_disabled",
-          "passkey_activation_required",
-        ].find((code) => message.startsWith(code + ":")) ?? null;
-      }
-    } catch { /* 本文・解析例外は保存しない。statusだけでも失敗として扱う。 */ }
-    throw new AuthRequestError(response.status, code);
-  }
-  return await readBoundedAuthResponseJson(response);
+  return await readAuthJson(path, response, init?.method ?? "GET");
 }
 
 export async function loadWhoami(
@@ -258,45 +267,43 @@ async function createPasskey(
     signal?.throwIfAborted();
     return result;
   } catch (error) {
-    if (error instanceof AuthRequestError) {
-      if (sent && error.code === "passkey_saved_session_unconfirmed") {
-        throw new AuthOperationError(
-          stage,
-          "session-unconfirmed",
-          "saved-session-unconfirmed",
-          error.status,
-        );
-      }
-      if (error.status >= 500) {
-        throw new AuthOperationError(
-          stage,
-          "transport",
-          sent ? "unknown" : "not-sent",
-          error.status,
-        );
-      }
-      throw new AuthOperationError(
-        stage,
-        error.code === "auth_required" ||
-          error.code === "passkey_authentication_changed" ||
-          error.code === "passkey_registration_binding_mismatch"
-          ? "session-changed"
-          : "rejected",
-        sent ? "rejected" : "not-sent",
-        error.status,
-      );
-    }
-    if (
-      error instanceof AuthResponseError || error instanceof AuthPayloadError
-    ) {
-      throw new AuthOperationError(
-        stage,
-        stage === "conversion" ? "conversion" : "invalid-response",
-        sent ? "unknown" : "not-sent",
-      );
-    }
-    throw classifyAuthFailure(error, stage, sent);
+    throw passkeyFailure(error, stage, sent);
   }
+}
+
+function passkeyFailure(
+  error: unknown,
+  stage: AuthStage,
+  sent: boolean,
+): AuthOperationError {
+  if (error instanceof AuthRequestError) {
+    const { evidence, status } = error;
+    if (sent && evidence === "saved") {
+      return new AuthOperationError(
+        stage,
+        "session-unconfirmed",
+        "saved-session-unconfirmed",
+        status,
+      );
+    }
+    const rejected = evidence === "rejected" || evidence === "session-changed";
+    return new AuthOperationError(
+      stage,
+      rejected ? evidence : status >= 500 ? "transport" : "invalid-response",
+      !sent ? "not-sent" : rejected ? "rejected" : "unknown",
+      status,
+    );
+  }
+  if (
+    error instanceof AuthResponseError || error instanceof AuthPayloadError
+  ) {
+    return new AuthOperationError(
+      stage,
+      stage === "conversion" ? "conversion" : "invalid-response",
+      sent ? "unknown" : "not-sent",
+    );
+  }
+  return classifyAuthFailure(error, stage, sent);
 }
 
 export async function loginWithPasskey(
@@ -351,28 +358,7 @@ async function authenticateWithPasskey(
     signal?.throwIfAborted();
     return result;
   } catch (error) {
-    if (error instanceof AuthRequestError) {
-      throw new AuthOperationError(
-        stage,
-        error.code === "auth_required" ||
-          error.code === "passkey_authentication_changed" ||
-          error.code === "passkey_registration_binding_mismatch"
-          ? "session-changed"
-          : "rejected",
-        sent ? error.status >= 500 ? "unknown" : "rejected" : "not-sent",
-        error.status,
-      );
-    }
-    if (
-      error instanceof AuthResponseError || error instanceof AuthPayloadError
-    ) {
-      throw new AuthOperationError(
-        stage,
-        stage === "conversion" ? "conversion" : "invalid-response",
-        sent ? "unknown" : "not-sent",
-      );
-    }
-    throw classifyAuthFailure(error, stage, sent);
+    throw passkeyFailure(error, stage, sent);
   }
 }
 
