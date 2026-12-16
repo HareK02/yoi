@@ -63,7 +63,12 @@ impl Pages {
     }
 }
 
-fn terminal(status: CommandStatus, stdout: u64, stderr: u64, exit: Option<i32>) -> CommandTerminal {
+pub(super) fn terminal(
+    status: CommandStatus,
+    stdout: u64,
+    stderr: u64,
+    exit: Option<i32>,
+) -> CommandTerminal {
     CommandTerminal {
         status,
         exit_code: exit,

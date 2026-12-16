@@ -5663,6 +5663,7 @@ dependencies = [
  "filetime",
  "flate2",
  "fs-operation",
+ "futures",
  "html5ever",
  "jsonschema",
  "manifest",

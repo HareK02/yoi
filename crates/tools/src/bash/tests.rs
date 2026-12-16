@@ -7,12 +7,14 @@ use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use workdir::*;
 
 mod immediate;
+mod terminal;
 
 #[derive(Debug)]
 enum OutputMode {
     Delayed,
     Hung,
     Immediate(Arc<immediate::Pages>),
+    Terminal { page: CommandOutput, hold: bool },
 }
 
 #[derive(Debug)]
@@ -28,6 +30,7 @@ struct Provider {
     entered_start: tokio::sync::Notify,
     release_start: tokio::sync::Notify,
     cancelled: tokio::sync::Notify,
+    hold_ack: std::sync::atomic::AtomicBool,
     terminal_observed: tokio::sync::Notify,
 }
 
@@ -79,6 +82,13 @@ impl WorkdirSession for Provider {
         self.reads.fetch_add(1, Ordering::SeqCst);
         match &self.output {
             OutputMode::Hung => return std::future::pending().await,
+            OutputMode::Terminal { page, hold } => {
+                self.terminal_observed.notify_one();
+                if *hold {
+                    self.cancelled.notified().await;
+                }
+                return Ok(page.clone());
+            }
             OutputMode::Immediate(pages) => {
                 let page = pages.read(request, self.cancels.load(Ordering::SeqCst) != 0);
                 if page.terminal.is_some() {
@@ -113,6 +123,9 @@ impl WorkdirSession for Provider {
     async fn cancel_command(&self, _: CommandHandle) -> Result<(), WorkdirError> {
         self.cancels.fetch_add(1, Ordering::SeqCst);
         self.cancelled.notify_one();
+        if self.hold_ack.load(Ordering::SeqCst) {
+            return std::future::pending().await;
+        }
         Ok(())
     }
     async fn close(&self) -> Result<(), WorkdirError> {
@@ -153,6 +166,7 @@ fn fixture_with_output(
         entered_start: tokio::sync::Notify::new(),
         release_start: tokio::sync::Notify::new(),
         cancelled: tokio::sync::Notify::new(),
+        hold_ack: Default::default(),
         terminal_observed: tokio::sync::Notify::new(),
     });
     let bash = BashTool::new(

@@ -242,12 +242,7 @@ impl WipOperationHandler for Run {
             .execute_result(&input.to_string(), ctx.execution)
             .await
             .map_err(tool_error)?;
-        if result.cancelled {
-            return Err(WipOperationError::Cancelled(result.tool_output()));
-        }
-        if result.metadata.terminal.status == Some(workdir::CommandStatus::TimedOut) {
-            return Err(WipOperationError::Interrupted(result.tool_output()));
-        }
+        result.check_interruption().map_err(tool_error)?;
         // Entry fields are typed by the native Descriptor. No display-string parsing is involved.
         Ok(WipOperationOutput::native(Value::Record(BTreeMap::from([
             ("summary".into(), Value::String(result.summary.clone())),

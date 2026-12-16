@@ -65,6 +65,43 @@ struct ActiveCommand {
     execution_nonce: u64,
     session: WorkdirSessionHandle,
     handle: CommandHandle,
+    cancellation: Arc<Mutex<Cancellation>>,
+}
+
+// One observation per registered command. An acknowledgement may arrive after
+// the result snapshot; neither the request nor its reply is a terminal fence.
+#[derive(Clone, Copy, Default, PartialEq, Eq, Debug, Serialize)]
+#[serde(rename_all = "snake_case")]
+enum Cancellation {
+    #[default]
+    NotRequested,
+    Requested,
+    Acknowledged,
+}
+
+impl ActiveCommand {
+    // Mark the request under the registry lock, before awaiting the provider.
+    fn request(&self) -> Self {
+        let mut observation = self.cancellation.lock().unwrap();
+        if *observation == Cancellation::NotRequested {
+            *observation = Cancellation::Requested;
+        }
+        self.clone()
+    }
+
+    async fn cancel(self) -> Result<(), ToolError> {
+        self.session
+            .cancel_command(self.handle)
+            .await
+            .map_err(|error| {
+                crate::WorkdirToolError::operation(
+                    workdir::failure::WorkdirFailureOperation::CommandCancel,
+                    error,
+                )
+            })?;
+        *self.cancellation.lock().unwrap() = Cancellation::Acknowledged;
+        Ok(())
+    }
 }
 
 #[derive(Default)]
@@ -214,7 +251,6 @@ impl BashTool {
             workdir::WorkdirSessionCapability::Command,
         )?;
         let session = selected.session;
-        let cmd_summary = truncate_for_summary(&params.command);
         let execution_id = ctx.execution_id();
         let call_id = ctx.call_id;
         let execution_nonce = {
@@ -242,9 +278,9 @@ impl BashTool {
         // Dropping the caller while start is in flight must not drop ownership
         // between provider admission and local registration. This short owner
         // finishes recovery; an unclaimed returned guard then cancels and drains.
-        let startup_call_id = call_id.clone();
+        let cancellation = Arc::new(Mutex::new(Cancellation::NotRequested));
+        let startup_cancellation = cancellation.clone();
         let startup = tokio::spawn(workdir::diagnostic::inherit(async move {
-            let call_id = startup_call_id;
             let handle = command_start(&guard.session, request)
                 .await
                 .map_err(|error| {
@@ -256,33 +292,27 @@ impl BashTool {
             guard.handle = Some(handle.clone());
             let cancel_after_start = {
                 let mut state = guard.state.lock().unwrap();
-                state.active.insert(
-                    guard.execution_id.clone(),
-                    ActiveCommand {
-                        call_id: call_id.clone(),
-                        execution_nonce,
-                        session: guard.session.clone(),
-                        handle: handle.clone(),
-                    },
-                );
-                state.cancellation_requested.contains(&guard.execution_id)
-                    || state.legacy_cancellation_requested.contains(&call_id)
+                let active = ActiveCommand {
+                    call_id: call_id.clone(),
+                    execution_nonce,
+                    session: guard.session.clone(),
+                    handle: handle.clone(),
+                    cancellation: startup_cancellation,
+                };
+                let exact = state.cancellation_requested.remove(&guard.execution_id);
+                let legacy = state.legacy_cancellation_requested.remove(&call_id);
+                let pending = (exact || legacy).then(|| active.request());
+                state.active.insert(guard.execution_id.clone(), active);
+                pending
             };
-            if cancel_after_start {
-                tokio::time::timeout(
-                    std::time::Duration::from_secs(2),
-                    guard.session.cancel_command(handle.clone()),
-                )
-                .await
-                .map_err(|_| {
-                    ToolError::ExecutionFailed("command cancellation observation expired".into())
-                })?
-                .map_err(|error| {
-                    crate::WorkdirToolError::operation(
-                        workdir::failure::WorkdirFailureOperation::CommandCancel,
-                        error,
-                    )
-                })?;
+            if let Some(active) = cancel_after_start {
+                tokio::time::timeout(std::time::Duration::from_secs(2), active.cancel())
+                    .await
+                    .map_err(|_| {
+                        ToolError::ExecutionFailed(
+                            "command cancellation observation expired".into(),
+                        )
+                    })??;
             }
             Ok::<_, ToolError>((guard, handle))
         }));
@@ -385,36 +415,38 @@ impl BashTool {
             .unwrap()
             .finish_transport(&terminal)
             .map_err(ToolError::ExecutionFailed)?;
-        let cancellation_requested = {
+        {
             let mut state = self.state.lock().unwrap();
             let owns_registration = state
                 .active
                 .get(&execution_id)
                 .is_some_and(|active| active.execution_nonce == execution_nonce);
-            let exact = if owns_registration {
+            if owns_registration {
                 state.active.remove(&execution_id);
-                state.cancellation_requested.remove(&execution_id)
-            } else {
-                false
-            };
-            let legacy = state.legacy_cancellation_requested.remove(&call_id);
-            exact || legacy
-        };
+            }
+        }
         guard.handle = None;
-
-        let timed_out = terminal.status == workdir::CommandStatus::TimedOut;
-        let mut summary =
-            if cancellation_requested || terminal.status == workdir::CommandStatus::Cancelled {
-                format!("$ {cmd_summary} (cancelled)")
-            } else if timed_out {
-                format!("$ {cmd_summary} (timed out after {timeout_secs}s)")
-            } else {
-                match terminal.exit_code {
-                    Some(0) => format!("$ {cmd_summary}"),
-                    Some(code) => format!("$ {cmd_summary} (exit {code})"),
-                    None => format!("$ {cmd_summary} (terminated)"),
-                }
-            };
+        let cancellation = *cancellation.lock().unwrap();
+        let cancelled = terminal.status == workdir::CommandStatus::Cancelled;
+        // Summary survives content pruning. Keep the confirmed facts there,
+        // never a command excerpt, provider prose or bytes from either stream.
+        let mut summary = match terminal.status {
+            workdir::CommandStatus::Cancelled => "$ Bash (cancelled)".to_owned(),
+            workdir::CommandStatus::TimedOut => format!("$ Bash (timed out after {timeout_secs}s)"),
+            workdir::CommandStatus::Failed => "$ Bash (failed)".to_owned(),
+            workdir::CommandStatus::Completed => "$ Bash (completed)".to_owned(),
+            workdir::CommandStatus::Running => unreachable!("validated terminal"),
+        };
+        if let Some(code) = terminal.exit_code {
+            summary.push_str(&format!(" (exit {code})"));
+        }
+        match cancellation {
+            Cancellation::NotRequested => {}
+            Cancellation::Requested => {
+                summary.push_str(" (cancellation requested; acknowledgement unconfirmed)")
+            }
+            Cancellation::Acknowledged => summary.push_str(" (cancellation request acknowledged)"),
+        }
         if let Some(signal) = terminal.signal {
             summary.push_str(&format!(" (signal {signal})"));
         }
@@ -458,8 +490,8 @@ impl BashTool {
                 > (stdout_preview.len() + stderr_preview.len()) as u64,
             metadata,
             timeout_secs,
-            cancelled: cancellation_requested
-                || terminal.status == workdir::CommandStatus::Cancelled,
+            cancelled,
+            cancellation,
         })
     }
 }
@@ -473,10 +505,26 @@ pub struct BashResult {
     pub metadata: BashOutputMetadata,
     /// Validated execution lifetime, distinct from bounded observation waits.
     pub timeout_secs: u64,
+    /// True only for a validated Cancelled command terminal.
     pub cancelled: bool,
+    cancellation: Cancellation,
 }
 
 impl BashResult {
+    /// Both Tool and native WIP callers must interrupt without claiming that
+    /// a command whose terminal won the race was stopped by cancellation.
+    pub fn check_interruption(&self) -> Result<(), ToolError> {
+        if self.cancelled {
+            Err(ToolError::Cancelled(self.tool_output()))
+        } else if self.cancellation != Cancellation::NotRequested
+            || self.metadata.terminal.status == Some(workdir::CommandStatus::TimedOut)
+        {
+            Err(ToolError::Interrupted(self.tool_output()))
+        } else {
+            Ok(())
+        }
+    }
+
     pub fn stdout_source(&self) -> crate::ReadSource {
         crate::ReadSource::BashOutput {
             output_id: self.metadata.id.clone(),
@@ -504,6 +552,8 @@ impl BashResult {
             "stdout_source": self.stdout_source(), "stderr_source": self.stderr_source(),
             "preview_omitted": self.preview_omitted, "output": self.metadata,
             "timeout_secs": self.timeout_secs,
+            "cancellation_requested": self.cancellation != Cancellation::NotRequested,
+            "cancel_acknowledged": self.cancellation == Cancellation::Acknowledged,
             "stdout_entry": self.stdout_entry(), "stderr_entry": self.stderr_entry(), "order_entry": self.order_entry(),
         });
         ToolOutput {
@@ -522,40 +572,28 @@ impl Tool for BashTool {
         ctx: agen::tool::ToolExecutionContext,
     ) -> Result<ToolOutput, ToolError> {
         let result = self.execute_result(input, ctx).await?;
-        let output = result.tool_output();
-        if result.cancelled {
-            Err(ToolError::Cancelled(output))
-        } else if result.metadata.terminal.status == Some(workdir::CommandStatus::TimedOut) {
-            Err(ToolError::Interrupted(output))
-        } else {
-            Ok(output)
-        }
+        result.check_interruption()?;
+        Ok(result.tool_output())
     }
 
     async fn cancel(&self, call_id: &str) -> Result<(), ToolError> {
         let handles = {
             let mut state = self.state.lock().unwrap();
-            state
-                .legacy_cancellation_requested
-                .insert(call_id.to_string());
-            state
+            let handles = state
                 .active
                 .values()
                 .filter(|active| active.call_id == call_id)
-                .cloned()
-                .collect::<Vec<_>>()
+                .map(ActiveCommand::request)
+                .collect::<Vec<_>>();
+            if handles.is_empty() {
+                state
+                    .legacy_cancellation_requested
+                    .insert(call_id.to_owned());
+            }
+            handles
         };
         for active in handles {
-            active
-                .session
-                .cancel_command(active.handle)
-                .await
-                .map_err(|error| {
-                    crate::WorkdirToolError::operation(
-                        workdir::failure::WorkdirFailureOperation::CommandCancel,
-                        error,
-                    )
-                })?;
+            active.cancel().await?;
         }
         Ok(())
     }
@@ -567,33 +605,15 @@ impl Tool for BashTool {
         let execution_id = ctx.execution_id();
         let handle = {
             let mut state = self.state.lock().unwrap();
-            state.cancellation_requested.insert(execution_id.clone());
-            state.active.get(&execution_id).cloned()
+            if let Some(active) = state.active.get(&execution_id) {
+                active.request()
+            } else {
+                state.cancellation_requested.insert(execution_id);
+                return Ok(());
+            }
         };
-        if let Some(active) = handle {
-            active
-                .session
-                .cancel_command(active.handle)
-                .await
-                .map_err(|error| {
-                    crate::WorkdirToolError::operation(
-                        workdir::failure::WorkdirFailureOperation::CommandCancel,
-                        error,
-                    )
-                })?;
-        }
-        Ok(())
+        handle.cancel().await
     }
-}
-
-fn truncate_for_summary(command: &str) -> String {
-    const MAX: usize = 100;
-    if command.chars().count() <= MAX {
-        return command.to_owned();
-    }
-    let mut summary = command.chars().take(MAX - 1).collect::<String>();
-    summary.push('…');
-    summary
 }
 
 pub fn bash_tool(session: WorkdirSessionHandle, output: BashOutputView) -> ToolDefinition {
