@@ -31,7 +31,12 @@
     return 'Remote Git';
   }
 
-  const authenticated = $derived(data.authentication && $browserSession.kind === 'ready' &&
+  let generation = $state(browserSession.verifiedGeneration);
+  function checkSession() {
+    generation = browserSession.verifiedGeneration;
+  }
+  const authenticated = $derived(generation !== null && generation === data.generation &&
+    data.authentication && $browserSession.kind === 'ready' &&
     $browserSession.value.authentication_reference === data.authentication && data.workspaceId === data.workspace.workspace_id);
   const canManageRepositories = $derived(authenticated && data.workspace.permissions.manage_repositories);
   const latest = $derived(creations.get(data.workspaceId));
@@ -61,13 +66,15 @@
 
   onMount(() => {
     active = true;
+    const unsubscribe = browserSession.subscribe(checkSession);
     const key = takeUnregisteredNotice(data.workspaceId);
     if (key) completionMessage = `${key}: the saved registration was unregistered. A later registration under the same key is not affected. No Git, source directory, Workdir or SSH resources were deleted.`;
-    return () => { active = false; };
+    return () => { active = false; unsubscribe(); };
   });
 
   async function addRepository(event: SubmitEvent): Promise<void> {
     event.preventDefault();
+    checkSession();
     const { workspaceId, authentication } = data;
     if (!active || !authentication || pending || refreshingList || uncertainKey || !canManageRepositories) return;
     const request: CreateWorkspaceRepositoryRequest = {
@@ -80,6 +87,7 @@
     const result = await createWorkspaceRepository(fetch, workspaceId, request);
     if (creations.get(workspaceId) !== attempt) return;
     const kind = creationOutcome(workspaceId, request.repository_key, result);
+    if (active) checkSession();
     creations.set(workspaceId, { ...attempt, kind });
     if (!active || data.workspaceId !== workspaceId || !canManageRepositories) return;
     if (kind === 'invalid' || kind === 'conflict') return;
@@ -97,6 +105,16 @@
 </svelte:head>
 
 <section class="repositories-page" aria-labelledby="repositories-heading">
+  {#if !authenticated}
+    <h1 id="repositories-heading">Repositories</h1>
+    <p role="status">Refresh to verify your current access.</p>
+    {#if refreshError}<p role="alert">Access could not be verified.</p>{/if}
+    <div>
+      <button class="workspace-secondary-button" type="button" disabled={refreshingList} onclick={retryList}>
+        {refreshingList ? 'Refreshing…' : 'Refresh access'}
+      </button>
+    </div>
+  {:else}
   <header class="page-header-row">
     <div>
       <h1 id="repositories-heading">Repositories</h1>
@@ -203,6 +221,7 @@
         </tbody>
       </table>
     </div>
+  {/if}
   {/if}
 </section>
 

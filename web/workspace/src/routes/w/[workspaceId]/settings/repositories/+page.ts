@@ -6,11 +6,13 @@ import { deferPage } from "#lib/workspace/navigation/deferred.ts";
 export const load = deferPage(
   async ({ fetch, params }: Parameters<PageLoad>[0]) => {
     const session = browserSession.snapshot;
+    const generation = browserSession.verifiedGeneration;
     const repositories = await loadWorkspaceRepositoryList(
       fetch,
       params.workspaceId,
     );
     return {
+      generation,
       authentication: session.kind === "ready"
         ? session.value.authentication_reference
         : null,

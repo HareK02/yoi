@@ -1,31 +1,47 @@
 // @vitest-environment happy-dom
 import { cleanup, fireEvent, render, screen } from "@testing-library/svelte";
-import { afterEach, expect, test, vi } from "vitest";
+import { afterEach, beforeEach, expect, test, vi } from "vitest";
 import type { ComponentProps } from "svelte";
 import PageContent from "./PageContent.svelte";
 
-// POSTは実client/decoderを通す。Routerの再取得と認証済みsessionだけを置き換える。
+import { tick } from "svelte";
+import { load } from "./+page.ts";
+import { browserSession } from "#lib/workspace/auth/session-state.ts";
+import { requirePageSession } from "#lib/workspace/auth/page-session.ts";
+import {
+  authUser,
+  whoamiPayload,
+} from "#lib/workspace/auth/api.test-fixtures.ts";
+
+// 認証gate・共有session・POSTのclient/decoderは本番。HTTPとRouterの再取得を置き換える。
 const refresh = vi.hoisted(() => vi.fn(async () => {}));
 vi.mock(
   "#lib/workspace/navigation/refresh.ts",
   () => ({ refreshPageData: refresh }),
 );
-vi.mock("#lib/workspace/auth/session-state.ts", () => ({
-  browserSession: {
-    subscribe(fn: (s: unknown) => void) {
-      fn({ kind: "ready", value: { authentication_reference: "login" } });
-      return () => {};
-    },
-  },
-}));
+const url = new URL("https://example.test/w/team/settings/repositories");
+async function verify(reference = "login") {
+  vi.stubGlobal("fetch", async () =>
+    Response.json({
+      ...whoamiPayload({ ...authUser, auth_method: "browser_session" }),
+      authentication_reference: reference,
+    }));
+  await requirePageSession(url);
+  vi.stubGlobal("fetch", post);
+}
+beforeEach(async () => {
+  await verify();
+});
 const post = vi.fn<typeof fetch>();
 afterEach(() => {
   cleanup();
+  browserSession.invalidate();
   vi.unstubAllGlobals();
   vi.resetAllMocks();
 });
 function data(workspaceId: string, manage = true) {
   return {
+    generation: browserSession.verifiedGeneration,
     authentication: "login",
     workspaceId,
     workspace: {
@@ -35,9 +51,8 @@ function data(workspaceId: string, manage = true) {
     repositories: { workspace_id: workspaceId, items: [] },
   } as unknown as ComponentProps<typeof PageContent>["data"];
 }
-async function submit(workspace: string) {
-  vi.stubGlobal("fetch", post);
-  const view = render(PageContent, { data: data(workspace) });
+async function draft(workspace: string) {
+  const view = render(PageContent, { data: await loaded(workspace) });
   await fireEvent.click(screen.getByRole("button", { name: "Add Repository" }));
   await fireEvent.input(screen.getByLabelText(/Repository key/), {
     target: { value: "tools" },
@@ -45,6 +60,10 @@ async function submit(workspace: string) {
   await fireEvent.input(screen.getByLabelText(/^Source/), {
     target: { value: "/private/source" },
   });
+  return view;
+}
+async function submit(workspace: string) {
+  const view = await draft(workspace);
   await fireEvent.submit(view.container.querySelector("form")!);
   return view;
 }
@@ -205,5 +224,78 @@ test("resolved list error keeps the receipt through GET recovery and respects pe
   await view.rerender({ data: data("recover") });
   expect(screen.getByText(/Repository created/)).toBeTruthy();
   expect(refresh).toHaveBeenCalledTimes(2);
+  expect(post).toHaveBeenCalledTimes(1);
+});
+
+async function loaded(workspaceId: string, manage = true) {
+  const result = await load(
+    {
+      url,
+      params: { workspaceId },
+      parent: async () => ({}),
+      fetch: async () =>
+        Response.json({
+          workspace_id: workspaceId,
+          items: [],
+          diagnostics: [],
+          source: "fixture",
+        }),
+    } as unknown as Parameters<typeof load>[0],
+  ).deferredPage;
+  if (!result.ok) throw Error("Load failed");
+  return { ...data(workspaceId, manage), ...result.data };
+}
+function switchSession(notify = true) {
+  const key = "yoi.browser-auth-generation";
+  const newValue = JSON.stringify({
+    id: crypto.randomUUID(),
+    reason: "authentication",
+  });
+  localStorage.setItem(key, newValue);
+  if (notify) {
+    window.dispatchEvent(new StorageEvent("storage", { key, newValue }));
+  }
+  expect(browserSession.snapshot.kind).toBe("ready");
+}
+for (const notify of [true, false]) {
+  test(`a changed authentication stamp blocks submission (notification: ${notify})`, async () => {
+    const view = await draft("before");
+    const form = view.container.querySelector("form")!;
+    switchSession(notify);
+    await fireEvent.submit(form);
+    expect(post).not.toHaveBeenCalled();
+    expect(screen.queryByLabelText(/^Source/)).toBeNull();
+    expect(screen.getByRole("button", { name: "Refresh access" })).toBeTruthy();
+  });
+}
+
+test("late success is hidden until the same authentication and current Workspace authority are read again", async () => {
+  let finish!: (r: Response) => void;
+  post.mockImplementation(() =>
+    new Promise((resolve) => {
+      finish = resolve;
+    })
+  );
+  const view = await submit("late");
+  switchSession();
+  await tick();
+  expect(screen.queryByText(/Registering/)).toBeNull();
+  const response = success("late");
+  finish(response);
+  await response.clone().text();
+  await tick();
+  expect(screen.queryByText(/Repository created/)).toBeNull();
+  expect(refresh).not.toHaveBeenCalled();
+  await fireEvent.click(screen.getByRole("button", { name: "Refresh access" }));
+  expect(refresh).toHaveBeenCalledTimes(1);
+  await verify("other");
+  await view.rerender({ data: await loaded("late") });
+  expect(screen.queryByText(/Repository created/)).toBeNull();
+  await verify();
+  expect(screen.queryByText(/Repository created/)).toBeNull();
+  await view.rerender({ data: await loaded("late", false) });
+  expect(screen.queryByText(/Repository created/)).toBeNull();
+  await view.rerender({ data: await loaded("late") });
+  await screen.findByText(/Repository created/);
   expect(post).toHaveBeenCalledTimes(1);
 });
