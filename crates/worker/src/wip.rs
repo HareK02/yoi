@@ -396,6 +396,12 @@ pub trait WipSubtreeProvider: Send + Sync {
         false
     }
 
+    /// A live root can be an entrance only. Routing that root does not by itself
+    /// establish that an attachment can navigate to content.
+    fn provides_content(&self) -> bool {
+        true
+    }
+
     /// Provider-specific observation bounds, capped by the Host global bounds.
     fn max_depth(&self) -> u32 {
         32
@@ -1264,6 +1270,12 @@ impl WipMountRegistry {
     /// Exact registration only; this does not observe content or establish current authority.
     pub(crate) fn has_subtree(&self, root: &str) -> bool {
         self.subtree_mounts.iter().any(|mount| mount.root == root)
+    }
+
+    pub(crate) fn has_content_subtree(&self, root: &str) -> bool {
+        self.subtree_mounts
+            .iter()
+            .any(|mount| mount.root == root && mount.provider.provides_content())
     }
 
     pub fn routes(&self) -> impl Iterator<Item = &str> {

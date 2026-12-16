@@ -97,7 +97,7 @@ pub fn mount_workspace_workdir_wip(
         manage,
         checkout_content: registry.has_subtree("/checkouts"),
         config_content: registry
-            .has_subtree(crate::feature::builtin::workspace_config::CONTENT_ROOT),
+            .has_content_subtree(crate::feature::builtin::workspace_config::CONTENT_ROOT),
     };
     for domain in [Domain::Repository, Domain::Workdir, Domain::Attachment] {
         let namespace =

@@ -191,6 +191,9 @@ impl AttachHandler {
 
 #[async_trait]
 impl WipSubtreeProvider for AttachHandler {
+    fn provides_content(&self) -> bool {
+        false
+    }
     fn live_root_visibility(&self) -> bool {
         true
     }
