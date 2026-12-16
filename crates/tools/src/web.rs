@@ -952,7 +952,7 @@ fn extract_pdf_document_sync(
     bytes: &[u8],
 ) -> Result<PdfDocument, crate::attachment::PdfExtractionError> {
     use crate::attachment::PdfExtractionError as E;
-    use pdf_extract::{Document, PlainTextOutput, output_doc_page};
+    use pdf_extract::{Document, Object, PlainTextOutput, output_doc_page};
 
     // pdf-extract's by-pages convenience loop treats any page error as EOF.
     // Preserve its empty-password attempt and per-page text output, but require
@@ -960,6 +960,19 @@ fn extract_pdf_document_sync(
     let mut doc = Document::load_mem(bytes).map_err(|_| E::Load)?;
     if doc.is_encrypted() {
         doc.decrypt("").map_err(|_| E::Decrypt)?;
+    }
+    // Normalize no-op filters in the in-memory document for both validation
+    // and rendering. lopdf 0.38 otherwise decodes an empty chain to zero bytes
+    // and rejects an explicit null instead of treating the key as absent.
+    for object in doc.objects.values_mut() {
+        if let Object::Stream(stream) = object {
+            let filter = stream.dict.get(b"Filter");
+            if matches!(filter, Ok(Object::Null))
+                || matches!(filter, Ok(Object::Array(filters)) if filters.is_empty())
+            {
+                stream.dict.remove(b"Filter");
+            }
+        }
     }
     let declared = doc
         .catalog()
@@ -3353,6 +3366,18 @@ mod tests {
         object.extend_from_slice(bytes);
         object.extend_from_slice(b"\nendstream");
         object
+    }
+
+    #[test]
+    fn attachment_pdf_empty_and_null_filters_preserve_page_contents() {
+        let expected = attachment_pdf_text(&two_page_pdf("First", "Second")).unwrap();
+        for filter in ["[]", "null"] {
+            let page = |text| filtered_stream(filter, page_stream(text).as_bytes());
+            for first in [stream_object(&page_stream("First")), page("First")] {
+                let pdf = two_page_objects(first, page("Second"));
+                assert_eq!(attachment_pdf_text(&pdf).unwrap(), expected);
+            }
+        }
     }
 
     #[test]
