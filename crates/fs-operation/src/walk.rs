@@ -38,7 +38,7 @@ impl ScanScope<'_> {
         }
     }
     fn walk_error(&self, error: ignore::Error) -> Option<FsError> {
-        match error {
+        let source = match error {
             ignore::Error::WithPath { path, err } => {
                 // A sparse grant can require traversing an ancestor without
                 // granting read access to the ancestor itself. Attribute this
@@ -51,13 +51,25 @@ impl ScanScope<'_> {
                 if !needed {
                     return None;
                 }
-                err.into_io_error()
-                    .map(|source| FsError::io(self.base, source))
+                err.into_io_error()?
             }
             // A read_dir stream failure can have no entry name at all.
-            ignore::Error::Io(source) => Some(FsError::io(self.base, source)),
-            _ => None,
-        }
+            ignore::Error::Io(source) => source,
+            _ => return None,
+        };
+        // ignore wraps the original OS error inside a path-bearing walkdir
+        // error. Preserve the OS provenance, never its path or display text.
+        let code = source.raw_os_error().or_else(|| {
+            source
+                .get_ref()?
+                .source()?
+                .downcast_ref::<std::io::Error>()?
+                .raw_os_error()
+        });
+        let safe = code
+            .map(std::io::Error::from_raw_os_error)
+            .unwrap_or_else(|| source.kind().into());
+        Some(FsError::io(self.base, safe))
     }
 }
 
