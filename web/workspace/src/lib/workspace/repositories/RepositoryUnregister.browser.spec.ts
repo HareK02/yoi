@@ -22,6 +22,7 @@ const props = () => ({
   workspaceId: "workspace-a",
   canManage: true,
   displayedRegistration: detail.registration_id,
+  displayedKey: item.repository_key,
   selectedKey: "unused",
   locked: false,
   onUnregistered: vi.fn(async () => {}),
@@ -119,7 +120,28 @@ test("denied is not unknown/success and permission projection hides mutation, wi
 });
 
 const storageKey = "yoi.repository-unregister.v1:workspace-a";
+function ambiguous(prefix: string, payload: object, status: number) {
+  return new Response("{" + prefix + "," + JSON.stringify(payload).slice(1), {
+    status,
+    headers: { "content-type": "application/json" },
+  });
+}
+const conflict = {
+  error: "Conflict",
+  message: "fixture-private",
+  diagnostics: [],
+};
 const badResponses = {
+  duplicateOperation: (request: Parameters<typeof receipt>[0]) =>
+    ambiguous('"operation_\\u006bey":"other"', receipt(request), 200),
+  duplicateOutcome: (request: Parameters<typeof receipt>[0]) =>
+    ambiguous('"outcome":"conflict"', receipt(request), 200),
+  duplicateDiagnostics: () => ambiguous('"diagnostics":null', conflict, 409),
+  emptyField: () => Response.json({ "": true, ...conflict }, { status: 409 }),
+  emptyThenUnknown: () =>
+    Response.json({ "": true, operation_key: "other", ...conflict }, {
+      status: 409,
+    }),
   mismatch: (request: Parameters<typeof receipt>[0]) =>
     Response.json({ ...receipt(request), operation_key: "other" }),
   html: () =>

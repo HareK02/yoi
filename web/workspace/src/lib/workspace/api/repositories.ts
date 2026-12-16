@@ -12,6 +12,7 @@ import type { DomainFailureDetails } from "#lib/generated/domain-failures.ts";
 import {
   type ApiResult,
   readBoundedJson,
+  readBoundedText,
   ResponseByteLimitError,
   workspaceApiPath,
 } from "#lib/workspace/api/http.ts";
@@ -26,6 +27,8 @@ import { decodeDomainFailureDetails } from "#lib/workspace/failure/domains.ts";
 import { failureNotice } from "#lib/workspace/failure/model.ts";
 import {
   type FailureReceipt,
+  failureRecord,
+  parseUnambiguousJson,
   receiveProblem,
 } from "#lib/workspace/failure/receive.ts";
 
@@ -187,20 +190,22 @@ export function inspectUnregisterTarget(
   workspaceId: string,
   repositoryKey: string,
 ) {
-  return loadWorkspaceRepositoryDetail(
-    async (input) => {
-      const response = await fetchFn(input, {
-        cache: "no-store",
-        redirect: "error",
-      });
-      if (
-        response.redirected ||
-        (response.ok && (response.status !== 200 || !isJson(response)))
-      ) throw new Error();
-      return response;
+  return repositoryJson(
+    fetchFn,
+    workspaceRepositoryDetailPath(workspaceId, repositoryKey),
+    { cache: "no-store", redirect: "error" },
+    parseRepositoryDetailResponse,
+    async (response) => {
+      if (response.status !== 200) throw new Error();
+      return await readUnregisterJson(response);
     },
-    workspaceId,
-    repositoryKey,
+  );
+}
+
+async function readUnregisterJson(response: Response) {
+  if (!isJson(response) || response.redirected) throw new Error();
+  return parseUnambiguousJson(
+    await readBoundedText(response, REPOSITORY_API_MAX_RESPONSE_BYTES),
   );
 }
 
@@ -220,17 +225,19 @@ export async function unregisterWorkspaceRepository(
         body: JSON.stringify(request),
       },
     );
-    if (!isJson(response) || response.redirected) return { kind: "unknown" };
-    const body = await readBoundedJson(
-      response,
-      REPOSITORY_API_MAX_RESPONSE_BYTES,
-    );
+    const body = failureRecord(await readUnregisterJson(response));
     if (response.status === 200) {
       return {
         kind: "result",
         data: parseUnregisterWorkspaceRepositoryResponse(body),
       };
     }
+    // 解除に対する通常拒否はこの3項目だけ。空名を含む未知キーも認めない。
+    if (
+      Object.keys(body).some((k) =>
+        k !== "diagnostics" && k !== "error" && k !== "message"
+      )
+    ) return { kind: "unknown" };
     const error = parseRepositoryApiError(body);
     if (
       error.error === unregisterRejections.get(response.status) &&
@@ -253,6 +260,7 @@ async function repositoryJson<T>(
   path: string,
   init: RequestInit | undefined,
   parse: (value: unknown) => T,
+  readJson = readBoundedJson,
 ): Promise<RepositoryApiResult<T>> {
   let stage: "request" | "decode" | "validate" = "request";
   try {
@@ -261,7 +269,7 @@ async function repositoryJson<T>(
       return await repositoryResponseError(response, init?.method === "POST");
     }
     stage = "decode";
-    const payload = await readBoundedJson(
+    const payload = await readJson(
       response,
       REPOSITORY_API_MAX_RESPONSE_BYTES,
     );

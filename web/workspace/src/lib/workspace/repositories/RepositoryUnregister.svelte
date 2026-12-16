@@ -14,8 +14,9 @@
     type PendingUnregister, type UnregisterOutcome,
   } from './unregister.ts';
 
-  let { workspaceId, displayedRegistration, canManage, selectedKey = $bindable(null), locked = $bindable(true), onUnregistered, onClose }: {
+  let { workspaceId, displayedKey, displayedRegistration, canManage, selectedKey = $bindable(null), locked = $bindable(true), onUnregistered, onClose }: {
     workspaceId: string;
+    displayedKey: string;
     displayedRegistration: string | null;
     canManage: boolean;
     selectedKey: string | null;
@@ -32,7 +33,7 @@
   let outcome = $state<UnregisterOutcome | 'pending' | 'unknown' | null>(null);
   let blockers = $state.raw<RepositoryUnregisterBlocker[]>([]);
   let localOnly = $state(false);
-  const canConfirm = $derived(!locked && canManage && detail && detail.registration_id === displayedRegistration && outcome !== 'denied');
+  const canConfirm = $derived(!locked && canManage && detail && detail.item.repository_key === displayedKey && detail.registration_id === displayedRegistration && outcome !== 'denied');
   let panel = $state<HTMLElement>();
   let alive = true;
   let version = 0;
@@ -157,6 +158,9 @@
 {#if restored && selectedKey}
   <section class="settings-repository-unregister" aria-labelledby="unregister-heading" bind:this={panel} tabindex="-1" aria-busy={inspection === 'loading' || outcome === 'pending'}>
     <h2 id="unregister-heading">{#if operation && (locked || !canManage)}Unregister request{:else}Unregister <code>{selectedKey}</code>{/if}</h2>
+    {#if operation && operation.repositoryKey !== displayedKey}
+      <p role="status">This request concerns a different Repository. Registration checks here apply to the original request’s Repository, not the one on this page.</p>
+    {/if}
     {#if localOnly}
       <p role="status">Previous response recorded in this tab only, not verified with the server. Local cleanup is incomplete. Further unregister operations are on hold.</p>
     {/if}

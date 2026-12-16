@@ -297,10 +297,17 @@ try {
               item: visibleItems[2],
               source: "fixture",
             };
-          } else if (url.pathname.endsWith("/repositories/service-2/log")) {
+          } else if (url.pathname.endsWith("/repositories/service-3")) {
             payload = {
               workspace_id: "home-owner",
-              repository_key: "service-2",
+              registration_id: "another",
+              item: visibleItems[3],
+              source: "fixture",
+            };
+          } else if (/\/repositories\/service-[23]\/log$/.test(url.pathname)) {
+            payload = {
+              workspace_id: "home-owner",
+              repository_key: url.pathname.split("/").at(-2),
               items: [],
               limit: 20,
               diagnostics: [],
@@ -490,6 +497,17 @@ try {
               (await panel.innerText()).includes("fixture-private")
             ) throw new Error("Unsafe recovery");
             await capture("revisit");
+            if (colorScheme === "dark") {
+              await page.goto(base + "/w/home-owner/repositories/service-3");
+              await button("Check current registration").click();
+              await panel.getByText(
+                replaced ? /different registration/ : /matches the original/,
+              ).waitFor();
+              if (posted !== 1) throw new Error("Reentry sent another request");
+              await panel.getByText(/request concerns a different Repository/)
+                .waitFor();
+              await capture("other-repository");
+            }
           }
         }
         if (phase === "after" && width === 1440 && colorScheme === "light") {
