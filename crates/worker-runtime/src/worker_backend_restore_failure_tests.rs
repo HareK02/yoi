@@ -2529,6 +2529,10 @@ fn profile_restore_failure_settlement_write_retry_preserves_completed_cause_with
         crate::fs_store::AtomicWriteFault::AfterRename,
     ] {
         let fixture = ProfileFailureFixture::new(Duration::from_secs(2));
+        // This test owns the first settlement attempt and its explicit retry.
+        // Otherwise the autonomous continuation can consume the injected write
+        // failure and finish the rollback before this caller sees it.
+        let pause = fixture.runtime.test_pause_restore_continuation();
         fixture.fail(RuntimeRestoreStage::Binding);
         let release = Arc::new(tokio::sync::Notify::new());
         let (entered_tx, entered) = mpsc::channel();
@@ -2636,6 +2640,7 @@ fn profile_restore_failure_settlement_write_retry_preserves_completed_cause_with
         eprintln!(
             "restore-fault settlement={fault:?} completed-cause=retained replay-executions=1"
         );
+        drop(pause);
         fixture.fresh_restore_and_old_replay(request, result);
     }
 }
