@@ -316,3 +316,116 @@ async fn authenticated_subject_and_worker_identity_not_user_or_other_subject_con
     assert_eq!(after.at, legacy.at);
     assert_eq!(after.edited_by, legacy.author);
 }
+
+#[tokio::test]
+async fn browser_edit_distinguishes_required_read_failure_from_missing_post_and_failed_projection()
+{
+    let dir = tempfile::tempdir().unwrap();
+    init_clean_git_workspace(dir.path());
+    let (mut api, _) = subject_test_api_with_recording_backend(dir.path()).await;
+    let owner = seed_test_owner_api_token(&api, "edit-read");
+    let backend = browser_ticket_backend(&api).unwrap();
+    let id = backend
+        .create(ticket::NewTicket::new("Read boundary"))
+        .unwrap()
+        .id;
+    let before = backend.show(id.clone().into()).unwrap();
+    let post = &before.events[0];
+    let path = post_route(&id, &post.event_ref);
+    let edit = |body: &str| {
+        json!({
+            "expected_body_digest":crate::authority::ticket_post_body_digest(post.body.as_str()),
+            "body":body,
+        })
+    };
+    let missing = post_route(&id, &format!("{id}:999"));
+    let outsider = seed_test_api_token(api.store.as_ref(), "edit-outsider");
+    for route in [&path, &missing] {
+        for method in ["PATCH", "GET"] {
+            let denied = response(
+                &api,
+                human(&outsider, method, route, edit("denied")),
+                StatusCode::FORBIDDEN,
+            )
+            .await;
+            assert_eq!(denied["message"], "Workspace membership required");
+            assert!(!denied.to_string().contains(&id));
+        }
+    }
+    let native = format!("/api/w/{TEST_WORKSPACE_ID}/tickets/{id}/posts");
+    let missing_post = json!({"event_ref":format!("{id}:999"), "expected_body":"", "body":"absent", "author":"ignored"});
+    let absent_native = response(
+        &api,
+        human(&owner, "PATCH", &native, missing_post),
+        StatusCode::NOT_FOUND,
+    )
+    .await;
+    assert_eq!(absent_native["diagnostics"][0]["code"], "ticket_not_found");
+    let absent = response(
+        &api,
+        human(&owner, "PATCH", &missing, edit("absent")),
+        StatusCode::NOT_FOUND,
+    )
+    .await;
+    assert_eq!(absent["diagnostics"][0]["code"], "ticket_not_found");
+    response(
+        &api,
+        human(&owner, "PATCH", &path, edit(post.body.as_str())),
+        StatusCode::OK,
+    )
+    .await;
+    assert_eq!(backend.show(id.clone().into()).unwrap(), before);
+
+    // Fail the real SQLite show only after browser admission, digest and backend open.
+    api.ticket_edit_before_read = Some(|api| {
+        rusqlite::Connection::open(&api.config.database_path)
+            .unwrap()
+            .execute_batch("ALTER TABLE typed_ticket_labels RENAME TO hidden_labels")
+            .unwrap();
+    });
+    let failed = response(
+        &api,
+        human(&owner, "PATCH", &path, edit("not written")),
+        StatusCode::INTERNAL_SERVER_ERROR,
+    )
+    .await;
+    assert_eq!(
+        failed["diagnostics"][0]["code"],
+        "ticket_post_preimage_unavailable"
+    );
+    assert!(!failed.to_string().contains("typed_ticket_labels"));
+    let diagnostic = failed["diagnostics"][0]["message"].as_str().unwrap();
+    let reference = diagnostic.split_whitespace().last().unwrap();
+    assert!(Uuid::parse_str(reference).is_ok());
+    assert!(failed["message"].as_str().unwrap().contains(reference));
+    assert!(!failed.to_string().contains(&id));
+    let db = rusqlite::Connection::open(&api.config.database_path).unwrap();
+    db.execute_batch("ALTER TABLE hidden_labels RENAME TO typed_ticket_labels")
+        .unwrap();
+    api.ticket_edit_before_read = None;
+    assert_eq!(backend.show(id.clone().into()).unwrap(), before);
+
+    // Only the subsequent detail projection needs migration metadata.
+    db.execute_batch("ALTER TABLE ticket_objective_origins RENAME TO hidden_origins")
+        .unwrap();
+    let projected = response(
+        &api,
+        human(&owner, "PATCH", &path, edit("saved")),
+        StatusCode::INTERNAL_SERVER_ERROR,
+    )
+    .await;
+    assert_eq!(
+        projected["diagnostics"][0]["code"],
+        "ticket_post_projection_unavailable"
+    );
+    assert!(!projected.to_string().contains("ticket_objective_origins"));
+    let current = response(
+        &api,
+        human(&owner, "GET", &path, Value::Null),
+        StatusCode::OK,
+    )
+    .await;
+    assert_eq!(current["event_ref"], post.event_ref);
+    assert_eq!(current["body"], "saved");
+    assert_eq!(current["body_truncated"], false);
+}

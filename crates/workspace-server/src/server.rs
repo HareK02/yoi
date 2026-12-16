@@ -2339,6 +2339,8 @@ pub struct WorkspaceApi {
     #[cfg(test)]
     plugin_https_transport: Option<Arc<crate::plugin_https::HttpsTransport>>,
     #[cfg(test)]
+    ticket_edit_before_read: Option<fn(&WorkspaceApi)>,
+    #[cfg(test)]
     journal_before_effect: Option<Arc<dyn Fn(&str) + Send + Sync>>,
     #[cfg(test)]
     memory_before_effect: Option<Arc<dyn Fn(&str) + Send + Sync>>,
@@ -5642,6 +5644,8 @@ impl WorkspaceApi {
             attachment_upload_grants: Arc::new(Mutex::new(HashMap::new())),
             #[cfg(test)]
             plugin_https_transport: None,
+            #[cfg(test)]
+            ticket_edit_before_read: None,
             #[cfg(test)]
             journal_before_effect: None,
             #[cfg(test)]
@@ -17924,7 +17928,7 @@ async fn scoped_edit_ticket_post(
                     },
                 },
             )?;
-            browser_ticket_detail(&api, &id)
+            browser_ticket_detail(&api, &id).map_err(|_| ticket_post_edit::projection_error())
         })
         .await
 }
@@ -18220,15 +18224,6 @@ fn execute_ticket_rest_operation_on_host(
         authorize_ticket_parent_operation(api, workspace_id, source, &operation)?;
     }
     validate_ticket_repository_operation(api, &operation)?;
-    let before = target.as_ref().and_then(|id| backend.show(id.clone()).ok());
-    let mut ticket_item_check = source
-        .as_ref()
-        .cloned()
-        .zip(ticket_item_check_edit(&operation, before.as_ref()));
-    let previous_state = before
-        .as_ref()
-        .map(|ticket| ticket.meta.workflow_state.as_str().to_string())
-        .unwrap_or_else(|| ticket_operation_initial_state(&operation));
     let mut event_attributes = BTreeMap::new();
     if source.is_none()
         && let Some(actor) = context.and_then(|context| context.actor.as_ref())
@@ -18246,10 +18241,15 @@ fn execute_ticket_rest_operation_on_host(
         bind_worker_ticket_operation_source(source, &mut operation);
         event_attributes.extend(worker_ticket_attributes(source, operation_kind));
     }
-    if let TicketBackendOperation::EditPost { edit, .. } = &mut operation {
-        let observed = before
-            .as_ref()
-            .ok_or_else(|| Error::Ticket(ticket::TicketError::NotFound(edit.event_ref.clone())))?;
+    let before = if let TicketBackendOperation::EditPost { id, edit } = &mut operation {
+        #[cfg(test)]
+        if let Some(hook) = api.ticket_edit_before_read {
+            hook(api);
+        }
+        // Unlike notification context, this read is mandatory for editor authorization.
+        let observed = backend
+            .show(id.clone())
+            .map_err(ticket_post_edit::preimage_error)?;
         let post = observed
             .events
             .iter()
@@ -18264,7 +18264,18 @@ fn execute_ticket_rest_operation_on_host(
             &observed.meta.id,
         )?
         .authorize(post)?;
-    }
+        Some(observed)
+    } else {
+        target.as_ref().and_then(|id| backend.show(id.clone()).ok())
+    };
+    let mut ticket_item_check = source
+        .as_ref()
+        .cloned()
+        .zip(ticket_item_check_edit(&operation, before.as_ref()));
+    let previous_state = before
+        .as_ref()
+        .map(|ticket| ticket.meta.workflow_state.as_str().to_string())
+        .unwrap_or_else(|| ticket_operation_initial_state(&operation));
     if !event_attributes.is_empty() {
         backend = backend.with_event_attributes(event_attributes);
     }

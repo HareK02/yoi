@@ -118,3 +118,38 @@ pub(super) fn project<'a>(
         post.editable = editor.is_some_and(|editor| editor.can_edit(post));
     }
 }
+
+pub(super) fn preimage_error(error: ticket::TicketError) -> ApiError {
+    match error {
+        ticket::TicketError::NotFound(_)
+        | ticket::TicketError::AuthorizationDenied(_)
+        | ticket::TicketError::AuthorizationUnconfirmed(_) => Error::Ticket(error).into(),
+        _ => read_failure(
+            "ticket_post_preimage_unavailable",
+            "Could not read the Ticket before editing; this edit was not attempted.",
+        ),
+    }
+}
+
+pub(super) fn projection_error() -> ApiError {
+    // A successful transaction can also be a no-op. A later read is not a receipt.
+    read_failure(
+        "ticket_post_projection_unavailable",
+        "Edit transaction succeeded but Ticket detail is unavailable. Read the same post with current access; do not edit again to verify. Later edits may obscure this result.",
+    )
+}
+
+fn read_failure(code: &'static str, explanation: &'static str) -> ApiError {
+    // Correlate without disclosing raw storage errors, identifiers or post content.
+    let reference = Uuid::now_v7();
+    tracing::warn!(code, %reference, "Ticket post read failed");
+    let message = format!("{explanation} Reference: {reference}");
+    ApiError::with_diagnostics(
+        Error::Store(message.clone()),
+        vec![settings_diagnostic(
+            code,
+            HostDiagnosticSeverity::Error,
+            message,
+        )],
+    )
+}
