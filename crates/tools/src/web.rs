@@ -1051,6 +1051,7 @@ fn check_pdf_filters(stream: &pdf_extract::Stream) -> Result<(), pdf_extract::Er
     let filters = stream.filters()?;
     // Do not trust a successful decode when the library would silently
     // ignore per-stage parameters or leave TIFF differences in the text.
+    let mut png_stride = None;
     let unsupported = || Error::InvalidStream("unsupported PDF decode parameters".into());
     match stream.dict.get(b"DecodeParms") {
         Err(_) | Ok(Object::Null) => {}
@@ -1070,11 +1071,14 @@ fn check_pdf_filters(stream: &pdf_extract::Stream) -> Result<(), pdf_extract::Er
                     || !matches!(bits, 8 | 16)
                     || colors < 1
                     || columns < 1
-                    || colors
-                        .checked_mul(bits)
-                        .and_then(|n| n.checked_mul(columns))
-                        .is_none()
                 {
+                    return Err(unsupported());
+                }
+                png_stride = colors
+                    .checked_mul(bits)
+                    .and_then(|n| n.checked_mul(columns))
+                    .and_then(|n| usize::try_from(n / 8 + 1).ok());
+                if png_stride.is_none() {
                     return Err(unsupported());
                 }
             }
@@ -1133,6 +1137,24 @@ fn check_pdf_filters(stream: &pdf_extract::Stream) -> Result<(), pdf_extract::Er
         {
             let mut dict = stream.dict.clone();
             dict.set("Filter", Object::Name(filter.to_vec()));
+            if let Some(stride) = png_stride {
+                // Validate actual row tags, even for adaptive prediction. lopdf
+                // 0.38 miscomputes Average (3) without returning an error.
+                // Keep EarlyChange intact when inspecting LZW rows.
+                dict.get_mut(b"DecodeParms")?
+                    .as_dict_mut()?
+                    .remove(b"Predictor");
+                let rows = Stream::new(dict, input.to_vec()).decompressed_content()?;
+                if rows.is_empty()
+                    || rows
+                        .chunks(stride)
+                        .any(|row| row.len() != stride || !matches!(row[0], 0..=2 | 4))
+                {
+                    return Err(unsupported());
+                }
+                // PNG parameters are only accepted on a single-stage stream.
+                return Ok(());
+            }
             decoded = Stream::new(dict, input.to_vec()).decompressed_content()?;
             input = &decoded;
         }
@@ -3442,8 +3464,14 @@ mod tests {
                 encoder.write_all(row.as_bytes()).unwrap();
             } else {
                 let mut bytes = row.into_bytes();
+                let divisor = if predictor == 2 {
+                    1
+                } else {
+                    encoder.write_all(&[3]).unwrap(); // PNG Average, including adaptive mode.
+                    2
+                };
                 for i in (1..bytes.len()).rev() {
-                    bytes[i] = bytes[i].wrapping_sub(bytes[i - 1]);
+                    bytes[i] = bytes[i].wrapping_sub(bytes[i - 1] / divisor);
                 }
                 encoder.write_all(&bytes).unwrap();
             }
@@ -3454,14 +3482,19 @@ mod tests {
             let pdf = two_page_objects(page("First", 12, one), page("Second", 12, two));
             assert_eq!(attachment_pdf_text(&pdf).unwrap(), expected);
         }
-        for first in [12, 2] {
-            let pdf = two_page_objects(page("First", first, false), page("Second", 2, false));
-            assert!(matches!(
-                attachment_pdf_text(&pdf),
-                Err(AttachmentReadError::PdfExtraction(
-                    PdfExtractionError::Incomplete
-                ))
-            ));
+        for unsupported in [2, 13, 15] {
+            for first in [12, unsupported] {
+                let pdf = two_page_objects(
+                    page("First", first, false),
+                    page("Second", unsupported, false),
+                );
+                assert!(matches!(
+                    attachment_pdf_text(&pdf),
+                    Err(AttachmentReadError::PdfExtraction(
+                        PdfExtractionError::Incomplete
+                    ))
+                ));
+            }
         }
     }
 
