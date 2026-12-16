@@ -41,7 +41,67 @@ const MAX_LINES: usize = 200;
 const CURSOR_PREFIX: &str = "standalone-session-v1:";
 const END_OF_TIME: &str = "9999-12-31T23:59:59.999999999Z";
 
-type Failure = SubjektivSessionErrorResponse;
+#[derive(Debug)]
+pub(crate) struct Failure {
+    code: SubjektivSessionDiagnosticCode,
+    message: String,
+    diagnostic: Option<(Stage, Cause)>,
+}
+
+#[derive(Debug)]
+enum Stage {
+    Page,
+    Attribution,
+}
+
+#[derive(Debug)]
+enum Cause {
+    Storage,
+    Decode,
+    Validation,
+}
+
+impl Failure {
+    fn attribution(stage: Stage, error: subjektiv::SubjektivError) -> Self {
+        use subjektiv::SubjektivError;
+        let cause = match error {
+            SubjektivError::Storage(_) => Cause::Storage,
+            SubjektivError::Json(_) => Cause::Decode,
+            SubjektivError::InvalidRecord(_) => Cause::Validation,
+            SubjektivError::SubjectNotFound(_) => return denied(),
+            _ => return subject_unavailable(),
+        };
+        Self {
+            diagnostic: Some((stage, cause)),
+            ..subject_unavailable()
+        }
+    }
+
+    // Only after the Host's supply check. Tool content carries the reference,
+    // never the cause. The local operator's stderr is best effort, not a ledger:
+    // a later authorized read is a new observation, not proof of this failure.
+    pub(crate) fn response(
+        mut self,
+        out: &mut impl std::io::Write,
+    ) -> SubjektivSessionBackendResponse {
+        if let Some((stage, cause)) = self.diagnostic {
+            let reference = uuid::Uuid::now_v7();
+            let _ = writeln!(
+                out,
+                "standalone.session.attribution reference={reference} stage={stage:?} cause={cause:?}"
+            );
+            self.message
+                .push_str(&format!(". Support reference: {reference}"));
+        }
+        SubjektivSessionBackendResponse::Error {
+            error: SubjektivSessionErrorResponse {
+                code: self.code,
+                message: self.message,
+            },
+        }
+    }
+}
+
 type LocalResult<T> = Result<T, Failure>;
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -88,7 +148,7 @@ pub(crate) fn execute(
     subject_id: &str,
     store: &SubjektivStore,
     operation: SubjektivSessionBackendOperation,
-) -> Result<SubjektivSessionBackendResponse, SubjektivHostError> {
+) -> LocalResult<SubjektivSessionBackendResponse> {
     execute_with_reader(
         state_root,
         scope_id,
@@ -106,7 +166,7 @@ fn execute_with_reader(
     store: &SubjektivStore,
     operation: SubjektivSessionBackendOperation,
     read_index: PublicIndexReader,
-) -> Result<SubjektivSessionBackendResponse, SubjektivHostError> {
+) -> LocalResult<SubjektivSessionBackendResponse> {
     let backend = Backend {
         state_root,
         scope_id,
@@ -119,20 +179,15 @@ fn execute_with_reader(
         SubjektivSessionBackendOperation::Search(input) => backend.search(input),
         SubjektivSessionBackendOperation::Read(input) => backend.read(input),
     });
-    Ok(match result {
-        Ok(result) => {
-            let response = SubjektivSessionBackendResponse::Ok { result };
-            if fits(&response) {
-                response
-            } else {
-                error_response(failure(
-                    SubjektivSessionDiagnosticCode::ResourceLimit,
-                    "Session response exceeds the serialized output budget",
-                ))
-            }
-        }
-        Err(error) => error_response(error),
-    })
+    let response = SubjektivSessionBackendResponse::Ok { result: result? };
+    if fits(&response) {
+        Ok(response)
+    } else {
+        Err(failure(
+            SubjektivSessionDiagnosticCode::ResourceLimit,
+            "Session response exceeds the serialized output budget",
+        ))
+    }
 }
 
 /// Evidence validation uses exactly the same attribution and Worker checks as
@@ -279,9 +334,13 @@ impl Backend<'_> {
 
     fn attribution(&self, session_id: &str) -> LocalResult<SubjectSessionAttribution> {
         self.store
-            .session_attribution(session_id)
-            .map_err(|_| subject_unavailable())?
-            .filter(|a| a.subject_id == self.subject_id && a.runtime_id == self.scope_id)
+            .local_session_attribution(self.subject_id, session_id)
+            .map_err(|error| Failure::attribution(Stage::Attribution, error))?
+            .filter(|a| {
+                a.subject_id == self.subject_id
+                    && a.runtime_id == self.scope_id
+                    && a.session_id == session_id
+            })
             .ok_or_else(denied)
     }
 
@@ -391,7 +450,9 @@ impl Backend<'_> {
                 || cursor.subject_id != self.subject_id
                 || cursor.operation != operation
                 || cursor.filters != filters
-                || cursor.snapshot_at.is_empty()
+                // Invalid cursor labels are not saved-record validation failures.
+                || required_selector(&cursor.snapshot_at).is_err()
+                || cursor.after.as_ref().is_some_and(|(at, id)| required_selector(at).is_err() || required_selector(id).is_err())
                 || cursor.snapshot_at.len() > 128
             {
                 return Err(stale());
@@ -418,7 +479,7 @@ impl Backend<'_> {
     ) -> LocalResult<subjektiv::SubjectSessionAttributionPage> {
         let page = self
             .store
-            .subject_session_attribution_page(
+            .local_session_attribution_page(
                 self.subject_id,
                 selector,
                 &cursor.snapshot_at,
@@ -428,7 +489,7 @@ impl Backend<'_> {
                     .map(|(at, id)| (at.as_str(), id.as_str())),
                 1,
             )
-            .map_err(|_| subject_unavailable())?;
+            .map_err(|error| Failure::attribution(Stage::Page, error))?;
         // Freeze discovery at the newest attribution on the first page, without
         // needing a second clock or reading the complete Subject history.
         if cursor.snapshot_at == END_OF_TIME {
@@ -823,6 +884,7 @@ fn failure(code: SubjektivSessionDiagnosticCode, message: &str) -> Failure {
     Failure {
         code,
         message: message.into(),
+        diagnostic: None,
     }
 }
 fn denied() -> Failure {
@@ -848,9 +910,6 @@ fn resource_limit() -> Failure {
         SubjektivSessionDiagnosticCode::ResourceLimit,
         "Session operation exceeds its bounded resource budget",
     )
-}
-fn error_response(error: Failure) -> SubjektivSessionBackendResponse {
-    SubjektivSessionBackendResponse::Error { error }
 }
 fn index_failure(error: SessionPublicIndexReadError) -> Failure {
     let code = match error {
@@ -1165,7 +1224,7 @@ allow = []
                 operation,
                 fixture_reader,
             )
-            .unwrap()
+            .unwrap_or_else(|error| error.response(&mut std::io::sink()))
         }
         fn list(&self, cursor: Option<String>, limit: usize) -> SubjektivSessionBackendResponse {
             self.execute(SubjektivSessionBackendOperation::List(
@@ -1247,7 +1306,7 @@ allow = []
             }),
             fixture_reader,
         )
-        .unwrap();
+        .unwrap_or_else(|error| error.response(&mut std::io::sink()));
         match response {
             SubjektivSessionBackendResponse::Ok {
                 result: SubjektivSessionBackendResult::List(page),
@@ -1286,7 +1345,7 @@ allow = []
                     operation.clone(),
                     fixture_reader,
                 )
-                .unwrap(),
+                .unwrap_or_else(|error| error.response(&mut std::io::sink())),
                 SubjektivSessionDiagnosticCode::NotFoundOrNotAuthorized,
             );
         }
@@ -1677,7 +1736,7 @@ allow = []
                     cursor: None,
                 }),
             )
-            .unwrap(),
+            .unwrap_or_else(|error| error.response(&mut std::io::sink())),
             SubjektivSessionDiagnosticCode::RetentionMissing,
         );
         assert!(!absent.exists());
