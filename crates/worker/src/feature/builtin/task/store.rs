@@ -1,9 +1,5 @@
-//! Task domain state and snapshot/replay support.
-//!
-//! The store survives compaction and Worker restart by replaying TaskCreate /
-//! TaskUpdate tool-call arguments and compacted TaskStore snapshots from
-//! persisted history.
-
+//! Bounded displays are not recovery evidence.
+mod recovery;
 use std::sync::{Arc, Mutex};
 
 use agen::Item;
@@ -44,9 +40,25 @@ pub struct TaskEntry {
     pub description: String,
 }
 
-#[derive(Debug, Default)]
+// Mutation order is part of the success receipt only, never TaskGet/List.
+// Earlier results contain the same flattened task without an order.
+#[derive(Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct TaskMutation {
+    #[serde(flatten)]
+    pub task: TaskEntry,
+    pub mutation_order: Option<u64>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 struct Inner {
-    next_taskid: u64,
+    high_water: u64,
+    pending_calls: Vec<session_store::LoggedSessionHistoryEntryId>,
+    covered_results: Vec<session_store::LoggedSessionHistoryEntryId>,
+    mutation_order: u64,
+    uncertain_order: bool,
+    missing_prefix: bool,
+    unverified: bool,
+    unknown_id: bool,
     tasks: Vec<TaskEntry>,
 }
 
@@ -64,25 +76,38 @@ pub const DEFAULT_TASK_LIST_LIMIT: usize = 20;
 
 impl TaskStore {
     pub fn new() -> Self {
-        Self {
-            inner: Arc::new(Mutex::new(Inner {
-                next_taskid: 1,
-                tasks: Vec::new(),
-            })),
-        }
+        Self::default()
     }
 
-    pub fn create(&self, subject: String, description: String) -> TaskEntry {
+    pub(crate) fn create(
+        &self,
+        subject: String,
+        description: String,
+    ) -> Result<TaskMutation, TaskStoreError> {
         let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        if inner.missing_prefix || inner.unknown_id {
+            return Err(TaskStoreError::UnknownHighWater);
+        }
+        let order = inner
+            .mutation_order
+            .checked_add(1)
+            .ok_or(TaskStoreError::Exhausted)?;
         let task = TaskEntry {
-            taskid: inner.next_taskid,
+            taskid: inner
+                .high_water
+                .checked_add(1)
+                .ok_or(TaskStoreError::Exhausted)?,
             status: TaskStatus::Pending,
             subject,
             description,
         };
-        inner.next_taskid = inner.next_taskid.saturating_add(1);
+        inner.high_water = task.taskid;
         inner.tasks.push(task.clone());
-        task
+        inner.mutation_order = order;
+        Ok(TaskMutation {
+            task,
+            mutation_order: Some(order),
+        })
     }
 
     pub fn list(&self) -> Vec<TaskEntry> {
@@ -103,13 +128,13 @@ impl TaskStore {
             .cloned()
     }
 
-    pub fn update(
+    pub(crate) fn update(
         &self,
         taskid: u64,
         status: Option<TaskStatus>,
         subject: Option<String>,
         description: Option<String>,
-    ) -> Result<TaskEntry, TaskStoreError> {
+    ) -> Result<TaskMutation, TaskStoreError> {
         if status.is_none() && subject.is_none() && description.is_none() {
             return Err(TaskStoreError::NoFields);
         }
@@ -119,6 +144,10 @@ impl TaskStore {
             .iter()
             .position(|t| t.taskid == taskid)
             .ok_or(TaskStoreError::Missing(taskid))?;
+        let order = inner
+            .mutation_order
+            .checked_add(1)
+            .ok_or(TaskStoreError::Exhausted)?;
         let task = &mut inner.tasks[task_position];
         if let Some(status) = status {
             task.status = status;
@@ -133,97 +162,28 @@ impl TaskStore {
         if !updated.status.is_retained() {
             inner.tasks.remove(task_position);
         }
-        Ok(updated)
-    }
-
-    pub fn snapshot(&self) -> TaskSnapshot {
-        self.snapshot_limited(DEFAULT_TASK_LIST_LIMIT)
-    }
-
-    pub fn snapshot_limited(&self, limit: usize) -> TaskSnapshot {
-        TaskSnapshot {
-            tasks: self.list().into_iter().take(limit).collect(),
-        }
-    }
-
-    pub fn replay_history(&self, history: &[Item]) {
-        for item in history {
-            match item {
-                Item::Message { content, .. } => {
-                    for part in content {
-                        let text = part.as_text();
-                        if let Some(snapshot) = parse_compact_snapshot_text(text) {
-                            self.replace_with(snapshot);
-                        }
-                    }
-                }
-                Item::ToolCall {
-                    name, arguments, ..
-                } => match name.as_str() {
-                    "TaskCreate" => {
-                        if let Ok(params) =
-                            serde_json::from_str::<ReplayTaskCreateParams>(arguments)
-                        {
-                            let _ = self.create(params.subject, params.description);
-                        }
-                    }
-                    "TaskUpdate" => {
-                        if let Ok(params) =
-                            serde_json::from_str::<ReplayTaskUpdateParams>(arguments)
-                        {
-                            let _ = self.update(
-                                params.taskid,
-                                params.status,
-                                params.subject,
-                                params.description,
-                            );
-                        }
-                    }
-                    _ => {}
-                },
-                _ => {}
-            }
-        }
-    }
-
-    pub fn replace_with(&self, tasks: Vec<TaskEntry>) {
-        let tasks: Vec<_> = tasks
-            .into_iter()
-            .filter(|task| task.status.is_retained())
-            .collect();
-        let next_taskid = tasks
-            .iter()
-            .map(|t| t.taskid)
-            .max()
-            .unwrap_or(0)
-            .saturating_add(1)
-            .max(1);
-        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        inner.tasks = tasks;
-        inner.next_taskid = next_taskid;
-    }
-
-    pub fn from_history(history: &[Item]) -> Self {
-        let store = Self::new();
-        store.replay_history(history);
-        store
-    }
-
-    pub fn snapshot_text(&self) -> String {
-        let snapshot = self.snapshot();
-        render_snapshot(&snapshot.tasks)
+        inner.mutation_order = order;
+        Ok(TaskMutation {
+            task: updated,
+            mutation_order: Some(order),
+        })
     }
 }
-
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum TaskStoreError {
     Missing(u64),
     NoFields,
+    UnknownHighWater,
+    Exhausted,
 }
 
 impl std::fmt::Display for TaskStoreError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
+            Self::UnknownHighWater => {
+                f.write_str("Incomplete task history: cannot safely allocate task IDs")
+            }
+            Self::Exhausted => f.write_str("Task IDs exhausted"),
             Self::Missing(id) => write!(f, "taskid {id} not found"),
             Self::NoFields => {
                 f.write_str("at least one of status, subject, description is required")
@@ -233,23 +193,6 @@ impl std::fmt::Display for TaskStoreError {
 }
 
 impl std::error::Error for TaskStoreError {}
-
-#[derive(Debug, Deserialize)]
-struct ReplayTaskCreateParams {
-    subject: String,
-    description: String,
-}
-
-#[derive(Debug, Deserialize)]
-struct ReplayTaskUpdateParams {
-    taskid: u64,
-    #[serde(default)]
-    status: Option<TaskStatus>,
-    #[serde(default)]
-    subject: Option<String>,
-    #[serde(default)]
-    description: Option<String>,
-}
 
 pub fn snapshot_overview(tasks: &[TaskEntry]) -> String {
     let pending = tasks
@@ -270,43 +213,59 @@ pub fn snapshot_overview(tasks: &[TaskEntry]) -> String {
     )
 }
 
-pub fn render_snapshot(tasks: &[TaskEntry]) -> String {
-    let retained_tasks: Vec<_> = tasks
-        .iter()
-        .filter(|task| task.status.is_retained())
-        .cloned()
-        .collect();
-    let snapshot = TaskSnapshot {
-        tasks: retained_tasks.clone(),
-    };
-    let json =
-        serde_json::to_string_pretty(&snapshot).unwrap_or_else(|_| String::from("{\"tasks\":[]}"));
-    format!(
-        "{}\n\n```json\n{}\n```\n",
-        snapshot_overview(&retained_tasks),
-        json
-    )
-}
-
-pub(super) fn parse_compact_snapshot_text(text: &str) -> Option<Vec<TaskEntry>> {
-    if !text.starts_with("[Session TaskStore snapshot]") {
-        return None;
+impl TaskStore {
+    pub fn replace(&self, restored: Self) {
+        let state = restored
+            .inner
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        *self.inner.lock().unwrap_or_else(|e| e.into_inner()) = state;
     }
-    let start_marker = "```json\n";
-    let end_marker = "\n```";
-    let start = text.find(start_marker)? + start_marker.len();
-    let rest = &text[start..];
-    let end = rest.find(end_marker)?;
-    let snapshot: TaskSnapshot = serde_json::from_str(&rest[..end]).ok()?;
-    Some(
-        snapshot
-            .tasks
-            .into_iter()
-            .filter(|task| task.status.is_retained())
-            .collect(),
-    )
-}
 
+    pub fn describe(&self, mut text: String) -> String {
+        let state = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        if state.missing_prefix {
+            text.push_str(" Incomplete task history: inherited segment lacks a recovery checkpoint; earlier tasks and IDs may be missing.");
+        }
+        if state.uncertain_order {
+            text.push_str(" Incomplete task history: overlapping legacy mutations lack execution order; using saved result order.");
+        }
+        if !state.pending_calls.is_empty() {
+            text.push_str(" Pending task calls without terminal results are not included.");
+        }
+        if state.unverified {
+            text.push_str(" Incomplete task history: missing, ambiguous or unverifiable mutation results were excluded.");
+        }
+        if state.missing_prefix || state.unknown_id {
+            text.push_str(" TaskCreate unavailable: allocation high-water mark unknown.");
+        }
+        text
+    }
+
+    pub fn overview(&self) -> String {
+        let tasks = self.list();
+        let mut text = snapshot_overview(&tasks);
+        if tasks.len() > DEFAULT_TASK_LIST_LIMIT {
+            text.push_str(&format!(
+                " First {DEFAULT_TASK_LIST_LIMIT} shown; {} omitted.",
+                tasks.len() - DEFAULT_TASK_LIST_LIMIT
+            ));
+        }
+        self.describe(text)
+    }
+
+    pub fn snapshot_text(&self) -> String {
+        let tasks = self
+            .list()
+            .into_iter()
+            .take(DEFAULT_TASK_LIST_LIMIT)
+            .collect();
+        let json = serde_json::to_string_pretty(&TaskSnapshot { tasks })
+            .expect("serializable task display");
+        format!("{}\n\n```json\n{json}\n```\n", self.overview())
+    }
+}
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -314,7 +273,7 @@ mod tests {
     #[test]
     fn completed_task_is_retained_until_deleted() {
         let store = TaskStore::new();
-        store.create("step".into(), "description".into());
+        store.create("step".into(), "description".into()).unwrap();
         store
             .update(1, Some(TaskStatus::Completed), None, None)
             .unwrap();
@@ -323,187 +282,7 @@ mod tests {
         let deleted = store
             .update(1, Some(TaskStatus::Deleted), None, None)
             .unwrap();
-        assert_eq!(deleted.status, TaskStatus::Deleted);
+        assert_eq!(deleted.task.status, TaskStatus::Deleted);
         assert!(store.list().is_empty());
-    }
-
-    #[test]
-    fn replay_history_reconstructs_store_and_ignores_malformed_calls() {
-        let history = vec![
-            Item::tool_call("c1", "TaskCreate", r#"{"subject":"a","description":"A"}"#),
-            Item::tool_call("bad", "TaskCreate", r#"{"subject":1}"#),
-            Item::tool_call("c2", "TaskCreate", r#"{"subject":"b","description":"B"}"#),
-            Item::tool_call("u1", "TaskUpdate", r#"{"taskid":2,"status":"completed"}"#),
-            Item::tool_call("bad2", "TaskUpdate", r#"{"taskid":99,"status":"deleted"}"#),
-        ];
-        let store = TaskStore::from_history(&history);
-        let tasks = store.list();
-        assert_eq!(tasks.len(), 2);
-        assert_eq!(tasks[0].taskid, 1);
-        assert_eq!(tasks[0].status, TaskStatus::Pending);
-        assert_eq!(tasks[1].taskid, 2);
-        assert_eq!(tasks[1].status, TaskStatus::Completed);
-    }
-
-    /// Wrap snapshot text the way `Worker::try_pre_run_compact` does, so tests
-    /// exercise the exact format that goes through the session log.
-    fn wrap_snapshot_system_message(snapshot: &str) -> String {
-        format!(
-            "[Session TaskStore snapshot]\n\n{snapshot}\n\n\
-             This is the retained session task list preserved across compaction. \
-             The following TaskList tool result presents the same state through the tool lane."
-        )
-    }
-
-    #[test]
-    fn replay_history_uses_compact_snapshot_and_continues_updates() {
-        let pre = TaskStore::new();
-        pre.create("kept".into(), "from compact".into());
-        pre.update(1, Some(TaskStatus::Inprogress), None, None)
-            .unwrap();
-        let history = vec![
-            Item::system_message(wrap_snapshot_system_message(&pre.snapshot_text())),
-            Item::tool_call("u1", "TaskUpdate", r#"{"taskid":1,"status":"completed"}"#),
-            Item::tool_call(
-                "c2",
-                "TaskCreate",
-                r#"{"subject":"new","description":"after compact"}"#,
-            ),
-        ];
-        let store = TaskStore::from_history(&history);
-        let tasks = store.list();
-        assert_eq!(tasks.len(), 2);
-        assert_eq!(tasks[0].taskid, 1);
-        assert_eq!(tasks[0].status, TaskStatus::Completed);
-        assert_eq!(tasks[1].taskid, 2);
-        assert_eq!(tasks[1].subject, "new");
-    }
-
-    #[test]
-    fn trailing_snapshot_supersedes_pre_compact_taskcreates_in_retained() {
-        // Mirrors the post-compact layout: pre-compact `TaskCreate` calls are
-        // preserved verbatim in retained_items, and the snapshot trails them.
-        // The trailing snapshot must reset the store to the captured state so
-        // pre-compact `TaskCreate`s do not surface as duplicates.
-        let pre = TaskStore::new();
-        pre.create("A".into(), "A-desc".into());
-        pre.update(1, Some(TaskStatus::Completed), None, None)
-            .unwrap();
-        pre.create("B".into(), "B-desc".into());
-        pre.update(2, Some(TaskStatus::Inprogress), None, None)
-            .unwrap();
-        let history = vec![
-            Item::tool_call(
-                "c1",
-                "TaskCreate",
-                r#"{"subject":"A","description":"A-desc"}"#,
-            ),
-            Item::tool_call("u1", "TaskUpdate", r#"{"taskid":1,"status":"completed"}"#),
-            Item::tool_call(
-                "c2",
-                "TaskCreate",
-                r#"{"subject":"B","description":"B-desc"}"#,
-            ),
-            Item::tool_call("u2", "TaskUpdate", r#"{"taskid":2,"status":"inprogress"}"#),
-            Item::system_message(wrap_snapshot_system_message(&pre.snapshot_text())),
-            Item::tool_call("compact-tasklist", "TaskList", "{}"),
-            Item::tool_call(
-                "c3",
-                "TaskCreate",
-                r#"{"subject":"C","description":"after compact"}"#,
-            ),
-        ];
-        let store = TaskStore::from_history(&history);
-        let tasks = store.list();
-        assert_eq!(tasks.len(), 3);
-        assert_eq!(tasks[0].taskid, 1);
-        assert_eq!(tasks[0].subject, "A");
-        assert_eq!(tasks[0].status, TaskStatus::Completed);
-        assert_eq!(tasks[1].taskid, 2);
-        assert_eq!(tasks[1].subject, "B");
-        assert_eq!(tasks[1].status, TaskStatus::Inprogress);
-        assert_eq!(tasks[2].taskid, 3);
-        assert_eq!(tasks[2].subject, "C");
-    }
-
-    #[test]
-    fn snapshot_round_trips_multiline_subject_and_description() {
-        // Subject / description with embedded newlines and shape-breaking
-        // characters must survive snapshot serialization unchanged.
-        let pre = TaskStore::new();
-        pre.create(
-            "subject with\nembedded newline\n- bullet".into(),
-            "desc:\n  status: not-actually-a-field\n  ```code fence```".into(),
-        );
-        pre.update(1, Some(TaskStatus::Inprogress), None, None)
-            .unwrap();
-
-        let history = vec![Item::system_message(wrap_snapshot_system_message(
-            &pre.snapshot_text(),
-        ))];
-        let store = TaskStore::from_history(&history);
-        let tasks = store.list();
-        assert_eq!(tasks.len(), 1);
-        assert_eq!(tasks[0].subject, "subject with\nembedded newline\n- bullet");
-        assert_eq!(
-            tasks[0].description,
-            "desc:\n  status: not-actually-a-field\n  ```code fence```"
-        );
-        assert_eq!(tasks[0].status, TaskStatus::Inprogress);
-    }
-
-    #[test]
-    fn synthetic_compact_tasklist_pair_is_well_formed() {
-        // Mirrors `Worker::try_pre_run_compact`'s synthetic insertion:
-        // a system snapshot message followed by a TaskList tool_call/tool_result
-        // pair sharing the `compact-tasklist` id. Verify the structural
-        // contract every provider request builder relies on (matched call_id,
-        // tool name, content recoverable to the same TaskStore state).
-        let pre = TaskStore::new();
-        pre.create("plan".into(), "do A then B".into());
-
-        let snapshot_text = pre.snapshot_text();
-        let system = Item::system_message(wrap_snapshot_system_message(&snapshot_text));
-        let call = Item::tool_call("compact-tasklist", "TaskList", "{}");
-        let retained_tasks = pre.list();
-        let result = Item::tool_result_with_content(
-            "compact-tasklist",
-            snapshot_overview(&retained_tasks),
-            snapshot_text.clone(),
-        );
-
-        // The system message embeds a parseable snapshot.
-        let extracted = system
-            .as_text()
-            .and_then(parse_compact_snapshot_text)
-            .expect("system message should parse as snapshot");
-        assert_eq!(extracted, retained_tasks);
-
-        // The synthetic call/result pair shares one call_id and carries the
-        // expected tool name + detailed content.
-        match (&call, &result) {
-            (
-                Item::ToolCall {
-                    call_id: c_id,
-                    name,
-                    ..
-                },
-                Item::ToolResult {
-                    call_id: r_id,
-                    content,
-                    ..
-                },
-            ) => {
-                assert_eq!(c_id.as_str(), r_id.as_str());
-                assert_eq!(c_id.as_str(), "compact-tasklist");
-                assert_eq!(name, "TaskList");
-                assert_eq!(content.as_deref(), Some(snapshot_text.as_str()));
-            }
-            other => panic!("unexpected synthetic pair shape: {other:?}"),
-        }
-
-        // Replaying the full triple reconstructs the same TaskStore.
-        let store = TaskStore::from_history(&[system, call, result]);
-        assert_eq!(store.list(), retained_tasks);
     }
 }

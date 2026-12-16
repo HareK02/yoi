@@ -2768,6 +2768,8 @@ async fn unset_subject_local_task_startup_create_update_and_history_replay_make_
             .unwrap(),
     );
     assert_eq!(updated["status"], "completed");
+    assert_eq!(created["mutation_order"], 1);
+    assert_eq!(updated["mutation_order"], 2);
     boot.handle
         .send(protocol::Method::Shutdown {
             command: protocol::WorkerCommandEnvelope::new(1),
@@ -2782,7 +2784,9 @@ async fn unset_subject_local_task_startup_create_update_and_history_replay_make_
     // Replay uses the Feature's production history boundary, not a test store.
     let history = [
         agen::Item::tool_call("local-create", "TaskCreate", create_args),
+        agen::Item::tool_result_with_content("local-create", "created", created.to_string()),
         agen::Item::tool_call("local-update", "TaskUpdate", update_args),
+        agen::Item::tool_result_with_content("local-update", "updated", updated.to_string()),
     ];
     let replay = worker::feature::builtin::TaskFeature::from_history(&history);
     let mut prepared = local_bootstrap(
@@ -2808,7 +2812,12 @@ async fn unset_subject_local_task_startup_create_update_and_history_replay_make_
             .await
             .unwrap(),
     );
-    assert_eq!(task, updated, "replay preserves local Task state");
+    let mut expected_state = updated;
+    expected_state
+        .as_object_mut()
+        .unwrap()
+        .remove("mutation_order");
+    assert_eq!(task, expected_state, "replay preserves local Task state");
     assert!(
         client.requests.lock().unwrap().is_empty(),
         "startup, Tools and replay must make zero activation or operation HTTP calls"

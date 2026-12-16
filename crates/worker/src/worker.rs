@@ -2564,6 +2564,7 @@ pub struct SegmentLocation {
 /// cannot manufacture writer authority or choose another Session for activation.
 #[derive(Clone)]
 pub(crate) struct SessionRewriteSource {
+    tasks: TaskFeature,
     owner: Arc<SegmentState>,
     location: SegmentLocation,
     entries_written: usize,
@@ -5016,15 +5017,6 @@ pub struct Worker<C: LlmClient, St: Store> {
     /// clients see a `(snapshot, live)` stream consistent with what's
     /// on disk.
     sink: SegmentLogSink,
-    /// `true` once `wire_history_persistence` has installed the
-    /// `Engine::on_history_append` callback that commits each appended
-    /// item as a singular `LogEntry::AnnotatedAssistantItem` /
-    /// `AnnotatedToolResult`
-    /// directly through the writer. Tests that drive `Worker::new` without
-    /// going through the controller leave this `false`; `persist_turn`
-    /// then walks the post-`history_before` slice inline so entries
-    /// still land on disk.
-    history_persistence_wired: bool,
     /// Type-erased commit handle wired by the controller (or by tests
     /// via `attach_log_writer`). The interceptor uses it to commit
     /// `SystemItem`s directly without being generic over `St`. `None`
@@ -5222,20 +5214,8 @@ impl<C: LlmClient + 'static, St: Store + Clone + 'static> Worker<C, St> {
         }
     }
 
-    /// Wire `Engine::on_history_append` to commit each appended item
-    /// directly as a singular `LogEntry::AnnotatedAssistantItem` /
-    /// `AnnotatedToolResult`
-    /// through the writer. The controller calls this once per spawned
-    /// Worker after the worker is built; tests that drive `Worker::new` may
-    /// opt in to the same wiring or leave it off (in which case
-    /// `persist_turn`'s inline fallback writes entries at turn end).
-    ///
-    /// `user_message` items are skipped because they are committed
-    /// up-front via `commit_entry(LogEntry::AnnotatedUserInput { segments })`.
-    /// `role:system` items are committed as typed `LogEntry::AnnotatedSystemItem`
-    /// entries by their producers (for example `WorkerInterceptor` and
-    /// interrupted-turn prep) before they reach the worker's history, so this
-    /// callback would otherwise double-write them.
+    /// Install optional event tracing. All Worker entry points persist typed
+    /// history through the annotation callback regardless of trace wiring.
     pub fn wire_history_persistence(&mut self) {
         // History records are committed by the annotation callback before Agen
         // applies the corresponding entry. A second observer callback would
@@ -5273,7 +5253,6 @@ impl<C: LlmClient + 'static, St: Store + Clone + 'static> Worker<C, St> {
                     }
                 });
         }
-        self.history_persistence_wired = true;
     }
 }
 
@@ -5371,7 +5350,6 @@ impl<C: LlmClient + 'static, St: Store> Worker<C, St> {
             feature_system_prompt_override: None,
             user_segments: Vec::new(),
             sink: SegmentLogSink::new(),
-            history_persistence_wired: false,
             log_writer: None,
             notification_committer: None,
         };
@@ -5899,6 +5877,13 @@ impl<C: LlmClient + 'static, St: Store> Worker<C, St> {
         if report.has_errors() {
             return report;
         }
+        if let Ok(tasks) = report
+            .services
+            .service::<crate::feature::builtin::task::InstalledTasks>(&TaskFeature::service_id())
+        {
+            self.task_feature
+                .bind_installed(&tasks.0, self.segment_state.entries_written() != 0);
+        }
         if report
             .services
             .provides(&crate::compact::feature::CompactionFeature::service_id())
@@ -6069,7 +6054,19 @@ impl<C: LlmClient + 'static, St: Store> Worker<C, St> {
         // Recovery evidence survives a rewind independently of visible history.
         // Persist the prefix and checkpoint in one replacement: truncating first
         // would erase receipts if the checkpoint append failed or we crashed.
+        let history_entries = restore_history_entries(loc.session_id, loc.segment_id, &retained)
+            .map_err(RewindError::Invalid)?;
+        let tasks =
+            TaskFeature::recover(loc.session_id, loc.segment_id, &retained, &history_entries)
+                .map_err(RewindError::Invalid)?;
+        let full = restore_history_entries(loc.session_id, loc.segment_id, &entries)
+            .map_err(RewindError::Invalid)?;
+        let prior = TaskFeature::recover(loc.session_id, loc.segment_id, &entries, &full)
+            .map_err(RewindError::Invalid)?;
         let mut replacement = retained.clone();
+        if let Some(floor) = tasks.preserve_allocation(&prior) {
+            replacement.push(floor);
+        }
         let pending_state = self
             .session
             .pending_activations
@@ -6106,13 +6103,7 @@ impl<C: LlmClient + 'static, St: Store> Worker<C, St> {
         self.sink.replace_silent(replacement);
         drop(append_guard);
 
-        let history_entries = restore_history_entries(loc.session_id, loc.segment_id, &retained)
-            .map_err(|error| RewindError::Invalid(error.into()))?;
-        let projected_history = history_entries
-            .iter()
-            .map(|entry| entry.item.clone())
-            .collect::<Vec<_>>();
-        self.task_feature.restore_from_history(&projected_history);
+        self.task_feature.install_recovery(tasks);
         self.session.replace_history(history_entries);
         self.engine_mut().set_request_config(state.config);
         self.engine_mut().set_turn_count(state.turn_count);
@@ -7369,7 +7360,6 @@ impl<C: LlmClient + 'static, St: Store> Worker<C, St> {
                 .expect("pending_attachments poisoned") = attachments;
         }
 
-        let history_before = self.session.history().len();
         let pending_input = projected_input;
         let input_entry = pending_input
             .last()
@@ -7430,7 +7420,7 @@ impl<C: LlmClient + 'static, St: Store> Worker<C, St> {
             return Ok(WorkerRunResult::RolledBack);
         }
 
-        self.handle_worker_result(result, history_before).await
+        self.handle_worker_result(result).await
     }
 
     /// Processes committed Submit invocations in segment order and returns whether dependent LLM
@@ -8031,7 +8021,6 @@ impl<C: LlmClient + 'static, St: Store> Worker<C, St> {
             trigger: kind,
         })?;
 
-        let history_before = self.session.history().len();
         let mut annotate = history_annotator(
             self.log_writer_handle(),
             Vec::new(),
@@ -8044,7 +8033,7 @@ impl<C: LlmClient + 'static, St: Store> Worker<C, St> {
             .await;
         self.engine = Some(locked.unlock());
 
-        self.handle_worker_result(result, history_before).await
+        self.handle_worker_result(result).await
     }
 
     /// Resume from an intentional user pause. The durable transition is
@@ -8094,7 +8083,6 @@ impl<C: LlmClient + 'static, St: Store> Worker<C, St> {
             active_run_turn_count,
         })?;
 
-        let history_before = self.session.history().len();
         let mut annotate = history_annotator(
             self.log_writer_handle(),
             Vec::new(),
@@ -8107,7 +8095,7 @@ impl<C: LlmClient + 'static, St: Store> Worker<C, St> {
             .await;
         self.engine = Some(locked.unlock());
 
-        self.handle_worker_result(result, history_before).await
+        self.handle_worker_result(result).await
     }
 
     fn ensure_no_pending_usage_for_segment_replacement(&self) -> Result<(), WorkerError> {
@@ -8303,6 +8291,20 @@ impl<C: LlmClient + 'static, St: Store> Worker<C, St> {
         {
             initial_entries.push(checkpoint);
         }
+        let (mirror, _) = self.sink.subscribe_with_snapshot();
+        let tasks = TaskFeature::recover(
+            loc.session_id,
+            loc.segment_id,
+            &mirror,
+            self.session.history().entries(),
+        )
+        .map_err(WorkerError::InvalidState)?;
+        initial_entries.push(tasks.checkpoint(
+            loc.session_id,
+            loc.segment_id,
+            fork_segment_id,
+            self.session.history().entries(),
+        ));
         initial_entries.push(self.protected_input_checkpoint());
         if let Some(checkpoint) = self.configuration_checkpoint() {
             initial_entries.push(checkpoint);
@@ -8344,6 +8346,7 @@ impl<C: LlmClient + 'static, St: Store> Worker<C, St> {
             }
         }
         self.segment_state.set_location(new_location);
+        self.task_feature.install_recovery(tasks);
         self.segment_state
             .set_entries_written(initial_entries.len());
         self.sink
@@ -8392,7 +8395,6 @@ impl<C: LlmClient + 'static, St: Store> Worker<C, St> {
     async fn handle_worker_result(
         &mut self,
         result: EngineRunExit,
-        history_before: usize,
     ) -> Result<WorkerRunResult, WorkerError>
     where
         St: Clone + 'static,
@@ -8440,7 +8442,7 @@ impl<C: LlmClient + 'static, St: Store> Worker<C, St> {
                 )
             )
         });
-        self.persist_turn(history_before, &result, request_block_message.as_deref())
+        self.persist_turn(&result, request_block_message.as_deref())
             .await?;
         self.dispatch_run_committed(run_id, hook_exit).await;
 
@@ -8812,50 +8814,14 @@ impl<C: LlmClient + 'static, St: Store> Worker<C, St> {
         }
     }
 
-    /// Persist delta + turn end + outcome after a run/resume.
+    /// Persist turn end + outcome after a run/resume.
     async fn persist_turn(
         &mut self,
-        history_before: usize,
         result: &EngineRunExit,
         compaction_failure: Option<&str>,
     ) -> Result<(), StoreError> {
-        // Per-item commits for AssistantItem / ToolResult / SystemItem
-        // entries are expected to have landed synchronously: the
-        // worker `on_history_append` callback (wired by the controller
-        // via `wire_history_persistence`) commits each appended item
-        // directly through the writer, and the interceptor commits
-        // SystemItem entries up-front in `on_prompt_submit` /
-        // `pending_history_appends` before returning the matching
-        // `Item::system_message`s.
-        //
-        // Low-level test paths that build `Worker::new` without wiring
-        // the callback fall through this branch: they classify the
-        // slice from `history_before` inline so the test's
-        // `restore`-style assertions still see entries on disk.
-        if !self.history_persistence_wired {
-            let new_entries: Vec<_> = self.session.history().entries()[history_before..]
-                .iter()
-                .map(to_logged_history_entry)
-                .collect();
-            let ts = segment_log::now_millis();
-            for history_entry in new_entries {
-                let item = Item::from(history_entry.item.clone());
-                if item.is_user_message() {
-                    continue;
-                }
-                if matches!(
-                    item,
-                    Item::Message {
-                        role: agen::Role::System,
-                        ..
-                    }
-                ) {
-                    continue;
-                }
-                let entry = session_store::classify_logged_history_entry(history_entry, ts);
-                self.commit_entry(entry)?;
-            }
-        }
+        // history_annotator commits every model and tool entry before applying
+        // it, even without trace wiring. Never append that same delta again.
 
         let turn_count = self.engine.as_ref().unwrap().turn_count();
         self.commit_entry(LogEntry::TurnEnd {
@@ -9196,8 +9162,15 @@ impl<C: LlmClient + 'static, St: Store> Worker<C, St> {
                 .expect("segment append lock poisoned");
             self.segment_state.ensure_append_allowed()?;
             let history = self.session.history().entries().to_vec();
+            let loc = self.segment_state.location();
+            let entries = self.store.read_all(loc.session_id, loc.segment_id)?;
+            let saved = restore_history_entries(loc.session_id, loc.segment_id, &entries)
+                .map_err(WorkerError::InvalidState)?;
+            let tasks = TaskFeature::recover(loc.session_id, loc.segment_id, &entries, &saved)
+                .map_err(WorkerError::InvalidState)?;
             (
                 SessionRewriteSource {
+                    tasks,
                     owner: self.segment_state.clone(),
                     location: self.segment_state.location(),
                     entries_written: self.segment_state.entries_written(),
@@ -9281,6 +9254,12 @@ impl<C: LlmClient + 'static, St: Store> Worker<C, St> {
         {
             initial_entries.push(checkpoint);
         }
+        initial_entries.push(source.tasks.checkpoint(
+            old_loc.session_id,
+            old_loc.segment_id,
+            new_segment_id,
+            &replacement_history,
+        ));
         initial_entries.push(self.protected_input_checkpoint());
         if let Some(checkpoint) = self.configuration_checkpoint() {
             initial_entries.push(checkpoint);
@@ -9359,6 +9338,7 @@ impl<C: LlmClient + 'static, St: Store> Worker<C, St> {
         // append destination, Session projection, Engine cache identity, and
         // reconnect snapshot on one side of the same activation boundary.
         self.segment_state.set_location(new_location);
+        self.task_feature.install_recovery(source.tasks);
         self.segment_state
             .set_entries_written(initial_entries.len());
         self.user_segments = replacement_user_segments;
@@ -9442,8 +9422,8 @@ impl<C: LlmClient + 'static, St: Store> Worker<C, St> {
             usage: self.usage_history(),
             retained_tokens,
             frozen_context,
-            task_snapshot_text: self.task_feature.snapshot_text(),
-            task_snapshot_overview: self.task_feature.snapshot_overview(),
+            task_snapshot_text: source.tasks.snapshot_text(),
+            task_snapshot_overview: source.tasks.snapshot_overview(),
             default_workdir_alias: (self.workdir_sessions.len() == 1)
                 .then(|| self.workdir_sessions.aliases().into_iter().next())
                 .flatten()
@@ -9705,7 +9685,6 @@ where
             feature_system_prompt_override: None,
             user_segments: Vec::new(),
             sink: SegmentLogSink::new(),
-            history_persistence_wired: false,
             log_writer: None,
             notification_committer: None,
         };
@@ -9830,7 +9809,6 @@ where
             feature_system_prompt_override: None,
             user_segments: Vec::new(),
             sink: SegmentLogSink::new(),
-            history_persistence_wired: false,
             log_writer: None,
             notification_committer: None,
         };
@@ -10243,7 +10221,13 @@ where
             worker.set_cache_anchor(Some(0));
         }
 
-        let task_feature = TaskFeature::from_history(&state.history);
+        let task_feature = TaskFeature::recover(
+            session_id,
+            segment_id,
+            &raw_entries,
+            &restored_history_entries,
+        )
+        .map_err(WorkerError::InvalidState)?;
         let worker_metadata_writer = Some(worker_metadata_writer_for_store(&store));
         let worker_metadata_segment_cas = Some(worker_metadata_segment_cas_for_store(&store));
         let scope = SharedScope::new(common.scope);
@@ -10320,7 +10304,6 @@ where
             // late-attaching client sees the full prefix without an
             // extra round trip.
             sink: SegmentLogSink::with_initial(mirror_entries),
-            history_persistence_wired: false,
             log_writer: None,
             notification_committer: None,
         };
@@ -13672,7 +13655,7 @@ status: 200,
         worker.engine_mut().set_active_run_turn_count(Some(2));
 
         worker
-            .persist_turn(0, &EngineRunExit::Yielded, None)
+            .persist_turn(&EngineRunExit::Yielded, None)
             .await
             .unwrap();
 
@@ -13713,7 +13696,7 @@ status: 200,
         worker.ensure_segment_head().await.unwrap();
         worker.engine_mut().set_active_run_turn_count(Some(2));
         worker
-            .persist_turn(0, &EngineRunExit::Yielded, None)
+            .persist_turn(&EngineRunExit::Yielded, None)
             .await
             .unwrap();
         worker.last_run_interrupted = true;
@@ -13867,10 +13850,7 @@ status: 200,
         worker.engine_mut().set_active_run_turn_count(Some(1));
 
         let result = worker
-            .handle_worker_result(
-                EngineRunExit::Interrupted(RunInterruptionReason::Cancelled),
-                0,
-            )
+            .handle_worker_result(EngineRunExit::Interrupted(RunInterruptionReason::Cancelled))
             .await
             .unwrap();
 
@@ -15621,9 +15601,11 @@ status: 200,
                     total_turn_count: 7,
                     ..
                 },
+                LogEntry::Extension { domain: task, .. },
                 LogEntry::Extension { domain: protected, payload, .. },
                 LogEntry::Extension { domain, .. }
             ] if domain == SESSION_PENDING_ACTIVATIONS_EXTENSION_DOMAIN
+                && task == "worker.task.seed.v1"
                 && protected == PROTECTED_INPUTS_DOMAIN
                 && payload == &serde_json::json!({"version":1, "kinds":[]})
         ));
@@ -16133,6 +16115,194 @@ status: 200,
         assert!(owner.has_pending_cleanup());
     }
 
+    // Uses FsStore, typed entries, Host rewrite activation and rewind. Substitute
+    // provider generation, not the checkpoint, history correction or projection.
+    #[tokio::test]
+    async fn task_checkpoint_survives_rewrite_restart_correction_and_rewind() {
+        let (_dir, mut worker) = rewind_test_worker().await;
+        let session = worker.session_id();
+        let handle = worker.task_feature.task_store();
+        let append = |worker: &Worker<NoopClient, session_store::FsStore>, id: u64| {
+            let call = "call_0";
+            let subject = format!("step-{id}-private");
+            let args = serde_json::json!({"subject":subject,"description":"details"});
+            let call_entry = history_entry(
+                Item::tool_call(call, "TaskCreate", args.to_string()),
+                WorkerHistoryProvenance::ModelOutput {
+                    worker: worker_subject(session),
+                },
+            );
+            let result=history_entry(Item::tool_result_with_content(call,"created",serde_json::json!({"taskid":id,"status":"pending","subject":subject,"description":"details"}).to_string()),WorkerHistoryProvenance::ToolOutput{worker:worker_subject(session)});
+            append_test_entry(
+                worker,
+                LogEntry::AnnotatedAssistantItem {
+                    ts: id,
+                    entry: to_logged_history_entry(&call_entry),
+                },
+            );
+            let entry = to_logged_history_entry(&result);
+            append_test_entry(
+                worker,
+                LogEntry::AnnotatedToolResult {
+                    ts: id,
+                    entry: entry.clone(),
+                },
+            );
+            entry
+        };
+        for id in 1..=21 {
+            append(&worker, id);
+        }
+        let mut corrected = append(&worker, 22);
+        corrected.item = Item::tool_result_error("call_0", "rejected").into();
+        append_test_entry(
+            &worker,
+            LogEntry::ToolResultCorrected {
+                ts: 23,
+                entry: corrected,
+            },
+        );
+        append_annotated_user_turn(&worker, 30, "boundary");
+        worker
+            .rewind_to(rewind_test_inputs(&worker)[0].0.clone())
+            .await
+            .unwrap();
+        assert_eq!(handle.list().len(), 21);
+        assert!(handle.get(22).is_none());
+        let (source, _) = worker.session_rewrite_snapshot().unwrap();
+        assert!(source.tasks.snapshot_text().contains("1 omitted"));
+        assert!(!source.tasks.snapshot_text().contains("step-21-private"));
+        let segment = worker
+            .activate_session_rewrite(source, vec![], vec![])
+            .unwrap();
+        let recover = |worker: &Worker<NoopClient, session_store::FsStore>| {
+            let log = worker.store.read_all(session, segment).unwrap();
+            let restored = restore_history_entries(session, segment, &log).unwrap();
+            TaskFeature::recover(session, segment, &log, &restored)
+                .unwrap()
+                .task_store()
+        };
+        let log = worker.store.read_all(session, segment).unwrap();
+        let public = session_store::public_snapshot::project_current_session_snapshot(&log);
+        assert!(
+            !serde_json::to_string(&public)
+                .unwrap()
+                .contains("step-21-private")
+        );
+        assert_eq!(recover(&worker).get(21).unwrap().subject, "step-21-private");
+        append(&worker, 22);
+        append_annotated_user_turn(&worker, 40, "discard later tasks");
+        append(&worker, 23);
+        assert_eq!(recover(&worker).list().len(), 23);
+        worker
+            .rewind_to(rewind_test_inputs(&worker)[0].0.clone())
+            .await
+            .unwrap();
+        for store in [handle, recover(&worker)] {
+            assert_eq!(store.list().len(), 22);
+            assert_eq!(
+                store
+                    .create("after".into(), String::new())
+                    .unwrap()
+                    .task
+                    .taskid,
+                24
+            );
+        }
+    }
+    // Real Task tools and FsStore; schedule B before A deterministically and
+    // vary result persistence independently from lock acquisition order.
+    #[tokio::test]
+    async fn task_checkpoint_orders_overlapping_updates_and_reused_provider_ids() {
+        for b in [
+            r#"{"taskid":1,"status":"inprogress"}"#,
+            r#"{"taskid":1,"subject":"new"}"#,
+        ] {
+            for save_a_first in [true, false] {
+                let (_dir, mut worker) = rewind_test_worker().await;
+                let session = worker.session_id();
+                let store = worker.task_feature.task_store();
+                let tools = crate::feature::builtin::task::task_tools(store.clone());
+                let create = tools[0]().1;
+                let update = tools[3]().1;
+                let args = r#"{"subject":"old","description":"d"}"#;
+                let a = r#"{"taskid":1,"status":"completed"}"#;
+                let initial = create.execute(args, Default::default()).await.unwrap();
+                let second = update.execute(b, Default::default()).await.unwrap();
+                let first = update.execute(a, Default::default()).await.unwrap();
+                let expected = store.list();
+                let mut results = [
+                    Item::tool_result_with_content("call_0", first.summary, first.content.unwrap()),
+                    Item::tool_result_with_content(
+                        "call_1",
+                        second.summary,
+                        second.content.unwrap(),
+                    ),
+                ];
+                if !save_a_first {
+                    results.reverse();
+                }
+                for item in [
+                    Item::tool_call("call_0", "TaskCreate", args),
+                    Item::tool_result_with_content(
+                        "call_0",
+                        initial.summary,
+                        initial.content.unwrap(),
+                    ),
+                    Item::tool_call("call_0", "TaskList", "{}"),
+                    Item::tool_result("call_0", "read"),
+                    Item::tool_call("call_0", "TaskUpdate", a),
+                    Item::tool_call("call_1", "TaskUpdate", b),
+                ]
+                .into_iter()
+                .chain(results)
+                {
+                    let worker_id = worker_subject(session);
+                    let record = if item.is_tool_result() {
+                        LogEntry::AnnotatedToolResult {
+                            ts: 1,
+                            entry: to_logged_history_entry(&history_entry(
+                                item,
+                                WorkerHistoryProvenance::ToolOutput { worker: worker_id },
+                            )),
+                        }
+                    } else {
+                        LogEntry::AnnotatedAssistantItem {
+                            ts: 1,
+                            entry: to_logged_history_entry(&history_entry(
+                                item,
+                                WorkerHistoryProvenance::ModelOutput { worker: worker_id },
+                            )),
+                        }
+                    };
+                    append_test_entry(&worker, record);
+                }
+                append_annotated_user_turn(&worker, 10, "rewind");
+                worker
+                    .rewind_to(rewind_test_inputs(&worker)[0].0.clone())
+                    .await
+                    .unwrap();
+                assert_eq!(store.list(), expected);
+                let (source, history) = worker.session_rewrite_snapshot().unwrap();
+                let segment = worker
+                    .activate_session_rewrite(source, history, vec![])
+                    .unwrap();
+                assert_eq!(store.list(), expected);
+                let log = worker.store.read_all(session, segment).unwrap();
+                let restored = restore_history_entries(session, segment, &log).unwrap();
+                let recovered = TaskFeature::recover(session, segment, &log, &restored).unwrap();
+                assert_eq!(recovered.task_store().list(), expected);
+                assert_eq!(
+                    recovered
+                        .task_store()
+                        .create(String::new(), String::new())
+                        .unwrap()
+                        .mutation_order,
+                    Some(4)
+                );
+            }
+        }
+    }
     fn append_test_entry(worker: &Worker<NoopClient, session_store::FsStore>, entry: LogEntry) {
         let loc = worker.segment_state.location();
         worker
@@ -16671,10 +16841,7 @@ status: 200,
             Item::tool_call("call-orphan", "Bash", "{}"),
         ]);
         let _ = worker
-            .handle_worker_result(
-                EngineRunExit::Interrupted(RunInterruptionReason::Cancelled),
-                worker.history().len(),
-            )
+            .handle_worker_result(EngineRunExit::Interrupted(RunInterruptionReason::Cancelled))
             .await
             .unwrap();
 
