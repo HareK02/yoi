@@ -428,6 +428,46 @@ impl ProfileFailureFixture {
         *self.backend.factory.restore_faults.fail_at.lock().unwrap() = Some(stage);
     }
 
+    fn fail_binding_settlement(
+        &self,
+        fault: crate::fs_store::AtomicWriteFault,
+    ) -> (
+        runtime_api::WorkerRestoreRequest,
+        Arc<PendingRuntimeRestore>,
+    ) {
+        struct ReleaseFactory(Arc<tokio::sync::Notify>);
+        impl Drop for ReleaseFactory {
+            fn drop(&mut self) {
+                self.0.notify_one();
+            }
+        }
+
+        self.fail(RuntimeRestoreStage::Binding);
+        let faults = &self.backend.factory.restore_faults;
+        let release = ReleaseFactory(Arc::new(tokio::sync::Notify::new()));
+        let (entered_tx, entered) = mpsc::channel();
+        *faults.factory_gate.lock().unwrap() = Some(release.0.clone());
+        *faults.factory_entered.lock().unwrap() = Some(entered_tx);
+        let worker_ref = &self.worker.worker_ref;
+        let request = self.runtime.test_restore_request(worker_ref);
+        let result = self
+            .runtime
+            .restore_worker_operation(worker_ref, request.clone())
+            .unwrap();
+        entered.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert_eq!(
+            result.state,
+            server_api::WorkerRestoreState::ReconciliationRequired
+        );
+        let pending = self.backend.pending_restore(worker_ref).unwrap().unwrap();
+        // Admission is durable, but the factory cannot reach Binding until release.
+        self.runtime
+            .test_runtime_store()
+            .fail_next_worker_write(fault);
+        drop(release);
+        (request, pending)
+    }
+
     fn pin_unclaimed_restore_upload(&self) -> (PathBuf, BTreeMap<PathBuf, Vec<u8>>) {
         let aggregate = self
             .backend
@@ -2533,47 +2573,9 @@ fn profile_restore_failure_settlement_write_retry_preserves_completed_cause_with
         // Otherwise the autonomous continuation can consume the injected write
         // failure and finish the rollback before this caller sees it.
         let pause = fixture.runtime.test_pause_restore_continuation();
-        fixture.fail(RuntimeRestoreStage::Binding);
-        let release = Arc::new(tokio::sync::Notify::new());
-        let (entered_tx, entered) = mpsc::channel();
-        *fixture
-            .backend
-            .factory
-            .restore_faults
-            .factory_gate
-            .lock()
-            .unwrap() = Some(release.clone());
-        *fixture
-            .backend
-            .factory
-            .restore_faults
-            .factory_entered
-            .lock()
-            .unwrap() = Some(entered_tx);
-        let request = fixture
-            .runtime
-            .test_restore_request(&fixture.worker.worker_ref);
-        let result = fixture
-            .runtime
-            .restore_worker_operation(&fixture.worker.worker_ref, request.clone())
-            .unwrap();
-        entered.recv_timeout(Duration::from_secs(5)).unwrap();
-        assert_eq!(
-            result.state,
-            server_api::WorkerRestoreState::ReconciliationRequired
-        );
-        let operation_id = fixture
-            .backend
-            .pending_restore(&fixture.worker.worker_ref)
-            .unwrap()
-            .unwrap()
-            .request
-            .operation_id;
-        fixture
-            .runtime
-            .test_runtime_store()
-            .fail_next_worker_write(fault);
-        release.notify_one();
+        let (request, pending) = fixture.fail_binding_settlement(fault);
+        let operation_id = pending.request.operation_id;
+        drop(pending);
         let result = fixture
             .runtime
             .restore_worker_operation(&fixture.worker.worker_ref, request.clone())
@@ -2642,6 +2644,105 @@ fn profile_restore_failure_settlement_write_retry_preserves_completed_cause_with
         );
         drop(pause);
         fixture.fresh_restore_and_old_replay(request, result);
+    }
+}
+
+#[test]
+#[serial_test::serial(worker_allocation)]
+fn profile_restore_failure_settlement_write_autonomous_retry_preserves_binding_receipt() {
+    use crate::fs_store::AtomicWriteFault;
+    use protocol::control_failure::RuntimeControlCause as C;
+    use protocol::startup_failure::{
+        RuntimeStartupCause, RuntimeStartupReason, StartupCleanup, StartupStage,
+    };
+    use server_api::WorkerRestoreState;
+
+    for (fault, expected) in [
+        (AtomicWriteFault::BeforeRename, C::PersistenceFailed),
+        (AtomicWriteFault::AfterRename, C::PersistenceOutcomeUnknown),
+    ] {
+        let fixture = ProfileFailureFixture::new(Duration::from_secs(2));
+        let runtime = &fixture.runtime;
+        let worker_ref = &fixture.worker.worker_ref;
+        let attempts = runtime.test_observe_restore_attempts();
+        let (request, pending) = fixture.fail_binding_settlement(fault);
+        let operation = pending.request.operation_id;
+        // Neither drive recovery with a replay nor infer fault consumption from
+        // eventual rollback. Observe this operation's own failed settlement.
+        runtime.test_wait_restore_continuation(worker_ref, operation, Duration::from_secs(10));
+        let (observed, failed) = attempts.try_recv().expect("autonomous settlement attempt");
+        assert_eq!(observed, operation);
+        assert_eq!(failed.state, WorkerRestoreState::ReconciliationRequired);
+        assert_eq!(failed.control, Some(expected), "{fault:?}: {failed:?}");
+        assert_eq!(
+            failed.reason_code.as_deref(),
+            Some("worker_restore_rollback_commit_failed")
+        );
+        let startup = failed.startup.as_ref().expect("retained startup failure");
+        assert_eq!(
+            startup.resources.unwrap().cleanup,
+            StartupCleanup::Confirmed
+        );
+        let cause = startup
+            .primary
+            .project_for::<error_contract::InternalTransfer, RuntimeStartupCause>(&())
+            .unwrap();
+        assert_eq!(cause.details().stage, StartupStage::Binding);
+        assert_eq!(cause.details().reason, RuntimeStartupReason::StartupFailed);
+
+        let store = runtime.test_runtime_store();
+        let record = store.read_worker_record(worker_ref).unwrap();
+        let guard = serde_json::to_value(&record.restore_guard).unwrap();
+        assert!(guard["active_request_id"].is_null());
+        let owner = &guard["owners"][&request.request_id];
+        assert_eq!(
+            owner["operation_id"],
+            serde_json::to_value(operation).unwrap()
+        );
+        assert_eq!(owner["request"], serde_json::to_value(&request).unwrap());
+        let receipt: crate::runtime::RuntimeWorkerRestoreResult =
+            serde_json::from_value(owner["receipt"].clone()).unwrap();
+        assert_eq!(receipt.state, WorkerRestoreState::RolledBack);
+        assert_eq!(receipt.control, Some(C::ExecutionFailed));
+        assert_eq!(
+            receipt.reason_code.as_deref(),
+            Some("worker_restore_rolled_back")
+        );
+        assert_eq!(receipt.startup, failed.startup);
+        assert!(
+            receipt
+                .message
+                .as_deref()
+                .unwrap()
+                .contains("injected restore boundary failure")
+        );
+        let executions = &fixture.backend.factory.restore_faults.executions;
+        assert_eq!(executions.load(Ordering::SeqCst), 1);
+        fixture.assert_released();
+        fixture.assert_closed_deferred_sessions(&pending);
+
+        let replay = runtime
+            .restore_worker_operation(worker_ref, request.clone())
+            .unwrap();
+        assert_eq!(replay, receipt);
+        // A matching request ID alone must not disclose the historical receipt.
+        let mut changed = request.clone();
+        changed.expected_observation_token = runtime
+            .test_restore_request(worker_ref)
+            .expected_observation_token;
+        assert_ne!(
+            changed.expected_observation_token,
+            request.expected_observation_token
+        );
+        let conflict = runtime
+            .restore_worker_operation(worker_ref, changed)
+            .unwrap_err();
+        assert_eq!(conflict.control_cause(), C::RestoreObservationConflict);
+        let after = store.read_worker_record(worker_ref).unwrap();
+        assert_eq!(serde_json::to_value(&after.restore_guard).unwrap(), guard);
+        assert_eq!(executions.load(Ordering::SeqCst), 1);
+        fixture.assert_released();
+        fixture.fresh_restore_and_old_replay(request, receipt);
     }
 }
 
