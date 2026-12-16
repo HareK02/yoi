@@ -49,7 +49,9 @@ pub use server_api::{
     CompanionTranscriptItem, CompanionTranscriptProjection, CompanionTranscriptRole,
     CompanionTransportSummary,
 };
-pub use server_api::{ServerApi, ServerApiClient, WorkspaceWorkerSessionResponse};
+pub use server_api::{
+    ServerApi, ServerApiClient, WorkspaceWorkerSessionResponse, WorkspaceWorkerSubject,
+};
 pub use target::{
     BackendTarget, BackendWorkerLaunch, Dashboard, ResolvedTarget, StandaloneTarget,
     StandaloneWorkerListIntent, StandaloneWorkerResumeIntent, Target, TargetError, TargetKind,
