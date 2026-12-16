@@ -197,6 +197,7 @@ impl api_macros::reqwest::HttpClientError for WorkerCreateApiError {
                     projected: None,
                 }),
                 DecodeStartupProblem::TooLarge => Err(ClientFailure::ResponseTooLarge {
+                    status: response.status().as_u16(),
                     limit: runtime_api::startup::MAX_STARTUP_PROBLEM_BYTES,
                 }),
                 DecodeStartupProblem::UnsupportedVersion

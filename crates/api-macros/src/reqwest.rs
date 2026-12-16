@@ -406,18 +406,22 @@ impl<A: RequestAuthorizer> ClientCore<A> {
         while let Some(chunk) = stream.next().await {
             let chunk = chunk.map_err(|error| {
                 if error.is_timeout() {
-                    ClientFailure::Timeout
+                    ClientFailure::BodyTimeout {
+                        status: status.as_u16(),
+                    }
                 } else {
-                    ClientFailure::Transport
+                    ClientFailure::BodyTransport {
+                        status: status.as_u16(),
+                    }
                 }
             })?;
-            let Some(size) = bytes.len().checked_add(chunk.len()) else {
+            if bytes
+                .len()
+                .checked_add(chunk.len())
+                .is_none_or(|size| size > self.response_body_limit)
+            {
                 return Err(ClientFailure::ResponseTooLarge {
-                    limit: self.response_body_limit,
-                });
-            };
-            if size > self.response_body_limit {
-                return Err(ClientFailure::ResponseTooLarge {
+                    status: status.as_u16(),
                     limit: self.response_body_limit,
                 });
             }
@@ -515,15 +519,22 @@ impl ReceivedResponse {
     pub fn content_type(&self) -> Result<&str, ClientFailure> {
         let name = "content-type";
         let mut values = self.headers.get_all(name).iter();
-        let value = values
-            .next()
-            .ok_or(ClientFailure::MissingResponseHeader { name })?;
+        let value = values.next().ok_or(ClientFailure::MissingResponseHeader {
+            status: self.status.as_u16(),
+            name,
+        })?;
         if values.next().is_some() {
-            return Err(ClientFailure::DuplicateResponseHeader { name });
+            return Err(ClientFailure::DuplicateResponseHeader {
+                status: self.status.as_u16(),
+                name,
+            });
         }
         value
             .to_str()
-            .map_err(|_| ClientFailure::InvalidResponseHeader { name })
+            .map_err(|_| ClientFailure::InvalidResponseHeader {
+                status: self.status.as_u16(),
+                name,
+            })
     }
 
     /// Decode without promoting received data to a public projection or execution result.
@@ -553,21 +564,37 @@ impl ReceivedResponse {
         T: std::str::FromStr,
     {
         let mut values = self.headers.get_all(name).iter();
-        let value = values
-            .next()
-            .ok_or(ClientFailure::MissingResponseHeader { name })?;
+        let value = values.next().ok_or(ClientFailure::MissingResponseHeader {
+            status: self.status.as_u16(),
+            name,
+        })?;
         if values.next().is_some() {
-            return Err(ClientFailure::DuplicateResponseHeader { name });
+            return Err(ClientFailure::DuplicateResponseHeader {
+                status: self.status.as_u16(),
+                name,
+            });
         }
         value
             .to_str()
-            .map_err(|_| ClientFailure::InvalidResponseHeader { name })?
+            .map_err(|_| ClientFailure::InvalidResponseHeader {
+                status: self.status.as_u16(),
+                name,
+            })?
             .parse()
-            .map_err(|_| ClientFailure::InvalidResponseHeader { name })
+            .map_err(|_| ClientFailure::InvalidResponseHeader {
+                status: self.status.as_u16(),
+                name,
+            })
     }
 
     pub fn decode_json<T: DeserializeOwned>(&self, kind: DecodeKind) -> Result<T, ClientFailure> {
-        serde_json::from_slice(&self.bytes).map_err(|_| ClientFailure::Decode { kind })
+        // Validate the whole document, including strings in fields ignored by serde.
+        let invalid = ClientFailure::Decode {
+            status: self.status.as_u16(),
+            kind,
+        };
+        let json = std::str::from_utf8(&self.bytes).map_err(|_| invalid)?;
+        serde_json::from_str(json).map_err(|_| invalid)
     }
 
     /// Move the exact response bytes, already collected under the configured limit, into a body.
@@ -579,7 +606,9 @@ impl ReceivedResponse {
         if self.bytes.is_empty() {
             Ok(())
         } else {
-            Err(ClientFailure::UnexpectedBody)
+            Err(ClientFailure::UnexpectedBody {
+                status: self.status.as_u16(),
+            })
         }
     }
 }
@@ -601,7 +630,8 @@ pub enum DecodeKind {
     PublicError,
 }
 
-/// Non-public-error failure from a generated client.
+/// Non-public-error failure from a generated client. A received status is an
+/// observation, not a decoded public error or proof of a mutation's outcome.
 #[derive(Clone, Copy, Eq, PartialEq)]
 pub enum ClientFailure {
     Authorization,
@@ -609,7 +639,14 @@ pub enum ClientFailure {
     Connect,
     Transport,
     Timeout,
+    BodyTimeout {
+        status: u16,
+    },
+    BodyTransport {
+        status: u16,
+    },
     ResponseTooLarge {
+        status: u16,
         limit: usize,
     },
     UnexpectedStatus {
@@ -624,18 +661,47 @@ pub enum ClientFailure {
         status: u16,
     },
     Decode {
+        status: u16,
         kind: DecodeKind,
     },
     MissingResponseHeader {
+        status: u16,
         name: &'static str,
     },
     DuplicateResponseHeader {
+        status: u16,
         name: &'static str,
     },
     InvalidResponseHeader {
+        status: u16,
         name: &'static str,
     },
-    UnexpectedBody,
+    UnexpectedBody {
+        status: u16,
+    },
+}
+
+impl ClientFailure {
+    pub fn received_status(&self) -> Option<u16> {
+        match *self {
+            Self::Authorization
+            | Self::RequestEncoding
+            | Self::Connect
+            | Self::Transport
+            | Self::Timeout => None,
+            Self::UnexpectedStatus { actual, .. } => Some(actual),
+            Self::BodyTimeout { status }
+            | Self::BodyTransport { status }
+            | Self::ResponseTooLarge { status, .. }
+            | Self::ErrorResponseDecode { status }
+            | Self::UnsupportedErrorResponse { status }
+            | Self::Decode { status, .. }
+            | Self::MissingResponseHeader { status, .. }
+            | Self::DuplicateResponseHeader { status, .. }
+            | Self::InvalidResponseHeader { status, .. }
+            | Self::UnexpectedBody { status } => Some(status),
+        }
+    }
 }
 
 impl fmt::Debug for ClientFailure {
@@ -652,8 +718,17 @@ impl fmt::Display for ClientFailure {
             Self::Connect => formatter.write_str("HTTP connection failed"),
             Self::Transport => formatter.write_str("HTTP transport failed"),
             Self::Timeout => formatter.write_str("HTTP request timed out"),
-            Self::ResponseTooLarge { limit } => {
-                write!(formatter, "response body exceeded {limit} bytes")
+            Self::BodyTimeout { status } => {
+                write!(formatter, "HTTP {status} response body timed out")
+            }
+            Self::BodyTransport { status } => {
+                write!(formatter, "HTTP {status} response body interrupted")
+            }
+            Self::ResponseTooLarge { status, limit } => {
+                write!(
+                    formatter,
+                    "HTTP {status} response body exceeded {limit} bytes"
+                )
             }
             Self::UnexpectedStatus { expected, actual } => {
                 write!(
@@ -671,24 +746,40 @@ impl fmt::Display for ClientFailure {
                 write!(formatter, "HTTP {status} error response JSON was malformed")
             }
             Self::Decode {
+                status,
                 kind: DecodeKind::Success,
-            } => formatter.write_str("success response JSON was malformed"),
+            } => write!(
+                formatter,
+                "HTTP {status} success response JSON was malformed"
+            ),
             Self::Decode {
+                status,
                 kind: DecodeKind::PublicError,
-            } => formatter.write_str("public error response JSON was malformed"),
-            Self::MissingResponseHeader { name } => {
-                write!(formatter, "response header `{name}` was missing")
-            }
-            Self::DuplicateResponseHeader { name } => {
+            } => write!(
+                formatter,
+                "HTTP {status} public error response JSON was malformed"
+            ),
+            Self::MissingResponseHeader { status, name } => {
                 write!(
                     formatter,
-                    "response header `{name}` occurred more than once"
+                    "HTTP {status} response header `{name}` was missing"
                 )
             }
-            Self::InvalidResponseHeader { name } => {
-                write!(formatter, "response header `{name}` was invalid")
+            Self::DuplicateResponseHeader { status, name } => {
+                write!(
+                    formatter,
+                    "HTTP {status} response header `{name}` occurred more than once"
+                )
             }
-            Self::UnexpectedBody => formatter.write_str("empty response contained a body"),
+            Self::InvalidResponseHeader { status, name } => {
+                write!(
+                    formatter,
+                    "HTTP {status} response header `{name}` was invalid"
+                )
+            }
+            Self::UnexpectedBody { status } => {
+                write!(formatter, "HTTP {status} empty response contained a body")
+            }
         }
     }
 }
@@ -785,7 +876,10 @@ mod tests {
             headers: HeaderMap::new(),
             bytes: b"sensitive-body".to_vec(),
         };
-        assert_eq!(response.require_empty(), Err(ClientFailure::UnexpectedBody));
+        assert_eq!(
+            response.require_empty(),
+            Err(ClientFailure::UnexpectedBody { status: 304 })
+        );
         assert!(!format!("{response:?}").contains("sensitive-body"));
     }
 }

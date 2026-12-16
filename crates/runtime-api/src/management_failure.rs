@@ -76,7 +76,10 @@ impl super::RuntimeApiError {
                 Err(ClientFailure::UnsupportedErrorResponse { status })
             }
             DecodeFailure::Corrupt(error_contract::ContractError::TooLarge) => {
-                Err(ClientFailure::ResponseTooLarge { limit: 16384 })
+                Err(ClientFailure::ResponseTooLarge {
+                    status,
+                    limit: 16384,
+                })
             }
             DecodeFailure::Corrupt(_) => Err(ClientFailure::ErrorResponseDecode { status }),
         }

@@ -9653,7 +9653,10 @@ fn runtime_api_diagnostic(
         }
         runtime_api::client_support::ClientError::Failure(failure) => {
             let code = match failure {
-                runtime_api::client_support::ClientFailure::Timeout => "remote_runtime_timeout",
+                runtime_api::client_support::ClientFailure::Timeout
+                | runtime_api::client_support::ClientFailure::BodyTimeout { .. } => {
+                    "remote_runtime_timeout"
+                }
                 runtime_api::client_support::ClientFailure::Connect => {
                     "remote_runtime_network_unreachable"
                 }
@@ -9731,6 +9734,7 @@ fn remote_http_status_diagnostic(
             runtime_id,
             runtime_api::client_support::ClientError::Failure(
                 runtime_api::client_support::ClientFailure::ResponseTooLarge {
+                    status: status.as_u16(),
                     limit: MAX_RUNTIME_PING_RESPONSE_BYTES,
                 },
             ),
@@ -9740,7 +9744,9 @@ fn remote_http_status_diagnostic(
         return runtime_api_diagnostic(
             runtime_id,
             runtime_api::client_support::ClientError::Failure(
-                runtime_api::client_support::ClientFailure::Transport,
+                runtime_api::client_support::ClientFailure::BodyTransport {
+                    status: status.as_u16(),
+                },
             ),
         );
     }
@@ -9965,8 +9971,8 @@ fn remote_control_cause(
             }
             ClientFailure::RequestEncoding => C::RequestEncodingFailed,
             ClientFailure::Connect => C::ConnectionFailed,
-            ClientFailure::Transport => C::TransportFailed,
-            ClientFailure::Timeout => C::TimedOut,
+            ClientFailure::Transport | ClientFailure::BodyTransport { .. } => C::TransportFailed,
+            ClientFailure::Timeout | ClientFailure::BodyTimeout { .. } => C::TimedOut,
             ClientFailure::ResponseTooLarge { .. } => C::ResponseTooLarge,
             ClientFailure::UnsupportedErrorResponse { .. } => C::ResultUnavailable,
             ClientFailure::UnexpectedStatus { .. }
@@ -9975,7 +9981,7 @@ fn remote_control_cause(
             | ClientFailure::MissingResponseHeader { .. }
             | ClientFailure::DuplicateResponseHeader { .. }
             | ClientFailure::InvalidResponseHeader { .. }
-            | ClientFailure::UnexpectedBody => C::InvalidResponse,
+            | ClientFailure::UnexpectedBody { .. } => C::InvalidResponse,
         },
     }
 }
@@ -10299,7 +10305,15 @@ mod tests {
             (F::Connect, C::ConnectionFailed),
             (F::Transport, C::TransportFailed),
             (F::Timeout, C::TimedOut),
-            (F::ResponseTooLarge { limit: 8 }, C::ResponseTooLarge),
+            (F::BodyTransport { status: 404 }, C::TransportFailed),
+            (F::BodyTimeout { status: 404 }, C::TimedOut),
+            (
+                F::ResponseTooLarge {
+                    status: 404,
+                    limit: 8,
+                },
+                C::ResponseTooLarge,
+            ),
             (
                 F::UnexpectedStatus {
                     expected: 200,
@@ -10310,29 +10324,40 @@ mod tests {
             (F::ErrorResponseDecode { status: 404 }, C::InvalidResponse),
             (
                 F::Decode {
+                    status: 200,
                     kind: DecodeKind::Success,
                 },
                 C::InvalidResponse,
             ),
             (
                 F::Decode {
+                    status: 404,
                     kind: DecodeKind::PublicError,
                 },
                 C::InvalidResponse,
             ),
             (
-                F::MissingResponseHeader { name: "x-test" },
+                F::MissingResponseHeader {
+                    status: 200,
+                    name: "x-test",
+                },
                 C::InvalidResponse,
             ),
             (
-                F::DuplicateResponseHeader { name: "x-test" },
+                F::DuplicateResponseHeader {
+                    status: 200,
+                    name: "x-test",
+                },
                 C::InvalidResponse,
             ),
             (
-                F::InvalidResponseHeader { name: "x-test" },
+                F::InvalidResponseHeader {
+                    status: 200,
+                    name: "x-test",
+                },
                 C::InvalidResponse,
             ),
-            (F::UnexpectedBody, C::InvalidResponse),
+            (F::UnexpectedBody { status: 204 }, C::InvalidResponse),
         ];
         for (failure, expected) in failures {
             let error = ClientError::failure(failure);
@@ -15009,7 +15034,9 @@ fn runtime_create_client_failure(
             .cloned()
             .unwrap_or_else(|| startup_observation_failure(StartupBoundaryReason::InvalidResponse)),
         ClientError::Failure(failure) => startup_observation_failure(match failure {
-            ClientFailure::Timeout => StartupBoundaryReason::Timeout,
+            ClientFailure::Timeout | ClientFailure::BodyTimeout { .. } => {
+                StartupBoundaryReason::Timeout
+            }
             ClientFailure::ResponseTooLarge { .. } => StartupBoundaryReason::TooLarge,
             ClientFailure::Decode { .. } | ClientFailure::ErrorResponseDecode { .. } => {
                 StartupBoundaryReason::Decode
@@ -15021,11 +15048,12 @@ fn runtime_create_client_failure(
             | ClientFailure::MissingResponseHeader { .. }
             | ClientFailure::DuplicateResponseHeader { .. }
             | ClientFailure::InvalidResponseHeader { .. }
-            | ClientFailure::UnexpectedBody => StartupBoundaryReason::InvalidResponse,
+            | ClientFailure::UnexpectedBody { .. } => StartupBoundaryReason::InvalidResponse,
             ClientFailure::Authorization
             | ClientFailure::RequestEncoding
             | ClientFailure::Connect
-            | ClientFailure::Transport => StartupBoundaryReason::Transport,
+            | ClientFailure::Transport
+            | ClientFailure::BodyTransport { .. } => StartupBoundaryReason::Transport,
         }),
     }
 }

@@ -259,15 +259,24 @@ async fn binary_declared_headers_reject_missing_invalid_and_duplicate_values() {
     for (values, expected) in [
         (
             vec![],
-            ClientFailure::MissingResponseHeader { name: "etag" },
+            ClientFailure::MissingResponseHeader {
+                status: 200,
+                name: "etag",
+            },
         ),
         (
             vec![b"\xff".as_slice()],
-            ClientFailure::InvalidResponseHeader { name: "etag" },
+            ClientFailure::InvalidResponseHeader {
+                status: 200,
+                name: "etag",
+            },
         ),
         (
             vec![b"one".as_slice(), b"two".as_slice()],
-            ClientFailure::DuplicateResponseHeader { name: "etag" },
+            ClientFailure::DuplicateResponseHeader {
+                status: 200,
+                name: "etag",
+            },
         ),
     ] {
         let server = Server::start(Router::new().route(
@@ -325,7 +334,7 @@ async fn binary_responses_enforce_the_same_limit_with_and_without_content_length
         );
         assert!(
             matches!(server.client(BYTES.len() - 1).plain("full".to_owned()).await,
-            Err(ClientError::Failure(ClientFailure::ResponseTooLarge { limit })) if limit == BYTES.len() - 1)
+            Err(ClientError::Failure(ClientFailure::ResponseTooLarge { status: 200, limit })) if limit == BYTES.len() - 1)
         );
     }
 }

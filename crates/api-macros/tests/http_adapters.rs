@@ -437,7 +437,7 @@ async fn generated_client_and_router_follow_the_normalized_contract() {
         .expect_err("malformed JSON must fail");
     assert_eq!(
         format!("{malformed_error:?}"),
-        "Failure(success response JSON was malformed)"
+        "Failure(HTTP 200 success response JSON was malformed)"
     );
     assert!(!format!("{malformed_error:?}").contains("this is not json"));
 
@@ -452,6 +452,7 @@ async fn generated_client_and_router_follow_the_normalized_contract() {
     assert!(matches!(
         oversized_error,
         api_reqwest::ClientError::Failure(api_reqwest::ClientFailure::ResponseTooLarge {
+            status: 200,
             limit: 8
         })
     ));
@@ -560,6 +561,7 @@ async fn declared_response_status_bodies_and_headers_round_trip_without_secret_d
     assert!(matches!(
         missing,
         api_reqwest::ClientError::Failure(api_reqwest::ClientFailure::MissingResponseHeader {
+            status: 200,
             name: "x-count"
         })
     ));
@@ -570,6 +572,7 @@ async fn declared_response_status_bodies_and_headers_round_trip_without_secret_d
     assert!(matches!(
         invalid,
         api_reqwest::ClientError::Failure(api_reqwest::ClientFailure::InvalidResponseHeader {
+            status: 200,
             name: "x-count"
         })
     ));
@@ -580,6 +583,7 @@ async fn declared_response_status_bodies_and_headers_round_trip_without_secret_d
     assert!(matches!(
         duplicate,
         api_reqwest::ClientError::Failure(api_reqwest::ClientFailure::DuplicateResponseHeader {
+            status: 200,
             name: "x-count"
         })
     ));

@@ -65,6 +65,22 @@ pub(crate) enum PluginCatalogCommand {
     Operation(String),
 }
 
+impl PluginCatalogCommand {
+    // Correlate the diagnostic without echoing arbitrary arguments or keys.
+    fn name(&self) -> &'static str {
+        match self {
+            Self::Upload(_) => "upload",
+            Self::Install(_) => "install",
+            Self::List(_) => "list",
+            Self::Show(_) => "show",
+            Self::AddArtifact { .. } => "add-artifact",
+            Self::Revoke { .. } => "revoke",
+            Self::Uninstall { .. } => "uninstall",
+            Self::Operation(_) => "operation",
+        }
+    }
+}
+
 pub(crate) fn parse_catalog_args(
     subcommand: &str,
     args: &[String],
@@ -230,7 +246,20 @@ impl server_api::client_support::RequestAuthorizer for PluginAuthorizer {
 }
 
 #[derive(Debug, Serialize)]
+#[serde(rename_all = "snake_case")]
+enum CatalogStage {
+    Local,
+    BeforeHeaders,
+    BodyTimeout,
+    BodyTransport,
+    BodyLimit,
+    InvalidResponse,
+    PublicError,
+}
+
+#[derive(Debug, Serialize)]
 struct CatalogFailure {
+    stage: CatalogStage,
     status: Option<u16>,
     error: String,
     message: String,
@@ -240,6 +269,7 @@ struct CatalogFailure {
 impl CatalogFailure {
     fn local(error: impl std::fmt::Display) -> Self {
         Self {
+            stage: CatalogStage::Local,
             status: None,
             error: "plugin_cli".into(),
             message: error.to_string(),
@@ -256,12 +286,35 @@ impl From<server_api::client_support::ClientError<server_api::RepositoryApiError
     ) -> Self {
         match error {
             server_api::client_support::ClientError::Public { status, error } => Self {
+                stage: CatalogStage::PublicError,
                 status: Some(status.as_u16()),
                 error: error.error,
                 message: error.message,
                 diagnostics: error.diagnostics,
             },
-            server_api::client_support::ClientError::Failure(error) => Self::local(error),
+            server_api::client_support::ClientError::Failure(error) => {
+                use server_api::client_support::ClientFailure as F;
+                let stage = match error {
+                    F::Authorization | F::RequestEncoding => CatalogStage::Local,
+                    F::Connect | F::Transport | F::Timeout => CatalogStage::BeforeHeaders,
+                    F::BodyTimeout { .. } => CatalogStage::BodyTimeout,
+                    F::BodyTransport { .. } => CatalogStage::BodyTransport,
+                    F::ResponseTooLarge { .. } => CatalogStage::BodyLimit,
+                    F::UnexpectedStatus { .. }
+                    | F::ErrorResponseDecode { .. }
+                    | F::UnsupportedErrorResponse { .. }
+                    | F::Decode { .. }
+                    | F::MissingResponseHeader { .. }
+                    | F::DuplicateResponseHeader { .. }
+                    | F::InvalidResponseHeader { .. }
+                    | F::UnexpectedBody { .. } => CatalogStage::InvalidResponse,
+                };
+                Self {
+                    stage,
+                    status: error.received_status(),
+                    ..Self::local(error)
+                }
+            }
         }
     }
 }
@@ -276,6 +329,7 @@ pub(crate) async fn run_catalog(
     args: PluginCliArgs,
     target: client::ResolvedTarget,
 ) -> CatalogOutput {
+    let name = command.name();
     let result = async {
         let client::ResolvedTarget::Backend { base_url, workspace_id } = target else {
             return Err(CatalogFailure::local("Plugin catalog requires a Backend Workspace target; use --backend and --workspace-id"));
@@ -289,10 +343,11 @@ pub(crate) async fn run_catalog(
             .response_body_limit(16 * 1024 * 1024).build().map_err(CatalogFailure::local)?;
         execute_catalog(command, &api, workspace_id).await
     }.await;
-    catalog_output(result, args.json)
+    catalog_output(name, result, args.json)
 }
 
 fn catalog_output(
+    command: &str,
     result: std::result::Result<serde_json::Value, CatalogFailure>,
     json: bool,
 ) -> CatalogOutput {
@@ -301,8 +356,8 @@ fn catalog_output(
         Err(error) => (
             false,
             serde_json::json!({
-                "status": "failed", "diagnostic": error,
-                "reconciliation": "A failed response does not prove a mutation was not committed. Reconcile the saved operation; retry only with the same operation key and exact input. Do not refresh expected-last-operation-id for a replay."
+                "status": "failed", "command": command, "diagnostic": error,
+                "reconciliation": "A failed response does not establish the mutation outcome. Keep the same operation key and exact input, including the original expected-last-operation-id. Do not resend. In the original Workspace with current permissions, use plugin operation <operation-id> for the original operation ID (not the key). If unknown, inspect plugin list / plugin show <installation-id> for context; current state alone does not prove the outcome. If not verifiable, leave it unknown."
             }),
         ),
     };
@@ -1075,6 +1130,16 @@ mod tests {
             status: u16,
             response: serde_json::Value,
         ) -> (String, tokio::task::JoinHandle<(String, Vec<u8>)>) {
+            let body = serde_json::to_vec(&response).unwrap();
+            raw_server(Some(status), body.len(), body, false).await
+        }
+
+        async fn raw_server(
+            status: Option<u16>,
+            length: usize,
+            body: Vec<u8>,
+            hold_open: bool,
+        ) -> (String, tokio::task::JoinHandle<(String, Vec<u8>)>) {
             let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
             let origin = format!("http://{}", listener.local_addr().unwrap());
             let task = tokio::spawn(async move {
@@ -1101,9 +1166,15 @@ mod tests {
                         assert_ne!(len, 0, "request ended before body");
                         request.extend_from_slice(&buf[..len]);
                     }
-                    let body = serde_json::to_vec(&response).unwrap();
-                    stream.write_all(format!("HTTP/1.1 {status} Response\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", body.len()).as_bytes()).await.unwrap();
-                    stream.write_all(&body).await.unwrap();
+                    if let Some(status) = status {
+                        stream.write_all(format!("HTTP/1.1 {status} Response\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", length).as_bytes()).await.unwrap();
+                        stream.write_all(&body).await.unwrap();
+                        if hold_open {
+                            // Do not finish the declared body. The client must stop
+                            // reading on its own timeout or byte limit.
+                            assert_eq!(stream.read(&mut [0]).await.unwrap(), 0);
+                        }
+                    }
                     (headers, request[body_start..].to_vec())
                 }).await.expect("bounded mock Server request")
             });
@@ -1238,7 +1309,7 @@ mod tests {
                     result, response,
                     "{subcommand} output must retain authoritative metadata"
                 );
-                let output = catalog_output(Ok(result), true);
+                let output = catalog_output(subcommand, Ok(result), true);
                 assert!(output.success);
                 assert_eq!(
                     serde_json::from_str::<serde_json::Value>(&output.stdout).unwrap(),
@@ -1277,6 +1348,100 @@ mod tests {
         }
 
         #[tokio::test]
+        async fn incomplete_catalog_responses_preserve_observation_not_outcome() {
+            let prefix: &[u8] = br#"{"error":"forbidden","message":"body-secret"}"#;
+            let invalid_utf8: &[u8] =
+                b"{\"error\":\"forbidden\",\"message\":\"body-secret\",\"ignored\":\"\xff\"}";
+            let partial = prefix.len() + 1;
+            let small = prefix.len() - 1;
+            for (status, length, bytes, limit, hold_open, stage) in [
+                (Some(409), partial, prefix, 128, false, "body_transport"),
+                (Some(409), partial, prefix, small, true, "body_limit"),
+                (Some(409), partial, prefix, 128, true, "body_timeout"),
+                (
+                    Some(409),
+                    invalid_utf8.len(),
+                    invalid_utf8,
+                    128,
+                    false,
+                    "invalid_response",
+                ),
+                (Some(409), 3, b"403", 128, false, "invalid_response"),
+                (Some(200), partial, prefix, 128, false, "body_transport"),
+                (Some(200), prefix.len(), prefix, small, false, "body_limit"),
+                (
+                    Some(200),
+                    prefix.len(),
+                    prefix,
+                    128,
+                    false,
+                    "invalid_response",
+                ),
+                (
+                    Some(202),
+                    prefix.len(),
+                    prefix,
+                    128,
+                    false,
+                    "invalid_response",
+                ),
+                (None, 0, b"", 128, false, "before_headers"),
+            ] {
+                let (origin, captured) =
+                    raw_server(status, length, bytes.to_vec(), hold_open).await;
+                let api = server_api::ServerApiClient::builder(origin.as_str())
+                    .unwrap()
+                    .authorizer(TestAuthorizer)
+                    .request_timeout(Duration::from_secs(2))
+                    .response_body_limit(limit)
+                    .build()
+                    .unwrap();
+                let command = catalog_command(
+                    "uninstall",
+                    &[
+                        "inst",
+                        "--expected-last-operation-id=observed",
+                        "--operation-key=key-secret",
+                    ],
+                );
+                let name = command.name();
+                let result = execute_catalog(command, &api, "ws".into()).await;
+                let output = catalog_output(name, result, status != Some(200));
+                assert!(!output.success);
+                let (_, body) = captured.await.unwrap();
+                let body: serde_json::Value = serde_json::from_slice(&body).unwrap();
+                assert_eq!(body["operation_key"], "key-secret");
+                let rendered = if status == Some(200) {
+                    output
+                        .stdout
+                        .strip_prefix("plugin catalog: failed\n")
+                        .unwrap()
+                } else {
+                    &output.stdout
+                };
+                let report: serde_json::Value = serde_json::from_str(rendered).unwrap();
+                let diagnostic = &report["diagnostic"];
+                assert_eq!(report["command"], "uninstall");
+                assert_eq!(diagnostic["status"], serde_json::json!(status));
+                assert_eq!(diagnostic["stage"], stage);
+                assert_eq!(diagnostic["error"], "plugin_cli");
+                assert_eq!(diagnostic["diagnostics"], serde_json::json!([]));
+                for secret in ["body-secret", "key-secret", "test-only", "forbidden"] {
+                    assert!(!output.stdout.contains(secret));
+                }
+                let guidance = report["reconciliation"].as_str().unwrap();
+                for required in [
+                    "Do not resend",
+                    "current permissions",
+                    "plugin operation",
+                    "not the key",
+                ] {
+                    assert!(guidance.contains(required));
+                }
+            }
+        }
+
+        #[tokio::test]
         async fn catalog_rejections_keep_concrete_diagnostics_without_retry() {
             for (status, code) in [
                 (401, "unauthenticated"),
@@ -1305,10 +1470,11 @@ mod tests {
                     "ws".into(),
                 )
                 .await;
-                let output = catalog_output(result, true);
+                let output = catalog_output("uninstall", result, true);
                 assert!(!output.success);
                 let report: serde_json::Value = serde_json::from_str(&output.stdout).unwrap();
                 assert_eq!(report["diagnostic"]["status"], status);
+                assert_eq!(report["diagnostic"]["stage"], "public_error");
                 assert_eq!(report["diagnostic"]["error"], code);
                 assert_eq!(report["diagnostic"]["message"], "concrete rejection detail");
                 assert_eq!(report["diagnostic"]["diagnostics"], diagnostics);
