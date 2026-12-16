@@ -362,6 +362,11 @@ Deno.test("Runtime removal accepts only a verified direct result and bounds erro
     },
   });
   const conflict = { error: "Conflict", message: "PRIVATE", diagnostics: [] };
+  const blocked = {
+    code: "runtime_removal_active_worker_blocked",
+    severity: "error",
+    message: "PRIVATE",
+  };
   for (
     const [expected, response] of [
       ["transport", null],
@@ -379,6 +384,24 @@ Deno.test("Runtime removal accepts only a verified direct result and bounds erro
       ["status", Response.json(success, { status: 202 })],
       ["rejected", Response.json(conflict, { status: 409 })],
       [
+        "rejected",
+        Response.json({ ...conflict, diagnostics: [blocked] }, { status: 409 }),
+      ],
+      [
+        "format",
+        Response.json({
+          ...conflict,
+          diagnostics: [{ ...blocked, severity: "invalid" }],
+        }, { status: 409 }),
+      ],
+      [
+        "format",
+        Response.json({
+          ...conflict,
+          diagnostics: [{ ...blocked, code: "other" }],
+        }, { status: 409 }),
+      ],
+      [
         "format",
         Response.json({ ...conflict, private: "PRIVATE" }, { status: 409 }),
       ],
@@ -392,6 +415,12 @@ Deno.test("Runtime removal accepts only a verified direct result and bounds erro
         { runtime_registration_removed: null },
         { completed_at: null },
         { created_at: "invalid" },
+        { created_at: "2026-01-31T24:00:00Z" },
+        { created_at: "2026-01-31T10:00:00+24:00" },
+        {
+          updated_at: "2026-02-31T00:00:01+00:00",
+          completed_at: "2026-02-31T00:00:01+00:00",
+        },
         { state: "cleanup_pending" },
         { failure_category: "PRIVATE" },
         { expected_binding_id: "PRIVATE" },

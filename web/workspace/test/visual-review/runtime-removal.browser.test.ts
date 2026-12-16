@@ -48,6 +48,8 @@ Deno.test("Runtime removal separates receipt, current registration and navigatio
         ["wrong", 1440, "light"],
         ["goto", 390, "dark"],
         ["invalid", 768, "light"],
+        ["date", 390, "dark"],
+        ["hour", 768, "light"],
         ["lost", 390, "light"],
         ["rejected", 768, "dark"],
         ["success", 1440, "light"],
@@ -103,7 +105,15 @@ Deno.test("Runtime removal separates receipt, current registration and navigatio
           if (scenario === "rejected") {
             return route.fulfill({
               status: 409,
-              json: { error: "Conflict", message: "PRIVATE", diagnostics: [] },
+              json: {
+                error: "Conflict",
+                message: "PRIVATE",
+                diagnostics: [{
+                  code: "runtime_removal_active_worker_blocked",
+                  severity: "error",
+                  message: "PRIVATE",
+                }],
+              },
             });
           }
           if (scenario === "denied") {
@@ -112,6 +122,9 @@ Deno.test("Runtime removal separates receipt, current registration and navigatio
               json: { error: "Forbidden", message: "PRIVATE", diagnostics: [] },
             });
           }
+          const completed = scenario === "date"
+            ? "2026-02-31T00:00:01+00:00"
+            : "2028-02-29T09:00:01.123456789+09:00";
           return route.fulfill({
             json: {
               operation_id: scenario === "wrong"
@@ -122,9 +135,11 @@ Deno.test("Runtime removal separates receipt, current registration and navigatio
               binding_removed: true,
               runtime_registration_removed: true,
               state: "succeeded",
-              created_at: "2026-10-01T00:00:00Z",
-              updated_at: "2026-10-01T00:00:01Z",
-              completed_at: "2026-10-01T00:00:01Z",
+              created_at: scenario === "hour"
+                ? "2026-01-31T24:00:00Z"
+                : "2028-02-29T00:00:00Z",
+              updated_at: completed,
+              completed_at: completed,
             },
           });
         }
@@ -244,6 +259,8 @@ Deno.test("Runtime removal separates receipt, current registration and navigatio
           const result = {
             wrong: "does not match",
             invalid: "invalid JSON",
+            date: "Unexpected response format",
+            hour: "Unexpected response format",
             lost: "No response",
             "read-denied": "No response",
             missing: "No response",

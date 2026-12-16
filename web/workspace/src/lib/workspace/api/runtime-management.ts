@@ -1013,6 +1013,18 @@ async function removalJson(response: Response): Promise<unknown> {
   }
 }
 
+// Date.parseは2月31日や24:00を翌月・翌日に補正する。offset適用前の
+// 暦日をUTCで往復し、時分秒とoffset自体も範囲内か確認する。
+function validRemovalTime(value: string): boolean {
+  const match =
+    /^(\d{4}-\d{2}-\d{2})T(?:[01]\d|2[0-3]):[0-5]\d:[0-5]\d(?:\.\d+)?(?:Z|[+-](?:[01]\d|2[0-3]):[0-5]\d)$/
+      .exec(value);
+  if (!match) return false;
+  const date = new Date(`${match[1]}T00:00:00Z`);
+  return Number.isFinite(date.getTime()) &&
+    date.toISOString().slice(0, 10) === match[1];
+}
+
 export async function removeRemoteRuntime(
   workspaceId: string,
   runtimeId: string,
@@ -1051,9 +1063,15 @@ export async function removeRemoteRuntime(
     } catch {
       throw new RuntimeRemovalError("format", status);
     }
+    // ServerはWorker一覧の診断にこの拒否理由を追記する。診断の本文は渡さない。
+    const blocked = status === 409 &&
+      error.diagnostics?.some((item) =>
+        item.code === "runtime_removal_active_worker_blocked" &&
+        item.severity === "error" && item.message.trim() !== ""
+      );
     if (
       error.error !== removalRejections.get(status) || !error.message.trim() ||
-      error.diagnostics?.length !== 0
+      (error.diagnostics?.length !== 0 && !blocked)
     ) throw new RuntimeRemovalError("format", status);
     throw new RuntimeRemovalError(
       status === 401 || status === 403 ? "denied" : "rejected",
@@ -1075,8 +1093,8 @@ export async function removeRemoteRuntime(
     operation.runtime_registration_removed !== true ||
     operation.failure_category != null || !operation.completed_at ||
     operation.completed_at !== operation.updated_at ||
-    !Number.isFinite(Date.parse(operation.created_at)) ||
-    !Number.isFinite(Date.parse(operation.updated_at))
+    !validRemovalTime(operation.created_at) ||
+    !validRemovalTime(operation.updated_at)
   ) throw new RuntimeRemovalError("format", status);
   return operation;
 }
