@@ -35,12 +35,18 @@
   function checkSession() {
     generation = browserSession.verifiedGeneration;
   }
-  const authenticated = $derived(generation !== null && generation === data.generation &&
-    data.authentication && $browserSession.kind === 'ready' &&
-    $browserSession.value.authentication_reference === data.authentication && data.workspaceId === data.workspace.workspace_id);
-  const canManageRepositories = $derived(authenticated && data.workspace.permissions.manage_repositories);
-  const latest = $derived(creations.get(data.workspaceId));
-  const creation = $derived(canManageRepositories && latest?.authentication === data.authentication ? latest : null);
+  // 送信元が破棄された場合も含め、結果を読むたびに受け手でstampを照合する。
+  // 通知より先に応答が届く場合、購読で得た世代だけでは判定できない。
+  const { authenticated, canManageRepositories, creation } = $derived.by(() => {
+    const latest = creations.get(data.workspaceId);
+    const authenticated = generation !== null && generation === data.generation &&
+      browserSession.verifiedGeneration === generation && data.authentication !== null &&
+      $browserSession.kind === 'ready' && $browserSession.value.authentication_reference === data.authentication &&
+      data.workspaceId === data.workspace.workspace_id;
+    const canManageRepositories = authenticated && data.workspace.permissions.manage_repositories;
+    const creation = canManageRepositories && latest?.authentication === data.authentication ? latest : null;
+    return { authenticated, canManageRepositories, creation };
+  });
   const pending = $derived(creation?.kind === 'pending');
   let repositoryKey = $state('');
   const uncertainKey = $derived(creation?.kind === 'unknown' && creation.key === repositoryKey);
@@ -87,7 +93,6 @@
     const result = await createWorkspaceRepository(fetch, workspaceId, request);
     if (creations.get(workspaceId) !== attempt) return;
     const kind = creationOutcome(workspaceId, request.repository_key, result);
-    if (active) checkSession();
     creations.set(workspaceId, { ...attempt, kind });
     if (!active || data.workspaceId !== workspaceId || !canManageRepositories) return;
     if (kind === 'invalid' || kind === 'conflict') return;

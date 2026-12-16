@@ -299,3 +299,30 @@ test("late success is hidden until the same authentication and current Workspace
   await screen.findByText(/Repository created/);
   expect(post).toHaveBeenCalledTimes(1);
 });
+
+test("a remounted page fences late success even before the storage notification", async () => {
+  let finish!: (response: Response) => void;
+  post.mockImplementationOnce(() =>
+    new Promise((resolve) => {
+      finish = resolve;
+    })
+  );
+  const original = await submit("return");
+  original.unmount();
+  await verify();
+  const view = render(PageContent, { data: await loaded("return") });
+  expect(screen.getByText(/Registering/)).toBeTruthy();
+  switchSession(false);
+  finish(success("return"));
+  const retry = await screen.findByRole("button", { name: "Refresh access" });
+  expect(screen.queryByText(/Repository created/)).toBeNull();
+  expect(refresh).not.toHaveBeenCalled();
+  await fireEvent.click(retry);
+  await verify();
+  await view.rerender({ data: await loaded("return", false) });
+  expect(screen.queryByText(/Repository created/)).toBeNull();
+  await view.rerender({ data: await loaded("return") });
+  expect(screen.getByText(/Repository created/)).toBeTruthy();
+  expect(post).toHaveBeenCalledTimes(1);
+  expect(refresh).toHaveBeenCalledTimes(1);
+});
