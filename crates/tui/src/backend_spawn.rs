@@ -1,7 +1,9 @@
 use client::{
-    BackendCreateWorkerRequest, BackendWorkerLaunchOptions, BackendWorkerLaunchProfileCandidate,
-    BackendWorkerLaunchRuntimeOption, BackendWorkerLaunchTarget, create_backend_worker,
-    get_backend_worker_launch_options,
+    BackendCreateWorkerRequest, BackendCreateWorkerResponse, BackendRuntimeClientError,
+    BackendRuntimeTarget, BackendWorkerLaunchOptions, BackendWorkerLaunchProfileCandidate,
+    BackendWorkerLaunchRuntimeOption, BackendWorkerLaunchTarget, WorkerSessionAvailability,
+    WorkspaceWorkerSessionResponse, WorkspaceWorkerSubject, create_backend_worker,
+    get_backend_worker_launch_options, observe_backend_worker_session,
 };
 use crossterm::event::{self, Event, KeyCode, KeyEventKind, KeyModifiers};
 use ratatui::layout::{Constraint, Direction, Layout};
@@ -145,10 +147,111 @@ pub async fn run(mut target: BackendWorkerLaunchTarget) -> Result<(), Box<dyn st
     let Some(selection) = select_worker(&options)? else {
         return Ok(());
     };
+    launch(
+        &target,
+        selection,
+        create_backend_worker,
+        console::run_backend_runtime,
+        observe_backend_worker_session,
+        |detail| {
+            crate::backend_worker_picker::confirm_recovery(
+                "Worker created; console failed",
+                "check access and reconnect only",
+                detail,
+            )
+        },
+    )
+    .await
+}
+
+type ConsoleResult = Result<(), Box<dyn std::error::Error>>;
+
+// The only binding between an operation and a Worker is the response to this
+// POST. The picker has no operation index; names and a replay of the POST are
+// not read-only lookups. Never pass the request into console recovery.
+async fn launch(
+    target: &BackendWorkerLaunchTarget,
+    selection: Selection,
+    create: impl AsyncFnOnce(
+        &BackendWorkerLaunchTarget,
+        &BackendCreateWorkerRequest,
+    ) -> Result<BackendCreateWorkerResponse, BackendRuntimeClientError>,
+    mut connect: impl AsyncFnMut(BackendRuntimeTarget) -> ConsoleResult,
+    observe: impl AsyncFn(
+        &BackendRuntimeTarget,
+    ) -> Result<WorkspaceWorkerSessionResponse, BackendRuntimeClientError>,
+    mut confirm: impl FnMut(&str) -> std::io::Result<bool>,
+) -> ConsoleResult {
     let request = request_from_selection(selection);
-    let created = create_backend_worker(&target, &request).await?;
-    let runtime_target = target.runtime_target(created.runtime_id, created.worker_id)?;
-    console::run_backend_runtime(runtime_target).await
+    let id = request
+        .control_operation_id
+        .as_deref()
+        .expect("TUI sets a create operation ID");
+    let operation = format!("control_operation_id={id}");
+    eprintln!("Creating Worker: {operation}\r");
+    let created = match create(target, &request).await {
+        Ok(response) => response,
+        Err(error) if error.is_worker_create_rejected() => {
+            return Err(
+                format!("Worker creation rejected ({operation}); console not started.").into(),
+            );
+        }
+        Err(_) => {
+            return Err(format!(
+                "Worker creation unconfirmed ({operation}); console not started. \
+                 Do not create again; verify the original operation first."
+            )
+            .into());
+        }
+    };
+    if target.workspace_id() != Some(&created.workspace_id)
+        || created.runtime_id != request.runtime_id
+        || created.worker.runtime_id != created.runtime_id
+        || created.worker.worker_id != created.worker_id
+        || created.worker_id.trim().is_empty()
+        || created
+            .worker
+            .workspace
+            .workspace_id
+            .as_ref()
+            .is_some_and(|ws| ws != &created.workspace_id)
+    {
+        return Err(format!("Worker creation reported success ({operation}), but console target unconfirmed. Do not create again.").into());
+    }
+    let mut runtime = target
+        .runtime_target(created.runtime_id, created.worker_id)
+        .map_err(|_| {
+            format!(
+                "Worker created ({operation}); console target unavailable. Do not create again."
+            )
+        })?;
+    eprintln!("Worker created ({operation}); connecting console...\r");
+    runtime.initial_notice = Some(format!("created: {operation}"));
+    // Never interpolate a stale target or underlying error into recovery output.
+    // A new GET must confirm the exact live subject; WS authorizes separately.
+    while connect(runtime.clone()).await.is_err() {
+        let detail = format!("Worker created ({operation}); console failed. Do not create again.");
+        if !confirm(&detail).map_err(|_| format!("{detail} Recovery prompt failed."))? {
+            return Err(detail.into());
+        }
+        match observe(&runtime).await {
+            Ok(WorkspaceWorkerSessionResponse {
+                subject:
+                    WorkspaceWorkerSubject::RuntimeWorker {
+                        runtime_id,
+                        worker_id,
+                    },
+                observation: WorkerSessionAvailability::LiveProtocol,
+            }) if runtime_id == runtime.runtime_id && worker_id == runtime.worker_id => {}
+            _ => {
+                return Err(format!(
+                    "{detail} Cannot verify current access to the live Worker; not reconnected."
+                )
+                .into());
+            }
+        }
+    }
+    Ok(())
 }
 
 fn request_from_selection(selection: Selection) -> BackendCreateWorkerRequest {
@@ -473,5 +576,145 @@ mod tests {
         assert_eq!(request.profile.as_deref(), Some("builtin:coder"));
         assert!(request.initial_submit.is_empty());
         assert!(request.workdir_attachments.is_empty());
+    }
+
+    fn selection() -> Selection {
+        Selection {
+            runtime_id: "private-runtime".into(),
+            display_name: "private-name".into(),
+            profile: "builtin:default".into(),
+        }
+    }
+
+    fn target() -> BackendWorkerLaunchTarget {
+        BackendWorkerLaunchTarget::new("https://example.invalid", Some("private-workspace".into()))
+    }
+
+    fn receipt() -> BackendCreateWorkerResponse {
+        serde_json::from_value(serde_json::json!({
+            "workspace_id":"private-workspace", "runtime_id":"private-runtime", "worker_id":"private-worker", "console_href":"private-href", "diagnostics":[],
+            "worker":{
+                "runtime_id":"private-runtime", "worker_id":"private-worker", "host_id":"host", "display_name":"private-name", "label":"worker",
+                "tags":[], "diagnostics":[], "workspace":{"visibility":"workspace", "identity":"workspace", "workspace_id":"private-workspace"},
+                "state":"idle", "pinned":false, "retention_state":"resident", "implementation":{"kind":"embedded", "display_hint":"Embedded"}
+            }
+        })).unwrap()
+    }
+
+    #[tokio::test]
+    async fn unconfirmed_creation_or_mismatched_target_stops_with_original_operation_only() {
+        let mut mismatched = receipt();
+        mismatched.worker.worker_id = "private-other".into();
+        for (result, expected) in [
+            (
+                Err(BackendRuntimeClientError::Protocol("private-lost".into())),
+                "creation unconfirmed",
+            ),
+            (Ok(mismatched), "target unconfirmed"),
+        ] {
+            let mut operation = None;
+            let message = launch(
+                &target(),
+                selection(),
+                async |_, request| {
+                    operation = request.control_operation_id.clone();
+                    result
+                },
+                async |_| panic!("no console"),
+                async |_| panic!("no guessed lookup"),
+                |_| panic!("no recovery"),
+            )
+            .await
+            .unwrap_err()
+            .to_string();
+            assert!(message.contains(expected));
+            assert!(message.contains(&operation.unwrap()));
+            assert!(!message.contains("private-"));
+        }
+    }
+
+    #[tokio::test]
+    async fn console_recovery_requires_consent_and_current_matching_live_subject() {
+        for case in [
+            "success",
+            "cancel",
+            "reconnect",
+            "revoked",
+            "wrong_subject",
+            "unavailable",
+        ] {
+            let mut posts = vec![];
+            let mut connections = vec![];
+            let mut prompts = vec![];
+            let result = launch(
+                &target(),
+                selection(),
+                async |_, request| {
+                    posts.push(request.control_operation_id.clone().unwrap());
+                    Ok(receipt())
+                },
+                async |runtime| {
+                    connections.push(runtime);
+                    if case == "success" || connections.len() == 2 {
+                        Ok(())
+                    } else {
+                        Err("private-console".into())
+                    }
+                },
+                async |runtime| {
+                    assert!(!matches!(case, "success" | "cancel"));
+                    assert_eq!(runtime.worker_id, "private-worker");
+                    let observation = match case {
+                        "revoked" => {
+                            return Err(BackendRuntimeClientError::Protocol(
+                                "private-denied".into(),
+                            ));
+                        }
+                        "unavailable" => WorkerSessionAvailability::Unavailable {
+                            reason: client::WorkerSessionUnavailableReason::StorageUnavailable,
+                            message: "private-error".into(),
+                        },
+                        _ => WorkerSessionAvailability::LiveProtocol,
+                    };
+                    Ok(WorkspaceWorkerSessionResponse {
+                        subject: WorkspaceWorkerSubject::RuntimeWorker {
+                            runtime_id: runtime.runtime_id.clone(),
+                            worker_id: if case == "wrong_subject" {
+                                "private-other".into()
+                            } else {
+                                runtime.worker_id.clone()
+                            },
+                        },
+                        observation,
+                    })
+                },
+                |message| {
+                    prompts.push(message.to_owned());
+                    Ok(case != "cancel")
+                },
+            )
+            .await;
+            assert_eq!(posts.len(), 1);
+            assert_eq!(connections.len(), if case == "reconnect" { 2 } else { 1 });
+            assert_eq!(connections.first(), connections.last());
+            assert!(
+                connections[0]
+                    .initial_notice
+                    .as_ref()
+                    .unwrap()
+                    .contains(&posts[0])
+            );
+            assert_eq!(prompts.len(), usize::from(case != "success"));
+            if matches!(case, "success" | "reconnect") {
+                result.unwrap();
+            } else {
+                prompts.push(result.unwrap_err().to_string());
+            }
+            for message in prompts {
+                assert!(message.contains("created") && message.contains("console failed"));
+                assert!(message.contains(&posts[0]));
+                assert!(!message.contains("private-"));
+            }
+        }
     }
 }
