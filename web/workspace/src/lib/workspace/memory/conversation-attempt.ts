@@ -53,14 +53,14 @@ function exact(value: Record<string, unknown>, keys: string[]): boolean {
     keys.every((key) => key in value);
 }
 
-function id(value: unknown): value is string {
+export function isConversationIdentifier(value: unknown): value is string {
   return typeof value === "string" && chatHasText(value) &&
     new TextEncoder().encode(value).length <= 512 &&
     !/[\u0000-\u001f\u007f-\u009f]/u.test(value);
 }
 
 function nullableId(value: unknown): value is string | null {
-  return value === null || id(value);
+  return value === null || isConversationIdentifier(value);
 }
 
 export function readConversationAttempt(
@@ -92,7 +92,7 @@ export function readConversationAttempt(
       "replyTo",
       "workRef",
     ]) ||
-    !id(attempt.conversationId) || !id(attempt.operationId) ||
+    !isConversationIdentifier(attempt.conversationId) || !isConversationIdentifier(attempt.operationId) ||
     typeof attempt.text !== "string" ||
     !chatHasText(attempt.text) || !nullableId(attempt.replyTo) ||
     !nullableId(attempt.workRef)

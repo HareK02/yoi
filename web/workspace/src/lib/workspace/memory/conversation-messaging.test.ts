@@ -26,6 +26,7 @@ function fixture() {
   };
   const controller = new AbortController();
   const client = new ConversationMessagingClient(scope, controller.signal, {
+    onAccessLost: () => { throw new Error('unexpected access loss'); },
     onPage: (_, restored, hasOlder) => { pages.push(restored); olderFlags.push(hasOlder); }, onStatus: () => {}, onError: e => errors.push(e.status ?? 0),
   }, l => {
     listener = l;

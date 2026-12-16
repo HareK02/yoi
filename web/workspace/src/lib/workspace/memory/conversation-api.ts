@@ -14,6 +14,7 @@ import {
   type ConversationAttempt,
   conversationOperationId,
   type ConversationScope,
+  isConversationIdentifier,
 } from "./conversation-attempt.ts";
 
 export class ConversationApiError extends Error {
@@ -47,15 +48,18 @@ function object(value: unknown, keys: string[]): Record<string, unknown> {
   ) invalid();
   return record;
 }
-function text(value: unknown, maxBytes = 512): string {
+function identifier(value: unknown): string {
+  return isConversationIdentifier(value) ? value : invalid();
+}
+function messageText(value: unknown): string {
   if (
     typeof value !== "string" || !chatHasText(value) ||
-    new TextEncoder().encode(value).length > maxBytes
+    new TextEncoder().encode(value).length > CHAT_LIMITS.maxTextBytes
   ) invalid();
   return value;
 }
 function reference(value: unknown): string | null {
-  return value === null ? null : text(value);
+  return value === null ? null : identifier(value);
 }
 
 export function parseConversation(
@@ -69,11 +73,11 @@ export function parseConversation(
     "last_user_message_id",
   ]);
   if (
-    v.subject_id !== scope.subjectId ||
-    v.participant_account_id !== scope.accountId
+    identifier(v.subject_id) !== scope.subjectId ||
+    identifier(v.participant_account_id) !== scope.accountId
   ) invalid();
   return {
-    id: text(v.id),
+    id: identifier(v.id),
     subject_id: scope.subjectId,
     participant_account_id: scope.accountId,
     last_user_message_id: reference(v.last_user_message_id),
@@ -98,7 +102,8 @@ export function parseConversationMessage(
     "last_user_message_id",
   ]);
   if (
-    v.conversation_id !== conversationId || typeof v.sequence !== "number" ||
+    identifier(v.conversation_id) !== conversationId ||
+    typeof v.sequence !== "number" ||
     !Number.isSafeInteger(v.sequence) || v.sequence < 1 ||
     v.sequence > CHAT_LIMITS.maxCounter
   ) invalid();
@@ -107,26 +112,29 @@ export function parseConversationMessage(
   let sender: ChatMessage["sender"];
   if (kind === "user") {
     const s = object(v.sender, ["kind", "account_id"]);
-    if (s.account_id !== scope.accountId || v.last_user_message_id !== v.id) {
+    if (
+      identifier(s.account_id) !== scope.accountId ||
+      v.last_user_message_id !== v.id
+    ) {
       invalid();
     }
     sender = { kind, account_id: scope.accountId };
   } else if (kind === "subject") {
     const s = object(v.sender, ["kind", "subject_id"]);
-    if (s.subject_id !== scope.subjectId) invalid();
+    if (identifier(s.subject_id) !== scope.subjectId) invalid();
     sender = { kind, subject_id: scope.subjectId };
   } else invalid();
   if (v.created_at !== null && typeof v.created_at !== "string") invalid();
   return {
-    id: text(v.id),
+    id: identifier(v.id),
     conversation_id: conversationId,
     sequence: v.sequence,
     created_at: v.created_at,
     sender,
-    text: text(v.text, CHAT_LIMITS.maxTextBytes),
+    text: messageText(v.text),
     reply_to: reference(v.reply_to),
     work_ref: reference(v.work_ref),
-    operation_id: text(v.operation_id),
+    operation_id: identifier(v.operation_id),
     last_user_message_id: reference(v.last_user_message_id),
   };
 }
@@ -196,8 +204,8 @@ function parseDelivery(value: unknown): ChatDelivery {
       : ["state", "runtime_id", "worker_id", "detail"],
   );
   const target = {
-    runtime_id: text(v.runtime_id),
-    worker_id: text(v.worker_id),
+    runtime_id: identifier(v.runtime_id),
+    worker_id: identifier(v.worker_id),
   };
   if (state === "accepted") return { state, ...target };
   return {

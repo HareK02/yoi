@@ -293,6 +293,10 @@ Deno.test("unreadable or mismatched ACK preserves observed status without exposi
   for (
     const response of [
       new Response("private"),
+      Response.json({
+        message: message(),
+        delivery: { ...delivery, worker_id: "w\u0085x" },
+      }),
       new Response(
         new ReadableStream({
           start(c) {
@@ -303,6 +307,7 @@ Deno.test("unreadable or mismatched ACK preserves observed status without exposi
       new Response(new Uint8Array(16 * 1024 * 1024 + 1)),
       ...[
         { last_user_message_id: "private" },
+        { id: "m\u0000x", last_user_message_id: "m\u0000x" },
         { operation_id: "private" },
         { text: "private" },
         { reply_to: "private" },

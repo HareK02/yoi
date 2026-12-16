@@ -5,12 +5,13 @@ import { afterEach, beforeEach, expect, test, vi } from "vitest";
 import { EditorView } from "@codemirror/view";
 import { tick } from 'svelte';
 import type { MessagingCommand, MessagingEvent, MessagingResult } from "#lib/generated/chat-api.ts";
-const transport = vi.hoisted(() => ({ request: vi.fn<(command: MessagingCommand) => Promise<MessagingResult>>(), listener: null as null | { onStatus(status: string): void; onEvent(event: MessagingEvent): void } }));
+const transport = vi.hoisted(() => ({ request: vi.fn<(command: MessagingCommand) => Promise<MessagingResult>>(), deniedAtConnect: false, close: vi.fn(), listener: null as null | { onStatus(status: string, failure?: { kind: string }): void; onEvent(event: MessagingEvent): void } }));
 vi.mock("#lib/workspace/multiplexer.ts", () => ({ workspaceMultiplexer: () => ({
   connectMessaging(listener: NonNullable<typeof transport.listener>) {
     transport.listener = listener;
-    queueMicrotask(() => listener.onStatus("open"));
-    return { request: (command: MessagingCommand) => transport.request(command), close: vi.fn() };
+    if (transport.deniedAtConnect) listener.onStatus('closed', { kind: 'authorization' });
+    else queueMicrotask(() => listener.onStatus("open"));
+    return { request: (command: MessagingCommand) => transport.request(command), close: transport.close };
   },
 }) }));
 import SubjectConversation from "./SubjectConversation.svelte";
@@ -40,6 +41,8 @@ function authenticate(account = props.accountId) {
   };
 }
 beforeEach(() => {
+  transport.deniedAtConnect = false;
+  transport.close.mockClear();
   sessionStorage.clear();
   localStorage.clear();
   authenticate();
@@ -544,4 +547,39 @@ test('after ACK loss a read alone confirms saving, and access loss withdraws tha
   expect(screen.queryByText(/keep private|Message saved|Save not confirmed/)).toBeNull();
   expect(h.posts).toHaveLength(1);
   expect(readConversationAttempt(sessionStorage, props)).toEqual(retained);
+});
+
+test('shared authorization loss withdraws save evidence but a transport failure does not', async () => {
+  const h = harness();
+  h.mode('lost');
+  render(SubjectConversation, props);
+  await ready();
+  await compose('private input');
+  await screen.findByText(/Save not confirmed/);
+  await refresh();
+  await screen.findByText(/Message saved/);
+  const retained = readConversationAttempt(sessionStorage, props);
+  transport.listener!.onStatus('closed', { kind: 'transport' });
+  await screen.findByText(/disconnected/);
+  expect(screen.getByText(/Message saved/)).toBeDefined();
+  transport.listener!.onStatus('closed', { kind: 'authorization' });
+  await screen.findByText(/Workspace access is unavailable/);
+  h.publish();
+  await tick();
+  expect(screen.queryByText(/Message saved|private input/)).toBeNull();
+  expect(screen.queryByRole('textbox')).toBeNull();
+  expect(screen.queryByRole('button', { name: 'Retry message' })).toBeNull();
+  expect(h.posts).toHaveLength(1);
+  expect(readConversationAttempt(sessionStorage, props)).toEqual(retained);
+  expect(transport.close).toHaveBeenCalledTimes(1);
+});
+
+test('shared authorization loss during connect closes the returned handle without requesting history', async () => {
+  harness();
+  transport.deniedAtConnect = true;
+  render(SubjectConversation, props);
+  await screen.findByText(/Workspace access is unavailable/);
+  expect(transport.close).toHaveBeenCalledTimes(1);
+  expect(transport.request).not.toHaveBeenCalled();
+  expect(screen.queryByRole('textbox')).toBeNull();
 });

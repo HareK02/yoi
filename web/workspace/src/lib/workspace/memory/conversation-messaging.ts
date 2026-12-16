@@ -6,11 +6,12 @@ import { conversationOperationId, type ConversationAttempt, type ConversationSco
 export type ConversationMessagingObserver = {
   onPage(page: ChatMessagePage, messages: ChatMessage[], hasOlder: boolean): void;
   onStatus(status: 'connecting' | 'open' | 'closed'): void;
+  onAccessLost(): void;
   onError(error: ConversationApiError): void;
 };
 type Connect = (listener: {
   onEvent(event: MessagingEvent): void;
-  onStatus(status: 'connecting' | 'open' | 'closed'): void;
+  onStatus(status: 'connecting' | 'open' | 'closed', failure?: { kind: string }): void;
 }) => WorkspaceMessagingConnection;
 
 /** 保存pageだけが履歴cursorを進める。POST ACKやsequenceの隣接性には依存しない。 */
@@ -27,8 +28,14 @@ export class ConversationMessagingClient {
   #closed = false;
   constructor(readonly scope: ConversationScope, readonly signal: AbortSignal, readonly observer: ConversationMessagingObserver, connect: Connect) {
     this.#connection = connect({
-      onStatus: status => {
+      onStatus: (status, failure) => {
         if (this.#closed || signal.aborted) return;
+        if (failure?.kind === 'authorization') {
+          // 共有接続での失権。会話の特定の要求が拒否されたとは限らない。
+          this.close();
+          observer.onAccessLost();
+          return;
+        }
         this.#epoch++;
         this.#subscriptionId = null;
         observer.onStatus(status);
@@ -46,7 +53,9 @@ export class ConversationMessagingClient {
         }
       },
     });
-    signal.addEventListener('abort', () => this.close(), { once: true });
+    // 既に失権している接続ではconnectが返る前に通知される。
+    if (this.#closed) this.#connection.close();
+    else signal.addEventListener('abort', () => this.close(), { once: true });
   }
   #current(epoch: number): boolean { return !this.#closed && !this.signal.aborted && epoch === this.#epoch; }
   #selector(): MessagingSelector {
@@ -165,6 +174,6 @@ export class ConversationMessagingClient {
   close(): void {
     if (this.#closed) return;
     this.#closed = true; this.#epoch++; this.#subscriptionId = null;
-    this.#connection.close();
+    this.#connection?.close();
   }
 }

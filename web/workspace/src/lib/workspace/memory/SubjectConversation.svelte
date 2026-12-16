@@ -154,6 +154,12 @@
             if (!conversation) historyError = 'Conversation connection is unavailable. Confirm your session and viewing permissions, then refresh.';
           }
         },
+        onAccessLost: () => {
+          if (!current(context)) return;
+          withdrawAccess(context);
+          sendError = null;
+          historyError = 'Workspace access is unavailable. Confirm your session and permissions, then reopen this page.';
+        },
         onError: error => {
           if (!current(context)) return;
           historyError = [401, 403, 404].includes(error.status ?? 0) ? error.message : 'Conversation history could not be loaded.';
