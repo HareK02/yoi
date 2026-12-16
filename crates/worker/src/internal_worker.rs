@@ -1503,9 +1503,7 @@ where
                         }
                         // Reuse the same notification commit identities as the
                         // Controller; Interrupted never reaches this on its own.
-                        for (notification, identity) in pending_submissions.prepare_notification_batch() {
-                            notifications.push_durable_notify(notification.message, notification.provenance, identity);
-                        }
+                        notifications.stage_notifications(&pending_submissions);
                         active_input_id = Some(input_id.clone());
                         *last_outcome.lock().unwrap() = None;
                         *last_error.lock().unwrap() = None;

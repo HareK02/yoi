@@ -1,10 +1,22 @@
-//! Failure-only diagnostics shared by the Server fixture and lightweight protocol tests.
-//!
-//! This observes a retained snapshot after the original timeout; it never decides
-//! delivery, model processing, authorization, or the outcome of the original case.
+//! Retained history assertion and separate, failure-only diagnostics for the MR fixture.
+//! Neither is evidence of model processing or authorization.
 use protocol::{SessionSnapshot, SessionSnapshotEntryData};
 use serde::Serialize;
 use uuid::Uuid;
+
+/// Match both projections of the same committed Subject notification. A raw
+/// receipt alone, or an unrelated wrapper mentioning this ID, is insufficient.
+pub(crate) fn has_committed_notice(snapshot: &SessionSnapshot, notice: &str) -> bool {
+    snapshot.entries.iter().any(|entry| {
+        matches!(
+            &entry.data,
+            SessionSnapshotEntryData::SystemItem { item_kind, content, data: Some(data) }
+                if item_kind == "notification" && content.contains(notice)
+                    && data.pointer("/presentation/message").and_then(serde_json::Value::as_str)
+                        .is_some_and(|message| message.contains(notice))
+        )
+    })
+}
 
 pub(crate) const PREFIX: &str = "MR notice failure checkpoint: ";
 const ENTRY_CAP: usize = 16;

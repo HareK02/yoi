@@ -755,15 +755,7 @@ fn stage_pending_notifications<St: Store + Clone>(
     pending_submissions: &crate::worker::PendingSubmissionHandle<St>,
     notify_buffer: &NotifyBuffer,
 ) -> usize {
-    let notifications = pending_submissions.prepare_notification_batch();
-    if notifications.is_empty() {
-        return 0;
-    }
-    let count = notifications.len();
-    for (notification, extension) in notifications {
-        notify_buffer.push_durable_notify(notification.message, notification.provenance, extension);
-    }
-    count
+    notify_buffer.stage_notifications(pending_submissions)
 }
 
 /// The durable input append is the activation boundary. Clear live state in

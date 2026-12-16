@@ -1,6 +1,6 @@
 //! Exercises the Server fixture's lazy failure gate, emission, and snapshot projection.
 //! Snapshot reads and the output sink are fixture adapters, not a Worker factory or stderr.
-//! Storage, notification delivery, and the original Server assertion are not exercised.
+//! The assertion predicate is shared; storage and notification delivery are not exercised.
 #[path = "../../../tests/support/notice_checkpoint.rs"]
 mod notice_checkpoint;
 
@@ -284,4 +284,22 @@ fn duplicate_recipients_roles_and_cross_notice_projection_are_invalid() {
             json!({"status":"invalid"})
         );
     }
+}
+
+#[test]
+fn notice_requires_raw_and_rendered_identity_on_one_committed_notification() {
+    let message = |id: &str| Some(json!({"presentation":{"message":format!("input: {id}.")}}));
+    let mut retained = snapshot(vec![
+        entry("worker_event", NOTICE, message(NOTICE)),
+        entry("notification", NOTICE, None),
+        entry("notification", NOTICE, message(OTHER_NOTICE)),
+        entry("notification", OTHER_NOTICE, message(NOTICE)),
+    ]);
+    assert!(!notice_checkpoint::has_committed_notice(&retained, NOTICE));
+    retained.entries.push(entry(
+        "notification",
+        &format!("wrapped {NOTICE}"),
+        message(NOTICE),
+    ));
+    assert!(notice_checkpoint::has_committed_notice(&retained, NOTICE));
 }

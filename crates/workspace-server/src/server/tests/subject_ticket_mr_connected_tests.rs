@@ -2072,7 +2072,7 @@ async fn full_mr_run(
                         loop {
                             ticks.tick().await;
                             let snapshot = h.factory.retained_session_snapshot(&worker_runtime::identity::WorkerRef::try_from(&owner_worker).unwrap()).unwrap();
-                            if notifications(&snapshot.snapshot).iter().any(|n| n.contains(&notice)) { break; }
+                            if notice_checkpoint::has_committed_notice(&snapshot.snapshot, &notice) { break; }
                         }
                     }).await;
                     use notice_checkpoint::{ReadSnapshot, project_worker};
