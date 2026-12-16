@@ -47789,9 +47789,8 @@ mod tests {
             cached_status: "connected".to_owned(),
             timeout: std::time::Duration::from_secs(1),
         });
-        // This seeds a binding on a running API, not a database restart. Its
-        // config store owns the same catalog and commits the real replacement.
-        api.config_store
+        SqliteWorkspaceStore::open_for_test(&api.config.database_path)
+            .unwrap()
             .upsert_workspace_runtime_binding(
                 WorkspaceRuntimeBinding {
                     workspace_id: api.workspace_id().to_owned(),
