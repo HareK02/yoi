@@ -4143,67 +4143,59 @@ impl RuntimeObservationBinding {
     }
 }
 
-// Evidence for one exact command on this actual Controller. Keep the send task
-// and receiver across bounded waits: unknown admission never authorizes resend.
+// The private reply is tied to the actual Controller. Keep its task across
+// bounded waits; losing an observer's broadcast cursor cannot lose admission.
 struct RuntimeShutdownAdmission {
     command_id: u64,
-    send: Option<tokio::task::JoinHandle<Result<(), String>>>,
-    events: tokio::sync::broadcast::Receiver<Event>,
+    send: Option<tokio::task::JoinHandle<Result<protocol::WorkerCommandAcknowledgement, String>>>,
     acknowledgement: Option<protocol::WorkerCommandAcknowledgement>,
     uncertainty: Option<String>,
 }
 
 impl RuntimeShutdownAdmission {
     async fn wait(&mut self, timeout: Duration) -> Result<(), String> {
-        let result = tokio::time::timeout(timeout, async {
-            if let Some(send) = self.send.as_mut() {
-                match send.await {
-                    Ok(Ok(())) => { self.send.take(); }
-                    Ok(Err(message)) => {
-                        self.send.take();
-                        self.uncertainty = Some(message.clone());
-                        return Err(message);
-                    }
-                    Err(error) => {
-                        self.send.take();
-                        let message = format!("Shutdown send task failed: {error}; admission is unknown");
-                        self.uncertainty = Some(message.clone());
-                        return Err(message);
-                    }
-                }
-            }
-            if self.acknowledgement.is_some() {
-                return Ok(());
-            }
-            loop {
-                match self.events.recv().await {
-                    Ok(Event::CommandAcknowledged { acknowledgement })
-                        if acknowledgement.command_id == self.command_id
-                            && acknowledgement.command == protocol::WorkerCommandKind::Shutdown => {
-                        self.acknowledgement = Some(acknowledgement);
-                        self.uncertainty = None;
-                        return Ok(());
-                    }
-                    Ok(_) => {}
-                    Err(error) => {
-                        let message = format!("Shutdown command {} acknowledgement unavailable: {error}; admission is unknown", self.command_id);
-                        self.uncertainty = Some(message.clone());
-                        return Err(message);
-                    }
-                }
-            }
-        }).await;
-        match result {
-            Ok(result) => result,
+        if self.acknowledgement.is_some() {
+            return Ok(());
+        }
+        let Some(send) = self.send.as_mut() else {
+            return Err(self
+                .uncertainty
+                .clone()
+                .unwrap_or_else(|| "Shutdown admission evidence missing".into()));
+        };
+        let message = match tokio::time::timeout(timeout, send).await {
             Err(_) => {
                 let message = format!(
                     "Shutdown command {} acknowledgement timed out; admission is unknown and waiter is retained",
                     self.command_id
                 );
                 self.uncertainty = Some(message.clone());
-                Err(message)
+                return Err(message);
             }
-        }
+            Ok(outcome) => {
+                self.send.take();
+                match outcome {
+                    Ok(Ok(ack))
+                        if ack.command_id == self.command_id
+                            && ack.command == protocol::WorkerCommandKind::Shutdown =>
+                    {
+                        self.acknowledgement = Some(ack);
+                        self.uncertainty = None;
+                        return Ok(());
+                    }
+                    Ok(Ok(_)) => format!(
+                        "Shutdown command {} acknowledgement mismatch; admission is unknown",
+                        self.command_id
+                    ),
+                    Ok(Err(error)) => error,
+                    Err(error) => {
+                        format!("Shutdown send task failed: {error}; admission is unknown")
+                    }
+                }
+            }
+        };
+        self.uncertainty = Some(message.clone());
+        Err(message)
     }
 }
 
@@ -4355,17 +4347,15 @@ impl RuntimeExecutionTaskScope {
             // The bridge cache can lag admission of already queued commands.
             // Rejection retries use the real Controller snapshot, never that cache.
             let command = next_internal_command_for_snapshot(&handle.shared_state.snapshot());
-            let events = handle.subscribe();
             let worker = handle.clone();
             *retained = Some(RuntimeShutdownAdmission {
                 command_id: command.command_id,
                 send: Some(tokio::spawn(async move {
                     worker
-                        .send(Method::Shutdown { command })
+                        .send_command(Method::Shutdown { command })
                         .await
                         .map_err(|error| format!("failed to send Shutdown: {error}"))
                 })),
-                events,
                 acknowledgement: None,
                 uncertainty: None,
             });
@@ -11223,6 +11213,73 @@ mod tests {
             .unwrap();
         (backend, request)
     }
+    // Pause just after installing the Shutdown waiter. The actual Controller
+    // runs independently; protocol observers can lag without losing admission.
+    #[test]
+    #[serial_test::serial(worker_allocation)]
+    #[cfg(feature = "http-server")]
+    fn shutdown_on_busy_event_stream_keeps_private_admission_and_joins() {
+        let root = tempfile::tempdir().unwrap();
+        let (backend, request) = profile_stop_fixture(root.path());
+        let execution = backend.workers.lock().unwrap()[&request.worker_ref].clone();
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        runtime.block_on(async {
+            let mut observer = execution.handle.subscribe();
+            let admission = execution.tasks.request_shutdown(
+                &execution.handle,
+                &execution.shutdown_requested,
+                Duration::from_secs(5),
+            );
+            tokio::pin!(admission);
+            // On this single thread the spawned send cannot run until we yield.
+            tokio::select! {
+                biased;
+                result = &mut admission => panic!("unexpected early admission: {result:?}"),
+                _ = std::future::ready(()) => {}
+            }
+            assert!(execution.shutdown_requested.load(Ordering::Acquire));
+            for _ in 0..512 {
+                execution
+                    .handle
+                    .publish_alert(protocol::Alert {
+                        id: None,
+                        position: None,
+                        level: protocol::AlertLevel::Warn,
+                        source: protocol::AlertSource::Worker,
+                        message: "unrelated".into(),
+                        timestamp_ms: 1,
+                    })
+                    .unwrap();
+            }
+            assert!(matches!(
+                observer.try_recv(),
+                Err(tokio::sync::broadcast::error::TryRecvError::Lagged(_))
+            ));
+            let result = admission.await;
+            execution
+                .tasks
+                .confirm_shutdown_and_join(&execution.shutdown)
+                .await
+                .unwrap();
+            assert!(
+                result.is_ok(),
+                "real shutdown completed but admission was lost: {result:?}"
+            );
+            let proof = execution
+                .tasks
+                .termination(&request.worker_ref, request.operation_id)
+                .unwrap();
+            assert!(proof.confirms_scope_shutdown(&request.worker_ref, request.operation_id));
+            assert_eq!(
+                proof.shutdown_command_id,
+                Some(execution.handle.shared_state.snapshot().last_command_id)
+            );
+        });
+        assert!(backend.stop_worker(&request.worker_ref).is_accepted());
+    }
 
     // Queue a real Cancel first so the exact generated Shutdown ID is either
     // already used by another kind (Conflict) or below the Controller floor.
@@ -11251,7 +11308,6 @@ mod tests {
                 }
             }
         }).await.unwrap();
-        let events = execution.handle.subscribe();
         let handle = execution.handle.clone();
         *execution.tasks.shutdown_admission.lock().await = Some(RuntimeShutdownAdmission {
             command_id: command.command_id,
@@ -11260,11 +11316,10 @@ mod tests {
                     release.await.map_err(|error| error.to_string())?;
                 }
                 handle
-                    .send(Method::Shutdown { command })
+                    .send_command(Method::Shutdown { command })
                     .await
                     .map_err(|error| error.to_string())
             })),
-            events,
             acknowledgement: None,
             uncertainty: None,
         });
@@ -11377,33 +11432,18 @@ mod tests {
         assert!(execution.tasks.tasks.lock().unwrap().is_empty());
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn shutdown_ack_timeout_then_late_rejection_keeps_exact_receiver() {
-        let (events, receiver) = tokio::sync::broadcast::channel(4);
+        let (reply, receiver) = tokio::sync::oneshot::channel();
         let mut pending = RuntimeShutdownAdmission {
             command_id: 37,
-            send: None,
-            events: receiver,
+            send: Some(tokio::spawn(async move {
+                receiver.await.map_err(|e| e.to_string())
+            })),
             acknowledgement: None,
             uncertainty: None,
         };
-        // Correlation filtering belongs to this receiver boundary. Inject
-        // mismatches only through its local channel, never a public Worker API.
-        for (command_id, command) in [
-            (38, protocol::WorkerCommandKind::Shutdown),
-            (37, protocol::WorkerCommandKind::Cancel),
-        ] {
-            events
-                .send(Event::CommandAcknowledged {
-                    acknowledgement: protocol::WorkerCommandAcknowledgement {
-                        command_id,
-                        command,
-                        disposition: protocol::WorkerCommandDisposition::Accepted,
-                        state: protocol::WorkerStateSnapshot::initial(),
-                    },
-                })
-                .unwrap();
-        }
+        let task = pending.send.as_ref().unwrap().id();
         assert!(
             pending
                 .wait(Duration::from_millis(10))
@@ -11413,43 +11453,58 @@ mod tests {
         );
         assert!(pending.uncertainty.as_ref().unwrap().contains("timed out"));
         assert!(pending.acknowledgement.is_none());
-        assert_eq!(pending.command_id, 37);
+        assert_eq!(pending.send.as_ref().unwrap().id(), task);
         let acknowledgement = protocol::WorkerCommandAcknowledgement {
             command_id: 37,
             command: protocol::WorkerCommandKind::Shutdown,
             disposition: protocol::WorkerCommandDisposition::StaleCommandId,
             state: protocol::WorkerStateSnapshot::initial(),
         };
-        events
-            .send(Event::CommandAcknowledged {
-                acknowledgement: acknowledgement.clone(),
-            })
-            .unwrap();
+        reply.send(acknowledgement.clone()).unwrap();
         pending.wait(Duration::from_secs(1)).await.unwrap();
         assert_eq!(pending.acknowledgement, Some(acknowledgement));
+        assert!(pending.uncertainty.is_none());
     }
 
     #[tokio::test]
     async fn shutdown_ack_lag_and_closed_retain_correlated_unknown_evidence() {
-        let (events, receiver) = tokio::sync::broadcast::channel(1);
-        let mut pending = RuntimeShutdownAdmission {
-            command_id: 38,
-            send: None,
-            events: receiver,
-            acknowledgement: None,
-            uncertainty: None,
-        };
-        for _ in 0..2 {
-            events.send(Event::Shutdown).unwrap();
+        // A missing or mismatched private response is still unknown, even if
+        // a later caller waits again. Broadcast lag is covered on a real endpoint.
+        for response in [
+            None,
+            Some((39, protocol::WorkerCommandKind::Shutdown)),
+            Some((38, protocol::WorkerCommandKind::Cancel)),
+        ] {
+            let (reply, receiver) = tokio::sync::oneshot::channel();
+            let mut pending = RuntimeShutdownAdmission {
+                command_id: 38,
+                send: Some(tokio::spawn(async move {
+                    receiver.await.map_err(|e| e.to_string())
+                })),
+                acknowledgement: None,
+                uncertainty: None,
+            };
+            if let Some((command_id, command)) = response {
+                reply
+                    .send(protocol::WorkerCommandAcknowledgement {
+                        command_id,
+                        command,
+                        disposition: protocol::WorkerCommandDisposition::Accepted,
+                        state: protocol::WorkerStateSnapshot::initial(),
+                    })
+                    .unwrap();
+            } else {
+                drop(reply);
+            }
+            let error = pending.wait(Duration::from_secs(1)).await.unwrap_err();
+            assert_eq!(
+                pending.wait(Duration::from_secs(1)).await.unwrap_err(),
+                error
+            );
+            assert_eq!(pending.command_id, 38);
+            assert_eq!(pending.uncertainty, Some(error));
+            assert!(pending.acknowledgement.is_none());
         }
-        assert!(pending.wait(Duration::from_secs(1)).await.is_err());
-        assert!(pending.uncertainty.is_some());
-        assert!(pending.acknowledgement.is_none());
-        drop(events);
-        assert!(pending.wait(Duration::from_secs(1)).await.is_err());
-        assert_eq!(pending.command_id, 38);
-        assert!(pending.uncertainty.is_some());
-        assert!(pending.acknowledgement.is_none());
     }
 
     #[test]
