@@ -7168,10 +7168,15 @@ impl Runtime {
         &self,
         request: &WorkerRetentionExecutionRequest,
     ) -> Result<WorkerRetentionExecutionResult, RuntimeError> {
+        let _timing = crate::retention::RemovalTiming::start(request, "runtime_total");
+        let lock_wait =
+            crate::retention::RemovalTiming::start(request, "runtime_operation_lock_wait");
         let operation_lock = self.worker_operation_lock(request.worker_id)?;
         let _operation_guard = operation_lock
             .lock()
             .map_err(|_| RuntimeError::StatePoisoned)?;
+        drop(lock_wait);
+        let preflight = crate::retention::RemovalTiming::start(request, "runtime_preflight");
         let mut state = self.lock()?;
         let runtime_id = state.runtime_identity.clone().ok_or_else(|| {
             RuntimeError::InvalidRequest(
@@ -7267,7 +7272,9 @@ impl Runtime {
                 "Worker retention canonical source changed".into(),
             ));
         }
+        drop(preflight);
         let result = provider.execute_with_shutdown(request, shutdown)?;
+        let _commit = crate::retention::RemovalTiming::start(request, "runtime_catalog_commit");
         state.workers.remove(&request.worker_id);
         state.persist_runtime_snapshot()?;
         Ok(result)

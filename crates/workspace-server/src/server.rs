@@ -62,12 +62,14 @@ mod workdir_capacity;
 mod worker_launch_policies;
 mod worker_operations;
 mod worker_protocol;
+mod worker_removal_timing;
 mod worker_startup;
 pub(crate) use worker_operations::{
     WorkerOperationContext, WorkspaceWorker, WorkspaceWorkerMethodSender,
 };
 pub(crate) use worker_protocol::WorkerProtocolEnd;
 use worker_protocol::*;
+use worker_removal_timing::WorkerRemovalTiming;
 
 #[path = "server_drive.rs"]
 mod drive;
@@ -2691,6 +2693,12 @@ impl WorkerRemovalService {
         mut prepared: crate::retention::PreparedWorkerRemoval,
         parent_workspace_deletion_operation_id: Option<&str>,
     ) -> std::result::Result<worker::WorkspaceResponse, WorkerRemovalFailure> {
+        let timing = WorkerRemovalTiming::new(
+            &self.workspace_id,
+            target,
+            Some(&prepared.plan.operation_id),
+            "server_resume_total",
+        );
         if prepared.plan.session_disposition
             == worker_runtime::retention::SessionDisposition::Archive
         {
@@ -2712,7 +2720,9 @@ impl WorkerRemovalService {
             if let Some(ack) = erasure_ack {
                 // Replay EXACT old input under the acknowledged permanent fence.
                 // Runtime can return an existing receipt, but cannot re-Archive.
-                match runtime.execute_worker_retention(target, prepared.runtime_request.clone()) {
+                match timing.measure("runtime_retention", || {
+                    runtime.execute_worker_retention(target, prepared.runtime_request.clone())
+                }) {
                     Ok(result) => {
                         if let Err(error) = self
                             .store
@@ -2783,7 +2793,9 @@ impl WorkerRemovalService {
                 }
             }
         }
-        if let Err(error) = subjektiv_journal::validate_removal_retention(self, target, &prepared) {
+        if let Err(error) = timing.measure("journal_validation", || {
+            subjektiv_journal::validate_removal_retention(self, target, &prepared)
+        }) {
             return WorkerRemovalFailure::storage_response(
                 worker_remove_error_response(
                     StatusCode::CONFLICT,
@@ -2793,26 +2805,28 @@ impl WorkerRemovalService {
                 error,
             );
         }
-        let result =
-            match runtime.execute_worker_retention(target, prepared.runtime_request.clone()) {
-                Ok(result) => result,
-                Err(error) => {
-                    if let Err(save_error) = self.store.fail_worker_removal(
-                        &self.workspace_id,
-                        &prepared.plan.operation_id,
-                        &prepared.plan.input_fingerprint,
-                        "runtime_retention_failed",
-                    ) {
-                        return WorkerRemovalFailure::retention_response(save_error);
-                    }
-                    return Ok(runtime_retention_failure_response(
-                        target,
-                        &prepared.plan.operation_id,
-                        "recovery",
-                        &error,
-                    ));
+        let result = match timing.measure("runtime_retention", || {
+            runtime.execute_worker_retention(target, prepared.runtime_request.clone())
+        }) {
+            Ok(result) => result,
+            Err(error) => {
+                if let Err(save_error) = self.store.fail_worker_removal(
+                    &self.workspace_id,
+                    &prepared.plan.operation_id,
+                    &prepared.plan.input_fingerprint,
+                    "runtime_retention_failed",
+                ) {
+                    return WorkerRemovalFailure::retention_response(save_error);
                 }
-            };
+                return Ok(runtime_retention_failure_response(
+                    target,
+                    &prepared.plan.operation_id,
+                    "recovery",
+                    &error,
+                ));
+            }
+        };
+        let commit_timing = timing.phase("journal_validation_and_metadata_commit");
         let commit_result =
             match subjektiv_journal::finish_worker_removal(self, target, &prepared, &result, || {
                 self.worker_projection.publish_ordered(|| {
@@ -2838,9 +2852,12 @@ impl WorkerRemovalService {
                     );
                 }
             };
+        drop(commit_timing);
         match commit_result {
             Ok(()) => {
-                subjektiv_journal::after_worker_removal(self, &result);
+                timing.measure("after_removal", || {
+                    subjektiv_journal::after_worker_removal(self, &result)
+                });
                 Ok(worker_remove_success_response(target))
             }
             Err(error) => {
@@ -2974,6 +2991,12 @@ impl WorkerRemovalService {
         parent_workspace_deletion_operation_id: Option<&str>,
         expected_removal_operation_id: Option<&str>,
     ) -> std::result::Result<worker::WorkspaceResponse, String> {
+        let _timing = WorkerRemovalTiming::new(
+            &self.workspace_id,
+            target,
+            expected_removal_operation_id,
+            "server_request_total",
+        );
         let runtime = self
             .runtime
             .upgrade()
@@ -3035,6 +3058,13 @@ impl WorkerRemovalService {
         job_cleanup_owner: Option<&Mutex<Option<(String, String)>>>,
         expected_removal_operation_id: Option<&str>,
     ) -> std::result::Result<worker::WorkspaceResponse, WorkerRemovalFailure> {
+        let mut timing = WorkerRemovalTiming::new(
+            &self.workspace_id,
+            target,
+            expected_removal_operation_id,
+            "server_total",
+        );
+        let lock_timing = timing.phase("server_lock_wait");
         let remove_lock = {
             let mut locks = self
                 .worker_remove_locks
@@ -3057,10 +3087,13 @@ impl WorkerRemovalService {
                 .clone()
         };
         let _workdir_session_guard = workdir_session_lock.lock().await;
+        drop(lock_timing);
 
-        let recovered_plan = self
-            .store
-            .recover_worker_removal_plan(&self.workspace_id, &target)
+        let recovered_plan = timing
+            .measure("recover_plan", || {
+                self.store
+                    .recover_worker_removal_plan(&self.workspace_id, &target)
+            })
             .map_err(|error| match error {
                 crate::retention::WorkerRetentionError::Store(error) => {
                     WorkerRemovalFailure::from(error)
@@ -3069,6 +3102,9 @@ impl WorkerRemovalService {
                     "Worker removal recovery authority is unavailable".to_string(),
                 ),
             })?;
+        if let Some(plan) = &recovered_plan {
+            timing.bind_operation(&plan.operation_id);
+        }
         if let Some(expected) = expected_removal_operation_id
             && !recovered_plan
                 .as_ref()
@@ -3183,12 +3219,15 @@ impl WorkerRemovalService {
                     )
                     .map_err(WorkerRemovalFailure::from)?;
             }
-            if let Some(waiting) =
-                subjektiv_journal::advance_worker_removal(self, runtime, target, &prepared)
-                    .map_err(WorkerRemovalFailure::from)?
+            if let Some(waiting) = timing
+                .measure("journal_advance", || {
+                    subjektiv_journal::advance_worker_removal(self, runtime, target, &prepared)
+                })
+                .map_err(WorkerRemovalFailure::from)?
             {
                 return Ok(waiting);
             }
+            let workdir_timing = timing.phase("workdir_release");
             if runtime
                 .close_owned_workdir_sessions(target, None)
                 .await
@@ -3230,6 +3269,7 @@ impl WorkerRemovalService {
                     error,
                 );
             }
+            drop(workdir_timing);
             return self
                 .resume_worker_retention(
                     runtime,
@@ -3305,6 +3345,7 @@ impl WorkerRemovalService {
                 .map_err(|_| "Job cleanup child owner poisoned".to_string())? =
                 Some((plan.operation_id.clone(), plan.input_fingerprint.clone()));
         }
+        timing.bind_operation(&plan.operation_id);
         let prepared = match self.store.prepare_worker_removal_execution(
             &self.workspace_id,
             &plan.plan_id,
@@ -3322,12 +3363,15 @@ impl WorkerRemovalService {
                 )
                 .map_err(WorkerRemovalFailure::from)?;
         }
-        if let Some(waiting) =
-            subjektiv_journal::advance_worker_removal(self, runtime, target, &prepared)
-                .map_err(WorkerRemovalFailure::from)?
+        if let Some(waiting) = timing
+            .measure("journal_advance", || {
+                subjektiv_journal::advance_worker_removal(self, runtime, target, &prepared)
+            })
+            .map_err(WorkerRemovalFailure::from)?
         {
             return Ok(waiting);
         }
+        let workdir_timing = timing.phase("workdir_release");
         if runtime
             .close_owned_workdir_sessions(target, None)
             .await
@@ -3370,8 +3414,11 @@ impl WorkerRemovalService {
                 error,
             );
         }
+        drop(workdir_timing);
 
-        if let Err(error) = subjektiv_journal::validate_removal_retention(self, target, &prepared) {
+        if let Err(error) = timing.measure("journal_validation", || {
+            subjektiv_journal::validate_removal_retention(self, target, &prepared)
+        }) {
             return WorkerRemovalFailure::storage_response(
                 worker_remove_error_response(
                     StatusCode::CONFLICT,
@@ -3381,24 +3428,26 @@ impl WorkerRemovalService {
                 error,
             );
         }
-        let retention_result =
-            match runtime.execute_worker_retention(&target, prepared.runtime_request.clone()) {
-                Ok(result) => result,
-                Err(error) => {
-                    let _ = self.store.fail_worker_removal(
-                        &self.workspace_id,
-                        &plan.operation_id,
-                        &plan.input_fingerprint,
-                        "runtime_retention_failed",
-                    );
-                    return Ok(runtime_retention_failure_response(
-                        target,
-                        &plan.operation_id,
-                        "execution",
-                        &error,
-                    ));
-                }
-            };
+        let retention_result = match timing.measure("runtime_retention", || {
+            runtime.execute_worker_retention(&target, prepared.runtime_request.clone())
+        }) {
+            Ok(result) => result,
+            Err(error) => {
+                let _ = self.store.fail_worker_removal(
+                    &self.workspace_id,
+                    &plan.operation_id,
+                    &plan.input_fingerprint,
+                    "runtime_retention_failed",
+                );
+                return Ok(runtime_retention_failure_response(
+                    target,
+                    &plan.operation_id,
+                    "execution",
+                    &error,
+                ));
+            }
+        };
+        let commit_timing = timing.phase("journal_validation_and_metadata_commit");
         let commit_result = match subjektiv_journal::finish_worker_removal(
             self,
             target,
@@ -3429,6 +3478,7 @@ impl WorkerRemovalService {
                 );
             }
         };
+        drop(commit_timing);
         match commit_result {
             Ok(()) => {}
             Err(error) => {
@@ -3441,7 +3491,9 @@ impl WorkerRemovalService {
                 return WorkerRemovalFailure::retention_response(error);
             }
         };
-        subjektiv_journal::after_worker_removal(self, &retention_result);
+        timing.measure("after_removal", || {
+            subjektiv_journal::after_worker_removal(self, &retention_result)
+        });
         Ok(worker_remove_success_response(&target))
     }
 }
