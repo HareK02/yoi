@@ -787,7 +787,7 @@ impl WorkspaceClientError {
     }
 }
 
-fn invalid_authorization_response() -> WorkspaceClientError {
+pub(crate) fn invalid_authorization_response() -> WorkspaceClientError {
     use workdir::authorization::{
         HostAuthorizationClassification as C, HostAuthorizationFailure as F,
         HostAuthorizationReason as R,
