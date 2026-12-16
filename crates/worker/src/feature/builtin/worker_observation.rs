@@ -17,7 +17,9 @@
 use std::sync::Arc;
 
 pub(crate) mod self_session;
+use crate::worker::WorkspaceClientError;
 use self_session::SelfSessionReader;
+use workdir::diagnostic::OperationRef;
 
 #[cfg(test)]
 use agen::Item;
@@ -48,6 +50,54 @@ const MAX_PAGE_LIMIT: usize = 100;
 const MAX_READ_BYTES: usize = 16 * 1024;
 const OBSERVATION_INSTRUCTION_ID: &str = "worker-observation.policy";
 const OBSERVATION_PROMPT_REF: &str = "common.worker_observation";
+
+tokio::task_local! {
+    static OBSERVATION_REF: OperationRef;
+}
+
+// Correlate the public opaque reference with closed operational fields only.
+// Neither provider strings nor subject identifiers belong in this event.
+pub(super) fn authorization_failure(stage: &'static str, error: &WorkspaceClientError) {
+    let reference = OBSERVATION_REF
+        .try_with(|r| *r)
+        .unwrap_or_else(|_| OperationRef::fresh());
+    let mut request_ref = None;
+    let mut status = None;
+    let reason = match error {
+        WorkspaceClientError::AuthorizationFailed(diagnostic) => {
+            request_ref = diagnostic.request_ref;
+            // Both Runtime authorization adapters report local request timeouts
+            // as OutcomeUnknown. This says nothing about target membership.
+            if diagnostic.reason == workdir::authorization::HostAuthorizationReason::OutcomeUnknown
+            {
+                "timeout_outcome_unknown"
+            } else {
+                diagnostic.reason.as_str()
+            }
+        }
+        WorkspaceClientError::AuthorizationRejected { status: code } => {
+            status = Some(*code);
+            match code {
+                401 | 403 | 404 => "inaccessible",
+                408 | 504 => "timeout",
+                500..=599 => "dependency_failure",
+                _ => "rejected",
+            }
+        }
+        WorkspaceClientError::Unavailable(_) => "unavailable",
+        _ => "request_failed",
+    };
+    tracing::warn!(event = "worker_observation_authorization_failed", observation_ref = %reference,
+        stage, reason, status, ?request_ref, "Worker observation not authorized");
+}
+
+fn hidden_authorization(
+    stage: &'static str,
+    error: WorkspaceClientError,
+) -> WorkerObservationError {
+    authorization_failure(stage, &error);
+    WorkerObservationError::NotFound
+}
 
 fn observation_instruction() -> FeatureInstructionDeclaration {
     FeatureInstructionDeclaration::new(
@@ -84,19 +134,20 @@ impl WorkerObservationProvider for WorkspaceClientWorkerObservationProvider {
     async fn list_worker_sessions(
         &self,
     ) -> Result<Vec<WorkerObservationSubject>, WorkerObservationError> {
-        let _workspace_id = self.client.workspace_id().ok_or_else(|| {
-            WorkerObservationError::Unavailable(
-                "Workspace observation requires a scoped Workspace client".to_string(),
+        let workspace_id = self.client.workspace_id().ok_or_else(|| {
+            hidden_authorization(
+                "workspace_binding",
+                WorkspaceClientError::Unavailable("missing workspace".into()),
             )
         })?;
         self.client
             .authorize_operation(
                 "worker.observe.list",
                 &server_api::authorization::PermissionResource::Workspace {
-                    workspace_id: _workspace_id.into(),
+                    workspace_id: workspace_id.into(),
                 },
             )
-            .map_err(workspace_client_error)?;
+            .map_err(|error| hidden_authorization("list_operation", error))?;
         let response = self
             .client
             .execute_server_operation(
@@ -124,22 +175,23 @@ impl WorkerObservationProvider for WorkspaceClientWorkerObservationProvider {
             // Internal captures belong to the parent registry provider, never
             // to the Workspace transport (including when that transport fails).
             WorkerObservationSubjectRef::SubWorker { .. } => {
-                return Err(WorkerObservationError::NotFound);
+                return Err(WorkerObservationError::UnsupportedSubject);
             }
         };
-        let _workspace_id = self.client.workspace_id().ok_or_else(|| {
-            WorkerObservationError::Unavailable(
-                "Workspace observation requires a scoped Workspace client".to_string(),
+        let workspace_id = self.client.workspace_id().ok_or_else(|| {
+            hidden_authorization(
+                "workspace_binding",
+                WorkspaceClientError::Unavailable("missing workspace".into()),
             )
         })?;
         self.client
             .authorize_operation(
                 "worker.observe",
                 &server_api::authorization::PermissionResource::WorkerOperation {
-                    workspace_id: _workspace_id.into(),
+                    workspace_id: workspace_id.into(),
                 },
             )
-            .map_err(workspace_client_error)?;
+            .map_err(|error| hidden_authorization("capture_operation", error))?;
         let response = self
             .client
             .execute_server_operation(
@@ -161,7 +213,12 @@ fn workspace_response_body(
 ) -> Result<String, WorkerObservationError> {
     match response.status {
         200..=299 => Ok(response.body),
-        403 | 404 => Err(WorkerObservationError::NotFound),
+        401 | 403 | 404 => Err(hidden_authorization(
+            "workspace_response",
+            WorkspaceClientError::AuthorizationRejected {
+                status: response.status,
+            },
+        )),
         status => Err(WorkerObservationError::Unavailable(format!(
             "Workspace observation request failed with status {status}: {}",
             response.body
@@ -325,16 +382,9 @@ impl WorkerObservationProvider for CompositeWorkerObservationProvider {
     ) -> Result<Vec<WorkerObservationSubject>, WorkerObservationError> {
         let mut seen = std::collections::HashSet::new();
         let mut subjects = Vec::new();
-        let mut unavailable = None;
         for provider in &self.providers {
-            let provider_subjects = match provider.list_worker_sessions().await {
-                Ok(subjects) => subjects,
-                Err(WorkerObservationError::NotFound) => continue,
-                Err(error) => {
-                    unavailable.get_or_insert(error);
-                    continue;
-                }
-            };
+            // A failed check cannot be replaced by another provider's list.
+            let provider_subjects = provider.list_worker_sessions().await?;
             for subject in provider_subjects {
                 if seen.insert(subject.subject.clone()) {
                     subjects.push(subject);
@@ -342,11 +392,6 @@ impl WorkerObservationProvider for CompositeWorkerObservationProvider {
                         return Ok(subjects);
                     }
                 }
-            }
-        }
-        if subjects.is_empty() {
-            if let Some(error) = unavailable {
-                return Err(error);
             }
         }
         Ok(subjects)
@@ -359,7 +404,7 @@ impl WorkerObservationProvider for CompositeWorkerObservationProvider {
         for provider in &self.providers {
             match provider.capture_worker_session(subject).await {
                 Ok(capture) => return Ok(capture),
-                Err(WorkerObservationError::NotFound) => continue,
+                Err(WorkerObservationError::UnsupportedSubject) => continue,
                 Err(error) => return Err(error),
             }
         }
@@ -409,7 +454,7 @@ impl WorkerObservationProvider for SpawnedSubWorkerObservationProvider {
         subject: &WorkerObservationSubjectRef,
     ) -> Result<WorkerSessionCapture, WorkerObservationError> {
         let WorkerObservationSubjectRef::SubWorker { name, session_id } = subject else {
-            return Err(WorkerObservationError::NotFound);
+            return Err(WorkerObservationError::UnsupportedSubject);
         };
         let record = self
             .registry
@@ -738,10 +783,11 @@ async fn latest_view(
             }
         }
     };
-    let capture = provider
-        .capture_worker_session(&remote)
+    let reference = OperationRef::fresh();
+    let capture = OBSERVATION_REF
+        .scope(reference, provider.capture_worker_session(&remote))
         .await
-        .map_err(tool_error)?;
+        .map_err(|error| tool_error(error, reference))?;
     // Observation providers expose a stable subject scope rather than a raw
     // Session handle. This scope is never used to select recording material.
     SessionCapture::from_session_snapshot(
@@ -781,11 +827,13 @@ fn bounded_limit(limit: Option<usize>) -> usize {
     limit.unwrap_or(DEFAULT_PAGE_LIMIT).clamp(1, MAX_PAGE_LIMIT)
 }
 
-fn tool_error(error: WorkerObservationError) -> ToolError {
+fn tool_error(error: WorkerObservationError, reference: OperationRef) -> ToolError {
     match error {
-        WorkerObservationError::NotFound => ToolError::ExecutionFailed(
-            "worker session was not found or is not accessible".to_string(),
-        ),
+        WorkerObservationError::NotFound | WorkerObservationError::UnsupportedSubject => {
+            ToolError::ExecutionFailed(format!(
+                "worker session was not found or is not accessible; this does not prove absence. Verify current authority and re-query the same target through the observation tool (reference: {reference})"
+            ))
+        }
         WorkerObservationError::Unavailable(message) => ToolError::ExecutionFailed(message),
     }
 }
@@ -1215,3 +1263,6 @@ mod tests {
         assert!(output.content.unwrap().contains("second"));
     }
 }
+
+#[cfg(test)]
+mod authorization_tests;

@@ -559,24 +559,37 @@ impl WorkerControlService for WorkspaceWorkerControlService {
                 runtime_id,
                 worker_id,
             } => {
-                if !self.runtime_worker_control {
-                    return Err(WorkspaceClientError::Unavailable(
-                        "Runtime Worker control is not enabled for this Worker".to_string(),
-                    ));
-                }
                 let operation = if permission == "notify" {
                     "worker.messaging".to_owned()
                 } else {
                     format!("worker.{permission}")
                 };
-                self.authorize_runtime_operation(&operation)?;
-                let response = self.client.execute_server_operation(
-                    crate::worker::WorkspaceServerOperation::WorkerControlAuthorize {
-                        runtime_id: runtime_id.clone(),
-                        worker_id: worker_id.clone(),
-                        permission: permission.into(),
-                    },
-                )?;
+                let diagnose = |stage, error: &WorkspaceClientError| {
+                    if permission == "observe" {
+                        super::worker_observation::authorization_failure(stage, error);
+                    }
+                };
+                self.authorize_runtime_operation(&operation)
+                    .inspect_err(|error| diagnose("control_operation", error))?;
+                let response = self
+                    .client
+                    .execute_server_operation(
+                        crate::worker::WorkspaceServerOperation::WorkerControlAuthorize {
+                            runtime_id: runtime_id.clone(),
+                            worker_id: worker_id.clone(),
+                            permission: permission.into(),
+                        },
+                    )
+                    .inspect_err(|error| diagnose("control_target", error))?;
+                if permission == "observe" {
+                    // Only the decoded no-content verdict is a grant.
+                    return match response.status {
+                        204 if response.body.is_empty() => Ok(()),
+                        200..=299 => Err(crate::worker::invalid_authorization_response()),
+                        status => Err(WorkspaceClientError::AuthorizationRejected { status }),
+                    }
+                    .inspect_err(|error| diagnose("control_target", error));
+                }
                 if response.is_success() {
                     Ok(())
                 } else {
@@ -2288,6 +2301,14 @@ mod tests {
                     content_type: None,
                     status: 200,
                     body: r#"{"scope":null}"#.into(),
+                });
+            }
+            if request.path.ends_with("/permissions/observe") {
+                self.requests.lock().unwrap().push(request);
+                return Ok(WorkspaceResponse {
+                    status: 204,
+                    content_type: None,
+                    body: String::new(),
                 });
             }
             let is_worker_list = request.path.ends_with("/worker-control/workers");

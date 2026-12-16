@@ -244,6 +244,10 @@ impl WorkerSessionCapture {
 
 #[derive(Debug, thiserror::Error)]
 pub enum WorkerObservationError {
+    /// Only a disjoint subject kind may be routed to another provider. A missing
+    /// or inaccessible subject of a supported kind is terminal, even in a composite.
+    #[error("unsupported observation subject kind")]
+    UnsupportedSubject,
     #[error("worker session was not found or is not accessible")]
     NotFound,
     #[error("worker session observation failed: {0}")]
