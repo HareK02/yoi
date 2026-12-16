@@ -6159,7 +6159,7 @@
         "additionalProperties": false,
         "properties": {
           "acceptance_outcome_unknown": {
-            "description": "Conservative: a persisted request without ACK is enough; this does not prove a send occurred.\nCan remain true alongside a later preflight failure, rejection or historical recipient.",
+            "description": "A persisted request alone does not prove a send. For Ticket conversation and MR attention,\na saved before_send_* stop or Runtime refusal explains a missing ACK unless a prior send\nremains unresolved in the saved evidence. Unsaved outcomes cannot be reconstructed.",
             "type": "boolean"
           },
           "assignment_id": {
@@ -26434,7 +26434,7 @@
   "info": {
     "title": "Yoi Server API",
     "version": "0.1.0",
-    "x-yoi-source-digest": "sha256:1e7ea08088bbc38c46b94e326e8a538eddf78d984b937b235da84df09747088c"
+    "x-yoi-source-digest": "sha256:d249869e2585f0751483f4bc9e53984e310674fefea8d5a87260d2a6bab5c9d8"
   },
   "openapi": "3.1.0",
   "paths": {

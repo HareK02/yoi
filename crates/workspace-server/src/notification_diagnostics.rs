@@ -269,7 +269,17 @@ pub(super) fn page_with_connection(
         let recipient_current: Option<bool> = row.get(18)?;
         let unresolved_send: bool = row.get(19)?;
         let source_failure: bool = row.get(20)?;
-        let acceptance_outcome_unknown = !accepted && (prepared || unresolved_send);
+        let role: String = row.get(6)?;
+        // Preparation alone cannot tell whether I/O began. Only a saved,
+        // post-commit stop or conclusive Runtime refusal explains a missing
+        // ACK. Neither resolves an earlier ambiguous send of the same request.
+        let known_negative = matches!(role.as_str(), "conversation_subject" | "mr_worker")
+            && failure.as_deref().is_some_and(|code| {
+                code.starts_with("before_send_")
+                    || matches!(code, "runtime_rejected" | "runtime_unsupported")
+            });
+        let acceptance_outcome_unknown =
+            !accepted && (unresolved_send || (prepared && !known_negative));
         use server_api::NotificationTargetResolution as Target;
         let target_resolution = if accepted {
             Target::RuntimeAccepted
@@ -306,6 +316,7 @@ pub(super) fn page_with_connection(
             Stage::Pending
         };
         let retry_candidate = !accepted
+            && role != "conversation_subject"
             && recipient_current != Some(false)
             && failure.as_deref() != Some("assignment_changed")
             && (disposition.as_deref() == Some("deliver")
@@ -317,7 +328,7 @@ pub(super) fn page_with_connection(
             ticket: bounded(row.get(3)?),
             merge_request_id: bounded(row.get(4)?),
             job_id: bounded(row.get(5)?),
-            recipient_role: bounded(row.get(6)?).unwrap_or_default(),
+            recipient_role: bounded(Some(role)).unwrap_or_default(),
             assignment_id: bounded(row.get(7)?),
             recipient_current,
             disposition: bounded(disposition),

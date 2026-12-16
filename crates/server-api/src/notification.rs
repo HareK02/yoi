@@ -63,8 +63,9 @@ pub struct NotificationDiagnostic {
     pub purpose: Option<String>,
     pub delivery_id: Option<String>,
     pub stage: NotificationDiagnosticStage,
-    /// Conservative: a persisted request without ACK is enough; this does not prove a send occurred.
-    /// Can remain true alongside a later preflight failure, rejection or historical recipient.
+    /// A persisted request alone does not prove a send. For Ticket conversation and MR attention,
+    /// a saved before_send_* stop or Runtime refusal explains a missing ACK unless a prior send
+    /// remains unresolved in the saved evidence. Unsaved outcomes cannot be reconstructed.
     pub acceptance_outcome_unknown: bool,
     /// Failure records do not identify a particular authorized replacement target.
     pub target_resolution: NotificationTargetResolution,
