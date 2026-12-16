@@ -153,17 +153,22 @@ pub(super) fn ticket_send_failure(
 ) -> Option<NotificationFailureCode> {
     use InternalWorkerOperationState as State;
     use WorkerInputDisposition as Disposition;
-    if let Ok(reply) = result
-        && reply.worker == target.worker
-        && matches!(
-            (&reply.state, reply.disposition),
-            (State::Accepted, Disposition::Accepted)
-                | (State::Rejected | State::Unsupported, Disposition::Rejected)
-        )
-    {
-        return notification_failure(result);
+    // RuntimeRegistry::send_input returns Err only from validation and lookup.
+    // After dispatch the host reports even transport loss inside WorkerInputResult.
+    let Ok(reply) = result else {
+        return Some(NotificationFailureCode::BeforeSendRegistryCheckFailed);
+    };
+    if reply.worker != target.worker {
+        return Some(NotificationFailureCode::AcceptanceUnknown);
     }
-    Some(NotificationFailureCode::AcceptanceUnknown)
+    match (&reply.state, reply.disposition) {
+        (State::Accepted, Disposition::Accepted) => None,
+        (State::Rejected, Disposition::Rejected) => Some(NotificationFailureCode::RuntimeRejected),
+        (State::Unsupported, Disposition::Rejected) => {
+            Some(NotificationFailureCode::RuntimeUnsupported)
+        }
+        _ => Some(NotificationFailureCode::AcceptanceUnknown),
+    }
 }
 
 pub(super) fn record_notification_failure(

@@ -251,7 +251,13 @@ pub(super) fn page_with_connection(
         COALESCE(f.code,pf.code),COALESCE(f.recorded_at,pf.recorded_at),
         CASE WHEN s.role='mr_worker' AND s.mr_owner_operation_id!='' THEN EXISTS(SELECT 1 FROM merge_request_thread_events owner WHERE owner.workspace_id=s.workspace_id AND owner.merge_request_id=json_extract(s.facts_json,'$.merge_request_id') AND owner.operation_id=s.mr_owner_operation_id AND owner.kind='worker_assigned' AND json_extract(owner.payload_json,'$.worker.worker_id') IS NOT NULL AND NOT EXISTS(SELECT 1 FROM merge_request_thread_events later WHERE later.workspace_id=owner.workspace_id AND later.merge_request_id=owner.merge_request_id AND later.kind='worker_assigned' AND later.sequence>owner.sequence)) END,
         EXISTS(SELECT 1 FROM notification_failures uf WHERE uf.workspace_id=s.workspace_id AND uf.delivery_id=d.delivery_id AND uf.code IN ('acceptance_unknown','acknowledgement_failed')),
-        pf.sequence IS NOT NULL
+        pf.sequence IS NOT NULL,
+        CASE WHEN s.role IN ('conversation_subject','mr_worker') THEN (
+            SELECT nf.code FROM notification_failures nf
+            WHERE nf.workspace_id=s.workspace_id AND nf.delivery_id=d.delivery_id
+              AND (nf.code GLOB 'before_send_*' OR nf.code IN ('runtime_rejected','runtime_unsupported'))
+            ORDER BY nf.sequence DESC LIMIT 1
+        ) END
         {joins}
         LEFT JOIN notification_source_preparation_failures pf ON pf.sequence=(SELECT MAX(p.sequence) FROM notification_source_preparation_failures p WHERE p.source_sequence=s.sequence)
         LEFT JOIN notification_requests r ON r.workspace_id=s.workspace_id AND r.delivery_id=d.delivery_id
@@ -270,16 +276,12 @@ pub(super) fn page_with_connection(
         let unresolved_send: bool = row.get(19)?;
         let source_failure: bool = row.get(20)?;
         let role: String = row.get(6)?;
-        // Preparation alone cannot tell whether I/O began. Only a saved,
-        // post-commit stop or conclusive Runtime refusal explains a missing
-        // ACK. Neither resolves an earlier ambiguous send of the same request.
-        let known_negative = matches!(role.as_str(), "conversation_subject" | "mr_worker")
-            && failure.as_deref().is_some_and(|code| {
-                code.starts_with("before_send_")
-                    || matches!(code, "runtime_rejected" | "runtime_unsupported")
-            });
+        // The newest preflight failure can be from a later recovery scan.
+        // Keep it as last_failure_code, independently of the last conclusive
+        // stop/refusal. Neither one resolves an earlier ambiguous send.
+        let negative: Option<String> = row.get(21)?;
         let acceptance_outcome_unknown =
-            !accepted && (unresolved_send || (prepared && !known_negative));
+            !accepted && (unresolved_send || (prepared && negative.is_none()));
         use server_api::NotificationTargetResolution as Target;
         let target_resolution = if accepted {
             Target::RuntimeAccepted
@@ -306,7 +308,7 @@ pub(super) fn page_with_connection(
             Stage::Deferred
         } else if unresolved_send {
             Stage::AcceptanceUnknown
-        } else if failure.as_deref() == Some("runtime_rejected") {
+        } else if negative.as_deref().or(failure.as_deref()) == Some("runtime_rejected") {
             Stage::RuntimeRejected
         } else if failure.is_some() {
             Stage::DeliveryFailed

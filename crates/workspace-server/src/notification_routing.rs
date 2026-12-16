@@ -76,6 +76,7 @@ pub enum NotificationFailureCode {
     AssignmentChanged,
     // Only emitted after the request commit, before calling Runtime.
     BeforeSendShutdown,
+    BeforeSendRegistryCheckFailed,
     BeforeSendBodyChanged,
     BeforeSendBodyCheckFailed,
     BeforeSendTargetChanged,

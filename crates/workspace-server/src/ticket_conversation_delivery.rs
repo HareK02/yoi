@@ -1387,6 +1387,28 @@ mod tests {
         let (_dir, api, execution) = runtime_fixture().await;
         let (subject, _body) = live_subject(&api, "conversation-unknown").await;
         let (_, receipt) = saved_runtime_comment(&api, "runtime-unknown", &[&subject]);
+        // The final Registry lookup can fail before the host sees any input.
+        // Use a distinct fixture request; never resubmit the pinned comment.
+        let missing = TicketWorkerNotificationTarget {
+            worker: RuntimeWorkerRef::new(EMBEDDED_WORKER_RUNTIME_ID, "absent-worker"),
+            authentication_binding_id: "conversation-runtime-binding".into(),
+        };
+        let result = api.runtime.send_input(
+            &missing.worker,
+            WorkerInputRequest {
+                source: None,
+                kind: WorkerInputKind::Notify,
+                content: "fixture".into(),
+                submission_request_id: Some("missing-worker-check".into()),
+                segments: None,
+            },
+        );
+        assert!(result.is_err());
+        assert_eq!(
+            notification_delivery::ticket_send_failure(&missing, &result),
+            Some(NotificationFailureCode::BeforeSendRegistryCheckFailed)
+        );
+        assert!(execution.inputs.lock().unwrap().is_empty());
         execution.lose_response.store(true, Ordering::SeqCst);
         assert_eq!(
             dispatch_post(&api, &receipt),

@@ -228,27 +228,47 @@ async fn prepared_attention_rejection_preserves_only_prior_uncertainty() {
         if prior_unknown {
             fail(NotificationFailureCode::AcceptanceUnknown);
         }
-        fail(NotificationFailureCode::RuntimeRejected);
-        let item = store
-            .notification_diagnostics(
-                "w",
-                &Q {
-                    delivery_id: Some(id.clone()),
-                    ..Default::default()
-                },
-            )
-            .unwrap()
-            .items
-            .remove(0);
-        assert_eq!(item.last_failure_code.as_deref(), Some("runtime_rejected"));
-        assert_eq!(
-            item.stage,
-            if prior_unknown {
+        let inspect = || {
+            store
+                .notification_diagnostics(
+                    "w",
+                    &Q {
+                        delivery_id: Some(id.clone()),
+                        ..Default::default()
+                    },
+                )
+                .unwrap()
+                .items
+                .remove(0)
+        };
+        // A later scan can fail before preparation without attempting input.
+        for (failure, code, stage) in [
+            (
+                NotificationFailureCode::RuntimeRejected,
+                "runtime_rejected",
+                Stage::RuntimeRejected,
+            ),
+            (
+                NotificationFailureCode::BeforeSendAdmissionDenied,
+                "before_send_admission_denied",
+                Stage::DeliveryFailed,
+            ),
+        ] {
+            fail(failure);
+            let item = inspect();
+            let expected = if prior_unknown {
                 Stage::AcceptanceUnknown
             } else {
-                Stage::RuntimeRejected
-            }
-        );
-        assert_eq!(item.acceptance_outcome_unknown, prior_unknown);
+                stage
+            };
+            assert_eq!(item.last_failure_code.as_deref(), Some(code));
+            assert_eq!(item.stage, expected);
+            assert_eq!(item.acceptance_outcome_unknown, prior_unknown);
+            fail(NotificationFailureCode::BindingRevoked);
+            let newer = inspect();
+            assert_eq!(newer.last_failure_code.as_deref(), Some("binding_revoked"));
+            assert_eq!(newer.stage, expected);
+            assert_eq!(newer.acceptance_outcome_unknown, prior_unknown);
+        }
     }
 }
