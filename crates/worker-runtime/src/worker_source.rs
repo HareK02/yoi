@@ -620,8 +620,12 @@ fn observation_authorization_response(
         }),
         Err(ClientError::Failure(failure)) => {
             let (classification, reason) = match failure {
-                ClientFailure::Timeout => (C::OutcomeUnknown, R::OutcomeUnknown),
-                ClientFailure::Connect | ClientFailure::Transport => (C::Transport, R::Transport),
+                ClientFailure::Timeout | ClientFailure::BodyTimeout { .. } => {
+                    (C::OutcomeUnknown, R::OutcomeUnknown)
+                }
+                ClientFailure::Connect
+                | ClientFailure::Transport
+                | ClientFailure::BodyTransport { .. } => (C::Transport, R::Transport),
                 ClientFailure::Authorization => (C::Unavailable, R::HostUnavailable),
                 ClientFailure::RequestEncoding => (C::RequestFailed, R::RequestFailed),
                 _ => (C::InvalidResponse, R::ResponseInvalid),
@@ -2272,7 +2276,15 @@ mod authorization_transport_tests {
                 ClientFailure::ErrorResponseDecode { status: 403 },
                 C::InvalidResponse,
             ),
-            (ClientFailure::UnexpectedBody, C::InvalidResponse),
+            (
+                ClientFailure::UnexpectedBody { status: 204 },
+                C::InvalidResponse,
+            ),
+            (
+                ClientFailure::BodyTimeout { status: 403 },
+                C::OutcomeUnknown,
+            ),
+            (ClientFailure::BodyTransport { status: 403 }, C::Transport),
         ] {
             let result = observation_authorization_response(Err(failure.into()));
             assert!(
