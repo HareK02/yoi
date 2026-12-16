@@ -34,6 +34,7 @@ pub(super) enum Reason {
     InvalidMetadata,
     BackendRejected,
     AccessCeiling,
+    AuthorizationFailed,
     AttachConversion,
     BackendUnknown,
     UnrecognizedResponse,
@@ -77,6 +78,10 @@ impl Diagnostic {
             dispatch: tracing::dispatcher::get_default(Clone::clone),
             stage_override: None,
         }
+    }
+
+    pub(super) fn correlation(&self) -> &str {
+        &self.correlation
     }
 
     pub(super) fn at_stage(&self, stage: Stage) -> Self {

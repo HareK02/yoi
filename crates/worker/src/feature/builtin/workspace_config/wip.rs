@@ -20,10 +20,12 @@ use wip_protocol::{
 use super::{
     ATTACHMENT_ALIAS, CONTENT_ROOT, ConfigAttachError, WorkspaceConfigFeature, requested_access,
 };
+use crate::feature::builtin::backend_diagnostic::{Reason, Stage};
 use crate::feature::builtin::manage_workdir::wip::encode_identity;
 use crate::wip::{
     WipCallContext, WipMountError, WipMountRegistry, WipOperationError, WipOperationHandler,
-    WipOperationOutput, WipProjection, WipProjectionKind, json_to_wip,
+    WipOperationOutput, WipProjection, WipProjectionKind, WipPublication, WipSubtreeProvider,
+    contextual_reference, json_to_wip,
 };
 
 /// Mount the Feature's native attachment entrance and, for the production
@@ -32,37 +34,39 @@ pub fn mount_workspace_config_wip(
     registry: &mut WipMountRegistry,
     feature: &WorkspaceConfigFeature,
 ) -> Result<(), WipMountError> {
-    mount_workspace_config_attach_wip(registry, feature)?;
-    if feature.wip_mode
-        && feature
-            .client
-            .workspace_id()
-            .is_some_and(|id| !id.is_empty())
-        && let Some(backend) = &feature.content_backend
-    {
-        registry.mount_subtree(crate::wip::WipSubtreeMount {
-            root: CONTENT_ROOT.into(),
-            provider: Arc::new(super::content::ConfigProvider {
-                feature: feature.clone(),
-                backend: backend.clone(),
-                observation_nonce: uuid::Uuid::now_v7().to_string().into(),
-            }),
-        })?;
-    }
-    Ok(())
+    let provider: Arc<dyn WipSubtreeProvider> = match &feature.content_backend {
+        Some(backend) => Arc::new(super::content::ConfigProvider {
+            feature: feature.clone(),
+            backend: backend.clone(),
+            observation_nonce: uuid::Uuid::now_v7().to_string().into(),
+        }),
+        None => Arc::new(AttachHandler(feature.clone())),
+    };
+    mount(registry, feature, provider)
 }
 
-/// Shared root registration; no OS session or duplicate attachment inventory.
+/// Attach-only clients publish no content, even if already connected.
 pub fn mount_workspace_config_attach_wip(
     registry: &mut WipMountRegistry,
     feature: &WorkspaceConfigFeature,
+) -> Result<(), WipMountError> {
+    mount(registry, feature, Arc::new(AttachHandler(feature.clone())))
+}
+
+fn mount(
+    registry: &mut WipMountRegistry,
+    feature: &WorkspaceConfigFeature,
+    provider: Arc<dyn WipSubtreeProvider>,
 ) -> Result<(), WipMountError> {
     if !feature.wip_mode || feature.client.workspace_id().is_none_or(str::is_empty) {
         return Ok(());
     }
     registry.allocate_namespace("workspace-config", "workspace-config")?;
     registry.mount(attach_projection(feature))?;
-    Ok(())
+    registry.mount_subtree(crate::wip::WipSubtreeMount {
+        root: CONTENT_ROOT.into(),
+        provider,
+    })
 }
 
 pub(super) fn attach_projection(feature: &WorkspaceConfigFeature) -> WipProjection {
@@ -118,18 +122,98 @@ pub(super) fn attach_projection(feature: &WorkspaceConfigFeature) -> WipProjecti
 
 struct AttachHandler(WorkspaceConfigFeature);
 
+#[derive(Clone, Copy)]
+pub(super) enum ProjectionStage {
+    Discovery,
+    BeforeCall,
+}
+
+impl ProjectionStage {
+    // A publication probe cannot grant disclosure of the target, resource or cause.
+    fn inconclusive(self, reference: &str) -> ProtocolError {
+        let stage = match self {
+            Self::Discovery => "discovery",
+            Self::BeforeCall => "pre-call projection; operation not dispatched",
+        };
+        ProtocolError {
+            code: ProtocolErrorCode::Internal,
+            message: format!("Cannot determine publication [{stage}; diagnostic={reference}]"),
+        }
+    }
+
+    pub(super) fn visible<T>(
+        self,
+        result: Result<T, super::failure::ConfigFailure>,
+    ) -> Result<Option<T>, ProtocolError> {
+        match result {
+            Ok(value) => Ok(Some(value)),
+            Err(error) if matches!(error.source_error(), WipOperationError::Protocol(e) if e.code == ProtocolErrorCode::PermissionDenied) => {
+                Ok(None)
+            }
+            Err(error) => Err(self.unavailable(error.correlation())),
+        }
+    }
+
+    fn unavailable(self, reference: Option<&str>) -> ProtocolError {
+        if let Some(reference) = reference {
+            return self.inconclusive(reference);
+        }
+        let diagnostic = super::backend::diagnostic("projection", false);
+        diagnostic.record(Stage::Request, Reason::TransportUnavailable, None);
+        self.inconclusive(diagnostic.correlation())
+    }
+}
+
+pub(super) fn entrance(feature: &WorkspaceConfigFeature) -> WipProjection {
+    let mut projection = attach_projection(feature);
+    projection.interface = contextual_reference(&projection.interface.name, CONTENT_ROOT);
+    projection.object.interfaces = vec![projection.interface.clone()];
+    projection
+}
+
+impl AttachHandler {
+    fn publish(
+        &self,
+        path: &str,
+        stage: ProjectionStage,
+    ) -> Result<Option<WipPublication>, ProtocolError> {
+        if path != CONTENT_ROOT {
+            return Ok(None);
+        }
+        match self.0.validate_access(None) {
+            Ok(()) => WipPublication::self_scoped(entrance(&self.0)).map(Some),
+            Err(ConfigAttachError::Denied) => Ok(None),
+            Err(ConfigAttachError::Backend(source)) => stage.visible(Err(*source)),
+            Err(_) => Err(stage.unavailable(None)),
+        }
+    }
+}
+
+#[async_trait]
+impl WipSubtreeProvider for AttachHandler {
+    fn live_root_visibility(&self) -> bool {
+        true
+    }
+    async fn publication(&self, path: &str) -> Result<Option<WipPublication>, ProtocolError> {
+        self.publish(path, ProjectionStage::Discovery)
+    }
+    async fn publication_for_call(
+        &self,
+        target: &wip_protocol::Target,
+    ) -> Result<Option<WipPublication>, ProtocolError> {
+        self.publish(&target.path, ProjectionStage::BeforeCall)
+    }
+    async fn children(&self, _: &str) -> Result<Vec<String>, ProtocolError> {
+        Ok(Vec::new())
+    }
+}
+
 #[async_trait]
 impl WipOperationHandler for AttachHandler {
+    // The registration reserves ownership only. Neither it nor a captured
+    // handler can publish an entrance independently of live authorization.
     fn is_visible(&self) -> bool {
-        self.0.is_available() && self.0.validate_access(None).is_ok()
-    }
-
-    fn operation_available(&self, operation: &str) -> bool {
-        operation == "attach" && self.0.validate_access(None).is_ok()
-    }
-
-    fn contextual_interface(&self) -> bool {
-        true
+        false
     }
 
     async fn call(
@@ -165,12 +249,7 @@ impl WipOperationHandler for AttachHandler {
             "content_path": CONTENT_ROOT,
             "already_attached": result.already_attached,
         })).map_err(|_| {
-            super::backend::diagnostic("attach_output", true).record(
-                crate::feature::builtin::backend_diagnostic::Stage::Attach,
-                crate::feature::builtin::backend_diagnostic::Reason::Decode,
-                None,
-            );
-            WipOperationError::OutcomeUnknown("Completed config attachment response unavailable".into())
+            unknown_attach(Reason::Decode)
         })?;
         Ok(WipOperationOutput::native(value))
     }
@@ -183,6 +262,15 @@ fn failure(code: ProtocolErrorCode, message: &str) -> WipOperationError {
     })
 }
 
+fn unknown_attach(reason: Reason) -> WipOperationError {
+    let diagnostic = super::backend::diagnostic("attach_output", true);
+    diagnostic.record(Stage::Attach, reason, None);
+    WipOperationError::OutcomeUnknown(format!(
+        "Attachment outcome unknown; inspect the same alias, do not resend automatically [attach; diagnostic={}]",
+        diagnostic.correlation()
+    ))
+}
+
 fn map_error(error: ConfigAttachError) -> WipOperationError {
     match error {
         ConfigAttachError::Backend(source) => source.into_attach_invocation_error(),
@@ -191,10 +279,17 @@ fn map_error(error: ConfigAttachError) -> WipOperationError {
         }
         ConfigAttachError::Denied => failure(ProtocolErrorCode::PermissionDenied, &error.message()),
         ConfigAttachError::Unavailable => {
-            failure(ProtocolErrorCode::ResourceLimitExceeded, &error.message())
+            let diagnostic = super::backend::diagnostic("attach_admission", false);
+            diagnostic.record(Stage::Request, Reason::TransportUnavailable, None);
+            failure(
+                ProtocolErrorCode::ResourceLimitExceeded,
+                &format!(
+                    "{} [validation; attach not dispatched; diagnostic={}]",
+                    error.message(),
+                    diagnostic.correlation()
+                ),
+            )
         }
-        ConfigAttachError::OutcomeUnknown => {
-            WipOperationError::OutcomeUnknown(error.message().into())
-        }
+        ConfigAttachError::OutcomeUnknown => unknown_attach(Reason::AttachConversion),
     }
 }

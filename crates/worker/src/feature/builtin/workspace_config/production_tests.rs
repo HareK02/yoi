@@ -47,7 +47,7 @@ struct State {
     malformed_observe_reply: Option<&'static str>,
     lose_postcommit_observe_reply: bool,
     fail_commit: bool,
-    fail_current: bool,
+    fail_current: Option<usize>,
     lose_commit_reply: bool,
     attach_fault: Option<AttachFault>,
     race_commit: bool,
@@ -90,7 +90,7 @@ impl Router {
                 malformed_observe_reply: None,
                 lose_postcommit_observe_reply: false,
                 fail_commit: false,
-                fail_current: false,
+                fail_current: None,
                 lose_commit_reply: false,
                 attach_fault: None,
                 race_commit: false,
@@ -234,7 +234,7 @@ impl WorkspaceClient for Router {
         let suffix = request.path.strip_prefix(prefix).unwrap();
         if suffix.is_empty() {
             if request.method == WorkspaceRequestMethod::Get {
-                if state.fail_current {
+                if state.fail_current == Some(state.requests.len()) {
                     return Ok(WorkspaceResponse {
                         content_type: None,
                         status: 503,
@@ -1001,7 +1001,7 @@ async fn workspace_config_production_cumulative_node_limit_and_edit_growth_are_b
 #[tokio::test]
 async fn workspace_config_production_backend_failure_is_not_hidden_as_unauthorized_absence() {
     let client = Router::new();
-    client.state.lock().unwrap().fail_current = true;
+    client.state.lock().unwrap().fail_current = Some(1);
     let (_, runtime) = runtime(client);
     let error = runtime
         .tree(CONTENT_ROOT.into(), 0, true)
@@ -1698,3 +1698,207 @@ async fn config_rename_checks_both_paths_before_commit() {
 
 #[path = "attach_failure_tests.rs"]
 mod attach_failure_tests;
+
+fn entrance(client: Arc<Router>, full: bool) -> WipRuntime {
+    let feature = WorkspaceConfigFeature::configured(client, true, true).unwrap();
+    let mut mounts = WipMountRegistry::new();
+    if full {
+        wip::mount_workspace_config_wip(&mut mounts, &feature).unwrap();
+    } else {
+        wip::mount_workspace_config_attach_wip(&mut mounts, &feature).unwrap();
+    }
+    WipRuntime::from_mounts(mounts, "worker-1@workspace-1".into()).unwrap()
+}
+
+#[tokio::test]
+async fn discovery_current_loss_is_not_an_empty_worldspace() {
+    for full in [true, false] {
+        for nth in 1..=2 {
+            let client = Router::new();
+            let runtime = entrance(client.clone(), full);
+            client.state.lock().unwrap().fail_current = Some(nth);
+            let capture = Capture::default();
+            let error = runtime
+                .tree("/".into(), 1, true)
+                .with_subscriber(capture.dispatch())
+                .await
+                .unwrap_err()
+                .to_string();
+            assert!(
+                error.contains("Internal") && error.contains("discovery"),
+                "{error}"
+            );
+            assert!(!error.contains("workspace-config"));
+            assert_diagnostic(&error, &capture, "UnrecognizedResponse");
+        }
+    }
+}
+
+fn assert_diagnostic(summary: &str, capture: &Capture, reason: &str) -> uuid::Uuid {
+    let reference = summary
+        .split_once("diagnostic=")
+        .unwrap()
+        .1
+        .split_once(']')
+        .unwrap()
+        .0;
+    let id = uuid::Uuid::parse_str(reference).unwrap();
+    let events = capture.text();
+    assert!(
+        events
+            .lines()
+            .any(|event| event.contains(&format!("correlation={id};"))
+                && event.contains(&format!("reason={reason};"))),
+        "{events}"
+    );
+    for secret in [
+        "model =",
+        "secret-token",
+        "/private/host",
+        "unsafe provider",
+        "workspace-1",
+    ] {
+        assert!(!events.contains(secret) && !summary.contains(secret));
+    }
+    id
+}
+
+async fn invoke_attach(
+    runtime: &WipRuntime,
+    attached: bool,
+) -> Result<agen::tool::ToolOutput, agen::tool::ToolError> {
+    runtime
+        .call(
+            CONTENT_ROOT.into(),
+            interface(CONTENT_ROOT, attached),
+            "attach".into(),
+            json!({}),
+            ToolExecutionContext::direct(),
+        )
+        .await
+}
+
+#[tokio::test]
+async fn current_loss_at_projection_or_either_validation_rejects_before_attach_with_distinct_references()
+ {
+    let mut references = BTreeSet::new();
+    for full in [true, false] {
+        for nth in 1..=3 {
+            let client = Router::new();
+            let runtime = entrance(client.clone(), full);
+            observe_interface(&runtime, CONTENT_ROOT, false).await;
+            {
+                let mut state = client.state.lock().unwrap();
+                state.requests.clear();
+                state.fail_current = Some(nth);
+            }
+            let capture = Capture::default();
+            let error = invoke_attach(&runtime, false)
+                .with_subscriber(capture.dispatch())
+                .await
+                .unwrap_err();
+            let public = error.to_string();
+            let history = crate::test_support::reopen_result(agen::tool::ToolResult::from_error(
+                "config-attach",
+                error,
+            ));
+            let agen::Item::ToolResult {
+                summary,
+                content,
+                is_error: true,
+                ..
+            } = history
+            else {
+                panic!("missing call failure")
+            };
+            assert_eq!(summary, public);
+            let id = assert_diagnostic(&summary, &capture, "UnrecognizedResponse");
+            assert!(references.insert(id));
+            if nth == 1 {
+                assert!(
+                    summary.contains("Internal") && summary.contains("pre-call projection"),
+                    "{summary}"
+                );
+                assert!(content.is_none() && !summary.contains("workspace-config"));
+            } else {
+                assert!(
+                    summary.contains("validation; attach not dispatched"),
+                    "{summary}"
+                );
+                let report: Json = serde_json::from_str(&content.unwrap()).unwrap();
+                assert_eq!(report["result"]["kind"], "protocol_failure");
+            }
+            assert_eq!(
+                runtime.audit().last().unwrap().outcome,
+                crate::wip::WipAuditOutcome::Rejected
+            );
+            let state = client.state.lock().unwrap();
+            assert!(state.active.is_none());
+            assert_eq!(state.requests.len(), nth);
+            assert!(
+                state
+                    .requests
+                    .iter()
+                    .all(|r| r.method == WorkspaceRequestMethod::Get)
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn cached_entrance_hides_revocation_and_reports_authority_outage_without_provider_access() {
+    for full in [true, false] {
+        for status in [403, 503] {
+            let client = Router::new();
+            let runtime = entrance(client.clone(), full);
+            observe_interface(&runtime, CONTENT_ROOT, false).await;
+            {
+                let mut state = client.state.lock().unwrap();
+                state.requests.clear();
+                state.authorization_status = Some(status);
+            }
+            let capture = Capture::default();
+            let error = invoke_attach(&runtime, false)
+                .with_subscriber(capture.dispatch())
+                .await
+                .unwrap_err()
+                .to_string();
+            assert!(!error.contains("workspace-config"));
+            if status == 403 {
+                assert!(error.contains("NotFound") && !error.contains("diagnostic="));
+            } else {
+                assert!(error.contains("pre-call projection"));
+                assert_diagnostic(&error, &capture, "AuthorizationFailed");
+            }
+            assert!(client.state.lock().unwrap().requests.is_empty());
+        }
+    }
+}
+
+#[tokio::test]
+async fn stale_config_root_rejects_attach_before_another_post() {
+    let client = Router::new();
+    let runtime = entrance(client.clone(), true);
+    observe_interface(&runtime, CONTENT_ROOT, false).await;
+    let result = invoke_attach(&runtime, false).await.unwrap();
+    let value: Json = serde_json::from_str(&result.content.unwrap()).unwrap();
+    let current = backend::WorkspaceConfigBackend::new(client.clone())
+        .current_async()
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(value["connection_id"], current.connection_id);
+    assert_eq!(value["alias"], current.alias);
+    observe_interface(&runtime, CONTENT_ROOT, true).await;
+    client
+        .state
+        .lock()
+        .unwrap()
+        .entries
+        .get_mut("main.dcdl")
+        .unwrap()
+        .1 = "changed".into();
+    let error = invoke_attach(&runtime, true).await.unwrap_err().to_string();
+    assert!(error.contains("ValidatorMismatch"), "{error}");
+    assert_eq!(attach_failure_tests::attach_posts(&client), 1);
+}

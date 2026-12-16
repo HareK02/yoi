@@ -389,6 +389,13 @@ impl WipPublication {
 /// this resolves both files and directories and enumerates authorized children.
 #[async_trait]
 pub trait WipSubtreeProvider: Send + Sync {
+    /// Use live publication alone for root discovery when the static registration
+    /// cannot represent a fallible visibility check. The Host still requires a
+    /// current authorized publication before including the child.
+    fn live_root_visibility(&self) -> bool {
+        false
+    }
+
     /// Provider-specific observation bounds, capped by the Host global bounds.
     fn max_depth(&self) -> u32 {
         32
@@ -1927,7 +1934,11 @@ impl WipHost {
             } else {
                 format!("{path}/{segment}")
             };
-            if self.object_at(&child).is_some() {
+            if self
+                .subtree(&child)
+                .is_some_and(|mount| mount.provider.live_root_visibility())
+                || self.object_at(&child).is_some()
+            {
                 children.insert(child);
             }
         }

@@ -12,6 +12,7 @@ use error_contract::{
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
+use crate::feature::builtin::backend_diagnostic::Diagnostic;
 use crate::wip::WipOperationError;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
@@ -146,6 +147,8 @@ impl WireDetails for ConfigFailureDetails {
 pub struct ConfigFailure {
     details: ConfigFailureDetails,
     source: WipOperationError,
+    // Not part of the shared cause schema. Only the current WIP result receives it.
+    correlation: Option<String>,
 }
 impl ConfigFailure {
     pub(super) fn new(
@@ -161,7 +164,19 @@ impl ConfigFailure {
                 reason,
             },
             source,
+            correlation: None,
         }
+    }
+    pub(super) fn diagnosed(mut self, diagnostic: &Diagnostic) -> Self {
+        if self.details.reason == ConfigFailureReason::AuthorizationFailed {
+            use crate::feature::builtin::backend_diagnostic::{Reason, Stage};
+            diagnostic.record(Stage::Request, Reason::AuthorizationFailed, None);
+        }
+        self.correlation = Some(diagnostic.correlation().to_owned());
+        self
+    }
+    pub(super) fn correlation(&self) -> Option<&str> {
+        self.correlation.as_deref()
     }
     pub fn details(&self) -> &ConfigFailureDetails {
         &self.details
@@ -188,6 +203,15 @@ impl ConfigFailure {
     }
 
     pub(super) fn into_attach_invocation_error(mut self) -> WipOperationError {
+        // Even an unknown Backend lookup result precedes the attach POST.
+        if self.details.operation == ConfigFailureOperation::Current
+            && matches!(self.source, WipOperationError::OutcomeUnknown(_))
+        {
+            self.source = super::backend::failure(
+                wip_protocol::ProtocolErrorCode::Internal,
+                "Access check inconclusive before attach",
+            );
+        }
         // Preserve the attach entrance existing protocol classes. The Backend
         // source remains typed until this final native result projection.
         if let WipOperationError::Protocol(error) = &mut self.source {
@@ -252,6 +276,16 @@ impl ConfigFailure {
             &outcome,
             error_contract::MAX_FAILURE_BYTES,
         );
+        if let Some(reference) = self.correlation() {
+            let stage = if self.details.operation == ConfigFailureOperation::Current {
+                "validation; attach not dispatched"
+            } else {
+                "attach"
+            };
+            output
+                .summary
+                .push_str(&format!(" [{stage}; diagnostic={reference}]"));
+        }
         match self.source {
             WipOperationError::Protocol(error) => {
                 WipOperationError::protocol_with_failure(error, output)
