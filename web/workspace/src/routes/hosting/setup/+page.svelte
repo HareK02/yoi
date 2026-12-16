@@ -3,13 +3,14 @@
   import { browserSession, observeBrowserSession, sessionMutation } from "#lib/workspace/auth/session-state.ts";
   import { loginWithPasskey, loadWhoami } from '#lib/workspace/auth/api.ts';
   import { observeAuthOperation } from '#lib/workspace/auth/operation.ts';
-  import { enrollHostingPasskey } from '#lib/workspace/auth/hosting-enrollment.ts';
+  import { enrollHostingPasskey, HostingEnrollmentError } from '#lib/workspace/auth/hosting-enrollment.ts';
   import { loadHostingAccess, notifySessionChanged } from '#lib/workspace/auth/hosting.ts';
   import type { AuthUser } from '#lib/workspace/auth/model.ts';
 
   let token = $state('');
   let user = $state<AuthUser | null>(null);
   let busy = $state(false);
+  let sessionUnconfirmed = $state(false);
   let verifiedLogin = $state(false);
   let error = $state('');
   const controller = new AbortController();
@@ -49,9 +50,16 @@
     try {
       const enrolled = await pending;
       if (!active) return;
-      user = enrolled;
-    } catch {
-      if (active) error = 'Passkey enrollment could not be confirmed. The token was cleared. If you completed the passkey prompt, try signing in from Account before enrolling again. Otherwise check the token and its expiry with the host operator.';
+      user = enrolled.user;
+      sessionUnconfirmed = enrolled.sessionUnconfirmed;
+    } catch (failure) {
+      if (!active) return;
+      const outcome = failure instanceof HostingEnrollmentError ? failure.outcome : 'unknown';
+      error = outcome === 'rejected'
+        ? 'The server rejected the setup request. The token was cleared. Check with the host operator.'
+        : outcome === 'not-sent'
+        ? 'Enrollment completion was not sent. The token was cleared. Check the setup token and passkey prompt.'
+        : 'The enrollment result is unknown. The token was cleared. Do not enroll again; try signing in from Account with this key and check Registered keys.';
     } finally {
       token = '';
       if (active) busy = false;
@@ -147,7 +155,11 @@
     </form>
     <a href="/account">Already have a passkey? Open Account</a>
   {:else if !verifiedLogin}
-    <p role="status">Passkey added for {user.handle}. Enrollment is not a passkey login.</p>
+    {#if sessionUnconfirmed}
+      <p role="status">Passkey saved. Your browser session was not confirmed. The token was cleared. Sign in below instead of enrolling again, then check Registered keys in Account.</p>
+    {:else}
+      <p role="status">Passkey added for {user.handle}. Enrollment is not a passkey login.</p>
+    {/if}
     <p>Choose the new passkey for {user.handle} and verify with your device. No account ID is needed; only this administrator account will pass the access check.</p>
     <button class="primary" type="button" disabled={busy} onclick={login}>{busy ? 'Signing in…' : 'Sign in with new passkey'}</button>
   {:else}

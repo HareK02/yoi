@@ -615,3 +615,62 @@ for (
     });
   }
 }
+
+for (const mode of ["saved", "unknown", "rejected", "oversized"] as const) {
+  test(`setup completion ${mode} never substitutes for login or administrator access`, async () => {
+    const { fetcher, get } = boundary({ admin: false });
+    const original = fetcher.getMockImplementation()!;
+    fetcher.mockImplementation(async (input, init) => {
+      if (String(input) !== "/api/auth/passkeys/addition/complete") {
+        return original(input, init);
+      }
+      return Response.json({
+        error: mode === "unknown"
+          ? "passkey_completion_unknown"
+          : "passkey_saved_session_unconfirmed",
+        message: "host-test-token",
+        diagnostics: [],
+      }, {
+        status: mode === "rejected" ? 400 : 500,
+        headers: mode === "oversized" ? { "content-length": "262145" } : {},
+      });
+    });
+    render(Setup);
+    await enroll();
+    const result = await screen.findByRole(
+      mode === "saved" ? "status" : "alert",
+    );
+    expect(result.textContent).toContain(
+      mode === "saved"
+        ? "Passkey saved"
+        : mode === "rejected"
+        ? "server rejected"
+        : "result is unknown",
+    );
+    expect(document.body.textContent).not.toContain("host-test-token");
+    expect(fetcher).toHaveBeenCalledTimes(3);
+    expect(fetcher.mock.calls.every(([, init]) => init?.credentials === "omit"))
+      .toBe(true);
+    expect(get).not.toHaveBeenCalled();
+    expect(screen.queryByText("Open hosting settings")).toBeNull();
+    if (mode === "saved") {
+      expect(screen.queryByLabelText("Host setup token")).toBeNull();
+      await fireEvent.click(
+        screen.getByRole("button", { name: "Sign in with new passkey" }),
+      );
+      await screen.findByRole("alert");
+      expect(get).toHaveBeenCalledOnce();
+      expect(screen.queryByText("Open hosting settings")).toBeNull();
+    } else {
+      expect(
+        (screen.getByLabelText("Host setup token") as HTMLInputElement).value,
+      ).toBe("");
+      expect(screen.queryByText("Sign in with new passkey")).toBeNull();
+    }
+    expect(
+      fetcher.mock.calls.filter(([path]) =>
+        String(path).endsWith("addition/complete")
+      ),
+    ).toHaveLength(1);
+  });
+}

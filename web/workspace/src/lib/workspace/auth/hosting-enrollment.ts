@@ -2,7 +2,7 @@ import type {
   PasskeyAdditionOptionsRequest,
   PasskeyRegistrationCompleteRequest,
 } from "#lib/generated/auth-api.ts";
-import { readBoundedAuthResponseJson } from "./api.ts";
+import { passkeySaved, readBoundedAuthResponseJson } from "./api.ts";
 import {
   type AuthUser,
   parseAuthUserResponse,
@@ -11,12 +11,20 @@ import {
   registrationCredentialToJson,
 } from "./model.ts";
 
+export class HostingEnrollmentError extends Error {
+  constructor(readonly outcome: "rejected" | "unknown" | "not-sent") {
+    super("Passkey enrollment could not be confirmed.");
+  }
+}
+
 // Host発行secretはこの操作のmemoryだけに置く。汎用API clientや永続sessionへ渡さない。
 // Cookieが既にあっても、本人の選択はServerがBearerから導出する。
 export async function enrollHostingPasskey(
   token: string,
   signal: AbortSignal,
-): Promise<AuthUser> {
+): Promise<{ user: AuthUser; sessionUnconfirmed: boolean }> {
+  let outcome: HostingEnrollmentError["outcome"] = "not-sent";
+  const saved = Symbol();
   try {
     // WebAuthnが使えない非secure contextへsecretを送る前に拒否する。
     if (window.isSecureContext !== true) {
@@ -33,6 +41,8 @@ export async function enrollHostingPasskey(
       body?: PasskeyAdditionOptionsRequest | PasskeyRegistrationCompleteRequest,
     ): Promise<unknown> => {
       signal.throwIfAborted();
+      const completing = path === "/api/auth/passkeys/addition/complete";
+      if (completing) outcome = "unknown";
       const response = await fetch(path, {
         method: path === "/api/auth/whoami" ? "GET" : "POST",
         // Bearerの失効を既存cookieで補わない。設定用tokenだけで本人を決め、
@@ -50,13 +60,22 @@ export async function enrollHostingPasskey(
         body: JSON.stringify(body),
       });
       if (!response.ok) {
-        await response.body?.cancel();
+        if (response.status >= 400 && response.status < 500) {
+          outcome = "rejected";
+        }
+        if (completing && response.status === 500) {
+          const body = await readBoundedAuthResponseJson(response);
+          if (passkeySaved(response.status, body)) return saved;
+        } else await response.body?.cancel();
         throw new Error("Setup request rejected");
       }
       return await readBoundedAuthResponseJson(response);
     };
     const identity = parseWhoamiResponse(await request("/api/auth/whoami"));
-    if (!identity.actor || !identity.authentication_reference || identity.actor.auth_method !== "api_token") throw new Error("Setup identity unconfirmed");
+    if (
+      !identity.actor || !identity.authentication_reference ||
+      identity.actor.auth_method !== "api_token"
+    ) throw new Error("Setup identity unconfirmed");
     const options = await request("/api/auth/passkeys/addition/options", {
       expected_user_id: identity.actor.user_id,
       expected_account_id: identity.actor.account_id,
@@ -77,10 +96,22 @@ export async function enrollHostingPasskey(
       challenge_id: challengeId,
       credential: registrationCredentialToJson(credential),
     });
-    return parseAuthUserResponse(result).user;
+    if (result === saved) {
+      // Cookieを受け取らないsetupでは保存を確認できれば明示loginへ進める。
+      // エラー本文から本人や権限を取得せず、Bearerで確認済みの対象とloginを照合する。
+      const { user_id, account_id, handle, display_name } = identity.actor;
+      return {
+        user: { user_id, account_id, handle, display_name },
+        sessionUnconfirmed: true,
+      };
+    }
+    return {
+      user: parseAuthUserResponse(result).user,
+      sessionUnconfirmed: false,
+    };
   } catch {
     // fetch/WebAuthn/responseの例外にはsecretを含む可能性があるため転載しない。
-    throw new Error("Passkey enrollment could not be confirmed.");
+    throw new HostingEnrollmentError(outcome);
   } finally {
     token = "";
   }
