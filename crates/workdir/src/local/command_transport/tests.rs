@@ -300,6 +300,13 @@ async fn byte_budget_zero_exact_partial_and_shared_keep_seen_and_delivered_disti
         ("printf abcdefg", 3, 7, 0, 0),
         ("printf abcdefg; exit 7", 3, 7, 0, 7),
         (
+            "head -c 1048576 /dev/zero; printf error >&2",
+            (QUEUE_CHUNKS * COMMAND_EVENT_CHUNK_BYTES) as u64,
+            1048576,
+            5,
+            0,
+        ),
+        (
             "head -c 32768 /dev/zero; head -c 32768 /dev/zero >&2",
             12345,
             32768,
@@ -341,22 +348,49 @@ async fn byte_budget_zero_exact_partial_and_shared_keep_seen_and_delivered_disti
 #[tokio::test]
 async fn exhausted_budget_finishes_without_receiver_and_keeps_timeout_cancel_distinct() {
     let harness = Harness::new();
-    for budget in [0, 1, (QUEUE_CHUNKS * COMMAND_EVENT_CHUNK_BYTES) as u64] {
-        let handle = harness
-            .start_budget("head -c 1048576 /dev/zero; printf error >&2", 5, budget)
-            .await;
-        let mut status = harness.session.inner.commands.lock().await[&handle.0]
-            .status
-            .clone();
-        let terminal = tokio::time::timeout(
-            Duration::from_secs(5),
-            status.wait_for(|value| value.is_some()),
-        )
+    // Pipes may yield short reads. A full queue need not hold
+    // QUEUE_CHUNKS full buffers. Force one byte per slot by withholding the next
+    // write until the previous byte is queued, without reading or acknowledging.
+    // The slice-based pump test below covers full buffers at the same boundary.
+    let gated = format!(
+        "for ((i=1; i<={QUEUE_CHUNKS}; i++)); do printf x; \
+         while [[ ! -f release-$i ]]; do sleep 0.01; done; done; \
+         head -c {} /dev/zero; printf error >&2",
+        1048576 - QUEUE_CHUNKS,
+    );
+    for budget in [0, 1, QUEUE_CHUNKS as u64] {
+        let command = if budget > 1 {
+            gated.as_str()
+        } else {
+            "head -c 1048576 /dev/zero; printf error >&2"
+        };
+        let handle = harness.start_budget(command, 5, budget).await;
+        let (mut status, transport) = {
+            let commands = harness.session.inner.commands.lock().await;
+            let command = &commands[&handle.0];
+            (command.status.clone(), command.transport.clone())
+        };
+        let terminal = tokio::time::timeout(Duration::from_secs(5), async {
+            if budget > 1 {
+                for i in 1..=QUEUE_CHUNKS {
+                    while transport.lock().await.receiver.len() < i {
+                        tokio::time::sleep(Duration::from_millis(1)).await;
+                    }
+                    std::fs::write(harness._root.path().join(format!("release-{i}")), []).unwrap();
+                }
+            }
+            status
+                .wait_for(|value| value.is_some())
+                .await
+                .unwrap()
+                .clone()
+                .unwrap()
+        })
         .await
-        .unwrap()
-        .unwrap()
-        .clone()
-        .unwrap();
+        .unwrap_or_else(|_| panic!("no terminal for budget {budget}"));
+        if budget > 1 {
+            assert_eq!(transport.lock().await.receiver.len(), QUEUE_CHUNKS);
+        }
         assert_eq!(terminal.status, CommandStatus::Completed);
         assert_eq!(terminal.stdout_bytes, 1048576);
         assert_eq!(terminal.stderr_bytes, 5);
