@@ -228,10 +228,24 @@ fn read_error(error: AttachmentReadError) -> ProtocolError {
             ProtocolErrorCode::Internal,
             "attachment original failed its integrity or UTF-8 check",
         ),
-        AttachmentReadError::NoReadableText => (
-            ProtocolErrorCode::InvalidArguments,
-            "PDF has no readable embedded text; scanned/image-only PDFs are not OCRed",
-        ),
+        AttachmentReadError::PdfSourceTooLarge | AttachmentReadError::PdfTextTooLarge => {
+            return ProtocolError {
+                code: ProtocolErrorCode::ResourceLimitExceeded,
+                message: error.to_string(),
+            };
+        }
+        AttachmentReadError::PdfExtraction(_) | AttachmentReadError::NoReadableText => {
+            return ProtocolError {
+                code: ProtocolErrorCode::InvalidArguments,
+                message: error.to_string(),
+            };
+        }
+        AttachmentReadError::ReadTaskFailed => {
+            return ProtocolError {
+                code: ProtocolErrorCode::Internal,
+                message: error.to_string(),
+            };
+        }
         AttachmentReadError::TooLarge => (
             ProtocolErrorCode::ResourceLimitExceeded,
             "attachment source or converted content exceeds its size limit",
@@ -398,6 +412,26 @@ mod tests {
                 .await
                 .is_err()
         );
+    }
+
+    #[test]
+    fn pdf_diagnostics_keep_the_stage_and_limit_in_the_protocol() {
+        use ProtocolErrorCode::{InvalidArguments, ResourceLimitExceeded};
+        use tools::attachment::{AttachmentReadError as E, PdfExtractionError};
+        for (error, code, detail) in [
+            (E::PdfSourceTooLarge, ResourceLimitExceeded, "2 MiB"),
+            (E::PdfTextTooLarge, ResourceLimitExceeded, "1 MiB"),
+            (E::NoReadableText, InvalidArguments, "not OCRed"),
+            (
+                E::PdfExtraction(PdfExtractionError::Load),
+                InvalidArguments,
+                "extraction failed",
+            ),
+        ] {
+            let result = read_error(error);
+            assert_eq!(result.code, code);
+            assert!(result.message.contains(detail));
+        }
     }
 
     #[tokio::test]

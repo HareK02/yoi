@@ -389,6 +389,19 @@ impl WipPublication {
 /// this resolves both files and directories and enumerates authorized children.
 #[async_trait]
 pub trait WipSubtreeProvider: Send + Sync {
+    /// Use live publication alone for root discovery when the static registration
+    /// cannot represent a fallible visibility check. The Host still requires a
+    /// current authorized publication before including the child.
+    fn live_root_visibility(&self) -> bool {
+        false
+    }
+
+    /// A live root can be an entrance only. Routing that root does not by itself
+    /// establish that an attachment can navigate to content.
+    fn provides_content(&self) -> bool {
+        true
+    }
+
     /// Provider-specific observation bounds, capped by the Host global bounds.
     fn max_depth(&self) -> u32 {
         32
@@ -1259,6 +1272,12 @@ impl WipMountRegistry {
         self.subtree_mounts.iter().any(|mount| mount.root == root)
     }
 
+    pub(crate) fn has_content_subtree(&self, root: &str) -> bool {
+        self.subtree_mounts
+            .iter()
+            .any(|mount| mount.root == root && mount.provider.provides_content())
+    }
+
     pub fn routes(&self) -> impl Iterator<Item = &str> {
         self.mounts.keys().map(String::as_str)
     }
@@ -1927,7 +1946,11 @@ impl WipHost {
             } else {
                 format!("{path}/{segment}")
             };
-            if self.object_at(&child).is_some() {
+            if self
+                .subtree(&child)
+                .is_some_and(|mount| mount.provider.live_root_visibility())
+                || self.object_at(&child).is_some()
+            {
                 children.insert(child);
             }
         }

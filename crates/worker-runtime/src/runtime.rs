@@ -12401,6 +12401,7 @@ mod tests {
                 binding_id: request.binding_id.clone(),
                 recording_scope: None,
                 state: match request.action {
+                    A::Observe => panic!("observation must not reach the Controller"),
                     A::Reserve => S::Reserved,
                     A::Cancel => S::Cancelled,
                     A::Disconnect => S::Disconnected,
@@ -20312,7 +20313,33 @@ mod tests {
                 )
                 .is_err()
         );
+        request.action = runtime_api::SubjectReleaseAction::Observe;
+        let observed = reopened
+            .subject_release_scoped(&scoped, request.clone())
+            .unwrap();
+        assert_eq!(observed.state, runtime_api::SubjectReleaseState::Reserved);
+        assert!(observed.recording_scope.is_none());
+        for foreign in [
+            runtime_api::SubjectReleaseRequest {
+                binding_id: "other".into(),
+                ..request.clone()
+            },
+            runtime_api::SubjectReleaseRequest {
+                operation_id: "other".into(),
+                ..request.clone()
+            },
+        ] {
+            assert!(reopened.subject_release_scoped(&scoped, foreign).is_err());
+        }
         request.action = runtime_api::SubjectReleaseAction::Cancel;
+        assert_eq!(
+            reopened
+                .subject_release_scoped(&scoped, request.clone())
+                .unwrap()
+                .state,
+            runtime_api::SubjectReleaseState::Cancelled
+        );
+        request.action = runtime_api::SubjectReleaseAction::Observe;
         assert_eq!(
             reopened
                 .subject_release_scoped(&scoped, request.clone())

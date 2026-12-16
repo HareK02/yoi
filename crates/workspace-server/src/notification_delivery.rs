@@ -96,6 +96,81 @@ pub(super) fn notification_failure(
     }
 }
 
+// Ticket delivery and Runtime submission use the same digest-based ID. Never
+// log request content, binding material, or a provider's error text. A warning
+// is a local observation, not evidence that the failure reached diagnostics.
+pub(super) fn record_ticket_failure(
+    api: &WorkspaceApi,
+    delivery_id: &str,
+    code: NotificationFailureCode,
+) {
+    let key = NotificationDeliveryKey::WorkerNotification {
+        delivery_id: delivery_id.into(),
+    };
+    if api
+        .store
+        .record_notification_delivery_failure(api.workspace_id(), &key, code)
+        .is_err()
+    {
+        tracing::warn!(
+            delivery_id,
+            ?code,
+            "ticket notification failure persistence unconfirmed"
+        );
+    }
+}
+
+pub(super) fn reauthorization_failure(error: ApiError) -> NotificationFailureCode {
+    match error.error {
+        Error::WorkspacePermissionDenied(_) => {
+            NotificationFailureCode::BeforeSendAuthorizationDenied
+        }
+        _ => NotificationFailureCode::BeforeSendAuthorizationCheckFailed,
+    }
+}
+
+pub(super) fn recheck_target(
+    api: &WorkspaceApi,
+    target: &TicketWorkerNotificationTarget,
+) -> std::result::Result<(), NotificationFailureCode> {
+    use NotificationFailureCode as F;
+    match fixed_worker_target(api, &target.worker) {
+        Ok(current) if current == *target => Ok(()),
+        Ok(_) => Err(F::BeforeSendTargetChanged),
+        Err(F::TargetStopped) => Err(F::BeforeSendTargetStopped),
+        Err(F::WorkspaceMismatch) => Err(F::BeforeSendWorkspaceMismatch),
+        Err(F::BindingRevoked) => Err(F::BeforeSendBindingRevoked),
+        Err(F::SourceLookupFailed) => Err(F::BeforeSendBindingCheckFailed),
+        Err(_) => Err(F::BeforeSendTargetUnavailable),
+    }
+}
+
+// A reply for another Worker or inconsistent state/disposition is not a
+// confirmed rejection or acceptance of this request.
+pub(super) fn ticket_send_failure(
+    target: &TicketWorkerNotificationTarget,
+    result: &std::result::Result<WorkerInputResult, RuntimeRegistryError>,
+) -> Option<NotificationFailureCode> {
+    use InternalWorkerOperationState as State;
+    use WorkerInputDisposition as Disposition;
+    // RuntimeRegistry::send_input returns Err only from validation and lookup.
+    // After dispatch the host reports even transport loss inside WorkerInputResult.
+    let Ok(reply) = result else {
+        return Some(NotificationFailureCode::BeforeSendRegistryCheckFailed);
+    };
+    if reply.worker != target.worker {
+        return Some(NotificationFailureCode::AcceptanceUnknown);
+    }
+    match (&reply.state, reply.disposition) {
+        (State::Accepted, Disposition::Accepted) => None,
+        (State::Rejected, Disposition::Rejected) => Some(NotificationFailureCode::RuntimeRejected),
+        (State::Unsupported, Disposition::Rejected) => {
+            Some(NotificationFailureCode::RuntimeUnsupported)
+        }
+        _ => Some(NotificationFailureCode::AcceptanceUnknown),
+    }
+}
+
 pub(super) fn record_notification_failure(
     api: &WorkspaceApi,
     key: &NotificationDeliveryKey,
@@ -192,22 +267,20 @@ pub(super) fn dispatch_ticket_worker_notifications(api: &WorkspaceApi) {
         if api.notification_delivery_lifecycle.stopped() {
             break;
         }
-        let key = NotificationDeliveryKey::WorkerNotification {
-            delivery_id: input.delivery_id.clone(),
-        };
+        let fail = |code| record_ticket_failure(api, &input.delivery_id, code);
         let Some(mr) = input.merge_request_id.as_deref() else {
-            record_notification_failure(api, &key, NotificationFailureCode::SourceLookupFailed);
+            fail(NotificationFailureCode::SourceLookupFailed);
             continue;
         };
         let target = match notification_target(api, &input) {
             Ok(target) => target,
             Err(code) => {
-                record_notification_failure(api, &key, code);
+                fail(code);
                 continue;
             }
         };
         if authorize_worker_attention(api, &input, mr).is_err() {
-            record_notification_failure(api, &key, NotificationFailureCode::PreparationFailed);
+            fail(NotificationFailureCode::PreparationFailed);
             continue;
         }
         let resource_key = match api.store.resource_key(
@@ -217,7 +290,7 @@ pub(super) fn dispatch_ticket_worker_notifications(api: &WorkspaceApi) {
         ) {
             Ok(Some(key)) if canonical_ticket_resource_key(&key).is_some() => key,
             _ => {
-                record_notification_failure(api, &key, NotificationFailureCode::SourceLookupFailed);
+                fail(NotificationFailureCode::SourceLookupFailed);
                 continue;
             }
         };
@@ -228,7 +301,7 @@ pub(super) fn dispatch_ticket_worker_notifications(api: &WorkspaceApi) {
             input.input_event_id,
         );
         if authorize_worker_attention(api, &input, mr).is_err() {
-            record_notification_failure(api, &key, NotificationFailureCode::PreparationFailed);
+            fail(NotificationFailureCode::PreparationFailed);
             continue;
         }
         match api.store.prepare_ticket_worker_notification_content(
@@ -243,7 +316,7 @@ pub(super) fn dispatch_ticket_worker_notifications(api: &WorkspaceApi) {
                     Error::RepositoryConflict(_) => NotificationFailureCode::AssignmentChanged,
                     _ => NotificationFailureCode::PreparationFailed,
                 };
-                record_notification_failure(api, &key, code);
+                fail(code);
                 continue;
             }
         };
@@ -254,13 +327,27 @@ pub(super) fn dispatch_ticket_worker_notifications(api: &WorkspaceApi) {
         ) {
             Ok(Some(content)) => content,
             Ok(None) => continue,
-            Err(_) => {
-                record_notification_failure(api, &key, NotificationFailureCode::PreparationFailed);
+            Err(error) => {
+                fail(match error {
+                    Error::RepositoryConflict(_) => {
+                        NotificationFailureCode::BeforeSendAdmissionConflict
+                    }
+                    Error::WorkspacePermissionDenied(_) => {
+                        NotificationFailureCode::BeforeSendAdmissionDenied
+                    }
+                    _ => NotificationFailureCode::BeforeSendAdmissionCheckFailed,
+                });
                 continue;
             }
         };
-        if authorize_worker_attention(api, &input, mr).is_err() {
-            record_notification_failure(api, &key, NotificationFailureCode::PreparationFailed);
+        if let Err(code) = recheck_target(api, &target).and_then(|()| {
+            authorize_worker_attention(api, &input, mr).map_err(reauthorization_failure)
+        }) {
+            fail(code);
+            continue;
+        }
+        if api.notification_delivery_lifecycle.stopped() {
+            fail(NotificationFailureCode::BeforeSendShutdown);
             continue;
         }
         let result = api.runtime.send_input(
@@ -273,14 +360,14 @@ pub(super) fn dispatch_ticket_worker_notifications(api: &WorkspaceApi) {
                 segments: None,
             },
         );
-        if let Some(failure) = notification_failure(&result) {
-            record_notification_failure(api, &key, failure);
+        if let Some(failure) = ticket_send_failure(&target, &result) {
+            fail(failure);
         } else if api
             .store
             .ack_ticket_worker_notification(&api.config.workspace_id, &input.delivery_id, &target)
             .is_err()
         {
-            record_notification_failure(api, &key, NotificationFailureCode::AcknowledgementFailed);
+            fail(NotificationFailureCode::AcknowledgementFailed);
         }
         // One recipient's failure never prevents the other recipients in this round.
     }

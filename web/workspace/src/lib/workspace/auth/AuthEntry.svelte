@@ -46,6 +46,7 @@
       registering ? 'New account registered.' : 'Logged in.',
       (signal) => registering ? registerPasskey(id, name, signal)
         : loginWithPasskey(signal),
+      registering ? 'registration' : 'authentication',
     );
     if (confirmed && auth.actor) {
       await goto(destination, { replaceState: true });

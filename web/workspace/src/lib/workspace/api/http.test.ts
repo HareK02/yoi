@@ -164,3 +164,34 @@ Deno.test("Skill loaders stop reading success responses above the wire byte limi
     "Skill API diagnostic must not expose oversized response content",
   );
 });
+
+Deno.test("Skill loaders retain only matched codes and the observed tree", async () => {
+  const treeDigest = `sha256:${"c".repeat(64)}`;
+  for (
+    const [status, code, digest, known] of [
+      [502, "skill_evaluation_failed", treeDigest, true],
+      [502, "skill_projection_missing", treeDigest, true],
+      [502, "skill_projection_invalid", treeDigest, true],
+      [404, "skill_not_found", treeDigest, true],
+      [403, "skill_projection_invalid", treeDigest, false],
+      [502, "private", treeDigest, false],
+      [502, "skill_projection_invalid", "sha256:private", false],
+    ] as const
+  ) {
+    const result = await loadWorkspaceSkillDetail(
+      () =>
+        Promise.resolve(Response.json({
+          error: "private",
+          message: "private",
+          diagnostics: [
+            { code, severity: "error", message: "private" },
+            { code: "skill_tree_digest", severity: "info", message: digest },
+          ],
+        }, { status })),
+      "ws-1",
+      "triage-errors",
+    );
+    assertEquals(result.skillFailure, known ? { code, treeDigest } : undefined);
+    assert(!JSON.stringify(result).includes("private"), "raw HTTP failure");
+  }
+});

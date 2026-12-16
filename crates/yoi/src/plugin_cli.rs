@@ -12,6 +12,7 @@ use manifest::plugin::{
     read_plugin_directory, read_plugin_package_file, write_plugin_package_file,
 };
 use serde::Serialize;
+use sha2::{Digest, Sha256};
 
 type Result<T> = std::result::Result<T, Box<dyn Error>>;
 
@@ -63,6 +64,22 @@ pub(crate) enum PluginCatalogCommand {
         request: server_api::PluginUninstallRequest,
     },
     Operation(String),
+}
+
+impl PluginCatalogCommand {
+    // Correlate the diagnostic without echoing arbitrary arguments or keys.
+    fn name(&self) -> &'static str {
+        match self {
+            Self::Upload(_) => "upload",
+            Self::Install(_) => "install",
+            Self::List(_) => "list",
+            Self::Show(_) => "show",
+            Self::AddArtifact { .. } => "add-artifact",
+            Self::Revoke { .. } => "revoke",
+            Self::Uninstall { .. } => "uninstall",
+            Self::Operation(_) => "operation",
+        }
+    }
 }
 
 pub(crate) fn parse_catalog_args(
@@ -230,7 +247,20 @@ impl server_api::client_support::RequestAuthorizer for PluginAuthorizer {
 }
 
 #[derive(Debug, Serialize)]
+#[serde(rename_all = "snake_case")]
+enum CatalogStage {
+    Local,
+    BeforeHeaders,
+    BodyTimeout,
+    BodyTransport,
+    BodyLimit,
+    InvalidResponse,
+    PublicError,
+}
+
+#[derive(Debug, Serialize)]
 struct CatalogFailure {
+    stage: CatalogStage,
     status: Option<u16>,
     error: String,
     message: String,
@@ -240,6 +270,7 @@ struct CatalogFailure {
 impl CatalogFailure {
     fn local(error: impl std::fmt::Display) -> Self {
         Self {
+            stage: CatalogStage::Local,
             status: None,
             error: "plugin_cli".into(),
             message: error.to_string(),
@@ -256,12 +287,35 @@ impl From<server_api::client_support::ClientError<server_api::RepositoryApiError
     ) -> Self {
         match error {
             server_api::client_support::ClientError::Public { status, error } => Self {
+                stage: CatalogStage::PublicError,
                 status: Some(status.as_u16()),
                 error: error.error,
                 message: error.message,
                 diagnostics: error.diagnostics,
             },
-            server_api::client_support::ClientError::Failure(error) => Self::local(error),
+            server_api::client_support::ClientError::Failure(error) => {
+                use server_api::client_support::ClientFailure as F;
+                let stage = match error {
+                    F::Authorization | F::RequestEncoding => CatalogStage::Local,
+                    F::Connect | F::Transport | F::Timeout => CatalogStage::BeforeHeaders,
+                    F::BodyTimeout { .. } => CatalogStage::BodyTimeout,
+                    F::BodyTransport { .. } => CatalogStage::BodyTransport,
+                    F::ResponseTooLarge { .. } => CatalogStage::BodyLimit,
+                    F::UnexpectedStatus { .. }
+                    | F::ErrorResponseDecode { .. }
+                    | F::UnsupportedErrorResponse { .. }
+                    | F::Decode { .. }
+                    | F::MissingResponseHeader { .. }
+                    | F::DuplicateResponseHeader { .. }
+                    | F::InvalidResponseHeader { .. }
+                    | F::UnexpectedBody { .. } => CatalogStage::InvalidResponse,
+                };
+                Self {
+                    stage,
+                    status: error.received_status(),
+                    ..Self::local(error)
+                }
+            }
         }
     }
 }
@@ -276,6 +330,7 @@ pub(crate) async fn run_catalog(
     args: PluginCliArgs,
     target: client::ResolvedTarget,
 ) -> CatalogOutput {
+    let name = command.name();
     let result = async {
         let client::ResolvedTarget::Backend { base_url, workspace_id } = target else {
             return Err(CatalogFailure::local("Plugin catalog requires a Backend Workspace target; use --backend and --workspace-id"));
@@ -289,10 +344,11 @@ pub(crate) async fn run_catalog(
             .response_body_limit(16 * 1024 * 1024).build().map_err(CatalogFailure::local)?;
         execute_catalog(command, &api, workspace_id).await
     }.await;
-    catalog_output(result, args.json)
+    catalog_output(name, result, args.json)
 }
 
 fn catalog_output(
+    command: &str,
     result: std::result::Result<serde_json::Value, CatalogFailure>,
     json: bool,
 ) -> CatalogOutput {
@@ -301,8 +357,8 @@ fn catalog_output(
         Err(error) => (
             false,
             serde_json::json!({
-                "status": "failed", "diagnostic": error,
-                "reconciliation": "A failed response does not prove a mutation was not committed. Reconcile the saved operation; retry only with the same operation key and exact input. Do not refresh expected-last-operation-id for a replay."
+                "status": "failed", "command": command, "diagnostic": error,
+                "reconciliation": "A failed response does not establish the mutation outcome. Keep the same operation key and exact input, including the original expected-last-operation-id. Do not resend. In the original Workspace with current permissions, use plugin operation <operation-id> for the original operation ID (not the key). If unknown, inspect plugin list / plugin show <installation-id> for context; current state alone does not prove the outcome. If not verifiable, leave it unknown."
             }),
         ),
     };
@@ -409,7 +465,14 @@ pub(crate) fn run(command: PluginCliCommand) -> Result<()> {
             template,
             destination,
             args,
-        } => render_new(&template, &destination, &args)?,
+        } => {
+            let report = build_new_report(&template, &destination, write_resource)?;
+            print!("{}", render_new_report(&report, &args)?);
+            if report.failure.is_some() {
+                return Err("plugin new failed; see resource report above".into());
+            }
+            return Ok(());
+        }
         PluginCliCommand::Check { .. } => unreachable!("handled above"),
         PluginCliCommand::Pack {
             input,
@@ -424,34 +487,77 @@ pub(crate) fn run(command: PluginCliCommand) -> Result<()> {
     Ok(())
 }
 
-fn render_new(template: &str, destination: &Path, args: &PluginCliArgs) -> Result<String> {
+fn build_new_report(
+    template: &str,
+    destination: &Path,
+    write: impl FnMut(&Path, &[u8]) -> io::Result<()>,
+) -> Result<NewReport> {
     let (template_name, resources) = embedded_template_resources(template)?;
-    materialize_template(destination, resources)?;
+    // Pin the comparison to this invocation's embedded bytes. Do not reopen
+    // arbitrary destination entries (including links) to diagnose a write.
+    let mut plan = Vec::new();
+    for resource in resources {
+        let path = resource.path;
+        if path.split('/').any(|part| {
+            part.is_empty()
+                || matches!(part, "." | "..")
+                || !part
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b"-_.".contains(&b))
+        }) {
+            return Err("unsafe embedded plugin template path".into());
+        }
+        plan.push(ResourceReport {
+            path,
+            contents: resource.contents,
+            expected_bytes: resource.contents.len(),
+            expected_sha256: Sha256::digest(resource.contents)
+                .iter()
+                .map(|b| format!("{b:02x}"))
+                .collect(),
+            status: WriteStatus::NotStarted,
+        });
+    }
+    let failure = materialize_template(destination, &mut plan, write).err();
+    let files = plan
+        .iter()
+        .filter(|entry| entry.status == WriteStatus::Created)
+        .map(|entry| entry.path)
+        .collect();
+    Ok(NewReport {
+        command: "new",
+        template: template_name,
+        files,
+        resources: plan,
+        safety: AuthoringSafetyReport::default(),
+        reconciliation: "At the original destination, compare each listed regular file read-only by byte length and SHA-256, only within current permissions. Do not follow links, regenerate, overwrite or delete. Leave inaccessible or unsafe entries unknown. Current matches do not prove who wrote them; write_unknown may include partial writes.",
+        next_steps: if failure.is_none() {
+            new_next_steps(template_name)
+        } else {
+            Vec::new()
+        },
+        failure,
+    })
+}
+
+fn new_next_steps(template_name: &str) -> Vec<String> {
     let core_name = match template_name {
         "rust-component-https-tool" => "yoi_rust_component_https_template",
         _ => "yoi_rust_component_tool_template",
     };
-    let next_steps = vec![
+    vec![
         "Review plugin.toml and generated Rust source. In Cargo.toml, replace the repository-relative yoi-plugin-pdk dependency path with an absolute local crates/plugin-pdk path or a pinned Yoi Git commit.".to_string(),
         "In the generated directory, install the wasm32-unknown-unknown Rust target and wasm-tools, then run `cargo build --release --target wasm32-unknown-unknown --target-dir ../guest-target`. Keep build output outside the package input directory so check/pack do not include build files.".to_string(),
         format!("Run `wasm-tools component new ../guest-target/wasm32-unknown-unknown/release/{core_name}.wasm -o plugin.component.wasm` to create the actual Component; cargo check alone does not build it."),
         "Run `yoi plugin check <path>` and then `yoi plugin pack <path>`; static validation does not establish Host implementation or execution support.".to_string(),
-    ];
-    let report = NewReport {
-        command: "new",
-        template: template_name,
-        destination: destination.display().to_string(),
-        files: resources
-            .iter()
-            .map(|resource| resource.path.to_string())
-            .collect(),
-        safety: AuthoringSafetyReport::default(),
-        next_steps,
-    };
+    ]
+}
+
+fn render_new_report(report: &NewReport, args: &PluginCliArgs) -> Result<String> {
     if args.json {
-        return Ok(format!("{}\n", serde_json::to_string_pretty(&report)?));
+        return Ok(format!("{}\n", serde_json::to_string_pretty(report)?));
     }
-    render_new_human(&report)
+    render_new_human(report)
 }
 
 fn embedded_template_resources(
@@ -463,68 +569,74 @@ fn embedded_template_resources(
             "rust-component-https-tool",
             RUST_COMPONENT_HTTPS_TOOL_TEMPLATE,
         )),
-        _ => Err(format!(
-            "unsupported plugin template `{template}` (supported: rust-component-tool, rust-component-https-tool); Service and other surfaces are not supported"
-        )
-        .into()),
+        _ => Err(
+            "unsupported plugin template (supported: rust-component-tool, rust-component-https-tool); Service and other surfaces are not supported".into()),
     }
 }
 
-fn materialize_template(
-    destination: &Path,
-    resources: &'static [PluginTemplateResource],
-) -> Result<()> {
-    match fs::symlink_metadata(destination) {
-        Ok(metadata) => {
-            if metadata.file_type().is_symlink() {
-                return Err(format!(
-                    "plugin template destination `{}` is a symlink; refusing to follow it",
-                    destination.display()
-                )
-                .into());
-            }
-            if !metadata.is_dir() {
-                return Err(format!(
-                    "plugin template destination `{}` already exists and is not a directory",
-                    destination.display()
-                )
-                .into());
-            }
-            if fs::read_dir(destination)?.next().is_some() {
-                return Err(format!(
-                    "plugin template destination `{}` is not empty",
-                    destination.display()
-                )
-                .into());
-            }
-        }
-        Err(error) if error.kind() == io::ErrorKind::NotFound => {
-            fs::create_dir_all(destination)?;
-        }
-        Err(error) => return Err(error.into()),
+fn prepare_destination(destination: &Path) -> std::result::Result<(), NewFailure> {
+    let reject = |reason| NewFailure {
+        stage: "destination_check",
+        path: None,
+        reason,
+    };
+    let check_error = |error: io::Error| reject(error.kind().to_string());
+    if destination.as_os_str().is_empty() {
+        return Err(reject("empty destination".into()));
     }
-
-    for resource in resources {
-        let relative = safe_template_relative_path(resource.path)?;
-        let path = destination.join(relative);
-        if let Some(parent) = path.parent() {
-            fs::create_dir_all(parent)?;
+    let metadata = match fs::symlink_metadata(destination) {
+        Ok(metadata) => metadata,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {
+            fs::create_dir_all(destination).map_err(|error| NewFailure {
+                stage: "create_destination",
+                path: None,
+                reason: error.kind().to_string(),
+            })?;
+            // Successful creation can resolve to an existing directory (e.g. missing/..).
+            fs::symlink_metadata(destination).map_err(check_error)?
         }
-        fs::write(path, resource.contents)?;
+        Err(error) => return Err(check_error(error)),
+    };
+    if metadata.is_symlink() {
+        return Err(reject("destination is a symlink".into()));
+    }
+    if !metadata.is_dir() {
+        return Err(reject("destination is not a directory".into()));
+    }
+    let mut entries = fs::read_dir(destination).map_err(check_error)?;
+    if entries.next().transpose().map_err(check_error)?.is_some() {
+        return Err(reject("destination is not empty".into()));
     }
     Ok(())
 }
 
-fn safe_template_relative_path(path: &str) -> Result<&Path> {
-    let relative = Path::new(path);
-    if relative.is_absolute()
-        || relative
-            .components()
-            .any(|component| !matches!(component, std::path::Component::Normal(_)))
-    {
-        return Err(format!("embedded plugin template path `{path}` is unsafe").into());
+fn write_resource(path: &Path, contents: &[u8]) -> io::Result<()> {
+    use std::io::Write;
+    fs::File::create_new(path)?.write_all(contents)
+}
+
+fn materialize_template(
+    destination: &Path,
+    plan: &mut [ResourceReport],
+    mut write: impl FnMut(&Path, &[u8]) -> io::Result<()>,
+) -> std::result::Result<(), NewFailure> {
+    prepare_destination(destination)?;
+    for entry in plan {
+        let path = destination.join(entry.path);
+        let failure = |stage, error: io::Error| NewFailure {
+            stage,
+            path: Some(entry.path),
+            reason: error.kind().to_string(),
+        };
+        if let Some(parent) = path.parent() {
+            fs::create_dir_all(parent).map_err(|e| failure("create_parent", e))?;
+        }
+        // An I/O error after opening the file may leave any prefix behind.
+        entry.status = WriteStatus::WriteUnknown;
+        write(&path, entry.contents.as_bytes()).map_err(|e| failure("write", e))?;
+        entry.status = WriteStatus::Created;
     }
-    Ok(relative)
+    Ok(())
 }
 
 #[cfg(test)]
@@ -623,14 +735,31 @@ fn plugin_diagnostic_error(context: &str, diagnostic: PluginDiagnostic) -> Strin
 
 fn render_new_human(report: &NewReport) -> Result<String> {
     let mut out = String::new();
-    writeln!(
-        out,
-        "created plugin template `{}` at {}",
-        report.template, report.destination
-    )?;
-    writeln!(out, "files:")?;
-    for file in &report.files {
-        writeln!(out, "  - {file}")?;
+    if let Some(failure) = &report.failure {
+        writeln!(
+            out,
+            "plugin template {} failed at {} {}: {}",
+            report.template,
+            failure.stage,
+            failure.path.unwrap_or("(destination)"),
+            failure.reason
+        )?;
+    } else {
+        writeln!(out, "created plugin template {}", report.template)?;
+    }
+    for entry in &report.resources {
+        writeln!(
+            out,
+            "  - {} {} expected_bytes={} expected_sha256={}",
+            entry.path,
+            <&str>::from(entry.status),
+            entry.expected_bytes,
+            entry.expected_sha256
+        )?;
+    }
+    writeln!(out, "{}", report.reconciliation)?;
+    if report.failure.is_some() {
+        return Ok(out);
     }
     writeln!(
         out,
@@ -757,10 +886,47 @@ impl Default for AuthoringSafetyReport {
 struct NewReport {
     command: &'static str,
     template: &'static str,
-    destination: String,
-    files: Vec<String>,
+    files: Vec<&'static str>,
+    resources: Vec<ResourceReport>,
+    failure: Option<NewFailure>,
+    reconciliation: &'static str,
     safety: AuthoringSafetyReport,
     next_steps: Vec<String>,
+}
+
+#[derive(Serialize)]
+struct NewFailure {
+    stage: &'static str,
+    path: Option<&'static str>,
+    reason: String,
+}
+
+#[derive(Serialize)]
+struct ResourceReport {
+    #[serde(skip)]
+    contents: &'static str,
+    path: &'static str,
+    expected_bytes: usize,
+    expected_sha256: String,
+    status: WriteStatus,
+}
+
+#[derive(Clone, Copy, PartialEq, Serialize)]
+#[serde(into = "&'static str")]
+enum WriteStatus {
+    NotStarted,
+    WriteUnknown,
+    Created,
+}
+
+impl From<WriteStatus> for &'static str {
+    fn from(status: WriteStatus) -> Self {
+        match status {
+            WriteStatus::NotStarted => "not_started",
+            WriteStatus::WriteUnknown => "write_unknown",
+            WriteStatus::Created => "created",
+        }
+    }
 }
 
 #[derive(Serialize)]
@@ -1075,6 +1241,16 @@ mod tests {
             status: u16,
             response: serde_json::Value,
         ) -> (String, tokio::task::JoinHandle<(String, Vec<u8>)>) {
+            let body = serde_json::to_vec(&response).unwrap();
+            raw_server(Some(status), body.len(), body, false).await
+        }
+
+        async fn raw_server(
+            status: Option<u16>,
+            length: usize,
+            body: Vec<u8>,
+            hold_open: bool,
+        ) -> (String, tokio::task::JoinHandle<(String, Vec<u8>)>) {
             let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
             let origin = format!("http://{}", listener.local_addr().unwrap());
             let task = tokio::spawn(async move {
@@ -1101,9 +1277,15 @@ mod tests {
                         assert_ne!(len, 0, "request ended before body");
                         request.extend_from_slice(&buf[..len]);
                     }
-                    let body = serde_json::to_vec(&response).unwrap();
-                    stream.write_all(format!("HTTP/1.1 {status} Response\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", body.len()).as_bytes()).await.unwrap();
-                    stream.write_all(&body).await.unwrap();
+                    if let Some(status) = status {
+                        stream.write_all(format!("HTTP/1.1 {status} Response\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", length).as_bytes()).await.unwrap();
+                        stream.write_all(&body).await.unwrap();
+                        if hold_open {
+                            // Do not finish the declared body. The client must stop
+                            // reading on its own timeout or byte limit.
+                            assert_eq!(stream.read(&mut [0]).await.unwrap(), 0);
+                        }
+                    }
                     (headers, request[body_start..].to_vec())
                 }).await.expect("bounded mock Server request")
             });
@@ -1238,7 +1420,7 @@ mod tests {
                     result, response,
                     "{subcommand} output must retain authoritative metadata"
                 );
-                let output = catalog_output(Ok(result), true);
+                let output = catalog_output(subcommand, Ok(result), true);
                 assert!(output.success);
                 assert_eq!(
                     serde_json::from_str::<serde_json::Value>(&output.stdout).unwrap(),
@@ -1277,6 +1459,100 @@ mod tests {
         }
 
         #[tokio::test]
+        async fn incomplete_catalog_responses_preserve_observation_not_outcome() {
+            let prefix: &[u8] = br#"{"error":"forbidden","message":"body-secret"}"#;
+            let invalid_utf8: &[u8] =
+                b"{\"error\":\"forbidden\",\"message\":\"body-secret\",\"ignored\":\"\xff\"}";
+            let partial = prefix.len() + 1;
+            let small = prefix.len() - 1;
+            for (status, length, bytes, limit, hold_open, stage) in [
+                (Some(409), partial, prefix, 128, false, "body_transport"),
+                (Some(409), partial, prefix, small, true, "body_limit"),
+                (Some(409), partial, prefix, 128, true, "body_timeout"),
+                (
+                    Some(409),
+                    invalid_utf8.len(),
+                    invalid_utf8,
+                    128,
+                    false,
+                    "invalid_response",
+                ),
+                (Some(409), 3, b"403", 128, false, "invalid_response"),
+                (Some(200), partial, prefix, 128, false, "body_transport"),
+                (Some(200), prefix.len(), prefix, small, false, "body_limit"),
+                (
+                    Some(200),
+                    prefix.len(),
+                    prefix,
+                    128,
+                    false,
+                    "invalid_response",
+                ),
+                (
+                    Some(202),
+                    prefix.len(),
+                    prefix,
+                    128,
+                    false,
+                    "invalid_response",
+                ),
+                (None, 0, b"", 128, false, "before_headers"),
+            ] {
+                let (origin, captured) =
+                    raw_server(status, length, bytes.to_vec(), hold_open).await;
+                let api = server_api::ServerApiClient::builder(origin.as_str())
+                    .unwrap()
+                    .authorizer(TestAuthorizer)
+                    .request_timeout(Duration::from_secs(2))
+                    .response_body_limit(limit)
+                    .build()
+                    .unwrap();
+                let command = catalog_command(
+                    "uninstall",
+                    &[
+                        "inst",
+                        "--expected-last-operation-id=observed",
+                        "--operation-key=key-secret",
+                    ],
+                );
+                let name = command.name();
+                let result = execute_catalog(command, &api, "ws".into()).await;
+                let output = catalog_output(name, result, status != Some(200));
+                assert!(!output.success);
+                let (_, body) = captured.await.unwrap();
+                let body: serde_json::Value = serde_json::from_slice(&body).unwrap();
+                assert_eq!(body["operation_key"], "key-secret");
+                let rendered = if status == Some(200) {
+                    output
+                        .stdout
+                        .strip_prefix("plugin catalog: failed\n")
+                        .unwrap()
+                } else {
+                    &output.stdout
+                };
+                let report: serde_json::Value = serde_json::from_str(rendered).unwrap();
+                let diagnostic = &report["diagnostic"];
+                assert_eq!(report["command"], "uninstall");
+                assert_eq!(diagnostic["status"], serde_json::json!(status));
+                assert_eq!(diagnostic["stage"], stage);
+                assert_eq!(diagnostic["error"], "plugin_cli");
+                assert_eq!(diagnostic["diagnostics"], serde_json::json!([]));
+                for secret in ["body-secret", "key-secret", "test-only", "forbidden"] {
+                    assert!(!output.stdout.contains(secret));
+                }
+                let guidance = report["reconciliation"].as_str().unwrap();
+                for required in [
+                    "Do not resend",
+                    "current permissions",
+                    "plugin operation",
+                    "not the key",
+                ] {
+                    assert!(guidance.contains(required));
+                }
+            }
+        }
+
+        #[tokio::test]
         async fn catalog_rejections_keep_concrete_diagnostics_without_retry() {
             for (status, code) in [
                 (401, "unauthenticated"),
@@ -1305,10 +1581,11 @@ mod tests {
                     "ws".into(),
                 )
                 .await;
-                let output = catalog_output(result, true);
+                let output = catalog_output("uninstall", result, true);
                 assert!(!output.success);
                 let report: serde_json::Value = serde_json::from_str(&output.stdout).unwrap();
                 assert_eq!(report["diagnostic"]["status"], status);
+                assert_eq!(report["diagnostic"]["stage"], "public_error");
                 assert_eq!(report["diagnostic"]["error"], code);
                 assert_eq!(report["diagnostic"]["message"], "concrete rejection detail");
                 assert_eq!(report["diagnostic"]["diagnostics"], diagnostics);
@@ -1344,6 +1621,146 @@ mod tests {
         );
     }
 
+    fn render_new(template: &str, destination: &Path, args: &PluginCliArgs) -> Result<String> {
+        let report = build_new_report(template, destination, write_resource)?;
+        assert!(report.failure.is_none());
+        render_new_report(&report, args)
+    }
+
+    #[test]
+    fn nonempty_destination_reports_the_entire_plan_without_reading_or_replacing_files() {
+        for template in ["rust-component-tool", "rust-component-https-tool"] {
+            let dir = tempdir().unwrap();
+            let existing = dir.path().join("Cargo.toml");
+            fs::write(&existing, "private contents").unwrap();
+            let report = build_new_report(template, dir.path(), write_resource).unwrap();
+            let output = render_new_report(&report, &PluginCliArgs { json: true }).unwrap();
+            assert!(!output.contains("private contents"));
+            assert!(!output.contains(dir.path().to_str().unwrap()));
+            let json: serde_json::Value = serde_json::from_str(&output).unwrap();
+            assert_eq!(json["failure"]["stage"], "destination_check");
+            assert_eq!(json["files"], serde_json::json!([]));
+            let (_, resources) = embedded_template_resources(template).unwrap();
+            let entries = json["resources"].as_array().unwrap();
+            assert_eq!(entries.len(), resources.len());
+            for (entry, resource) in entries.iter().zip(resources) {
+                assert_eq!(entry["path"], resource.path);
+                assert_eq!(entry["status"], "not_started");
+            }
+            assert_eq!(fs::read_to_string(existing).unwrap(), "private contents");
+            assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 1);
+        }
+    }
+
+    #[test]
+    fn empty_destination_cannot_default_to_the_working_directory() {
+        // Exercise only preflight: even a regression must not write in the test process cwd.
+        let failure = prepare_destination(Path::new("")).unwrap_err();
+        assert_eq!(failure.stage, "destination_check");
+    }
+
+    #[test]
+    fn newly_resolved_nonempty_destination_rejects_all_writes() {
+        for template in ["rust-component-tool", "rust-component-https-tool"] {
+            let dir = tempdir().unwrap();
+            let marker = dir.path().join("existing");
+            fs::write(&marker, "preserve").unwrap();
+            let destination = dir.path().join("missing/..");
+            let report = build_new_report(template, &destination, write_resource).unwrap();
+            assert_eq!(report.failure.unwrap().stage, "destination_check");
+            for entry in report.resources {
+                assert!(entry.status == WriteStatus::NotStarted);
+                assert!(!dir.path().join(entry.path).try_exists().unwrap());
+            }
+            assert_eq!(fs::read_to_string(marker).unwrap(), "preserve");
+        }
+    }
+
+    #[test]
+    fn parent_failure_leaves_the_blocked_write_not_started() {
+        for template in ["rust-component-tool", "rust-component-https-tool"] {
+            let dir = tempdir().unwrap();
+            let (_, resources) = embedded_template_resources(template).unwrap();
+            let blocker = dir
+                .path()
+                .join(resources[1].path)
+                .parent()
+                .unwrap()
+                .to_owned();
+            let report = build_new_report(template, dir.path(), |path, bytes| {
+                write_resource(path, bytes)?;
+                fs::create_dir_all(blocker.parent().unwrap())?;
+                fs::write(&blocker, "private contents")
+            })
+            .unwrap();
+            let json = serde_json::to_value(report).unwrap();
+            assert_eq!(json["failure"]["stage"], "create_parent");
+            assert_eq!(json["failure"]["path"], resources[1].path);
+            assert_eq!(json["resources"][0]["status"], "created");
+            assert!(
+                json["resources"].as_array().unwrap()[1..]
+                    .iter()
+                    .all(|r| r["status"] == "not_started")
+            );
+            assert_eq!(fs::read_to_string(blocker).unwrap(), "private contents");
+        }
+    }
+
+    #[test]
+    fn write_error_preserves_prefix_and_reports_uncertainty_even_without_visible_bytes() {
+        for template in ["rust-component-tool", "rust-component-https-tool"] {
+            let (_, resources) = embedded_template_resources(template).unwrap();
+            for partial in [false, true] {
+                let dir = tempdir().unwrap();
+                let failed = dir.path().join(resources[1].path);
+                let report = build_new_report(template, dir.path(), |path, bytes| {
+                    if path == failed {
+                        if partial {
+                            write_resource(path, &bytes[..5])?;
+                        }
+                        return Err(io::Error::other("private detail"));
+                    }
+                    write_resource(path, bytes)
+                })
+                .unwrap();
+                let human = render_new_report(&report, &PluginCliArgs::default()).unwrap();
+                let output = render_new_report(&report, &PluginCliArgs { json: true }).unwrap();
+                for text in [&human, &output] {
+                    assert!(!text.contains(dir.path().to_str().unwrap()));
+                    assert!(!text.contains("private detail"));
+                    assert!(text.contains("read-only"));
+                    assert!(!text.contains("cargo build"));
+                }
+                let json: serde_json::Value = serde_json::from_str(&output).unwrap();
+                assert_eq!(json["template"], template);
+                assert_eq!(json["failure"]["stage"], "write");
+                assert_eq!(json["failure"]["path"], resources[1].path);
+                assert_eq!(json["files"], serde_json::json!([resources[0].path]));
+                for (index, resource) in resources.iter().enumerate() {
+                    let status = match index {
+                        0 => "created",
+                        1 => "write_unknown",
+                        _ => "not_started",
+                    };
+                    let entry = &json["resources"][index];
+                    assert_eq!(entry["status"], status);
+                    assert_eq!(entry["path"], resource.path);
+                    assert!(human.contains(&format!("{} {status}", resource.path)));
+                    assert!(human.contains(entry["expected_sha256"].as_str().unwrap()));
+                    assert_eq!(entry["expected_bytes"], resource.contents.len());
+                    let file = dir.path().join(resource.path);
+                    match index {
+                        0 => assert_eq!(fs::read(file).unwrap(), resource.contents.as_bytes()),
+                        1 if partial => {
+                            assert_eq!(fs::read(file).unwrap(), &resource.contents.as_bytes()[..5])
+                        }
+                        _ => assert!(!file.try_exists().unwrap()),
+                    }
+                }
+            }
+        }
+    }
+
     fn built_tool_package(destination: &Path) {
         render_new(
             "rust-component-tool",
@@ -1367,6 +1784,14 @@ mod tests {
                 render_new(template, &destination, &PluginCliArgs { json: true }).unwrap();
             let report: serde_json::Value = serde_json::from_str(&rendered).unwrap();
             assert_eq!(report["template"], template);
+            assert!(report["failure"].is_null());
+            assert!(
+                report["resources"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .all(|entry| entry["status"] == "created")
+            );
             assert!(destination.join("plugin.toml").is_file());
             assert!(destination.join("src/lib.rs").is_file());
             assert!(!destination.join("plugin.component.wasm").exists());

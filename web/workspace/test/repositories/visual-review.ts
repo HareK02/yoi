@@ -3,18 +3,24 @@
 import { chromium } from "npm:playwright@1.59.1";
 import { authenticatedFixtureResponse } from "../../../../tools/web-ux/browser-tests/authenticated_fixture.ts";
 
-const phase = Deno.args[0] ?? "before";
+const phase = Deno.args[0] ?? "after";
+if (phase !== "before" && phase !== "after") {
+  throw new Error("Invalid comparison phase");
+}
 const root = new URL("../../../../", import.meta.url).pathname;
-const output = `${root}target/t953-web/${phase}`;
+const output = `${root}target/t1053/${phase}`;
 await Deno.mkdir(output, { recursive: true });
 const log = await Deno.open(`${output}/vite.log`, {
   create: true,
   write: true,
   truncate: true,
 });
+const listener = Deno.listen({ hostname: "127.0.0.1", port: 0 });
+const { port } = listener.addr;
+listener.close();
 const server = new Deno.Command(Deno.execPath(), {
   cwd: `${root}web/workspace`,
-  args: ["task", "dev", "--host", "127.0.0.1", "--port", "15391"],
+  args: ["task", "dev", "--host", "127.0.0.1", "--port", String(port)],
   stdout: "piped",
   stderr: "piped",
 }).spawn();
@@ -26,7 +32,7 @@ const logging = Promise.all([
   streamLog(server.stdout),
   streamLog(server.stderr),
 ]);
-const base = "http://127.0.0.1:15391";
+const base = `http://127.0.0.1:${port}`;
 const items = Array.from({ length: 8 }, (_, i) => ({
   repository_key: i === 0
     ? "platform"
@@ -109,31 +115,43 @@ try {
         let listState = "normal";
         let mode = "blocked";
         let releasePending: (() => void) | undefined;
-        const posted: string[] = [];
-        let lostReceipt: Record<string, unknown> | null = null;
+        let posted = 0;
+        let replaced = false;
         const expectedFailures: string[] = [];
         const errors: string[] = [];
         const requests: string[] = [];
-        page.on("pageerror", (error) => errors.push(String(error)));
+        page.on("pageerror", () => errors.push("page error"));
         page.on("console", (message) => {
-          if (message.type() === "error") errors.push(message.text());
+          if (message.type() === "error") {
+            errors.push(
+              message.text().match(/\b\d{3}\b/)?.[0] ?? "console error",
+            );
+          }
         });
         page.on(
           "requestfailed",
           (request) =>
             errors.push(
-              `${request.method()} ${request.url()}: ${request.failure()?.errorText}`,
+              `${request.method()} ${request.resourceType()} ${request.failure()?.errorText}`,
             ),
         );
         await page.route(`${base}/api/**`, async (route) => {
           const request = route.request();
           const url = new URL(request.url());
-          requests.push(`${request.method()} ${url.pathname}`);
+          requests.push(request.method());
           if (
             request.method() === "POST" && url.pathname.endsWith("/unregister")
           ) {
             const body = request.postDataJSON();
-            posted.push(request.postData()!);
+            posted++;
+            if (mode === "html") {
+              expectedFailures.push("invalid 409");
+              return await route.fulfill({
+                status: 409,
+                contentType: "text/html",
+                body: "<p>fixture-private</p>",
+              });
+            }
             const result = {
               workspace_id: "home-owner",
               repository_key: "service-2",
@@ -170,17 +188,14 @@ try {
               return await route.fulfill({
                 status: mode === "denied" ? 403 : 400,
                 json: {
-                  error: "permission_denied",
+                  error: mode === "denied" ? "Forbidden" : "Bad Request",
+                  diagnostics: [],
                   message: "Fixture permission denied",
                 },
               });
             }
-            if (mode === "unknown") {
-              lostReceipt = {
-                ...result,
-                outcome: "unregistered",
-                blockers: [],
-              };
+            if (mode === "unknown" || mode === "unregistered") {
+              replaced = true;
               visibleItems[2] = {
                 ...visibleItems[2],
                 source: {
@@ -188,14 +203,17 @@ try {
                   uri: "/srv/replacement/keep-this-registration",
                 },
               };
-              mode = "replay";
+
+              if (mode === "unregistered") {
+                return await route.fulfill({ json: result });
+              }
               expectedFailures.push(
                 "intentional connection loss after synthetic commit; same-key replacement retained",
               );
               return await route.abort("connectionreset");
             }
             return await route.fulfill({
-              json: mode === "replay" ? lostReceipt : result,
+              json: result,
             });
           }
           if (request.method() !== "GET") {
@@ -273,16 +291,23 @@ try {
           } else if (url.pathname.endsWith("/repositories/service-2")) {
             payload = {
               workspace_id: "home-owner",
-              registration_id: lostReceipt
+              registration_id: replaced
                 ? "registration-service-2-new"
                 : "registration-service-2-original",
               item: visibleItems[2],
               source: "fixture",
             };
-          } else if (url.pathname.endsWith("/repositories/service-2/log")) {
+          } else if (url.pathname.endsWith("/repositories/service-3")) {
             payload = {
               workspace_id: "home-owner",
-              repository_key: "service-2",
+              registration_id: "another",
+              item: visibleItems[3],
+              source: "fixture",
+            };
+          } else if (/\/repositories\/service-[23]\/log$/.test(url.pathname)) {
+            payload = {
+              workspace_id: "home-owner",
+              repository_key: url.pathname.split("/").at(-2),
               items: [],
               limit: 20,
               diagnostics: [],
@@ -343,7 +368,9 @@ try {
           const screenshot = `${output}/${colorScheme}-${width}${
             state === "normal" ? "" : `-${state}`
           }.png`;
-          await page.screenshot({ path: screenshot, fullPage: true });
+          const panel = page.locator(".settings-repository-unregister");
+          if (await panel.count()) await panel.screenshot({ path: screenshot });
+          else await page.screenshot({ path: screenshot, fullPage: true });
           const bytes = await Deno.readFile(screenshot);
           const hash = [
             ...new Uint8Array(await crypto.subtle.digest("SHA-256", bytes)),
@@ -356,7 +383,6 @@ try {
             throw new Error(`Page overflow: ${state}`);
           }
           records.push({
-            route: page.url(),
             persona: owner
               ? "synthetic owner permission projection"
               : "synthetic read-only projection",
@@ -371,7 +397,9 @@ try {
             errors: [...errors],
             expectedFailures: [...expectedFailures],
             requests: [...requests],
-            accessibility: await page.locator("main").ariaSnapshot(),
+            accessibility:
+              await (await panel.count() ? panel : page.locator("main"))
+                .ariaSnapshot(),
             layout,
           });
         }
@@ -403,36 +431,102 @@ try {
             await page.getByText("Configure access", { exact: true }).count()
           ) throw new Error("Per-row Configure access remains");
         }
-        if (
-          phase === "after" &&
-          ((width === 1440 && colorScheme === "light") ||
-            (width === 390 && colorScheme === "dark"))
-        ) {
+        {
           if (await page.getByRole("button", { name: /Unregister/ }).count()) {
-            throw new Error("Unregister must not be exposed in list");
+            throw new Error("Unexpected list mutation");
           }
           await page.getByRole("link", { name: "service-2", exact: true })
             .click();
-          await page.getByRole("button", {
-            name: "Unregister Repository…",
-            exact: true,
-          }).click();
-          await page.getByRole("button", {
-            name: "Unregister Repository",
-            exact: true,
-          }).waitFor();
+          const button = (name: string) =>
+            page.getByRole("button", { name, exact: true });
+          await button("Unregister Repository…").click();
+          const confirm = button("Unregister Repository");
+          await confirm.waitFor();
           await capture("confirmation");
+          mode = width === 1440
+            ? "html"
+            : width === 768
+            ? "unknown"
+            : "unregistered";
+          if (mode === "unregistered") {
+            await page.evaluate(() => {
+              const remove = Storage.prototype.removeItem;
+              Storage.prototype.removeItem = function (key) {
+                if (key.startsWith("yoi.repository-unregister")) {
+                  throw new Error("fixture-private");
+                }
+                remove.call(this, key);
+              };
+            });
+          }
+          await confirm.click();
+          const panel = page.locator(".settings-repository-unregister");
+          const before = phase === "before";
+          const settled = mode === "unregistered";
+          await panel.getByText(
+            before && mode === "html"
+              ? /The request was rejected/
+              : !before && settled
+              ? /was unregistered/
+              : /result is unknown/,
+          ).first().waitFor();
+          await capture(mode);
+          if (
+            before && mode === "html" &&
+            await page.evaluate(() =>
+              !!sessionStorage.getItem(
+                "yoi.repository-unregister.v1:home-owner",
+              )
+            )
+          ) throw new Error("Expected baseline loss");
+          if (!before) {
+            await button("Check current registration").click();
+            await panel.getByText(
+              replaced ? /different registration/ : /matches the original/,
+            ).waitFor();
+            await capture("checked");
+            owner = false;
+            await page.reload();
+            await panel.getByText(
+              settled ? /was unregistered/ : /result is unknown/,
+            ).first().waitFor();
+            if (
+              await page.getByRole("button", { name: /Retry|Unregister/ })
+                .count() ||
+              posted !== 1 ||
+              (await panel.innerText()).includes("fixture-private")
+            ) throw new Error("Unsafe recovery");
+            await capture("revisit");
+            if (colorScheme === "dark") {
+              await page.goto(base + "/w/home-owner/repositories/service-3");
+              await button("Check current registration").click();
+              await panel.getByText(
+                replaced ? /different registration/ : /matches the original/,
+              ).waitFor();
+              if (posted !== 1) throw new Error("Reentry sent another request");
+              await panel.getByText(/request concerns a different Repository/)
+                .waitFor();
+              await capture("other-repository");
+            }
+          }
+        }
+        if (phase === "after" && width === 1440 && colorScheme === "light") {
+          owner = true;
+          await page.evaluate(() => sessionStorage.clear());
+          await page.reload();
+          await page.getByRole("button", { name: "Unregister Repository…" })
+            .click();
           mode = "pending";
           await page.getByRole("button", {
             name: "Unregister Repository",
             exact: true,
           }).click();
-          await page.getByText("Unregistering service-2…", { exact: true })
+          await page.getByText("Unregistering…", { exact: true })
             .waitFor();
           await capture("pending");
           releasePending!();
           await page.getByText(
-            "This registration is still referenced and was not removed.",
+            "References blocked the original request. It did not remove the registration.",
             { exact: true },
           ).waitFor();
           await capture("blocked");
@@ -446,6 +540,15 @@ try {
           await page.getByText(/The registration changed, is no longer present/)
             .waitFor();
           await capture("conflict");
+          mode = "rejected";
+          await page.getByRole("button", { name: "Refresh registration" })
+            .click();
+          await page.getByRole("button", {
+            name: "Unregister Repository",
+            exact: true,
+          }).click();
+          await page.getByText(/original request was rejected/).waitFor();
+          await capture("rejection");
           mode = "denied";
           await page.getByRole("button", { name: "Refresh registration" })
             .click();
@@ -453,54 +556,24 @@ try {
             name: "Unregister Repository",
             exact: true,
           }).click();
-          await page.getByText(/Permission denied. Nothing is shown/).waitFor();
+          await page.getByText(/Permission denied. The original request/)
+            .waitFor();
           await capture("denied");
-          mode = "unknown";
-          await page.getByRole("button", { name: "Refresh registration" })
+          mode = "unregistered";
+          await page.reload();
+          await page.getByRole("button", { name: "Unregister Repository…" })
             .click();
           await page.getByRole("button", {
             name: "Unregister Repository",
             exact: true,
           }).click();
-          await page.getByRole("button", { name: "Retry same request" })
-            .waitFor();
-          await capture("unknown");
-          await page.reload();
-          await page.getByRole("button", { name: "Retry same request" })
-            .waitFor();
-          await capture("unknown-revisit");
-          mode = width === 1440 ? "denied" : "rejected";
-          await page.getByRole("button", { name: "Retry same request" })
-            .click();
-          await page.getByText(
-            width === 1440
-              ? /Permission denied for this retry/
-              : /This retry was rejected, but the earlier request/,
-          ).waitFor();
-          if (
-            await page.getByRole("button", { name: "Refresh registration" })
-              .count() ||
-            await page.getByRole("button", { name: "Cancel", exact: true })
-              .count()
-          ) throw new Error("Prior unknown was released by retry rejection");
-          await capture("unknown-retry-rejected");
-          await page.reload();
-          await page.getByRole("button", { name: "Retry same request" })
-            .waitFor();
-          await capture("unknown-retry-rejected-revisit");
-          mode = "replay";
-          await page.getByRole("button", { name: "Retry same request" })
-            .click();
           await page.getByText(/the saved registration was unregistered/)
             .waitFor();
-          await page.getByText(
-            "/srv/replacement/keep-this-registration",
-            { exact: true },
-          ).waitFor();
-          if (posted.at(-1) !== posted.at(-2)) {
-            throw new Error("Unknown replay changed request");
-          }
+          await page.getByText("/srv/replacement/keep-this-registration", {
+            exact: true,
+          }).waitFor();
           await capture("success-replacement-retained");
+          await page.locator(".settings-repository-table").waitFor();
           listState = "empty";
           await page.reload();
           await page.getByText("No Repositories are registered.", {
@@ -573,10 +646,6 @@ try {
     JSON.stringify(
       {
         phase,
-        ticketDigest:
-          "5875b0a02cc2281e9fc6f1121ebbd5a7750269b2d08ae7ace0a7e13681ef3be0",
-        source:
-          "delegated baseline 5ea0d0ca plus uncommitted Web changes; no Git operations performed",
         sourceHashes,
         browserExecutable: Deno.env.get("T953_BROWSER_EXECUTABLE"),
         scope:

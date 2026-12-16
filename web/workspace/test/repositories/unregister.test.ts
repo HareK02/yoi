@@ -8,6 +8,7 @@ import {
   clearPendingUnregister,
   loadPendingUnregister,
   type PendingUnregister,
+  recordUnregisterOutcome,
   savePendingUnregister,
   unregisterBlockerAction,
   unregisterResponseMatches,
@@ -54,8 +55,14 @@ Deno.test("unregister persists the full scoped incarnation and request across re
     '{"workspaceId":"workspace-a"}',
   );
   assertThrows(() => loadPendingUnregister(storage, "workspace-a"));
+  assertThrows(() => savePendingUnregister(storage, operation));
+  storage.removeItem("yoi.repository-unregister.v1:workspace-a");
   savePendingUnregister(storage, operation);
-  clearPendingUnregister(storage, "workspace-a");
+  recordUnregisterOutcome(storage, operation, "blocked");
+  assertThrows(() =>
+    clearPendingUnregister(storage, operation, "unregistered")
+  );
+  clearPendingUnregister(storage, operation, "blocked");
   assertEquals(loadPendingUnregister(storage, "workspace-a"), null);
 });
 
@@ -102,7 +109,7 @@ Deno.test("unregister requires strict outcome/blockers and matches all four repl
   }
 });
 
-Deno.test("production unregister API sends exact POST scoped request and retries unknown without replacing identity", async () => {
+Deno.test("production unregister API sends only the supplied scoped POST and does not retry on transport loss", async () => {
   const bodies: string[] = [];
   let calls = 0;
   const fetcher: typeof fetch = async (input, init) => {
@@ -122,6 +129,7 @@ Deno.test("production unregister API sends exact POST scoped request and retries
     operation.request,
   );
   assertEquals(unknown.kind, "unknown");
+  assertEquals(calls, 1);
   const replay = await unregisterWorkspaceRepository(
     fetcher,
     operation.workspaceId,
@@ -135,20 +143,24 @@ Deno.test("production unregister API sends exact POST scoped request and retries
 
 Deno.test("permission, input rejection, reference blocks, conflicts, transport and malformed success are not success", async () => {
   for (
-    const [status, expected] of [
-      [403, "denied"],
-      [401, "denied"],
-      [400, "rejected"],
-      [404, "rejected"],
-      [409, "rejected"],
-      [500, "unknown"],
+    const [status, error, expected] of [
+      [403, "Forbidden", "denied"],
+      [401, "Unauthorized", "denied"],
+      [400, "Bad Request", "rejected"],
+      [404, "Not Found", "rejected"],
+      [409, "Conflict", "rejected"],
+      [409, "Forbidden", "unknown"],
+      [500, "Internal Server Error", "unknown"],
     ] as const
   ) {
     const result = await unregisterWorkspaceRepository(
       async () =>
-        Response.json({ error: "rejected", message: "fixture rejection" }, {
-          status,
-        }),
+        Response.json(
+          { error, diagnostics: [], message: "fixture rejection" },
+          {
+            status,
+          },
+        ),
       operation.workspaceId,
       operation.repositoryKey,
       operation.request,
@@ -201,5 +213,38 @@ Deno.test("detail loader requires backend registration identity, never substitut
       "unused",
     );
     assertEquals(result.data?.registration_id ?? null, registration_id ?? null);
+  }
+});
+
+Deno.test("unregister ignores status-only, unexpected media, invalid diagnostics and unrelated errors", async () => {
+  const conflict = {
+    error: "Conflict",
+    message: "fixture-private",
+    diagnostics: [],
+  };
+  for (
+    const reply of [
+      Response.json(response(), { status: 201 }),
+      Response.json(response(), { headers: { "content-type": "text/html" } }),
+      Response.json(conflict, {
+        status: 409,
+        headers: { "content-type": "application/problem+json" },
+      }),
+      Response.json({ ...conflict, diagnostics: undefined }, { status: 409 }),
+      Response.json({ ...conflict, extra: 1 }, { status: 409 }),
+      Response.json({ ...conflict, error: "registration_intent_conflict" }, {
+        status: 409,
+      }),
+      Response.json({ ...conflict, message: "" }, { status: 409 }),
+      Response.json(response("blocked", ["ticket_target", "ticket_target"])),
+    ]
+  ) {
+    const result = await unregisterWorkspaceRepository(
+      async () => reply,
+      operation.workspaceId,
+      operation.repositoryKey,
+      operation.request,
+    );
+    assertEquals(result, { kind: "unknown" });
   }
 });

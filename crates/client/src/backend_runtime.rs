@@ -273,6 +273,26 @@ impl fmt::Display for BackendRuntimeClientError {
 }
 
 impl BackendRuntimeClientError {
+    // Only the decoded owner's verdict settles this attempt. A status, message or
+    // transport failure cannot establish whether creation was accepted.
+    pub fn is_worker_create_rejected(&self) -> bool {
+        let Self::WorkerCreateApi(server_api::client_support::ClientError::Public {
+            error, ..
+        }) = self
+        else {
+            return false;
+        };
+        match error.failure() {
+            Some(failure) => {
+                failure.operation().acceptance == runtime_api::startup::CreationAcceptance::Rejected
+            }
+            None => {
+                error.legacy().control_cause()
+                    == Some(protocol::control_failure::RuntimeControlCause::SpawnWorkdirMissing)
+            }
+        }
+    }
+
     /// A stale intent is not a rejected Restore operation and must not be retried
     /// with a silently refreshed token.
     pub fn is_restore_observation_conflict(&self) -> bool {
@@ -897,6 +917,28 @@ mod tests {
         );
     }
 
+    #[test]
+    fn only_typed_missing_workdir_proves_preflight_rejection() {
+        use protocol::control_failure::RuntimeControlCause;
+        for typed in [true, false] {
+            let mut error = server_api::RepositoryApiError::new(
+                400,
+                "spawn_workdir_missing",
+                "rejected",
+                vec![],
+            );
+            if typed {
+                error = error.with_control(RuntimeControlCause::SpawnWorkdirMissing);
+            }
+            let result =
+                BackendRuntimeClientError::from(server_api::client_support::ClientError::Public {
+                    status: reqwest::StatusCode::BAD_REQUEST,
+                    error: server_api::WorkerCreateApiError::from(error),
+                });
+            assert_eq!(result.is_worker_create_rejected(), typed);
+        }
+    }
+
     #[tokio::test]
     async fn create_worker_posts_frontend_contract_to_workspace_path() {
         let (base_url, server) = serve_json_once(serde_json::json!({
@@ -959,6 +1001,7 @@ mod tests {
         let body: serde_json::Value = serde_json::from_str(body).unwrap();
         assert_eq!(body["runtime_id"], "embedded");
         assert_eq!(body["display_name"], "Coder one");
+        assert_eq!(body["control_operation_id"], "test-worker-create");
         assert_eq!(body["profile"], "builtin:coder");
         assert_eq!(
             body["authorization"],

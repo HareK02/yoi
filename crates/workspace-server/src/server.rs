@@ -2339,6 +2339,8 @@ pub struct WorkspaceApi {
     #[cfg(test)]
     plugin_https_transport: Option<Arc<crate::plugin_https::HttpsTransport>>,
     #[cfg(test)]
+    ticket_edit_before_read: Option<fn(&WorkspaceApi)>,
+    #[cfg(test)]
     journal_before_effect: Option<Arc<dyn Fn(&str) + Send + Sync>>,
     #[cfg(test)]
     memory_before_effect: Option<Arc<dyn Fn(&str) + Send + Sync>>,
@@ -5642,6 +5644,8 @@ impl WorkspaceApi {
             attachment_upload_grants: Arc::new(Mutex::new(HashMap::new())),
             #[cfg(test)]
             plugin_https_transport: None,
+            #[cfg(test)]
+            ticket_edit_before_read: None,
             #[cfg(test)]
             journal_before_effect: None,
             #[cfg(test)]
@@ -9611,20 +9615,13 @@ impl server_api::ServerApi for ServerApiContractService {
         server_api::RepositoryApiError,
     > {
         let headers = contract_request_headers(&context)?;
-        let api = self.auth_api();
-        let (body, header_set_cookie) = api
-            .store
-            .db_executor()
-            .run(move || {
-                complete_passkey_enrollment(
-                    &api,
-                    request,
-                    EnrollmentCompletion::Activation,
-                    &headers,
-                )
-            })
-            .await
-            .map_err(ApiError::into_repository_api_error)?;
+        let (body, header_set_cookie) = complete_passkey_enrollment(
+            self.auth_api(),
+            request,
+            EnrollmentCompletion::Activation,
+            headers,
+        )
+        .await?;
         Ok(
             server_api::server_api_responses::AuthActivationComplete::Status200 {
                 body,
@@ -9665,13 +9662,13 @@ impl server_api::ServerApi for ServerApiContractService {
         server_api::RepositoryApiError,
     > {
         let headers = contract_request_headers(&context)?;
-        let api = self.auth_api();
-        let (body, header_set_cookie) = api
-            .store
-            .db_executor()
-            .run(move || complete_passkey_registration(&api, request, &headers))
-            .await
-            .map_err(ApiError::into_repository_api_error)?;
+        let (body, header_set_cookie) = complete_passkey_enrollment(
+            self.auth_api(),
+            request,
+            EnrollmentCompletion::NewAccount,
+            headers,
+        )
+        .await?;
         Ok(
             server_api::server_api_responses::AuthPasskeyRegistrationComplete::Status200 {
                 body,
@@ -9814,20 +9811,13 @@ impl server_api::ServerApi for ServerApiContractService {
         server_api::RepositoryApiError,
     > {
         let headers = contract_request_headers(&context)?;
-        let api = self.auth_api();
-        let (body, header_set_cookie) = api
-            .store
-            .db_executor()
-            .run(move || {
-                complete_passkey_enrollment(
-                    &api,
-                    request,
-                    EnrollmentCompletion::AdditionCode,
-                    &headers,
-                )
-            })
-            .await
-            .map_err(ApiError::into_repository_api_error)?;
+        let (body, header_set_cookie) = complete_passkey_enrollment(
+            self.auth_api(),
+            request,
+            EnrollmentCompletion::AdditionCode,
+            headers,
+        )
+        .await?;
         Ok(
             server_api::server_api_responses::AuthPasskeyAdditionCodeComplete::Status200 {
                 body,
@@ -9937,20 +9927,13 @@ impl server_api::ServerApi for ServerApiContractService {
         server_api::RepositoryApiError,
     > {
         let headers = contract_request_headers(&context)?;
-        let api = self.auth_api();
-        let (body, header_set_cookie) = api
-            .store
-            .db_executor()
-            .run(move || {
-                complete_passkey_enrollment(
-                    &api,
-                    request,
-                    EnrollmentCompletion::Addition(&headers),
-                    &headers,
-                )
-            })
-            .await
-            .map_err(ApiError::into_repository_api_error)?;
+        let (body, header_set_cookie) = complete_passkey_enrollment(
+            self.auth_api(),
+            request,
+            EnrollmentCompletion::Addition,
+            headers,
+        )
+        .await?;
         Ok(
             server_api::server_api_responses::AuthPasskeyAdditionComplete::Status200 {
                 body,
@@ -14639,8 +14622,9 @@ impl server_api::ServerApi for ServerApiContractService {
         event_ref: String,
         request: server_api::TicketPostEditRequest,
     ) -> std::result::Result<TicketDetail, server_api::RepositoryApiError> {
+        let api = self.workspace_api()?;
         let Json(mut detail) = scoped_edit_ticket_post(
-            self.workspace_api()?.clone(),
+            api.clone(),
             context.clone(),
             workspace_id.clone(),
             id,
@@ -14649,14 +14633,10 @@ impl server_api::ServerApi for ServerApiContractService {
         )
         .await
         .map_err(ApiError::into_repository_api_error)?;
-        project_ticket_viewer_eligibility(
-            self.workspace_api()?,
-            &workspace_id,
-            &context,
-            &mut detail,
-        )
-        .await
-        .map_err(ApiError::into_repository_api_error)?;
+        project_ticket_viewer_eligibility(api, &workspace_id, &context, &mut detail)
+            .await
+            .map_err(ticket_post_edit::projection_error)
+            .map_err(ApiError::into_repository_api_error)?;
         Ok(detail)
     }
 
@@ -16089,6 +16069,7 @@ fn build_inner_router(api: WorkspaceApi) -> Router {
         post(scoped_submit_backend_job_result),
     )
     .route("/api/w/{workspace_id}/subjektiv/journal/release", post(subjektiv_journal::release_route))
+    .route("/api/w/{workspace_id}/subjektiv/journal/release/observe", post(subjektiv_journal::observation::observe_route))
     .route("/api/w/{workspace_id}/subjektiv/journal/compaction", post(subjektiv_journal::compaction_route))
     .route("/api/w/{workspace_id}/subjektiv/journal/startup", get(subjektiv_journal::startup_route))
     .route("/api/w/{workspace_id}/subjektiv/journal/recording", post(subjektiv_journal::recording_route))
@@ -17944,7 +17925,7 @@ async fn scoped_edit_ticket_post(
                     },
                 },
             )?;
-            browser_ticket_detail(&api, &id)
+            browser_ticket_detail(&api, &id).map_err(ticket_post_edit::projection_error)
         })
         .await
 }
@@ -18240,15 +18221,6 @@ fn execute_ticket_rest_operation_on_host(
         authorize_ticket_parent_operation(api, workspace_id, source, &operation)?;
     }
     validate_ticket_repository_operation(api, &operation)?;
-    let before = target.as_ref().and_then(|id| backend.show(id.clone()).ok());
-    let mut ticket_item_check = source
-        .as_ref()
-        .cloned()
-        .zip(ticket_item_check_edit(&operation, before.as_ref()));
-    let previous_state = before
-        .as_ref()
-        .map(|ticket| ticket.meta.workflow_state.as_str().to_string())
-        .unwrap_or_else(|| ticket_operation_initial_state(&operation));
     let mut event_attributes = BTreeMap::new();
     if source.is_none()
         && let Some(actor) = context.and_then(|context| context.actor.as_ref())
@@ -18266,10 +18238,22 @@ fn execute_ticket_rest_operation_on_host(
         bind_worker_ticket_operation_source(source, &mut operation);
         event_attributes.extend(worker_ticket_attributes(source, operation_kind));
     }
-    if let TicketBackendOperation::EditPost { edit, .. } = &mut operation {
-        let observed = before
-            .as_ref()
-            .ok_or_else(|| Error::Ticket(ticket::TicketError::NotFound(edit.event_ref.clone())))?;
+    let before = if let TicketBackendOperation::EditPost { id, edit } = &mut operation {
+        #[cfg(test)]
+        if let Some(hook) = api.ticket_edit_before_read {
+            hook(api);
+        }
+        // Unlike notification context, this read is mandatory for editor authorization.
+        let observed = backend.show(id.clone()).map_err(|error| {
+            ticket_post_edit::preimage_error(
+                api,
+                context,
+                source.as_ref(),
+                id,
+                &edit.event_ref,
+                error,
+            )
+        })?;
         let post = observed
             .events
             .iter()
@@ -18284,7 +18268,18 @@ fn execute_ticket_rest_operation_on_host(
             &observed.meta.id,
         )?
         .authorize(post)?;
-    }
+        Some(observed)
+    } else {
+        target.as_ref().and_then(|id| backend.show(id.clone()).ok())
+    };
+    let mut ticket_item_check = source
+        .as_ref()
+        .cloned()
+        .zip(ticket_item_check_edit(&operation, before.as_ref()));
+    let previous_state = before
+        .as_ref()
+        .map(|ticket| ticket.meta.workflow_state.as_str().to_string())
+        .unwrap_or_else(|| ticket_operation_initial_state(&operation));
     if !event_attributes.is_empty() {
         backend = backend.with_event_attributes(event_attributes);
     }
@@ -25723,7 +25718,9 @@ async fn scoped_list_skills(
         .run(move || {
             validate_workspace_scope(&api, &path.workspace_id)?;
             let state = api.current_workspace_config()?;
-            skills::catalog(&state).map(Json).map_err(skill_api_error)
+            skills::catalog(&state)
+                .map(Json)
+                .map_err(|error| skill_api_error(&state, error))
         })
         .await
 }
@@ -25737,7 +25734,9 @@ async fn scoped_lint_skills(
         .run(move || {
             validate_workspace_scope(&api, &path.workspace_id)?;
             let state = api.current_workspace_config()?;
-            skills::lint(&state).map(Json).map_err(skill_api_error)
+            skills::lint(&state)
+                .map(Json)
+                .map_err(|error| skill_api_error(&state, error))
         })
         .await
 }
@@ -25753,7 +25752,7 @@ async fn scoped_get_skill(
             let state = api.current_workspace_config()?;
             skills::detail(&state, &path.name)
                 .map(Json)
-                .map_err(skill_api_error)
+                .map_err(|error| skill_api_error(&state, error))
         })
         .await
 }
@@ -25769,39 +25768,28 @@ async fn scoped_activate_skill(
             let state = api.current_workspace_config()?;
             skills::activation(&state, &path.name)
                 .map(Json)
-                .map_err(skill_api_error)
+                .map_err(|error| skill_api_error(&state, error))
         })
         .await
 }
 
-fn skill_api_error(error: skills::SkillError) -> ApiError {
-    match error {
-        skills::SkillError::NotFound(name) => ApiError::with_diagnostics(
-            Error::RuntimeOperationFailed {
-                runtime_id: "workspace".to_string(),
-                code: "skill_not_found".to_string(),
-                message: format!("unknown Skill `{name}`"),
-            },
-            vec![RuntimeDiagnostic {
-                command: None,
-                session: None,
-                workdir: None,
-                control: None,
-                startup: None,
-                code: "skill_not_found".to_string(),
-                severity: HostDiagnosticSeverity::Error,
-                message: format!("unknown Skill `{name}`"),
-            }],
-        ),
-        skills::SkillError::InvalidSkill(name) => ApiError::from(Error::InvalidInput(format!(
-            "Skill `{name}` has blocking diagnostics"
-        ))),
-        error => ApiError::from(Error::RuntimeOperationFailed {
-            runtime_id: "workspace".to_string(),
-            code: "skill_projection_failed".to_string(),
-            message: error.to_string(),
-        }),
-    }
+fn skill_api_error(
+    state: &crate::config_source::WorkspaceConfigState,
+    error: skills::SkillError,
+) -> ApiError {
+    let mut response = ApiError::from(Error::RuntimeOperationFailed {
+        runtime_id: "workspace".to_string(),
+        code: error.code().to_string(),
+        message: error.to_string(),
+    });
+    // Bind the diagnostic to the exact tree read by this request, not a
+    // subsequent observation. This says nothing about Worker history commits.
+    response.diagnostics.push(settings_diagnostic(
+        "skill_tree_digest",
+        HostDiagnosticSeverity::Info,
+        &state.snapshot.digest,
+    ));
+    response
 }
 
 async fn scoped_list_repositories(
@@ -26570,54 +26558,60 @@ async fn discover_workspace_workers(
             )));
         }
     };
-    let filter_fingerprint = workspace_worker_discovery_filter_fingerprint(query);
-    let offset = query_cursor_offset(cursor.as_deref(), filter_fingerprint).map_err(|()| {
-        ApiError::from(Error::InvalidInput(
-            "invalid_workspace_worker_discovery_cursor".to_string(),
-        ))
-    })?;
-    let workers = api
-        .store
+    // A cursor resumes after the last public key, not a count of rows that may
+    // have disappeared. Each request observes current membership, not a frozen
+    // snapshot. Never reinterpret a v1 offset from the truncated list.
+    let filter_fingerprint =
+        workspace_worker_discovery_filter_fingerprint(&workspace_id, query, limit);
+    let after = discovery_after_key(cursor.as_deref(), filter_fingerprint)
+        .map_err(|()| {
+            ApiError::from(Error::InvalidInput(
+                "invalid_workspace_worker_discovery_cursor".to_string(),
+            ))
+        })?
+        .to_owned();
+    let query = query.map(str::to_owned);
+    api.store
         .db_executor()
-        .run(move || workers_response(api))
-        .await?;
-    Ok(workspace_worker_discovery_page(
-        workers.items,
-        query,
-        offset,
-        limit,
-        filter_fingerprint,
-    ))
+        .run(move || {
+            let projections = api.store.worker_discovery_candidates(
+                &workspace_id,
+                query.as_deref(),
+                &after,
+                limit + 1,
+            )?;
+            let mut workers = Vec::with_capacity(projections.len());
+            for projection in projections {
+                let mut summary = worker_summary_from_projection(&projection)
+                    .unwrap_or_else(|| worker_summary_from_registry(&projection.registry));
+                apply_worker_singleton_status(&api, &mut summary)?;
+                let key = projection
+                    .resource_key
+                    .ok_or_else(|| Error::Store("Worker discovery key unavailable".into()))?;
+                workers.push(workspace_worker_summary(summary, key, Vec::new()));
+            }
+            Ok(workspace_worker_discovery_page(
+                workers,
+                limit,
+                filter_fingerprint,
+            ))
+        })
+        .await
 }
 
 fn workspace_worker_discovery_page(
     workers: Vec<server_api::WorkerSummary>,
-    query: Option<&str>,
-    offset: usize,
     limit: usize,
     filter_fingerprint: u64,
 ) -> WorkspaceWorkerDiscoveryPage {
-    let mut workers = workers
-        .into_iter()
-        .filter(|worker| {
-            matches!(
-                worker.workspace.visibility.as_str(),
-                "workspace_scoped" | "backend_registry"
-            )
-        })
-        .filter(|worker| {
-            query.is_none_or(|query| {
-                worker.resource_key == query
-                    || worker.display_name == query
-                    || worker.label == query
-            })
-        })
-        .collect::<Vec<_>>();
-    workers.sort_by(|left, right| left.resource_key.cmp(&right.resource_key));
-    let total = workers.len();
-    let page = workers
-        .into_iter()
-        .skip(offset)
+    let mut visible = workers.into_iter().filter(|worker| {
+        matches!(
+            worker.workspace.visibility.as_str(),
+            "workspace_scoped" | "backend_registry"
+        )
+    });
+    let page = visible
+        .by_ref()
         .take(limit)
         .map(|worker| WorkspaceWorkerDiscoveryItem {
             subject: WorkspaceWorkerSubject::RuntimeWorker {
@@ -26630,37 +26624,47 @@ fn workspace_worker_discovery_page(
             status: Some(worker.state),
         })
         .collect::<Vec<_>>();
-    let next_offset = offset.saturating_add(page.len());
+    let next_cursor = visible
+        .next()
+        .and_then(|_| page.last())
+        .map(|last| format!("v2:{}:{filter_fingerprint:016x}", last.resource_key));
     WorkspaceWorkerDiscoveryPage {
         workers: page,
-        next_cursor: (next_offset < total)
-            .then(|| format!("v1:{next_offset}:{filter_fingerprint:016x}")),
+        next_cursor,
     }
 }
 
-fn query_cursor_offset(
+fn discovery_after_key(
     cursor: Option<&str>,
     filter_fingerprint: u64,
-) -> std::result::Result<usize, ()> {
+) -> std::result::Result<&str, ()> {
     let Some(cursor) = cursor else {
-        return Ok(0);
+        return Ok("");
     };
-    let mut parts = cursor.split(':');
-    match (parts.next(), parts.next(), parts.next(), parts.next()) {
-        (Some("v1"), Some(offset), Some(fingerprint), None)
-            if u64::from_str_radix(fingerprint, 16).ok() == Some(filter_fingerprint) =>
-        {
-            offset.parse().map_err(|_| ())
-        }
-        _ => Err(()),
+    let (key, fingerprint) = cursor
+        .strip_prefix("v2:")
+        .and_then(|rest| rest.split_once(':'))
+        .ok_or(())?;
+    if fingerprint != format!("{filter_fingerprint:016x}")
+        || !key.strip_prefix("W-").is_some_and(|id| {
+            !id.starts_with('0')
+                && id.parse::<u64>().is_ok()
+                && id.bytes().all(|b| b.is_ascii_digit())
+        })
+    {
+        return Err(());
     }
+    Ok(key)
 }
 
-fn workspace_worker_discovery_filter_fingerprint(query: Option<&str>) -> u64 {
+fn workspace_worker_discovery_filter_fingerprint(
+    workspace_id: &str,
+    query: Option<&str>,
+    limit: usize,
+) -> u64 {
     use std::hash::{Hash, Hasher};
-
     let mut hasher = std::collections::hash_map::DefaultHasher::new();
-    query.hash(&mut hasher);
+    (workspace_id, query, limit).hash(&mut hasher);
     hasher.finish()
 }
 
@@ -32142,32 +32146,73 @@ fn start_passkey_registration(
 /// enrollment with fresh options only for an unused handle with no persisted
 /// identity; legacy pre-created identities follow the migration policy on
 /// [`PasskeyRegistrationEnvelope`]. Neither recovery path requires DB edits.
-fn complete_passkey_registration(
-    api: &ServerAuthApi,
-    request: PasskeyRegistrationCompleteRequest,
-    headers: &HeaderMap,
-) -> ApiResult<(AuthUserResponse, server_api::SetCookieHeader)> {
-    complete_passkey_enrollment(api, request, EnrollmentCompletion::NewAccount, headers)
-}
-
-/// Completion endpoints select a purpose, not a caller-controlled body field.
-/// Activation authority never satisfies the public registration or addition path.
-enum EnrollmentCompletion<'a> {
+// The endpoint selects the purpose. Activation authority never satisfies
+// public registration or addition.
+enum EnrollmentCompletion {
     NewAccount,
-    Addition(&'a HeaderMap),
+    Addition,
     AdditionCode,
     Activation,
 }
 
-fn complete_passkey_enrollment(
+type EnrollmentSession = (AuthUserResponse, server_api::SetCookieHeader);
+
+// Only a returned credential commit can produce this result. A lost executor
+// reply cannot attest either registration or session issuance.
+enum SavedEnrollment {
+    WithSession(EnrollmentSession),
+    SessionUnconfirmed,
+}
+
+async fn complete_passkey_enrollment(
+    api: ServerAuthApi,
+    request: PasskeyRegistrationCompleteRequest,
+    completion: EnrollmentCompletion,
+    headers: HeaderMap,
+) -> std::result::Result<EnrollmentSession, server_api::RepositoryApiError> {
+    let result = api
+        .store
+        .db_executor()
+        .run(move || save_passkey_enrollment(&api, request, completion, &headers))
+        .await;
+    enrollment_response(result)
+}
+
+fn enrollment_response(
+    result: ApiResult<SavedEnrollment>,
+) -> std::result::Result<EnrollmentSession, server_api::RepositoryApiError> {
+    match result {
+        Ok(SavedEnrollment::WithSession(session)) => Ok(session),
+        Ok(SavedEnrollment::SessionUnconfirmed) => Err(server_api::RepositoryApiError::new(
+            500,
+            "passkey_saved_session_unconfirmed",
+            "Passkey saved. Browser session not confirmed. Try passkey login instead of registering again.",
+            Vec::new(),
+        )),
+        Err(error) => {
+            let status = api_error_status(&error.error);
+            if status.is_server_error() {
+                return Err(server_api::RepositoryApiError::new(
+                    status.as_u16(),
+                    "passkey_completion_unknown",
+                    "Passkey registration could not be confirmed. Check before registering again.",
+                    Vec::new(),
+                ));
+            }
+            Err(error.into_repository_api_error())
+        }
+    }
+}
+
+fn save_passkey_enrollment(
     api: &ServerAuthApi,
     request: PasskeyRegistrationCompleteRequest,
-    completion: EnrollmentCompletion<'_>,
+    completion: EnrollmentCompletion,
     headers: &HeaderMap,
-) -> ApiResult<(AuthUserResponse, server_api::SetCookieHeader)> {
-    let is_addition = matches!(&completion, EnrollmentCompletion::Addition(_));
+) -> ApiResult<SavedEnrollment> {
+    let is_addition = matches!(&completion, EnrollmentCompletion::Addition);
     let authority = match completion {
-        EnrollmentCompletion::Addition(headers) => Some(passkey_addition_authority(api, headers)?),
+        EnrollmentCompletion::Addition => Some(passkey_addition_authority(api, headers)?),
         _ => None,
     };
     let challenge = api
@@ -32219,7 +32264,7 @@ fn complete_passkey_enrollment(
                 authentication,
             },
             Some((current, binding)),
-            EnrollmentCompletion::Addition(_),
+            EnrollmentCompletion::Addition,
         ) if user.user_id == current.user_id
             && user.account_id == current.account_id
             && *authentication == binding
@@ -32283,7 +32328,12 @@ fn complete_passkey_enrollment(
         },
         is_addition.then_some(request.challenge_id.as_str()),
     )?;
-    issue_browser_session(api, user, &auth_for_challenge(&api.config, &challenge)?)
+    let session = auth_for_challenge(&api.config, &challenge)
+        .and_then(|auth| issue_browser_session(api, user, &auth));
+    Ok(match session {
+        Ok(session) => SavedEnrollment::WithSession(session),
+        Err(_) => SavedEnrollment::SessionUnconfirmed,
+    })
 }
 
 /// The tag rejects retired identified-account ceremonies without converting their
@@ -36361,11 +36411,10 @@ async fn list_host_workers(
         .await
 }
 
-fn project_workspace_worker_with_attachments(
+fn apply_worker_singleton_status(
     api: &WorkspaceApi,
-    mut summary: InternalWorkerSummary,
-    workdir_attachments: Vec<server_api::WorkerWorkdirAttachmentSummary>,
-) -> ApiResult<server_api::WorkerSummary> {
+    summary: &mut InternalWorkerSummary,
+) -> ApiResult<()> {
     match api
         .store
         .require_current_worker_singleton_owner(&api.config.workspace_id, &summary.worker)
@@ -36393,6 +36442,15 @@ fn project_workspace_worker_with_attachments(
         }
         Err(error) => return Err(error.into()),
     }
+    Ok(())
+}
+
+fn project_workspace_worker_with_attachments(
+    api: &WorkspaceApi,
+    mut summary: InternalWorkerSummary,
+    workdir_attachments: Vec<server_api::WorkerWorkdirAttachmentSummary>,
+) -> ApiResult<server_api::WorkerSummary> {
+    apply_worker_singleton_status(api, &mut summary)?;
     let resource_key = api
         .store
         .worker_resource_key(&api.config.workspace_id, &summary.worker)?
@@ -59535,6 +59593,118 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn skill_endpoints_report_the_failing_tree_without_exposing_config() {
+        let dir = tempfile::tempdir().unwrap();
+        let api = test_api(dir.path()).await;
+        let mut state = api.current_workspace_config().unwrap();
+        let scope = || {
+            AxumPath(ScopedWorkspacePath {
+                workspace_id: TEST_WORKSPACE_ID.into(),
+            })
+        };
+        let skill = || {
+            AxumPath(ScopedSkillPath {
+                workspace_id: TEST_WORKSPACE_ID.into(),
+                name: "private-name".into(),
+            })
+        };
+        // Inject an unreadable main into the isolated store, not through the
+        // owner commit path (which rejects broken candidates). Keep the real
+        // config loader, schema check, evaluator and route error conversion.
+        state.snapshot =
+            config_source::ConfigTreeSnapshot::from_entries([config_source::ConfigEntry::new(
+                config_source::VirtualPath::parse("main.dcdl").unwrap(),
+                config_source::ConfigContentType::Decodal,
+                "private-config {",
+            )
+            .unwrap()])
+            .unwrap();
+        api.config_store
+            .with_conn(|conn| {
+                conn.execute(
+                    "DELETE FROM workspace_config_entries WHERE workspace_id = ?1",
+                    [TEST_WORKSPACE_ID],
+                )?;
+                crate::config_source::insert_materialized_state(
+                    conn,
+                    TEST_WORKSPACE_ID,
+                    &state,
+                    &Utc::now().to_rfc3339(),
+                )
+            })
+            .unwrap();
+        for error in [
+            scoped_list_skills(State(api.clone()), scope())
+                .await
+                .unwrap_err(),
+            scoped_lint_skills(State(api.clone()), scope())
+                .await
+                .unwrap_err(),
+            scoped_get_skill(State(api.clone()), skill())
+                .await
+                .unwrap_err(),
+            scoped_activate_skill(State(api.clone()), skill())
+                .await
+                .unwrap_err(),
+        ] {
+            assert_skill_error(
+                error,
+                502,
+                "skill_evaluation_failed",
+                &state.snapshot.digest,
+            );
+        }
+        for (error, status, code) in [
+            (
+                skills::SkillError::MissingProjection,
+                502,
+                "skill_projection_missing",
+            ),
+            (
+                skills::SkillError::InvalidProjection,
+                502,
+                "skill_projection_invalid",
+            ),
+            (skills::SkillError::InvalidSkill, 400, "invalid_skill"),
+        ] {
+            assert_skill_error(
+                skill_api_error(&state, error),
+                status,
+                code,
+                &state.snapshot.digest,
+            );
+        }
+        api.config_store.with_conn(|conn| {
+            conn.execute("UPDATE workspace_config_trees SET toolchain_fingerprint = 'stale' WHERE workspace_id = ?1", [TEST_WORKSPACE_ID])?;
+            Ok(())
+        }).unwrap();
+        let stale = scoped_list_skills(State(api), scope()).await.unwrap_err();
+        assert_eq!(api_error_status(&stale.error), StatusCode::CONFLICT);
+        assert!(stale.error.configuration_update_required().is_some());
+    }
+
+    fn assert_skill_error(error: ApiError, status: u16, code: &str, tree: &str) {
+        let response = error.into_repository_api_error();
+        assert_eq!(api_macros::HttpError::status_code(&response), status);
+        let wire = serde_json::to_string(&response).unwrap();
+        assert!(!wire.contains("private"));
+        assert!(!wire.contains("main.dcdl"));
+        let decoded: server_api::RepositoryApiError = serde_json::from_str(&wire).unwrap();
+        assert_eq!(decoded.diagnostics.len(), 2);
+        assert_eq!(decoded.diagnostics[0].code, code);
+        assert_eq!(
+            decoded.diagnostics[0].severity,
+            server_api::DiagnosticSeverity::Error
+        );
+        assert_eq!(decoded.diagnostics[1].code, "skill_tree_digest");
+        assert_eq!(decoded.diagnostics[1].message, tree);
+        assert_eq!(
+            decoded.diagnostics[1].severity,
+            server_api::DiagnosticSeverity::Info
+        );
+    }
+
+    #[tokio::test]
     async fn skills_endpoints_use_active_virtual_config_and_ignore_repository_yoi() {
         let dir = tempfile::tempdir().unwrap();
         let skill_dir = dir.path().join(".yoi/skills/triage-errors");
@@ -59616,6 +59786,38 @@ mod tests {
                 .contains("# Triage Errors")
         );
 
+        let Json(lint) = scoped_lint_skills(
+            State(api.clone()),
+            AxumPath(ScopedWorkspacePath {
+                workspace_id: TEST_WORKSPACE_ID.into(),
+            }),
+        )
+        .await
+        .unwrap();
+        assert_eq!(catalog, lint);
+        let path = |name: &str| {
+            AxumPath(ScopedSkillPath {
+                workspace_id: TEST_WORKSPACE_ID.into(),
+                name: name.into(),
+            })
+        };
+        let unknown = scoped_get_skill(State(api.clone()), path("private-name"))
+            .await
+            .unwrap_err();
+        assert_skill_error(
+            unknown,
+            404,
+            "skill_not_found",
+            &catalog.projection.tree_digest,
+        );
+        let Json(activation) = scoped_activate_skill(State(api.clone()), path("triage-errors"))
+            .await
+            .unwrap();
+        assert_eq!(activation.provenance, entry.provenance);
+        assert_eq!(
+            activation.provenance.tree_digest.as_ref(),
+            Some(&catalog.projection.tree_digest)
+        );
         let Json(detail) = scoped_get_skill(
             State(api),
             AxumPath(ScopedSkillPath {
@@ -59625,6 +59827,8 @@ mod tests {
         )
         .await
         .unwrap_or_else(|error| panic!("skill detail failed: {}", error.error));
+        assert_eq!(detail.projection, catalog.projection);
+        assert_eq!(detail.body, activation.body);
         assert!(detail.body.contains("# Triage Errors"));
         assert_eq!(detail.provenance.id, "workspace:triage-errors");
     }
@@ -65749,6 +65953,62 @@ mod tests {
         assert_eq!(valid.status(), StatusCode::OK);
     }
 
+    // Real SQLite and production post-auth handler; deliberately make W-1 older
+    // than every other record, independent of clock resolution or insertion ties.
+    #[tokio::test]
+    async fn worker_discovery_finds_old_matches_and_pages_past_list_limit() {
+        let workspace = tempfile::tempdir().unwrap();
+        let api = test_api(workspace.path()).await;
+        seed_worker_source_member(&api, "runtime-test", "oldest");
+        api.config_store
+            .with_conn(|conn| {
+                conn.execute("UPDATE worker_registry SET updated_at = '0'", [])?;
+                Ok(())
+            })
+            .unwrap();
+        let discover = |query: Option<&str>, cursor| {
+            discover_workspace_workers(
+                api.clone(),
+                TEST_WORKSPACE_ID.into(),
+                server_api::WorkspaceWorkerDiscoveryQuery {
+                    query: query.map(str::to_owned),
+                    cursor,
+                    limit: Some(100),
+                },
+                true,
+            )
+        };
+        for n in 2..=201 {
+            seed_worker_source_member(&api, "runtime-test", &format!("peer-{n}"));
+            if n < 199 {
+                continue;
+            }
+            let by_name = discover(Some("oldest"), None).await.unwrap();
+            let by_key = discover(Some("W-1"), None).await.unwrap();
+            let mut keys = vec![];
+            let mut cursor = None;
+            for _ in 0..3 {
+                let page = discover(None, cursor).await.unwrap();
+                keys.extend(page.workers.into_iter().map(|item| item.resource_key));
+                cursor = page.next_cursor;
+                if cursor.is_none() {
+                    break;
+                }
+                assert!(keys.len() < n && keys.len() % 100 == 0 && !keys.is_empty());
+            }
+            assert!(cursor.is_none());
+            assert_eq!(
+                (by_name.workers.len(), by_key.workers.len(), keys.len()),
+                (1, 1, n)
+            );
+            assert_eq!(by_name.workers[0].resource_key, "W-1");
+            assert_eq!(by_key.workers[0].display_name, "oldest");
+            let mut expected = (1..=n).map(|i| format!("W-{i}")).collect::<Vec<_>>();
+            expected.sort();
+            assert_eq!(keys, expected);
+        }
+    }
+
     #[test]
     fn workspace_worker_discovery_filters_internal_workers_and_paginates_typed_subjects() {
         fn summary(
@@ -65790,53 +66050,98 @@ mod tests {
             }
         }
 
-        let fingerprint = workspace_worker_discovery_filter_fingerprint(None);
-        let first = workspace_worker_discovery_page(
-            vec![
-                summary("W-3", "internal", "service", "backend_internal"),
-                summary("W-2", "worker-b", "beta", "workspace_scoped"),
-                summary("W-1", "worker-a", "alpha", "workspace_scoped"),
-            ],
-            None,
-            0,
-            1,
-            fingerprint,
-        );
+        let fingerprint = workspace_worker_discovery_filter_fingerprint(TEST_WORKSPACE_ID, None, 1);
+        let public = || summary("W-2", "worker-b", "beta", "workspace_scoped");
+        let hidden = || summary("W-1", "internal", "service", "backend_internal");
+        let mut workers = (0..200).map(|_| hidden()).collect::<Vec<_>>();
+        workers.extend([
+            public(),
+            summary("W-3", "worker-c", "gamma", "backend_registry"),
+        ]);
+        let first = workspace_worker_discovery_page(workers, 1, fingerprint);
         assert_eq!(first.workers.len(), 1);
-        assert_eq!(first.workers[0].resource_key, "W-1");
         assert_eq!(
             first.workers[0].subject,
             WorkspaceWorkerSubject::RuntimeWorker {
                 runtime_id: "runtime-test".to_string(),
-                worker_id: "worker-a".to_string(),
+                worker_id: "worker-b".to_string(),
             }
         );
-        let cursor = first.next_cursor.as_deref().unwrap();
-        let offset = query_cursor_offset(Some(cursor), fingerprint).unwrap();
-        let second = workspace_worker_discovery_page(
+        let cursor = first.next_cursor.as_deref();
+        assert_eq!(discovery_after_key(cursor, fingerprint), Ok("W-2"));
+        let without_hidden = workspace_worker_discovery_page(
             vec![
-                summary("W-3", "internal", "service", "backend_internal"),
-                summary("W-2", "worker-b", "beta", "workspace_scoped"),
-                summary("W-1", "worker-a", "alpha", "workspace_scoped"),
+                public(),
+                summary("W-3", "worker-c", "gamma", "backend_registry"),
             ],
-            None,
-            offset,
             1,
             fingerprint,
         );
-        assert_eq!(second.workers[0].resource_key, "W-2");
-        assert!(second.next_cursor.is_none());
-
-        let lookup_fingerprint = workspace_worker_discovery_filter_fingerprint(Some("beta"));
-        let lookup = workspace_worker_discovery_page(
-            vec![summary("W-2", "worker-b", "beta", "workspace_scoped")],
-            Some("beta"),
-            0,
-            10,
-            lookup_fingerprint,
+        assert_eq!(first, without_hidden);
+        assert!(
+            workspace_worker_discovery_page(vec![public(), hidden()], 1, fingerprint)
+                .next_cursor
+                .is_none()
         );
-        assert_eq!(lookup.workers[0].resource_key, "W-2");
-        assert!(query_cursor_offset(Some(cursor), lookup_fingerprint).is_err());
+        for changed in [
+            workspace_worker_discovery_filter_fingerprint("other", None, 1),
+            workspace_worker_discovery_filter_fingerprint(TEST_WORKSPACE_ID, None, 2),
+        ] {
+            assert!(discovery_after_key(cursor, changed).is_err());
+        }
+        assert!(
+            discovery_after_key(Some(&format!("v1:1:{fingerprint:016x}")), fingerprint).is_err()
+        );
+    }
+
+    #[tokio::test]
+    async fn worker_discovery_resumes_matching_keys_and_surfaces_read_failure() {
+        let workspace = tempfile::tempdir().unwrap();
+        let api = test_api(workspace.path()).await;
+        for runtime in ["one", "two", "three"] {
+            seed_worker_source_member(&api, runtime, "same");
+        }
+        let find = |name: &str, cursor| {
+            discover_workspace_workers(
+                api.clone(),
+                TEST_WORKSPACE_ID.into(),
+                server_api::WorkspaceWorkerDiscoveryQuery {
+                    query: Some(name.to_owned()),
+                    cursor,
+                    limit: Some(1),
+                },
+                true,
+            )
+        };
+        let zero = find("sam", None).await.unwrap();
+        assert!(zero.workers.is_empty() && zero.next_cursor.is_none());
+        let first = find("same", None).await.unwrap();
+        assert_eq!(first.workers[0].resource_key, "W-1");
+        let cursor = first.next_cursor.unwrap();
+        assert_eq!(
+            find("other", Some(cursor.clone()))
+                .await
+                .unwrap_err()
+                .into_response()
+                .status(),
+            StatusCode::BAD_REQUEST
+        );
+        api.store
+            .delete_worker_registry(TEST_WORKSPACE_ID, &RuntimeWorkerRef::new("one", "same"))
+            .unwrap();
+        let second = find("same", Some(cursor)).await.unwrap();
+        assert_eq!(second.workers[0].resource_key, "W-2");
+        let next = second.next_cursor.unwrap();
+        let third = find("same", Some(next.clone())).await.unwrap();
+        assert_eq!(third.workers[0].resource_key, "W-3");
+        assert!(third.next_cursor.is_none());
+        api.config_store
+            .with_conn(|conn| {
+                conn.execute_batch("DROP TABLE worker_registry_observations")?;
+                Ok(())
+            })
+            .unwrap();
+        assert!(find("same", Some(next)).await.is_err());
     }
 
     #[tokio::test]
@@ -65853,13 +66158,18 @@ mod tests {
             .unwrap();
         assert!(before.is_empty());
 
-        let discovered = workspace_worker_discovery_page(
-            workers_response(api.clone()).unwrap().items,
-            Some("worker-target"),
-            0,
-            10,
-            workspace_worker_discovery_filter_fingerprint(Some("worker-target")),
-        );
+        let discovered = discover_workspace_workers(
+            api.clone(),
+            TEST_WORKSPACE_ID.into(),
+            server_api::WorkspaceWorkerDiscoveryQuery {
+                query: Some("worker-target".into()),
+                cursor: None,
+                limit: Some(10),
+            },
+            true,
+        )
+        .await
+        .unwrap();
         assert_eq!(discovered.workers.len(), 1);
         let WorkspaceWorkerSubject::RuntimeWorker {
             runtime_id,
@@ -65907,54 +66217,55 @@ mod tests {
             )
             .unwrap()
             .unwrap();
-        let target = format!(
-            "/api/w/{TEST_WORKSPACE_ID}/worker-discovery/workers?limit=1&query={target_key}"
-        );
+        let path = format!("/api/w/{TEST_WORKSPACE_ID}/worker-discovery/workers?limit=1");
         let signer = worker_runtime::auth::RuntimeRequestSourceSigner::from_identity(&identity);
-        let issue = |permission| {
-            signer
+        let request = |target: &str, permission| {
+            let proof = signer
                 .issue(
                     "server-test",
                     TEST_WORKSPACE_ID,
                     Some("worker-caller"),
                     permission,
                     "GET",
-                    &target,
+                    target,
                     b"",
                     i64::try_from(worker_runtime::auth::unix_now_seconds()).unwrap_or(i64::MAX),
                     30,
                 )
+                .unwrap();
+            Request::builder()
+                .uri(target)
+                .header(
+                    worker_runtime::auth::RUNTIME_REQUEST_SOURCE_PROOF_HEADER,
+                    proof,
+                )
+                .body(Body::empty())
                 .unwrap()
         };
-        let app = build_router(api);
-
+        let app = build_router(api.clone());
         let generic = app
             .clone()
-            .oneshot(
-                Request::builder()
-                    .uri(&target)
-                    .header(
-                        worker_runtime::auth::RUNTIME_REQUEST_SOURCE_PROOF_HEADER,
-                        issue(worker_runtime::auth::WORKSPACE_REQUEST_PERMISSION),
-                    )
-                    .body(Body::empty())
-                    .unwrap(),
-            )
+            .oneshot(request(
+                &path,
+                worker_runtime::auth::WORKSPACE_REQUEST_PERMISSION,
+            ))
             .await
             .unwrap();
         assert_eq!(generic.status(), StatusCode::UNAUTHORIZED);
-
+        let permission = worker_runtime::auth::WORKSPACE_WORKER_DISCOVERY_PERMISSION;
+        let first = app
+            .clone()
+            .oneshot(request(&path, permission))
+            .await
+            .unwrap();
+        assert_eq!(first.status(), StatusCode::OK);
+        let page: WorkspaceWorkerDiscoveryPage =
+            serde_json::from_slice(&to_bytes(first.into_body(), usize::MAX).await.unwrap())
+                .unwrap();
+        let continuation = format!("{path}&cursor={}", page.next_cursor.unwrap());
         let response = app
-            .oneshot(
-                Request::builder()
-                    .uri(&target)
-                    .header(
-                        worker_runtime::auth::RUNTIME_REQUEST_SOURCE_PROOF_HEADER,
-                        issue(worker_runtime::auth::WORKSPACE_WORKER_DISCOVERY_PERMISSION),
-                    )
-                    .body(Body::empty())
-                    .unwrap(),
-            )
+            .clone()
+            .oneshot(request(&continuation, permission))
             .await
             .unwrap();
         assert_eq!(response.status(), StatusCode::OK);
@@ -65964,6 +66275,21 @@ mod tests {
         assert_eq!(body.workers.len(), 1);
         assert_eq!(body.workers[0].resource_key, target_key);
         assert!(body.next_cursor.is_none());
+
+        // Sign the same continuation afresh after the caller loses membership.
+        api.store
+            .delete_worker_registry(
+                TEST_WORKSPACE_ID,
+                &RuntimeWorkerRef::new("runtime-test", "worker-caller"),
+            )
+            .unwrap();
+        let denied = app
+            .oneshot(request(&continuation, permission))
+            .await
+            .unwrap();
+        assert_eq!(denied.status(), StatusCode::UNAUTHORIZED);
+        let bytes = to_bytes(denied.into_body(), usize::MAX).await.unwrap();
+        assert!(!String::from_utf8_lossy(&bytes).contains("worker-target"));
     }
 
     #[tokio::test]

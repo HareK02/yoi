@@ -1292,3 +1292,132 @@ async fn tolerant_optional_http_metadata_never_relaxes_primary_status_or_managem
         assert_eq!(fixture.calls.load(Ordering::SeqCst), 2);
     }
 }
+
+#[tokio::test]
+async fn unverified_lifecycle_response_never_establishes_rejection_or_repeats_the_request() {
+    let occupied = r#"{"error":"workdir_occupied","message":"provider-secret"}"#;
+    for status in [401, 403, 404, 409] {
+        for (media, body) in [
+            (None, ""),
+            (Some("text/html"), "<html>provider-secret</html>"),
+            (Some("application/json"), "{\"provider-secret\""),
+            (
+                Some("application/json"),
+                r#"{"error":"other","message":"provider-secret"}"#,
+            ),
+            (
+                Some("application/json"),
+                r#"[null,null,"workdir_occupied","provider-secret",[],null]"#,
+            ),
+            (
+                Some("application/json"),
+                r#"{"error":"other","error":"workdir_occupied","message":"provider-secret"}"#,
+            ),
+            (Some("application/problem+json"), occupied),
+            (Some("text/plain"), occupied),
+            (None, occupied),
+        ] {
+            let client = Arc::new(RecordingWorkspaceClient::new(vec![WorkspaceResponse {
+                status,
+                content_type: media.map(String::from),
+                body: body.into(),
+            }]));
+            let tool = WorkspaceHttpWorkdirTool {
+                backend: WorkspaceHttpWorkdirBackend::new(client.clone()),
+                operation: WorkdirOperation::Attach,
+            };
+            let error = tool
+                .execute(
+                    r#"{"working_directory_id":"wd","alias":"checkout"}"#,
+                    ToolExecutionContext::default(),
+                )
+                .await
+                .unwrap_err();
+            assert!(
+                matches!(error, ToolError::ExecutionFailed(_)),
+                "{status} {media:?}: {error}"
+            );
+            let message = error.to_string();
+            assert!(message.contains(&format!("HTTP {status}")));
+            assert!(message.contains("execution outcome is not established"));
+            assert!(!message.contains("provider-secret"));
+            assert!(tool.backend.session_router.aliases().is_empty());
+            assert_eq!(client.requests().len(), 1);
+        }
+    }
+}
+
+#[test]
+fn legacy_rejection_requires_matching_code_status_and_route() {
+    use WorkdirManagementOperation as Op;
+    for (status, code, operation, conflict) in [
+        (401, "Unauthorized", Op::List, true),
+        (403, "Forbidden", Op::Create, true),
+        (404, "Not Found", Op::Cleanup, true),
+        (409, "Conflict", Op::Detach, true),
+        (409, "workdir_occupied", Op::Cleanup, false),
+        (403, "workdir_occupied", Op::Attach, false),
+        (409, "Forbidden", Op::Attach, false),
+    ] {
+        let response = WorkspaceResponse {
+            status,
+            content_type: Some("Application/JSON; charset=utf-8".into()),
+            body: serde_json::to_string(&server_api::RepositoryApiError::new(
+                status,
+                code,
+                "provider-secret",
+                vec![],
+            ))
+            .unwrap(),
+        };
+        let error = decode_response::<serde_json::Value>(response, Some(operation)).unwrap_err();
+        assert!(error.report.is_none());
+        assert!(!error.to_string().contains("provider-secret"));
+        if conflict {
+            assert!(
+                matches!(error.source, ToolError::StructuredConflict { code, .. } if code == format!("workspace_http_{status}"))
+            );
+        } else {
+            assert!(matches!(error.source, ToolError::ExecutionFailed(_)));
+        }
+    }
+}
+
+#[test]
+fn missing_or_undecodable_removal_receipt_only_directs_authorized_observation() {
+    for responses in [
+        vec![],
+        vec![response(
+            json!({"working_directory_id":"wd", "disposition":"provider-secret", "retryable":false}),
+        )],
+    ] {
+        let lost = responses.is_empty();
+        let client = Arc::new(RecordingWorkspaceClient::new(responses));
+        let error = WorkspaceHttpWorkdirBackend::new(client.clone())
+            .delete(
+                WorkdirDeleteInput {
+                    working_directory_id: "wd".into(),
+                    reason: "done".into(),
+                },
+                "original".into(),
+            )
+            .unwrap_err();
+        let message = error.to_string();
+        assert!(message.contains(if lost { "transport failed" } else { "HTTP 200" }));
+        for expected in [
+            "Do not resend",
+            "current permission",
+            "operation_id",
+            "/workdirs",
+        ] {
+            assert!(message.contains(expected));
+        }
+        assert!(!message.contains("provider-secret"));
+        assert!(!message.contains("missing response"));
+        let requests = client.requests();
+        assert_eq!(requests.len(), 1);
+        let sent: serde_json::Value =
+            serde_json::from_str(requests[0].body.as_deref().unwrap()).unwrap();
+        assert_eq!(sent["operation_id"], "original");
+    }
+}

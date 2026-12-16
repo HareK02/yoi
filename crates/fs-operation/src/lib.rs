@@ -332,6 +332,19 @@ pub trait FsAccessPolicy: Send + Sync {
         None
     }
 
+    /// Prune directories in no-follow path walks before reading their streams.
+    /// Scoped path providers must supply an owned predicate; the resolved base
+    /// includes any explicitly selected directory alias. For Glob, keep
+    /// readable parents of potentially authorized file links as well.
+    fn plain_directory_filter(
+        &self,
+        _base: &Path,
+        _resolved_base: &Path,
+        _include_file_links: bool,
+    ) -> Option<FsTraversalFilter> {
+        self.traversal_filter()
+    }
+
     /// Cooperatively stop provider-owned filesystem work. Implementations may
     /// use this for per-operation cancellation and deadlines.
     fn check_cancelled(&self) -> std::io::Result<()> {

@@ -1823,6 +1823,7 @@ async fn exercise_subject_child_management(replace: bool) {
         )
         .await;
     assert_eq!(released["state"], "disconnected");
+    assert!(released.get("binding_id").is_none());
     let absent = f.read(&subject).await;
     assert!(absent["current"].is_null(), "{absent}");
     let next = f
@@ -1840,6 +1841,27 @@ async fn exercise_subject_child_management(replace: bool) {
     );
     assert_ne!(successor, parent);
     assert_ne!(current["current"], before["current"]);
+    let path = format!("/api/w/{TEST_WORKSPACE_ID}/subjektiv/journal/release/observe");
+    let observed = f
+        .ok(
+            "POST",
+            &path,
+            json!({"worker":parent,"operation_id":"management-release-parent"}),
+        )
+        .await;
+    assert_eq!(observed["current_owner"], false);
+    assert_eq!(observed["runtime_snapshot"], "disconnected");
+    assert_eq!(observed["host_completed"], true);
+    assert_eq!(observed["host_disconnect_proof"], true);
+    assert!(observed.get("binding_id").is_none());
+    let (status, _) = f
+        .request(
+            "POST",
+            &path,
+            json!({"worker":successor,"operation_id":"management-release-parent"}),
+        )
+        .await;
+    assert_eq!(status, StatusCode::CONFLICT);
     let (status, list) = connected_worker_request(
         &f.connected.backend_url,
         &f.connected.identity,

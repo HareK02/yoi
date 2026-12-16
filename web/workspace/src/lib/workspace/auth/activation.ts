@@ -2,7 +2,7 @@ import type {
   ActivationOptionsRequest,
   PasskeyRegistrationCompleteRequest,
 } from "#lib/generated/auth-api.ts";
-import { loadWhoami, readBoundedAuthResponseJson } from "./api.ts";
+import { AuthRequestError, loadWhoami, readAuthJson } from "./api.ts";
 import { browserSession } from "./session-state.ts";
 import { normalizeActivationHandle } from "./hosting-accounts.ts";
 import {
@@ -12,6 +12,12 @@ import {
   registrationCredentialToJson,
 } from "./model.ts";
 
+export class ActivationError extends Error {
+  constructor(readonly outcome: "not-sent" | "saved" | "rejected" | "unknown") {
+    super("Activation could not be confirmed.");
+  }
+}
+
 // 一時codeは通常auth clientや本人の鍵追加APIへ渡さない。options取得はsessionではない。
 // 再開はID+codeの再入力から行い、ceremony/codeをURL・storageへ保存しない。
 // Cookieが存在しても対象はServerがcodeから決め、complete成功時だけ新sessionを受け取る。
@@ -19,7 +25,9 @@ export async function activateWithPasskey(
   handle: string,
   code: string,
   signal: AbortSignal,
+  progress?: (state: "sent" | "saved") => void,
 ): Promise<AuthUser> {
+  let outcome: ActivationError["outcome"] = "not-sent";
   const generation = browserSession.authenticationGeneration;
   const stamp = browserSession.authenticationStamp;
   // 別tabのstorage event配送より先にcredential/応答が返っても送信・適用しない。
@@ -40,6 +48,10 @@ export async function activateWithPasskey(
       body: ActivationOptionsRequest | PasskeyRegistrationCompleteRequest,
     ): Promise<unknown> => {
       assertCurrent();
+      if (path === "/api/auth/activation/complete") {
+        progress?.("sent");
+        outcome = "unknown";
+      }
       const response = await fetch(path, {
         method: "POST",
         credentials: "same-origin",
@@ -51,11 +63,7 @@ export async function activateWithPasskey(
         headers: { "content-type": "application/json" },
         body: JSON.stringify(body),
       });
-      if (!response.ok) {
-        await response.body?.cancel();
-        throw new Error("Activation rejected");
-      }
-      const result = await readBoundedAuthResponseJson(response);
+      const result = await readAuthJson(path, response);
       assertCurrent();
       return result;
     };
@@ -84,6 +92,8 @@ export async function activateWithPasskey(
     if (result.user.handle !== handle) {
       throw new Error("Activation target mismatch");
     }
+    outcome = "saved";
+    progress?.("saved");
     const current = await loadWhoami(signal);
     assertCurrent();
     if (
@@ -94,9 +104,15 @@ export async function activateWithPasskey(
       current.authentication_reference !== result.authentication_reference
     ) throw new Error("Activation session unconfirmed");
     return result.user;
-  } catch {
+  } catch (error) {
+    if (outcome !== "saved" && error instanceof AuthRequestError) {
+      if (error.evidence === "saved") outcome = "saved";
+      if (
+        error.evidence === "rejected" || error.evidence === "session-changed"
+      ) outcome = "rejected";
+    }
     // HTTP/WebAuthn/JSON例外はsecretを含む可能性があるため、本文も例外も転載しない。
-    throw new Error("Activation could not be confirmed.");
+    throw new ActivationError(outcome);
   } finally {
     code = "";
   }

@@ -316,3 +316,266 @@ async fn authenticated_subject_and_worker_identity_not_user_or_other_subject_con
     assert_eq!(after.at, legacy.at);
     assert_eq!(after.edited_by, legacy.author);
 }
+
+#[tokio::test]
+async fn browser_edit_distinguishes_required_read_failure_from_missing_post_and_failed_projection()
+{
+    let dir = tempfile::tempdir().unwrap();
+    init_clean_git_workspace(dir.path());
+    let (mut api, _) = subject_test_api_with_recording_backend(dir.path()).await;
+    let owner = seed_test_owner_api_token(&api, "edit-read");
+    let backend = browser_ticket_backend(&api).unwrap();
+    let id = backend
+        .create(ticket::NewTicket::new("Read boundary"))
+        .unwrap()
+        .id;
+    let before = backend.show(id.clone().into()).unwrap();
+    let post = &before.events[0];
+    let path = post_route(&id, &post.event_ref);
+    let edit = |body: &str| {
+        json!({
+            "expected_body_digest":crate::authority::ticket_post_body_digest(post.body.as_str()),
+            "body":body,
+        })
+    };
+    let missing = post_route(&id, &format!("{id}:999"));
+    let outsider = seed_test_api_token(api.store.as_ref(), "edit-outsider");
+    for route in [&path, &missing] {
+        for method in ["PATCH", "GET"] {
+            let denied = response(
+                &api,
+                human(&outsider, method, route, edit("denied")),
+                StatusCode::FORBIDDEN,
+            )
+            .await;
+            assert_eq!(denied["message"], "Workspace membership required");
+            assert!(!denied.to_string().contains(&id));
+        }
+    }
+    let native = format!("/api/w/{TEST_WORKSPACE_ID}/tickets/{id}/posts");
+    let missing_post = json!({"event_ref":format!("{id}:999"), "expected_body":"", "body":"absent", "author":"ignored"});
+    let absent_native = response(
+        &api,
+        human(&owner, "PATCH", &native, missing_post),
+        StatusCode::NOT_FOUND,
+    )
+    .await;
+    assert_eq!(absent_native["diagnostics"][0]["code"], "ticket_not_found");
+    let absent = response(
+        &api,
+        human(&owner, "PATCH", &missing, edit("absent")),
+        StatusCode::NOT_FOUND,
+    )
+    .await;
+    assert_eq!(absent["diagnostics"][0]["code"], "ticket_not_found");
+    response(
+        &api,
+        human(&owner, "PATCH", &path, edit(post.body.as_str())),
+        StatusCode::OK,
+    )
+    .await;
+    assert_eq!(backend.show(id.clone().into()).unwrap(), before);
+
+    // Fail the real SQLite show only after browser admission, digest and backend open.
+    api.ticket_edit_before_read = Some(|api| {
+        rusqlite::Connection::open(&api.config.database_path)
+            .unwrap()
+            .execute_batch("ALTER TABLE typed_ticket_labels RENAME TO hidden_labels")
+            .unwrap();
+    });
+    let failed = response(
+        &api,
+        human(&owner, "PATCH", &path, edit("not written")),
+        StatusCode::INTERNAL_SERVER_ERROR,
+    )
+    .await;
+    assert_eq!(
+        failed["diagnostics"][0]["code"],
+        "ticket_post_preimage_unavailable"
+    );
+    assert!(!failed.to_string().contains("typed_ticket_labels"));
+    let diagnostic = failed["diagnostics"][0]["message"].as_str().unwrap();
+    let reference = diagnostic.split_whitespace().last().unwrap();
+    assert!(Uuid::parse_str(reference).is_ok());
+    assert!(failed["message"].as_str().unwrap().contains(reference));
+    assert!(!failed.to_string().contains(&id));
+    let db = rusqlite::Connection::open(&api.config.database_path).unwrap();
+    db.execute_batch("ALTER TABLE hidden_labels RENAME TO typed_ticket_labels")
+        .unwrap();
+    api.ticket_edit_before_read = None;
+    assert_eq!(backend.show(id.clone().into()).unwrap(), before);
+
+    // Only the subsequent detail projection needs migration metadata.
+    db.execute_batch("ALTER TABLE ticket_objective_origins RENAME TO hidden_origins")
+        .unwrap();
+    let projected = response(
+        &api,
+        human(&owner, "PATCH", &path, edit("saved")),
+        StatusCode::INTERNAL_SERVER_ERROR,
+    )
+    .await;
+    assert_eq!(
+        projected["diagnostics"][0]["code"],
+        "ticket_post_projection_unavailable"
+    );
+    assert!(!projected.to_string().contains("ticket_objective_origins"));
+    let current = response(
+        &api,
+        human(&owner, "GET", &path, Value::Null),
+        StatusCode::OK,
+    )
+    .await;
+    assert_eq!(current["event_ref"], post.event_ref);
+    assert_eq!(current["body"], "saved");
+    assert_eq!(current["body_truncated"], false);
+}
+
+#[tokio::test]
+async fn signed_edit_distinguishes_editor_denial_from_denied_projection_after_commit() {
+    let dir = tempfile::tempdir().unwrap();
+    init_clean_git_workspace(dir.path());
+    let (mut api, _) = subject_test_api_with_recording_backend(dir.path()).await;
+    configure_runtime_request_auth(
+        &mut api,
+        &EMBEDDED_RUNTIME_REQUEST_IDENTITY,
+        EMBEDDED_WORKER_RUNTIME_ID,
+    );
+    let (subject, writer) = participant(&api, "projection-writer").await;
+    // Allow the post itself, not the independent relation read required by detail.
+    set_test_subject_policy_as_owner(
+        &api,
+        &subject,
+        test_operation_assignment(&api, &["ticket.read", "ticket.edit_post"]),
+        Default::default(),
+    );
+    let backend = browser_ticket_backend(&api).unwrap();
+    let id = backend
+        .create(ticket::NewTicket::new("Private detail"))
+        .unwrap()
+        .id;
+    let mut event = ticket::NewTicketEvent::new(TicketEventKind::Comment, "Original text");
+    event.author = Some(format!("worker:{}/{}", writer.runtime_id, writer.worker_id));
+    backend.add_event(id.clone().into(), event).unwrap();
+    let ticket = backend.show(id.clone().into()).unwrap();
+    let post = ticket.events.last().unwrap();
+    let path = post_route(&id, &post.event_ref);
+    let signed = |worker: &RuntimeWorkerRef, method: &str, body: Vec<u8>| {
+        runtime_source_request(
+            &EMBEDDED_RUNTIME_REQUEST_IDENTITY,
+            Some(&worker.worker_id),
+            method,
+            &path,
+            body,
+        )
+    };
+    let patch = |worker: &RuntimeWorkerRef, body: &str| {
+        signed(worker, "PATCH", serde_json::to_vec(&json!({
+        "expected_body_digest": crate::authority::ticket_post_body_digest(post.body.as_str()), "body": body,
+    })).unwrap())
+    };
+    let (other_subject, other) = participant(&api, "projection-other").await;
+    extend_test_subject_operations(&api, &other_subject, &["ticket.edit_post"]);
+    let denied = response(&api, patch(&other, "not allowed"), StatusCode::FORBIDDEN).await;
+    assert!(
+        !denied
+            .to_string()
+            .contains("ticket_post_projection_unavailable")
+    );
+    let before = response(&api, signed(&writer, "GET", vec![]), StatusCode::OK).await;
+    assert_eq!(before["body"], "Original text");
+    let projected = response(
+        &api,
+        patch(&writer, "Saved privately"),
+        StatusCode::FORBIDDEN,
+    )
+    .await;
+    let current = response(&api, signed(&writer, "GET", vec![]), StatusCode::OK).await;
+    assert_eq!(current["event_ref"], post.event_ref);
+    assert_eq!(current["body"], "Saved privately");
+    assert_eq!(current["body_truncated"], false);
+    assert_eq!(
+        projected["diagnostics"][0]["code"], "ticket_post_projection_unavailable",
+        "{projected}"
+    );
+    let message = projected["message"].as_str().unwrap();
+    assert!(message.contains("transaction succeeded"));
+    assert!(Uuid::parse_str(message.split_whitespace().last().unwrap()).is_ok());
+    for private in [
+        id.as_str(),
+        "Private detail",
+        "Saved privately",
+        "parent_link",
+        "ticket.relation.read",
+    ] {
+        assert!(!projected.to_string().contains(private));
+    }
+}
+
+#[tokio::test]
+async fn native_edit_discloses_ticket_specific_read_failures_only_with_current_access() {
+    let dir = tempfile::tempdir().unwrap();
+    init_clean_git_workspace(dir.path());
+    let (mut api, _) = subject_test_api_with_recording_backend(dir.path()).await;
+    configure_runtime_request_auth(
+        &mut api,
+        &EMBEDDED_RUNTIME_REQUEST_IDENTITY,
+        EMBEDDED_WORKER_RUNTIME_ID,
+    );
+    let (subject, worker) = participant(&api, "no-ticket-permissions").await;
+    set_test_subject_policy_as_owner(&api, &subject, Default::default(), Default::default());
+    let backend = browser_ticket_backend(&api).unwrap();
+    let id = backend
+        .create(ticket::NewTicket::new("Restricted"))
+        .unwrap()
+        .id;
+    let before = backend.show(id.clone().into()).unwrap();
+    let post = &before.events[0];
+    let request = |reference: &str, event_ref: &str| {
+        let edit = json!({"event_ref":event_ref, "expected_body":post.body.as_str(), "body":"change", "author":"ignored"});
+        runtime_source_request(
+            &EMBEDDED_RUNTIME_REQUEST_IDENTITY,
+            Some(&worker.worker_id),
+            "PATCH",
+            &format!("/api/w/{TEST_WORKSPACE_ID}/tickets/{reference}/posts"),
+            serde_json::to_vec(&edit).unwrap(),
+        )
+    };
+    let missing_ticket = response(
+        &api,
+        request("T-999999", "unknown-post"),
+        StatusCode::NOT_FOUND,
+    )
+    .await;
+    let missing_post = response(&api, request(&id, "unknown-post"), StatusCode::NOT_FOUND).await;
+    assert_eq!(missing_post["diagnostics"][0]["code"], "ticket_not_found");
+    assert_eq!(missing_ticket, missing_post);
+
+    // Break decoding for just this Ticket while leaving identity and grants readable.
+    let db = rusqlite::Connection::open(&api.config.database_path).unwrap();
+    db.execute("INSERT INTO typed_ticket_labels (workspace_id, ticket_id, ordinal, label) VALUES (?1, ?2, 0, CAST(X'FF' AS TEXT))", [TEST_WORKSPACE_ID, &id]).unwrap();
+    assert!(matches!(
+        backend.show(id.clone().into()),
+        Err(ticket::TicketError::Sqlite(_))
+    ));
+    let hidden = response(&api, request(&id, "unknown-post"), StatusCode::NOT_FOUND).await;
+    assert_eq!(hidden, missing_ticket);
+    extend_test_subject_operations(&api, &subject, &["ticket.read", "ticket.edit_post"]);
+    let failed = response(
+        &api,
+        request(&id, &post.event_ref),
+        StatusCode::INTERNAL_SERVER_ERROR,
+    )
+    .await;
+    assert_eq!(
+        failed["diagnostics"][0]["code"],
+        "ticket_post_preimage_unavailable"
+    );
+    let message = failed["message"].as_str().unwrap();
+    assert!(Uuid::parse_str(message.split_whitespace().last().unwrap()).is_ok());
+    db.execute(
+        "DELETE FROM typed_ticket_labels WHERE workspace_id=?1 AND ticket_id=?2 AND ordinal=0",
+        [TEST_WORKSPACE_ID, &id],
+    )
+    .unwrap();
+    assert_eq!(backend.show(id.into()).unwrap(), before);
+}

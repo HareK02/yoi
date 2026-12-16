@@ -2082,7 +2082,7 @@ pub trait ServerApi {
         "/api/w/{workspace_id}/skills",
         status = 200,
         error_status = 400,
-        additional_error_statuses = [401, 403, 404, 500],
+        additional_error_statuses = [401, 403, 404, 409, 500, 502],
         bearer_auth = true,
         browser_auth = true
     )]
@@ -2095,7 +2095,7 @@ pub trait ServerApi {
         "/api/w/{workspace_id}/skills/lint",
         status = 200,
         error_status = 400,
-        additional_error_statuses = [401, 403, 404, 500],
+        additional_error_statuses = [401, 403, 404, 409, 500, 502],
         bearer_auth = true,
         browser_auth = true
     )]
@@ -2108,7 +2108,7 @@ pub trait ServerApi {
         "/api/w/{workspace_id}/skills/{name}",
         status = 200,
         error_status = 404,
-        additional_error_statuses = [400, 401, 403, 500],
+        additional_error_statuses = [400, 401, 403, 409, 500, 502],
         bearer_auth = true,
         browser_auth = true
     )]
@@ -2121,7 +2121,7 @@ pub trait ServerApi {
         "/api/w/{workspace_id}/skills/{name}/activate",
         status = 200,
         error_status = 404,
-        additional_error_statuses = [400, 401, 403, 409, 500],
+        additional_error_statuses = [400, 401, 403, 409, 500, 502],
         bearer_auth = true,
         browser_auth = true,
     )]

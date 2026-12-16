@@ -166,6 +166,7 @@ impl HttpClientError for DecodedError {
             }
             DecodeFailure::Corrupt(ContractError::TooLarge) => {
                 Err(ClientFailure::ResponseTooLarge {
+                    status,
                     limit: budget().bytes(),
                 })
             }
@@ -418,6 +419,7 @@ async fn generated_client_hook_uses_actual_metadata_and_preserves_unknown_corrup
     assert!(matches!(
         client.wire("large".into()).await,
         Err(ClientError::Failure(ClientFailure::ResponseTooLarge {
+            status: 403,
             limit: 4096
         }))
     ));
@@ -430,6 +432,7 @@ async fn generated_client_hook_uses_actual_metadata_and_preserves_unknown_corrup
     assert!(matches!(
         small_client.problem().await,
         Err(ClientError::Failure(ClientFailure::ResponseTooLarge {
+            status: 403,
             limit: 128
         }))
     ));

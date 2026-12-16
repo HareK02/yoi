@@ -1,4 +1,5 @@
-import { loadWhoami, readBoundedAuthResponseJson } from "./api.ts";
+import { savedPasskeyMessage } from "./operation.ts";
+import { AuthRequestError, loadWhoami, readAuthJson } from "./api.ts";
 import { browserSession } from "./session-state.ts";
 import { normalizeActivationHandle } from "./hosting-accounts.ts";
 import {
@@ -19,19 +20,25 @@ type Owner = Pick<AuthUser, "user_id" | "account_id">;
 export class AdditionCodeError extends Error {
   constructor(
     readonly kind:
+      | "not-sent"
       | "recent-auth"
       | "rejected"
+      | "saved"
       | "unconfirmed"
       | "session-changed",
   ) {
     super(
-      kind === "recent-auth"
+      kind === "saved"
+        ? savedPasskeyMessage
+        : kind === "not-sent"
+        ? "Registration completion was not sent. Check the account ID, code and passkey prompt."
+        : kind === "recent-auth"
         ? "Verify your identity with a passkey, then generate the code."
         : kind === "session-changed"
         ? "The signed-in account or session changed. Refresh before continuing."
         : kind === "rejected"
         ? "The request was rejected. Check the code, account ID and destination, or generate a new code."
-        : "The result could not be confirmed. Check status or try passkey login before starting again.",
+        : "The result could not be confirmed. Check the current code or registered keys in Account. Do not repeat an uncertain request.",
     );
   }
 }
@@ -97,26 +104,18 @@ async function request(
       : { "content-type": "application/json" },
     body: body === undefined ? undefined : JSON.stringify(body),
   });
-  if (!response.ok) {
-    let recent = false;
-    try {
-      const value = record(await readBoundedAuthResponseJson(response));
-      recent = Array.isArray(value.diagnostics) &&
-        value.diagnostics.some((d: unknown) =>
-          record(d).code === "passkey_recent_authentication_required"
-        );
-    } catch {
-      /* Never expose secret-bearing response bodies or transport errors. */
-    }
-    throw new AdditionCodeError(
-      recent
-        ? "recent-auth"
-        : response.status >= 500
-        ? "unconfirmed"
-        : "rejected",
+  try {
+    return await readAuthJson(
+      path,
+      response,
+      body === undefined ? "GET" : "POST",
     );
+  } catch (error) {
+    if (error instanceof AuthRequestError && error.evidence !== "unknown") {
+      throw new AdditionCodeError(error.evidence);
+    }
+    throw error;
   }
-  return await readBoundedAuthResponseJson(response);
 }
 async function owned<T>(
   owner: Owner,
@@ -216,9 +215,11 @@ export async function redeemAdditionCode(
   handle: string,
   code: string,
   signal: AbortSignal,
+  progress?: (state: "sent" | "saved") => void,
 ): Promise<AuthUser> {
   const check = guard(signal);
   let completionSent = false;
+  let saved = false;
   try {
     handle = normalizeActivationHandle(handle);
     if (window.isSecureContext !== true || !code || code.length > 4096) {
@@ -244,12 +245,15 @@ export async function redeemAdditionCode(
       challenge_id,
       credential: registrationCredentialToJson(credential),
     };
+    progress?.("sent");
     completionSent = true;
     const result = parseAuthUserResponse(
       await request("/api/auth/passkeys/addition-code/complete", signal, body),
     );
     check();
     if (result.user.handle !== handle) throw new Error();
+    saved = true;
+    progress?.("saved");
     const current = await loadWhoami(signal);
     check();
     if (
@@ -260,8 +264,9 @@ export async function redeemAdditionCode(
     ) throw new Error();
     return result.user;
   } catch (error) {
+    if (saved) throw new AdditionCodeError("saved");
     if (error instanceof AdditionCodeError) throw error;
-    throw new AdditionCodeError(completionSent ? "unconfirmed" : "rejected");
+    throw new AdditionCodeError(completionSent ? "unconfirmed" : "not-sent");
   } finally {
     code = "";
   }

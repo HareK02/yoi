@@ -600,6 +600,59 @@ impl std::fmt::Debug for RuntimeOwnedWorkspaceClient {
 }
 
 #[cfg(feature = "http-server")]
+fn observation_authorization_response(
+    response: Result<(), server_api::client_support::ClientError<server_api::RepositoryApiError>>,
+) -> Result<WorkspaceResponse, WorkspaceClientError> {
+    use api_macros::reqwest::ClientFailure;
+    use server_api::client_support::ClientError;
+    use workdir::authorization::{
+        HostAuthorizationClassification as C, HostAuthorizationFailure as F,
+        HostAuthorizationReason as R,
+    };
+
+    // Preserve the decoded unit and the closed failure before the generic
+    // adapter turns them into 200/null and an opaque request string.
+    match response {
+        Ok(()) => Ok(WorkspaceResponse {
+            status: 204,
+            content_type: None,
+            body: String::new(),
+        }),
+        Err(ClientError::Failure(failure)) => {
+            let (classification, reason) = match failure {
+                ClientFailure::Timeout | ClientFailure::BodyTimeout { .. } => {
+                    (C::OutcomeUnknown, R::OutcomeUnknown)
+                }
+                ClientFailure::Connect
+                | ClientFailure::Transport
+                | ClientFailure::BodyTransport { .. } => (C::Transport, R::Transport),
+                ClientFailure::Authorization => (C::Unavailable, R::HostUnavailable),
+                ClientFailure::RequestEncoding => (C::RequestFailed, R::RequestFailed),
+                _ => (C::InvalidResponse, R::ResponseInvalid),
+            };
+            Err(WorkspaceClientError::AuthorizationFailed(F::local(
+                classification,
+                reason,
+            )))
+        }
+        Err(ClientError::Public { status, error }) => {
+            if let Some(diagnostic) = error.authorization.filter(|d| {
+                d.is_consistent()
+                    && matches!(
+                        (d.classification, status.as_u16()),
+                        (C::Denied, 401 | 403) | (C::Unavailable, 503) | (C::RequestFailed, 500)
+                    )
+            }) {
+                return Err(WorkspaceClientError::AuthorizationFailed(diagnostic));
+            }
+            Err(WorkspaceClientError::AuthorizationRejected {
+                status: status.as_u16(),
+            })
+        }
+    }
+}
+
+#[cfg(feature = "http-server")]
 fn generated_workspace_response<
     T: serde::Serialize,
     E: serde::Serialize + api_macros::HttpError,
@@ -774,16 +827,15 @@ impl WorkspaceClient for RuntimeOwnedWorkspaceClient {
                             runtime_id,
                             worker_id,
                             permission,
-                        } => generated_workspace_response(
-                            client
-                                .worker_control_authorize(
-                                    workspace_id,
-                                    runtime_id,
-                                    worker_id,
-                                    permission,
-                                )
-                                .await,
-                        ),
+                        } => {
+                            let observe = permission == "observe";
+                            let result = client.worker_control_authorize(workspace_id, runtime_id, worker_id, permission).await;
+                            if observe {
+                                observation_authorization_response(result)
+                            } else {
+                                generated_workspace_response(result)
+                            }
+                        }
                         WorkspaceServerOperation::WorkerControlSpawn(request) => {
                             generated_workspace_response(
                                 client.worker_control_spawn(workspace_id, request).await.map_err(|error| match error {
@@ -2213,6 +2265,33 @@ mod tests {
 mod authorization_transport_tests {
     use super::*;
     use workdir::authorization::HostAuthorizationClassification as C;
+
+    #[test]
+    fn observation_target_preserves_timeout_and_decode_failures() {
+        use api_macros::reqwest::ClientFailure;
+        for (failure, expected) in [
+            (ClientFailure::Timeout, C::OutcomeUnknown),
+            (ClientFailure::Connect, C::Transport),
+            (
+                ClientFailure::ErrorResponseDecode { status: 403 },
+                C::InvalidResponse,
+            ),
+            (
+                ClientFailure::UnexpectedBody { status: 204 },
+                C::InvalidResponse,
+            ),
+            (
+                ClientFailure::BodyTimeout { status: 403 },
+                C::OutcomeUnknown,
+            ),
+            (ClientFailure::BodyTransport { status: 403 }, C::Transport),
+        ] {
+            let result = observation_authorization_response(Err(failure.into()));
+            assert!(
+                matches!(result, Err(WorkspaceClientError::AuthorizationFailed(d)) if d.classification == expected)
+            );
+        }
+    }
 
     #[test]
     fn authorization_transport_preserves_typed_uncertainty_without_source_text() {

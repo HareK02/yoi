@@ -118,3 +118,106 @@ pub(super) fn project<'a>(
         post.editable = editor.is_some_and(|editor| editor.can_edit(post));
     }
 }
+
+// A failed load can be specific to one Ticket. Only disclose that failure to
+// a current reader/editor. Resolve identity without reloading the broken body;
+// never use this check as authorization for a write.
+fn can_disclose_read_failure(
+    api: &WorkspaceApi,
+    context: Option<&server_api::ServerRequestContext>,
+    source: Option<&WorkerMutationSource>,
+    id: &TicketIdOrSlug,
+) -> bool {
+    let Some(source) = source else {
+        return context
+            .and_then(|ctx| ctx.actor.as_ref())
+            .is_some_and(|actor| {
+                matches!(
+                    api.store
+                        .workspace_account_has_access(api.workspace_id(), &actor.account_id),
+                    Ok(true)
+                )
+            });
+    };
+    let reference = match id {
+        TicketIdOrSlug::Id(value) | TicketIdOrSlug::Slug(value) | TicketIdOrSlug::Query(value) => {
+            value
+        }
+    };
+    let Ok(ticket_id) = resolve_workspace_ticket_reference(api, api.workspace_id(), reference)
+    else {
+        return false;
+    };
+    ["ticket.read", "ticket.edit_post"]
+        .into_iter()
+        .all(|operation| {
+            matches!(
+                subject_authorization::authorize_scope(
+                    api,
+                    source,
+                    &server_api::authorization::OperationAuthorizationRequest {
+                        operation: operation.into(),
+                        resource: server_api::authorization::PermissionResource::Ticket {
+                            workspace_id: api.workspace_id().into(),
+                            ticket_id: ticket_id.clone(),
+                        },
+                    },
+                ),
+                Ok(Some(_))
+            )
+        })
+}
+
+pub(super) fn preimage_error(
+    api: &WorkspaceApi,
+    context: Option<&server_api::ServerRequestContext>,
+    source: Option<&WorkerMutationSource>,
+    id: &TicketIdOrSlug,
+    event_ref: &str,
+    error: ticket::TicketError,
+) -> ApiError {
+    if matches!(
+        error,
+        ticket::TicketError::NotFound(_) | ticket::TicketError::Ambiguous { .. }
+    ) || !can_disclose_read_failure(api, context, source, id)
+    {
+        return Error::Ticket(ticket::TicketError::NotFound(event_ref.to_owned())).into();
+    }
+    read_failure(
+        "ticket_post_preimage_unavailable",
+        "Could not read the Ticket before editing; this edit was not attempted.",
+        Error::Store,
+    )
+}
+
+pub(super) fn projection_error(error: ApiError) -> ApiError {
+    // A successful transaction can also be a no-op. A later read is not a receipt.
+    read_failure(
+        "ticket_post_projection_unavailable",
+        "Edit transaction succeeded but Ticket detail is unavailable. Read the same post with current access; do not edit again to verify. Later edits may obscure this result.",
+        if api_error_status(&error.error) == StatusCode::FORBIDDEN {
+            Error::WorkspacePermissionDenied
+        } else {
+            Error::Store
+        },
+    )
+}
+
+fn read_failure(
+    code: &'static str,
+    explanation: &'static str,
+    classify: fn(String) -> Error,
+) -> ApiError {
+    // Correlate without disclosing raw storage errors, identifiers or post content.
+    let reference = Uuid::now_v7();
+    tracing::warn!(code, %reference, "Ticket post read failed");
+    let message = format!("{explanation} Reference: {reference}");
+    ApiError::with_diagnostics(
+        classify(message.clone()),
+        vec![settings_diagnostic(
+            code,
+            HostDiagnosticSeverity::Error,
+            message,
+        )],
+    )
+}

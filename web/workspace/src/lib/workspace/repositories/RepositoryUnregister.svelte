@@ -1,11 +1,23 @@
+<script module lang="ts">
+  import type { RepositoryUnregisterResult } from '#lib/workspace/api/repositories.ts';
+  // SPA内で送信中に再入した場合も同じ応答を待つ。storageからPOSTは作らない。
+  const inFlight = new Map<string, Promise<RepositoryUnregisterResult>>();
+</script>
+
 <script lang="ts">
   import { onDestroy, onMount, tick, untrack } from 'svelte';
-  import type { RepositoryDetailResponse, UnregisterWorkspaceRepositoryResponse } from '#lib/generated/repository-api.ts';
-  import { loadWorkspaceRepositoryDetail, unregisterWorkspaceRepository } from '#lib/workspace/api/repositories.ts';
-  import { clearPendingUnregister, loadPendingUnregister, savePendingUnregister, unregisterBlockerAction, unregisterResponseMatches, type PendingUnregister } from './unregister.ts';
+  import type { RepositoryDetailResponse, RepositoryUnregisterBlocker } from '#lib/generated/repository-api.ts';
+  import { inspectUnregisterTarget, unregisterWorkspaceRepository } from '#lib/workspace/api/repositories.ts';
+  import {
+    clearPendingUnregister, loadPendingUnregister, recordUnregisterOutcome, savePendingUnregister,
+    unregisterBlockerAction, unregisterResponseMatches, validUnregisterId,
+    type PendingUnregister, type UnregisterOutcome,
+  } from './unregister.ts';
 
-  let { workspaceId, canManage, selectedKey = $bindable(null), locked = $bindable(true), onUnregistered, onClose }: {
+  let { workspaceId, displayedKey, displayedRegistration, canManage, selectedKey = $bindable(null), locked = $bindable(true), onUnregistered, onClose }: {
     workspaceId: string;
+    displayedKey: string;
+    displayedRegistration: string | null;
     canManage: boolean;
     selectedKey: string | null;
     locked: boolean;
@@ -16,181 +28,187 @@
   let restored = $state(false);
   let storageError = $state<string | null>(null);
   let detail = $state.raw<RepositoryDetailResponse | null>(null);
-  let detailError = $state<string | null>(null);
-  let inspecting = $state(false);
-  let inspectionVersion = $state(0);
+  let inspection = $state<'idle' | 'loading' | 'absent' | 'unavailable' | 'denied'>('idle');
   let operation = $state.raw<PendingUnregister | null>(null);
-  let outcome = $state.raw<UnregisterWorkspaceRepositoryResponse | null>(null);
-  let phase = $state<'ready' | 'pending' | 'unknown' | 'denied' | 'rejected'>('ready');
-  let requestError = $state<string | null>(null);
-  let replayRejection = $state<'denied' | 'rejected' | null>(null);
-  let panel = $state<HTMLElement | undefined>(undefined);
+  let outcome = $state<UnregisterOutcome | 'pending' | 'unknown' | null>(null);
+  let blockers = $state.raw<RepositoryUnregisterBlocker[]>([]);
+  let localOnly = $state(false);
+  const canConfirm = $derived(!locked && canManage && detail && detail.item.repository_key === displayedKey && detail.registration_id === displayedRegistration && outcome !== 'denied');
+  let panel = $state<HTMLElement>();
   let alive = true;
+  let version = 0;
   onDestroy(() => { alive = false; });
 
   onMount(() => {
     try {
-      operation = loadPendingUnregister(sessionStorage, workspaceId);
-      if (operation) {
-        selectedKey = operation.repositoryKey;
-        phase = 'unknown';
+      const saved = loadPendingUnregister(sessionStorage, workspaceId);
+      locked = saved !== null;
+      if (saved) {
+        const { observed, ...original } = saved;
+        operation = original;
+        selectedKey = original.repositoryKey;
+        localOnly = !!observed;
+        outcome = observed ?? 'unknown';
+        const pending = inFlight.get(JSON.stringify(original));
+        if (pending && !observed) void receive(original, pending, true);
       }
-      locked = operation !== null;
       restored = true;
-    } catch (error) {
-      storageError = error instanceof Error ? error.message : 'Saved unregister request could not be read. Reconcile the earlier request before submitting another.';
+    } catch {
+      storageError = 'The saved request could not be read. Check with the Workspace administrator before starting another unregister operation.';
       locked = true;
     }
   });
 
   $effect(() => {
     const key = selectedKey;
-    const workspace = workspaceId;
-    void inspectionVersion;
-    if (!restored || !key || untrack(() => operation)) return;
-    let current = true;
-    detail = null;
-    detailError = null;
-    outcome = null;
-    phase = 'ready';
-    requestError = null;
-    inspecting = true;
-    void tick().then(() => { if (current) panel?.focus(); });
-    void loadWorkspaceRepositoryDetail(fetch, workspace, key).then(result => {
-      if (!current) return;
-      inspecting = false;
-      if (result.data?.workspace_id !== workspace || result.data?.item.repository_key !== key) {
-        detailError = result.error ?? 'The current registration could not be verified. Refresh before unregistering.';
-        return;
-      }
-      detail = result.data;
-    });
-    return () => { current = false; };
+    if (!restored || !key) return;
+    void tick().then(() => panel?.focus());
+    if (!untrack(() => operation)) void inspect(key);
+    return () => { version++; };
   });
+
+  async function inspect(key: string) {
+    const check = ++version;
+    detail = null;
+    inspection = 'loading';
+    const result = await inspectUnregisterTarget(fetch, workspaceId, key);
+    if (!alive || check !== version || selectedKey !== key) return;
+    const data = result.data;
+    if (data?.workspace_id === workspaceId && data.item.repository_key === key && validUnregisterId(data.registration_id)) {
+      detail = data;
+      inspection = 'idle';
+      return;
+    }
+    const failure = result.receipt?.kind === 'problem' ? result.receipt.problem.yoi_failure : null;
+    if (result.status === 404 && failure?.reason === 'unknown_repository' &&
+        'operation' in failure.details && failure.details.operation === 'summary_by_key') {
+      inspection = 'absent';
+    } else {
+      inspection = result.status === 401 || result.status === 403 ? 'denied' : 'unavailable';
+    }
+  }
 
   function close() {
     if (locked || !selectedKey) return;
     const key = selectedKey;
     selectedKey = null;
     detail = null;
+    operation = null;
     outcome = null;
+    blockers = [];
     onClose(key);
   }
 
   async function unregister() {
-    if (!restored || !canManage || storageError || phase === 'pending') return;
-    // Only an explicit confirmation of freshly loaded registration creates a key.
-    // Unknown (including remount/reload) reuses the complete retained request.
-    const isReplay = operation !== null;
-    const captured = operation ?? (detail ? {
+    if (!restored || !canConfirm || storageError || !detail ||
+        detail.workspace_id !== workspaceId || detail.item.repository_key !== selectedKey) return;
+    const captured = {
       workspaceId,
       repositoryKey: detail.item.repository_key,
       request: { expected_registration_id: detail.registration_id, operation_key: crypto.randomUUID() },
-    } : null);
-    if (!captured) return;
+    };
+    locked = true;
     try { savePendingUnregister(sessionStorage, captured); }
     catch {
-      storageError = 'The request could not be saved for safe replay. Nothing was sent. Restore session storage before unregistering.';
-      locked = true;
+      storageError = 'The request could not be saved safely. Nothing was sent. Check the earlier request before unregistering.';
       return;
     }
     operation = captured;
-    locked = true;
-    phase = 'pending';
-    requestError = null;
-    replayRejection = null;
-    outcome = null;
-    const result = await unregisterWorkspaceRepository(fetch, captured.workspaceId, captured.repositoryKey, captured.request);
+    blockers = [];
+    detail = null;
+    const pending = unregisterWorkspaceRepository(fetch, workspaceId, captured.repositoryKey, captured.request);
+    const key = JSON.stringify(captured);
+    inFlight.set(key, pending);
+    try { await receive(captured, pending, false); }
+    finally { inFlight.delete(key); }
+  }
+
+  async function receive(captured: PendingUnregister, pending: Promise<RepositoryUnregisterResult>, revisit: boolean) {
+    outcome = 'pending';
+    const result = await pending;
     if (result.kind === 'unknown' || (result.kind === 'result' && !unregisterResponseMatches(captured, result.data))) {
+      if (alive) outcome = 'unknown';
+      return;
+    }
+    // 元のPOSTだけが確定できる。後続のGET、失権、清掃例外から結果を作り直さない。
+    const confirmed = result.kind === 'result' ? result.data.outcome : result.kind;
+    if (alive) {
+      outcome = confirmed;
+      if (result.kind === 'result') blockers = result.data.blockers;
+    }
+    try {
+      if (!revisit) recordUnregisterOutcome(sessionStorage, captured, confirmed);
       if (!alive) return;
-      phase = 'unknown';
-      requestError = result.kind === 'unknown' ? result.error : 'The response did not match the saved request.';
+      clearPendingUnregister(sessionStorage, captured, confirmed);
+    } catch {
+      if (alive) storageError = 'Local cleanup could not be confirmed. Further unregister operations are on hold. Check with the Workspace administrator.';
       return;
     }
-    // A rejection settles this attempt, not an earlier unknown attempt. Only a
-    // matching typed result can release a previously retained request.
-    if (isReplay && result.kind !== 'result') {
-      if (!alive) return;
-      phase = 'unknown';
-      replayRejection = result.kind;
-      requestError = result.error;
-      return;
-    }
-    try { clearPendingUnregister(sessionStorage, captured.workspaceId); }
-    catch {
-      if (!alive) return;
-      phase = 'unknown';
-      storageError = 'The saved request could not be cleared. Reconcile this same request before starting another unregister operation.';
-      return;
-    }
-    if (!alive) return;
-    operation = null;
-    locked = false;
-    if (result.kind !== 'result') {
-      phase = result.kind;
-      requestError = result.error;
-      return;
-    }
-    outcome = result.data;
-    phase = 'ready';
-    if (result.data.outcome === 'unregistered') {
-      selectedKey = null;
-      detail = null;
-      await onUnregistered(captured.repositoryKey);
+    if (confirmed === 'unregistered') {
+      if (!revisit && canManage) await onUnregistered(captured.repositoryKey);
+    } else {
+      locked = false;
     }
   }
 </script>
 
-{#if storageError}
+{#if storageError && (!restored || !selectedKey)}
   <p class="section-state error" role="alert">{storageError}</p>
 {/if}
-{#if selectedKey}
-  <section class="settings-repository-unregister" aria-labelledby="unregister-heading" bind:this={panel} tabindex="-1" aria-busy={inspecting || phase === 'pending'}>
-    <h2 id="unregister-heading">Unregister <code>{selectedKey}</code></h2>
-    <p>Remove only this Repository registration from this Workspace. Remote Git repositories, local source directories, Workdirs, SSH credentials and pinned host keys are not deleted.</p>
-    {#if detail}
-      <p class="settings-repository-unregister-source"><span>Source</span> <code>{detail.item.source.uri}</code></p>
+{#if restored && selectedKey}
+  <section class="settings-repository-unregister" aria-labelledby="unregister-heading" bind:this={panel} tabindex="-1" aria-busy={inspection === 'loading' || outcome === 'pending'}>
+    <h2 id="unregister-heading">{#if operation && (locked || !canManage)}Unregister request{:else}Unregister <code>{selectedKey}</code>{/if}</h2>
+    {#if operation && operation.repositoryKey !== displayedKey}
+      <p role="status">This request concerns a different Repository. Registration checks here apply to the original request’s Repository, not the one on this page.</p>
     {/if}
-    {#if inspecting}
+    {#if localOnly}
+      <p role="status">Previous response recorded in this tab only, not verified with the server. Local cleanup is incomplete. Further unregister operations are on hold.</p>
+    {/if}
+    {#if outcome === 'pending'}
+      <p role="status">Unregistering…</p>
+    {:else if outcome === 'unknown'}
+      <p role="alert">The original result is unknown. Do not send another request. Ask the Workspace administrator to investigate.</p>
+    {:else if outcome === 'denied'}
+      <p role="alert">Permission denied. The original request was refused. Ask the Workspace administrator to review your access.</p>
+    {:else if outcome === 'rejected'}
+      <p role="alert">The original request was rejected. It did not remove the registration.</p>
+    {:else if outcome === 'blocked'}
+      <p role="alert">References blocked the original request. It did not remove the registration.</p>
+      {#if blockers.length && canManage}<ul>{#each blockers as blocker}<li>{unregisterBlockerAction(blocker)}</li>{/each}</ul>{/if}
+    {:else if outcome === 'conflict'}
+      <p role="alert">The registration changed, is no longer present, or the operation key conflicts. Nothing was removed by the original request.</p>
+    {:else if outcome === 'unregistered'}
+      <p role="status">The original registration was unregistered. A later registration under the same key is not affected.</p>
+    {/if}
+    {#if storageError}<p class="section-state error" role="alert">{storageError}</p>{/if}
+    {#if operation && outcome !== 'pending'}
+      <p>Checking the current registration cannot retrieve a receipt for the original request.</p>
+    {/if}
+    {#if inspection === 'loading'}
       <p role="status">Loading current registration…</p>
-    {:else if detailError}
-      <p role="alert" class="section-state error">{detailError}</p>
+    {:else if inspection === 'absent'}
+      <p role="status">No registration was found for this key.</p>
+    {:else if inspection === 'denied'}
+      <p role="alert">Current registration unavailable. Check your access.</p>
+    {:else if inspection === 'unavailable'}
+      <p role="alert">The current registration could not be verified.</p>
+    {:else if operation && detail}
+      <p role="status">{detail.registration_id === operation.request.expected_registration_id ? 'The current registration matches the original target.' : 'A different registration now uses this key.'}</p>
     {/if}
-    {#if phase === 'pending'}
-      <p role="status">Unregistering {selectedKey}…</p>
-    {:else if phase === 'unknown'}
-      <p role="alert">The result is unknown. The registration is not shown as removed. Retry only the same saved request; do not start a new operation. This request remains saved if you leave this page.</p>
-      {#if replayRejection === 'denied'}
-        <p role="alert">Permission denied for this retry. The earlier request is still unresolved. Ask the Workspace administrator to restore access, then retry this same saved request; do not create a new key.</p>
-      {:else if replayRejection === 'rejected'}
-        <p role="alert">This retry was rejected, but the earlier request is still unresolved. Reconcile this same saved request with the Workspace administrator; do not create a new key.</p>
-      {/if}
-    {:else if phase === 'denied'}
-      <p role="alert">Permission denied. Nothing is shown as removed. Ask the Workspace administrator to review your access, then reload the registration.</p>
-    {:else if phase === 'rejected'}
-      <p role="alert">The request was rejected. Nothing is shown as removed. Refresh the registration and review the request before trying again.</p>
+    {#if detail && !locked && detail.registration_id !== displayedRegistration}
+      <p role="alert">The registration differs from the page details. Reload and review the new registration separately.</p>
     {/if}
-    {#if requestError}<p class="section-state error">{requestError}</p>{/if}
-    {#if outcome?.outcome === 'blocked'}
-      <p role="alert">This registration is still referenced and was not removed.</p>
-      <ul>{#each outcome.blockers as blocker}<li>{unregisterBlockerAction(blocker)}</li>{/each}</ul>
-    {:else if outcome?.outcome === 'conflict'}
-      <p role="alert">The registration changed, is no longer present, or the operation key conflicts. Nothing was removed by this request. Refresh and review the current registration; a same-key replacement must be confirmed separately.</p>
+    {#if canConfirm}
+      <p>Remove only this Repository registration from this Workspace. Remote Git repositories, local source directories, Workdirs, SSH credentials and pinned host keys are not deleted.</p>
     {/if}
     <div class="settings-action-row">
-      {#if canManage && !storageError}
-        {#if phase === 'unknown'}
-          <button type="button" onclick={unregister}>Retry same request</button>
-        {:else if detail && !outcome && phase === 'ready'}
-          <button class="repository-unregister-action" type="button" onclick={unregister}>Unregister Repository</button>
-        {/if}
+      {#if canConfirm}
+        <button class="repository-unregister-action" type="button" onclick={unregister}>Unregister Repository</button>
       {/if}
-      {#if !locked}
-        {#if !inspecting && (detailError || outcome || phase === 'denied' || phase === 'rejected')}
-          <button type="button" onclick={() => inspectionVersion += 1}>Refresh registration</button>
-        {/if}
-        <button type="button" onclick={close}>Cancel</button>
+      {#if outcome !== 'pending' && inspection !== 'loading' && (operation || inspection !== 'idle')}
+        <button type="button" onclick={() => inspect(selectedKey!)}>{locked || !canManage ? 'Check current registration' : 'Refresh registration'}</button>
       {/if}
+      {#if !locked}<button type="button" onclick={close}>Cancel</button>{/if}
     </div>
   </section>
 {/if}
@@ -209,13 +227,6 @@
   .settings-repository-unregister p,
   .settings-repository-unregister ul {
     margin: 0;
-  }
-  .settings-repository-unregister-source {
-    display: grid;
-    gap: var(--space-1);
-  }
-  .settings-repository-unregister-source > span {
-    color: var(--text-muted);
   }
   .settings-action-row .repository-unregister-action {
     color: var(--danger);

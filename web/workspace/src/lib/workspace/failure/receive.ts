@@ -113,6 +113,11 @@ function parseBounded(text: string): unknown {
   if (utf8.encode(text).length > FAILURE_LIMITS.bytes) {
     throw new ResponseByteLimitError();
   }
+  return parseUnambiguousJson(text);
+}
+
+// 呼び出し側で各APIのバイト上限を適用済みの文字列に限る。
+export function parseUnambiguousJson(text: string): unknown {
   const stack: (Set<string> | null)[] = [];
   for (let i = 0; i < text.length; i++) {
     const char = text[i];

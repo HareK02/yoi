@@ -64,13 +64,57 @@ pub enum SkillClientError {
     Json(#[from] serde_json::Error),
     #[error("Skill API response violates the shared contract: {0}")]
     InvalidResponse(#[from] server_api::SkillApiValidationError),
-    #[error("Skill API returned HTTP {status}: {body}")]
-    Http {
+    #[error("Skill API returned HTTP {status}")]
+    Http { status: reqwest::StatusCode },
+    #[error("Skill API returned HTTP {status}: {code} ({tree_digest})")]
+    Diagnostic {
         status: reqwest::StatusCode,
-        body: String,
+        code: String,
+        tree_digest: String,
     },
     #[error("invalid Skill API base URL: {0}")]
     InvalidBaseUrl(String),
+}
+
+// Never relay an arbitrary Backend body or infer an activation outcome from
+// an observation failure. Only accept the closed diagnostic pair for this API.
+fn skill_diagnostic(
+    status: reqwest::StatusCode,
+    response: &crate::worker::WorkspaceResponse,
+) -> Option<SkillClientError> {
+    use server_api::DiagnosticSeverity;
+    let media = response.content_type.as_deref()?.split(';').next()?.trim();
+    if !media.eq_ignore_ascii_case("application/json") || response.body.len() > 4096 {
+        return None;
+    }
+    let error: server_api::RepositoryApiError = serde_json::from_str(&response.body).ok()?;
+    let [cause, tree] = error.diagnostics.as_slice() else {
+        return None;
+    };
+    let hash = tree.message.strip_prefix("sha256:")?;
+    if cause.severity != DiagnosticSeverity::Error
+        || tree.severity != DiagnosticSeverity::Info
+        || tree.code != "skill_tree_digest"
+        || hash.len() != 64
+        || !hash
+            .bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+        || !matches!(
+            (status.as_u16(), cause.code.as_str()),
+            (
+                502,
+                "skill_evaluation_failed" | "skill_projection_missing" | "skill_projection_invalid"
+            ) | (404, "skill_not_found")
+                | (400, "invalid_skill")
+        )
+    {
+        return None;
+    }
+    Some(SkillClientError::Diagnostic {
+        status,
+        code: cause.code.clone(),
+        tree_digest: tree.message.clone(),
+    })
 }
 
 impl dyn WorkspaceClient + '_ {
@@ -103,10 +147,9 @@ impl dyn WorkspaceClient + '_ {
         let status = reqwest::StatusCode::from_u16(response.status)
             .unwrap_or(reqwest::StatusCode::INTERNAL_SERVER_ERROR);
         if !response.is_success() {
-            return Err(SkillClientError::Http {
-                status,
-                body: response.body,
-            });
+            return Err(
+                skill_diagnostic(status, &response).unwrap_or(SkillClientError::Http { status })
+            );
         }
         Ok(serde_json::from_str(&response.body)?)
     }
@@ -119,6 +162,39 @@ mod tests {
     use std::thread;
 
     use super::*;
+
+    #[test]
+    fn skill_errors_only_expose_matching_codes_and_snapshot_digests() {
+        let tree = format!("sha256:{}", "a".repeat(64));
+        for (status, code, digest, known) in [
+            (502, "skill_evaluation_failed", &tree[..], true),
+            (502, "skill_projection_missing", &tree, true),
+            (502, "skill_projection_invalid", &tree, true),
+            (404, "skill_not_found", &tree, true),
+            (400, "invalid_skill", &tree, true),
+            (403, "skill_projection_invalid", &tree, false),
+            (502, "private", &tree, false),
+            (502, "skill_projection_missing", "sha256:private", false),
+        ] {
+            let response = crate::worker::WorkspaceResponse {
+                status,
+                content_type: Some("application/json; charset=utf-8".into()),
+                body: serde_json::json!({"error":"private", "message":"private", "diagnostics":[
+                    {"severity":"error", "code":code, "message":"private"},
+                    {"severity":"info", "code":"skill_tree_digest", "message":digest}
+                ]})
+                .to_string(),
+            };
+            let diagnostic =
+                skill_diagnostic(reqwest::StatusCode::from_u16(status).unwrap(), &response);
+            assert_eq!(diagnostic.is_some(), known);
+            if let Some(error) = diagnostic {
+                assert!(!format!("{error:?}").contains("private"));
+                assert!(error.to_string().contains(code));
+                assert!(error.to_string().contains(&tree));
+            }
+        }
+    }
 
     #[test]
     fn http_workspace_client_fetches_skill_catalog_from_backend_endpoint() {

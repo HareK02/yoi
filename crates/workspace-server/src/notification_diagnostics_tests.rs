@@ -191,3 +191,84 @@ async fn notification_diagnostics_pages_mr_evidence_without_routing_and_scopes_c
     assert_eq!(accepted.stage, Stage::RuntimeAccepted);
     assert!(!accepted.acceptance_outcome_unknown && !accepted.retry_candidate);
 }
+
+#[tokio::test]
+async fn prepared_attention_rejection_preserves_only_prior_uncertainty() {
+    use server_api::{NotificationDiagnosticStage as Stage, NotificationDiagnosticsQuery as Q};
+    let (_dir, store) = tracking_store_fixture().await;
+    mr_notification_fixture(&store);
+    for id in ["first", "second"] {
+        mr_notification_event(&store, id, "comment", serde_json::json!({"body":"Review"}));
+    }
+    let pending = store
+        .list_pending_ticket_worker_notifications("w", 100)
+        .unwrap();
+    assert_eq!(pending.len(), 2);
+    for (input, prior_unknown) in pending.iter().zip([true, false]) {
+        let target = TicketWorkerNotificationTarget {
+            worker: input.worker.clone(),
+            authentication_binding_id: "tracking-binding".into(),
+        };
+        let id = &input.delivery_id;
+        assert_eq!(id, &input.request_id);
+        store
+            .prepare_ticket_worker_notification_content("w", id, "private message", &target)
+            .unwrap();
+        let fail = |code| {
+            store
+                .record_notification_delivery_failure(
+                    "w",
+                    &NotificationDeliveryKey::WorkerNotification {
+                        delivery_id: id.clone(),
+                    },
+                    code,
+                )
+                .unwrap()
+        };
+        if prior_unknown {
+            fail(NotificationFailureCode::AcceptanceUnknown);
+        }
+        let inspect = || {
+            store
+                .notification_diagnostics(
+                    "w",
+                    &Q {
+                        delivery_id: Some(id.clone()),
+                        ..Default::default()
+                    },
+                )
+                .unwrap()
+                .items
+                .remove(0)
+        };
+        // A later scan can fail before preparation without attempting input.
+        for (failure, code, stage) in [
+            (
+                NotificationFailureCode::RuntimeRejected,
+                "runtime_rejected",
+                Stage::RuntimeRejected,
+            ),
+            (
+                NotificationFailureCode::BeforeSendAdmissionDenied,
+                "before_send_admission_denied",
+                Stage::DeliveryFailed,
+            ),
+        ] {
+            fail(failure);
+            let item = inspect();
+            let expected = if prior_unknown {
+                Stage::AcceptanceUnknown
+            } else {
+                stage
+            };
+            assert_eq!(item.last_failure_code.as_deref(), Some(code));
+            assert_eq!(item.stage, expected);
+            assert_eq!(item.acceptance_outcome_unknown, prior_unknown);
+            fail(NotificationFailureCode::BindingRevoked);
+            let newer = inspect();
+            assert_eq!(newer.last_failure_code.as_deref(), Some("binding_revoked"));
+            assert_eq!(newer.stage, expected);
+            assert_eq!(newer.acceptance_outcome_unknown, prior_unknown);
+        }
+    }
+}

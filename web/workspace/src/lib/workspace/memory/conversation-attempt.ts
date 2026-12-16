@@ -1,6 +1,6 @@
 // 会話の正本や配送queueではなく、同じtabでの明示再送に必要な全入力だけを保持する。
 // 送信結果が不明な間は次の要求で上書きせず、本文の後続編集とは分離する。
-import { chatHasText } from '#lib/generated/chat-api.ts';
+import { chatHasText, type ChatMessage } from '#lib/generated/chat-api.ts';
 
 export type ConversationScope = Readonly<{
   workspaceId: string;
@@ -15,6 +15,21 @@ export type ConversationAttempt = Readonly<{
   replyTo: string | null;
   workRef: string | null;
 }>;
+
+// 検証済みの同一Workspace・Subject内で、保存側と同じ送信者別の操作キーと全入力を照合する。
+// ACKでは完全一致だけを採用し、競合の確定には正本の履歴を使う。
+export function compareConversationInput(
+  message: ChatMessage,
+  accountId: string,
+  request: ConversationAttempt,
+): 'unrelated' | 'match' | 'conflict' {
+  if (message.sender.kind !== 'user' || message.sender.account_id !== accountId ||
+      message.conversation_id !== request.conversationId || message.operation_id !== request.operationId) {
+    return 'unrelated';
+  }
+  return message.text === request.text && message.reply_to === request.replyTo && message.work_ref === request.workRef
+    ? 'match' : 'conflict';
+}
 
 type AttemptStorage = Pick<Storage, "getItem" | "setItem" | "removeItem">;
 
@@ -38,14 +53,14 @@ function exact(value: Record<string, unknown>, keys: string[]): boolean {
     keys.every((key) => key in value);
 }
 
-function id(value: unknown): value is string {
+export function isConversationIdentifier(value: unknown): value is string {
   return typeof value === "string" && chatHasText(value) &&
     new TextEncoder().encode(value).length <= 512 &&
     !/[\u0000-\u001f\u007f-\u009f]/u.test(value);
 }
 
 function nullableId(value: unknown): value is string | null {
-  return value === null || id(value);
+  return value === null || isConversationIdentifier(value);
 }
 
 export function readConversationAttempt(
@@ -77,7 +92,7 @@ export function readConversationAttempt(
       "replyTo",
       "workRef",
     ]) ||
-    !id(attempt.conversationId) || !id(attempt.operationId) ||
+    !isConversationIdentifier(attempt.conversationId) || !isConversationIdentifier(attempt.operationId) ||
     typeof attempt.text !== "string" ||
     !chatHasText(attempt.text) || !nullableId(attempt.replyTo) ||
     !nullableId(attempt.workRef)

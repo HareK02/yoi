@@ -84,7 +84,7 @@ Deno.test("host enrollment sends bearer only to same-origin addition endpoints, 
   }, async () => {
     equal(
       await enrollHostingPasskey("host-test-token", controller.signal),
-      authUser,
+      { user: authUser, sessionUnconfirmed: false },
     );
     equal(requests.map((request) => request.path), [
       "/api/auth/whoami",

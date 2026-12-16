@@ -61,7 +61,7 @@ fn cause(attachment: &protocol::startup_failure::StartupFailureAttachment) -> Co
     };
     *cause.facts().cause()
 }
-fn attach_posts(client: &Router) -> usize {
+pub(super) fn attach_posts(client: &Router) -> usize {
     client
         .state
         .lock()
@@ -228,6 +228,7 @@ async fn config_attach_native_unknown_keeps_same_cause_in_reopened_tool_history_
         client.state.lock().unwrap().attach_fault = Some(fault);
         let (_, runtime) = runtime(client.clone());
         observe_interface(&runtime, CONTENT_ROOT, false).await;
+        let capture = Capture::default();
         let error = runtime
             .call(
                 CONTENT_ROOT.into(),
@@ -236,6 +237,7 @@ async fn config_attach_native_unknown_keeps_same_cause_in_reopened_tool_history_
                 json!({}),
                 ToolExecutionContext::direct(),
             )
+            .with_subscriber(capture.dispatch())
             .await
             .unwrap_err();
         let history = crate::test_support::reopen_result(agen::tool::ToolResult::from_error(
@@ -272,6 +274,14 @@ async fn config_attach_native_unknown_keeps_same_cause_in_reopened_tool_history_
             }
         );
         assert_eq!(report["result"]["kind"], "outcome_unknown");
+        assert_diagnostic(
+            &summary,
+            &capture,
+            match fault {
+                AttachFault::ReplyLost => "Communication",
+                AttachFault::AliasMismatch => "Identity",
+            },
+        );
         assert!(summary.contains("same alias") && summary.contains("do not resend"));
         assert!(!content.contains("secret-token") && !content.contains("/private/host"));
         assert_eq!(

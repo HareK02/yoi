@@ -11,6 +11,7 @@ import {
 } from "../src/lib/workspace/auth/api.ts";
 
 import {
+  authDenial,
   authUser,
   credentialFixture,
   loginOptions,
@@ -240,9 +241,18 @@ Deno.test("addition rejects expired-session completion without falling back to r
     }
     return String(input).endsWith("/options")
       ? Response.json(registrationOptions)
-      : new Response(null, { status: 401 });
+      : Response.json(
+        authDenial(
+          "auth_required",
+          "addition credential has expired or been revoked",
+        ),
+        { status: 403 },
+      );
   }, async () => {
-    await assertRejects(addPasskey(), "Passkey complete: rejected (rejected).");
+    await assertRejects(
+      addPasskey(),
+      "Passkey complete: session-changed (rejected).",
+    );
   });
   assertEquals(paths, [
     "/api/auth/whoami",
@@ -255,7 +265,10 @@ Deno.test("existing-handle registration rejection never starts WebAuthn or retri
   const paths: string[] = [];
   await withBrowserBoundary(async (input) => {
     paths.push(String(input));
-    return new Response(null, { status: 409 });
+    return Response.json(
+      authDenial("auth_handle_exists", "handle is already registered"),
+      { status: 400 },
+    );
   }, async (calls) => {
     await assertRejects(
       registerPasskey("alice"),
@@ -299,3 +312,153 @@ Deno.test("login omits account selection and serializes the assertion", async ()
     "same-origin",
   ]);
 });
+
+Deno.test("only an explicit saved completion distinguishes registration from login; no replay", async () => {
+  const saved = "passkey_saved_session_unconfirmed";
+  for (
+    const [phase, status, code, expected] of [
+      [
+        "complete",
+        500,
+        saved,
+        "complete: session-unconfirmed (saved-session-unconfirmed)",
+      ],
+      ["complete", 503, saved, "complete: transport (unknown)"],
+      [
+        "complete",
+        500,
+        "passkey_completion_unknown",
+        "complete: transport (unknown)",
+      ],
+      ["complete", 400, saved, "complete: invalid-response (unknown)"],
+      ["complete", 0, null, "complete: transport (unknown)"],
+      ["options", 500, saved, "options: transport (not-sent)"],
+    ] as const
+  ) {
+    let completions = 0;
+    await withBrowserBoundary(async (input) => {
+      if (String(input).endsWith("/complete")) completions++;
+      if (!String(input).endsWith(`/${phase}`)) {
+        return Response.json(registrationOptions);
+      }
+      if (!status) throw new Error("private diagnostic");
+      return Response.json({
+        error: code,
+        message: `${saved}: private diagnostic`,
+        diagnostics: [],
+      }, { status });
+    }, async () => {
+      await assertRejects(
+        registerPasskey("alice"),
+        `Passkey ${expected}.`,
+        "private diagnostic",
+      );
+      assertEquals(completions, phase === "complete" ? 1 : 0);
+    });
+  }
+});
+
+for (const login of [false, true]) {
+  Deno.test(`${login ? "login" : "registration"} needs a matching Server refusal, not a status, message, or other ceremony`, async () => {
+    const code = login
+      ? "webauthn_login_verification_failed"
+      : "webauthn_registration_verification_failed";
+    const valid = authDenial(code);
+    const other = login
+      ? "webauthn_registration_verification_failed"
+      : "webauthn_login_verification_failed";
+    const status = 400;
+    const headers = { "content-type": "application/json" };
+    const success = { user: authUser, authentication_reference: "fixture" };
+    for (
+      const [response, reason] of [
+        [Response.json(valid, { status }), "rejected (rejected)"],
+        [
+          Response.json(
+            authDenial(
+              login ? "unknown_passkey_credential" : "auth_handle_exists",
+            ),
+            { status },
+          ),
+          "rejected (rejected)",
+        ],
+        [
+          Response.json(authDenial("expired_passkey_challenge"), { status }),
+          "rejected (rejected)",
+        ],
+        [
+          Response.json({
+            error: "passkey_saved_session_unconfirmed",
+            message: "private diagnostic",
+            diagnostics: [],
+          }, { status: 500 }),
+          login
+            ? "transport (unknown)"
+            : "session-unconfirmed (saved-session-unconfirmed)",
+        ],
+        [Response.json(valid, { status: 503 }), "transport (unknown)"],
+        [null, "transport (unknown)"],
+        ...[
+          Response.json(valid, { status, headers: { "content-length": "1" } }),
+          new Response(null, { status }),
+          new Response("<html>private diagnostic</html>", { status: 403 }),
+          new Response("{", { status, headers }),
+          new Response(new Uint8Array([255]), { status, headers }),
+          Response.json({ ...valid, diagnostics: [] }, { status }),
+          Response.json({ ...valid, message: valid.message + "!" }, { status }),
+          Response.json({ ...valid, error: "Forbidden" }, { status }),
+          Response.json({ ...valid, extra: true }, { status }),
+          Response.json({
+            ...valid,
+            diagnostics: [{ ...valid.diagnostics[0], severity: "warning" }],
+          }, { status }),
+          Response.json({
+            ...valid,
+            diagnostics: valid.diagnostics.concat(valid.diagnostics),
+          }, { status }),
+          Response.json(authDenial(other), { status }),
+          Response.json(authDenial(code + "_similar"), { status }),
+          Response.json(valid, { status: 403 }),
+          Response.json(valid, {
+            status,
+            headers: { "content-type": "text/html" },
+          }),
+          Response.json(valid, {
+            status,
+            headers: { "content-length": "262145" },
+          }),
+          Response.json(authDenial(code, "x".repeat(132000)), { status }),
+          Response.json(success, { status: 202 }),
+          Response.json({ ...success, extra: 1 }),
+        ].map((r) => [r, "invalid-response (unknown)"] as const),
+      ] as const
+    ) {
+      let count = 0;
+      await withBrowserBoundary(async (input) => {
+        if (String(input).endsWith("/options")) {
+          return Response.json(login ? loginOptions : registrationOptions);
+        }
+        count++;
+        if (!response) throw new Error("private diagnostic");
+        return response;
+      }, async () => {
+        await assertRejects(
+          login ? loginWithPasskey() : registerPasskey("alice"),
+          `Passkey complete: ${reason}.`,
+          "private diagnostic",
+        );
+        assertEquals(count, 1);
+      });
+    }
+    await withBrowserBoundary(
+      async () => Response.json(valid, { status }),
+      async (calls) => {
+        await assertRejects(
+          login ? loginWithPasskey() : registerPasskey("alice"),
+          "Passkey options: invalid-response (not-sent).",
+        );
+        assertEquals(calls, { create: 0, get: 0 });
+      },
+    );
+  });
+}

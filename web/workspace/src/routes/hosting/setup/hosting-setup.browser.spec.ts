@@ -14,6 +14,7 @@ import {
 } from "#lib/workspace/auth/session-state.ts";
 import { SESSION_CHANGED_EVENT } from "#lib/workspace/auth/hosting.ts";
 import {
+  authDenial,
   authUser,
   credentialFixture,
   loginOptions,
@@ -256,7 +257,7 @@ test("leaving during the passkey prompt aborts enrollment and prevents later com
   unmountAgain();
 });
 
-test("completion response loss does not claim success and points to login before another enrollment", async () => {
+test("completion response loss does not claim success and avoids repeating enrollment", async () => {
   const { fetcher } = boundary();
   const original = fetcher.getMockImplementation()!;
   fetcher.mockImplementation(async (input, init) => {
@@ -269,7 +270,7 @@ test("completion response loss does not claim success and points to login before
   await enroll();
   await screen.findByRole("alert");
   expect(screen.getByRole("alert").textContent).toContain(
-    "try signing in from Account",
+    "Do not enroll again",
   );
   expect(screen.getByRole("alert").textContent).not.toContain(
     "host-test-token",
@@ -614,4 +615,91 @@ for (
       expect(browserSession.authenticationStamp).toBe(stamp);
     });
   }
+}
+
+for (
+  const mode of [
+    "saved",
+    "unknown",
+    "rejected",
+    "oversized",
+    "html",
+    "wrong-user",
+    "wrong-status",
+  ] as const
+) {
+  test(`setup completion ${mode} never substitutes for login or administrator access`, async () => {
+    const { fetcher, get } = boundary({ admin: false });
+    const original = fetcher.getMockImplementation()!;
+    fetcher.mockImplementation(async (input, init) => {
+      if (String(input) !== "/api/auth/passkeys/addition/complete") {
+        return original(input, init);
+      }
+      if (mode === "rejected") {
+        return Response.json(
+          authDenial(
+            "auth_required",
+            "addition credential has expired or been revoked",
+          ),
+          { status: 403 },
+        );
+      }
+      if (mode === "html") {
+        return new Response("<html>host-test-token</html>", { status: 403 });
+      }
+      if (mode === "wrong-user") {
+        return Response.json({
+          user: { ...authUser, account_id: "other" },
+          authentication_reference: "fixture",
+        });
+      }
+      return Response.json({
+        error: mode === "unknown"
+          ? "passkey_completion_unknown"
+          : "passkey_saved_session_unconfirmed",
+        message: "host-test-token",
+        diagnostics: [],
+      }, {
+        status: mode === "wrong-status" ? 400 : 500,
+        headers: mode === "oversized" ? { "content-length": "262145" } : {},
+      });
+    });
+    render(Setup);
+    await enroll();
+    const result = await screen.findByRole(
+      mode === "saved" ? "status" : "alert",
+    );
+    expect(result.textContent).toContain(
+      mode === "saved"
+        ? "Passkey saved"
+        : mode === "rejected"
+        ? "server rejected"
+        : "result is unknown",
+    );
+    expect(document.body.textContent).not.toContain("host-test-token");
+    expect(fetcher).toHaveBeenCalledTimes(3);
+    expect(fetcher.mock.calls.every(([, init]) => init?.credentials === "omit"))
+      .toBe(true);
+    expect(get).not.toHaveBeenCalled();
+    expect(screen.queryByText("Open hosting settings")).toBeNull();
+    if (mode === "saved") {
+      expect(screen.queryByLabelText("Host setup token")).toBeNull();
+      await fireEvent.click(
+        screen.getByRole("button", { name: "Sign in with new passkey" }),
+      );
+      await screen.findByRole("alert");
+      expect(get).toHaveBeenCalledOnce();
+      expect(screen.queryByText("Open hosting settings")).toBeNull();
+    } else {
+      expect(
+        (screen.getByLabelText("Host setup token") as HTMLInputElement).value,
+      ).toBe("");
+      expect(screen.queryByText("Sign in with new passkey")).toBeNull();
+    }
+    expect(
+      fetcher.mock.calls.filter(([path]) =>
+        String(path).endsWith("addition/complete")
+      ),
+    ).toHaveLength(1);
+  });
 }

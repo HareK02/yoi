@@ -269,28 +269,75 @@ async fn read_artifact_text<St: Store + Clone>(
         Ok((reference, content)) => Ok((Some(reference), content)),
         Err(StoreError::PasteArtifactNotFound(_)) => {
             let service = access.attachments.as_ref().ok_or_else(|| {
-                ToolError::ExecutionFailed("Session attachment read service is not provided".into())
+                input_error(
+                    Some(artifact_id),
+                    "paste not found in this Session; attachment read service not provided",
+                )
             })?;
-            Ok((
-                None,
+            let content =
                 tools::attachment::read_attachment_text(service.clone(), artifact_id.into())
-                    .await?,
-            ))
+                    .await
+                    .map_err(|error| fallback_error(artifact_id, error))?;
+            Ok((None, content))
         }
-        Err(error) => Err(tool_store_error(error)),
+        Err(error) => Err(input_error(Some(artifact_id), paste_failure(error))),
     }
 }
 
-fn tool_store_error(error: StoreError) -> ToolError {
-    let message = match error {
-        StoreError::PasteArtifactNotFound(_) => "paste artifact not found",
-        StoreError::PasteArtifactIntegrity(_) | StoreError::Corrupt { .. } => {
-            "paste artifact failed its integrity check"
+fn paste_failure(error: StoreError) -> &'static str {
+    match error {
+        StoreError::Io(_) => "paste storage I/O failure",
+        StoreError::Serde(_) => "stored paste JSON could not be decoded",
+        StoreError::PasteArtifactIntegrity(_) => "paste failed its integrity check",
+        StoreError::Corrupt { .. } => "Session store integrity failure during paste lookup",
+        StoreError::PasteArtifactUnsupported => "paste storage unsupported",
+        _ => "paste storage unavailable",
+    }
+}
+
+fn fallback_error(artifact_id: &str, error: tools::attachment::AttachmentReadError) -> ToolError {
+    use tools::attachment::AttachmentReadError as E;
+    // Do not forward arbitrary provider strings or imply a binding on denied lookups.
+    let cause = match error {
+        E::PermissionDenied(_) => {
+            return input_error(
+                None,
+                "paste lookup unsuccessful; attachment permission denied",
+            );
         }
-        StoreError::PasteArtifactUnsupported => "paste artifact storage is unavailable",
-        _ => "paste artifact is unavailable",
+        E::NotReferenced => {
+            return input_error(
+                None,
+                "paste lookup unsuccessful; no current Session input attachment reference",
+            );
+        }
+        E::Unavailable(_) => "attachment authority check, service or storage unavailable".into(),
+        E::Unsupported(_) => {
+            "unsupported attachment content; use ViewImage for supported images".into()
+        }
+        E::Corrupt => "attachment input integrity or UTF-8 check failed".into(),
+        E::Missing
+        | E::TooLarge
+        | E::ReadTaskFailed
+        | E::PdfSourceTooLarge
+        | E::PdfExtraction(_)
+        | E::PdfTextTooLarge
+        | E::NoReadableText => error.to_string(),
     };
-    ToolError::ExecutionFailed(message.to_string())
+    input_error(
+        Some(artifact_id),
+        &format!("paste not found in this Session; attachment fallback: {cause}"),
+    )
+}
+
+fn input_error(artifact_id: Option<&str>, cause: &str) -> ToolError {
+    // Echo only canonical request IDs, never a path, stored value or decoder message.
+    let request = artifact_id
+        .filter(|id| uuid::Uuid::parse_str(id).is_ok_and(|uuid| uuid.to_string() == *id))
+        .unwrap_or("(see tool call)");
+    ToolError::ExecutionFailed(format!(
+        "Requested artifact_id={request}: {cause}; no text returned by this call. Check the original reference in the current Session input and prior tool results for ranges already read."
+    ))
 }
 
 fn truncate_chars(value: &str, limit: usize) -> String {
@@ -346,6 +393,7 @@ mod tests {
         let searched: serde_json::Value =
             serde_json::from_str(searched.content.as_deref().unwrap()).unwrap();
         assert_eq!(searched["matches"].as_array().unwrap().len(), 3);
+        assert_eq!(searched["artifact_id"], artifact.artifact_id);
         assert_eq!(searched["truncated"], true);
 
         let read = ReadInputArtifactTool {
@@ -370,28 +418,109 @@ mod tests {
         let read_output: serde_json::Value =
             serde_json::from_str(read_output.content.as_deref().unwrap()).unwrap();
         assert!(read_output["content"].as_str().unwrap().len() <= MAX_READ_BYTES);
+        assert_eq!(read_output["artifact_id"], artifact.artifact_id);
+        assert_eq!(read_output["offset"], 2);
         assert_eq!(read_output["truncated"], true);
         assert!(read_output["next_offset"].as_u64().is_some());
 
-        let foreign = ReadInputArtifactTool {
-            access: ArtifactAccess {
-                store,
-                session_id: other,
-                attachments: None,
-            },
+        let foreign = ArtifactAccess {
+            store,
+            session_id: other,
+            attachments: None,
         };
-        let error = foreign
-            .execute(
-                &serde_json::json!({
-                    "artifact_id": artifact.artifact_id,
-                    "offset": 0,
-                    "max_bytes": 1
-                })
-                .to_string(),
-                ToolExecutionContext::default(),
-            )
+        let error = both_errors(foreign.clone(), &artifact.artifact_id).await;
+        assert!(error.contains("paste not found") && error.contains("not provided"));
+        assert!(error.contains(&artifact.artifact_id));
+        let invalid = both_errors(foreign, "../private\n").await;
+        assert!(!invalid.contains("private"));
+    }
+
+    async fn both_errors(access: ArtifactAccess<FsStore>, id: &str) -> String {
+        let input = serde_json::json!({"artifact_id": id, "query": "needle"}).to_string();
+        let read = ReadInputArtifactTool {
+            access: access.clone(),
+        };
+        let search = SearchInputArtifactTool { access };
+        let message = read
+            .execute(&input, Default::default())
             .await
-            .unwrap_err();
-        assert!(error.to_string().contains("not provided"));
+            .unwrap_err()
+            .to_string();
+        assert_eq!(
+            message,
+            search
+                .execute(&input, Default::default())
+                .await
+                .unwrap_err()
+                .to_string()
+        );
+        message
+    }
+
+    #[tokio::test]
+    async fn damaged_paste_reports_the_read_stage_without_switching_sources() {
+        use std::fs;
+        let temp = tempfile::tempdir().unwrap();
+        let store = FsStore::new(temp.path()).unwrap();
+        let session_id = new_session_id();
+        let artifact = store
+            .write_paste_artifact(
+                session_id,
+                "private-entry",
+                "private",
+                PasteArtifactLimits::default(),
+            )
+            .unwrap();
+        let id = &artifact.artifact_id;
+        let path = temp
+            .path()
+            .join(session_id.to_string())
+            .join("artifacts/paste")
+            .join(format!("{id}.json"));
+        let access = ArtifactAccess {
+            store,
+            session_id,
+            attachments: Some(Arc::new(
+                crate::feature::builtin::attachment_read::BoundAttachmentReader {
+                    read: Arc::new(|_| {
+                        Ok(tools::attachment::AttachmentContent {
+                            media_type: "text/plain".into(),
+                            bytes: b"wrong source".to_vec(),
+                        })
+                    }),
+                },
+            )),
+        };
+        fs::write(
+            &path,
+            serde_json::json!({"reference": artifact, "content": "changed"}).to_string(),
+        )
+        .unwrap();
+        let mismatch = both_errors(access.clone(), id).await;
+        fs::write(&path, br#"{"reference":"private"}"#).unwrap();
+        let decode = both_errors(access.clone(), id).await;
+        fs::remove_file(&path).unwrap();
+        fs::create_dir(&path).unwrap();
+        let io = both_errors(access, id).await;
+        assert_ne!(decode, io);
+        for (error, cause) in [(mismatch, "integrity"), (decode, "JSON"), (io, "I/O")] {
+            assert!(error.contains(cause) && error.contains(id), "{error}");
+            assert!(error.contains("no text returned") && error.contains("Session input"));
+            assert!(!error.contains("private") && !error.contains(&session_id.to_string()));
+        }
+    }
+
+    #[test]
+    fn unsupported_store_and_untrusted_provider_details_are_safe() {
+        use tools::attachment::AttachmentReadError as E;
+        assert!(paste_failure(StoreError::PasteArtifactUnsupported).contains("unsupported"));
+        for error in [
+            E::Unsupported("private".into()),
+            E::Unavailable("private".into()),
+            E::PermissionDenied("private".into()),
+        ] {
+            let message = fallback_error("private", error).to_string();
+            assert!(!message.contains("private"));
+        }
     }
 }

@@ -64,3 +64,12 @@ export function whoamiPayload(actor: unknown = null) {
       : { kind: "authenticated", expires_at: "2099-01-01T00:00:00Z" },
   };
 }
+
+// workspace-auth の RuntimeOperationFailed を Server が RepositoryApiError に射影した形。
+export function authDenial(code: string, message = "private diagnostic") {
+  return {
+    error: code === "auth_required" ? "Forbidden" : "Bad Request",
+    message: `${code}: ${message}`,
+    diagnostics: [{ code, severity: "error", message }],
+  };
+}

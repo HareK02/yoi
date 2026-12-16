@@ -7,9 +7,7 @@
 //! new table, Worker start or retry.
 //! Runtime acceptance is evidence about the pinned input, not model processing.
 use super::*;
-use crate::store::{
-    NotificationDeliveryKey, NotificationFailureCode, TicketWorkerNotificationTarget,
-};
+use crate::store::{NotificationFailureCode, TicketWorkerNotificationTarget};
 use rusqlite::{Connection, OptionalExtension, params};
 use sha2::{Digest, Sha256};
 use std::collections::BTreeSet;
@@ -446,13 +444,7 @@ fn fail(
     input: &PostNotification,
     code: NotificationFailureCode,
 ) -> DeliveryOutcome {
-    notification_delivery::record_notification_failure(
-        api,
-        &NotificationDeliveryKey::WorkerNotification {
-            delivery_id: input.delivery_id.clone(),
-        },
-        code,
-    );
+    notification_delivery::record_ticket_failure(api, &input.delivery_id, code);
     DeliveryOutcome::Failed(code)
 }
 
@@ -512,12 +504,25 @@ fn dispatch(api: &WorkspaceApi, input: &PostNotification) -> DeliveryOutcome {
     };
     // Recheck after the Store commit and immediately before Runtime admission.
     // If denied now, the request fence stays consumed rather than being retried.
-    if api.notification_delivery_lifecycle.stopped()
-        || subject_body::require_expected(api, &input.subject_id, Some(&body)).is_err()
-        || notification_delivery::fixed_worker_target(api, &target.worker).as_ref() != Ok(&target)
-        || authorize(api, input, &target.worker).is_err()
-    {
-        return fail(api, input, NotificationFailureCode::PreparationFailed);
+    if let Err(error) = subject_body::require_expected(api, &input.subject_id, Some(&body)) {
+        let code = match error.error {
+            Error::SubjectBodySuperseded => NotificationFailureCode::BeforeSendBodyChanged,
+            _ => NotificationFailureCode::BeforeSendBodyCheckFailed,
+        };
+        return fail(api, input, code);
+    }
+    if let Err(code) = notification_delivery::recheck_target(api, &target) {
+        return fail(api, input, code);
+    }
+    if let Err(error) = authorize(api, input, &target.worker) {
+        return fail(
+            api,
+            input,
+            notification_delivery::reauthorization_failure(error),
+        );
+    }
+    if api.notification_delivery_lifecycle.stopped() {
+        return fail(api, input, NotificationFailureCode::BeforeSendShutdown);
     }
     let result = api.runtime.send_input(
         &target.worker,
@@ -530,26 +535,17 @@ fn dispatch(api: &WorkspaceApi, input: &PostNotification) -> DeliveryOutcome {
         },
     );
     drop(guard);
-    if let Some(code) = notification_delivery::notification_failure(&result) {
+    if let Some(code) = notification_delivery::ticket_send_failure(&target, &result) {
         return fail(api, input, code);
-    }
-    // Never manufacture an ACK for acceptance reported for a different target.
-    if result
-        .as_ref()
-        .is_ok_and(|result| result.worker != target.worker)
-    {
-        return fail(api, input, NotificationFailureCode::AcceptanceUnknown);
     }
     if api
         .store
         .ack_ticket_worker_notification(api.workspace_id(), &input.delivery_id, &target)
         .is_err()
     {
-        notification_delivery::record_notification_failure(
+        notification_delivery::record_ticket_failure(
             api,
-            &NotificationDeliveryKey::WorkerNotification {
-                delivery_id: input.delivery_id.clone(),
-            },
+            &input.delivery_id,
             NotificationFailureCode::AcknowledgementFailed,
         );
         return DeliveryOutcome::AcceptedAcknowledgementUnknown;
@@ -614,7 +610,9 @@ mod tests {
     //! Runtime fixture below substitutes ONLY execution/transport acknowledgments;
     //! these tests never claim a Controller/model read or replied to the comment.
     use super::*;
-    use crate::store::{AccountRecord, ControlPlaneStore, WorkspaceRecord};
+    use crate::store::{
+        AccountRecord, ControlPlaneStore, NotificationDeliveryKey, WorkspaceRecord,
+    };
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
     use ticket::TicketBackend;
 
@@ -1203,19 +1201,21 @@ mod tests {
                     Default::default()
                 };
                 if allow {
-                    let key = PermissionKey::parse("ticket.read").unwrap();
-                    let catalog = registry.host().catalog();
-                    let namespace = catalog
-                        .namespaces
-                        .iter()
-                        .find(|ns| ns.declaration.permissions.iter().any(|p| p.key == key))
-                        .unwrap();
-                    execution
-                        .grants
-                        .push(PermissionReference::Namespace(NamespacePermissions {
-                            namespace: namespace.namespace.clone(),
-                            keys: vec![key],
-                        }));
+                    for permission in ["ticket.read", "merge_request.read"] {
+                        let key = PermissionKey::parse(permission).unwrap();
+                        let catalog = registry.host().catalog();
+                        let namespace = catalog
+                            .namespaces
+                            .iter()
+                            .find(|ns| ns.declaration.permissions.iter().any(|p| p.key == key))
+                            .unwrap();
+                        execution.grants.push(PermissionReference::Namespace(
+                            NamespacePermissions {
+                                namespace: namespace.namespace.clone(),
+                                keys: vec![key],
+                            },
+                        ));
+                    }
                 }
                 let (expected_change_id, _) = api
                     .config_store
@@ -1364,11 +1364,51 @@ mod tests {
         assert_eq!(count(&api.config_store, "notification_acknowledgements"), 1);
     }
 
+    fn diagnostic(api: &WorkspaceApi, id: &str) -> server_api::NotificationDiagnostic {
+        let query = server_api::NotificationDiagnosticsQuery {
+            delivery_id: Some(id.into()),
+            ..Default::default()
+        };
+        let mut page = api.store.notification_diagnostics(WS, &query).unwrap();
+        assert_eq!(page.items.len(), 1);
+        let row = page.items.remove(0);
+        assert_eq!(row.delivery_id.as_deref(), Some(id));
+        assert!(!row.model_processing_confirmed);
+        assert!(
+            !serde_json::to_string(&row)
+                .unwrap()
+                .contains("Original comment")
+        );
+        row
+    }
+
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn runtime_unknown_and_ack_failure_never_resend_and_current_revocation_denies_new_send() {
         let (_dir, api, execution) = runtime_fixture().await;
         let (subject, _body) = live_subject(&api, "conversation-unknown").await;
         let (_, receipt) = saved_runtime_comment(&api, "runtime-unknown", &[&subject]);
+        // The final Registry lookup can fail before the host sees any input.
+        // Use a distinct fixture request; never resubmit the pinned comment.
+        let missing = TicketWorkerNotificationTarget {
+            worker: RuntimeWorkerRef::new(EMBEDDED_WORKER_RUNTIME_ID, "absent-worker"),
+            authentication_binding_id: "conversation-runtime-binding".into(),
+        };
+        let result = api.runtime.send_input(
+            &missing.worker,
+            WorkerInputRequest {
+                source: None,
+                kind: WorkerInputKind::Notify,
+                content: "fixture".into(),
+                submission_request_id: Some("missing-worker-check".into()),
+                segments: None,
+            },
+        );
+        assert!(result.is_err());
+        assert_eq!(
+            notification_delivery::ticket_send_failure(&missing, &result),
+            Some(NotificationFailureCode::BeforeSendRegistryCheckFailed)
+        );
+        assert!(execution.inputs.lock().unwrap().is_empty());
         execution.lose_response.store(true, Ordering::SeqCst);
         assert_eq!(
             dispatch_post(&api, &receipt),
@@ -1383,6 +1423,12 @@ mod tests {
             vec![(subject.clone(), DeliveryOutcome::NotAdmitted)]
         );
         assert_eq!(execution.inputs.lock().unwrap().len(), 1);
+        let row = diagnostic(
+            &api,
+            &load(&api.config_store, &receipt, &subject).delivery_id,
+        );
+        assert_eq!(row.last_failure_code.as_deref(), Some("acceptance_unknown"));
+        assert!(row.acceptance_outcome_unknown && !row.retry_candidate);
         // Runtime acceptance can outlive a failed ACK write. Removing the test
         // fault does not reopen the immutable request's consumed send admission.
         let (_, ack_loss) = saved_runtime_comment(&api, "runtime-ack-loss", &[&subject]);
@@ -1409,6 +1455,19 @@ mod tests {
         );
         assert_eq!(execution.inputs.lock().unwrap().len(), 2);
         assert_eq!(count(&api.config_store, "notification_acknowledgements"), 0);
+        let row = diagnostic(
+            &api,
+            &load(&api.config_store, &ack_loss, &subject).delivery_id,
+        );
+        assert_eq!(
+            row.last_failure_code.as_deref(),
+            Some("acknowledgement_failed")
+        );
+        assert_eq!(
+            row.stage,
+            server_api::NotificationDiagnosticStage::AcceptanceUnknown
+        );
+        assert!(row.acceptance_outcome_unknown && !row.retry_candidate);
         let (_, denied) = saved_runtime_comment(&api, "runtime-now-denied", &[&subject]);
         policy(&api, &subject, false);
         assert_eq!(
@@ -1420,5 +1479,133 @@ mod tests {
         );
         assert_eq!(execution.inputs.lock().unwrap().len(), 2);
         assert_eq!(count(&api.config_store, "notification_requests"), 2);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn prepared_conversation_binding_revocation_stops_before_runtime() {
+        for save in [true, false] {
+            let (dir, api, execution) = runtime_fixture().await;
+            let (subject, _) = live_subject(&api, "conversation-recheck").await;
+            let (_, receipt) = saved_runtime_comment(&api, "runtime-recheck", &[&subject]);
+            let input = load(&api.config_store, &receipt, &subject);
+            api.config_store.with_conn(|conn| {
+                conn.execute_batch("CREATE TRIGGER revoke_on_pin AFTER INSERT ON notification_requests BEGIN UPDATE workspace_runtime_bindings SET revoked_at='2026-12-09T00:01:00Z' WHERE workspace_id=NEW.workspace_id; END;")?;
+                if !save {
+                    conn.execute_batch("CREATE TRIGGER fail_record BEFORE INSERT ON notification_failures BEGIN SELECT RAISE(ABORT,'private fixture failure'); END;")?;
+                }
+                Ok(())
+            }).unwrap();
+            let path = dir.path().join("warnings");
+            let subscriber = tracing_subscriber::fmt()
+                .without_time()
+                .with_ansi(false)
+                .with_max_level(tracing::Level::WARN)
+                .with_writer(std::fs::File::create(&path).unwrap())
+                .finish();
+            let outcome =
+                tracing::subscriber::with_default(subscriber, || dispatch_post(&api, &receipt));
+            assert_eq!(
+                outcome,
+                vec![(
+                    subject,
+                    DeliveryOutcome::Failed(NotificationFailureCode::BeforeSendBindingRevoked)
+                )]
+            );
+            assert!(execution.inputs.lock().unwrap().is_empty());
+            let item = diagnostic(&api, &input.delivery_id);
+            assert_eq!(
+                item.target_resolution,
+                server_api::NotificationTargetResolution::RequestPersisted
+            );
+            assert_eq!(
+                item.last_failure_code.as_deref(),
+                save.then_some("before_send_binding_revoked")
+            );
+            assert!(!item.retry_candidate);
+            assert_eq!(item.acceptance_outcome_unknown, !save);
+            let log = std::fs::read_to_string(path).unwrap();
+            assert_eq!(log.contains(&input.delivery_id), !save);
+            assert_eq!(log.contains("BeforeSendBindingRevoked"), !save);
+            assert!(!log.contains("private fixture failure") && !log.contains("Original comment"));
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn prepared_conversation_distinguishes_body_replacement_from_failed_lookup() {
+        for (change, reason) in [
+            ("generation=generation+1", "before_send_body_changed"),
+            ("generation='invalid'", "before_send_body_check_failed"),
+        ] {
+            let (_dir, api, execution) = runtime_fixture().await;
+            let (subject, _) = live_subject(&api, "conversation-body").await;
+            let (_, receipt) = saved_runtime_comment(&api, "body-check", &[&subject]);
+            let input = load(&api.config_store, &receipt, &subject);
+            api.config_store.with_conn(|conn| {
+                conn.execute_batch(&format!("CREATE TRIGGER change_body AFTER INSERT ON notification_requests BEGIN UPDATE worker_singleton_owners SET {change} WHERE workspace_id=NEW.workspace_id; END;"))?;
+                Ok(())
+            }).unwrap();
+            dispatch_post(&api, &receipt);
+            assert!(execution.inputs.lock().unwrap().is_empty());
+            let item = diagnostic(&api, &input.delivery_id);
+            assert_eq!(item.last_failure_code.as_deref(), Some(reason));
+            assert!(!item.retry_candidate && !item.acceptance_outcome_unknown);
+        }
+    }
+
+    // Drive the attention dispatcher with synthetic committed MR evidence.
+    // Only the execution boundary is replaced, as in the conversation tests.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn prepared_attention_admission_denial_is_not_runtime_rejection() {
+        for revoke in [false, true] {
+            let (_dir, api, execution) = runtime_fixture().await;
+            let (_, worker) = live_subject(&api, "attention-owner").await;
+            let ticket = browser_ticket_backend(&api)
+                .unwrap()
+                .create(ticket::NewTicket::new("Attention"))
+                .unwrap();
+            api.config_store.with_conn(|conn| {
+                conn.execute("INSERT INTO repositories(workspace_id,repository_id,repository_key,kind,provider,uri,created_at,updated_at,source_kind,source_uri,source_fingerprint) VALUES(?1,'repo','repo','git','git','file:///fixture','1','1','file','file:///fixture','sha256:fixture')", [WS])?;
+                conn.execute("INSERT INTO merge_requests(workspace_id,merge_request_id,repository_id,state,selector_to,created_at,updated_at) VALUES(?1,'notify-mr','repo',json_object('kind','implementation'),'develop','1','1')", [WS])?;
+                conn.execute("INSERT INTO merge_request_ticket_relations VALUES(?1,'notify-mr',?2,'implements','1')",params![WS,ticket.id])?;
+                let owner = serde_json::json!({"operation_id":"owner","worker":worker,"assigned_by":worker});
+                conn.execute("INSERT INTO merge_request_thread_events(workspace_id,merge_request_id,event_id,sequence,kind,payload_json,operation_id,created_at) VALUES(?1,'notify-mr','owner',1,'worker_assigned',?2,'owner','1'),(?1,'notify-mr','activity',2,'comment','{}','activity','2')",params![WS,owner.to_string()])?;
+                if revoke {
+                    conn.execute_batch("CREATE TRIGGER revoke_on_pin AFTER INSERT ON notification_requests BEGIN UPDATE workspace_runtime_bindings SET revoked_at='2026-12-09T00:01:00Z' WHERE workspace_id=NEW.workspace_id; END;")?;
+                }
+                Ok(())
+            }).unwrap();
+            notification_delivery::dispatch_ticket_worker_notifications(&api);
+            let query = server_api::NotificationDiagnosticsQuery {
+                source_event_id: Some("mr-event:notify-mr:activity".into()),
+                ..Default::default()
+            };
+            let item = api
+                .store
+                .notification_diagnostics(WS, &query)
+                .unwrap()
+                .items
+                .remove(0);
+            let inputs = execution.inputs.lock().unwrap();
+            if revoke {
+                assert_eq!(
+                    item.last_failure_code.as_deref(),
+                    Some("before_send_admission_denied")
+                );
+                assert!(inputs.is_empty());
+                assert_eq!(
+                    item.target_resolution,
+                    server_api::NotificationTargetResolution::RequestPersisted
+                );
+            } else {
+                assert_eq!(
+                    item.stage,
+                    server_api::NotificationDiagnosticStage::RuntimeAccepted,
+                    "{item:?}"
+                );
+                assert_eq!(inputs.len(), 1);
+                assert_eq!(inputs[0].1.submission_request_id, item.delivery_id);
+            }
+            assert!(!item.acceptance_outcome_unknown && !item.model_processing_confirmed);
+        }
     }
 }

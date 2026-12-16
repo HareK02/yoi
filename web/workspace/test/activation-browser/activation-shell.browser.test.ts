@@ -174,7 +174,7 @@ Deno.test("activation standalone shell supports issuance, reissue, denial, resta
           await checkLink(
             page.getByRole("link", {
               name:
-                "Already registered or completion uncertain? Log in with a Passkey",
+                "Log in with a Passkey for current access",
             }),
           );
           await fillActivation();

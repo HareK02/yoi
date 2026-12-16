@@ -1290,6 +1290,17 @@ pub(super) struct SubjectReleaseInput {
     operation_id: String,
 }
 
+#[path = "subject_release_observation.rs"]
+pub(super) mod observation;
+
+// Never interpolate Runtime messages, storage errors, writer identity or input.
+fn release_failure(operation: &str, facts: &str) -> Error {
+    Error::RepositoryConflict(format!(
+        "Subject Controller release operation_hash={} {facts}; inspect retained evidence before any further action",
+        crate::worker_source::diagnostic_id_hash(operation)
+    ))
+}
+
 fn confirm_runtime_disconnect(
     api: &WorkspaceApi,
     lease: &crate::store::WorkerSingletonLease,
@@ -1301,23 +1312,38 @@ fn confirm_runtime_disconnect(
     let disconnected = api
         .runtime
         .subject_release(&lease.worker.runtime_id, request)
-        .map_err(RuntimeRegistryError::into_error)?;
+        .map_err(|_| {
+            release_failure(
+                &expected_operation,
+                "disconnect=unconfirmed handoff=not_checked",
+            )
+        })?;
     if disconnected.state != runtime_api::SubjectReleaseState::Disconnected
         || disconnected.operation_id != expected_operation
         || disconnected.binding_id != expected_binding
     {
-        return Err(Error::RepositoryConflict(
-            "Runtime disconnect receipt is unconfirmed; retain Subject occupancy".into(),
+        return Err(release_failure(
+            &expected_operation,
+            "disconnect=receipt_mismatch handoff=not_checked",
         ));
     }
+    let after_disconnect = |reason: &str| {
+        release_failure(
+            &expected_operation,
+            &format!("disconnect=confirmed cancel=not_required {reason}"),
+        )
+    };
     if let Some(prepared) = api
         .config_store
-        .get_subject_release_input_handoff(api.workspace_id(), &lease.worker)?
+        .get_subject_release_input_handoff(api.workspace_id(), &lease.worker)
+        .map_err(|_| after_disconnect("handoff=unreadable proof=not_attempted"))?
     {
-        let scope = disconnected.recording_scope.as_ref().ok_or_else(|| {
-            Error::RepositoryConflict("Disconnected recording scope missing".into())
-        })?;
+        let scope = disconnected
+            .recording_scope
+            .as_ref()
+            .ok_or_else(|| after_disconnect("handoff=readable scope=absent proof=not_attempted"))?;
         if prepared.operation_id != expected_operation
+            || prepared.handoff.binding.writer_binding_id != expected_binding
             || scope.workspace_id != api.workspace_id()
             || scope.source_runtime_id != lease.worker.runtime_id
             || scope.worker_id.to_string() != lease.worker.worker_id
@@ -1328,21 +1354,25 @@ fn confirm_runtime_disconnect(
                 .collect::<Vec<_>>()
                 != prepared.handoff.members
         {
-            return Err(Error::RepositoryConflict(
-                "Disconnected recording scope changed".into(),
+            return Err(after_disconnect(
+                "handoff=readable scope=mismatch proof=not_attempted",
             ));
         }
     }
-    api.config_store.confirm_subject_release_proof(
-        api.workspace_id(),
-        lease,
-        &expected_binding,
-        &expected_operation,
-        false,
-    )
+    api.config_store
+        .confirm_subject_release_proof(
+            api.workspace_id(),
+            lease,
+            &expected_binding,
+            &expected_operation,
+            false,
+        )
+        .map_err(|_| after_disconnect("handoff=checked proof=write_unconfirmed"))
 }
 
 // Caller holds the narrow release-continuation lock, never the callback lane across I/O.
+// A Runtime ACK alone cannot commit cancellation. Distinguish failure before
+// dispatch from uncertainty after dispatch and failure to record an exact ACK.
 fn cancel_active_release(
     api: &WorkspaceApi,
     store: &crate::subjektiv::SubjektivStore,
@@ -1350,21 +1380,28 @@ fn cancel_active_release(
     lease: &crate::store::WorkerSingletonLease,
     binding: &JournalWriterBinding,
     request: &runtime_api::SubjectReleaseRequest,
-) -> Result<()> {
+) -> std::result::Result<(), &'static str> {
     {
-        let _guard = gate
-            .lock()
-            .map_err(|_| Error::Store("Journal lifecycle lock poisoned".into()))?;
-        api.config_store.require_subject_release_intent(
-            api.workspace_id(),
-            lease,
-            &binding.binding_id,
-            &request.operation_id,
-        )?;
-        if !store.journal_writer_active(binding).map_err(domain)? {
-            return Err(Error::RepositoryConflict(
-                "writer already revoked; cancellation forbidden".into(),
-            ));
+        let _guard = gate.lock().map_err(|_| "lock_before_send")?;
+        api.config_store
+            .require_subject_release_intent(
+                api.workspace_id(),
+                lease,
+                &binding.binding_id,
+                &request.operation_id,
+            )
+            .map_err(|_| "intent_unverified_before_send")?;
+        if api
+            .store
+            .require_current_worker_singleton_owner(api.workspace_id(), &lease.worker)
+            .map_err(|_| "owner_unverified_before_send")?
+            .as_ref()
+            != Some(lease)
+            || !store
+                .journal_writer_active(binding)
+                .map_err(|_| "writer_unverified_before_send")?
+        {
+            return Err("owner_or_writer_changed_before_send");
         }
     }
     let mut cancel = request.clone();
@@ -1372,29 +1409,28 @@ fn cancel_active_release(
     let response = api
         .runtime
         .subject_release(&lease.worker.runtime_id, cancel)
-        .map_err(RuntimeRegistryError::into_error)?;
+        .map_err(|_| "unconfirmed")?;
     if response.state != runtime_api::SubjectReleaseState::Cancelled
         || response.binding_id != binding.binding_id
         || response.operation_id != request.operation_id
     {
-        return Err(Error::RepositoryConflict(
-            "cancellation unconfirmed; retain exclusion".into(),
-        ));
+        return Err("receipt_mismatch");
     }
-    let _guard = gate
-        .lock()
-        .map_err(|_| Error::Store("Journal lifecycle lock poisoned".into()))?;
-    if !store.journal_writer_active(binding).map_err(domain)? {
-        return Err(Error::RepositoryConflict(
-            "writer revoked before cancellation commit".into(),
-        ));
+    let _guard = gate.lock().map_err(|_| "acknowledged_lock_failed")?;
+    if !store
+        .journal_writer_active(binding)
+        .map_err(|_| "acknowledged_writer_unverified")?
+    {
+        return Err("acknowledged_writer_revoked");
     }
-    api.config_store.cancel_subject_release(
-        api.workspace_id(),
-        lease,
-        &binding.binding_id,
-        &request.operation_id,
-    )
+    api.config_store
+        .cancel_subject_release(
+            api.workspace_id(),
+            lease,
+            &binding.binding_id,
+            &request.operation_id,
+        )
+        .map_err(|_| "acknowledged_commit_unconfirmed")
 }
 
 /// Reconcile saved originals while the actual Controller cannot accept a new turn or history
@@ -1537,12 +1573,28 @@ pub(super) fn release_subject(
         result => {
             // A rejected/unknown Reserve is not permission to unfreeze. Only the exact
             // confirmed cancellation below clears the intent, while writer remains active.
-            let error = match result {
-                Err(error) => error.into_error(),
-                Ok(_) => Error::RepositoryConflict("actual Idle reservation is not held".into()),
+            let primary = match result {
+                Err(RuntimeRegistryError::UnknownRuntime(_)) => "runtime_unavailable",
+                Err(RuntimeRegistryError::InvalidIdentifier { .. }) => "invalid_runtime",
+                // The registry cannot distinguish Controller refusal from lost replies.
+                Err(_) => "runtime_unconfirmed",
+                Ok(r)
+                    if r.operation_id == input.operation_id && r.binding_id == input.binding_id =>
+                {
+                    "not_held"
+                }
+                Ok(_) => "receipt_mismatch",
             };
-            cancel_active_release(api, &store, &gate, &lease, &binding, &request)?;
-            return Err(error);
+            let cancellation =
+                cancel_active_release(api, &store, &gate, &lease, &binding, &request)
+                    .err()
+                    .unwrap_or("confirmed");
+            return Err(release_failure(
+                &input.operation_id,
+                &format!(
+                    "reserve={primary} cancel_required=true cancel={cancellation} disconnect=not_attempted handoff=not_checked"
+                ),
+            ));
         }
     };
     // Controller reservation precedes the Host gate: restore can be synchronously waiting
@@ -1614,37 +1666,62 @@ pub(super) fn release_subject(
     })();
     if let Err(error) = checked {
         drop(guard);
+        let cause = match error {
+            Error::RepositoryConflict(_) => "conflict",
+            Error::WorkspacePermissionDenied(_) => "denied",
+            _ => "unavailable",
+        };
         if disconnected {
-            return Err(error);
+            return Err(release_failure(
+                &input.operation_id,
+                &format!(
+                    "reserve=already_disconnected disconnect=confirmed cancel=not_required preparation={cause}"
+                ),
+            ));
         }
-        cancel_active_release(api, &store, &gate, &lease, &binding, &request)?;
-        // Confirmed cancellation unfreezes the still-current body. Dispatch retained work
-        // only after releasing our Subject gate. A new explicit release needs a new op ID.
-        for attr in sessions {
-            let _ = admit(api, attr);
+        let cancellation = cancel_active_release(api, &store, &gate, &lease, &binding, &request);
+        if cancellation.is_ok() {
+            for attr in sessions {
+                let _ = admit(api, attr);
+            }
         }
-        return Err(error);
+        let result = cancellation.err().unwrap_or("confirmed");
+        return Err(release_failure(
+            &input.operation_id,
+            &format!(
+                "reserve=confirmed preparation={cause} cancel_required=true cancel={result} disconnect=not_attempted"
+            ),
+        ));
     }
     drop(guard);
     // Make reservation terminal before writer revocation. A delayed Cancel or
     // lost reply can no longer reopen original publication after the scope check.
     // Unknown disconnect retains both writer and occupancy; no status inference.
     confirm_runtime_disconnect(api, &lease, request)?;
-    let _guard = gate
-        .lock()
-        .map_err(|_| Error::Store("Journal lifecycle lock poisoned".into()))?;
+    // Do not lose the terminal ACK and saved proof if re-reading the same
+    // originals fails. Provider and decoder errors may contain private input.
+    let after_proof = |reason: &str| {
+        release_failure(
+            &input.operation_id,
+            &format!("disconnect=confirmed proof=recorded cancel=not_required {reason}"),
+        )
+    };
+    let _guard = gate.lock().map_err(|_| after_proof("lock=unavailable"))?;
     let recording_scope = recording_scope
         .as_ref()
-        .ok_or_else(|| Error::RepositoryConflict("Release recording scope missing".into()))?;
-    let storage_guard = database.guard(&identity).map_err(Error::SubjektivStorage)?;
-    api.config_store.require_subject_release_intent(
-        api.workspace_id(),
-        &lease,
-        &input.binding_id,
-        &input.operation_id,
-    )?;
-    // Revalidate the fixed originals after terminal disconnect. Journal attempts
-    // keep their own authority; releasing the body does not close their generation.
+        .ok_or_else(|| after_proof("scope=absent"))?;
+    let storage_guard = database
+        .guard(&identity)
+        .map_err(|_| after_proof("storage=unavailable"))?;
+    api.config_store
+        .require_subject_release_intent(
+            api.workspace_id(),
+            &lease,
+            &input.binding_id,
+            &input.operation_id,
+        )
+        .map_err(|_| after_proof("intent=unverified"))?;
+    // Journal attempts keep their own authority; releasing the body does not close their generation.
     retained::prepare_release(
         api,
         &store,
@@ -1653,16 +1730,19 @@ pub(super) fn release_subject(
         &binding,
         &input.operation_id,
         recording_scope,
-    )?;
+    )
+    .map_err(|_| after_proof("handoff=revalidation_failed"))?;
     store
         .release_retained_journal_writer(&binding)
-        .map_err(domain)?;
-    api.config_store.release_subject_singleton(
-        api.workspace_id(),
-        &lease,
-        &input.binding_id,
-        &input.operation_id,
-    )?;
+        .map_err(|_| after_proof("handoff=revalidated writer_release=unconfirmed"))?;
+    api.config_store
+        .release_subject_singleton(
+            api.workspace_id(),
+            &lease,
+            &input.binding_id,
+            &input.operation_id,
+        )
+        .map_err(|_| after_proof("handoff=revalidated singleton_release=unconfirmed"))?;
     drop(storage_guard);
     drop(_guard);
     if let Err(error) = retained::recover_release_input_handoffs(api) {
@@ -1676,7 +1756,7 @@ pub(super) async fn release_route(
     AxumPath(path): AxumPath<ScopedWorkspacePath>,
     source: Option<axum::Extension<crate::worker_source::VerifiedRuntimeRequestSource>>,
     Json(input): Json<SubjectReleaseInput>,
-) -> ApiResult<Json<runtime_api::SubjectReleaseResponse>> {
+) -> ApiResult<Json<serde_json::Value>> {
     if source.is_some() {
         return Err(Error::WorkspacePermissionDenied(
             "Subject release is a user Host lifecycle operation, not a model tool".into(),
@@ -1688,7 +1768,12 @@ pub(super) async fn release_route(
         .run(move || {
             validate_workspace_scope(&api, &path.workspace_id)?;
             release_subject(&api, input)
-                .map(Json)
+                .map(|response| {
+                    Json(serde_json::json!({
+                        "state": response.state,
+                        "operation_id": response.operation_id,
+                    }))
+                })
                 .map_err(ApiError::from)
         })
         .await

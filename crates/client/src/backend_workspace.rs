@@ -363,6 +363,7 @@ mod tests {
                 BackendWorkspaceClientError::ServerApi(
                     server_api::client_support::ClientError::Failure(
                         server_api::client_support::ClientFailure::ResponseTooLarge {
+                            status: 200,
                             limit: SERVER_RESPONSE_LIMIT
                         }
                     )

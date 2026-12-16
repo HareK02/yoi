@@ -54,21 +54,27 @@ pub fn run_glob(
         .as_ref()
         .and_then(|t| t.logical_root())
         .unwrap_or(root);
-    let mut descriptor_ignores = traversal
-        .as_ref()
-        .map(|_| crate::descriptor_ignore::DescriptorIgnores::new(root, logical_walk_root, access))
-        .transpose()?;
     let mut visited = 0_usize;
+    let scope = crate::walk::ScanScope {
+        access,
+        base,
+        resolved_base: &base_resolved,
+    };
     let mut walk = if traversal.is_some() {
         // Configuration is read via authorized provider opens, never by
         // WalkBuilder's host-path ignore discovery.
-        crate::walk::Walk::descriptor(logical_walk_root, access)
+        crate::walk::Walk::descriptor(
+            logical_walk_root,
+            access,
+            crate::descriptor_ignore::DescriptorIgnores::new(root, logical_walk_root, access)?,
+        )
     } else {
-        crate::walk::Walk::Plain(
+        crate::walk::Walk::plain(
             WalkBuilder::new(walker_root)
                 .hidden(false)
-                .follow_links(false)
-                .build(),
+                .follow_links(false),
+            scope,
+            true,
         )
     };
     while let Some(entry) = walk.next() {
@@ -88,27 +94,8 @@ pub fn run_glob(
         if path.strip_prefix(root).unwrap_or(&path).to_str().is_none() {
             continue;
         }
-        let resolved = match access.resolve_access_path(&path) {
-            Ok(resolved) if access.is_readable_paths(&path, &resolved) => resolved,
-            _ => continue,
-        };
-        if let Some(ignores) = descriptor_ignores.as_mut() {
-            let is_dir = entry.kind.is_some_and(|kind| kind.is_dir());
-            if path != logical_walk_root && ignores.is_ignored(&path, is_dir) {
-                if is_dir {
-                    walk.skip_current_dir();
-                }
-                continue;
-            }
-            if is_dir {
-                ignores.load_directory(&path, access)?;
-                continue;
-            }
-        }
-        let Ok(file) = access.open_read_file(&path, &resolved) else {
-            continue;
-        };
-        if !file.metadata().is_ok_and(|metadata| metadata.is_file()) {
+        let link = entry.kind.is_some_and(|kind| kind.is_symlink());
+        if !link && !entry.kind.is_some_and(|kind| kind.is_file()) {
             continue;
         }
         let relative = path.strip_prefix(base).unwrap_or(&path);
@@ -124,6 +111,29 @@ pub fn run_glob(
         let Ok(result_path) = FsPath::new(logical) else {
             continue;
         };
+        let Some(resolved) = scope.resolve(&path, link)? else {
+            continue;
+        };
+        // Ordinary Glob can include authorized file links, but must not try to
+        // open a linked directory, socket or FIFO as a regular file.
+        if link
+            && !access
+                .read_metadata(&path, &resolved)
+                .map_err(|e| FsError::io(&path, e))?
+                .is_file()
+        {
+            continue;
+        }
+        let file = access
+            .open_read_file(&path, &resolved)
+            .map_err(|e| FsError::io(&path, e))?;
+        if !file
+            .metadata()
+            .map_err(|e| FsError::io(&path, e))?
+            .is_file()
+        {
+            continue;
+        }
         let retained = result_path.as_str().len().saturating_add(16);
         if retained_path_bytes.saturating_add(retained) > crate::MAX_RESULT_PATH_BYTES {
             provider_truncated = true;

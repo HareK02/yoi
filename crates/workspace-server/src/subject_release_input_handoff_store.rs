@@ -331,3 +331,34 @@ mod input_handoff_tests {
         );
     }
 }
+
+// Read identity and disposition even when the optional handoff is undecodable.
+// Never substitute a later operation's handoff on this Worker after cancellation.
+pub(crate) struct ReleaseEvidence {
+    pub binding: String,
+    pub cancelled: bool,
+    pub completed: bool,
+    pub proof: Option<String>,
+    pub handoff: std::result::Result<Option<SubjectReleaseInputHandoff>, ()>,
+}
+
+impl SqliteWorkspaceStore {
+    pub(crate) fn release_evidence(
+        &self,
+        workspace: &str,
+        lease: &WorkerSingletonLease,
+        operation: &str,
+    ) -> Result<ReleaseEvidence> {
+        self.with_conn(|conn| {
+            conn.query_row("SELECT binding_id,cancelled,completed,proof,recording_json FROM subject_worker_releases
+                WHERE workspace_id=?1 AND runtime_id=?2 AND worker_id=?3 AND singleton_key=?4 AND singleton_generation=?5 AND operation_id=?6",
+                params![workspace,lease.worker.runtime_id,lease.worker.worker_id,lease.key,lease.generation as i64,operation],
+                |row| Ok(ReleaseEvidence {
+                    binding:row.get(0)?,cancelled:row.get(1)?,completed:row.get(2)?,proof:row.get(3)?,
+                    handoff:row.get::<_,Option<String>>(4).map_err(|_| ()).and_then(|text| {
+                        text.as_deref().map(serde_json::from_str).transpose().map_err(|_| ())
+                    }),
+                })).optional()?.ok_or_else(||Error::RepositoryConflict("No matching retained Subject release".into()))
+        })
+    }
+}

@@ -12,6 +12,7 @@ import {
   type AuthStage,
   observeAuthOperation,
   operationErrorMessage,
+  savedPasskeyMessage,
 } from "./operation.ts";
 
 export type BrowserSession =
@@ -22,7 +23,9 @@ export type BrowserSession =
 export function authErrorMessage(error: unknown): string {
   if (error instanceof AuthOperationError) return operationErrorMessage(error);
   if (error instanceof AuthRequestError) {
-    return `Authentication request was rejected (${error.status}). Check your session or restart the operation.`;
+    return error.evidence === "rejected" || error.evidence === "session-changed"
+      ? `Authentication request was rejected (${error.status}). Check your session.`
+      : `Authentication result could not be confirmed (${error.status}). Check your current session.`;
   }
   // 例外本文/causeや外部応答は表示にも診断にも複写しない。
   return "Authentication could not be confirmed. Check your session and the operation result before retrying.";
@@ -98,7 +101,8 @@ export class BrowserAuth {
     pending: string,
     success: string,
     operation: (signal: AbortSignal) => Promise<unknown>,
-    intent: "authentication" | "logout" | "device-approval" = "authentication",
+    intent: "authentication" | "registration" | "logout" | "device-approval" =
+      "authentication",
   ): Promise<boolean> {
     if (
       this.busy || this.disposed ||
@@ -184,14 +188,25 @@ export class BrowserAuth {
       acceptedGeneration = confirmationGeneration;
       const confirmationStamp = browserSession.authenticationStamp;
       acceptedStamp = confirmationStamp;
+      // 保存済みの資格情報は、続くsession確認を中止しても未送信・不明に戻さない。
+      const saved = submittedAddition || intent === "registration";
+      const showSaved = () => {
+        if (saved && !this.disposed) {
+          this.status = "";
+          this.error = savedPasskeyMessage;
+        }
+      };
+      controller.signal.addEventListener("abort", showSaved, { once: true });
       this.status = "Confirming the expected browser session…";
       await browserSession.refresh();
+      controller.signal.removeEventListener("abort", showSaved);
       if (
         this.disposed || controller.signal.aborted ||
         confirmationGeneration !== browserSession.authenticationGeneration ||
         confirmationStamp !== browserSession.authenticationStamp
       ) {
         if (!this.disposed) this.status = "";
+        showSaved();
         return false;
       }
       const snapshot = browserSession.snapshot;
@@ -216,7 +231,9 @@ export class BrowserAuth {
       if (!confirmed) {
         throw new AuthOperationError(
           "confirmation",
-          "session-changed",
+          submittedAddition || intent === "registration"
+            ? "session-unconfirmed"
+            : "session-changed",
           "saved-session-unconfirmed",
         );
       }
@@ -226,7 +243,16 @@ export class BrowserAuth {
       return true;
     } catch (error) {
       if (!this.disposed) {
-        this.error = authErrorMessage(error);
+        this.error = error instanceof AuthOperationError
+          ? operationErrorMessage(
+            error,
+            submittedAddition
+              ? "addition"
+              : intent === "registration"
+              ? "registration"
+              : undefined,
+          )
+          : authErrorMessage(error);
         this.status = "";
       }
       // 古い処理から新しいログアウト/主体確認をinvalidateしない。

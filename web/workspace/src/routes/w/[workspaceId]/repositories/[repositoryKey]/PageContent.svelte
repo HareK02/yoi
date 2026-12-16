@@ -153,6 +153,8 @@
 {#key data.workspace.workspace_id}
   <RepositoryUnregister
     workspaceId={data.workspace.workspace_id}
+    displayedKey={data.repositoryKey}
+    displayedRegistration={data.repository?.registration_id ?? null}
     canManage={canUnregister}
     bind:selectedKey={selectedUnregisterKey}
     bind:locked={unregisterLocked}
@@ -164,6 +166,10 @@
 <section class="card repository-detail-card">
   <h2>Repository</h2>
   {#if data.repository}
+    {@const git = data.repository.item.git}
+    {@const warnings = data.repository.item.diagnostics ?? []}
+    {@const branchFailed = warnings.some(d => d.code === 'repository_git_branch_unavailable')}
+    {@const remotesFailed = warnings.some(d => d.code === 'repository_git_remotes_unavailable')}
     <div class="repository-detail-heading">
       <div>
         <h3>{data.repository.item.repository_key}</h3>
@@ -205,20 +211,24 @@
       </div>
       <div>
         <dt>Branch</dt>
-        <dd>{data.repository.item.git?.branch ?? 'unknown'}</dd>
+        <dd>{!git || branchFailed ? 'unknown' : git.branch ?? 'detached HEAD'}</dd>
+      </div>
+      <div>
+        <dt>Remotes</dt>
+        <dd>{!git || remotesFailed ? 'unknown' : git.remotes.length || 'none'}</dd>
       </div>
       <div>
         <dt>HEAD</dt>
-        <dd><code>{data.repository.item.git?.head ?? 'unknown'}</code></dd>
+        <dd><code>{git?.head ?? 'unknown'}</code></dd>
       </div>
       <div>
         <dt>Dirty</dt>
-        <dd>{data.repository.item.git?.dirty ? 'yes' : 'no'}</dd>
+        <dd>{!git ? 'unknown' : git.dirty ? 'yes' : 'no'}</dd>
       </div>
     </dl>
-    {#if data.repository.item.diagnostics && data.repository.item.diagnostics.length > 0}
+    {#if warnings.length > 0}
       <ul class="diagnostics" aria-label="Repository diagnostics">
-        {#each data.repository.item.diagnostics as diagnostic}
+        {#each warnings as diagnostic}
           <li><code>{diagnostic.code}</code>: {diagnostic.message}</li>
         {/each}
       </ul>

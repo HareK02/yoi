@@ -115,7 +115,11 @@ pub(crate) async fn execute_grep(
         })
         .await?;
 
-    let summary = if result.match_count == 0 {
+    let summary = if head_limit == 0 {
+        "Files not scanned (head_limit: 0)".to_owned()
+    } else if result.truncated && result.match_count == 0 {
+        "Search truncated before any results could be returned".to_owned()
+    } else if result.match_count == 0 {
         match mode {
             GrepOutputMode::Content => "No matches".to_owned(),
             _ => "No files matched".to_owned(),
@@ -135,7 +139,7 @@ pub(crate) async fn execute_grep(
             ),
         }
     };
-    let summary = if result.truncated {
+    let summary = if result.truncated && result.match_count != 0 {
         format!("{summary} (truncated at {head_limit})")
     } else {
         summary

@@ -183,6 +183,7 @@ impl Fixture {
             ActiveCommand {
                 call_id: PRIVATE.into(),
                 execution_nonce: 1,
+                cancellation: Default::default(),
                 session: provider.clone(),
                 handle: handle.clone(),
             },

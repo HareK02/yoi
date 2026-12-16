@@ -266,7 +266,7 @@ pub(crate) fn build_summary_input(
     if let Some(task_snapshot) = task_snapshot {
         out.push_str(
             "## Current Session TaskStore\n\
-             This is the full current task list. Use it as source material for the \
+             This is a bounded view of current tasks. Use it as source material for the \
              summary, especially active (pending/inprogress) tasks, but not as a \
              replacement for user goals, directives or completion conditions. Do not edit tasks \
              from the compact worker.\n",

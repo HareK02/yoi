@@ -42,6 +42,9 @@ use crate::worker::{
 };
 use protocol::Method;
 
+mod notification;
+use notification::{NotificationRoute, flush_child_notifications};
+
 #[derive(Debug, Clone, Serialize, Deserialize, schemars::JsonSchema)]
 struct SubWorkerSpawnInput {
     /// Identifier for the spawned Internal SubWorker. Must be unique among this Worker's direct children.
@@ -751,9 +754,7 @@ impl SubWorkerSpawnTool {
                 }
                 if let Some((persistence, id)) = &notification_persistence {
                     if event.source_recorded {
-                        if let Err(error) = flush_child_notifications(persistence, *id, &parent_notifications) {
-                            tracing::warn!(child_id = %id, %error, "SubWorker lifecycle notification remains unconfirmed in its durable source");
-                        }
+                        flush_child_notifications(persistence, *id, &parent_notifications, NotificationRoute::Live);
                     } else {
                         parent_notifications.notify_lifecycle(&lifecycle_child_name, event);
                     }
@@ -793,55 +794,6 @@ impl SubWorkerSpawnTool {
         record.durable_id = durable.as_ref().map(|(_, row)| row.id);
         Ok(record)
     }
-}
-
-fn flush_child_notifications(
-    persistence: &crate::feature::builtin::sub_worker::persistence::SubWorkerPersistence,
-    id: uuid::Uuid,
-    target: &ParentNotificationTarget,
-) -> std::io::Result<()> {
-    use session_store::{Store, WorkerMetadataStore};
-    let _guard = persistence.notification_guard()?;
-    let row = persistence
-        .rows()?
-        .into_iter()
-        .find(|row| row.id == id)
-        .ok_or_else(|| std::io::Error::other("notification child identity missing"))?;
-    let store = persistence.child_store(id, false)?;
-    let metadata = store
-        .read_by_name(&row.name)
-        .map_err(std::io::Error::other)?
-        .ok_or_else(|| std::io::Error::other("notification child metadata missing"))?;
-    let active = metadata
-        .active
-        .ok_or_else(|| std::io::Error::other("notification child Session missing"))?;
-    let mut segments = store
-        .list_segments(active.session_id)
-        .map_err(std::io::Error::other)?;
-    segments.reverse();
-    let mut entries = Vec::new();
-    for segment in segments {
-        entries.extend(
-            store
-                .read_all(active.session_id, segment)
-                .map_err(std::io::Error::other)?,
-        );
-    }
-    let events =
-        crate::internal_worker::recovered_sources(&active.session_id.to_string(), &entries)?;
-    let start = match row.last_notified_source {
-        Some(source) => events
-            .iter()
-            .position(|event| event.source_id == source)
-            .map(|index| index + 1)
-            .ok_or_else(|| std::io::Error::other("saved notification cursor source is missing"))?,
-        None => 0,
-    };
-    for event in &events[start..] {
-        target.notify_lifecycle_once(&row.name, event)?;
-        persistence.mark_notified(id, &event.source_id)?;
-    }
-    Ok(())
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -911,8 +863,12 @@ impl SubWorkerSpawnTool {
                     }
                 }
                 if row.registered {
-                    let _ =
-                        flush_child_notifications(&persistence, row.id, &self.parent_notifications);
+                    flush_child_notifications(
+                        &persistence,
+                        row.id,
+                        &self.parent_notifications,
+                        NotificationRoute::Stopped,
+                    );
                 }
                 continue;
             }
@@ -942,16 +898,21 @@ impl SubWorkerSpawnTool {
                     );
                     continue;
                 }
-                if row.registered {
-                    let _ =
-                        flush_child_notifications(&persistence, row.id, &self.parent_notifications);
-                }
+                flush_child_notifications(
+                    &persistence,
+                    row.id,
+                    &self.parent_notifications,
+                    NotificationRoute::Existing,
+                );
                 continue;
             }
             let result = self.restore_child(&persistence, &row).await;
-            if row.registered {
-                let _ = flush_child_notifications(&persistence, row.id, &self.parent_notifications);
-            }
+            let route = if result.is_ok() {
+                NotificationRoute::Restored
+            } else {
+                NotificationRoute::RestoreFailed
+            };
+            flush_child_notifications(&persistence, row.id, &self.parent_notifications, route);
             if let Err(error) = result {
                 persistence
                     .record_error(row.id, Some(error.to_string()))

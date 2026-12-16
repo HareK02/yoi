@@ -699,35 +699,37 @@ Deno.test("standalone auth separates login, registration, own account and explic
           }),
       );
     }
-    await t.step(
-      "expired device request stays unapproved",
-      () =>
-        isolated(browser!, async ({ page, go, mutations }) => {
-          await go("/login/device?user_code=ABCD-EFGH", "device-expired");
-          await page.getByRole("link", {
-            name: "Log in to continue",
-            exact: true,
-          }).click();
-          await login(page);
-          await page.getByRole("button", {
-            name: "Approve device login",
-            exact: true,
-          }).click();
-          await page.getByRole("alert").filter({
-            hasText:
-              /^Authentication request was rejected \(400\)\. Check your session or restart the operation\.$/,
-          }).waitFor();
-          assertEquals(new URL(page.url()).pathname, "/login/device");
-          assertEquals(
-            await page.getByText(
-              "Device login approved. You can return to the CLI.",
-              { exact: true },
-            ).count(),
-            0,
-          );
-          assertEquals(count(mutations, "/api/auth/device-login/approve"), 1);
-        }),
-    );
+    for (const [mode, expected] of [
+      ["device-expired", "Authentication request was rejected (400). Check your session."],
+      ["device-message-only", "Authentication result could not be confirmed (400). Check your current session."],
+    ] as const) {
+      await t.step(
+        `${mode} request stays unapproved`,
+        () =>
+          isolated(browser!, async ({ page, go, mutations }) => {
+            await go("/login/device?user_code=ABCD-EFGH", mode);
+            await page.getByRole("link", {
+              name: "Log in to continue",
+              exact: true,
+            }).click();
+            await login(page);
+            await page.getByRole("button", {
+              name: "Approve device login",
+              exact: true,
+            }).click();
+            await page.getByRole("alert").filter({ hasText: expected }).waitFor();
+            assertEquals(new URL(page.url()).pathname, "/login/device");
+            assertEquals(
+              await page.getByText(
+                "Device login approved. You can return to the CLI.",
+                { exact: true },
+              ).count(),
+              0,
+            );
+            assertEquals(count(mutations, "/api/auth/device-login/approve"), 1);
+          }),
+      );
+    }
     await t.step(
       "activation entry remains limited until credential completion",
       () =>

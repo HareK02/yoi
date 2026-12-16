@@ -3328,6 +3328,25 @@ async fn journal_three_compactions_freeze_one_snapshot_preserve_full_summary_tai
         .unwrap(),
     );
     let legacy_id = legacy_startup.metadata.entry_id.clone();
+    let actor = session_store::LoggedWorkerSubject {
+        workspace_id: None,
+        runtime_id: None,
+        worker_id: fixture.worker.session_id().to_string(),
+    };
+    let task_item = |item: Item| {
+        let is_result = item.is_tool_result();
+        let mut entry = annotated(item);
+        entry.metadata.origin = if is_result {
+            session_store::LoggedSessionHistoryOrigin::ToolOutput {
+                worker: actor.clone(),
+            }
+        } else {
+            session_store::LoggedSessionHistoryOrigin::ModelOutput {
+                worker: actor.clone(),
+            }
+        };
+        entry
+    };
     fixture
         .restore_seed_with_system(
             vec![
@@ -3339,12 +3358,12 @@ async fn journal_three_compactions_freeze_one_snapshot_preserve_full_summary_tai
                     Item::system_message("OLD_COMPACTION_JOURNAL"),
                     JournalContext,
                 ),
-                annotated(Item::tool_call(
+                task_item(Item::tool_call(
                     "seed-task",
                     "TaskCreate",
                     r#"{"subject":"JOURNAL_TASK","description":"Keep the unfinished task"}"#,
                 )),
-                annotated(Item::tool_result("seed-task", "created")),
+                task_item(Item::tool_result_with_content("seed-task","created",r#"{"taskid":1,"status":"pending","subject":"JOURNAL_TASK","description":"Keep the unfinished task"}"#)),
             ],
             true,
             vec![legacy_startup],
@@ -4142,4 +4161,167 @@ async fn manual_compaction_obeys_initial_cancel_without_starting_compactor() {
     );
     assert_eq!(worker.segment_id(), source);
     assert_eq!(serde_json::to_value(worker.history()).unwrap(), history);
+}
+
+// Exercise both low-level and Controller-style trace wiring. The provider is
+// scripted; Task execution, pause/resume, compaction and FsStore are real.
+#[tokio::test]
+async fn task_create_paused_before_compaction_commits_once_on_resume() {
+    struct PauseFirst(AtomicBool);
+    #[async_trait]
+    impl worker::hook::Hook<worker::hook::PreToolCall> for PauseFirst {
+        async fn call(
+            &self,
+            _: &worker::hook::ToolCallSummary,
+        ) -> Result<worker::hook::HookPreToolAction, worker::hook::HookError> {
+            Ok(if self.0.swap(false, Ordering::SeqCst) {
+                worker::hook::HookPreToolAction::Pause
+            } else {
+                worker::hook::HookPreToolAction::Continue
+            })
+        }
+    }
+    for (wired, pause) in [(false, false), (true, true)] {
+        let mut call = grow_tool_use_events("c1", 5000);
+        call[0] = LlmEvent::tool_use_start(0, "c1", "TaskCreate");
+        call[1] = LlmEvent::tool_input_delta(0, r#"{"subject":"x","description":"d"}"#);
+        let mut events = vec![call];
+        if pause {
+            events.extend([
+                write_summary_tool_use_events("s1", "summary"),
+                single_text_events("ok"),
+            ]);
+        }
+        events.extend([
+            single_text_events("done"),
+            write_summary_tool_use_events("s2", "summary"),
+            single_text_events("ok"),
+        ]);
+        let mut fixture =
+            SummaryInputFixture::new(MANUAL_ONLY_MANIFEST_TOML, MockClient::new(events)).await;
+        let worker = &mut fixture.worker;
+        let report = worker.install_features(
+            worker::feature::FeatureRegistryBuilder::new()
+                .with_module(worker::feature::builtin::TaskFeature::new()),
+        );
+        assert!(!report.has_errors());
+        if wired {
+            worker.wire_history_persistence();
+        }
+        if pause {
+            worker.add_pre_tool_call_hook(PauseFirst(AtomicBool::new(true)));
+        }
+        let outcome = worker.run_text("pad ".repeat(3000)).await.unwrap();
+        if pause {
+            assert_eq!(outcome, worker::WorkerRunResult::Paused);
+            worker.compact(400).await.unwrap();
+            assert_eq!(
+                worker.resume().await.unwrap(),
+                worker::WorkerRunResult::Finished
+            );
+        }
+        let records = worker
+            .store()
+            .read_all(worker.session_id(), worker.segment_id())
+            .unwrap();
+        let mut counts = [0; 3];
+        for record in records {
+            match record {
+                LogEntry::AnnotatedSegmentStart{history,..}=>counts[0]+=history.iter().filter(|entry|matches!(&entry.item,session_store::LoggedItem::ToolCall{call_id,..} if call_id=="c1")).count(),
+                LogEntry::AnnotatedAssistantItem{entry,..} if matches!(&entry.item,session_store::LoggedItem::ToolCall{call_id,..} if call_id=="c1")=>counts[1]+=1,
+                LogEntry::AnnotatedToolResult{entry,..} if matches!(&entry.item,session_store::LoggedItem::ToolResult{call_id,disposition:agen::ToolResultDisposition::Success,..} if call_id=="c1")=>counts[2]+=1,
+                _=>{}
+            }
+        }
+        assert_eq!(counts, if pause { [1, 0, 1] } else { [0, 1, 1] });
+        worker.compact(0).await.unwrap();
+        let state = worker
+            .store()
+            .read_all(worker.session_id(), worker.segment_id())
+            .unwrap()
+            .into_iter()
+            .find_map(|record| match record {
+                LogEntry::Extension {
+                    domain, payload, ..
+                } if domain == "worker.task.seed.v1" => Some(payload["state"].clone()),
+                _ => None,
+            })
+            .unwrap();
+        assert_eq!(state["tasks"][0]["taskid"], 1);
+        assert_eq!(state["high_water"], 1);
+        assert_eq!(state["unverified"], false);
+    }
+}
+
+#[tokio::test]
+async fn installed_task_tools_follow_rewind_without_controller_wiring() {
+    fn create(id: &str, subject: &str) -> Vec<LlmEvent> {
+        let mut request = grow_tool_use_events(id, 5000);
+        request[0] = LlmEvent::tool_use_start(0, id, "TaskCreate");
+        request[1] = LlmEvent::tool_input_delta(
+            0,
+            serde_json::json!({"subject":subject,"description":"d"}).to_string(),
+        );
+        request
+    }
+    let mut fixture = SummaryInputFixture::new(
+        MANUAL_ONLY_MANIFEST_TOML,
+        MockClient::new(vec![
+            create("c1", "keep"),
+            single_text_events("ok"),
+            create("c2", "discard"),
+            single_text_events("ok"),
+        ]),
+    )
+    .await;
+    let worker = &mut fixture.worker;
+    let report = worker.install_features(
+        worker::feature::FeatureRegistryBuilder::new()
+            .with_module(worker::feature::builtin::TaskFeature::new()),
+    );
+    assert!(!report.has_errors());
+    worker.run_text("first").await.unwrap();
+    worker.run_text("second").await.unwrap();
+    let records = worker
+        .store()
+        .read_all(worker.session_id(), worker.segment_id())
+        .unwrap();
+    let public = session_store::public_snapshot::project_current_session_snapshot(&records);
+    let discard = public
+        .entries
+        .iter()
+        .rev()
+        .find(|e| matches!(e.data, protocol::SessionSnapshotEntryData::UserInput { .. }))
+        .unwrap();
+    worker.rewind_to(discard.entry_id.clone()).await.unwrap();
+    let tools = worker.engine().tool_server_handle();
+    let update = tools.get_tool("TaskUpdate").unwrap().1;
+    assert!(
+        update
+            .execute(r#"{"taskid":2,"status":"completed"}"#, Default::default())
+            .await
+            .is_err()
+    );
+    let kept = update
+        .execute(r#"{"taskid":1,"status":"completed"}"#, Default::default())
+        .await
+        .unwrap();
+    assert_eq!(
+        serde_json::from_str::<serde_json::Value>(&kept.content.unwrap()).unwrap()["subject"],
+        "keep"
+    );
+    let created = tools
+        .get_tool("TaskCreate")
+        .unwrap()
+        .1
+        .execute(
+            r#"{"subject":"after","description":"d"}"#,
+            Default::default(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        serde_json::from_str::<serde_json::Value>(&created.content.unwrap()).unwrap()["taskid"],
+        3
+    );
 }

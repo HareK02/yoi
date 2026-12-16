@@ -1,33 +1,39 @@
 import { deferPage } from "#lib/workspace/navigation/deferred.ts";
 import { workspaceApiPath } from "#lib/workspace/api/http.ts";
-import { loadRuntimeJson as loadJson } from "#lib/workspace/failure/runtime-control.ts";
+import { loadRuntimeJson } from "#lib/workspace/failure/runtime-control.ts";
 import { parseWorkspaceRuntimeDetail } from "#lib/workspace/api/runtime-management.ts";
 import type { PageLoad } from "./$types";
 
+export function _loadRuntimeDetail(
+  fetch: typeof globalThis.fetch,
+  workspaceId: string,
+  runtimeId: string,
+  init?: RequestInit,
+) {
+  return loadRuntimeJson(
+    fetch,
+    workspaceApiPath(workspaceId, `/runtimes/${encodeURIComponent(runtimeId)}`),
+    init,
+    (value) => {
+      const response = parseWorkspaceRuntimeDetail(value);
+      if (
+        response.workspace_id !== workspaceId ||
+        response.runtime.runtime_id !== runtimeId
+      ) {
+        throw new Error("Runtime detail did not match the route");
+      }
+      return response;
+    },
+  );
+}
+
 export const load = deferPage(
   async ({ fetch, params }: Parameters<PageLoad>[0]) => {
-    const detail = await loadJson(
-      fetch,
-      workspaceApiPath(
-        params.workspaceId,
-        `/runtimes/${encodeURIComponent(params.runtimeId)}`,
-      ),
-      undefined,
-      (value) => {
-        const response = parseWorkspaceRuntimeDetail(value);
-        if (
-          response.workspace_id !== params.workspaceId ||
-          response.runtime.runtime_id !== params.runtimeId
-        ) {
-          throw new Error("Runtime detail did not match the route");
-        }
-        return response;
-      },
-    );
-
+    const { workspaceId, runtimeId } = params;
+    const detail = await _loadRuntimeDetail(fetch, workspaceId, runtimeId);
     return {
-      workspaceId: params.workspaceId,
-      runtimeId: params.runtimeId,
+      workspaceId,
+      runtimeId,
       runtimeDetail: detail.data,
       runtimeDetailError: detail.error,
     };

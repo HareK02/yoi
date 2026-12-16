@@ -222,7 +222,10 @@ impl WorkspaceConfigBackend {
             });
         }
         if !response.is_success() {
-            if let Ok(error) = serde_json::from_str::<WorkspaceConfigApiError>(&response.body) {
+            if let Ok(error) = serde_json::from_str::<WorkspaceConfigApiError>(&response.body)
+                // Do not infer a denied publication from a contradictory error body.
+                && (!matches!(operation, Operation::Current | Operation::Observe) || error.status == response.status)
+            {
                 if error.classification == WorkspaceConfigFailureClassification::Unknown {
                     diagnostic.record(
                         Stage::Response,
@@ -437,8 +440,17 @@ impl WorkspaceConfigBackend {
     }
 
     pub async fn current_async(&self) -> Result<Option<WorkspaceConfigAttachment>, ConfigFailure> {
-        let this = self.clone();
         let diagnostic = diagnostic("current", false);
+        self.current_with(&diagnostic)
+            .await
+            .map_err(|e| e.diagnosed(&diagnostic))
+    }
+
+    async fn current_with(
+        &self,
+        diagnostic: &Diagnostic,
+    ) -> Result<Option<WorkspaceConfigAttachment>, ConfigFailure> {
+        let this = self.clone();
         let request_diagnostic = diagnostic.clone();
         tokio::time::timeout(
             self.deadline,
@@ -508,7 +520,9 @@ impl WorkspaceConfigAttachmentBackend for WorkspaceConfigBackend {
         self.validate_attachment(&attachment, Operation::Attach, &diagnostic)
             .map_err(|error| {
                 diagnostic.record(Stage::Attach, Reason::Identity, None);
-                ConfigAttachError::Backend(Box::new(error.into_attach_completion_error()))
+                ConfigAttachError::Backend(Box::new(
+                    error.into_attach_completion_error().diagnosed(&diagnostic),
+                ))
             })?;
         Ok(ConfigAttachment {
             connection_id: attachment.connection_id,
@@ -523,7 +537,7 @@ impl WorkspaceConfigAttachmentBackend for WorkspaceConfigBackend {
 
 fn attach_error(error: ConfigFailure, diagnostic: &Diagnostic) -> ConfigAttachError {
     diagnostic.record(Stage::Attach, Reason::AttachConversion, None);
-    ConfigAttachError::Backend(Box::new(error))
+    ConfigAttachError::Backend(Box::new(error.diagnosed(diagnostic)))
 }
 
 fn failed(

@@ -12,6 +12,7 @@ import type { DomainFailureDetails } from "#lib/generated/domain-failures.ts";
 import {
   type ApiResult,
   readBoundedJson,
+  readBoundedText,
   ResponseByteLimitError,
   workspaceApiPath,
 } from "#lib/workspace/api/http.ts";
@@ -26,6 +27,8 @@ import { decodeDomainFailureDetails } from "#lib/workspace/failure/domains.ts";
 import { failureNotice } from "#lib/workspace/failure/model.ts";
 import {
   type FailureReceipt,
+  failureRecord,
+  parseUnambiguousJson,
   receiveProblem,
 } from "#lib/workspace/failure/receive.ts";
 
@@ -149,6 +152,7 @@ export function parseUnregisterWorkspaceRepositoryResponse(
   if (
     !outcomes.includes(item.outcome as string) ||
     !Array.isArray(item.blockers) ||
+    new Set(item.blockers).size !== item.blockers.length ||
     !item.blockers.every((blocker) => blockers.includes(blocker)) ||
     (item.outcome === "blocked"
       ? item.blockers.length === 0
@@ -161,7 +165,50 @@ export function parseUnregisterWorkspaceRepositoryResponse(
 
 export type RepositoryUnregisterResult =
   | { kind: "result"; data: UnregisterWorkspaceRepositoryResponse }
-  | { kind: "denied" | "rejected" | "unknown"; error: string; status?: number };
+  | { kind: "denied" | "rejected" | "unknown" };
+
+// repository_api_rejection と into_repository_api_error の通常の JSON 拒否だけを
+// 識別する。Repository Problem の register / lookup は解除の結果ではない。
+const unregisterRejections = new Map([
+  [400, "Bad Request"],
+  [401, "Unauthorized"],
+  [403, "Forbidden"],
+  [404, "Not Found"],
+  [409, "Conflict"],
+  [413, "Payload Too Large"],
+  [415, "Unsupported Media Type"],
+  [422, "Unprocessable Entity"],
+]);
+
+function isJson(response: Response): boolean {
+  return response.headers.get("content-type")?.split(";")[0].trim()
+    .toLowerCase() === "application/json";
+}
+
+// 通常画面のキャッシュやリダイレクト先を破壊操作の確認には使わない。
+export function inspectUnregisterTarget(
+  fetchFn: typeof fetch,
+  workspaceId: string,
+  repositoryKey: string,
+) {
+  return repositoryJson(
+    fetchFn,
+    workspaceRepositoryDetailPath(workspaceId, repositoryKey),
+    { cache: "no-store", redirect: "error" },
+    parseRepositoryDetailResponse,
+    async (response) => {
+      if (response.status !== 200) throw new Error();
+      return await readUnregisterJson(response);
+    },
+  );
+}
+
+async function readUnregisterJson(response: Response) {
+  if (!isJson(response) || response.redirected) throw new Error();
+  return parseUnambiguousJson(
+    await readBoundedText(response, REPOSITORY_API_MAX_RESPONSE_BYTES),
+  );
+}
 
 export async function unregisterWorkspaceRepository(
   fetchFn: typeof fetch,
@@ -169,27 +216,44 @@ export async function unregisterWorkspaceRepository(
   repositoryKey: string,
   request: UnregisterWorkspaceRepositoryRequest,
 ): Promise<RepositoryUnregisterResult> {
-  const result = await repositoryJson(
-    fetchFn,
-    `${workspaceRepositoryDetailPath(workspaceId, repositoryKey)}/unregister`,
-    {
-      method: "POST",
-      headers: { "content-type": "application/json" },
-      body: JSON.stringify(request),
-    },
-    parseUnregisterWorkspaceRepositoryResponse,
-  );
-  if (result.data !== null) return { kind: "result", data: result.data };
-  return {
-    kind: result.status === 401 || result.status === 403
-      ? "denied"
-      : result.status !== undefined && result.status >= 400 &&
-          result.status < 500
-      ? "rejected"
-      : "unknown",
-    error: result.error ?? "Unregister result is unknown",
-    status: result.status,
-  };
+  try {
+    const response = await fetchFn(
+      `${workspaceRepositoryDetailPath(workspaceId, repositoryKey)}/unregister`,
+      {
+        method: "POST",
+        redirect: "error",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify(request),
+      },
+    );
+    const body = failureRecord(await readUnregisterJson(response));
+    if (response.status === 200) {
+      return {
+        kind: "result",
+        data: parseUnregisterWorkspaceRepositoryResponse(body),
+      };
+    }
+    // 解除に対する通常拒否はこの3項目だけ。空名を含む未知キーも認めない。
+    if (
+      Object.keys(body).some((k) =>
+        k !== "diagnostics" && k !== "error" && k !== "message"
+      )
+    ) return { kind: "unknown" };
+    const error = parseRepositoryApiError(body);
+    if (
+      error.error === unregisterRejections.get(response.status) &&
+      error.diagnostics?.length === 0 && error.message.trim()
+    ) {
+      return {
+        kind: response.status === 401 || response.status === 403
+          ? "denied"
+          : "rejected",
+      };
+    }
+  } catch {
+    // transport、上限超過、受信内容不正はすべて未確定。例外や本文は渡さない。
+  }
+  return { kind: "unknown" };
 }
 
 async function repositoryJson<T>(
@@ -197,6 +261,7 @@ async function repositoryJson<T>(
   path: string,
   init: RequestInit | undefined,
   parse: (value: unknown) => T,
+  readJson = readBoundedJson,
 ): Promise<RepositoryApiResult<T>> {
   let stage: "request" | "decode" | "validate" = "request";
   try {
@@ -205,7 +270,7 @@ async function repositoryJson<T>(
       return await repositoryResponseError(response, init?.method === "POST");
     }
     stage = "decode";
-    const payload = await readBoundedJson(
+    const payload = await readJson(
       response,
       REPOSITORY_API_MAX_RESPONSE_BYTES,
     );

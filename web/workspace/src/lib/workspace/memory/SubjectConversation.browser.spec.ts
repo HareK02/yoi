@@ -5,12 +5,13 @@ import { afterEach, beforeEach, expect, test, vi } from "vitest";
 import { EditorView } from "@codemirror/view";
 import { tick } from 'svelte';
 import type { MessagingCommand, MessagingEvent, MessagingResult } from "#lib/generated/chat-api.ts";
-const transport = vi.hoisted(() => ({ request: vi.fn<(command: MessagingCommand) => Promise<MessagingResult>>(), listener: null as null | { onStatus(status: string): void; onEvent(event: MessagingEvent): void } }));
+const transport = vi.hoisted(() => ({ request: vi.fn<(command: MessagingCommand) => Promise<MessagingResult>>(), deniedAtConnect: false, close: vi.fn(), listener: null as null | { onStatus(status: string, failure?: { kind: string }): void; onEvent(event: MessagingEvent): void } }));
 vi.mock("#lib/workspace/multiplexer.ts", () => ({ workspaceMultiplexer: () => ({
   connectMessaging(listener: NonNullable<typeof transport.listener>) {
     transport.listener = listener;
-    queueMicrotask(() => listener.onStatus("open"));
-    return { request: (command: MessagingCommand) => transport.request(command), close: vi.fn() };
+    if (transport.deniedAtConnect) listener.onStatus('closed', { kind: 'authorization' });
+    else queueMicrotask(() => listener.onStatus("open"));
+    return { request: (command: MessagingCommand) => transport.request(command), close: transport.close };
   },
 }) }));
 import SubjectConversation from "./SubjectConversation.svelte";
@@ -40,6 +41,8 @@ function authenticate(account = props.accountId) {
   };
 }
 beforeEach(() => {
+  transport.deniedAtConnect = false;
+  transport.close.mockClear();
   sessionStorage.clear();
   localStorage.clear();
   authenticate();
@@ -217,7 +220,7 @@ test("ACK loss keeps full input across reload while the next draft stays editabl
   await ready();
   const original = "  original input\n日本語  ";
   await compose(original);
-  await screen.findByText('Delivery could not be confirmed.');
+  await screen.findByText(/Save not confirmed/);
   expect(screen.getAllByRole('listitem', { name: 'You' })).toHaveLength(1);
   expect(screen.getByRole('button', { name: 'Retry message' }).closest('li')?.dataset.local).toBe('true');
   expect(screen.queryByText('delivered')).toBeNull();
@@ -230,6 +233,8 @@ test("ACK loss keeps full input across reload while the next draft stays editabl
   await waitFor(() => expect(screen.getAllByRole('listitem', { name: 'You' })).toHaveLength(1));
   expect(screen.getByRole('button', { name: 'Retry message' }).closest('li')?.dataset.messageId).toBe(h.messages[0].id);
   expect(screen.queryByText('delivered')).toBeNull();
+  expect(screen.getByText(/Message saved. Delivery not confirmed/)).toBeDefined();
+  expect(h.posts).toHaveLength(1);
   expect(EditorView.findFromDOM(input())!.state.doc.toString()).toBe('edited next draft');
   await waitFor(() =>
     expect(
@@ -495,3 +500,86 @@ for (const boundary of ['accountId', 'workspaceId', 'subjectId'] as const) {
     expect(readConversationAttempt(sessionStorage, props)).toEqual(original);
   });
 }
+
+for (const field of ['text', 'work_ref', 'reply_to'] as const) {
+  test(`409 alone stays unknown; a saved ${field} mismatch isolates the conflict without another post`, async () => {
+    const h = harness();
+    h.mode('conflict');
+    render(SubjectConversation, props);
+    await ready();
+    await compose('local input');
+    await screen.findByText(/Save not confirmed/);
+    const retained = readConversationAttempt(sessionStorage, props);
+    h.reply('unrelated reply');
+    h.messages[0].operation_id = retained!.operationId;
+    h.publish();
+    await screen.findByText('unrelated reply');
+    expect(screen.queryByText(/Save conflict/)).toBeNull();
+    h.messages.push({
+      ...h.messages[0], id: 'm2', sequence: 2, last_user_message_id: 'm2',
+      sender: { kind: 'user', account_id: props.accountId }, text: 'local input', [field]: 'different',
+    });
+    await fireEvent.click(screen.getByRole('button', { name: 'Refresh history' }));
+    await screen.findByText(/Save conflict/);
+    expect(screen.getAllByRole('listitem', { name: 'You' })).toHaveLength(2);
+    expect(document.querySelector('[data-local]')?.textContent).toContain('local input');
+    expect(screen.queryByRole('button', { name: 'Retry message' })).toBeNull();
+    expect(h.posts).toHaveLength(1);
+    expect(readConversationAttempt(sessionStorage, props)).toEqual(retained);
+  });
+}
+
+test('after ACK loss a read alone confirms saving, and access loss withdraws that evidence', async () => {
+  const h = harness();
+  h.mode('lost');
+  render(SubjectConversation, props);
+  await ready();
+  await compose('keep private');
+  await screen.findByText(/Save not confirmed/);
+  const retained = readConversationAttempt(sessionStorage, props);
+  await refresh();
+  await screen.findByText(/Message saved. Delivery not confirmed/);
+  expect(screen.queryByText('delivered')).toBeNull();
+  expect(screen.queryByText(/Save not confirmed/)).toBeNull();
+  h.deny(403);
+  await refresh();
+  await screen.findByText('You do not have access to this conversation.');
+  expect(screen.queryByText(/keep private|Message saved|Save not confirmed/)).toBeNull();
+  expect(h.posts).toHaveLength(1);
+  expect(readConversationAttempt(sessionStorage, props)).toEqual(retained);
+});
+
+test('shared authorization loss withdraws save evidence but a transport failure does not', async () => {
+  const h = harness();
+  h.mode('lost');
+  render(SubjectConversation, props);
+  await ready();
+  await compose('private input');
+  await screen.findByText(/Save not confirmed/);
+  await refresh();
+  await screen.findByText(/Message saved/);
+  const retained = readConversationAttempt(sessionStorage, props);
+  transport.listener!.onStatus('closed', { kind: 'transport' });
+  await screen.findByText(/disconnected/);
+  expect(screen.getByText(/Message saved/)).toBeDefined();
+  transport.listener!.onStatus('closed', { kind: 'authorization' });
+  await screen.findByText(/Workspace access is unavailable/);
+  h.publish();
+  await tick();
+  expect(screen.queryByText(/Message saved|private input/)).toBeNull();
+  expect(screen.queryByRole('textbox')).toBeNull();
+  expect(screen.queryByRole('button', { name: 'Retry message' })).toBeNull();
+  expect(h.posts).toHaveLength(1);
+  expect(readConversationAttempt(sessionStorage, props)).toEqual(retained);
+  expect(transport.close).toHaveBeenCalledTimes(1);
+});
+
+test('shared authorization loss during connect closes the returned handle without requesting history', async () => {
+  harness();
+  transport.deniedAtConnect = true;
+  render(SubjectConversation, props);
+  await screen.findByText(/Workspace access is unavailable/);
+  expect(transport.close).toHaveBeenCalledTimes(1);
+  expect(transport.request).not.toHaveBeenCalled();
+  expect(screen.queryByRole('textbox')).toBeNull();
+});

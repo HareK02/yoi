@@ -253,6 +253,15 @@ Deno.serve({ hostname: "127.0.0.1", port: Number(port) }, async (request) => {
   if (path === "/api/auth/device-login/approve") {
     if (!state.signedIn) return new Response(null, { status: 401 });
     if (mode === "device-expired") {
+      const code = "expired_device_login";
+      const message = "device login code expired";
+      return Response.json({
+        error: "Bad Request",
+        message: `${code}: ${message}`,
+        diagnostics: [{ code, message, severity: "error" }],
+      }, { status: 400 });
+    }
+    if (mode === "device-message-only") {
       return Response.json({
         message: "expired_device_login: device login code expired",
       }, { status: 400 });

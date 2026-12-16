@@ -5,15 +5,54 @@ use error_contract::{FailureFacts, Tool, project_failure};
 use server_api::workdir_management_error::{
     WorkdirAttachmentRelatedFailure, WorkdirManagementCause,
 };
-use workdir::management_failure::WorkdirManagementVisibility;
+use workdir::management_failure::{WorkdirManagementOperation, WorkdirManagementVisibility};
 
 #[derive(Debug)]
 pub(super) struct LifecycleError {
     pub source: ToolError,
     pub report: Option<ToolOutput>,
+    // Only closed receive facts may cross WIP's raw-error redaction boundary.
+    pub unverified: Option<UnverifiedResponse>,
+}
+
+#[derive(Debug)]
+pub(super) struct UnverifiedResponse {
+    operation: Option<WorkdirManagementOperation>,
+    status: Option<u16>,
+}
+
+impl UnverifiedResponse {
+    pub fn message(&self) -> String {
+        use WorkdirManagementOperation as Op;
+        let stage = match self.status {
+            Some(status) => format!("received HTTP {status} without a verified result"),
+            None => "transport failed before a complete response was available".into(),
+        };
+        let lookup = match self.operation {
+            Some(Op::Attach | Op::Detach) | None => {
+                "inspect /workdir-attachments for the same target and connection lifetime"
+            }
+            Some(Op::Create | Op::Cleanup) => {
+                "retain the original tool call ID as operation_id and inspect /workdirs for the same target"
+            }
+            _ => "inspect /workdirs for the same target",
+        };
+        format!(
+            "Workspace Workdir {stage}; execution outcome is not established. Do not resend; with current permission only, {lookup}. Current state alone does not prove the operation outcome."
+        )
+    }
 }
 
 impl LifecycleError {
+    pub fn unverified(operation: Option<WorkdirManagementOperation>, status: Option<u16>) -> Self {
+        let observation = UnverifiedResponse { operation, status };
+        Self {
+            source: ToolError::ExecutionFailed(observation.message()),
+            report: None,
+            unverified: Some(observation),
+        }
+    }
+
     pub fn route(
         error: workdir::WorkdirError,
         backend_attachment: &'static str,
@@ -51,7 +90,11 @@ impl LifecycleError {
                 "Workdir attachment route could not be confirmed; inspect the current Backend attachment before deciding recovery".into()
             }),
         );
-        Self { source, report }
+        Self {
+            source,
+            report,
+            unverified: None,
+        }
     }
 
     pub fn route_cleanup(mut result: ToolOutput, error: workdir::WorkdirError) -> ToolOutput {
@@ -161,7 +204,11 @@ impl LifecycleError {
                 output.summary.push_str(" The HTTP failure does not establish the mutation outcome; inspect current state and do not resend automatically.");
                 output
             });
-        Self { source, report }
+        Self {
+            source,
+            report,
+            unverified: None,
+        }
     }
 }
 impl From<ToolError> for LifecycleError {
@@ -169,6 +216,7 @@ impl From<ToolError> for LifecycleError {
         Self {
             source,
             report: None,
+            unverified: None,
         }
     }
 }

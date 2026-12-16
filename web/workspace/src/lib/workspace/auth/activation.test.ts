@@ -2,6 +2,7 @@ declare const Deno: { test(name: string, fn: () => Promise<void>): void };
 import { browserSession } from "./session-state.ts";
 import { activateWithPasskey } from "./activation.ts";
 import {
+  authDenial,
   authUser,
   credentialFixture,
   registrationOptions,
@@ -390,3 +391,40 @@ for (
     });
   }
 }
+
+Deno.test("activation only reports saved on a confirmed enrollment without implying login", async () => {
+  for (const outcome of ["saved", "unknown", "rejected"]) {
+    let completions = 0;
+    await boundary(
+      async (input) => {
+        if (String(input).endsWith("/options")) {
+          return Response.json(registrationOptions);
+        }
+        completions++;
+        if (outcome === "rejected") {
+          return Response.json(authDenial("activation_code_invalid"), {
+            status: 400,
+          });
+        }
+        return Response.json({
+          error: outcome === "saved"
+            ? "passkey_saved_session_unconfirmed"
+            : "error",
+          message: "private diagnostic",
+          diagnostics: [],
+        }, { status: outcome === "saved" ? 500 : 400 });
+      },
+      async () => credentialFixture(),
+      async () => {
+        const error = await activateWithPasskey(
+          "alice",
+          "fixture",
+          new AbortController().signal,
+        ).catch((e) => e);
+        equal(error.outcome, outcome);
+        equal(error.message, "Activation could not be confirmed.");
+        equal(completions, 1);
+      },
+    );
+  }
+});

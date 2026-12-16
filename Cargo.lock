@@ -5661,7 +5661,9 @@ dependencies = [
  "axum",
  "error-contract",
  "filetime",
+ "flate2",
  "fs-operation",
+ "futures",
  "html5ever",
  "jsonschema",
  "manifest",
@@ -5678,6 +5680,7 @@ dependencies = [
  "tokio",
  "tracing",
  "uuid",
+ "weezl",
  "workdir",
 ]
 
@@ -7556,6 +7559,7 @@ dependencies = [
  "server-api",
  "session-analytics",
  "session-store",
+ "sha2 0.11.0",
  "standalone",
  "tempfile",
  "ticket",

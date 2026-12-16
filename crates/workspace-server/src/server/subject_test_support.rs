@@ -293,6 +293,7 @@ impl DeterministicExecutionBackend {
             }
         }
         let state = match request.action {
+            A::Observe => panic!("observation must not reach the Controller"),
             A::Reserve => {
                 if saved.as_ref().is_some_and(|(p, s)| {
                     p.operation_id == request.operation_id && *s == S::Cancelled
