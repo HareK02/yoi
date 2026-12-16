@@ -972,6 +972,14 @@ fn extract_pdf_document_sync(
             {
                 stream.dict.remove(b"Filter");
             }
+            // lopdf applies only a direct dictionary. A one-stage chain has
+            // exactly one equivalent parameter dictionary for both passes.
+            if matches!(stream.dict.get(b"Filter"), Ok(Object::Array(names)) if names.len() == 1)
+                && let Ok(Object::Array(params)) = stream.dict.get(b"DecodeParms")
+                && let [single] = params.as_slice()
+            {
+                stream.dict.set("DecodeParms", single.clone());
+            }
         }
     }
     let declared = doc
@@ -1041,6 +1049,41 @@ fn check_pdf_page_contents(
 fn check_pdf_filters(stream: &pdf_extract::Stream) -> Result<(), pdf_extract::Error> {
     use pdf_extract::{Error, Object, Stream};
     let filters = stream.filters()?;
+    // Do not trust a successful decode when the library would silently
+    // ignore per-stage parameters or leave TIFF differences in the text.
+    let unsupported = || Error::InvalidStream("unsupported PDF decode parameters".into());
+    match stream.dict.get(b"DecodeParms") {
+        Err(_) | Ok(Object::Null) => {}
+        Ok(Object::Array(params)) if params.iter().all(|p| matches!(p, Object::Null)) => {}
+        Ok(Object::Dictionary(params)) if filters.len() == 1 => {
+            let integer = |key: &[u8], default| match params.get(key) {
+                Err(_) | Ok(Object::Null) => Ok(default),
+                Ok(value) => value.as_i64(),
+            };
+            let predictor = integer(b"Predictor", 1)?;
+            if predictor != 1 {
+                let colors = integer(b"Colors", 1)?;
+                let columns = integer(b"Columns", 1)?;
+                let bits = integer(b"BitsPerComponent", 8)?;
+                if !matches!(filters[0], b"FlateDecode" | b"LZWDecode")
+                    || !(10..=15).contains(&predictor)
+                    || !matches!(bits, 8 | 16)
+                    || colors < 1
+                    || columns < 1
+                    || colors
+                        .checked_mul(bits)
+                        .and_then(|n| n.checked_mul(columns))
+                        .is_none()
+                {
+                    return Err(unsupported());
+                }
+            }
+            if filters[0] == b"LZWDecode" && !matches!(integer(b"EarlyChange", 1)?, 0 | 1) {
+                return Err(unsupported());
+            }
+        }
+        _ => return Err(unsupported()),
+    }
     let mut input = stream.content.as_slice();
     let mut decoded;
     for (index, filter) in filters.iter().enumerate() {
@@ -3377,6 +3420,48 @@ mod tests {
                 let pdf = two_page_objects(first, page("Second"));
                 assert_eq!(attachment_pdf_text(&pdf).unwrap(), expected);
             }
+        }
+    }
+
+    #[test]
+    fn attachment_pdf_applies_single_predictor_and_rejects_unsupported_differencing() {
+        use crate::attachment::{AttachmentReadError, PdfExtractionError};
+        use flate2::{Compression, write::ZlibEncoder};
+        use std::io::Write;
+        let page = |text, predictor, array| {
+            let row = page_stream(text);
+            let params = format!("<< /Predictor {predictor} /Columns {} >>", row.len());
+            let filter = if array {
+                format!("[/FlateDecode] /DecodeParms [{params}]")
+            } else {
+                format!("/FlateDecode /DecodeParms {params}")
+            };
+            let mut encoder = ZlibEncoder::new(Vec::new(), Compression::default());
+            if predictor == 12 {
+                encoder.write_all(&[2]).unwrap(); // PNG Up with no preceding row.
+                encoder.write_all(row.as_bytes()).unwrap();
+            } else {
+                let mut bytes = row.into_bytes();
+                for i in (1..bytes.len()).rev() {
+                    bytes[i] = bytes[i].wrapping_sub(bytes[i - 1]);
+                }
+                encoder.write_all(&bytes).unwrap();
+            }
+            filtered_stream(&filter, &encoder.finish().unwrap())
+        };
+        let expected = attachment_pdf_text(&two_page_pdf("First", "Second")).unwrap();
+        for (one, two) in [(false, false), (false, true), (true, true)] {
+            let pdf = two_page_objects(page("First", 12, one), page("Second", 12, two));
+            assert_eq!(attachment_pdf_text(&pdf).unwrap(), expected);
+        }
+        for first in [12, 2] {
+            let pdf = two_page_objects(page("First", first, false), page("Second", 2, false));
+            assert!(matches!(
+                attachment_pdf_text(&pdf),
+                Err(AttachmentReadError::PdfExtraction(
+                    PdfExtractionError::Incomplete
+                ))
+            ));
         }
     }
 
