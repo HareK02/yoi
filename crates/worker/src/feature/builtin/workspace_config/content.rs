@@ -42,6 +42,7 @@ use super::backend::{
 use super::failure::{
     ConfigFailure, ConfigFailureOperation, ConfigFailureReason, ConfigFailureStage,
 };
+use super::wip::ProjectionStage;
 use super::{CONTENT_ROOT, WorkspaceConfigFeature};
 use crate::feature::builtin::backend_diagnostic::{Diagnostic, Reason, Stage};
 use crate::wip::{
@@ -107,20 +108,6 @@ fn protocol(error: WipOperationError) -> ProtocolError {
         },
     }
 }
-/// A denied namespace is absent from observation, not a failure of the whole
-/// Worldspace. Do not mask transport, validation or Backend failures as absence.
-fn visible_metadata<T>(result: Result<T, WipOperationError>) -> Result<Option<T>, ProtocolError> {
-    match result {
-        Ok(value) => Ok(Some(value)),
-        Err(WipOperationError::Protocol(error))
-            if error.code == ProtocolErrorCode::PermissionDenied =>
-        {
-            Ok(None)
-        }
-        Err(error) => Err(protocol(error)),
-    }
-}
-
 fn same_snapshot(
     snapshot: &WorkspaceConfigObserveResponse,
     other: &WorkspaceConfigObserveResponse,
@@ -138,21 +125,41 @@ fn same_snapshot(
     Ok(())
 }
 
-async fn observe(
+// Publication requires the selected node itself, not just a well-formed
+// subset of descendants. Nonexistent paths have explicit Missing nodes.
+async fn observe_selected(
     backend: &WorkspaceConfigBackend,
     connection: &str,
-    paths: Vec<String>,
+    path: &str,
     depth: u32,
-) -> Result<WorkspaceConfigObserveResponse, WipOperationError> {
-    observe_diagnosed(
+) -> Result<(WorkspaceConfigObserveResponse, WorkspaceConfigNode), ConfigFailure> {
+    let diagnostic = diagnostic("observe", false);
+    let snapshot = observe_diagnosed(
         backend,
         connection,
-        paths,
+        vec![path.into()],
         depth,
-        diagnostic("observe", false),
+        diagnostic.clone(),
     )
     .await
-    .map_err(ConfigFailure::into_source)
+    .map_err(|e| e.diagnosed(&diagnostic))?;
+    let node = snapshot
+        .nodes
+        .iter()
+        .find(|node| node.path == path)
+        .filter(|node| !path.is_empty() || node.kind == WorkspaceConfigNodeKind::Directory)
+        .cloned()
+        .ok_or_else(|| {
+            diagnostic.record(Stage::Response, Reason::InvalidMetadata, None);
+            ConfigFailure::new(
+                ConfigFailureOperation::Observe,
+                ConfigFailureStage::Response,
+                ConfigFailureReason::InvalidMetadata,
+                failure(ProtocolErrorCode::Internal, "Invalid selected config node"),
+            )
+            .diagnosed(&diagnostic)
+        })?;
+    Ok((snapshot, node))
 }
 
 async fn observe_diagnosed(
@@ -288,15 +295,16 @@ async fn observe_diagnosed(
 }
 
 impl ConfigProvider {
-    async fn projection_at(&self, path: &str) -> Result<Option<WipProjection>, ProtocolError> {
+    async fn projection_at(
+        &self,
+        path: &str,
+        stage: ProjectionStage,
+    ) -> Result<Option<WipProjection>, ProtocolError> {
+        if !self.feature.is_available() {
+            return Ok(None);
+        }
         let source = source_path(path).map_err(protocol)?;
-        let Some(attachment) = visible_metadata(
-            self.backend
-                .current_async()
-                .await
-                .map_err(ConfigFailure::into_source),
-        )?
-        else {
+        let Some(attachment) = stage.visible(self.backend.current_async().await)? else {
             return Ok(None);
         };
         let Some(attachment) = attachment else {
@@ -304,26 +312,15 @@ impl ConfigProvider {
             if path != CONTENT_ROOT {
                 return Ok(None);
             }
-            let mut projection = super::wip::attach_projection(&self.feature);
-            projection.interface = contextual_reference(&projection.interface.name, path);
-            projection.object.interfaces = vec![projection.interface.clone()];
-            return Ok(Some(projection));
+            return Ok(Some(super::wip::entrance(&self.feature)));
         };
-        let Some(snapshot) = visible_metadata(
-            observe(
-                &self.backend,
-                &attachment.connection_id,
-                vec![source.clone()],
-                0,
-            )
-            .await,
+        let Some((snapshot, node)) = stage.visible(
+            observe_selected(&self.backend, &attachment.connection_id, &source, 0).await,
         )?
         else {
             return Ok(None);
         };
-        let Some(node) = snapshot.nodes.iter().find(|n| n.path == source).cloned() else {
-            return Ok(None);
-        };
+
         let operations = operations(&node, attachment.access, path == CONTENT_ROOT);
         // Missing nodes are explicit absence observations for safe create, not files.
         if operations.is_empty() && node.kind == WorkspaceConfigNodeKind::Missing {
@@ -373,6 +370,9 @@ impl ConfigProvider {
 
 #[async_trait]
 impl WipSubtreeProvider for ConfigProvider {
+    fn live_root_visibility(&self) -> bool {
+        true
+    }
     fn max_depth(&self) -> u32 {
         MAX_DEPTH
     }
@@ -384,31 +384,30 @@ impl WipSubtreeProvider for ConfigProvider {
         &self,
         path: &str,
     ) -> Result<Option<crate::wip::WipPublication>, ProtocolError> {
-        self.projection_at(path)
+        self.projection_at(path, ProjectionStage::Discovery)
+            .await?
+            .map(crate::wip::WipPublication::self_scoped)
+            .transpose()
+    }
+
+    async fn publication_for_call(
+        &self,
+        target: &wip_protocol::Target,
+    ) -> Result<Option<crate::wip::WipPublication>, ProtocolError> {
+        self.projection_at(&target.path, ProjectionStage::BeforeCall)
             .await?
             .map(crate::wip::WipPublication::self_scoped)
             .transpose()
     }
 
     async fn children(&self, path: &str) -> Result<Vec<String>, ProtocolError> {
+        let stage = ProjectionStage::Discovery;
         let source = source_path(path).map_err(protocol)?;
-        let Some(Some(attachment)) = visible_metadata(
-            self.backend
-                .current_async()
-                .await
-                .map_err(ConfigFailure::into_source),
-        )?
-        else {
+        let Some(Some(attachment)) = stage.visible(self.backend.current_async().await)? else {
             return Ok(Vec::new());
         };
-        let Some(snapshot) = visible_metadata(
-            observe(
-                &self.backend,
-                &attachment.connection_id,
-                vec![source.clone()],
-                1,
-            )
-            .await,
+        let Some((snapshot, _)) = stage.visible(
+            observe_selected(&self.backend, &attachment.connection_id, &source, 1).await,
         )?
         else {
             return Ok(Vec::new());
@@ -734,6 +733,14 @@ impl WipOperationHandler for ConfigHandler {
         arguments: &BTreeMap<String, Value>,
         context: WipCallContext,
     ) -> Result<WipOperationOutput, WipOperationError> {
+        // Attach owns its bounded admission and execution waits. An outer mutation
+        // timeout would classify a still-queued attach as a dispatched mutation.
+        if operation == "attach" && self.operations.iter().any(|name| name == operation) {
+            return super::wip::attach_projection(&self.feature)
+                .handler
+                .call(operation, arguments, context)
+                .await;
+        }
         let dispatched = std::sync::atomic::AtomicBool::new(false);
         let diagnostic = diagnostic(
             "operation",
@@ -741,7 +748,7 @@ impl WipOperationHandler for ConfigHandler {
         );
         tokio::time::timeout(
             super::DEADLINE,
-            self.execute(operation, arguments, context, &dispatched, &diagnostic),
+            self.execute(operation, arguments, &dispatched, &diagnostic),
         )
         .await
         .map_err(|_| {
@@ -763,7 +770,6 @@ impl ConfigHandler {
         &self,
         operation: &str,
         arguments: &BTreeMap<String, Value>,
-        context: WipCallContext,
         dispatched: &std::sync::atomic::AtomicBool,
         operation_diagnostic: &Diagnostic,
     ) -> Result<WipOperationOutput, WipOperationError> {
@@ -806,13 +812,6 @@ impl ConfigHandler {
             .any(|name| !declaration.parameters.iter().any(|p| p.name == *name))
         {
             return Err(invalid());
-        }
-        if operation == "attach" {
-            dispatched.store(true, std::sync::atomic::Ordering::Release);
-            return super::wip::attach_projection(&self.feature)
-                .handler
-                .call(operation, arguments, context)
-                .await;
         }
         if matches!(operation, "read_lines" | "search_text") {
             crate::file_operation::text_result(operation, arguments, "")?;
