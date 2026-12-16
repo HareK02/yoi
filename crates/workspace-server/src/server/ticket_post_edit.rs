@@ -119,21 +119,75 @@ pub(super) fn project<'a>(
     }
 }
 
-pub(super) fn preimage_error(error: ticket::TicketError, event_ref: &str) -> ApiError {
-    match error {
-        // Native callers have not yet passed the per-Ticket editor check. Keep
-        // unresolved Ticket references indistinguishable from an absent post.
-        ticket::TicketError::NotFound(_) | ticket::TicketError::Ambiguous { .. } => {
-            Error::Ticket(ticket::TicketError::NotFound(event_ref.to_owned())).into()
+// A failed load can be specific to one Ticket. Only disclose that failure to
+// a current reader/editor. Resolve identity without reloading the broken body;
+// never use this check as authorization for a write.
+fn can_disclose_read_failure(
+    api: &WorkspaceApi,
+    context: Option<&server_api::ServerRequestContext>,
+    source: Option<&WorkerMutationSource>,
+    id: &TicketIdOrSlug,
+) -> bool {
+    let Some(source) = source else {
+        return context
+            .and_then(|ctx| ctx.actor.as_ref())
+            .is_some_and(|actor| {
+                matches!(
+                    api.store
+                        .workspace_account_has_access(api.workspace_id(), &actor.account_id),
+                    Ok(true)
+                )
+            });
+    };
+    let reference = match id {
+        TicketIdOrSlug::Id(value) | TicketIdOrSlug::Slug(value) | TicketIdOrSlug::Query(value) => {
+            value
         }
-        ticket::TicketError::AuthorizationDenied(_)
-        | ticket::TicketError::AuthorizationUnconfirmed(_) => Error::Ticket(error).into(),
-        _ => read_failure(
-            "ticket_post_preimage_unavailable",
-            "Could not read the Ticket before editing; this edit was not attempted.",
-            Error::Store,
-        ),
+    };
+    let Ok(ticket_id) = resolve_workspace_ticket_reference(api, api.workspace_id(), reference)
+    else {
+        return false;
+    };
+    ["ticket.read", "ticket.edit_post"]
+        .into_iter()
+        .all(|operation| {
+            matches!(
+                subject_authorization::authorize_scope(
+                    api,
+                    source,
+                    &server_api::authorization::OperationAuthorizationRequest {
+                        operation: operation.into(),
+                        resource: server_api::authorization::PermissionResource::Ticket {
+                            workspace_id: api.workspace_id().into(),
+                            ticket_id: ticket_id.clone(),
+                        },
+                    },
+                ),
+                Ok(Some(_))
+            )
+        })
+}
+
+pub(super) fn preimage_error(
+    api: &WorkspaceApi,
+    context: Option<&server_api::ServerRequestContext>,
+    source: Option<&WorkerMutationSource>,
+    id: &TicketIdOrSlug,
+    event_ref: &str,
+    error: ticket::TicketError,
+) -> ApiError {
+    if matches!(
+        error,
+        ticket::TicketError::NotFound(_) | ticket::TicketError::Ambiguous { .. }
+    ) || !can_disclose_read_failure(api, context, source, id)
+    {
+        return Error::Ticket(ticket::TicketError::NotFound(event_ref.to_owned())).into();
     }
+    read_failure(
+        "ticket_post_preimage_unavailable",
+        "Could not read the Ticket before editing; this edit was not attempted.",
+        Error::Store,
+    )
 }
 
 pub(super) fn projection_error(error: ApiError) -> ApiError {

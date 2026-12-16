@@ -18244,9 +18244,16 @@ fn execute_ticket_rest_operation_on_host(
             hook(api);
         }
         // Unlike notification context, this read is mandatory for editor authorization.
-        let observed = backend
-            .show(id.clone())
-            .map_err(|error| ticket_post_edit::preimage_error(error, &edit.event_ref))?;
+        let observed = backend.show(id.clone()).map_err(|error| {
+            ticket_post_edit::preimage_error(
+                api,
+                context,
+                source.as_ref(),
+                id,
+                &edit.event_ref,
+                error,
+            )
+        })?;
         let post = observed
             .events
             .iter()

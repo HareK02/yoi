@@ -512,7 +512,7 @@ async fn signed_edit_distinguishes_editor_denial_from_denied_projection_after_co
 }
 
 #[tokio::test]
-async fn native_edit_without_ticket_permissions_returns_identical_missing_post_responses() {
+async fn native_edit_discloses_ticket_specific_read_failures_only_with_current_access() {
     let dir = tempfile::tempdir().unwrap();
     init_clean_git_workspace(dir.path());
     let (mut api, _) = subject_test_api_with_recording_backend(dir.path()).await;
@@ -523,24 +523,59 @@ async fn native_edit_without_ticket_permissions_returns_identical_missing_post_r
     );
     let (subject, worker) = participant(&api, "no-ticket-permissions").await;
     set_test_subject_policy_as_owner(&api, &subject, Default::default(), Default::default());
-    let id = browser_ticket_backend(&api)
-        .unwrap()
+    let backend = browser_ticket_backend(&api).unwrap();
+    let id = backend
         .create(ticket::NewTicket::new("Restricted"))
         .unwrap()
         .id;
-    let request = |reference: &str| {
+    let before = backend.show(id.clone().into()).unwrap();
+    let post = &before.events[0];
+    let request = |reference: &str, event_ref: &str| {
+        let edit = json!({"event_ref":event_ref, "expected_body":post.body.as_str(), "body":"change", "author":"ignored"});
         runtime_source_request(
-        &EMBEDDED_RUNTIME_REQUEST_IDENTITY,
-        Some(&worker.worker_id),
-        "PATCH",
-        &format!("/api/w/{TEST_WORKSPACE_ID}/tickets/{reference}/posts"),
-        serde_json::to_vec(&json!({
-            "event_ref":"unknown-post", "expected_body":"unknown", "body":"change", "author":"ignored",
-        })).unwrap(),
-    )
+            &EMBEDDED_RUNTIME_REQUEST_IDENTITY,
+            Some(&worker.worker_id),
+            "PATCH",
+            &format!("/api/w/{TEST_WORKSPACE_ID}/tickets/{reference}/posts"),
+            serde_json::to_vec(&edit).unwrap(),
+        )
     };
-    let missing_ticket = response(&api, request("T-999999"), StatusCode::NOT_FOUND).await;
-    let missing_post = response(&api, request(&id), StatusCode::NOT_FOUND).await;
+    let missing_ticket = response(
+        &api,
+        request("T-999999", "unknown-post"),
+        StatusCode::NOT_FOUND,
+    )
+    .await;
+    let missing_post = response(&api, request(&id, "unknown-post"), StatusCode::NOT_FOUND).await;
     assert_eq!(missing_post["diagnostics"][0]["code"], "ticket_not_found");
     assert_eq!(missing_ticket, missing_post);
+
+    // Break decoding for just this Ticket while leaving identity and grants readable.
+    let db = rusqlite::Connection::open(&api.config.database_path).unwrap();
+    db.execute("INSERT INTO typed_ticket_labels (workspace_id, ticket_id, ordinal, label) VALUES (?1, ?2, 0, CAST(X'FF' AS TEXT))", [TEST_WORKSPACE_ID, &id]).unwrap();
+    assert!(matches!(
+        backend.show(id.clone().into()),
+        Err(ticket::TicketError::Sqlite(_))
+    ));
+    let hidden = response(&api, request(&id, "unknown-post"), StatusCode::NOT_FOUND).await;
+    assert_eq!(hidden, missing_ticket);
+    extend_test_subject_operations(&api, &subject, &["ticket.read", "ticket.edit_post"]);
+    let failed = response(
+        &api,
+        request(&id, &post.event_ref),
+        StatusCode::INTERNAL_SERVER_ERROR,
+    )
+    .await;
+    assert_eq!(
+        failed["diagnostics"][0]["code"],
+        "ticket_post_preimage_unavailable"
+    );
+    let message = failed["message"].as_str().unwrap();
+    assert!(Uuid::parse_str(message.split_whitespace().last().unwrap()).is_ok());
+    db.execute(
+        "DELETE FROM typed_ticket_labels WHERE workspace_id=?1 AND ticket_id=?2 AND ordinal=0",
+        [TEST_WORKSPACE_ID, &id],
+    )
+    .unwrap();
+    assert_eq!(backend.show(id.into()).unwrap(), before);
 }
