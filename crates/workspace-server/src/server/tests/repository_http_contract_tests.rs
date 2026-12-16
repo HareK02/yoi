@@ -348,3 +348,162 @@ async fn repository_http_web_receives_lookup_and_registration_causes_without_los
     assert_eq!(saved.source.uri, "/private/original-canary");
     assert_eq!(saved.default_ref.as_deref(), Some("main"));
 }
+
+#[tokio::test]
+async fn repository_summary_reobserves_git_fields_and_checks_current_authority() {
+    let f = Fixture::new().await;
+    let repo = tempfile::tempdir().unwrap();
+    init_clean_git_workspace(repo.path());
+    let git = |args: &[&str]| {
+        let output = std::process::Command::new("git")
+            .current_dir(repo.path())
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(output.status.success());
+        String::from_utf8(output.stdout).unwrap().trim().to_owned()
+    };
+    let head = git(&["rev-parse", "HEAD"]);
+    f.client
+        .repository_create(
+            TEST_WORKSPACE_ID.into(),
+            server_api::CreateWorkspaceRepositoryRequest {
+                repository_key: "sample".into(),
+                source: repo.path().display().to_string(),
+                default_ref: Some("other".into()),
+            },
+        )
+        .await
+        .unwrap();
+    let detail = || {
+        f.client
+            .repository_detail(TEST_WORKSPACE_ID.into(), "sample".into())
+    };
+    git(&["checkout", "--detach"]);
+    let initial = detail().await.unwrap();
+    let clean = initial.item.git.unwrap();
+    assert_eq!(clean.status, "available");
+    assert!(clean.branch.is_none() && clean.remotes.is_empty() && !clean.dirty);
+    assert!(initial.item.diagnostics.is_none());
+
+    git(&["checkout", "develop"]);
+    std::fs::write(repo.path().join("private-canary"), "dirty").unwrap();
+    git(&[
+        "remote",
+        "add",
+        "origin",
+        "https://secret@canary.invalid/a?token=secret",
+    ]);
+    git(&["remote", "set-url", "--push", "origin", "/private/canary"]);
+    // Each malformed option fails only the Git command that reads it.
+    git(&["config", "color.branch", "invalid-canary"]);
+    let list = f
+        .client
+        .repository_list(TEST_WORKSPACE_ID.into())
+        .await
+        .unwrap();
+    let item = list
+        .items
+        .iter()
+        .find(|r| r.repository_key == "sample")
+        .unwrap();
+    assert_eq!(item, &detail().await.unwrap().item);
+    let partial = item.git.as_ref().unwrap();
+    assert_eq!(partial.status, "partial");
+    assert_eq!(partial.head.as_ref(), Some(&head));
+    assert!(partial.dirty && partial.branch.is_none());
+    assert_eq!(partial.remotes.len(), 1);
+    assert_eq!(partial.remotes[0].name, "origin");
+    assert_eq!(
+        item.diagnostics.as_ref().unwrap()[0].code,
+        "repository_git_branch_unavailable"
+    );
+    let wire = serde_json::to_string(item).unwrap();
+    assert!(!wire.contains("canary") && !wire.contains("secret") && !wire.contains("https://"));
+
+    git(&["config", "--unset", "color.branch"]);
+    git(&["config", "remote.origin.mirror", "invalid-canary"]);
+    let item = detail().await.unwrap().item;
+    assert!(!serde_json::to_string(&item).unwrap().contains("canary"));
+    let partial = item.git.unwrap();
+    assert_eq!(partial.status, "partial");
+    assert_eq!(partial.head.as_ref(), Some(&head));
+    assert_eq!(partial.branch.as_deref(), Some("develop"));
+    assert!(partial.dirty && partial.remotes.is_empty());
+    assert_eq!(
+        item.diagnostics.unwrap()[0].code,
+        "repository_git_remotes_unavailable"
+    );
+    assert_eq!(item.default_selector.as_deref(), Some("other"));
+    git(&["config", "color.branch", "invalid-canary"]);
+    let both = detail().await.unwrap().item;
+    assert_eq!(both.git.unwrap().head.as_ref(), Some(&head));
+    assert_eq!(both.diagnostics.unwrap().len(), 2);
+    git(&["config", "--unset", "color.branch"]);
+    git(&["config", "--unset", "remote.origin.mirror"]);
+    git(&[
+        "config",
+        "remote.https://canary.invalid.url",
+        "/private/canary",
+    ]);
+
+    git(&["symbolic-ref", "HEAD", "refs/heads/unborn"]);
+    let missing = detail().await.unwrap().item;
+    assert!(missing.git.is_none());
+    assert_eq!(
+        missing.diagnostics.unwrap()[0].code,
+        "repository_git_unavailable"
+    );
+    git(&["symbolic-ref", "HEAD", "refs/heads/develop"]);
+
+    f.api
+        .config_store
+        .with_conn(|connection| {
+            connection.execute(
+                "UPDATE api_tokens SET revoked_at='2026-01-02T00:00:00Z' WHERE token_hash=?1",
+                [crate::auth::token_hash(&f.token)],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+    let url = format!("{}/api/w/{TEST_WORKSPACE_ID}/repositories", f.origin);
+    for path in [url.clone(), format!("{url}/sample")] {
+        let response = f.http.get(path).send().await.unwrap();
+        assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+        let body = response.text().await.unwrap();
+        assert!(
+            !body.contains(&head)
+                && !body.contains("origin")
+                && !body.contains(&initial.registration_id)
+        );
+    }
+    let token = seed_test_api_token_for_user(
+        f.api.store.as_ref(),
+        "renewed",
+        format!("user-{TEST_WORKSPACE_ID}"),
+    );
+    let recovered: RepositoryDetailResponse = f
+        .http
+        .get(format!("{url}/sample"))
+        .bearer_auth(token)
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(recovered.registration_id, initial.registration_id);
+    assert!(recovered.item.diagnostics.is_none());
+    assert!(
+        !serde_json::to_string(&recovered.item)
+            .unwrap()
+            .contains("canary")
+    );
+    let git = recovered.item.git.unwrap();
+    assert_eq!(git.status, "available");
+    assert_eq!(git.head, Some(head));
+    assert_eq!(git.branch.as_deref(), Some("develop"));
+    assert!(git.remotes.iter().any(|r| r.name == "origin"));
+}

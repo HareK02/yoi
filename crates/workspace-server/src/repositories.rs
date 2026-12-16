@@ -1,8 +1,4 @@
-use std::{
-    collections::BTreeSet,
-    path::{Path, PathBuf},
-    process::Command,
-};
+use std::{path::PathBuf, process::Command};
 
 use server_api::{
     Diagnostic, DiagnosticSeverity, GitCommitSummary, GitRemoteSummary, GitRepositorySummary,
@@ -299,7 +295,7 @@ impl RepositoryRegistryReader {
                 });
                 None
             }
-            "git" => match self.inspect_git(repository) {
+            "git" => match self.inspect_git(repository, &mut diagnostics) {
                 Ok(git) => Some(git),
                 Err(message) => {
                     diagnostics.push(RepositoryDiagnostic {
@@ -340,20 +336,55 @@ impl RepositoryRegistryReader {
     fn inspect_git(
         &self,
         repository: &ConfiguredRepository,
+        diagnostics: &mut Vec<RepositoryDiagnostic>,
     ) -> Result<GitRepositorySummary, String> {
         let path = repository.path.as_ref().ok_or_else(|| {
             "Repository source is not materialized for local Git inspection.".to_string()
         })?;
         let head = git_stdout(path, ["rev-parse", "HEAD"])?;
-        let branch = git_stdout(path, ["branch", "--show-current"])
-            .ok()
-            .and_then(|value| non_empty_string(value.trim()));
         let status = git_stdout(path, ["status", "--porcelain"])?;
-        let remotes = git_stdout(path, ["remote", "-v"])
-            .map(|raw| parse_remotes(&raw))
-            .unwrap_or_default();
+        let branch = git_stdout(path, ["branch", "--show-current"]);
+        // Read names only. Even a credential-stripped URL can expose private paths or tokens.
+        let remotes = git_stdout(path, ["remote"]);
+        let complete = branch.is_ok() && remotes.is_ok();
+        let branch = match branch {
+            Ok(value) => non_empty_string(&value),
+            Err(_) => {
+                diagnostics.push(RepositoryDiagnostic {
+                    severity: "warning".into(),
+                    code: "repository_git_branch_unavailable".into(),
+                    message: "Current branch could not be read. Reload to check again.".into(),
+                });
+                None
+            }
+        };
+        let remotes = match remotes {
+            Ok(names) => names
+                .lines()
+                .map(|name| GitRemoteSummary {
+                    // Config may contain URL-like aliases even though `remote add` rejects them.
+                    name: if name
+                        .chars()
+                        .all(|c| c.is_alphanumeric() || matches!(c, '-' | '_' | '.'))
+                    {
+                        name.to_owned()
+                    } else {
+                        "<redacted>".into()
+                    },
+                    fetch_url: "<redacted>".into(),
+                })
+                .collect(),
+            Err(_) => {
+                diagnostics.push(RepositoryDiagnostic {
+                    severity: "warning".into(),
+                    code: "repository_git_remotes_unavailable".into(),
+                    message: "Git remotes could not be read. Reload to check again.".into(),
+                });
+                Vec::new()
+            }
+        };
         Ok(GitRepositorySummary {
-            status: "available".to_string(),
+            status: if complete { "available" } else { "partial" }.into(),
             head: non_empty_string(head.trim()),
             branch,
             dirty: !status.trim().is_empty(),
@@ -452,28 +483,6 @@ where
     Ok(String::from_utf8_lossy(&output.stdout).trim().to_string())
 }
 
-fn parse_remotes(raw: &str) -> Vec<GitRemoteSummary> {
-    let mut seen = BTreeSet::new();
-    let mut remotes = Vec::new();
-    for line in raw.lines() {
-        let mut parts = line.split_whitespace();
-        let Some(name) = parts.next() else {
-            continue;
-        };
-        let Some(url) = parts.next() else {
-            continue;
-        };
-        if !seen.insert((name.to_string(), url.to_string())) {
-            continue;
-        }
-        remotes.push(GitRemoteSummary {
-            name: name.to_string(),
-            fetch_url: sanitize_remote_url(url),
-        });
-    }
-    remotes
-}
-
 fn parse_git_log(raw: &str) -> Vec<GitCommitSummary> {
     raw.split('\u{1e}')
         .filter_map(|record| {
@@ -516,36 +525,6 @@ fn parse_git_log(raw: &str) -> Vec<GitCommitSummary> {
         .collect()
 }
 
-fn sanitize_remote_url(url: &str) -> String {
-    let trimmed = url.trim();
-    if is_local_path_like(trimmed) {
-        return "<redacted-local-path>".to_string();
-    }
-
-    let Some((scheme, rest)) = trimmed.split_once("://") else {
-        return trimmed.to_string();
-    };
-    if scheme.eq_ignore_ascii_case("file") {
-        return "file://<redacted-local-path>".to_string();
-    }
-    let Some((_credentials, host_path)) = rest.split_once('@') else {
-        return trimmed.to_string();
-    };
-    format!("{scheme}://<redacted>@{host_path}")
-}
-
-fn is_local_path_like(value: &str) -> bool {
-    Path::new(value).is_absolute() || is_windows_absolute_path_like(value)
-}
-
-fn is_windows_absolute_path_like(value: &str) -> bool {
-    let bytes = value.as_bytes();
-    bytes.len() >= 3
-        && bytes[0].is_ascii_alphabetic()
-        && bytes[1] == b':'
-        && matches!(bytes[2], b'\\' | b'/')
-}
-
 fn non_empty_string(value: &str) -> Option<String> {
     if value.is_empty() {
         None
@@ -557,38 +536,6 @@ fn non_empty_string(value: &str) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn sanitizes_remote_credentials_and_local_paths() {
-        assert_eq!(
-            sanitize_remote_url("https://user:token@example.com/org/repo.git"),
-            "https://<redacted>@example.com/org/repo.git"
-        );
-        assert_eq!(
-            sanitize_remote_url("git@example.com:org/repo.git"),
-            "git@example.com:org/repo.git"
-        );
-        assert_eq!(
-            sanitize_remote_url("/home/alice/private/repo.git"),
-            "<redacted-local-path>"
-        );
-        assert_eq!(
-            sanitize_remote_url("/Users/alice/private/repo.git"),
-            "<redacted-local-path>"
-        );
-        assert_eq!(
-            sanitize_remote_url("C:\\Users\\alice\\private\\repo.git"),
-            "<redacted-local-path>"
-        );
-        assert_eq!(
-            sanitize_remote_url("file:///home/alice/private/repo.git"),
-            "file://<redacted-local-path>"
-        );
-        assert_eq!(
-            sanitize_remote_url("file://localhost/home/alice/private/repo.git"),
-            "file://<redacted-local-path>"
-        );
-    }
 
     #[test]
     fn empty_registry_is_valid_without_warning_or_implicit_repository() {
