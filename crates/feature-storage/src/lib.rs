@@ -1446,12 +1446,13 @@ impl FeatureDatabase {
         let connection = connection
             .as_mut()
             .ok_or_else(|| E::from(FeatureStorageError::DatabaseClosed))?;
-        lifecycle
-            .verify(&self.inner.binding, &self.inner.path, connection)
+        let check = lifecycle
+            .consumer_check(&self.inner.binding, &self.inner.path)
             .map_err(E::from)?;
+        check.verify(connection).map_err(E::from)?;
         let result = operation(connection)?;
-        lifecycle
-            .verify(&self.inner.binding, &self.inner.path, connection)
+        check
+            .verify(connection)
             .map_err(|error| E::from(self.inner.binding.unknown(error)))?;
         Ok(result)
     }
