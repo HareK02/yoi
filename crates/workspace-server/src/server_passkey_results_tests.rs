@@ -50,8 +50,8 @@ async fn addition_receipt_is_atomic_and_recovers_credential_commit_not_session_s
                 Ok(())
             }).unwrap();
         }
-        // Discard the completion body; one variant still accepts Set-Cookie.
-        let (status, headers, _) = f
+        // Recovery below never depends on receiving this body.
+        let (status, headers, body) = f
             .post(
                 "/api/auth/passkeys/addition/complete",
                 Some(&cookie),
@@ -69,6 +69,15 @@ async fn addition_receipt_is_atomic_and_recovers_credential_commit_not_session_s
         );
         if !matches!(failure, "lost_response" | "lost_body_accepted_cookie") {
             assert!(!headers.contains_key(axum::http::header::SET_COOKIE));
+            assert_eq!(
+                body["error"],
+                if failure == "session_insert" {
+                    "passkey_saved_session_unconfirmed"
+                } else {
+                    "passkey_completion_unknown"
+                }
+            );
+            assert!(!body.to_string().contains("synthetic failure"));
         }
         let saved = matches!(
             failure,
@@ -390,4 +399,85 @@ async fn unknown_transport_metadata_does_not_discard_verified_registration() {
         .unwrap()
         .user;
     assert_eq!(f.discoverable_login(&mut key).await, user);
+}
+
+#[tokio::test]
+async fn registration_session_failure_confirms_only_the_saved_key() {
+    let f = Fixture::new().await;
+    let mut key = authenticator();
+    let options = f.options("registration", None, "fixture-owner").await;
+    let request = Fixture::credential(options, &mut key);
+    f.api.config_store.with_conn(|conn| {
+        conn.execute_batch("CREATE TRIGGER block_session BEFORE INSERT ON browser_sessions BEGIN SELECT RAISE(ABORT, 'private failure'); END;")?;
+        Ok(())
+    }).unwrap();
+    let (status, headers, body) = f
+        .post(
+            "/api/auth/passkeys/registration/complete",
+            None,
+            Some(ORIGIN_URL),
+            request,
+        )
+        .await;
+    assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR);
+    assert!(!headers.contains_key(axum::http::header::SET_COOKIE));
+    assert_eq!(
+        body,
+        serde_json::json!({
+            "error": "passkey_saved_session_unconfirmed",
+            "message": "Passkey saved. Browser session not confirmed. Try passkey login instead of registering again.",
+            "diagnostics": []
+        })
+    );
+    let (status, _) = f.get_authenticated("/api/auth/passkeys", None, None).await;
+    assert!(!status.is_success());
+    f.api
+        .config_store
+        .with_conn(|conn| {
+            conn.execute_batch("DROP TRIGGER block_session")?;
+            Ok(())
+        })
+        .unwrap();
+    let owner = f.discoverable_login(&mut key).await;
+    assert_eq!(owner.handle, "fixture-owner");
+    assert_eq!(f.credentials(&owner).len(), 1);
+}
+
+#[tokio::test]
+async fn lost_executor_reply_after_commit_is_unknown_until_owner_reads_receipt() {
+    let f = Fixture::new().await;
+    let (cookie, owner) = f
+        .enroll("registration", None, "owner", &mut authenticator())
+        .await;
+    let options = f.options("addition", Some(&cookie), "").await;
+    let id = options.challenge_id.clone();
+    let mut key = authenticator();
+    let request = serde_json::from_value(Fixture::credential(options, &mut key)).unwrap();
+    let mut headers = HeaderMap::new();
+    headers.insert(ORIGIN, ORIGIN_URL.parse().unwrap());
+    headers.insert(axum::http::header::COOKIE, cookie.parse().unwrap());
+    let api = ServerAuthApi::from(&f.api);
+    let result = api
+        .store
+        .db_executor()
+        .run(move || {
+            save_passkey_enrollment(&api, request, EnrollmentCompletion::Addition, &headers)?;
+            // Lose the DB job's reply after the real credential/receipt commit.
+            panic!("synthetic reply loss")
+        })
+        .await;
+    assert!(matches!(
+        &result,
+        Err(ApiError {
+            error: Error::DbOperationOutcomeUnknown,
+            ..
+        })
+    ));
+    let error = enrollment_response(result).err().unwrap();
+    assert_eq!(error.error, "passkey_completion_unknown");
+    let (status, receipt) = f.addition_result(&cookie, &id).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(receipt["status"], "saved");
+    assert_eq!(f.credentials(&owner).len(), 2);
+    assert_eq!(f.discoverable_login(&mut key).await, owner);
 }

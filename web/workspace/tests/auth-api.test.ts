@@ -299,3 +299,48 @@ Deno.test("login omits account selection and serializes the assertion", async ()
     "same-origin",
   ]);
 });
+
+Deno.test("only an explicit saved completion distinguishes registration from login; no replay", async () => {
+  const saved = "passkey_saved_session_unconfirmed";
+  for (
+    const [phase, status, code, expected] of [
+      [
+        "complete",
+        500,
+        saved,
+        "complete: session-unconfirmed (saved-session-unconfirmed)",
+      ],
+      ["complete", 503, saved, "complete: transport (unknown)"],
+      [
+        "complete",
+        500,
+        "passkey_completion_unknown",
+        "complete: transport (unknown)",
+      ],
+      ["complete", 400, saved, "complete: rejected (rejected)"],
+      ["complete", 0, null, "complete: transport (unknown)"],
+      ["options", 500, saved, "options: transport (not-sent)"],
+    ] as const
+  ) {
+    let completions = 0;
+    await withBrowserBoundary(async (input) => {
+      if (String(input).endsWith("/complete")) completions++;
+      if (!String(input).endsWith(`/${phase}`)) {
+        return Response.json(registrationOptions);
+      }
+      if (!status) throw new Error("private diagnostic");
+      return Response.json({
+        error: code,
+        message: `${saved}: private diagnostic`,
+        diagnostics: [],
+      }, { status });
+    }, async () => {
+      await assertRejects(
+        registerPasskey("alice"),
+        `Passkey ${expected}.`,
+        "private diagnostic",
+      );
+      assertEquals(completions, phase === "complete" ? 1 : 0);
+    });
+  }
+});

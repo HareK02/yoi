@@ -9611,20 +9611,13 @@ impl server_api::ServerApi for ServerApiContractService {
         server_api::RepositoryApiError,
     > {
         let headers = contract_request_headers(&context)?;
-        let api = self.auth_api();
-        let (body, header_set_cookie) = api
-            .store
-            .db_executor()
-            .run(move || {
-                complete_passkey_enrollment(
-                    &api,
-                    request,
-                    EnrollmentCompletion::Activation,
-                    &headers,
-                )
-            })
-            .await
-            .map_err(ApiError::into_repository_api_error)?;
+        let (body, header_set_cookie) = complete_passkey_enrollment(
+            self.auth_api(),
+            request,
+            EnrollmentCompletion::Activation,
+            headers,
+        )
+        .await?;
         Ok(
             server_api::server_api_responses::AuthActivationComplete::Status200 {
                 body,
@@ -9665,13 +9658,13 @@ impl server_api::ServerApi for ServerApiContractService {
         server_api::RepositoryApiError,
     > {
         let headers = contract_request_headers(&context)?;
-        let api = self.auth_api();
-        let (body, header_set_cookie) = api
-            .store
-            .db_executor()
-            .run(move || complete_passkey_registration(&api, request, &headers))
-            .await
-            .map_err(ApiError::into_repository_api_error)?;
+        let (body, header_set_cookie) = complete_passkey_enrollment(
+            self.auth_api(),
+            request,
+            EnrollmentCompletion::NewAccount,
+            headers,
+        )
+        .await?;
         Ok(
             server_api::server_api_responses::AuthPasskeyRegistrationComplete::Status200 {
                 body,
@@ -9814,20 +9807,13 @@ impl server_api::ServerApi for ServerApiContractService {
         server_api::RepositoryApiError,
     > {
         let headers = contract_request_headers(&context)?;
-        let api = self.auth_api();
-        let (body, header_set_cookie) = api
-            .store
-            .db_executor()
-            .run(move || {
-                complete_passkey_enrollment(
-                    &api,
-                    request,
-                    EnrollmentCompletion::AdditionCode,
-                    &headers,
-                )
-            })
-            .await
-            .map_err(ApiError::into_repository_api_error)?;
+        let (body, header_set_cookie) = complete_passkey_enrollment(
+            self.auth_api(),
+            request,
+            EnrollmentCompletion::AdditionCode,
+            headers,
+        )
+        .await?;
         Ok(
             server_api::server_api_responses::AuthPasskeyAdditionCodeComplete::Status200 {
                 body,
@@ -9937,20 +9923,13 @@ impl server_api::ServerApi for ServerApiContractService {
         server_api::RepositoryApiError,
     > {
         let headers = contract_request_headers(&context)?;
-        let api = self.auth_api();
-        let (body, header_set_cookie) = api
-            .store
-            .db_executor()
-            .run(move || {
-                complete_passkey_enrollment(
-                    &api,
-                    request,
-                    EnrollmentCompletion::Addition(&headers),
-                    &headers,
-                )
-            })
-            .await
-            .map_err(ApiError::into_repository_api_error)?;
+        let (body, header_set_cookie) = complete_passkey_enrollment(
+            self.auth_api(),
+            request,
+            EnrollmentCompletion::Addition,
+            headers,
+        )
+        .await?;
         Ok(
             server_api::server_api_responses::AuthPasskeyAdditionComplete::Status200 {
                 body,
@@ -32143,32 +32122,73 @@ fn start_passkey_registration(
 /// enrollment with fresh options only for an unused handle with no persisted
 /// identity; legacy pre-created identities follow the migration policy on
 /// [`PasskeyRegistrationEnvelope`]. Neither recovery path requires DB edits.
-fn complete_passkey_registration(
-    api: &ServerAuthApi,
-    request: PasskeyRegistrationCompleteRequest,
-    headers: &HeaderMap,
-) -> ApiResult<(AuthUserResponse, server_api::SetCookieHeader)> {
-    complete_passkey_enrollment(api, request, EnrollmentCompletion::NewAccount, headers)
-}
-
-/// Completion endpoints select a purpose, not a caller-controlled body field.
-/// Activation authority never satisfies the public registration or addition path.
-enum EnrollmentCompletion<'a> {
+// The endpoint selects the purpose. Activation authority never satisfies
+// public registration or addition.
+enum EnrollmentCompletion {
     NewAccount,
-    Addition(&'a HeaderMap),
+    Addition,
     AdditionCode,
     Activation,
 }
 
-fn complete_passkey_enrollment(
+type EnrollmentSession = (AuthUserResponse, server_api::SetCookieHeader);
+
+// Only a returned credential commit can produce this result. A lost executor
+// reply cannot attest either registration or session issuance.
+enum SavedEnrollment {
+    WithSession(EnrollmentSession),
+    SessionUnconfirmed,
+}
+
+async fn complete_passkey_enrollment(
+    api: ServerAuthApi,
+    request: PasskeyRegistrationCompleteRequest,
+    completion: EnrollmentCompletion,
+    headers: HeaderMap,
+) -> std::result::Result<EnrollmentSession, server_api::RepositoryApiError> {
+    let result = api
+        .store
+        .db_executor()
+        .run(move || save_passkey_enrollment(&api, request, completion, &headers))
+        .await;
+    enrollment_response(result)
+}
+
+fn enrollment_response(
+    result: ApiResult<SavedEnrollment>,
+) -> std::result::Result<EnrollmentSession, server_api::RepositoryApiError> {
+    match result {
+        Ok(SavedEnrollment::WithSession(session)) => Ok(session),
+        Ok(SavedEnrollment::SessionUnconfirmed) => Err(server_api::RepositoryApiError::new(
+            500,
+            "passkey_saved_session_unconfirmed",
+            "Passkey saved. Browser session not confirmed. Try passkey login instead of registering again.",
+            Vec::new(),
+        )),
+        Err(error) => {
+            let status = api_error_status(&error.error);
+            if status.is_server_error() {
+                return Err(server_api::RepositoryApiError::new(
+                    status.as_u16(),
+                    "passkey_completion_unknown",
+                    "Passkey registration could not be confirmed. Check before registering again.",
+                    Vec::new(),
+                ));
+            }
+            Err(error.into_repository_api_error())
+        }
+    }
+}
+
+fn save_passkey_enrollment(
     api: &ServerAuthApi,
     request: PasskeyRegistrationCompleteRequest,
-    completion: EnrollmentCompletion<'_>,
+    completion: EnrollmentCompletion,
     headers: &HeaderMap,
-) -> ApiResult<(AuthUserResponse, server_api::SetCookieHeader)> {
-    let is_addition = matches!(&completion, EnrollmentCompletion::Addition(_));
+) -> ApiResult<SavedEnrollment> {
+    let is_addition = matches!(&completion, EnrollmentCompletion::Addition);
     let authority = match completion {
-        EnrollmentCompletion::Addition(headers) => Some(passkey_addition_authority(api, headers)?),
+        EnrollmentCompletion::Addition => Some(passkey_addition_authority(api, headers)?),
         _ => None,
     };
     let challenge = api
@@ -32220,7 +32240,7 @@ fn complete_passkey_enrollment(
                 authentication,
             },
             Some((current, binding)),
-            EnrollmentCompletion::Addition(_),
+            EnrollmentCompletion::Addition,
         ) if user.user_id == current.user_id
             && user.account_id == current.account_id
             && *authentication == binding
@@ -32284,7 +32304,12 @@ fn complete_passkey_enrollment(
         },
         is_addition.then_some(request.challenge_id.as_str()),
     )?;
-    issue_browser_session(api, user, &auth_for_challenge(&api.config, &challenge)?)
+    let session = auth_for_challenge(&api.config, &challenge)
+        .and_then(|auth| issue_browser_session(api, user, &auth));
+    Ok(match session {
+        Ok(session) => SavedEnrollment::WithSession(session),
+        Err(_) => SavedEnrollment::SessionUnconfirmed,
+    })
 }
 
 /// The tag rejects retired identified-account ceremonies without converting their

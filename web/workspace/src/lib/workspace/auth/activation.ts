@@ -2,7 +2,11 @@ import type {
   ActivationOptionsRequest,
   PasskeyRegistrationCompleteRequest,
 } from "#lib/generated/auth-api.ts";
-import { loadWhoami, readBoundedAuthResponseJson } from "./api.ts";
+import {
+  loadWhoami,
+  passkeySaved,
+  readBoundedAuthResponseJson,
+} from "./api.ts";
 import { browserSession } from "./session-state.ts";
 import { normalizeActivationHandle } from "./hosting-accounts.ts";
 import {
@@ -12,6 +16,12 @@ import {
   registrationCredentialToJson,
 } from "./model.ts";
 
+export class ActivationError extends Error {
+  constructor(readonly outcome: "saved" | "rejected" | "unknown") {
+    super("Activation could not be confirmed.");
+  }
+}
+
 // 一時codeは通常auth clientや本人の鍵追加APIへ渡さない。options取得はsessionではない。
 // 再開はID+codeの再入力から行い、ceremony/codeをURL・storageへ保存しない。
 // Cookieが存在しても対象はServerがcodeから決め、complete成功時だけ新sessionを受け取る。
@@ -20,6 +30,7 @@ export async function activateWithPasskey(
   code: string,
   signal: AbortSignal,
 ): Promise<AuthUser> {
+  let outcome: ActivationError["outcome"] = "unknown";
   const generation = browserSession.authenticationGeneration;
   const stamp = browserSession.authenticationStamp;
   // 別tabのstorage event配送より先にcredential/応答が返っても送信・適用しない。
@@ -52,7 +63,19 @@ export async function activateWithPasskey(
         body: JSON.stringify(body),
       });
       if (!response.ok) {
-        await response.body?.cancel();
+        if (response.status >= 400 && response.status < 500) {
+          outcome = "rejected";
+        }
+        if (
+          path === "/api/auth/activation/complete" && response.status === 500
+        ) {
+          if (
+            passkeySaved(
+              response.status,
+              await readBoundedAuthResponseJson(response),
+            )
+          ) outcome = "saved";
+        } else await response.body?.cancel();
         throw new Error("Activation rejected");
       }
       const result = await readBoundedAuthResponseJson(response);
@@ -84,6 +107,7 @@ export async function activateWithPasskey(
     if (result.user.handle !== handle) {
       throw new Error("Activation target mismatch");
     }
+    outcome = "saved";
     const current = await loadWhoami(signal);
     assertCurrent();
     if (
@@ -96,7 +120,7 @@ export async function activateWithPasskey(
     return result.user;
   } catch {
     // HTTP/WebAuthn/JSON例外はsecretを含む可能性があるため、本文も例外も転載しない。
-    throw new Error("Activation could not be confirmed.");
+    throw new ActivationError(outcome);
   } finally {
     code = "";
   }

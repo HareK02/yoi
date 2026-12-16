@@ -1,6 +1,7 @@
 <script lang="ts">
   import { onDestroy, onMount } from 'svelte';
-  import { activateWithPasskey } from '#lib/workspace/auth/activation.ts';
+  import { savedPasskeyMessage } from '#lib/workspace/auth/operation.ts';
+  import { ActivationError, activateWithPasskey } from '#lib/workspace/auth/activation.ts';
   import { normalizeActivationHandle } from '#lib/workspace/auth/hosting-accounts.ts';
   import { notifySessionChanged } from '#lib/workspace/auth/hosting.ts';
   import { browserSession } from '#lib/workspace/auth/session-state.ts';
@@ -31,9 +32,12 @@
       if (authGeneration !== browserSession.authenticationGeneration || authStamp !== browserSession.authenticationStamp) throw new Error('Activation superseded');
       user = confirmed;
       notifySessionChanged();
-    } catch {
+    } catch (failure) {
       if (current !== generation) return;
-      error = 'Registration completion could not be confirmed. If you completed the Passkey prompt, check the Passkey login page first. Otherwise re-enter the ID and code to restart. Ask your administrator to reissue if the code expired, was locked or was replaced.';
+      const outcome = failure instanceof ActivationError ? failure.outcome : 'unknown';
+      error = outcome === 'saved' ? savedPasskeyMessage
+        : outcome === 'rejected' ? 'The server rejected the request. Check the ID and code. If a previous attempt was uncertain, try Passkey login first.'
+        : 'Registration completion could not be confirmed. If you completed the Passkey prompt, check the Passkey login page first. Otherwise re-enter the ID and code to restart. Ask your administrator to reissue if the code expired, was locked or was replaced.';
     } finally { if (current === generation) { code = ''; busy = false; controller = null; } }
   }
   function cancel() {

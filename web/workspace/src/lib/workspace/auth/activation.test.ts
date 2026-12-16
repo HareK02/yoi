@@ -390,3 +390,35 @@ for (
     });
   }
 }
+
+Deno.test("activation only reports saved on a confirmed enrollment without implying login", async () => {
+  for (const outcome of ["saved", "unknown", "rejected"]) {
+    let completions = 0;
+    await boundary(
+      async (input) => {
+        if (String(input).endsWith("/options")) {
+          return Response.json(registrationOptions);
+        }
+        completions++;
+        return Response.json({
+          error: outcome === "saved"
+            ? "passkey_saved_session_unconfirmed"
+            : "error",
+          message: "private diagnostic",
+          diagnostics: [],
+        }, { status: outcome === "rejected" ? 400 : 500 });
+      },
+      async () => credentialFixture(),
+      async () => {
+        const error = await activateWithPasskey(
+          "alice",
+          "fixture",
+          new AbortController().signal,
+        ).catch((e) => e);
+        equal(error.outcome, outcome);
+        equal(error.message, "Activation could not be confirmed.");
+        equal(completions, 1);
+      },
+    );
+  }
+});

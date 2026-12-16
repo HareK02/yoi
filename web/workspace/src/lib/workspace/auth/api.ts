@@ -102,6 +102,12 @@ export async function readBoundedAuthResponseJson(
   }
 }
 
+// complete の専用エラーだけが登録の確定を示す。本文の文言や一般の 5xx は根拠にしない。
+export function passkeySaved(status: number, body: unknown): boolean {
+  return status === 500 && typeof body === "object" && body !== null &&
+    (body as { error?: unknown }).error === "passkey_saved_session_unconfirmed";
+}
+
 async function requestJson(path: string, init?: RequestInit): Promise<unknown> {
   const response = await fetch(path, {
     credentials: "same-origin",
@@ -118,10 +124,13 @@ async function requestJson(path: string, init?: RequestInit): Promise<unknown> {
     let code: string | null = null;
     try {
       const value = await readBoundedAuthResponseJson(response);
+      if (passkeySaved(response.status, value)) {
+        code = "passkey_saved_session_unconfirmed";
+      }
       const message = typeof value === "object" && value !== null
         ? (value as { message?: unknown }).message
         : null;
-      if (typeof message === "string") {
+      if (!code && typeof message === "string") {
         code = [
           "auth_required",
           "passkey_authentication_changed",
@@ -250,6 +259,22 @@ async function createPasskey(
     return result;
   } catch (error) {
     if (error instanceof AuthRequestError) {
+      if (sent && error.code === "passkey_saved_session_unconfirmed") {
+        throw new AuthOperationError(
+          stage,
+          "session-unconfirmed",
+          "saved-session-unconfirmed",
+          error.status,
+        );
+      }
+      if (error.status >= 500) {
+        throw new AuthOperationError(
+          stage,
+          "transport",
+          sent ? "unknown" : "not-sent",
+          error.status,
+        );
+      }
       throw new AuthOperationError(
         stage,
         error.code === "auth_required" ||
@@ -257,7 +282,7 @@ async function createPasskey(
           error.code === "passkey_registration_binding_mismatch"
           ? "session-changed"
           : "rejected",
-        sent ? error.status >= 500 ? "unknown" : "rejected" : "not-sent",
+        sent ? "rejected" : "not-sent",
         error.status,
       );
     }

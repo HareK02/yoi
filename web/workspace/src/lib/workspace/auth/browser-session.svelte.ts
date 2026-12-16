@@ -98,7 +98,8 @@ export class BrowserAuth {
     pending: string,
     success: string,
     operation: (signal: AbortSignal) => Promise<unknown>,
-    intent: "authentication" | "logout" | "device-approval" = "authentication",
+    intent: "authentication" | "registration" | "logout" | "device-approval" =
+      "authentication",
   ): Promise<boolean> {
     if (
       this.busy || this.disposed ||
@@ -216,7 +217,9 @@ export class BrowserAuth {
       if (!confirmed) {
         throw new AuthOperationError(
           "confirmation",
-          "session-changed",
+          submittedAddition || intent === "registration"
+            ? "session-unconfirmed"
+            : "session-changed",
           "saved-session-unconfirmed",
         );
       }
@@ -226,7 +229,16 @@ export class BrowserAuth {
       return true;
     } catch (error) {
       if (!this.disposed) {
-        this.error = authErrorMessage(error);
+        this.error = error instanceof AuthOperationError
+          ? operationErrorMessage(
+            error,
+            submittedAddition
+              ? "addition"
+              : intent === "registration"
+              ? "registration"
+              : undefined,
+          )
+          : authErrorMessage(error);
         this.status = "";
       }
       // 古い処理から新しいログアウト/主体確認をinvalidateしない。

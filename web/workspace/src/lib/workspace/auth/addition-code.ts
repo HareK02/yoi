@@ -1,4 +1,9 @@
-import { loadWhoami, readBoundedAuthResponseJson } from "./api.ts";
+import { savedPasskeyMessage } from "./operation.ts";
+import {
+  loadWhoami,
+  passkeySaved,
+  readBoundedAuthResponseJson,
+} from "./api.ts";
 import { browserSession } from "./session-state.ts";
 import { normalizeActivationHandle } from "./hosting-accounts.ts";
 import {
@@ -21,11 +26,14 @@ export class AdditionCodeError extends Error {
     readonly kind:
       | "recent-auth"
       | "rejected"
+      | "saved"
       | "unconfirmed"
       | "session-changed",
   ) {
     super(
-      kind === "recent-auth"
+      kind === "saved"
+        ? savedPasskeyMessage
+        : kind === "recent-auth"
         ? "Verify your identity with a passkey, then generate the code."
         : kind === "session-changed"
         ? "The signed-in account or session changed. Refresh before continuing."
@@ -99,8 +107,11 @@ async function request(
   });
   if (!response.ok) {
     let recent = false;
+    let saved = false;
     try {
       const value = record(await readBoundedAuthResponseJson(response));
+      saved = path === "/api/auth/passkeys/addition-code/complete" &&
+        passkeySaved(response.status, value);
       recent = Array.isArray(value.diagnostics) &&
         value.diagnostics.some((d: unknown) =>
           record(d).code === "passkey_recent_authentication_required"
@@ -109,7 +120,9 @@ async function request(
       /* Never expose secret-bearing response bodies or transport errors. */
     }
     throw new AdditionCodeError(
-      recent
+      saved
+        ? "saved"
+        : recent
         ? "recent-auth"
         : response.status >= 500
         ? "unconfirmed"
@@ -219,6 +232,7 @@ export async function redeemAdditionCode(
 ): Promise<AuthUser> {
   const check = guard(signal);
   let completionSent = false;
+  let saved = false;
   try {
     handle = normalizeActivationHandle(handle);
     if (window.isSecureContext !== true || !code || code.length > 4096) {
@@ -250,6 +264,7 @@ export async function redeemAdditionCode(
     );
     check();
     if (result.user.handle !== handle) throw new Error();
+    saved = true;
     const current = await loadWhoami(signal);
     check();
     if (
@@ -260,6 +275,7 @@ export async function redeemAdditionCode(
     ) throw new Error();
     return result.user;
   } catch (error) {
+    if (saved) throw new AdditionCodeError("saved");
     if (error instanceof AdditionCodeError) throw error;
     throw new AdditionCodeError(completionSent ? "unconfirmed" : "rejected");
   } finally {

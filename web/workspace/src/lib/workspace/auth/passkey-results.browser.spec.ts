@@ -622,3 +622,27 @@ test("explicit login from expired display does not replace another tab's authent
   expect(get).not.toHaveBeenCalled();
   expect(state.completed).toBe(false);
 });
+
+test("session failure after saved addition is not rejection or login; keep receipt check available", async () => {
+  const { auth, fetcher } = harness();
+  await auth.refresh();
+  const request = fetcher.getMockImplementation()!;
+  let completions = 0;
+  fetcher.mockImplementation(async (input, init) => {
+    if (!String(input).endsWith("/complete")) return request(input, init);
+    completions++;
+    return Response.json({
+      error: "passkey_saved_session_unconfirmed",
+      message: "private diagnostic",
+      diagnostics: [],
+    }, { status: 500 });
+  });
+  expect(await auth.run("Waiting", "Added", addPasskey)).toBe(false);
+  expect(auth.status).toBe("");
+  expect(auth.error).toContain("Passkey saved");
+  expect(auth.error).toContain("session is not confirmed");
+  expect(auth.error).not.toMatch(/rejected|private diagnostic/);
+  expect(auth.additionAttempt).not.toBeNull();
+  expect(auth.additionSaved).toBe(false);
+  expect(completions).toBe(1);
+});

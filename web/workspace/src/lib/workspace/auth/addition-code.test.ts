@@ -219,7 +219,7 @@ Deno.test("code redemption binds destination and account, sends code only to opt
   });
 });
 Deno.test("cancelled code WebAuthn never sends completion and lost completion is unknown without retry", async () => {
-  for (const mode of ["cancel", "lost", "wrong-owner"] as const) {
+  for (const mode of ["cancel", "lost", "wrong-owner", "saved"] as const) {
     let completions = 0;
     await boundary(async (input) => {
       if (String(input).endsWith("/options")) {
@@ -227,6 +227,13 @@ Deno.test("cancelled code WebAuthn never sends completion and lost completion is
       }
       completions++;
       if (mode === "lost") throw new Error(issued.code);
+      if (mode === "saved") {
+        return Response.json({
+          error: "passkey_saved_session_unconfirmed",
+          message: issued.code,
+          diagnostics: [],
+        }, { status: 500 });
+      }
       return Response.json({
         user: { ...authUser, handle: "other" },
         authentication_reference: "fixture-authentication",
@@ -234,7 +241,11 @@ Deno.test("cancelled code WebAuthn never sends completion and lost completion is
     }, async () => {
       await reject(
         redeemAdditionCode("alice", issued.code, new AbortController().signal),
-        mode === "cancel" ? "rejected" : "unconfirmed",
+        mode === "cancel"
+          ? "rejected"
+          : mode === "saved"
+          ? "saved"
+          : "unconfirmed",
       );
       equal(completions, mode === "cancel" ? 0 : 1);
     }, async () => mode === "cancel" ? null : credentialFixture());
