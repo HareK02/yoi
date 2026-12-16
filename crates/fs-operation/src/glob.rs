@@ -74,6 +74,7 @@ pub fn run_glob(
                 .hidden(false)
                 .follow_links(false),
             scope,
+            true,
         )
     };
     while let Some(entry) = walk.next() {

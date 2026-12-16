@@ -953,3 +953,84 @@ async fn sparse_scan_reports_failed_ancestor_only_when_needed_to_reach_a_grant()
         }
     }
 }
+
+#[tokio::test]
+async fn plain_scan_fully_denied_grant_does_not_expose_ancestor_errors() {
+    use std::os::unix::fs::PermissionsExt;
+    let root = tempfile::tempdir().unwrap();
+    let root = root.path();
+    let parent = root.join("a/bridge");
+    std::fs::create_dir_all(parent.join("deep")).unwrap();
+    std::fs::write(parent.join("deep/hit.txt"), "needle").unwrap();
+    std::fs::write(root.join("visible.txt"), "needle").unwrap();
+    for symlink_policy in [
+        manifest::SymlinkPolicy::Logical,
+        manifest::SymlinkPolicy::Resolved,
+    ] {
+        let rule = |name: &str, recursive| manifest::ScopeRule {
+            target: root.join(name),
+            recursive,
+            permission: manifest::Permission::Read,
+            symlink_policy,
+        };
+        let scope = manifest::Scope::from_config(&manifest::ScopeConfig {
+            allow: vec![rule("", false), rule("a/bridge/deep", true)],
+            deny: vec![rule("a/bridge/deep", true)],
+        })
+        .unwrap();
+        let session = LocalWorkdirSession::new(scope, root.into());
+        let original = parent.metadata().unwrap().permissions();
+        std::fs::set_permissions(&parent, std::fs::Permissions::from_mode(0o111)).unwrap();
+        let glob = session
+            .glob(GlobRequest {
+                path: path(""),
+                pattern: "**/*.txt".into(),
+                limit: 100,
+            })
+            .await;
+        let grep = session.grep(grep(GrepOutputMode::Content)).await;
+        std::fs::set_permissions(&parent, original).unwrap();
+        assert_eq!(glob.unwrap().paths, vec![path("visible.txt")]);
+        assert_eq!(grep.unwrap().paths, vec![path("visible.txt")]);
+    }
+}
+
+#[tokio::test]
+async fn plain_scan_shallow_resolved_scope_keeps_file_links_and_their_open_errors() {
+    use std::os::unix::fs::{PermissionsExt, symlink};
+    let root = tempfile::tempdir().unwrap();
+    let root = root.path();
+    let file = root.join("visible.txt");
+    std::fs::write(&file, "needle").unwrap();
+    std::fs::create_dir(root.join("a")).unwrap();
+    symlink("../visible.txt", root.join("a/alias.txt")).unwrap();
+    symlink("a", root.join("dir-link")).unwrap();
+    let scope = manifest::Scope::from_config(&manifest::ScopeConfig {
+        allow: vec![manifest::ScopeRule {
+            target: root.into(),
+            recursive: false,
+            permission: manifest::Permission::Read,
+            symlink_policy: manifest::SymlinkPolicy::Resolved,
+        }],
+        deny: vec![],
+    })
+    .unwrap();
+    let session = LocalWorkdirSession::new(scope, root.into());
+    let scan = async || {
+        session
+            .glob(GlobRequest {
+                path: path(""),
+                pattern: "**/alias.txt".into(),
+                limit: 100,
+            })
+            .await
+    };
+    assert_eq!(scan().await.unwrap().paths, vec![path("a/alias.txt")]);
+    std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0)).unwrap();
+    if std::fs::File::open(file).is_err_and(|e| e.kind() == std::io::ErrorKind::PermissionDenied) {
+        assert_eq!(
+            scan().await.unwrap_err().denial_reason(),
+            Some(WorkdirDenialReason::OsPermissionDenied)
+        );
+    }
+}

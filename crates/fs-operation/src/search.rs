@@ -442,7 +442,7 @@ pub fn run_grep(
             DescriptorIgnores::grep(root, logical_walk_root, access)?,
         )
     } else {
-        crate::walk::Walk::plain(&mut walker, scope)
+        crate::walk::Walk::plain(&mut walker, scope, false)
     };
     while let Some(entry) = walk.next() {
         let entry = entry?;

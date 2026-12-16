@@ -37,17 +37,18 @@ impl ScanScope<'_> {
             Err(error) => Err(FsError::io(path, error)),
         }
     }
-    fn walk_error(&self, error: ignore::Error) -> Option<FsError> {
+    fn walk_error(
+        &self,
+        error: ignore::Error,
+        filter: Option<&FsTraversalFilter>,
+    ) -> Option<FsError> {
         let source = match error {
             ignore::Error::WithPath { path, err } => {
                 // A sparse grant can require traversing an ancestor without
                 // granting read access to the ancestor itself. Attribute this
                 // failure to the search base, not to the private intermediate.
-                let needed = self.visible(&path)
-                    || self
-                        .access
-                        .plain_directory_filter(self.base, self.resolved_base)
-                        .is_some_and(|filter| filter(&path, true));
+                let needed =
+                    self.visible(&path) || filter.is_some_and(|filter| filter(&path, true));
                 if !needed {
                     return None;
                 }
@@ -78,28 +79,45 @@ pub(crate) struct Entry {
     pub kind: Option<std::fs::FileType>,
 }
 pub(crate) enum Walk<'a> {
-    Plain(ignore::Walk, ScanScope<'a>, Arc<AtomicUsize>),
+    Plain {
+        walk: ignore::Walk,
+        scope: ScanScope<'a>,
+        visited: Arc<AtomicUsize>,
+        filter: Option<FsTraversalFilter>,
+    },
     Descriptor(DescriptorWalk<'a>),
 }
 impl<'a> Walk<'a> {
-    pub fn plain(builder: &mut ignore::WalkBuilder, scope: ScanScope<'a>) -> Self {
+    pub fn plain(
+        builder: &mut ignore::WalkBuilder,
+        scope: ScanScope<'a>,
+        include_file_links: bool,
+    ) -> Self {
         // walkdir loses the parent path on read_dir stream errors. Reject
         // excluded subtrees before it can consume their streams.
         // Include rejected directories in the budget. Yield at the limit
         // so the outer iterator stops even on a long run of rejections.
         let count = Arc::new(AtomicUsize::new(1)); // root bypasses filter_entry
         let visited = count.clone();
-        let filter = scope
-            .access
-            .plain_directory_filter(scope.base, scope.resolved_base);
+        let filter = scope.access.plain_directory_filter(
+            scope.base,
+            scope.resolved_base,
+            include_file_links,
+        );
+        let prune = filter.clone();
         builder.filter_entry(move |entry| {
             visited.fetch_add(1, Ordering::Relaxed) >= crate::MAX_TRAVERSAL_ENTRIES
                 || !entry.file_type().is_some_and(|kind| kind.is_dir())
-                || filter
+                || prune
                     .as_ref()
                     .is_none_or(|filter| filter(entry.path(), true))
         });
-        Self::Plain(builder.build(), scope, count)
+        Self::Plain {
+            walk: builder.build(),
+            scope,
+            visited: count,
+            filter,
+        }
     }
     pub fn descriptor(
         root: &Path,
@@ -122,7 +140,12 @@ impl Iterator for Walk<'_> {
     type Item = Result<Entry, FsError>;
     fn next(&mut self) -> Option<Self::Item> {
         match self {
-            Self::Plain(walk, scope, visited) => loop {
+            Self::Plain {
+                walk,
+                scope,
+                visited,
+                filter,
+            } => loop {
                 let entry = walk.next()?;
                 if visited.load(Ordering::Relaxed) > crate::MAX_TRAVERSAL_ENTRIES {
                     return Some(Err(FsError::InvalidArgument(
@@ -137,7 +160,7 @@ impl Iterator for Walk<'_> {
                         }));
                     }
                     Err(error) => {
-                        if let Some(error) = scope.walk_error(error) {
+                        if let Some(error) = scope.walk_error(error, filter.as_ref()) {
                             return Some(Err(error));
                         }
                     }
@@ -346,11 +369,14 @@ mod tests {
             std::fs::create_dir(&path).unwrap();
             std::fs::write(path.join("probe"), "x").unwrap();
             // Inject the same pathless error at the point an entry from the stream reaches the iterator.
-            let result =
-                Walk::plain(&mut ignore::WalkBuilder::new(root), scope).try_for_each(|entry| {
+            let result = Walk::plain(&mut ignore::WalkBuilder::new(root), scope, false)
+                .try_for_each(|entry| {
                     if entry?.path.ends_with("probe") {
                         return Err(scope
-                            .walk_error(ignore::Error::Io(std::io::ErrorKind::TimedOut.into()))
+                            .walk_error(
+                                ignore::Error::Io(std::io::ErrorKind::TimedOut.into()),
+                                None,
+                            )
                             .unwrap());
                     }
                     Ok(())

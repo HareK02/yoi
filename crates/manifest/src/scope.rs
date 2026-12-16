@@ -369,7 +369,26 @@ impl Scope {
                 SymlinkPolicy::Logical => (&logical, &rule.logical_target),
                 SymlinkPolicy::Resolved => (&resolved, &rule.resolved_target),
             };
-            target.starts_with(dir) || (rule.recursive && dir.starts_with(target))
+            let Ok(suffix) = target.strip_prefix(dir) else {
+                // Recursive denies covering this directory were checked above.
+                return rule.recursive && dir.starts_with(target);
+            };
+            // The overlap starts below this directory. A deny may cover
+            // that whole grant even though it doesn't cover this ancestor.
+            // Project the same suffix in both identities of the no-follow walk.
+            let logical_start = logical.join(suffix);
+            let resolved_start = resolved.join(suffix);
+            !self.deny.iter().any(|deny| {
+                deny.permission == Permission::Read
+                    && if deny.recursive {
+                        logical_start.starts_with(&deny.logical_target)
+                            || resolved_start.starts_with(&deny.resolved_target)
+                    } else {
+                        !rule.recursive
+                            && (logical_start == deny.logical_target
+                                || resolved_start == deny.resolved_target)
+                    }
+            })
         })
     }
 
