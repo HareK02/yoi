@@ -13,9 +13,9 @@ export const MAX_JOBS = 64;
 
 export function defaultJobs(cpus = availableParallelism()): number {
   // suite内でもRuntime・DB・compilerが動くため、CPU数まで枠を増やさない。
-  // 24論理CPUでの通常Server群と全体比較に基づき、大きいhostのみ12枠を許す。
+  // 24論理CPUではServer準備の競合で各shardは遅くなるが、16枠の方が全体は短い。
   // 小さいhostの上限と、明示的な --jobs による負荷調整は維持する。
-  const cap = cpus >= 24 ? 12 : 8;
+  const cap = cpus >= 24 ? 16 : 8;
   return Math.min(cap, Math.max(1, Math.ceil(cpus * 4 / 3)));
 }
 

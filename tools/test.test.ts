@@ -511,8 +511,8 @@ function assertThrows(fn: () => unknown) {
 }
 
 Deno.test("default jobs bound suite pressure independently of explicit CLI concurrency", () => {
-  assert(defaultJobs(24) === 12);
-  assert(defaultJobs(128) === 12);
+  assert(defaultJobs(24) === 16);
+  assert(defaultJobs(128) === 16);
   assert(defaultJobs(23) === 8);
   assert(defaultJobs(12) === 8);
   assert(defaultJobs(6) === 8);
@@ -520,6 +520,7 @@ Deno.test("default jobs bound suite pressure independently of explicit CLI concu
   assert(defaultJobs(1) === 2);
   assert(defaultJobs(0) === 1);
   assert(parseJobs([]) === defaultJobs());
+  assert(parseJobs(["--jobs", "12"]) === 12);
   assert(parseJobs(["--jobs", "64"]) === 64);
   assert(parseJobs(["--jobs", "1"]) === 1);
   for (
