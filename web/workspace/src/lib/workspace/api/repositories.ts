@@ -36,8 +36,8 @@ export const REPOSITORY_API_MAX_RESPONSE_BYTES = 2 * 1024 * 1024;
 
 export type RepositoryApiResult<T> = ApiResult<T> & {
   /** 公開契約の検証済みreceipt。HTTP statusや復旧判断を説明文から作らない。 */
-  legacyCreateError?: boolean;
   receipt?: FailureReceipt<DomainFailureDetails>;
+  createRejection?: "denied" | "invalid";
 };
 
 export function workspaceRepositoryListPath(workspaceId: string): string {
@@ -102,10 +102,21 @@ export async function createWorkspaceRepository(
     workspaceRepositoryListPath(workspaceId),
     {
       method: "POST",
+      redirect: "error",
       headers: { "content-type": "application/json" },
       body: JSON.stringify(request),
     },
-    parseCreateWorkspaceRepositoryResponse,
+    (payload, status) => {
+      const data = parseCreateWorkspaceRepositoryResponse(payload);
+      if (
+        status !== (data.replayed ? 200 : 201) ||
+        Object.keys(failureRecord(payload)).length !== 3
+      ) {
+        throw new Error("Inconsistent Repository create response");
+      }
+      return data;
+    },
+    readRepositoryJson,
   );
 }
 
@@ -169,7 +180,7 @@ export type RepositoryUnregisterResult =
 
 // repository_api_rejection と into_repository_api_error の通常の JSON 拒否だけを
 // 識別する。Repository Problem の register / lookup は解除の結果ではない。
-const unregisterRejections = new Map([
+const repositoryRejections = new Map([
   [400, "Bad Request"],
   [401, "Unauthorized"],
   [403, "Forbidden"],
@@ -198,12 +209,12 @@ export function inspectUnregisterTarget(
     parseRepositoryDetailResponse,
     async (response) => {
       if (response.status !== 200) throw new Error();
-      return await readUnregisterJson(response);
+      return await readRepositoryJson(response);
     },
   );
 }
 
-async function readUnregisterJson(response: Response) {
+async function readRepositoryJson(response: Response) {
   if (!isJson(response) || response.redirected) throw new Error();
   return parseUnambiguousJson(
     await readBoundedText(response, REPOSITORY_API_MAX_RESPONSE_BYTES),
@@ -226,7 +237,7 @@ export async function unregisterWorkspaceRepository(
         body: JSON.stringify(request),
       },
     );
-    const body = failureRecord(await readUnregisterJson(response));
+    const body = failureRecord(await readRepositoryJson(response));
     if (response.status === 200) {
       return {
         kind: "result",
@@ -241,7 +252,7 @@ export async function unregisterWorkspaceRepository(
     ) return { kind: "unknown" };
     const error = parseRepositoryApiError(body);
     if (
-      error.error === unregisterRejections.get(response.status) &&
+      error.error === repositoryRejections.get(response.status) &&
       error.diagnostics?.length === 0 && error.message.trim()
     ) {
       return {
@@ -260,12 +271,13 @@ async function repositoryJson<T>(
   fetchFn: typeof fetch,
   path: string,
   init: RequestInit | undefined,
-  parse: (value: unknown) => T,
+  parse: (value: unknown, status: number) => T,
   readJson = readBoundedJson,
 ): Promise<RepositoryApiResult<T>> {
   let stage: "request" | "decode" | "validate" = "request";
   try {
     const response = await fetchFn(path, init);
+    if (init?.method === "POST" && response.redirected) throw new Error();
     if (!response.ok) {
       return await repositoryResponseError(response, init?.method === "POST");
     }
@@ -275,7 +287,7 @@ async function repositoryJson<T>(
       REPOSITORY_API_MAX_RESPONSE_BYTES,
     );
     stage = "validate";
-    return { data: parse(payload), error: null };
+    return { data: parse(payload, response.status), error: null };
   } catch (error) {
     return {
       data: null,
@@ -300,14 +312,22 @@ async function repositoryResponseError(
   // legacyへ再解釈せず、list/detailへ不要な旧契約を広げない。
   if (allowLegacyCreate && contentType === "application/json") {
     try {
-      const legacy = parseRepositoryApiError(
-        await readBoundedJson(response, REPOSITORY_API_MAX_RESPONSE_BYTES),
-      );
+      const body = failureRecord(await readRepositoryJson(response));
+      const legacy = parseRepositoryApiError(body);
+      // 実際の拒否形式だけを操作結果に使う。HTTPエラー単独は登録結果の証拠ではない。
+      const verified = Object.keys(body).length === 3 &&
+        legacy.diagnostics?.length === 0 &&
+        legacy.message.trim() &&
+        legacy.error === repositoryRejections.get(response.status);
       return {
         data: null,
         error: legacy.message,
         status: response.status,
-        legacyCreateError: true,
+        createRejection: !verified
+          ? undefined
+          : response.status === 401 || response.status === 403
+          ? "denied"
+          : "invalid",
       };
     } catch {
       return {

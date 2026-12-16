@@ -18,17 +18,14 @@ export type Creation = {
 export function creationOutcome(
   workspace: string,
   key: string,
-  { data, status, receipt, legacyCreateError }: RepositoryApiResult<
+  { data, status, receipt, createRejection }: RepositoryApiResult<
     CreateWorkspaceRepositoryResponse
   >,
 ): Exclude<Creation["kind"], "pending"> {
   if (data?.workspace_id === workspace && data.repository_key === key) {
     return data.replayed ? "existing" : "created";
   }
-  if (legacyCreateError) {
-    if (status === 400 || status === 422) return "invalid";
-    if (status === 401 || status === 403) return "denied";
-  }
+  if (createRejection) return createRejection;
   if (status === 409 && receipt?.kind === "problem") {
     const details = receipt.problem.yoi_failure.details;
     if (

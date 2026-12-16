@@ -108,6 +108,35 @@ test("late receipt is available on return, not to other scopes or as navigation 
 
 for (
   const [workspace, reply] of [
+    ["ambiguous", () =>
+      Promise.resolve(
+        new Response(
+          '{"workspace_id":"ambiguous","repository_key":"different","repository_key":"tools","replayed":false}',
+          { status: 201, headers: { "content-type": "application/json" } },
+        ),
+      )],
+    [
+      "mismatch",
+      () =>
+        Promise.resolve(
+          Response.json({
+            workspace_id: "mismatch",
+            repository_key: "tools",
+            replayed: false,
+          }, { status: 202 }),
+        ),
+    ],
+    [
+      "unexpected-error",
+      () =>
+        Promise.resolve(
+          Response.json({
+            error: "invalid",
+            message: "/private/token",
+            diagnostics: [],
+          }, { status: 400 }),
+        ),
+    ],
     ["lost", () => Promise.reject(new Error("/private/token"))],
     [
       "wrong-key",
@@ -122,7 +151,7 @@ for (
 ) {
   test(`${workspace}: unknown is not rejection or success, retry reads only`, async () => {
     post.mockImplementation(reply);
-    await submit(workspace);
+    const view = await submit(workspace);
     await fireEvent.click(
       await screen.findByRole("button", { name: "Refresh list" }),
     );
@@ -130,12 +159,24 @@ for (
     expect(document.body.textContent).not.toContain("/private");
     expect(post).toHaveBeenCalledTimes(1);
     expect(refresh).toHaveBeenCalledTimes(1);
+    await fireEvent.click(
+      screen.getByRole("button", { name: "Add Repository" }),
+    );
+    await fireEvent.input(screen.getByLabelText(/Repository key/), {
+      target: { value: "tools" },
+    });
+    await fireEvent.submit(view.container.querySelector("form")!);
+    expect(post).toHaveBeenCalledTimes(1);
   });
 }
 
 test("validated rejection keeps the editable draft without publishing the error body", async () => {
   post.mockResolvedValue(
-    Response.json({ error: "invalid_source", message: "/private/token" }, {
+    Response.json({
+      error: "Bad Request",
+      message: "/private/token",
+      diagnostics: [],
+    }, {
       status: 400,
     }),
   );
