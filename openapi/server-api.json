@@ -26434,7 +26434,7 @@
   "info": {
     "title": "Yoi Server API",
     "version": "0.1.0",
-    "x-yoi-source-digest": "sha256:d249869e2585f0751483f4bc9e53984e310674fefea8d5a87260d2a6bab5c9d8"
+    "x-yoi-source-digest": "sha256:3412b294e790754a071ffe104451652f3a83ae85fe6b4e90e65b7d1b83f2a6c4"
   },
   "openapi": "3.1.0",
   "paths": {
@@ -48272,7 +48272,27 @@
             },
             "description": "Error response"
           },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RepositoryApiError"
+                }
+              }
+            },
+            "description": "Error response"
+          },
           "500": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RepositoryApiError"
+                }
+              }
+            },
+            "description": "Error response"
+          },
+          "502": {
             "content": {
               "application/json": {
                 "schema": {
@@ -48359,7 +48379,27 @@
             },
             "description": "Error response"
           },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RepositoryApiError"
+                }
+              }
+            },
+            "description": "Error response"
+          },
           "500": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RepositoryApiError"
+                }
+              }
+            },
+            "description": "Error response"
+          },
+          "502": {
             "content": {
               "application/json": {
                 "schema": {
@@ -48456,7 +48496,27 @@
             },
             "description": "Error response"
           },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RepositoryApiError"
+                }
+              }
+            },
+            "description": "Error response"
+          },
           "500": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RepositoryApiError"
+                }
+              }
+            },
+            "description": "Error response"
+          },
+          "502": {
             "content": {
               "application/json": {
                 "schema": {
@@ -48564,6 +48624,16 @@
             "description": "Error response"
           },
           "500": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RepositoryApiError"
+                }
+              }
+            },
+            "description": "Error response"
+          },
+          "502": {
             "content": {
               "application/json": {
                 "schema": {

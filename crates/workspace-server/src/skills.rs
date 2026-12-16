@@ -65,18 +65,32 @@ impl WorkspaceConfigSchemaProvider for SkillConfigSchemaProvider {
     }
 }
 
+// These errors also reach the CLI. Never retain evaluator/decoder prose,
+// user-supplied names or document content in the public representation.
 #[derive(Debug, thiserror::Error)]
 pub enum SkillError {
-    #[error("unknown Skill `{0}`")]
-    NotFound(String),
-    #[error("Skill `{0}` has blocking diagnostics")]
-    InvalidSkill(String),
-    #[error("failed to evaluate the active Workspace config content: {0}")]
-    Evaluation(String),
+    #[error("unknown Skill")]
+    NotFound,
+    #[error("Skill has blocking diagnostics")]
+    InvalidSkill,
+    #[error("failed to evaluate the active Workspace config content")]
+    Evaluation,
     #[error("the active Workspace config projection is missing its root value")]
     MissingProjection,
-    #[error("the active Workspace config Skill projection is invalid: {0}")]
-    InvalidProjection(String),
+    #[error("the active Workspace config Skill projection is invalid")]
+    InvalidProjection,
+}
+
+impl SkillError {
+    pub fn code(&self) -> &'static str {
+        match self {
+            Self::NotFound => "skill_not_found",
+            Self::InvalidSkill => "invalid_skill",
+            Self::Evaluation => "skill_evaluation_failed",
+            Self::MissingProjection => "skill_projection_missing",
+            Self::InvalidProjection => "skill_projection_invalid",
+        }
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -110,7 +124,7 @@ pub fn catalog(state: &WorkspaceConfigState) -> Result<SkillCatalogResponse, Ski
     };
     response
         .validate()
-        .map_err(|error| SkillError::InvalidProjection(error.to_string()))?;
+        .map_err(|_| SkillError::InvalidProjection)?;
     Ok(response)
 }
 
@@ -127,7 +141,7 @@ fn projection_identity(state: &WorkspaceConfigState) -> SkillProjectionIdentity 
 pub fn detail(state: &WorkspaceConfigState, name: &str) -> Result<SkillDetailResponse, SkillError> {
     let skill = merged_skills(state)?
         .remove(name)
-        .ok_or_else(|| SkillError::NotFound(name.to_string()))?;
+        .ok_or(SkillError::NotFound)?;
     let activation_status = skill.activation_status();
     let projection_status = skill.projection_status();
     let response = SkillDetailResponse {
@@ -147,7 +161,7 @@ pub fn detail(state: &WorkspaceConfigState, name: &str) -> Result<SkillDetailRes
     };
     response
         .validate()
-        .map_err(|error| SkillError::InvalidProjection(error.to_string()))?;
+        .map_err(|_| SkillError::InvalidProjection)?;
     Ok(response)
 }
 
@@ -155,11 +169,9 @@ pub fn activation(
     state: &WorkspaceConfigState,
     name: &str,
 ) -> Result<SkillActivationResponse, SkillError> {
-    let skill = merged_skills(state)?
-        .remove(name)
-        .ok_or_else(|| SkillError::NotFound(name.to_string()))?;
-    if skill.has_errors() {
-        return Err(SkillError::InvalidSkill(name.to_string()));
+    let skill = detail(state, name)?;
+    if skill.activation_status == SkillActivationStatus::Inactive {
+        return Err(SkillError::InvalidSkill);
     }
     Ok(SkillActivationResponse {
         name: skill.name,
@@ -167,6 +179,17 @@ pub fn activation(
         diagnostics: skill.diagnostics,
         body: skill.body,
     })
+}
+
+fn decode_projection(
+    evaluation: config_source::EvaluationResult,
+) -> Result<WorkspaceSkillProjection, SkillError> {
+    let projection = evaluation
+        .projections
+        .into_iter()
+        .next()
+        .ok_or(SkillError::MissingProjection)?;
+    serde_json::from_value(projection.data_json).map_err(|_| SkillError::InvalidProjection)
 }
 
 fn merged_skills(
@@ -192,14 +215,8 @@ fn merged_skills(
     merged.insert(builtin.name.clone(), builtin);
 
     let evaluation = evaluate_workspace_config_state(state, state.contract.schema_bundle.clone())
-        .map_err(|error| SkillError::Evaluation(error.to_string()))?;
-    let projection = evaluation
-        .projections
-        .first()
-        .ok_or(SkillError::MissingProjection)?;
-    let workspace =
-        serde_json::from_value::<WorkspaceSkillProjection>(projection.data_json.clone())
-            .map_err(|error| SkillError::InvalidProjection(error.to_string()))?;
+        .map_err(|_| SkillError::Evaluation)?;
+    let workspace = decode_projection(evaluation)?;
 
     for (config_key, document) in workspace.skills {
         let name = string_field(&document.frontmatter, "name")
@@ -633,10 +650,37 @@ mod tests {
                 .iter()
                 .any(|diagnostic| diagnostic.code == "skill_source_mismatch")
         );
+        let detail = detail(&state, "debug-rust").unwrap();
+        assert_eq!(detail.diagnostics, item.diagnostics);
+        assert_eq!(lint(&state).unwrap(), catalog(&state).unwrap());
         assert!(matches!(
             activation(&state, "debug-rust"),
-            Err(SkillError::InvalidSkill(_))
+            Err(SkillError::InvalidSkill)
         ));
+    }
+
+    #[test]
+    fn skill_root_absence_and_malformed_documents_differ_from_an_empty_catalog() {
+        // Current config requires one entrypoint. Inject evaluation results at
+        // the decoder, without relaxing the production contract to reach it.
+        let state = state("{}", "private", "debug-rust");
+        let mut evaluation =
+            evaluate_workspace_config_state(&state, state.contract.schema_bundle.clone()).unwrap();
+        assert!(
+            decode_projection(evaluation.clone())
+                .unwrap()
+                .skills
+                .is_empty()
+        );
+        evaluation.projections[0].data_json = serde_json::json!({"skills": "private"});
+        let error = decode_projection(evaluation.clone()).unwrap_err();
+        assert_eq!(error.code(), "skill_projection_invalid");
+        assert!(!error.to_string().contains("private"));
+        evaluation.projections.clear();
+        assert_eq!(
+            decode_projection(evaluation).unwrap_err().code(),
+            "skill_projection_missing"
+        );
     }
 
     #[test]

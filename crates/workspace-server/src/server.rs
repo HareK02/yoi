@@ -25703,7 +25703,9 @@ async fn scoped_list_skills(
         .run(move || {
             validate_workspace_scope(&api, &path.workspace_id)?;
             let state = api.current_workspace_config()?;
-            skills::catalog(&state).map(Json).map_err(skill_api_error)
+            skills::catalog(&state)
+                .map(Json)
+                .map_err(|error| skill_api_error(&state, error))
         })
         .await
 }
@@ -25717,7 +25719,9 @@ async fn scoped_lint_skills(
         .run(move || {
             validate_workspace_scope(&api, &path.workspace_id)?;
             let state = api.current_workspace_config()?;
-            skills::lint(&state).map(Json).map_err(skill_api_error)
+            skills::lint(&state)
+                .map(Json)
+                .map_err(|error| skill_api_error(&state, error))
         })
         .await
 }
@@ -25733,7 +25737,7 @@ async fn scoped_get_skill(
             let state = api.current_workspace_config()?;
             skills::detail(&state, &path.name)
                 .map(Json)
-                .map_err(skill_api_error)
+                .map_err(|error| skill_api_error(&state, error))
         })
         .await
 }
@@ -25749,39 +25753,28 @@ async fn scoped_activate_skill(
             let state = api.current_workspace_config()?;
             skills::activation(&state, &path.name)
                 .map(Json)
-                .map_err(skill_api_error)
+                .map_err(|error| skill_api_error(&state, error))
         })
         .await
 }
 
-fn skill_api_error(error: skills::SkillError) -> ApiError {
-    match error {
-        skills::SkillError::NotFound(name) => ApiError::with_diagnostics(
-            Error::RuntimeOperationFailed {
-                runtime_id: "workspace".to_string(),
-                code: "skill_not_found".to_string(),
-                message: format!("unknown Skill `{name}`"),
-            },
-            vec![RuntimeDiagnostic {
-                command: None,
-                session: None,
-                workdir: None,
-                control: None,
-                startup: None,
-                code: "skill_not_found".to_string(),
-                severity: HostDiagnosticSeverity::Error,
-                message: format!("unknown Skill `{name}`"),
-            }],
-        ),
-        skills::SkillError::InvalidSkill(name) => ApiError::from(Error::InvalidInput(format!(
-            "Skill `{name}` has blocking diagnostics"
-        ))),
-        error => ApiError::from(Error::RuntimeOperationFailed {
-            runtime_id: "workspace".to_string(),
-            code: "skill_projection_failed".to_string(),
-            message: error.to_string(),
-        }),
-    }
+fn skill_api_error(
+    state: &crate::config_source::WorkspaceConfigState,
+    error: skills::SkillError,
+) -> ApiError {
+    let mut response = ApiError::from(Error::RuntimeOperationFailed {
+        runtime_id: "workspace".to_string(),
+        code: error.code().to_string(),
+        message: error.to_string(),
+    });
+    // Bind the diagnostic to the exact tree read by this request, not a
+    // subsequent observation. This says nothing about Worker history commits.
+    response.diagnostics.push(settings_diagnostic(
+        "skill_tree_digest",
+        HostDiagnosticSeverity::Info,
+        &state.snapshot.digest,
+    ));
+    response
 }
 
 async fn scoped_list_repositories(
@@ -59561,6 +59554,118 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn skill_endpoints_report_the_failing_tree_without_exposing_config() {
+        let dir = tempfile::tempdir().unwrap();
+        let api = test_api(dir.path()).await;
+        let mut state = api.current_workspace_config().unwrap();
+        let scope = || {
+            AxumPath(ScopedWorkspacePath {
+                workspace_id: TEST_WORKSPACE_ID.into(),
+            })
+        };
+        let skill = || {
+            AxumPath(ScopedSkillPath {
+                workspace_id: TEST_WORKSPACE_ID.into(),
+                name: "private-name".into(),
+            })
+        };
+        // Inject an unreadable main into the isolated store, not through the
+        // owner commit path (which rejects broken candidates). Keep the real
+        // config loader, schema check, evaluator and route error conversion.
+        state.snapshot =
+            config_source::ConfigTreeSnapshot::from_entries([config_source::ConfigEntry::new(
+                config_source::VirtualPath::parse("main.dcdl").unwrap(),
+                config_source::ConfigContentType::Decodal,
+                "private-config {",
+            )
+            .unwrap()])
+            .unwrap();
+        api.config_store
+            .with_conn(|conn| {
+                conn.execute(
+                    "DELETE FROM workspace_config_entries WHERE workspace_id = ?1",
+                    [TEST_WORKSPACE_ID],
+                )?;
+                crate::config_source::insert_materialized_state(
+                    conn,
+                    TEST_WORKSPACE_ID,
+                    &state,
+                    &Utc::now().to_rfc3339(),
+                )
+            })
+            .unwrap();
+        for error in [
+            scoped_list_skills(State(api.clone()), scope())
+                .await
+                .unwrap_err(),
+            scoped_lint_skills(State(api.clone()), scope())
+                .await
+                .unwrap_err(),
+            scoped_get_skill(State(api.clone()), skill())
+                .await
+                .unwrap_err(),
+            scoped_activate_skill(State(api.clone()), skill())
+                .await
+                .unwrap_err(),
+        ] {
+            assert_skill_error(
+                error,
+                502,
+                "skill_evaluation_failed",
+                &state.snapshot.digest,
+            );
+        }
+        for (error, status, code) in [
+            (
+                skills::SkillError::MissingProjection,
+                502,
+                "skill_projection_missing",
+            ),
+            (
+                skills::SkillError::InvalidProjection,
+                502,
+                "skill_projection_invalid",
+            ),
+            (skills::SkillError::InvalidSkill, 400, "invalid_skill"),
+        ] {
+            assert_skill_error(
+                skill_api_error(&state, error),
+                status,
+                code,
+                &state.snapshot.digest,
+            );
+        }
+        api.config_store.with_conn(|conn| {
+            conn.execute("UPDATE workspace_config_trees SET toolchain_fingerprint = 'stale' WHERE workspace_id = ?1", [TEST_WORKSPACE_ID])?;
+            Ok(())
+        }).unwrap();
+        let stale = scoped_list_skills(State(api), scope()).await.unwrap_err();
+        assert_eq!(api_error_status(&stale.error), StatusCode::CONFLICT);
+        assert!(stale.error.configuration_update_required().is_some());
+    }
+
+    fn assert_skill_error(error: ApiError, status: u16, code: &str, tree: &str) {
+        let response = error.into_repository_api_error();
+        assert_eq!(api_macros::HttpError::status_code(&response), status);
+        let wire = serde_json::to_string(&response).unwrap();
+        assert!(!wire.contains("private"));
+        assert!(!wire.contains("main.dcdl"));
+        let decoded: server_api::RepositoryApiError = serde_json::from_str(&wire).unwrap();
+        assert_eq!(decoded.diagnostics.len(), 2);
+        assert_eq!(decoded.diagnostics[0].code, code);
+        assert_eq!(
+            decoded.diagnostics[0].severity,
+            server_api::DiagnosticSeverity::Error
+        );
+        assert_eq!(decoded.diagnostics[1].code, "skill_tree_digest");
+        assert_eq!(decoded.diagnostics[1].message, tree);
+        assert_eq!(
+            decoded.diagnostics[1].severity,
+            server_api::DiagnosticSeverity::Info
+        );
+    }
+
+    #[tokio::test]
     async fn skills_endpoints_use_active_virtual_config_and_ignore_repository_yoi() {
         let dir = tempfile::tempdir().unwrap();
         let skill_dir = dir.path().join(".yoi/skills/triage-errors");
@@ -59642,6 +59747,38 @@ mod tests {
                 .contains("# Triage Errors")
         );
 
+        let Json(lint) = scoped_lint_skills(
+            State(api.clone()),
+            AxumPath(ScopedWorkspacePath {
+                workspace_id: TEST_WORKSPACE_ID.into(),
+            }),
+        )
+        .await
+        .unwrap();
+        assert_eq!(catalog, lint);
+        let path = |name: &str| {
+            AxumPath(ScopedSkillPath {
+                workspace_id: TEST_WORKSPACE_ID.into(),
+                name: name.into(),
+            })
+        };
+        let unknown = scoped_get_skill(State(api.clone()), path("private-name"))
+            .await
+            .unwrap_err();
+        assert_skill_error(
+            unknown,
+            404,
+            "skill_not_found",
+            &catalog.projection.tree_digest,
+        );
+        let Json(activation) = scoped_activate_skill(State(api.clone()), path("triage-errors"))
+            .await
+            .unwrap();
+        assert_eq!(activation.provenance, entry.provenance);
+        assert_eq!(
+            activation.provenance.tree_digest.as_ref(),
+            Some(&catalog.projection.tree_digest)
+        );
         let Json(detail) = scoped_get_skill(
             State(api),
             AxumPath(ScopedSkillPath {
@@ -59651,6 +59788,8 @@ mod tests {
         )
         .await
         .unwrap_or_else(|error| panic!("skill detail failed: {}", error.error));
+        assert_eq!(detail.projection, catalog.projection);
+        assert_eq!(detail.body, activation.body);
         assert!(detail.body.contains("# Triage Errors"));
         assert_eq!(detail.provenance.id, "workspace:triage-errors");
     }

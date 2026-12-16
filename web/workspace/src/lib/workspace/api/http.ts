@@ -14,6 +14,7 @@ export type ApiResult<T> = {
   error: string | null;
   /** HTTP failure status, when a response was received; absent for local/transport failures. */
   status?: number;
+  skillFailure?: { code: string; treeDigest: string };
 };
 
 export type { SkillCatalogResponse, SkillDetailResponse };
@@ -29,6 +30,43 @@ const SKILL_API_LOAD_POLICY: JsonLoadPolicy = {
   diagnosticLabel: "Skill API",
   maxResponseBytes: SKILL_API_LIMITS.maxResponseBytes,
 };
+
+// エラー本文の説明は表示せず、既知の原因と同じ応答のツリー識別子だけを返す。
+async function readSkillFailure(
+  response: Response,
+): Promise<ApiResult<never>["skillFailure"]> {
+  if (
+    response.headers.get("content-type")?.split(";")[0]?.trim()
+      .toLowerCase() !== "application/json"
+  ) {
+    await response.body?.cancel();
+    return;
+  }
+  const value = await readBoundedJson(response, 4096);
+  if (
+    !value || typeof value !== "object" || !("diagnostics" in value) ||
+    !Array.isArray(value.diagnostics) || value.diagnostics.length !== 2
+  ) return;
+  const [cause, tree] = value.diagnostics;
+  if (
+    cause?.severity !== "error" || tree?.severity !== "info" ||
+    tree.code !== "skill_tree_digest" || typeof tree.message !== "string" ||
+    !/^sha256:[a-f0-9]{64}$/.test(tree.message)
+  ) return;
+  const code = cause.code;
+  if (
+    (response.status === 502 &&
+      [
+        "skill_evaluation_failed",
+        "skill_projection_missing",
+        "skill_projection_invalid",
+      ].includes(code)) ||
+    (response.status === 404 && code === "skill_not_found") ||
+    (response.status === 400 && code === "invalid_skill")
+  ) {
+    return { code, treeDigest: tree.message };
+  }
+}
 
 export class ResponseByteLimitError extends Error {}
 export class ResponseTextDecodeError extends Error {}
@@ -106,8 +144,11 @@ export async function loadJson<T>(
     const response = await fetchFn(path, init);
     if (!response.ok) {
       if (policy) {
-        await response.body?.cancel();
+        const skillFailure = policy === SKILL_API_LOAD_POLICY
+          ? await readSkillFailure(response).catch(() => undefined)
+          : await response.body?.cancel();
         return {
+          ...(skillFailure ? { skillFailure } : {}),
           data: null,
           status: response.status,
           error:
