@@ -7,6 +7,12 @@ struct Filtered {
     seen: Arc<Mutex<Vec<PathBuf>>>,
 }
 impl FsAccessPolicy for Filtered {
+    fn resolve_access_path(&self, path: &Path) -> std::io::Result<PathBuf> {
+        if path.ends_with("fault-dir") {
+            return Err(std::io::ErrorKind::TimedOut.into());
+        }
+        Ok(path.into())
+    }
     fn is_readable(&self, path: &Path) -> bool {
         path.starts_with(&self.root) && !path.starts_with(self.root.join("search/denied"))
     }
@@ -239,5 +245,25 @@ fn scan_os_denial_fails_for_authorized_files_and_directories_only() {
         } else {
             std::fs::remove_dir(path).unwrap();
         }
+    }
+}
+
+#[test]
+fn descriptor_directory_resolution_only_fails_for_nonignored_entries() {
+    let root = tempfile::tempdir().unwrap();
+    let root = root.path();
+    std::fs::create_dir(root.join("fault-dir")).unwrap();
+    let policy = Filtered {
+        root: root.into(),
+        seen: Default::default(),
+    };
+    for result in searches(root, &policy) {
+        assert!(
+            matches!(result,Err(FsError::Io{source,..}) if source.kind()==std::io::ErrorKind::TimedOut)
+        );
+    }
+    std::fs::write(root.join(".ignore"), "fault-dir/\n").unwrap();
+    for result in searches(root, &policy) {
+        assert!(result.unwrap().is_empty());
     }
 }

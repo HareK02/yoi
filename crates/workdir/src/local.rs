@@ -351,6 +351,33 @@ impl ScopeAccess {
 }
 
 impl fs_operation::FsAccessPolicy for ScopeAccess {
+    fn plain_directory_filter(
+        &self,
+        base: &Path,
+        resolved_base: &Path,
+    ) -> Option<fs_operation::FsTraversalFilter> {
+        let mut access = self.clone();
+        // A shallow deny is not a denial of all descendants. Keep it in
+        // the live policy for entry checks, not in this subtree predicate.
+        if let Some(source) = &mut access.source_scope {
+            Arc::make_mut(source).deny.retain(|rule| rule.recursive);
+        }
+        let base = base.to_path_buf();
+        let resolved_base = resolved_base.to_path_buf();
+        Some(Arc::new(move |path, _| {
+            let Ok(relative) = path.strip_prefix(&base) else {
+                return false;
+            };
+            let resolved = resolved_base.join(relative);
+            access.scope.may_read_below(path, &resolved)
+                && access.source_scope.as_ref().is_none_or(|source| {
+                    source
+                        .permission_at_paths(&access.root, path, &resolved)
+                        .is_some()
+                })
+        }))
+    }
+
     fn is_readable(&self, path: &Path) -> bool {
         self.resolve_access_path(path)
             .is_ok_and(|resolved| self.is_readable_paths(path, &resolved))

@@ -54,10 +54,6 @@ pub fn run_glob(
         .as_ref()
         .and_then(|t| t.logical_root())
         .unwrap_or(root);
-    let mut descriptor_ignores = traversal
-        .as_ref()
-        .map(|_| crate::descriptor_ignore::DescriptorIgnores::new(root, logical_walk_root, access))
-        .transpose()?;
     let mut visited = 0_usize;
     let scope = crate::walk::ScanScope {
         access,
@@ -67,13 +63,16 @@ pub fn run_glob(
     let mut walk = if traversal.is_some() {
         // Configuration is read via authorized provider opens, never by
         // WalkBuilder's host-path ignore discovery.
-        crate::walk::Walk::descriptor(logical_walk_root, access)
+        crate::walk::Walk::descriptor(
+            logical_walk_root,
+            access,
+            crate::descriptor_ignore::DescriptorIgnores::new(root, logical_walk_root, access)?,
+        )
     } else {
-        crate::walk::Walk::Plain(
+        crate::walk::Walk::plain(
             WalkBuilder::new(walker_root)
                 .hidden(false)
-                .follow_links(false)
-                .build(),
+                .follow_links(false),
             scope,
         )
     };
@@ -93,19 +92,6 @@ pub fn run_glob(
         let path = entry.path;
         if path.strip_prefix(root).unwrap_or(&path).to_str().is_none() {
             continue;
-        }
-        if let Some(ignores) = descriptor_ignores.as_mut() {
-            let is_dir = entry.kind.is_some_and(|kind| kind.is_dir());
-            if path != logical_walk_root && ignores.is_ignored(&path, is_dir) {
-                if is_dir {
-                    walk.skip_current_dir();
-                }
-                continue;
-            }
-            if is_dir {
-                ignores.load_directory(&path, access)?;
-                continue;
-            }
         }
         let link = entry.kind.is_some_and(|kind| kind.is_symlink());
         if !link && !entry.kind.is_some_and(|kind| kind.is_file()) {

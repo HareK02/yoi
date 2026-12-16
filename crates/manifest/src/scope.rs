@@ -349,6 +349,30 @@ impl Scope {
         Some(effective)
     }
 
+    /// Conservative traversal predicate, not permission to read any entry.
+    /// A sparse grant can start below a directory that isn't itself readable.
+    pub fn may_read_below(&self, logical: &Path, resolved: &Path) -> bool {
+        let (Some(logical), Some(resolved)) = (normalize_path(logical), normalize_path(resolved))
+        else {
+            return false;
+        };
+        if self.deny.iter().any(|rule| {
+            rule.recursive
+                && rule.permission == Permission::Read
+                && (logical.starts_with(&rule.logical_target)
+                    || resolved.starts_with(&rule.resolved_target))
+        }) {
+            return false;
+        }
+        self.allow.iter().any(|rule| {
+            let (dir, target) = match rule.symlink_policy {
+                SymlinkPolicy::Logical => (&logical, &rule.logical_target),
+                SymlinkPolicy::Resolved => (&resolved, &rule.resolved_target),
+            };
+            target.starts_with(dir) || (rule.recursive && dir.starts_with(target))
+        })
+    }
+
     /// Shorthand: `permission_at(path) >= Some(Read)`.
     pub fn is_readable(&self, path: &Path) -> bool {
         matches!(
@@ -1235,5 +1259,34 @@ mod tests {
         })
         .unwrap();
         assert!(b.load().is_readable(&extra.path().join("x")));
+    }
+
+    #[test]
+    fn directory_scan_prunes_denied_and_shallow_branches_but_keeps_sparse_ancestors() {
+        let root = tempfile::tempdir().unwrap();
+        let root = root.path();
+        let rule = |name: &str, recursive| ScopeRule {
+            target: root.join(name),
+            recursive,
+            permission: Permission::Read,
+            symlink_policy: SymlinkPolicy::Resolved,
+        };
+        let scope = Scope::from_config(&ScopeConfig {
+            allow: vec![rule("", false), rule("parent/deep", true)],
+            deny: vec![rule("parent/deep/private", true)],
+        })
+        .unwrap();
+        for (logical, resolved, expected) in [
+            ("parent", "parent", true),
+            ("other", "other", false),
+            ("alias", "parent/deep", true),
+            ("alias", "parent/deep/private", false),
+            ("parent/deep/private", "parent/deep", false),
+        ] {
+            assert_eq!(
+                scope.may_read_below(&root.join(logical), &root.join(resolved)),
+                expected
+            );
+        }
     }
 }
