@@ -136,10 +136,11 @@ enum RecordingScopePurpose {
     SubjectRelease,
 }
 
-// Both Remove and explicit Release enumerate the same producer-owned Session union.
-// The caller owns the exclusive publication lock and, for live Release, an actual
-// Controller reservation. Remove uses the settled lifecycle; optional termination
-// history below reconciles accepted input, not whether execution has stopped.
+// Both Remove and explicit Release enumerate every producer-owned Session.
+// Removal fixes the ordinary Journal active canonical scope; Release still includes
+// branch originals. The caller owns the exclusive publication lock and, for live
+// Release, an actual Controller reservation. Optional termination history below
+// reconciles accepted input, not whether execution has stopped.
 fn recording_scope_members(
     root: &Path,
     owner: &WorkerSessionSources,
@@ -226,15 +227,29 @@ fn recording_scope_members(
                 ));
             }
 
-            let descriptors = session_store::capture::recording_union_catalog_worker_guarded(
-                &owner.worker_root().join("session"),
-                active.session_id,
-                segment,
-                Default::default(),
-                &_guard,
-            )
+            let descriptors = match purpose {
+                RecordingScopePurpose::Removal => {
+                    session_store::capture::recording_catalog_worker_guarded(
+                        &owner.worker_root().join("session"),
+                        active.session_id,
+                        segment,
+                        Default::default(),
+                        &_guard,
+                        |descriptors| descriptors.to_vec(),
+                    )
+                }
+                RecordingScopePurpose::SubjectRelease => {
+                    session_store::capture::recording_union_catalog_worker_guarded(
+                        &owner.worker_root().join("session"),
+                        active.session_id,
+                        segment,
+                        Default::default(),
+                        &_guard,
+                    )
+                }
+            }
             .map_err(|error| {
-                source_unavailable(format!("Worker recording union unavailable: {error}"))
+                source_unavailable(format!("Worker recording scope unavailable: {error}"))
             })?;
             WorkerRemovalSessionMember {
                 session_id: active.session_id,
@@ -285,10 +300,11 @@ fn recording_scope_members(
     // External publishers take the parent guard before any child guard. Keep it
     // through inventory, settled-input checks and adoption of the fixed ends.
     members.extend(
-        FsWorkerRetentionProvider::new(root).capture_external_removal_members(
+        FsWorkerRetentionProvider::new(root).capture_external_recording_members(
             &owner.worker_root(),
             workspace_id,
             &_guard,
+            matches!(purpose, RecordingScopePurpose::SubjectRelease),
         )?,
     );
     for binding in external {
@@ -316,15 +332,27 @@ fn recording_scope_members(
         )
         .map_err(source_error)?;
         ensure_inputs_settled(&entries, purpose)?;
-        let descriptors = session_store::capture::recording_union_catalog_fs_guarded(
-            &owner.retained_root(),
-            binding.session_id,
-            binding.active_segment_id,
-            Default::default(),
-            &guard,
-        )
+        let descriptors = match purpose {
+            RecordingScopePurpose::Removal => session_store::capture::recording_catalog_fs_guarded(
+                &owner.retained_root(),
+                binding.session_id,
+                binding.active_segment_id,
+                Default::default(),
+                &guard,
+                |descriptors| descriptors.to_vec(),
+            ),
+            RecordingScopePurpose::SubjectRelease => {
+                session_store::capture::recording_union_catalog_fs_guarded(
+                    &owner.retained_root(),
+                    binding.session_id,
+                    binding.active_segment_id,
+                    Default::default(),
+                    &guard,
+                )
+            }
+        }
         .map_err(|error| {
-            source_unavailable(format!("Retained recording union unavailable: {error}"))
+            source_unavailable(format!("Retained recording scope unavailable: {error}"))
         })?;
         members.push(WorkerRemovalSessionMember {
             session_id: binding.session_id,
@@ -458,27 +486,6 @@ fn live_recording_sources(
         external: crate::retention::external_session_bindings(&owner.worker_root(), workspace)?,
     };
     Ok((parent, sources))
-}
-
-fn archived_recording_sources(
-    archive_root: &Path,
-    manifest: &crate::retention::WorkerSessionArchiveManifest,
-) -> Result<FixedRecordingSources, RuntimeError> {
-    let archive_dir = archive_root
-        .parent()
-        .ok_or_else(|| ownership_unknown("Fixed archive route has no owner"))?;
-    Ok(FixedRecordingSources {
-        primary_session_id: manifest
-            .source_session_id
-            .parse()
-            .map_err(|_| ownership_unknown("Fixed archive Session identity invalid"))?,
-        primary_segment_id: manifest.source_active_segment_id,
-        primary_root: archive_root.to_path_buf(),
-        retained_root: archive_root.join("retained-sessions"),
-        external_owner: archive_root.to_path_buf(),
-        retained: manifest.retained_sessions.clone(),
-        external: crate::retention::archive_external_bindings(archive_dir, manifest)?,
-    })
 }
 
 fn capture_fixed_recording_source(
@@ -915,71 +922,6 @@ impl Runtime {
         Ok(freeze)
     }
 
-    /// Publish and verify every frozen original without removing its producer.
-    /// The saved freeze is the replay identity, including after registry removal.
-    pub fn publish_worker_removal_archive_scoped(
-        &self,
-        scope: &RuntimeWorkspaceScope,
-        request: &WorkerRetentionExecutionRequest,
-    ) -> Result<crate::retention::WorkerSessionArchiveManifest, RuntimeError> {
-        crate::retention::validate_request(request)?;
-        if request.workspace_id != scope.workspace_id {
-            return Err(ownership_unknown("Frozen archive Workspace mismatch"));
-        }
-        let lease = self.worker_operation_lock(request.worker_id)?;
-        let _operation = lease.lock().map_err(|_| RuntimeError::StatePoisoned)?;
-        let (root, fingerprint) = {
-            let mut state = self.lock()?;
-            state.ensure_running()?;
-            state.ensure_workspace_owner(scope, false)?;
-            if state.runtime_identity.as_deref() != Some(request.source_runtime_id.as_str()) {
-                return Err(ownership_unknown("Frozen archive Runtime mismatch"));
-            }
-            let fingerprint = if state.workers.contains_key(&request.worker_id) {
-                let worker_ref = WorkerRef::new(request.worker_id);
-                state.refresh_uncertain_worker_write(&worker_ref)?;
-                let worker = state.worker(&worker_ref)?;
-                if worker.workspace_id.as_deref() != Some(scope.workspace_id.as_str())
-                    || !worker.is_settled_inactive()
-                    || worker.has_pending_lifecycle_operation()
-                {
-                    return Err(execution_unconfirmed(
-                        "Frozen archive requires a settled producer",
-                    ));
-                }
-                Some(
-                    worker
-                        .request
-                        .as_ref()
-                        .map(|request| request.create_fingerprint.clone()),
-                )
-            } else {
-                None
-            };
-            let root = state
-                .fs_store()
-                .ok_or_else(|| source_unavailable("Frozen archive storage unavailable"))?
-                .runtime_dir()
-                .to_path_buf();
-            (root, fingerprint)
-        };
-        let owner = sources(&root, &scope.workspace_id, request.worker_id)?;
-        let _publication = owner.lock_exclusive().map_err(source_error)?;
-        let saved = read_saved(&owner.freeze_path())?.ok_or_else(|| {
-            execution_unconfirmed("Frozen archive requires a saved removal freeze")
-        })?;
-        if saved.request != *request
-            || fingerprint
-                .as_ref()
-                .is_some_and(|value| value != &saved.create_fingerprint)
-        {
-            return Err(ownership_unknown(
-                "Frozen archive operation or producer identity mismatch",
-            ));
-        }
-        FsWorkerRetentionProvider::new(&root).publish_frozen_archive(request, &saved.freeze)
-    }
-
     pub(super) fn additional_session_binding_scoped(
         &self,
         scope: &RuntimeWorkspaceScope,
@@ -1319,132 +1261,6 @@ impl Runtime {
             child.as_ref().unwrap_or(&parent),
         )
     }
-
-    /// Capture from the immutable per-Session union fixed by this exact removal.
-    pub fn capture_worker_removal_session_scoped(
-        &self,
-        scope: &RuntimeWorkspaceScope,
-        operation_id: &str,
-        worker_id: WorkerId,
-        session_id: SessionId,
-        active_segment_id: Option<SegmentId>,
-        start: RecordingPosition,
-        max_entries: usize,
-        max_serialized_bytes: usize,
-    ) -> Result<RecordingCaptureSlice, RuntimeError> {
-        if !(1..=4096).contains(&max_entries)
-            || !(1024..=4 * 1024 * 1024).contains(&max_serialized_bytes)
-        {
-            return Err(rejected(
-                "Worker removal capture exceeds recording transport limits",
-            ));
-        }
-        let lease = self.worker_operation_lock(worker_id)?;
-        let _operation = lease.lock().map_err(|_| RuntimeError::StatePoisoned)?;
-        let (root, runtime_id, fingerprint) = {
-            let mut state = self.lock()?;
-            state.ensure_running()?;
-            state.ensure_workspace_owner(scope, false)?;
-            let fingerprint = match state.workers.get(&worker_id) {
-                Some(worker) => {
-                    if worker.workspace_id.as_deref() != Some(scope.workspace_id.as_str()) {
-                        return Err(ownership_unknown("Worker removal capture owner mismatch"));
-                    }
-                    Some(
-                        worker
-                            .request
-                            .as_ref()
-                            .map(|request| request.create_fingerprint.clone()),
-                    )
-                }
-                None => None,
-            };
-            (
-                state
-                    .fs_store()
-                    .ok_or_else(|| source_unavailable("Worker removal storage unavailable"))?
-                    .runtime_dir()
-                    .to_path_buf(),
-                state.runtime_identity.clone(),
-                fingerprint,
-            )
-        };
-        let owner = sources(&root, &scope.workspace_id, worker_id)?;
-        let _publication = owner.lock_exclusive().map_err(source_error)?;
-        let saved = read_saved(&owner.freeze_path())?
-            .ok_or_else(|| execution_unconfirmed("Worker removal freeze missing"))?;
-        if saved.request.operation_id != operation_id
-            || saved.request.workspace_id != scope.workspace_id
-            || runtime_id.as_deref() != Some(saved.request.source_runtime_id.as_str())
-            || fingerprint
-                .as_ref()
-                .is_some_and(|value| value != &saved.create_fingerprint)
-        {
-            return Err(ownership_unknown(
-                "Worker removal capture identity mismatch",
-            ));
-        }
-        let freeze = saved.freeze;
-        let member = freeze
-            .members
-            .iter()
-            .find(|member| {
-                member.session_id == session_id && member.active_segment_id == active_segment_id
-            })
-            .ok_or_else(|| ownership_unknown("Worker removal Session is not a fixed member"))?;
-        let active = active_segment_id
-            .ok_or_else(|| rejected("Worker removal Session is not materialized"))?;
-        let (parent, sources) = if fingerprint.is_some() {
-            let (parent, sources) =
-                live_recording_sources(&root, &owner, &scope.workspace_id, worker_id)?;
-            (Some(parent), sources)
-        } else {
-            let archive_id = saved
-                .request
-                .archive_id
-                .as_deref()
-                .ok_or_else(|| source_unavailable("Removed Worker has no retained archive"))?;
-            // A different Session may have been explicitly erased since publication.
-            // Validate this member's frozen descriptors under its own erasure lock,
-            // rather than requiring the entire archive's original checksum here.
-            let (manifest, archive_root) =
-                FsWorkerRetentionProvider::new(&root).session_archive_identity(archive_id)?;
-            if manifest.workspace_id != scope.workspace_id
-                || manifest.source_runtime_id != saved.request.source_runtime_id
-                || manifest.source_worker_id != worker_id
-                || manifest.operation_id != operation_id
-                || manifest.input_fingerprint != saved.request.input_fingerprint
-                || (manifest.source_session_id == session_id.to_string()
-                    && manifest.source_active_segment_id != Some(active))
-            {
-                return Err(ownership_unknown(
-                    "Removed Worker archive identity mismatch",
-                ));
-            }
-            (None, archived_recording_sources(&archive_root, &manifest)?)
-        };
-        let source = sources.resolve(member)?;
-        let retention = crate::retention::runtime_session_retention(&root);
-        // Archived inventory is immutable and has no live publishers. Do not lock
-        // its parent: erasing a sibling must not prevent this fixed member's read.
-        let child = (!parent
-            .as_ref()
-            .is_some_and(|guard| guard.session_id() == session_id))
-        .then(|| retention.lock_live(session_id))
-        .transpose()
-        .map_err(source_error)?;
-        capture_fixed_recording_source(
-            &source,
-            member,
-            start,
-            max_entries,
-            max_serialized_bytes,
-            child
-                .as_ref()
-                .or(parent.as_ref())
-                .expect("locked fixed Session"),
-        )
-    }
 }
 
 // The Runtime adapter inspects the existing Worker-owned queue checkpoint, not
@@ -1502,10 +1318,11 @@ mod tests;
 
 #[cfg(test)]
 mod external_source_tests {
-    //! Component coverage connects removal inventory, fixed capture, and material
-    //! read/pin/release/erase routing to real external stores and archive publication.
-    //! Live material checks use the owned-source adapter; archive checks enter the
-    //! scoped Runtime APIs. Worker execution and Backend admission are outside this fixture.
+    //! Component coverage connects removal inventory, Subject release capture, and
+    //! material read/pin/release/erase routing to real external stores and general
+    //! Archive retention. Live material checks use the owned-source adapter;
+    //! archive checks enter scoped Runtime APIs. Execution and Backend admission
+    //! are outside this fixture.
 
     use super::*;
     use session_store::external_storage::{FeatureChildStore, FeatureExternalStorage};
@@ -1715,13 +1532,27 @@ mod external_source_tests {
             )
             .is_err()
         );
-        let members = fixture.members(RecordingScopePurpose::Removal).unwrap();
-        assert_eq!(
-            members,
-            fixture
-                .members(RecordingScopePurpose::SubjectRelease)
-                .unwrap()
-        );
+        let removal_members = fixture.members(RecordingScopePurpose::Removal).unwrap();
+        let removal_member = removal_members
+            .iter()
+            .find(|member| member.session_id == fixture.session)
+            .unwrap();
+        assert_eq!(removal_member.descriptors.len(), 1);
+        let guard = retention.lock_live(fixture.session).unwrap();
+        let canonical = session_store::capture::recording_catalog_worker_guarded(
+            &binding.source_path(fixture.session).join("session"),
+            fixture.session,
+            fixture.active,
+            Default::default(),
+            &guard,
+            |descriptors| descriptors.to_vec(),
+        )
+        .unwrap();
+        assert_eq!(removal_member.descriptors, canonical);
+        drop(guard);
+        let members = fixture
+            .members(RecordingScopePurpose::SubjectRelease)
+            .unwrap();
         assert_eq!(members.len(), 3);
         let member = members
             .iter()
@@ -1780,16 +1611,8 @@ mod external_source_tests {
             session_disposition: crate::retention::SessionDisposition::Archive,
             diagnostics_disposition: crate::retention::DiagnosticsDisposition::Purge,
         };
-        let freeze = WorkerRemovalFreeze {
-            operation_id: request.operation_id.clone(),
-            input_fingerprint: request.input_fingerprint.clone(),
-            workspace_id: request.workspace_id.clone(),
-            source_runtime_id: request.source_runtime_id.clone(),
-            worker_id: fixture.worker,
-            members: members.clone(),
-        };
         let provider = FsWorkerRetentionProvider::new(fixture.root.path());
-        let manifest = provider.publish_frozen_archive(&request, &freeze).unwrap();
+        let manifest = provider.commit_session_archive_fixture(&request).unwrap();
         assert!(manifest.retained_sessions.is_empty());
         drop(fixture.child);
         let (_, archive_root) = provider
@@ -1800,14 +1623,6 @@ mod external_source_tests {
         provider
             .session_archive_contents("external-archive")
             .unwrap();
-        let sources = archived_recording_sources(&archive_root, &manifest).unwrap();
-        let route = sources.resolve(member).unwrap();
-        let guard = retention.lock_live(fixture.session).unwrap();
-        let archived =
-            capture_fixed_recording_source(&route, member, Default::default(), 100, 65536, &guard)
-                .unwrap();
-        assert_eq!(archived, live);
-        drop(guard);
 
         let scope = RuntimeWorkspaceScope::new("workspace", "server");
         let source = runtime_api::SessionPublicSource::Archived {

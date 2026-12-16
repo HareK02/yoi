@@ -313,6 +313,7 @@ async fn cleanup_retention_failures_preserve_cause_on_execution_and_recovery() {
             worker_target_ids: vec![candidate.target_id.clone()],
             workdir_target_ids: Vec::new(),
             confirm_dirty_discard_target_ids: Vec::new(),
+            confirm_unrecorded_discard_target_ids: Vec::new(),
         };
         let (status, body, all_events) = request_with_all_logs(
             app.clone(),
@@ -454,7 +455,7 @@ async fn cleanup_retention_failures_preserve_cause_on_execution_and_recovery() {
     let mut changed = candidate.clone();
     changed.removal_operation_id = Some("different-removal".into());
     let error = WorkerRemovalService::new(&api)
-        .execute_cleanup_removal(&changed)
+        .execute_cleanup_removal(&changed, false)
         .await
         .unwrap_err();
     assert!(
@@ -483,6 +484,7 @@ async fn cleanup_retention_failures_preserve_cause_on_execution_and_recovery() {
         worker_target_ids: vec![candidate.target_id.clone()],
         workdir_target_ids: Vec::new(),
         confirm_dirty_discard_target_ids: Vec::new(),
+        confirm_unrecorded_discard_target_ids: Vec::new(),
     };
     let (status, body, all_events) = request_with_all_logs(
         app,

@@ -2009,6 +2009,16 @@ impl WorkerRetentionProvider for FsWorkerRetentionProvider {
 }
 
 impl FsWorkerRetentionProvider {
+    #[cfg(test)]
+    pub(crate) fn commit_session_archive_fixture(
+        &self,
+        request: &WorkerRetentionExecutionRequest,
+    ) -> Result<WorkerSessionArchiveManifest, RuntimeError> {
+        // Storage fixtures have no concurrent publishers. Exercise the general
+        // archiver without inventing a Runtime freeze or removal receipt.
+        commit_session_archive(self, request, &self.worker_dir(request.worker_id))
+    }
+
     // Optional termination retains submissions and diagnostics for the original
     // operation. Settled state, not this historical payload, authorizes removal.
     pub(crate) fn execute_with_shutdown(

@@ -10639,25 +10639,8 @@ mod tests {
                         session_disposition: crate::retention::SessionDisposition::Archive,
                         diagnostics_disposition: crate::retention::DiagnosticsDisposition::Purge,
                     };
-                    let freeze = runtime_api::WorkerRemovalFreeze {
-                        operation_id: request.operation_id.clone(),
-                        input_fingerprint: request.input_fingerprint.clone(),
-                        workspace_id: request.workspace_id.clone(),
-                        source_runtime_id: request.source_runtime_id.clone(),
-                        worker_id: owner,
-                        members: std::iter::once(parent)
-                            .chain(children.iter().copied())
-                            .map(|session_id| runtime_api::WorkerRemovalSessionMember {
-                                session_id,
-                                active_segment_id: None,
-                                materialized: false,
-                                end: Default::default(),
-                                descriptors: Vec::new(),
-                            })
-                            .collect(),
-                    };
                     FsWorkerRetentionProvider::new(root.path())
-                        .publish_frozen_archive(&request, &freeze)
+                        .commit_session_archive_fixture(&request)
                         .unwrap();
                     let source = if archived {
                         runtime_api::SessionPublicSource::Archived {
@@ -10884,24 +10867,7 @@ mod tests {
                 session_disposition: crate::retention::SessionDisposition::Archive,
                 diagnostics_disposition: crate::retention::DiagnosticsDisposition::Purge,
             };
-            let freeze = runtime_api::WorkerRemovalFreeze {
-                operation_id: request.operation_id.clone(),
-                input_fingerprint: request.input_fingerprint.clone(),
-                workspace_id: request.workspace_id.clone(),
-                source_runtime_id: request.source_runtime_id.clone(),
-                worker_id: owner,
-                members: std::iter::once(parent)
-                    .chain(children.iter().copied())
-                    .map(|session_id| runtime_api::WorkerRemovalSessionMember {
-                        session_id,
-                        active_segment_id: None,
-                        materialized: false,
-                        end: Default::default(),
-                        descriptors: Vec::new(),
-                    })
-                    .collect(),
-            };
-            let manifest = provider.publish_frozen_archive(&request, &freeze).unwrap();
+            let manifest = provider.commit_session_archive_fixture(&request).unwrap();
             drop(storage);
             let aggregate = root.path().join("workers").join(owner.to_string());
             std::fs::remove_dir_all(&aggregate).unwrap();

@@ -208,10 +208,15 @@ export function stopCleanupMessage(receipts: WorkdirCleanupReceipt[]): string {
   }. Stop remains accepted. Inspect retained Workdir sessions before recovery; do not repeat Stop to retry cleanup.`;
 }
 
+export type DeleteWorkerOptions = {
+  confirmUnrecordedDiscard?: boolean;
+};
+
 export async function deleteSidebarWorker(
   workspaceId: string,
   worker: WorkerActionTarget,
   fetchFn: FetchFn = fetch,
+  options: DeleteWorkerOptions = {},
 ): Promise<WorkerDeletionOutcome> {
   const runtimePath = `/runtimes/${encodeURIComponent(worker.runtime_id)}`;
   const planResponse = await fetchFn(
@@ -220,12 +225,18 @@ export async function deleteSidebarWorker(
   if (!planResponse.ok) throw await responseError(planResponse);
 
   const plan = parseRuntimeCleanupPlan(await planResponse.json());
+  if (plan.workspace_id !== workspaceId || plan.runtime_id !== worker.runtime_id) {
+    throw new Error("Worker cleanup plan does not match the requested target");
+  }
   const candidate = plan.workers.find((item) =>
     item.runtime_id === worker.runtime_id &&
     item.runtime_worker_id === worker.worker_id
   );
   if (!candidate) throw new Error("Worker is not available for deletion");
   if (candidate.blocking_reason) throw new Error(candidate.blocking_reason);
+  if (candidate.action !== "worker_delete" || candidate.pinned || candidate.running_linked) {
+    throw new Error("Worker is not available for deletion");
+  }
 
   const executionResponse = await fetchFn(
     workspaceApiPath(workspaceId, `${runtimePath}/cleanup-executions`),
@@ -237,6 +248,9 @@ export async function deleteSidebarWorker(
         worker_target_ids: [candidate.target_id],
         workdir_target_ids: [],
         confirm_dirty_discard_target_ids: [],
+        ...(options.confirmUnrecordedDiscard
+          ? { confirm_unrecorded_discard_target_ids: [candidate.target_id] }
+          : {}),
       }),
     },
   );

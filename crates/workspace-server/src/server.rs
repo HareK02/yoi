@@ -2573,6 +2573,7 @@ impl WorkerRemovalService {
     async fn execute_cleanup_removal(
         &self,
         candidate: &CleanupWorkerCandidate,
+        discard_unrecorded: bool,
     ) -> ApiResult<server_api::WorkerRemoveResponse> {
         let target = RuntimeWorkerRef::new(
             candidate.runtime_id.clone(),
@@ -2588,6 +2589,7 @@ impl WorkerRemovalService {
                 &format!("Browser cleanup: {}", candidate.reason),
                 None,
                 candidate.removal_operation_id.as_deref(),
+                discard_unrecorded,
             )
             .await
             .map_err(|message| {
@@ -2979,6 +2981,7 @@ impl WorkerRemovalService {
             reason,
             parent_workspace_deletion_operation_id,
             None,
+            false,
         )
         .await
     }
@@ -2990,6 +2993,7 @@ impl WorkerRemovalService {
         reason: &str,
         parent_workspace_deletion_operation_id: Option<&str>,
         expected_removal_operation_id: Option<&str>,
+        discard_unrecorded: bool,
     ) -> std::result::Result<worker::WorkspaceResponse, String> {
         let _timing = WorkerRemovalTiming::new(
             &self.workspace_id,
@@ -3017,6 +3021,7 @@ impl WorkerRemovalService {
                         parent.as_deref(),
                         None,
                         expected_operation.as_deref(),
+                        discard_unrecorded,
                     )
                     .await
                     .or_else(WorkerRemovalFailure::into_response)
@@ -3041,6 +3046,7 @@ impl WorkerRemovalService {
             parent_workspace_deletion_operation_id,
             None,
             None,
+            false,
         )
         .await
         .or_else(WorkerRemovalFailure::into_response)
@@ -3057,6 +3063,7 @@ impl WorkerRemovalService {
         parent_workspace_deletion_operation_id: Option<&str>,
         job_cleanup_owner: Option<&Mutex<Option<(String, String)>>>,
         expected_removal_operation_id: Option<&str>,
+        discard_unrecorded: bool,
     ) -> std::result::Result<worker::WorkspaceResponse, WorkerRemovalFailure> {
         let mut timing = WorkerRemovalTiming::new(
             &self.workspace_id,
@@ -3221,7 +3228,13 @@ impl WorkerRemovalService {
             }
             if let Some(waiting) = timing
                 .measure("journal_advance", || {
-                    subjektiv_journal::advance_worker_removal(self, runtime, target, &prepared)
+                    subjektiv_journal::advance_worker_removal(
+                        self,
+                        runtime,
+                        target,
+                        &prepared,
+                        discard_unrecorded,
+                    )
                 })
                 .map_err(WorkerRemovalFailure::from)?
             {
@@ -3365,7 +3378,13 @@ impl WorkerRemovalService {
         }
         if let Some(waiting) = timing
             .measure("journal_advance", || {
-                subjektiv_journal::advance_worker_removal(self, runtime, target, &prepared)
+                subjektiv_journal::advance_worker_removal(
+                    self,
+                    runtime,
+                    target,
+                    &prepared,
+                    discard_unrecorded,
+                )
             })
             .map_err(WorkerRemovalFailure::from)?
         {
@@ -6497,6 +6516,7 @@ impl WorkspaceApi {
                 None,
                 Some(removal_owner),
                 None,
+                false,
             )
             .await;
         let response = match response {
@@ -31044,6 +31064,23 @@ async fn execute_runtime_cleanup_with_context(
     }
     let worker_targets: HashSet<_> = request.worker_target_ids.iter().cloned().collect();
     let workdir_targets: HashSet<_> = request.workdir_target_ids.iter().cloned().collect();
+    let discard_targets: HashSet<_> = request
+        .confirm_unrecorded_discard_target_ids
+        .iter()
+        .cloned()
+        .collect();
+    if discard_targets.iter().any(|id| {
+        !worker_targets.contains(id)
+            || !plan.workers.iter().any(|candidate| {
+                candidate.target_id == *id && candidate.action == CleanupTargetKind::WorkerDelete
+            })
+    }) {
+        return Err(cleanup_api_error(
+            runtime_id,
+            "workspace_cleanup_invalid_discard_confirmation",
+            "Unrecorded-history discard must name a selected Worker in the current cleanup plan",
+        ));
+    }
     let mut results = Vec::new();
 
     for candidate in plan
@@ -31072,7 +31109,11 @@ async fn execute_runtime_cleanup_with_context(
         parse_runtime_worker_id_for_registry(&candidate.runtime_worker_id)?;
         let removal = WorkspaceWorker::resolve_async(api, &worker.runtime_id, &worker.worker_id)
             .await?
-            .delete_from_plan(context, candidate)
+            .delete_from_plan(
+                context,
+                candidate,
+                discard_targets.contains(&candidate.target_id),
+            )
             .await?;
         if removal.removed {
             api.workdir_session_locks
@@ -64869,6 +64910,7 @@ mod tests {
             worker_target_ids: vec![target.clone()],
             workdir_target_ids: Vec::new(),
             confirm_dirty_discard_target_ids: Vec::new(),
+            confirm_unrecorded_discard_target_ids: Vec::new(),
         };
         let error = execute_runtime_cleanup(&api, "runtime-test", stale)
             .await
@@ -64885,6 +64927,7 @@ mod tests {
             worker_target_ids: vec![target],
             workdir_target_ids: Vec::new(),
             confirm_dirty_discard_target_ids: Vec::new(),
+            confirm_unrecorded_discard_target_ids: Vec::new(),
         };
         let error = execute_runtime_cleanup(&api, "runtime-test", pinned)
             .await
@@ -64965,7 +65008,7 @@ mod tests {
         let _ = subscriber.take_snapshot();
 
         WorkerRemovalService::new(&api)
-            .execute_cleanup_removal(&candidate)
+            .execute_cleanup_removal(&candidate, false)
             .await
             .unwrap();
 
@@ -65097,6 +65140,7 @@ mod tests {
             worker_target_ids: vec![candidate.target_id.clone()],
             workdir_target_ids: Vec::new(),
             confirm_dirty_discard_target_ids: Vec::new(),
+            confirm_unrecorded_discard_target_ids: Vec::new(),
         };
 
         let Json(response) = scoped_execute_runtime_cleanup(
@@ -65300,6 +65344,7 @@ mod tests {
             worker_target_ids: Vec::new(),
             workdir_target_ids: vec![dirty_target],
             confirm_dirty_discard_target_ids: Vec::new(),
+            confirm_unrecorded_discard_target_ids: Vec::new(),
         };
         let retained = execute_runtime_cleanup(&api, "runtime-test", missing_confirmation)
             .await
@@ -65316,6 +65361,7 @@ mod tests {
             worker_target_ids: Vec::new(),
             workdir_target_ids: vec![removed_target],
             confirm_dirty_discard_target_ids: Vec::new(),
+            confirm_unrecorded_discard_target_ids: Vec::new(),
         };
         let response = execute_runtime_cleanup(&api, "runtime-test", delete_removed)
             .await

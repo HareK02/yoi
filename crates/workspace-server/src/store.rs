@@ -1459,17 +1459,6 @@ pub trait ControlPlaneStore: Send + Sync + WorkspaceDeletionStore {
         let _ = (workspace_id, worker);
         Ok(None)
     }
-    fn retain_released_input_handoff(
-        &self,
-        prepared: &crate::retention::PreparedWorkerRemoval,
-        expected: &WorkerInputHandoffProgress,
-        archive_id: &str,
-    ) -> Result<WorkerInputHandoffProgress> {
-        let _ = (prepared, expected, archive_id);
-        Err(Error::InvalidInput(
-            "Journal recording persistence unavailable".into(),
-        ))
-    }
     fn list_pending_released_input_handoffs(
         &self,
         workspace_id: &str,
@@ -1541,6 +1530,16 @@ pub trait ControlPlaneStore: Send + Sync + WorkspaceDeletionStore {
         let _ = (prepared, expected, phase, cause);
         Err(Error::InvalidInput(
             "Journal removal persistence unavailable".into(),
+        ))
+    }
+    fn approve_worker_removal_unrecorded_discard(
+        &self,
+        prepared: &crate::retention::PreparedWorkerRemoval,
+        expected: &WorkerInputHandoffProgress,
+    ) -> Result<WorkerInputHandoffProgress> {
+        let _ = (prepared, expected);
+        Err(Error::InvalidInput(
+            "Worker removal discard approval persistence unavailable".into(),
         ))
     }
     fn list_pending_worker_removal_intents(
@@ -6575,14 +6574,6 @@ impl ControlPlaneStore for SqliteWorkspaceStore {
         SqliteWorkspaceStore::recover_worker_removal_execution(self, workspace_id, worker)
     }
 
-    fn retain_released_input_handoff(
-        &self,
-        prepared: &crate::retention::PreparedWorkerRemoval,
-        expected: &WorkerInputHandoffProgress,
-        archive_id: &str,
-    ) -> Result<WorkerInputHandoffProgress> {
-        SqliteWorkspaceStore::retain_released_input_handoff(self, prepared, expected, archive_id)
-    }
     fn list_pending_released_input_handoffs(
         &self,
         workspace_id: &str,
@@ -6636,6 +6627,13 @@ impl ControlPlaneStore for SqliteWorkspaceStore {
         SqliteWorkspaceStore::update_worker_input_handoff_progress(
             self, prepared, expected, phase, cause,
         )
+    }
+    fn approve_worker_removal_unrecorded_discard(
+        &self,
+        prepared: &crate::retention::PreparedWorkerRemoval,
+        expected: &WorkerInputHandoffProgress,
+    ) -> Result<WorkerInputHandoffProgress> {
+        SqliteWorkspaceStore::approve_worker_removal_unrecorded_discard(self, prepared, expected)
     }
     fn list_pending_worker_removal_intents(
         &self,
@@ -7853,6 +7851,7 @@ impl ControlPlaneStore for SqliteWorkspaceStore {
 
             let mut job = read_backend_job(&tx, workspace_id, job_id)?
                 .ok_or_else(|| Error::InvalidInput(format!("unknown Backend Job `{job_id}`")))?;
+            require_journal_job_recording_admission(&tx, workspace_id, &job.request)?;
             subject_deletion_store::require_job_admission(&tx, workspace_id, &job.request)?;
             job.load_executable_request()?;
             let previous_id = attempt_id(job_id, job.current_attempt);
@@ -8229,6 +8228,7 @@ impl ControlPlaneStore for SqliteWorkspaceStore {
                 tx.commit()?;
                 return Ok((BackendJobReservation { job, attempt, replayed: true, resource_reused: false }, false));
             }
+            require_journal_job_recording_admission(&tx, workspace_id, &job.request)?;
             let active: i64 = tx.query_row(
                 "SELECT COUNT(*) FROM backend_job_attempts WHERE workspace_id = ?1 AND state IN ('dispatching', 'dispatched')",
                 params![workspace_id],
@@ -21277,6 +21277,314 @@ mod tests {
     }
 }
 
+#[cfg(test)]
+mod recording_discard_tests {
+    // Production SQLite admission paths; removal approval is a persisted-row
+    // fixture. Runtime effects and native Feature admission are outside this suite.
+    use super::*;
+    use session_store::capture::RecordingPosition;
+
+    const NOW: &str = "2026-11-04T00:00:00Z";
+
+    fn setup(path: &std::path::Path) -> SqliteWorkspaceStore {
+        let store = SqliteWorkspaceStore::open_for_test(path).unwrap();
+        store.with_conn(|connection| {
+            connection.execute_batch(
+                "INSERT INTO accounts(account_id,kind,handle,display_name,created_at,updated_at)
+                 VALUES('owner','user','owner','Owner','t','t');
+                 INSERT INTO workspaces(workspace_id,owner_account_id,display_name,state,created_at,updated_at)
+                 VALUES('w','owner','Workspace','active','t','t');",
+            )?;
+            connection.execute(
+                "INSERT INTO worker_removal_operations(operation_id,plan_id,input_fingerprint,
+                 workspace_id,runtime_id,worker_id,worker_updated_at,policy_id,policy_digest,
+                 session_disposition,metadata_disposition,archive_retention_kind,diagnostics_disposition,
+                 blockers_json,state,reason,created_at,updated_at,journal_removal_json)
+                 VALUES('op','plan','fp','w','r','body','observed','policy','digest',
+                 'archive','tombstone','forever','purge','[]','executing','cleanup','t','t',?1)",
+                [serde_json::json!({
+                    "binding": {"subject_id":"subject", "writer_session_id":"session",
+                        "writer_binding_id":"binding", "database":{
+                            "scope":"workspace", "feature":"subjektiv", "physical":"physical"}},
+                    "phase":"recording", "cause":null, "members":[], "retained_recording":null
+                }).to_string()],
+            )?;
+            Ok(())
+        }).unwrap();
+        store
+    }
+
+    fn approve(store: &SqliteWorkspaceStore) {
+        store.with_conn(|connection| {
+            connection.execute(
+                "UPDATE worker_removal_operations SET journal_removal_json=
+                 json_set(journal_removal_json,'$.discard_unrecorded',json('true')) WHERE operation_id='op'",
+                [],
+            )?;
+            Ok(())
+        }).unwrap();
+    }
+
+    fn scope() -> BackendJobRecordingScope {
+        BackendJobRecordingScope {
+            subject_id: "subject".into(),
+            session_id: "session".into(),
+            worker: RuntimeWorkerRef::new("r", "body"),
+            binding_id: "binding".into(),
+            database: feature_storage::DatabaseIdentity {
+                scope: "workspace".into(),
+                feature: "subjektiv".into(),
+                physical: "physical".into(),
+            },
+            start: RecordingPosition::default(),
+            end: RecordingPosition::default(),
+        }
+    }
+
+    fn request(id: &str) -> BackendJobRequest {
+        serde_json::from_value(serde_json::json!({
+            "job_id":id,"purpose":"recording","input_ref":"saved:recording",
+            "input":{},"instruction":"Record saved input","profile":"builtin:backend-job"
+        }))
+        .unwrap()
+    }
+
+    fn finite(
+        store: &SqliteWorkspaceStore,
+        id: &str,
+        scope: &BackendJobRecordingScope,
+    ) -> Result<backend_job_recording_input::BackendJobRecordingReservation> {
+        let mut request = request(id);
+        request.input = scope.request_input(&[])?;
+        store.reserve_backend_job_recording_input("w", &request, scope, &[], NOW)
+    }
+
+    fn assert_fenced<T>(result: Result<T>) {
+        match result {
+            Err(Error::WorkspacePermissionDenied(message)) => {
+                assert!(message.starts_with("recording_discard_approved:"));
+            }
+            _ => panic!("expected the persisted recording discard fence"),
+        }
+    }
+
+    fn journal(id: &str) -> BackendJobRequest {
+        let mut request = request(id);
+        request.source_worker = Some(RuntimeWorkerRef::new("r", "body"));
+        request.grants = serde_json::from_value(serde_json::json!({"subjektiv_journal":{
+            "binding_id":"binding","subject_id":"subject","session_id":"session","journal_id":"journal",
+            "selected_ranges":[{"source":{"session_id":"session","pointer":{
+                "segment_id":"019a4ea8-0000-7000-8000-000000000001","entry_ref":"E1"},
+                "order":0,"content_sha256":"2cf24dba5fb0a30e26e83b2ac5b9e29e1b161e5c1fa7425e73043362938b9824",
+                "total_bytes":5},"bytes":{"start":0,"end":5}}]
+        }})).unwrap();
+        request.serialization_key = Some(crate::backend_job::journal_serialization_key("journal"));
+        request
+    }
+
+    #[test]
+    fn discard_approval_is_exact_body_scoped_after_release_completion_and_reopen() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("approval.db");
+        let store = setup(&path);
+        let worker = RuntimeWorkerRef::new("r", "body");
+        let approved = |store: &SqliteWorkspaceStore,
+                        workspace,
+                        subject,
+                        worker: &RuntimeWorkerRef,
+                        binding| {
+            store
+                .with_conn(|connection| {
+                    recording_body_discard_approved(connection, workspace, subject, worker, binding)
+                })
+                .unwrap()
+        };
+        assert!(!approved(&store, "w", "subject", &worker, "binding"));
+        approve(&store);
+        for (state, phase) in [
+            ("executing", "recording"),
+            ("failed", "released"),
+            ("succeeded", "completed"),
+        ] {
+            store
+                .with_conn(|connection| {
+                    connection.execute(
+                        "UPDATE worker_removal_operations SET state=?1,journal_removal_json=
+                     json_set(journal_removal_json,'$.phase',?2) WHERE operation_id='op'",
+                        params![state, phase],
+                    )?;
+                    Ok(())
+                })
+                .unwrap();
+            assert!(approved(&store, "w", "subject", &worker, "binding"));
+        }
+        drop(store);
+        let store = SqliteWorkspaceStore::open_for_test(&path).unwrap();
+        assert!(approved(&store, "w", "subject", &worker, "binding"));
+        for (workspace, subject, worker, binding) in [
+            ("other", "subject", worker.clone(), "binding"),
+            ("w", "other", worker.clone(), "binding"),
+            (
+                "w",
+                "subject",
+                RuntimeWorkerRef::new("other", "body"),
+                "binding",
+            ),
+            (
+                "w",
+                "subject",
+                RuntimeWorkerRef::new("r", "successor"),
+                "binding",
+            ),
+            ("w", "subject", worker, "successor-binding"),
+        ] {
+            assert!(!approved(&store, workspace, subject, &worker, binding));
+        }
+    }
+
+    #[test]
+    fn approved_body_cannot_admit_finite_input_retry_or_dispatch_but_can_settle() {
+        let temp = tempfile::tempdir().unwrap();
+        let store = setup(&temp.path().join("admission.db"));
+        finite(&store, "host", &scope()).unwrap();
+        let failed = store
+            .reserve_backend_job("w", &journal("failed"), NOW)
+            .unwrap();
+        store
+            .finish_backend_job_attempt(
+                "w",
+                "failed",
+                &failed.attempt.attempt_id,
+                BackendJobAttemptState::Failed,
+                "fixture_rejected",
+                "No Worker allocated",
+                NOW,
+            )
+            .unwrap();
+        let original_failure = store.get_backend_job("w", "failed").unwrap().unwrap();
+        let reserved = store
+            .reserve_backend_job("w", &journal("reserved"), NOW)
+            .unwrap();
+        approve(&store);
+        assert_fenced(finite(&store, "host", &scope()));
+        assert_fenced(finite(&store, "new-host", &scope()));
+        let mut other_session = scope();
+        other_session.session_id = "other-session".into();
+        assert_fenced(finite(&store, "other-session-host", &other_session));
+        assert_fenced(store.get_backend_job_recording_chunks("w", "host", 0, 1));
+        assert_fenced(store.set_backend_job_recording_child("w", "host", None, None));
+        assert_fenced(store.reserve_backend_job("w", &journal("new-child"), NOW));
+        assert_fenced(store.reserve_backend_job_retry("w", "failed", NOW));
+        assert_fenced(store.claim_backend_job_attempt_dispatch(
+            "w",
+            "reserved",
+            &reserved.attempt.attempt_id,
+            NOW,
+        ));
+        assert_eq!(
+            store.get_backend_job("w", "failed").unwrap().unwrap(),
+            original_failure
+        );
+        assert_eq!(
+            store
+                .get_backend_job_attempt("w", "reserved", &reserved.attempt.attempt_id)
+                .unwrap()
+                .unwrap(),
+            reserved.attempt
+        );
+        // Allocation-precluded failure and the Host's terminal failure remain
+        // writable after approval; neither fabricates recording completion.
+        store
+            .finish_backend_job_attempt(
+                "w",
+                "reserved",
+                &reserved.attempt.attempt_id,
+                BackendJobAttemptState::Failed,
+                "discard_approved",
+                "No Worker allocated",
+                NOW,
+            )
+            .unwrap();
+        store
+            .finish_backend_job_recording(
+                "w",
+                "host",
+                &BackendJobRecordingOutcome::Failed {
+                    category: "recording_discard_approved".into(),
+                    detail: "Original input retained".into(),
+                },
+                NOW,
+            )
+            .unwrap();
+        let mut successor = scope();
+        successor.worker.worker_id = "successor".into();
+        successor.binding_id = "successor-binding".into();
+        finite(&store, "successor-host", &successor).unwrap();
+    }
+}
+
+/// Discard approval fences the producer lifetime permanently, including after
+/// removal completion. Session, Job and removal progress are not admission keys.
+/// Callers admitting effects must retain this connection's writer reservation.
+pub(crate) fn recording_body_discard_approved(
+    connection: &Connection,
+    workspace: &str,
+    subject: &str,
+    source_worker: &RuntimeWorkerRef,
+    binding: &str,
+) -> Result<bool> {
+    Ok(connection.query_row(
+        "SELECT EXISTS(SELECT 1 FROM worker_removal_operations
+         WHERE workspace_id=?1 AND runtime_id=?2 AND worker_id=?3
+           AND json_extract(journal_removal_json,'$.binding.subject_id')=?4
+           AND json_extract(journal_removal_json,'$.binding.writer_binding_id')=?5
+           AND json_type(journal_removal_json,'$.discard_unrecorded')='true')",
+        params![
+            workspace,
+            source_worker.runtime_id,
+            source_worker.worker_id,
+            subject,
+            binding
+        ],
+        |row| row.get(0),
+    )?)
+}
+
+pub(crate) fn require_recording_body_admission(
+    connection: &Connection,
+    workspace: &str,
+    subject: &str,
+    source_worker: &RuntimeWorkerRef,
+    binding: &str,
+) -> Result<()> {
+    if recording_body_discard_approved(connection, workspace, subject, source_worker, binding)? {
+        return Err(Error::WorkspacePermissionDenied(
+            "recording_discard_approved: source body recording admission permanently fenced".into(),
+        ));
+    }
+    Ok(())
+}
+
+pub(crate) fn require_journal_job_recording_admission(
+    connection: &Connection,
+    workspace: &str,
+    request: &BackendJobRequest,
+) -> Result<()> {
+    if let Some(grant) = &request.grants.subjektiv_journal {
+        let worker = request.source_worker.as_ref().ok_or_else(|| {
+            Error::WorkspacePermissionDenied("Journal Job source provenance is missing".into())
+        })?;
+        require_recording_body_admission(
+            connection,
+            workspace,
+            &grant.subject_id,
+            worker,
+            &grant.binding_id,
+        )?;
+    }
+    Ok(())
+}
+
 pub(crate) fn reserve_backend_job_in_transaction(
     tx: &Connection,
     workspace_id: &str,
@@ -21288,6 +21596,7 @@ pub(crate) fn reserve_backend_job_in_transaction(
     let request_json = serde_json::to_string(request)
         .map_err(|error| Error::InvalidInput(format!("serialize Backend Job request: {error}")))?;
     let deadline = backend_job_deadline(now, request.limits.timeout_seconds)?;
+    require_journal_job_recording_admission(tx, workspace_id, request)?;
     subject_deletion_store::require_job_admission(&tx, workspace_id, request)?;
     if let Some(job) = read_backend_job(&tx, workspace_id, &request.job_id)? {
         if job.intent_fingerprint != fingerprint {
@@ -21310,6 +21619,7 @@ pub(crate) fn reserve_backend_job_in_transaction(
         && let Some(job) = read_active_backend_job_for_resource(&tx, workspace_id, &key)?
     {
         let id = attempt_id(&job.request.job_id, job.current_attempt);
+        require_journal_job_recording_admission(tx, workspace_id, &job.request)?;
         let attempt = read_backend_job_attempt(&tx, workspace_id, &job.request.job_id, &id)?
             .ok_or_else(|| Error::Store("active Backend Job current attempt is missing".into()))?;
         return Ok(BackendJobReservation {

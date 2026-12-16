@@ -1295,8 +1295,9 @@ pub struct WorkerRemovalFreeze {
     pub members: Vec<WorkerRemovalSessionMember>,
 }
 
-/// One canonical union per retained Session. The active lineage is an unchanged
-/// prefix, followed by deduplicated branch originals in deterministic Segment order.
+/// A fixed canonical recording view for one producer-owned Session. New removal
+/// freezes use the ordinary Journal active scope; Subject release retains its
+/// active-prefix-plus-branch union. Saved views keep their original descriptors.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct WorkerRemovalSessionMember {
@@ -1312,19 +1313,6 @@ pub struct WorkerRemovalSessionMember {
     /// Orders are contiguous within the selected member view, beginning at zero;
     /// scoped capture uses exactly these orders, not the unfiltered source view.
     pub descriptors: Vec<session_store::public_material::PublicMaterialDescriptor>,
-}
-
-/// Bounded capture from one Session union of the exact Worker removal operation.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct WorkerRemovalSessionCaptureRequest {
-    pub workspace_id: String,
-    pub operation_id: String,
-    pub session_id: session_store::SessionId,
-    pub active_segment_id: Option<session_store::SegmentId>,
-    pub start: session_store::capture::RecordingPosition,
-    pub max_entries: usize,
-    pub max_serialized_bytes: usize,
 }
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -2323,28 +2311,6 @@ pub trait RuntimeApi {
         #[path] worker_id: String,
         #[body] request: WorkerRetentionExecutionRequest,
     ) -> Result<WorkerRemovalFreeze, RuntimeApiError>;
-
-    #[post(
-        "/v1/workers/{worker_id}/retention/archive",
-        status = 200,
-        error_status = 400
-    )]
-    async fn publish_worker_removal_archive(
-        &self,
-        #[path] worker_id: String,
-        #[body] request: WorkerRetentionExecutionRequest,
-    ) -> Result<WorkerSessionArchiveManifest, RuntimeApiError>;
-
-    #[post(
-        "/v1/workers/{worker_id}/retention/capture",
-        status = 200,
-        error_status = 400
-    )]
-    async fn capture_worker_removal_session(
-        &self,
-        #[path] worker_id: String,
-        #[body] request: WorkerRemovalSessionCaptureRequest,
-    ) -> Result<session_store::capture::RecordingCaptureSlice, RuntimeApiError>;
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -3274,14 +3240,6 @@ mod tests {
             assert_eq!(_worker_id, _request.worker_id.to_string());
             Err(test_error(409))
         }
-        async fn publish_worker_removal_archive(
-            &self,
-            worker_id: String,
-            request: WorkerRetentionExecutionRequest,
-        ) -> Result<WorkerSessionArchiveManifest, RuntimeApiError> {
-            assert_eq!(worker_id, request.worker_id.to_string());
-            Err(test_error(409))
-        }
         async fn capture_subject_release_session(
             &self,
             worker_id: String,
@@ -3306,17 +3264,6 @@ mod tests {
                 .unwrap(),
                 next: None,
             })
-        }
-
-        async fn capture_worker_removal_session(
-            &self,
-            _worker_id: String,
-            _request: WorkerRemovalSessionCaptureRequest,
-        ) -> Result<session_store::capture::RecordingCaptureSlice, RuntimeApiError> {
-            assert_eq!(_request.operation_id, "capture-operation");
-            assert_eq!(_request.start.canonical_order, 11);
-            assert_eq!(_request.start.byte_offset, 3);
-            Err(test_error(409))
         }
 
         async fn execute_retention(
@@ -3402,37 +3349,6 @@ mod tests {
             .unwrap_err();
         assert!(
             matches!(freeze_error, client_support::ClientError::Public { status, .. } if status.as_u16() == 409)
-        );
-        let archive_error = client
-            .publish_worker_removal_archive(
-                purge.removal.worker_id.to_string(),
-                purge.removal.clone(),
-            )
-            .await
-            .unwrap_err();
-        assert!(
-            matches!(archive_error, client_support::ClientError::Public { status, .. } if status.as_u16() == 409)
-        );
-        let capture_error = client
-            .capture_worker_removal_session(
-                purge.removal.worker_id.to_string(),
-                WorkerRemovalSessionCaptureRequest {
-                    workspace_id: purge.removal.workspace_id.clone(),
-                    operation_id: "capture-operation".into(),
-                    session_id: session_store::new_session_id(),
-                    active_segment_id: Some(session_store::new_segment_id()),
-                    start: session_store::capture::RecordingPosition {
-                        canonical_order: 11,
-                        byte_offset: 3,
-                    },
-                    max_entries: 3,
-                    max_serialized_bytes: 128 * 1024,
-                },
-            )
-            .await
-            .unwrap_err();
-        assert!(
-            matches!(capture_error, client_support::ClientError::Public { status, .. } if status.as_u16() == 409)
         );
         let release_capture = SubjectReleaseSessionCaptureRequest {
             workspace_id: "workspace-a".into(),

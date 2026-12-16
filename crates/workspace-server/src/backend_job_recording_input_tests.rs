@@ -140,6 +140,7 @@ fn child_request(id: &str) -> BackendJobRequest {
         "binding_id":"lifetime","subject_id":"subject","session_id":"session","journal_id":"journal",
         "selected_ranges":[{"source":{"session_id":"session","pointer":{"segment_id":SEGMENT,"entry_ref":"E1"},"order":0,"content_sha256":"2cf24dba5fb0a30e26e83b2ac5b9e29e1b161e5c1fa7425e73043362938b9824","total_bytes":5},"bytes":{"start":0,"end":5}}]
     }})).unwrap();
+    request.source_worker = Some(scope().worker);
     request.serialization_key = Some(crate::backend_job::journal_serialization_key("journal"));
     request
 }
@@ -171,6 +172,53 @@ fn settle_child(store: &SqliteWorkspaceStore, id: &str) {
         store.get_backend_job("w", id).unwrap().unwrap().state,
         BackendJobState::Failed
     );
+}
+
+#[test]
+fn session_recording_job_lookup_includes_terminal_owners_and_scopes_pagination() {
+    let store = store();
+    for id in ["a-pending", "b-completed", "c-failed"] {
+        reserve(&store, id);
+    }
+    for (id, outcome) in [
+        (
+            "b-completed",
+            BackendJobRecordingOutcome::Completed {
+                result: Value::Null,
+            },
+        ),
+        (
+            "c-failed",
+            BackendJobRecordingOutcome::Failed {
+                category: "fixture_rejected".into(),
+                detail: "No external execution".into(),
+            },
+        ),
+    ] {
+        store
+            .finish_backend_job_recording("w", id, &outcome, NOW)
+            .unwrap();
+    }
+    assert_eq!(
+        store
+            .list_session_backend_job_recording_ids("w", "session", None, 2)
+            .unwrap(),
+        ["a-pending", "b-completed"],
+    );
+    assert_eq!(
+        store
+            .list_session_backend_job_recording_ids("w", "session", Some("b-completed"), 2)
+            .unwrap(),
+        ["c-failed"],
+    );
+    for (workspace, session) in [("other", "session"), ("w", "other-session")] {
+        assert!(
+            store
+                .list_session_backend_job_recording_ids(workspace, session, None, 100)
+                .unwrap()
+                .is_empty()
+        );
+    }
 }
 
 #[test]
@@ -584,6 +632,21 @@ fn child_binding_requires_same_journal_identity_cas_and_finished_previous_owner(
             .set_backend_job_recording_child("w", "host", None, Some("child-a"))
             .is_err()
     );
+    store
+        .upsert_worker_registry(&crate::store::WorkerRegistryRecord {
+            workspace_id: "w".into(),
+            worker: scope().worker,
+            display_name: "Source".into(),
+            profile: None,
+            retention_state: "normal".into(),
+            transcript_ref: None,
+            session_ref: None,
+            summary_ref: None,
+            diagnostics_ref: None,
+            created_at: NOW.into(),
+            updated_at: NOW.into(),
+        })
+        .unwrap();
     let mut wrong = child_request("wrong-child");
     wrong.grants.subjektiv_journal.as_mut().unwrap().binding_id = "wrong-lifetime".into();
     store.reserve_backend_job("w", &wrong, NOW).unwrap();

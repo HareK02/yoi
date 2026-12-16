@@ -49,6 +49,7 @@ function snapshot(
   availability: SubscriptionWorker["availability"],
   workspaceId = "stop-test",
   lifecycle: SubscriptionWorker["lifecycle"] = state === "stopped" ? "stopped" : "active",
+  workerId = "worker-a",
 ): SubscriptionFrame {
   return {
     protocol_version: 2,
@@ -63,7 +64,7 @@ function snapshot(
           topic: "workers",
           data: {
             workers: [{
-              worker_id: "worker-a",
+              worker_id: workerId,
               runtime_id: "runtime-a",
               resource_key: "W-1",
               availability,
@@ -379,6 +380,102 @@ test.each(["switch", "dispose"] as const)(
   },
 );
 
+function deletionPlan() {
+  return {
+    workspace_id: "stop-test",
+    runtime_id: "runtime-a",
+    generated_at: "2026-12-15T00:00:00Z",
+    digest: "fresh-sidebar-digest",
+    workers: [{
+      target_id: "fresh-sidebar-target",
+      action: "worker_delete",
+      worker_id: "W-1",
+      runtime_worker_id: "worker-a",
+      runtime_id: "runtime-a",
+      reason: "stopped",
+      pinned: false,
+      retention_state: "normal",
+      linked_workdir_ids: [],
+      running_linked: false,
+      removal_operation_id: null,
+    }],
+    workdirs: [],
+    diagnostics: [],
+  };
+}
+
+async function openDeleteConfirmation() {
+  await fireEvent.click(await screen.findByRole("button", { name: "Actions for Test worker" }));
+  const remove = screen.getByRole("menuitem", { name: "Delete" }) as HTMLButtonElement;
+  await waitFor(() => expect(remove.disabled).toBe(false));
+  await fireEvent.click(remove);
+}
+
+const discardLabel = "Force delete and discard unrecorded Session history";
+
+test.each([false, true])("sidebar deletion requires explicit confirmation; force=%s is scoped and never duplicated or retried", async (force) => {
+  let resolve!: (response: Response) => void;
+  const pending = new Promise<Response>((done) => { resolve = done; });
+  const request = vi.fn((input: RequestInfo | URL, _init?: RequestInit) => {
+    if (String(input).endsWith("/cleanup-plan")) return Promise.resolve(Response.json(deletionPlan()));
+    if (String(input).endsWith("/cleanup-executions")) return pending;
+    return Promise.resolve(new Response(null, { status: 404 }));
+  });
+  vi.stubGlobal("fetch", request);
+  render(WorkersNavSection, { workspaceId: "stop-test" });
+  await waitFor(() => expect(transport.listener).not.toBeNull());
+  transport.listener!.onFrame(snapshot("stopped", "observed"));
+  await openDeleteConfirmation();
+  const choice = screen.getByRole("checkbox", { name: discardLabel }) as HTMLInputElement;
+  expect(choice.checked).toBe(false);
+  expect(screen.getByText(/Recorded Journal, Memory, and Subject records remain/)).toBeTruthy();
+  expect(request.mock.calls.some(([url]) => String(url).endsWith("/cleanup-plan"))).toBe(false);
+  if (force) await fireEvent.click(choice);
+  const submit = screen.getByRole("button", { name: force ? "Force delete Worker" : "Delete Worker" });
+  await fireEvent.click(submit);
+  await fireEvent.click(submit);
+  await waitFor(() => expect(request.mock.calls.filter(([url]) => String(url).endsWith("/cleanup-executions"))).toHaveLength(1));
+  const operation = request.mock.calls.find(([url]) => String(url).endsWith("/cleanup-executions"))!;
+  expect(JSON.parse(String(operation[1]?.body))).toEqual({
+    expected_plan_digest: "fresh-sidebar-digest",
+    worker_target_ids: ["fresh-sidebar-target"],
+    workdir_target_ids: [],
+    confirm_dirty_discard_target_ids: [],
+    ...(force ? { confirm_unrecorded_discard_target_ids: ["fresh-sidebar-target"] } : {}),
+  });
+  resolve(Response.json({ message: "Deletion refused" }, { status: 409 }));
+  await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
+  await openDeleteConfirmation();
+  expect((screen.getByRole("checkbox", { name: discardLabel }) as HTMLInputElement).checked).toBe(false);
+  expect(request.mock.calls.filter(([url]) => String(url).endsWith("/cleanup-executions"))).toHaveLength(1);
+});
+
+test.each(["cancel", "escape", "target", "lifecycle", "workspace"] as const)("sidebar discard confirmation resets after %s", async (dismissal) => {
+  vi.stubGlobal("fetch", vi.fn(async () => new Response(null, { status: 404 })));
+  const view = render(WorkersNavSection, { workspaceId: "stop-test" });
+  await waitFor(() => expect(transport.listener).not.toBeNull());
+  transport.listener!.onFrame(snapshot("stopped", "observed"));
+  await openDeleteConfirmation();
+  await fireEvent.click(screen.getByRole("checkbox", { name: discardLabel }));
+  if (dismissal === "cancel") await fireEvent.click(screen.getByRole("button", { name: "Cancel" }));
+  if (dismissal === "escape") await fireEvent(screen.getByRole("dialog"), new Event("cancel", { cancelable: true }));
+  if (dismissal === "target") {
+    transport.listener!.onFrame(snapshot("stopped", "observed", "stop-test", "stopped", "worker-b"));
+  }
+  if (dismissal === "lifecycle") {
+    transport.listener!.onFrame(snapshot("running", "observed"));
+    await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
+    transport.listener!.onFrame(snapshot("stopped", "observed"));
+  }
+  if (dismissal === "workspace") {
+    await view.rerender({ workspaceId: "next-test" });
+    transport.listener!.onFrame(snapshot("stopped", "observed", "next-test"));
+  }
+  await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
+  await openDeleteConfirmation();
+  expect((screen.getByRole("checkbox", { name: discardLabel }) as HTMLInputElement).checked).toBe(false);
+});
+
 test("sidebar Delete cannot proceed to execution when its cleanup plan arrives after workspace switch", async () => {
   let resolve!: (response: Response) => void;
   const pending = new Promise<Response>((done) => {
@@ -397,6 +494,7 @@ test("sidebar Delete cannot proceed to execution when its cleanup plan arrives a
     await screen.findByRole("button", { name: "Actions for Test worker" }),
   );
   await fireEvent.click(screen.getByRole("menuitem", { name: "Delete" }));
+  await fireEvent.click(screen.getByRole("button", { name: "Delete Worker" }));
   expect(
     request.mock.calls.some(([url]) => String(url).endsWith("/cleanup-plan")),
   ).toBe(true);

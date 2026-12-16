@@ -753,7 +753,7 @@ async fn worker_removal_preserves_drive_reference_for_explicitly_granted_replace
         .unwrap();
     assert_eq!(candidate.blocking_reason, None);
     worker
-        .delete_from_plan(&WorkerOperationContext::Backend, candidate)
+        .delete_from_plan(&WorkerOperationContext::Backend, candidate, false)
         .await
         .unwrap();
     assert!(f.api.runtime.worker(old).is_err());

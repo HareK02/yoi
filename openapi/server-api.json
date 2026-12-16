@@ -3180,6 +3180,14 @@
             },
             "type": "array"
           },
+          "confirm_unrecorded_discard_target_ids": {
+            "default": [],
+            "description": "Explicitly abandon unfinished Journal recording for selected Worker targets.\nRuntime retention, authorization, pins and execution-end checks still apply.",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
           "expected_plan_digest": {
             "type": "string"
           },
@@ -26398,7 +26406,7 @@
   "info": {
     "title": "Yoi Server API",
     "version": "0.1.0",
-    "x-yoi-source-digest": "sha256:6fbc401802b59eb0b65aba31bf4d524fc0e884bd2a18d15f298e30beba94c8ee"
+    "x-yoi-source-digest": "sha256:9531f4f8ec1ff2fe6cbc38f03f6b41b5d03c0d0057078cf8fa85e1c452795d22"
   },
   "openapi": "3.1.0",
   "paths": {

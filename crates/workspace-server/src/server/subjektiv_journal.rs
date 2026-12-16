@@ -407,7 +407,7 @@ pub(super) fn attest_delivery(
         resource_reused: reservation.resource_reused,
     };
     let store = store(api)?;
-    subject_authorization::authorize_job_input(api, &reservation.job.request)
+    subject_authorization::authorize_job_reconciliation(api, &reservation.job.request)
         .map_err(|error| error.error)?;
     let store = subject_authorization::journal_attempt_effect_store(
         api,
@@ -1057,7 +1057,7 @@ fn admit_sources(
     attribution: crate::subjektiv::SubjectSessionAttribution,
     dispatch_jobs: bool,
 ) -> Result<JournalRecordingResponse> {
-    admit_sources_in_store(api, attribution, dispatch_jobs, store(api)?)
+    admit_sources_in_store(api, attribution, dispatch_jobs, store(api)?, None)
 }
 
 fn admit_sources_in_store(
@@ -1065,6 +1065,7 @@ fn admit_sources_in_store(
     attribution: crate::subjektiv::SubjectSessionAttribution,
     _dispatch_jobs: bool,
     store: crate::subjektiv::SubjektivStore,
+    source: Option<&crate::worker_source::VerifiedRuntimeRequestSource>,
 ) -> Result<JournalRecordingResponse> {
     let gate = lifecycle_lock(api, &attribution.subject_id)?;
     let _guard = gate
@@ -1081,6 +1082,22 @@ fn admit_sources_in_store(
     let binding = host
         .writer_binding_id()
         .ok_or_else(|| Error::WorkspacePermissionDenied("Source lifetime is missing".into()))?;
+    let runtime_source = source.map(|source| server_api::ServerRuntimeSource {
+        runtime_id: source.runtime_id.clone(),
+        worker_id: source.worker_id.clone(),
+        authentication_binding_id: source.authentication_binding_id.clone(),
+    });
+    let store = subject_authorization::journal_source_effect_store(
+        api,
+        &store,
+        &JournalWriterBinding {
+            subject_id: attribution.subject_id.clone(),
+            runtime_id: attribution.runtime_id.clone(),
+            worker_id: attribution.worker_id.clone(),
+            binding_id: binding.into(),
+        },
+        runtime_source.as_ref(),
+    );
     let mut start = session_store::capture::RecordingPosition::default();
     if let Some(id) = store.journal_for_session(&host).map_err(domain)? {
         let journal = store.read_journal(&host, &id).map_err(domain)?;
@@ -1735,12 +1752,7 @@ pub(super) async fn recording_route(
                 "journal.recording.request",
             )?;
             require_enabled(&api, &worker)?;
-            let store = JournalCaller::Signed(&source).effect_store(
-                &api,
-                &worker,
-                subject,
-                "journal.recording.request",
-            )?;
+            let store = store(&api)?;
             let attributions = store
                 .subject_session_attributions(subject)
                 .map_err(|e| Error::Store(e.to_string()))?;
@@ -1749,7 +1761,7 @@ pub(super) async fn recording_route(
                 .into_iter()
                 .filter(|a| a.runtime_id == worker.runtime_id && a.worker_id == worker.worker_id)
             {
-                response = admit_sources_in_store(&api, attr, true, store.clone())?;
+                response = admit_sources_in_store(&api, attr, true, store.clone(), Some(&source))?;
             }
             Ok(Json(response))
         })
@@ -2284,61 +2296,44 @@ pub(super) fn validate_removal_retention(
         Error::Store("Runtime unavailable for source retention confirmation".into())
     })?;
     let retention_required = store.journal_retention_required(&host).map_err(domain)?;
-    if prepared.runtime_request.session_disposition
-        == worker_runtime::retention::SessionDisposition::Purge
+    if service.store.get_worker_input_handoff(prepared)?.is_none()
+        && prepared.runtime_request.session_disposition
+            == worker_runtime::retention::SessionDisposition::Purge
         && prepared.runtime_request.archive_id.is_none()
         && !retention_required
         && store
             .journal_worker_was_released(&attr.subject_id, &attr.runtime_id, &attr.worker_id)
             .map_err(domain)?
     {
-        // Compatibility for an already issued, history-complete ordinary Purge
-        // plan. New Subject plans always Archive. Keep the old fingerprint and
-        // disposition; never turn this into an erasure or allow an active writer.
-        // A missing Runtime Worker is NOT success: execute_worker_retention still
-        // has to return the exact persisted receipt before anything can commit.
-        // A pending receipt may outlive the physical aggregate while Runtime's
-        // in-memory catalog still contains the Worker. Pin release is best effort
-        // in this historical branch; exact Runtime retention replay still enforces
-        // pins if the source exists, and requires a receipt if it is already gone.
+        // Reconcile an already issued Purge without inventing a fixed boundary
+        // after its originals may be gone. Only the exact Runtime receipt can
+        // establish removal; a missing Worker alone is never success.
         let api = service.journal_dispatch_api.upgrade().ok_or_else(|| {
             Error::Store("Workspace API unavailable for Journal effect reconciliation".into())
         })?;
-        require_session_job_effects_ended(&api, &attr.session_id)?;
+        require_body_recording_and_effects_ended(&api, &store, &attr)?;
         if let Err(error) = retain_source(&runtime, &service.workspace_id, &attr, source, true) {
             tracing::debug!(%error, "Historical Purge source unavailable; reconcile exact Runtime receipt");
         }
         return Ok(());
     }
-    if prepared.runtime_request.session_disposition
-        != worker_runtime::retention::SessionDisposition::Archive
-        || prepared.runtime_request.archive_id.is_none()
-    {
-        return Err(Error::RepositoryConflict(
-            "Subject removal retains its original Session; explicit erasure is required for Purge"
-                .into(),
-        ));
-    }
-    // Source removal owns the handoff, not the recording Job's completion.
-    // The input handoff releases pins after finite Job admission, independently
-    // of recording checkpoints and execution completion.
-    let release = service
+    let api = service.journal_dispatch_api.upgrade().ok_or_else(|| {
+        Error::Store("Workspace API unavailable for Journal removal validation".into())
+    })?;
+    let progress = service
         .store
         .get_worker_input_handoff(prepared)?
-        .and_then(|progress| progress.metadata.released_input_handoff)
-        .is_some_and(|handoff| handoff.handoff_status.terminal());
-    if let Err(original) = retain_source(&runtime, &service.workspace_id, &attr, source, release) {
-        // A lost reply may follow the physical transfer. Reconcile only the exact
-        // reserved archive and Session, whether or not an admitted remainder exists.
-        let archive = runtime_api::SessionPublicSource::Archived {
-            archive_id: prepared
-                .runtime_request
-                .archive_id
-                .clone()
-                .expect("checked"),
-        };
-        retain_source(&runtime, &service.workspace_id, &attr, archive, release)
-            .map_err(|_| original)?;
+        .ok_or_else(|| {
+            Error::RepositoryConflict("Subject removal has no fixed recording boundary".into())
+        })?;
+    require_saved_removal_recording_complete(&api, &store, &attr, &progress)?;
+    if !store
+        .journal_worker_was_released(&attr.subject_id, &attr.runtime_id, &attr.worker_id)
+        .map_err(domain)?
+    {
+        return Err(Error::RepositoryConflict(
+            "Runtime removal cannot precede Journal writer release".into(),
+        ));
     }
     Ok(())
 }
@@ -2466,34 +2461,9 @@ pub(super) fn finish_worker_removal<T>(
         return Ok(commit());
     }
     let progress = progress.as_ref().ok_or_else(|| {
-        Error::RepositoryConflict("Ordinary removal has no retained recording handoff".into())
+        Error::RepositoryConflict("Subject removal has no fixed recording boundary".into())
     })?;
-    let archive = result.archive.as_ref().ok_or_else(|| {
-        Error::RepositoryConflict("Ordinary removal must preserve its frozen originals".into())
-    })?;
-    require_retained_recording_handoff(progress, &attr, archive)?;
-    let attributed: std::collections::HashSet<_> = store
-        .subject_session_attributions(&attr.subject_id)
-        .map_err(subjektiv_store_error)?
-        .into_iter()
-        .filter(|session| {
-            session.runtime_id == attr.runtime_id && session.worker_id == attr.worker_id
-        })
-        .map(|session| session.session_id)
-        .collect();
-    let frozen: std::collections::HashSet<_> = progress
-        .metadata
-        .members
-        .as_ref()
-        .expect("checked retained scope")
-        .iter()
-        .map(|member| member.session_id.clone())
-        .collect();
-    if attributed != frozen {
-        return Err(Error::RepositoryConflict(
-            "Retained recording scope no longer covers the body".into(),
-        ));
-    }
+    require_saved_removal_recording_complete(&api, &store, &attr, progress)?;
     if !store
         .journal_worker_was_released(&attr.subject_id, &attr.runtime_id, &attr.worker_id)
         .map_err(domain)?
@@ -2502,9 +2472,6 @@ pub(super) fn finish_worker_removal<T>(
             "Runtime removal cannot precede Journal writer release".into(),
         ));
     }
-    // Frozen originals and recording responsibility outlive producer removal.
-    // Recording Jobs may remain pending or failed; keep erasure and DB identity
-    // excluded only through this short catalog commit.
     Ok(commit())
 }
 
@@ -2841,34 +2808,253 @@ fn require_session_job_effects_ended(api: &WorkspaceApi, session: &str) -> Resul
     }
 }
 
-fn require_retained_recording_handoff(
-    progress: &crate::store::WorkerInputHandoffProgress,
+fn require_saved_removal_recording_complete(
+    api: &WorkspaceApi,
+    store: &crate::subjektiv::SubjektivStore,
     attr: &crate::subjektiv::SubjectSessionAttribution,
-    archive: &worker_runtime::retention::WorkerSessionArchiveManifest,
+    progress: &crate::store::WorkerInputHandoffProgress,
 ) -> Result<()> {
-    use crate::store::WorkerInputHandoffPhase;
     if !matches!(
         progress.metadata.phase,
-        WorkerInputHandoffPhase::Released | WorkerInputHandoffPhase::Completed
+        crate::store::WorkerInputHandoffPhase::Released
+            | crate::store::WorkerInputHandoffPhase::Completed
     ) || progress.metadata.binding.subject_id != attr.subject_id
         || progress.worker.runtime_id != attr.runtime_id
         || progress.worker.worker_id != attr.worker_id
-        || progress.workspace_id != archive.workspace_id
-        || progress.operation_id != archive.operation_id
-        || progress.input_fingerprint != archive.input_fingerprint
-        || progress.worker.runtime_id != archive.source_runtime_id
-        || progress.worker.worker_id != archive.source_worker_id.to_string()
-        || progress
-            .metadata
-            .released_input_handoff
-            .as_ref()
-            .is_none_or(|retained| retained.archive_id != archive.archive_id)
     {
         return Err(Error::RepositoryConflict(
-            "Removal has no matching released recording handoff".into(),
+            "Subject recording has not completed before removal".into(),
         ));
     }
-    removal::require_archive_scope(progress, archive)
+    let members = progress
+        .metadata
+        .members
+        .as_ref()
+        .ok_or_else(|| Error::RepositoryConflict("Subject removal has no fixed Sessions".into()))?
+        .iter()
+        .map(|member| {
+            Ok(worker_runtime::retention::WorkerRemovalSessionMember {
+                session_id: member
+                    .session_id
+                    .parse()
+                    .map_err(|_| Error::Store("Invalid fixed Session identity".into()))?,
+                active_segment_id: member.active_segment_id,
+                materialized: member.materialized,
+                end: member.end,
+                descriptors: member.descriptors.clone(),
+            })
+        })
+        .collect::<Result<Vec<_>>>()?;
+    if progress.metadata.discard_unrecorded {
+        require_removal_effects_ended(api, store, attr, &members)
+    } else {
+        require_removal_recording_complete(api, store, attr, &members)
+    }
+}
+
+fn removal_attributions(
+    store: &crate::subjektiv::SubjektivStore,
+    attr: &crate::subjektiv::SubjectSessionAttribution,
+    members: &[worker_runtime::retention::WorkerRemovalSessionMember],
+) -> Result<Vec<crate::subjektiv::SubjectSessionAttribution>> {
+    removal::verify_members(members)?;
+    let attributed = store
+        .subject_session_attributions(&attr.subject_id)
+        .map_err(subjektiv_store_error)?
+        .into_iter()
+        .filter(|session| {
+            session.runtime_id == attr.runtime_id && session.worker_id == attr.worker_id
+        })
+        .map(|session| (session.session_id.clone(), session))
+        .collect::<std::collections::HashMap<_, _>>();
+    if attributed.len() != members.len()
+        || members
+            .iter()
+            .any(|member| !attributed.contains_key(&member.session_id.to_string()))
+    {
+        return Err(Error::RepositoryConflict(
+            "Fixed Session scope does not cover the Subject body".into(),
+        ));
+    }
+    Ok(members
+        .iter()
+        .map(|member| attributed[&member.session_id.to_string()].clone())
+        .collect())
+}
+
+/// Inspect existing recording receipts only. Removal never admits missing input.
+pub(super) fn require_removal_recording_complete(
+    api: &WorkspaceApi,
+    store: &crate::subjektiv::SubjektivStore,
+    attr: &crate::subjektiv::SubjectSessionAttribution,
+    members: &[worker_runtime::retention::WorkerRemovalSessionMember],
+) -> Result<()> {
+    for (member, session) in members
+        .iter()
+        .zip(removal_attributions(store, attr, members)?)
+    {
+        let host = JournalHostContext::validated_session(store, session.clone()).map_err(domain)?;
+        if store.journal_session_erased(&host).map_err(domain)? {
+            continue;
+        }
+        require_session_recording_jobs_completed(api, &session)?;
+        require_session_job_effects_ended(api, &session.session_id)?;
+        let journal_id = store.journal_for_session(&host).map_err(domain)?;
+        match journal_id {
+            None if member.end.canonical_order == 0 && member.end.byte_offset == 0 => {}
+            None => {
+                return Err(Error::RepositoryConflict(
+                    "Session has unrecorded Journal input".into(),
+                ));
+            }
+            Some(id) => {
+                let journal = store.read_journal(&host, &id).map_err(domain)?;
+                if (journal.process_order, journal.process_byte)
+                    != (member.end.canonical_order, member.end.byte_offset)
+                    || store.journal_retention_required(&host).map_err(domain)?
+                {
+                    return Err(Error::RepositoryConflict(
+                        "Journal checkpoint has not reached the fixed Session end".into(),
+                    ));
+                }
+                if let Some(last) = member.descriptors.last() {
+                    let recorded = store
+                        .read_journal_source(&host, &id, last.canonical_order)
+                        .map_err(domain)?;
+                    if recorded.source.pointer.segment_id != last.identity.segment_id
+                        || recorded.source.pointer.entry_ref != last.identity.entry_ref
+                        || recorded.source.content_sha256 != last.sha256
+                        || recorded.source.total_bytes != last.total_bytes
+                    {
+                        return Err(Error::RepositoryConflict(
+                            "Journal checkpoint belongs to different Session material".into(),
+                        ));
+                    }
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Force relaxes recording coverage, never proof that executions and Host effects ended.
+pub(super) fn require_removal_effects_ended(
+    api: &WorkspaceApi,
+    store: &crate::subjektiv::SubjektivStore,
+    attr: &crate::subjektiv::SubjectSessionAttribution,
+    members: &[worker_runtime::retention::WorkerRemovalSessionMember],
+) -> Result<()> {
+    for session in removal_attributions(store, attr, members)? {
+        require_session_job_effects_ended(api, &session.session_id)?;
+    }
+    Ok(())
+}
+
+/// Called under the Subject lifecycle/storage fences after explicit saved approval.
+/// Terminalize only still-pending recording owners; never rewrite failed outcomes,
+/// advance a checkpoint, erase a Journal or create a replacement recording input.
+pub(super) fn abandon_removal_recording(
+    api: &WorkspaceApi,
+    store: &crate::subjektiv::SubjektivStore,
+    attr: &crate::subjektiv::SubjectSessionAttribution,
+    members: &[worker_runtime::retention::WorkerRemovalSessionMember],
+) -> Result<()> {
+    require_removal_effects_ended(api, store, attr, members)?;
+    for session in removal_attributions(store, attr, members)? {
+        let mut after = None;
+        loop {
+            let ids = api.config_store.list_session_backend_job_recording_ids(
+                api.workspace_id(),
+                &session.session_id,
+                after.as_deref(),
+                100,
+            )?;
+            for id in &ids {
+                let input = api
+                    .config_store
+                    .get_backend_job_recording_input(api.workspace_id(), id)?
+                    .ok_or_else(|| {
+                        Error::RepositoryConflict("Journal recording input is unavailable".into())
+                    })?;
+                if input.scope.subject_id != session.subject_id
+                    || input.scope.worker.runtime_id != session.runtime_id
+                    || input.scope.worker.worker_id != session.worker_id
+                {
+                    return Err(Error::RepositoryConflict(
+                        "Journal recording input owner differs from Session".into(),
+                    ));
+                }
+                let job = api
+                    .config_store
+                    .get_backend_job(api.workspace_id(), id)?
+                    .ok_or_else(|| {
+                        Error::RepositoryConflict("Journal recording Job is unavailable".into())
+                    })?;
+                if !matches!(
+                    job.state,
+                    BackendJobState::Completed | BackendJobState::Failed
+                ) {
+                    api.config_store.finish_backend_job_recording(api.workspace_id(), id,
+                        &crate::store::BackendJobRecordingOutcome::Failed {
+                            category: "recording_discarded_by_force_removal".into(),
+                            detail: "Explicit Worker force removal abandoned unfinished recording; saved Journal checkpoints remain unchanged".into(),
+                        }, &Utc::now().to_rfc3339())?;
+                }
+            }
+            if ids.len() < 100 {
+                break;
+            }
+            after = ids.last().cloned();
+        }
+    }
+    let host = JournalHostContext::validated_session(store, attr.clone()).map_err(domain)?;
+    store.abandon_journal_body_recording(&host).map_err(domain)
+}
+
+fn require_session_recording_jobs_completed(
+    api: &WorkspaceApi,
+    attr: &crate::subjektiv::SubjectSessionAttribution,
+) -> Result<()> {
+    let mut after = None;
+    loop {
+        let ids = api.config_store.list_session_backend_job_recording_ids(
+            api.workspace_id(),
+            &attr.session_id,
+            after.as_deref(),
+            100,
+        )?;
+        for id in &ids {
+            let input = api
+                .config_store
+                .get_backend_job_recording_input(api.workspace_id(), id)?
+                .ok_or_else(|| {
+                    Error::RepositoryConflict("Journal recording input is unavailable".into())
+                })?;
+            if input.scope.subject_id != attr.subject_id
+                || input.scope.worker.runtime_id != attr.runtime_id
+                || input.scope.worker.worker_id != attr.worker_id
+            {
+                return Err(Error::RepositoryConflict(
+                    "Journal recording input owner differs from Session".into(),
+                ));
+            }
+            let job = api
+                .config_store
+                .get_backend_job(api.workspace_id(), id)?
+                .ok_or_else(|| {
+                    Error::RepositoryConflict("Journal recording Job is unavailable".into())
+                })?;
+            if job.state != BackendJobState::Completed {
+                return Err(Error::RepositoryConflict(
+                    "Journal recording Job has not completed".into(),
+                ));
+            }
+        }
+        if ids.len() < 100 {
+            return Ok(());
+        }
+        after = ids.last().cloned();
+    }
 }
 
 fn require_body_recording_and_effects_ended(
@@ -2884,6 +3070,7 @@ fn require_body_recording_and_effects_ended(
             session.runtime_id == attr.runtime_id && session.worker_id == attr.worker_id
         })
     {
+        require_session_recording_jobs_completed(api, &session)?;
         require_session_job_effects_ended(api, &session.session_id)?;
         let host = JournalHostContext::validated_session(store, session).map_err(domain)?;
         if store.journal_retention_required(&host).map_err(domain)? {
@@ -3054,7 +3241,7 @@ fn reconcile_attempt_under_gate(
             "Subject deletion fences Journal execution",
         );
     }
-    match subject_authorization::authorize_job_input(api, &job.request) {
+    match subject_authorization::authorize_job_reconciliation(api, &job.request) {
         Ok(()) => {}
         Err(error) => match error.error {
             Error::WorkspacePermissionDenied(_) => {

@@ -29,6 +29,12 @@
   let workers = $state<Worker[]>([]);
   let restoreRetries = $state<Record<string, RestoreRequest>>({});
   let busyAction = $state<{ workerKey: string; kind: WorkerActionKind } | null>(null);
+  let deleteDialog = $state<HTMLDialogElement>();
+  let deleteTrigger: HTMLButtonElement | null = null;
+  let pendingDelete = $state<{ workerKey: string; targetId: string; digest: string } | null>(null);
+  let confirmUnrecordedDiscard = $state(false);
+  let deletionTarget = $derived(workers.find((worker) => workerKey(worker) === pendingDelete?.workerKey));
+  let deletionCandidate = $derived(deletionTarget ? cleanupCandidate(deletionTarget) : undefined);
 
   let lifetime = 0;
   let cleanupEpoch = 0;
@@ -47,6 +53,7 @@
     cleanupEpoch++;
     busyAction = null;
     restoreRetries = {};
+    untrack(closeDeleteConfirmation);
     catalogReady = false;
     const initial = untrack(() => data);
     workers = initial.workers?.items ?? [];
@@ -212,10 +219,44 @@
       (canDeleteWorker(worker) || isDeletionRecovery(worker, candidate));
   }
 
+  function closeDeleteConfirmation() {
+    pendingDelete = null;
+    confirmUnrecordedDiscard = false;
+    deleteDialog?.close();
+    if (deleteTrigger?.isConnected) deleteTrigger.focus();
+    deleteTrigger = null;
+  }
+
+  function confirmDeleteWorker(worker: Worker, candidate: CleanupWorkerCandidate, trigger: HTMLButtonElement) {
+    const plan = cleanupPlans[worker.runtime_id];
+    if (!plan || busyAction || !canDeleteCandidate(worker, candidate) || cleanupCandidate(worker) !== candidate) return;
+    pendingDelete = { workerKey: workerKey(worker), targetId: candidate.target_id, digest: plan.digest };
+    confirmUnrecordedDiscard = false;
+    deleteTrigger = trigger;
+    queueMicrotask(() => {
+      if (pendingDelete?.workerKey !== workerKey(worker) || pendingDelete.targetId !== candidate.target_id ||
+        cleanupPlans[worker.runtime_id]?.digest !== pendingDelete.digest) return;
+      deleteDialog?.showModal();
+      deleteDialog?.querySelector<HTMLButtonElement>('button')?.focus();
+    });
+  }
+
+  $effect(() => {
+    if (pendingDelete && (!deletionTarget || !deletionCandidate ||
+      cleanupPlans[deletionTarget.runtime_id]?.digest !== pendingDelete.digest ||
+      deletionCandidate.target_id !== pendingDelete.targetId ||
+      !canDeleteCandidate(deletionTarget, deletionCandidate))) {
+      closeDeleteConfirmation();
+    }
+  });
+
   async function deleteWorker(worker: Worker, candidate: CleanupWorkerCandidate): Promise<void> {
     const plan = cleanupPlans?.[worker.runtime_id];
-    if (!plan || busyAction || !canDeleteCandidate(worker, candidate) || cleanupCandidate(worker) !== candidate) return;
+    if (!plan || busyAction || !canDeleteCandidate(worker, candidate) || cleanupCandidate(worker) !== candidate ||
+      pendingDelete?.workerKey !== workerKey(worker) || pendingDelete.targetId !== candidate.target_id || pendingDelete.digest !== plan.digest) return;
     const scope = actionScope();
+    const discard = confirmUnrecordedDiscard;
+    closeDeleteConfirmation();
     busyAction = { workerKey: workerKey(worker), kind: 'delete' };
     cleanupPlans = {};
     ++cleanupEpoch;
@@ -226,11 +267,11 @@
           method: 'POST',
           headers: { 'content-type': 'application/json' },
           body: JSON.stringify({
-
             expected_plan_digest: plan.digest,
             worker_target_ids: [candidate.target_id],
             workdir_target_ids: [],
             confirm_dirty_discard_target_ids: [],
+            ...(discard ? { confirm_unrecorded_discard_target_ids: [candidate.target_id] } : {}),
           }),
         },
       );
@@ -385,7 +426,7 @@
                       disabled={!canDelete || anyActionDisabled}
                       aria-label={`${recovery ? 'Retry deletion' : 'Delete'} ${workerDisplayName}`}
                       title={cleanup.blocking_reason ?? (recovery ? 'Retry deletion' : cleanup.reason)}
-                      onclick={() => deleteWorker(worker, cleanup)}
+                      onclick={(event) => confirmDeleteWorker(worker, cleanup, event.currentTarget)}
                     >
                       {#if isActionBusy(worker, 'delete')}
                         <span class="spinner" aria-hidden="true"></span>
@@ -413,7 +454,64 @@
   />
 </section>
 
+<dialog
+  class="worker-delete-dialog"
+  bind:this={deleteDialog}
+  aria-labelledby="page-worker-delete-heading"
+  oncancel={(event) => { event.preventDefault(); closeDeleteConfirmation(); }}
+  onclose={() => { if (!deleteDialog?.open) closeDeleteConfirmation(); }}
+>
+  {#if deletionTarget && deletionCandidate}
+    <h2 id="page-worker-delete-heading">Delete {deletionTarget.display_name || deletionTarget.label}?</h2>
+    <p>Worker deletion cannot be undone. Normal deletion waits for required history recording.</p>
+    <label class="discard-choice">
+      <input type="checkbox" bind:checked={confirmUnrecordedDiscard} disabled={busyAction !== null} aria-describedby="page-worker-discard-warning" />
+      <span>Force delete and discard unrecorded Session history</span>
+    </label>
+    <p id="page-worker-discard-warning">Unrecorded Session history may be permanently lost. Recorded Journal, Memory, and Subject records remain. Force delete does not bypass stopping, pins, or authorization, and does not delete Workdirs.</p>
+    <div class="delete-dialog-actions">
+      <button type="button" onclick={closeDeleteConfirmation}>Cancel</button>
+      <button class="danger" type="button" disabled={busyAction !== null} onclick={() => deletionTarget && deletionCandidate && deleteWorker(deletionTarget, deletionCandidate)}>
+        {confirmUnrecordedDiscard ? 'Force delete Worker' : 'Delete Worker'}
+      </button>
+    </div>
+  {/if}
+</dialog>
+
 <style>
+  .worker-delete-dialog {
+    box-sizing: border-box;
+    width: min(32rem, calc(100vw - 2 * var(--space-4)));
+    max-height: calc(100dvh - 2 * var(--space-4));
+    overflow: auto;
+    padding: var(--space-4);
+    border: 1px solid var(--line);
+    color: var(--text);
+    background: var(--bg);
+    font-size: var(--font-size-body);
+    line-height: var(--line-height-body);
+    overflow-wrap: anywhere;
+  }
+  .worker-delete-dialog h2 { font-size: var(--font-size-body); color: var(--text-strong); }
+  .worker-delete-dialog p, .discard-choice { margin-block: var(--space-3); }
+  .discard-choice { display: flex; align-items: start; gap: var(--space-2); }
+  .discard-choice input { flex: none; }
+  .delete-dialog-actions { display: flex; flex-wrap: wrap; justify-content: end; gap: var(--space-2); }
+  .delete-dialog-actions button {
+    padding: var(--space-2) var(--space-3);
+    border: 1px solid var(--line);
+    border-radius: var(--radius-soft);
+    background: var(--bg-raised);
+    color: var(--text-strong);
+    font: inherit;
+    cursor: pointer;
+  }
+  .delete-dialog-actions button.danger { color: var(--danger); border-color: var(--danger); }
+  .delete-dialog-actions button:hover:not(:disabled) { background: var(--interactive-hover); }
+  .delete-dialog-actions button:active:not(:disabled) { background: var(--bg-subtle); }
+  .delete-dialog-actions button:focus-visible, .discard-choice input:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+  .delete-dialog-actions button:disabled { opacity: 0.5; cursor: not-allowed; }
+
   .workers-page {
     min-width: 0;
     grid-template-columns: minmax(0, 1fr);
