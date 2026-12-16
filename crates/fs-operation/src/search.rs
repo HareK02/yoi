@@ -356,6 +356,7 @@ pub fn run_grep(
         truncated: false,
     };
     if head_limit == 0 {
+        report.truncated = true;
         return Ok(report.into_result(root));
     }
     let mut matching_files_seen = 0;
@@ -424,14 +425,24 @@ pub fn run_grep(
 
     let mut visited = 0_usize;
     let mut source_bytes_remaining = crate::MAX_GREP_SOURCE_BYTES;
-    let mut descriptor_ignores = traversal
-        .as_ref()
-        .map(|_| DescriptorIgnores::grep(root, logical_walk_root, access))
-        .transpose()?;
+    let scope = crate::walk::ScanScope {
+        access,
+        base: &base,
+        resolved_base: &resolved_base,
+    };
     let mut walk = if traversal.is_some() {
-        crate::walk::Walk::descriptor(logical_walk_root, access)
+        if !logical_walk_root.starts_with(&base) {
+            return Err(FsError::InvalidArgument(
+                "descriptor traversal returned a path outside its search base".to_string(),
+            ));
+        }
+        crate::walk::Walk::descriptor(
+            logical_walk_root,
+            access,
+            DescriptorIgnores::grep(root, logical_walk_root, access)?,
+        )
     } else {
-        crate::walk::Walk::Plain(walker.build())
+        crate::walk::Walk::plain(&mut walker, scope, false)
     };
     while let Some(entry) = walk.next() {
         let entry = entry?;
@@ -450,41 +461,13 @@ pub fn run_grep(
             continue;
         }
         let file_type = entry.kind;
-        if let Some(ignores) = descriptor_ignores.as_mut() {
-            let relative = path.strip_prefix(&base).map_err(|_| {
-                FsError::InvalidArgument(
-                    "descriptor traversal returned a path outside its search base".to_string(),
-                )
-            })?;
-            let is_dir = file_type.is_some_and(|kind| kind.is_dir());
-            if path != logical_walk_root
-                && (relative.components().any(|component| {
-                    component
-                        .as_os_str()
-                        .to_str()
-                        .is_some_and(|name| name.starts_with('.'))
-                }) || ignores.is_ignored(&path, is_dir))
-            {
-                if is_dir {
-                    walk.skip_current_dir();
-                }
-                continue;
-            }
-            if is_dir {
-                ignores.load_directory(&path, access)?;
-                continue;
-            }
-            if !direct_file_selected(&path, overrides.as_ref(), types.as_ref()) {
-                continue;
-            }
+        if traversal.is_some() && !direct_file_selected(&path, overrides.as_ref(), types.as_ref()) {
+            continue;
         }
         if !file_type.map(|kind| kind.is_file()).unwrap_or(false) {
             continue;
         }
-        let readable = access
-            .resolve_access_path(&path)
-            .is_ok_and(|resolved| access.is_readable_paths(&path, &resolved));
-        if !readable {
+        if scope.resolve(&path, false)?.is_none() {
             continue;
         }
         if scan_path(
@@ -529,6 +512,9 @@ fn scan_path(
     let resolved = access
         .resolve_access_path(path)
         .map_err(|error| FsError::io(path, error))?;
+    if !access.is_readable_paths(path, &resolved) {
+        return Err(FsError::OutOfScope(path.into()));
+    }
     let reader = access
         .open_read_file(path, &resolved)
         .map_err(|error| FsError::io(path, error))?;

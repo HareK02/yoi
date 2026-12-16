@@ -833,3 +833,204 @@ async fn checkout_search_preserves_current_provider_scope_and_rejects_symlink_es
     request.output_root = path("child");
     assert!(source.checkout_search(request).await.is_err());
 }
+
+#[tokio::test]
+async fn scoped_scan_propagates_only_authorized_os_denials() {
+    use std::os::unix::fs::PermissionsExt;
+    let root = fixture();
+    let parent = WorkdirToolBroker::new(Arc::new(LocalWorkdirSession::new(
+        manifest::Scope::writable(root.path()).unwrap(),
+        root.path().into(),
+    )));
+    let child = parent
+        .scope(scope(
+            vec![rule("child", false), rule("child/keep", true)],
+            "child",
+        ))
+        .await
+        .unwrap();
+    let session = child.tool_session();
+    for name in ["denied/deep/secret.txt", "keep/yes.txt"] {
+        let path = root.path().join("child").join(name);
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0)).unwrap();
+        if name.starts_with("denied") {
+            verify_sparse(&*session).await;
+            continue;
+        }
+        if std::fs::File::open(&path).is_ok() {
+            eprintln!("mode 000 is readable; OS denial unavailable");
+            return;
+        }
+        let glob = session
+            .glob(GlobRequest {
+                path: WorkdirPath::root(),
+                pattern: "**/*.txt".into(),
+                limit: 100,
+            })
+            .await
+            .unwrap_err();
+        let grep = session
+            .grep(grep(GrepOutputMode::Content))
+            .await
+            .unwrap_err();
+        for error in [glob, grep] {
+            assert_eq!(
+                error.denial_reason(),
+                Some(WorkdirDenialReason::OsPermissionDenied)
+            );
+            assert!(!error.to_string().contains("yes.txt"));
+        }
+    }
+}
+
+#[tokio::test]
+async fn sparse_scan_reports_failed_ancestor_only_when_needed_to_reach_a_grant() {
+    use std::os::unix::fs::PermissionsExt;
+    let root = tempfile::tempdir().unwrap();
+    let root = root.path();
+    let grant = |name: &str, recursive| manifest::ScopeRule {
+        target: root.join(name),
+        recursive,
+        permission: manifest::Permission::Read,
+        symlink_policy: Default::default(),
+    };
+    let scope = manifest::Scope::from_config(&manifest::ScopeConfig {
+        allow: vec![
+            grant("", false),
+            grant("a/bridge/deep", true),
+            grant("a/ignored/deep", true),
+        ],
+        deny: vec![],
+    })
+    .unwrap();
+    std::fs::write(root.join(".ignore"), "ignored/\n").unwrap();
+    for name in ["bridge", "excluded", "ignored"] {
+        let dir = root.join("a").join(name).join("deep");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("hit.txt"), "needle").unwrap();
+    }
+    let session = LocalWorkdirSession::new(scope, root.into());
+    let scan = async |base: &str| {
+        let glob = session
+            .glob(GlobRequest {
+                path: path(base),
+                pattern: "**/*.txt".into(),
+                limit: 100,
+            })
+            .await;
+        let grep = session
+            .grep(GrepRequest {
+                path: path(base),
+                ..grep(GrepOutputMode::Content)
+            })
+            .await;
+        [glob.map(|r| r.paths), grep.map(|r| r.paths)]
+    };
+    for name in ["excluded", "ignored", "bridge"] {
+        let dir = root.join("a").join(name);
+        let permissions = dir.metadata().unwrap().permissions();
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o111)).unwrap();
+        let denied = dir
+            .read_dir()
+            .is_err_and(|e| e.kind() == std::io::ErrorKind::PermissionDenied);
+        let results = scan("").await;
+        let direct = scan("a/bridge/deep").await;
+        std::fs::set_permissions(dir, permissions).unwrap();
+        for result in direct {
+            assert_eq!(result.unwrap(), vec![path("a/bridge/deep/hit.txt")]);
+        }
+        for result in results {
+            if denied && name == "bridge" {
+                let error = result.unwrap_err();
+                assert_eq!(
+                    error.denial_reason(),
+                    Some(WorkdirDenialReason::OsPermissionDenied)
+                );
+                assert!(!error.to_string().contains("bridge"));
+            } else {
+                assert_eq!(result.unwrap(), vec![path("a/bridge/deep/hit.txt")]);
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn plain_scan_fully_denied_grant_does_not_expose_ancestor_errors() {
+    use std::os::unix::fs::PermissionsExt;
+    let root = tempfile::tempdir().unwrap();
+    let root = root.path();
+    let parent = root.join("a/bridge");
+    std::fs::create_dir_all(parent.join("deep")).unwrap();
+    std::fs::write(parent.join("deep/hit.txt"), "needle").unwrap();
+    std::fs::write(root.join("visible.txt"), "needle").unwrap();
+    for symlink_policy in [
+        manifest::SymlinkPolicy::Logical,
+        manifest::SymlinkPolicy::Resolved,
+    ] {
+        let rule = |name: &str, recursive| manifest::ScopeRule {
+            target: root.join(name),
+            recursive,
+            permission: manifest::Permission::Read,
+            symlink_policy,
+        };
+        let scope = manifest::Scope::from_config(&manifest::ScopeConfig {
+            allow: vec![rule("", false), rule("a/bridge/deep", true)],
+            deny: vec![rule("a/bridge/deep", true)],
+        })
+        .unwrap();
+        let session = LocalWorkdirSession::new(scope, root.into());
+        let original = parent.metadata().unwrap().permissions();
+        std::fs::set_permissions(&parent, std::fs::Permissions::from_mode(0o111)).unwrap();
+        let glob = session
+            .glob(GlobRequest {
+                path: path(""),
+                pattern: "**/*.txt".into(),
+                limit: 100,
+            })
+            .await;
+        let grep = session.grep(grep(GrepOutputMode::Content)).await;
+        std::fs::set_permissions(&parent, original).unwrap();
+        assert_eq!(glob.unwrap().paths, vec![path("visible.txt")]);
+        assert_eq!(grep.unwrap().paths, vec![path("visible.txt")]);
+    }
+}
+
+#[tokio::test]
+async fn plain_scan_shallow_resolved_scope_keeps_file_links_and_their_open_errors() {
+    use std::os::unix::fs::{PermissionsExt, symlink};
+    let root = tempfile::tempdir().unwrap();
+    let root = root.path();
+    let file = root.join("visible.txt");
+    std::fs::write(&file, "needle").unwrap();
+    std::fs::create_dir(root.join("a")).unwrap();
+    symlink("../visible.txt", root.join("a/alias.txt")).unwrap();
+    symlink("a", root.join("dir-link")).unwrap();
+    let scope = manifest::Scope::from_config(&manifest::ScopeConfig {
+        allow: vec![manifest::ScopeRule {
+            target: root.into(),
+            recursive: false,
+            permission: manifest::Permission::Read,
+            symlink_policy: manifest::SymlinkPolicy::Resolved,
+        }],
+        deny: vec![],
+    })
+    .unwrap();
+    let session = LocalWorkdirSession::new(scope, root.into());
+    let scan = async || {
+        session
+            .glob(GlobRequest {
+                path: path(""),
+                pattern: "**/alias.txt".into(),
+                limit: 100,
+            })
+            .await
+    };
+    assert_eq!(scan().await.unwrap().paths, vec![path("a/alias.txt")]);
+    std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0)).unwrap();
+    if std::fs::File::open(file).is_err_and(|e| e.kind() == std::io::ErrorKind::PermissionDenied) {
+        assert_eq!(
+            scan().await.unwrap_err().denial_reason(),
+            Some(WorkdirDenialReason::OsPermissionDenied)
+        );
+    }
+}
