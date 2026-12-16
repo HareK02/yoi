@@ -49,6 +49,9 @@ fn old_database(conn: &Connection, count: usize) {
     )
     .unwrap();
     conn.execute_batch("COMMIT").unwrap();
+    // Only the committed legacy rows are migration inputs. Keep their setup
+    // transaction separate from the migration and its rollback boundary.
+    let plans = conn.unchecked_transaction().unwrap();
     for index in 0..count {
         let workspace = if index % 2 == 0 { "w" } else { "other" };
         let kind = [
@@ -62,8 +65,9 @@ fn old_database(conn: &Connection, count: usize) {
             "accepted_plan",
             "unknown-retained-kind",
         ][index % 9];
-        conn.execute("INSERT INTO typed_ticket_orchestration_plans VALUES (?1,'t',?2,?3,?4,?5,?6,?7,?8,?9,'old-author','old-time')",params![workspace,format!("old-{index:04}"),kind,Some("dependency"),Some("固有決定\n``` and Unicode 🐇"),if index%2==0{Some("unique requirement")}else{None},Some("work/old"),Some("old workdir"),Some("Never treat as active approval")]).unwrap();
+        plans.execute("INSERT INTO typed_ticket_orchestration_plans VALUES (?1,'t',?2,?3,?4,?5,?6,?7,?8,?9,'old-author','old-time')",params![workspace,format!("old-{index:04}"),kind,Some("dependency"),Some("固有決定\n``` and Unicode 🐇"),if index%2==0{Some("unique requirement")}else{None},Some("work/old"),Some("old workdir"),Some("Never treat as active approval")]).unwrap();
     }
+    plans.commit().unwrap();
 }
 
 fn rows(conn: &Connection, table: &str) -> Vec<Vec<Value>> {
