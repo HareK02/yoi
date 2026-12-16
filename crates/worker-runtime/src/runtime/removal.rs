@@ -584,7 +584,7 @@ impl Runtime {
                     "Subject lifecycle is unresolved".into(),
                 ));
             }
-            if let Some((saved, _)) = state
+            if let Some((saved, receipt)) = state
                 .subject_release_operations
                 .get(&(request.worker_id, request.operation_id.clone()))
             {
@@ -595,6 +595,16 @@ impl Runtime {
                     return Err(RuntimeError::InvalidRequest(
                         "different Subject release is retained".into(),
                     ));
+                }
+                // Never reconstruct Controller ownership, publish a scope, clean up a
+                // fence, or persist anything on an observation.
+                if request.action == Action::Observe {
+                    return Ok(runtime_api::SubjectReleaseResponse {
+                        binding_id: saved.binding_id.clone(),
+                        operation_id: saved.operation_id.clone(),
+                        state: *receipt,
+                        recording_scope: None,
+                    });
                 }
             } else if request.action != Action::Reserve {
                 return Err(RuntimeError::InvalidRequest(
