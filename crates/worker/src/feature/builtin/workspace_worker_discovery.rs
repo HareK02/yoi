@@ -24,7 +24,7 @@ const DEFAULT_LIMIT: usize = 50;
 const MAX_LIMIT: usize = 100;
 const INSTRUCTION_ID: &str = "workspace-worker-discovery.policy";
 const PROMPT_REF: &str = "common.workspace_worker_discovery";
-const DESCRIPTION: &str = "List or directly find Workspace-visible Workers through Backend authority. Results include each W-key and the typed runtime_worker target needed by later Worker control calls, but do not grant control authority.";
+const DESCRIPTION: &str = "List or directly find Workspace-visible Workers through Backend authority. Results include each W-key and the typed runtime_worker target needed by later Worker control calls, but do not grant control authority. Follow next_cursor with unchanged query and limit. Pages reflect current visibility; a miss does not prove stop or deletion. For a known Worker, check its exact W-key on a fresh query.";
 
 fn instruction() -> FeatureInstructionDeclaration {
     FeatureInstructionDeclaration::new(

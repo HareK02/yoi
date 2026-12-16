@@ -2292,6 +2292,13 @@ pub trait ControlPlaneStore: Send + Sync + WorkspaceDeletionStore {
         workspace_id: &str,
         limit: usize,
     ) -> Result<Vec<WorkerRegistryRecord>>;
+    fn worker_discovery_candidates(
+        &self,
+        workspace_id: &str,
+        query: Option<&str>,
+        after: &str,
+        limit: usize,
+    ) -> Result<Vec<WorkerRegistryProjectionRecord>>;
     fn worker_registry_projection_snapshot(
         &self,
         workspace_id: &str,
@@ -9035,6 +9042,48 @@ impl ControlPlaneStore for SqliteWorkspaceStore {
             )?;
             rows.collect::<std::result::Result<Vec<_>, _>>()
                 .map_err(Error::from)
+        })
+    }
+
+    fn worker_discovery_candidates(
+        &self,
+        workspace_id: &str,
+        query: Option<&str>,
+        after: &str,
+        limit: usize,
+    ) -> Result<Vec<WorkerRegistryProjectionRecord>> {
+        self.with_conn(|conn| {
+            // Only Workspace registry members project as backend_registry. Do not
+            // enumerate Runtime internals or dangling key reservations. Registry
+            // display_name supplies both name and label. Match worker_resource_id's
+            // exact encoding; a missing key is corruption, not a negative lookup.
+            let mut statement = conn.prepare(
+                "SELECT w.runtime_id, w.worker_id, k.resource_key
+                 FROM worker_registry w LEFT JOIN workspace_resource_keys k
+                   ON k.workspace_id = w.workspace_id AND k.resource_kind = 'worker'
+                  AND k.resource_id = hex(w.runtime_id) || ':' || hex(w.worker_id)
+                 WHERE w.workspace_id = ?1
+                   AND (k.resource_key IS NULL OR (k.resource_key > ?2
+                        AND (?3 IS NULL OR w.display_name = ?3 OR k.resource_key = ?3)))
+                 ORDER BY k.resource_key LIMIT ?4",
+            )?;
+            // The narrow lookup can scan the Workspace (names aren't indexed).
+            // Keep this statement live for one read snapshot and only materialize
+            // observations for a page plus one matching lookahead.
+            let mut rows = statement.query(params![workspace_id, after, query, limit])?;
+            let mut records = Vec::new();
+            while let Some(row) = rows.next()? {
+                let worker =
+                    RuntimeWorkerRef::new(row.get::<_, String>(0)?, row.get::<_, String>(1)?);
+                let key: String = row.get(2)?;
+                let record = read_worker_registry_projection(conn, workspace_id, &worker)?
+                    .filter(|record| record.resource_key.as_deref() == Some(key.as_str()))
+                    .ok_or_else(|| {
+                        Error::Store("Worker discovery projection unavailable".into())
+                    })?;
+                records.push(record);
+            }
+            Ok(records)
         })
     }
 

@@ -26543,54 +26543,60 @@ async fn discover_workspace_workers(
             )));
         }
     };
-    let filter_fingerprint = workspace_worker_discovery_filter_fingerprint(query);
-    let offset = query_cursor_offset(cursor.as_deref(), filter_fingerprint).map_err(|()| {
-        ApiError::from(Error::InvalidInput(
-            "invalid_workspace_worker_discovery_cursor".to_string(),
-        ))
-    })?;
-    let workers = api
-        .store
+    // A cursor resumes after the last public key, not a count of rows that may
+    // have disappeared. Each request observes current membership, not a frozen
+    // snapshot. Never reinterpret a v1 offset from the truncated list.
+    let filter_fingerprint =
+        workspace_worker_discovery_filter_fingerprint(&workspace_id, query, limit);
+    let after = discovery_after_key(cursor.as_deref(), filter_fingerprint)
+        .map_err(|()| {
+            ApiError::from(Error::InvalidInput(
+                "invalid_workspace_worker_discovery_cursor".to_string(),
+            ))
+        })?
+        .to_owned();
+    let query = query.map(str::to_owned);
+    api.store
         .db_executor()
-        .run(move || workers_response(api))
-        .await?;
-    Ok(workspace_worker_discovery_page(
-        workers.items,
-        query,
-        offset,
-        limit,
-        filter_fingerprint,
-    ))
+        .run(move || {
+            let projections = api.store.worker_discovery_candidates(
+                &workspace_id,
+                query.as_deref(),
+                &after,
+                limit + 1,
+            )?;
+            let mut workers = Vec::with_capacity(projections.len());
+            for projection in projections {
+                let mut summary = worker_summary_from_projection(&projection)
+                    .unwrap_or_else(|| worker_summary_from_registry(&projection.registry));
+                apply_worker_singleton_status(&api, &mut summary)?;
+                let key = projection
+                    .resource_key
+                    .ok_or_else(|| Error::Store("Worker discovery key unavailable".into()))?;
+                workers.push(workspace_worker_summary(summary, key, Vec::new()));
+            }
+            Ok(workspace_worker_discovery_page(
+                workers,
+                limit,
+                filter_fingerprint,
+            ))
+        })
+        .await
 }
 
 fn workspace_worker_discovery_page(
     workers: Vec<server_api::WorkerSummary>,
-    query: Option<&str>,
-    offset: usize,
     limit: usize,
     filter_fingerprint: u64,
 ) -> WorkspaceWorkerDiscoveryPage {
-    let mut workers = workers
-        .into_iter()
-        .filter(|worker| {
-            matches!(
-                worker.workspace.visibility.as_str(),
-                "workspace_scoped" | "backend_registry"
-            )
-        })
-        .filter(|worker| {
-            query.is_none_or(|query| {
-                worker.resource_key == query
-                    || worker.display_name == query
-                    || worker.label == query
-            })
-        })
-        .collect::<Vec<_>>();
-    workers.sort_by(|left, right| left.resource_key.cmp(&right.resource_key));
-    let total = workers.len();
-    let page = workers
-        .into_iter()
-        .skip(offset)
+    let mut visible = workers.into_iter().filter(|worker| {
+        matches!(
+            worker.workspace.visibility.as_str(),
+            "workspace_scoped" | "backend_registry"
+        )
+    });
+    let page = visible
+        .by_ref()
         .take(limit)
         .map(|worker| WorkspaceWorkerDiscoveryItem {
             subject: WorkspaceWorkerSubject::RuntimeWorker {
@@ -26603,37 +26609,47 @@ fn workspace_worker_discovery_page(
             status: Some(worker.state),
         })
         .collect::<Vec<_>>();
-    let next_offset = offset.saturating_add(page.len());
+    let next_cursor = visible
+        .next()
+        .and_then(|_| page.last())
+        .map(|last| format!("v2:{}:{filter_fingerprint:016x}", last.resource_key));
     WorkspaceWorkerDiscoveryPage {
         workers: page,
-        next_cursor: (next_offset < total)
-            .then(|| format!("v1:{next_offset}:{filter_fingerprint:016x}")),
+        next_cursor,
     }
 }
 
-fn query_cursor_offset(
+fn discovery_after_key(
     cursor: Option<&str>,
     filter_fingerprint: u64,
-) -> std::result::Result<usize, ()> {
+) -> std::result::Result<&str, ()> {
     let Some(cursor) = cursor else {
-        return Ok(0);
+        return Ok("");
     };
-    let mut parts = cursor.split(':');
-    match (parts.next(), parts.next(), parts.next(), parts.next()) {
-        (Some("v1"), Some(offset), Some(fingerprint), None)
-            if u64::from_str_radix(fingerprint, 16).ok() == Some(filter_fingerprint) =>
-        {
-            offset.parse().map_err(|_| ())
-        }
-        _ => Err(()),
+    let (key, fingerprint) = cursor
+        .strip_prefix("v2:")
+        .and_then(|rest| rest.split_once(':'))
+        .ok_or(())?;
+    if fingerprint != format!("{filter_fingerprint:016x}")
+        || !key.strip_prefix("W-").is_some_and(|id| {
+            !id.starts_with('0')
+                && id.parse::<u64>().is_ok()
+                && id.bytes().all(|b| b.is_ascii_digit())
+        })
+    {
+        return Err(());
     }
+    Ok(key)
 }
 
-fn workspace_worker_discovery_filter_fingerprint(query: Option<&str>) -> u64 {
+fn workspace_worker_discovery_filter_fingerprint(
+    workspace_id: &str,
+    query: Option<&str>,
+    limit: usize,
+) -> u64 {
     use std::hash::{Hash, Hasher};
-
     let mut hasher = std::collections::hash_map::DefaultHasher::new();
-    query.hash(&mut hasher);
+    (workspace_id, query, limit).hash(&mut hasher);
     hasher.finish()
 }
 
@@ -36380,11 +36396,10 @@ async fn list_host_workers(
         .await
 }
 
-fn project_workspace_worker_with_attachments(
+fn apply_worker_singleton_status(
     api: &WorkspaceApi,
-    mut summary: InternalWorkerSummary,
-    workdir_attachments: Vec<server_api::WorkerWorkdirAttachmentSummary>,
-) -> ApiResult<server_api::WorkerSummary> {
+    summary: &mut InternalWorkerSummary,
+) -> ApiResult<()> {
     match api
         .store
         .require_current_worker_singleton_owner(&api.config.workspace_id, &summary.worker)
@@ -36412,6 +36427,15 @@ fn project_workspace_worker_with_attachments(
         }
         Err(error) => return Err(error.into()),
     }
+    Ok(())
+}
+
+fn project_workspace_worker_with_attachments(
+    api: &WorkspaceApi,
+    mut summary: InternalWorkerSummary,
+    workdir_attachments: Vec<server_api::WorkerWorkdirAttachmentSummary>,
+) -> ApiResult<server_api::WorkerSummary> {
+    apply_worker_singleton_status(api, &mut summary)?;
     let resource_key = api
         .store
         .worker_resource_key(&api.config.workspace_id, &summary.worker)?
@@ -65914,6 +65938,62 @@ mod tests {
         assert_eq!(valid.status(), StatusCode::OK);
     }
 
+    // Real SQLite and production post-auth handler; deliberately make W-1 older
+    // than every other record, independent of clock resolution or insertion ties.
+    #[tokio::test]
+    async fn worker_discovery_finds_old_matches_and_pages_past_list_limit() {
+        let workspace = tempfile::tempdir().unwrap();
+        let api = test_api(workspace.path()).await;
+        seed_worker_source_member(&api, "runtime-test", "oldest");
+        api.config_store
+            .with_conn(|conn| {
+                conn.execute("UPDATE worker_registry SET updated_at = '0'", [])?;
+                Ok(())
+            })
+            .unwrap();
+        let discover = |query: Option<&str>, cursor| {
+            discover_workspace_workers(
+                api.clone(),
+                TEST_WORKSPACE_ID.into(),
+                server_api::WorkspaceWorkerDiscoveryQuery {
+                    query: query.map(str::to_owned),
+                    cursor,
+                    limit: Some(100),
+                },
+                true,
+            )
+        };
+        for n in 2..=201 {
+            seed_worker_source_member(&api, "runtime-test", &format!("peer-{n}"));
+            if n < 199 {
+                continue;
+            }
+            let by_name = discover(Some("oldest"), None).await.unwrap();
+            let by_key = discover(Some("W-1"), None).await.unwrap();
+            let mut keys = vec![];
+            let mut cursor = None;
+            for _ in 0..3 {
+                let page = discover(None, cursor).await.unwrap();
+                keys.extend(page.workers.into_iter().map(|item| item.resource_key));
+                cursor = page.next_cursor;
+                if cursor.is_none() {
+                    break;
+                }
+                assert!(keys.len() < n && keys.len() % 100 == 0 && !keys.is_empty());
+            }
+            assert!(cursor.is_none());
+            assert_eq!(
+                (by_name.workers.len(), by_key.workers.len(), keys.len()),
+                (1, 1, n)
+            );
+            assert_eq!(by_name.workers[0].resource_key, "W-1");
+            assert_eq!(by_key.workers[0].display_name, "oldest");
+            let mut expected = (1..=n).map(|i| format!("W-{i}")).collect::<Vec<_>>();
+            expected.sort();
+            assert_eq!(keys, expected);
+        }
+    }
+
     #[test]
     fn workspace_worker_discovery_filters_internal_workers_and_paginates_typed_subjects() {
         fn summary(
@@ -65955,53 +66035,98 @@ mod tests {
             }
         }
 
-        let fingerprint = workspace_worker_discovery_filter_fingerprint(None);
-        let first = workspace_worker_discovery_page(
-            vec![
-                summary("W-3", "internal", "service", "backend_internal"),
-                summary("W-2", "worker-b", "beta", "workspace_scoped"),
-                summary("W-1", "worker-a", "alpha", "workspace_scoped"),
-            ],
-            None,
-            0,
-            1,
-            fingerprint,
-        );
+        let fingerprint = workspace_worker_discovery_filter_fingerprint(TEST_WORKSPACE_ID, None, 1);
+        let public = || summary("W-2", "worker-b", "beta", "workspace_scoped");
+        let hidden = || summary("W-1", "internal", "service", "backend_internal");
+        let mut workers = (0..200).map(|_| hidden()).collect::<Vec<_>>();
+        workers.extend([
+            public(),
+            summary("W-3", "worker-c", "gamma", "backend_registry"),
+        ]);
+        let first = workspace_worker_discovery_page(workers, 1, fingerprint);
         assert_eq!(first.workers.len(), 1);
-        assert_eq!(first.workers[0].resource_key, "W-1");
         assert_eq!(
             first.workers[0].subject,
             WorkspaceWorkerSubject::RuntimeWorker {
                 runtime_id: "runtime-test".to_string(),
-                worker_id: "worker-a".to_string(),
+                worker_id: "worker-b".to_string(),
             }
         );
-        let cursor = first.next_cursor.as_deref().unwrap();
-        let offset = query_cursor_offset(Some(cursor), fingerprint).unwrap();
-        let second = workspace_worker_discovery_page(
+        let cursor = first.next_cursor.as_deref();
+        assert_eq!(discovery_after_key(cursor, fingerprint), Ok("W-2"));
+        let without_hidden = workspace_worker_discovery_page(
             vec![
-                summary("W-3", "internal", "service", "backend_internal"),
-                summary("W-2", "worker-b", "beta", "workspace_scoped"),
-                summary("W-1", "worker-a", "alpha", "workspace_scoped"),
+                public(),
+                summary("W-3", "worker-c", "gamma", "backend_registry"),
             ],
-            None,
-            offset,
             1,
             fingerprint,
         );
-        assert_eq!(second.workers[0].resource_key, "W-2");
-        assert!(second.next_cursor.is_none());
-
-        let lookup_fingerprint = workspace_worker_discovery_filter_fingerprint(Some("beta"));
-        let lookup = workspace_worker_discovery_page(
-            vec![summary("W-2", "worker-b", "beta", "workspace_scoped")],
-            Some("beta"),
-            0,
-            10,
-            lookup_fingerprint,
+        assert_eq!(first, without_hidden);
+        assert!(
+            workspace_worker_discovery_page(vec![public(), hidden()], 1, fingerprint)
+                .next_cursor
+                .is_none()
         );
-        assert_eq!(lookup.workers[0].resource_key, "W-2");
-        assert!(query_cursor_offset(Some(cursor), lookup_fingerprint).is_err());
+        for changed in [
+            workspace_worker_discovery_filter_fingerprint("other", None, 1),
+            workspace_worker_discovery_filter_fingerprint(TEST_WORKSPACE_ID, None, 2),
+        ] {
+            assert!(discovery_after_key(cursor, changed).is_err());
+        }
+        assert!(
+            discovery_after_key(Some(&format!("v1:1:{fingerprint:016x}")), fingerprint).is_err()
+        );
+    }
+
+    #[tokio::test]
+    async fn worker_discovery_resumes_matching_keys_and_surfaces_read_failure() {
+        let workspace = tempfile::tempdir().unwrap();
+        let api = test_api(workspace.path()).await;
+        for runtime in ["one", "two", "three"] {
+            seed_worker_source_member(&api, runtime, "same");
+        }
+        let find = |name: &str, cursor| {
+            discover_workspace_workers(
+                api.clone(),
+                TEST_WORKSPACE_ID.into(),
+                server_api::WorkspaceWorkerDiscoveryQuery {
+                    query: Some(name.to_owned()),
+                    cursor,
+                    limit: Some(1),
+                },
+                true,
+            )
+        };
+        let zero = find("sam", None).await.unwrap();
+        assert!(zero.workers.is_empty() && zero.next_cursor.is_none());
+        let first = find("same", None).await.unwrap();
+        assert_eq!(first.workers[0].resource_key, "W-1");
+        let cursor = first.next_cursor.unwrap();
+        assert_eq!(
+            find("other", Some(cursor.clone()))
+                .await
+                .unwrap_err()
+                .into_response()
+                .status(),
+            StatusCode::BAD_REQUEST
+        );
+        api.store
+            .delete_worker_registry(TEST_WORKSPACE_ID, &RuntimeWorkerRef::new("one", "same"))
+            .unwrap();
+        let second = find("same", Some(cursor)).await.unwrap();
+        assert_eq!(second.workers[0].resource_key, "W-2");
+        let next = second.next_cursor.unwrap();
+        let third = find("same", Some(next.clone())).await.unwrap();
+        assert_eq!(third.workers[0].resource_key, "W-3");
+        assert!(third.next_cursor.is_none());
+        api.config_store
+            .with_conn(|conn| {
+                conn.execute_batch("DROP TABLE worker_registry_observations")?;
+                Ok(())
+            })
+            .unwrap();
+        assert!(find("same", Some(next)).await.is_err());
     }
 
     #[tokio::test]
@@ -66018,13 +66143,18 @@ mod tests {
             .unwrap();
         assert!(before.is_empty());
 
-        let discovered = workspace_worker_discovery_page(
-            workers_response(api.clone()).unwrap().items,
-            Some("worker-target"),
-            0,
-            10,
-            workspace_worker_discovery_filter_fingerprint(Some("worker-target")),
-        );
+        let discovered = discover_workspace_workers(
+            api.clone(),
+            TEST_WORKSPACE_ID.into(),
+            server_api::WorkspaceWorkerDiscoveryQuery {
+                query: Some("worker-target".into()),
+                cursor: None,
+                limit: Some(10),
+            },
+            true,
+        )
+        .await
+        .unwrap();
         assert_eq!(discovered.workers.len(), 1);
         let WorkspaceWorkerSubject::RuntimeWorker {
             runtime_id,
@@ -66072,54 +66202,55 @@ mod tests {
             )
             .unwrap()
             .unwrap();
-        let target = format!(
-            "/api/w/{TEST_WORKSPACE_ID}/worker-discovery/workers?limit=1&query={target_key}"
-        );
+        let path = format!("/api/w/{TEST_WORKSPACE_ID}/worker-discovery/workers?limit=1");
         let signer = worker_runtime::auth::RuntimeRequestSourceSigner::from_identity(&identity);
-        let issue = |permission| {
-            signer
+        let request = |target: &str, permission| {
+            let proof = signer
                 .issue(
                     "server-test",
                     TEST_WORKSPACE_ID,
                     Some("worker-caller"),
                     permission,
                     "GET",
-                    &target,
+                    target,
                     b"",
                     i64::try_from(worker_runtime::auth::unix_now_seconds()).unwrap_or(i64::MAX),
                     30,
                 )
+                .unwrap();
+            Request::builder()
+                .uri(target)
+                .header(
+                    worker_runtime::auth::RUNTIME_REQUEST_SOURCE_PROOF_HEADER,
+                    proof,
+                )
+                .body(Body::empty())
                 .unwrap()
         };
-        let app = build_router(api);
-
+        let app = build_router(api.clone());
         let generic = app
             .clone()
-            .oneshot(
-                Request::builder()
-                    .uri(&target)
-                    .header(
-                        worker_runtime::auth::RUNTIME_REQUEST_SOURCE_PROOF_HEADER,
-                        issue(worker_runtime::auth::WORKSPACE_REQUEST_PERMISSION),
-                    )
-                    .body(Body::empty())
-                    .unwrap(),
-            )
+            .oneshot(request(
+                &path,
+                worker_runtime::auth::WORKSPACE_REQUEST_PERMISSION,
+            ))
             .await
             .unwrap();
         assert_eq!(generic.status(), StatusCode::UNAUTHORIZED);
-
+        let permission = worker_runtime::auth::WORKSPACE_WORKER_DISCOVERY_PERMISSION;
+        let first = app
+            .clone()
+            .oneshot(request(&path, permission))
+            .await
+            .unwrap();
+        assert_eq!(first.status(), StatusCode::OK);
+        let page: WorkspaceWorkerDiscoveryPage =
+            serde_json::from_slice(&to_bytes(first.into_body(), usize::MAX).await.unwrap())
+                .unwrap();
+        let continuation = format!("{path}&cursor={}", page.next_cursor.unwrap());
         let response = app
-            .oneshot(
-                Request::builder()
-                    .uri(&target)
-                    .header(
-                        worker_runtime::auth::RUNTIME_REQUEST_SOURCE_PROOF_HEADER,
-                        issue(worker_runtime::auth::WORKSPACE_WORKER_DISCOVERY_PERMISSION),
-                    )
-                    .body(Body::empty())
-                    .unwrap(),
-            )
+            .clone()
+            .oneshot(request(&continuation, permission))
             .await
             .unwrap();
         assert_eq!(response.status(), StatusCode::OK);
@@ -66129,6 +66260,21 @@ mod tests {
         assert_eq!(body.workers.len(), 1);
         assert_eq!(body.workers[0].resource_key, target_key);
         assert!(body.next_cursor.is_none());
+
+        // Sign the same continuation afresh after the caller loses membership.
+        api.store
+            .delete_worker_registry(
+                TEST_WORKSPACE_ID,
+                &RuntimeWorkerRef::new("runtime-test", "worker-caller"),
+            )
+            .unwrap();
+        let denied = app
+            .oneshot(request(&continuation, permission))
+            .await
+            .unwrap();
+        assert_eq!(denied.status(), StatusCode::UNAUTHORIZED);
+        let bytes = to_bytes(denied.into_body(), usize::MAX).await.unwrap();
+        assert!(!String::from_utf8_lossy(&bytes).contains("worker-target"));
     }
 
     #[tokio::test]
