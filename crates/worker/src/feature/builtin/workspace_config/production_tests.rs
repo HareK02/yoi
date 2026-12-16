@@ -366,6 +366,12 @@ impl WorkspaceClient for Router {
                     nodes,
                 };
                 match state.malformed_observe_reply {
+                    Some("empty") => result.nodes.clear(),
+                    Some("invalid-root") => result.nodes[0].kind = WorkspaceConfigNodeKind::Missing,
+                    Some("no-parent") if request.depth > 0 => {
+                        result.nodes.retain(|n| !n.path.is_empty())
+                    }
+                    Some("no-parent") => {}
                     Some("connection") => {
                         result.connection_id = "secret-token /private/host/config".into()
                     }
@@ -1991,4 +1997,66 @@ async fn current_denial_body_in_service_outage_does_not_hide_the_failure() {
     assert!(error.contains("pre-call projection"));
     assert_diagnostic(&error, &capture, "UnrecognizedResponse");
     assert_eq!(attach_failure_tests::attach_posts(&client), 0);
+}
+
+#[tokio::test]
+async fn connected_projection_requires_explicit_selected_node_not_just_valid_metadata() {
+    for fault in ["empty", "invalid-root", "no-parent"] {
+        let client = Router::new();
+        let runtime = entrance(client.clone(), true);
+        observe_interface(&runtime, CONTENT_ROOT, false).await;
+        invoke_attach(&runtime, false).await.unwrap();
+        // Explicit Missing on a writable connection remains a create target.
+        observe_interface(&runtime, "/workspace-config/absent.dcdl", true).await;
+        observe_interface(&runtime, CONTENT_ROOT, true).await;
+        client.state.lock().unwrap().malformed_observe_reply = Some(fault);
+        let capture = Capture::default();
+        let path = if fault == "no-parent" {
+            CONTENT_ROOT
+        } else {
+            "/"
+        };
+        let error = runtime
+            .tree(path.into(), 1, true)
+            .with_subscriber(capture.dispatch())
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("discovery") && !error.contains("workspace-config"));
+        let reference = assert_diagnostic(&error, &capture, "InvalidMetadata");
+        if fault != "no-parent" {
+            let call = Capture::default();
+            let error = invoke_attach(&runtime, true)
+                .with_subscriber(call.dispatch())
+                .await
+                .unwrap_err();
+            let public = error.to_string();
+            let history = crate::test_support::reopen_result(agen::tool::ToolResult::from_error(
+                "config-attach",
+                error,
+            ));
+            let agen::Item::ToolResult {
+                summary,
+                content: None,
+                is_error: true,
+                ..
+            } = history
+            else {
+                panic!("expected opaque projection failure")
+            };
+            assert_eq!(summary, public);
+            assert!(
+                summary.contains("pre-call projection") && !summary.contains("workspace-config")
+            );
+            assert_ne!(
+                reference,
+                assert_diagnostic(&summary, &call, "InvalidMetadata")
+            );
+            assert_eq!(
+                runtime.audit().last().unwrap().outcome,
+                crate::wip::WipAuditOutcome::Rejected
+            );
+        }
+        assert_eq!(attach_failure_tests::attach_posts(&client), 1);
+    }
 }

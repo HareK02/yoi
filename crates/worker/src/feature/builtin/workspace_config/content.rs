@@ -125,16 +125,41 @@ fn same_snapshot(
     Ok(())
 }
 
-async fn observe(
+// Publication requires the selected node itself, not just a well-formed
+// subset of descendants. Nonexistent paths have explicit Missing nodes.
+async fn observe_selected(
     backend: &WorkspaceConfigBackend,
     connection: &str,
-    paths: Vec<String>,
+    path: &str,
     depth: u32,
-) -> Result<WorkspaceConfigObserveResponse, ConfigFailure> {
+) -> Result<(WorkspaceConfigObserveResponse, WorkspaceConfigNode), ConfigFailure> {
     let diagnostic = diagnostic("observe", false);
-    observe_diagnosed(backend, connection, paths, depth, diagnostic.clone())
-        .await
-        .map_err(|e| e.diagnosed(&diagnostic))
+    let snapshot = observe_diagnosed(
+        backend,
+        connection,
+        vec![path.into()],
+        depth,
+        diagnostic.clone(),
+    )
+    .await
+    .map_err(|e| e.diagnosed(&diagnostic))?;
+    let node = snapshot
+        .nodes
+        .iter()
+        .find(|node| node.path == path)
+        .filter(|node| !path.is_empty() || node.kind == WorkspaceConfigNodeKind::Directory)
+        .cloned()
+        .ok_or_else(|| {
+            diagnostic.record(Stage::Response, Reason::InvalidMetadata, None);
+            ConfigFailure::new(
+                ConfigFailureOperation::Observe,
+                ConfigFailureStage::Response,
+                ConfigFailureReason::InvalidMetadata,
+                failure(ProtocolErrorCode::Internal, "Invalid selected config node"),
+            )
+            .diagnosed(&diagnostic)
+        })?;
+    Ok((snapshot, node))
 }
 
 async fn observe_diagnosed(
@@ -289,21 +314,13 @@ impl ConfigProvider {
             }
             return Ok(Some(super::wip::entrance(&self.feature)));
         };
-        let Some(snapshot) = stage.visible(
-            observe(
-                &self.backend,
-                &attachment.connection_id,
-                vec![source.clone()],
-                0,
-            )
-            .await,
+        let Some((snapshot, node)) = stage.visible(
+            observe_selected(&self.backend, &attachment.connection_id, &source, 0).await,
         )?
         else {
             return Ok(None);
         };
-        let Some(node) = snapshot.nodes.iter().find(|n| n.path == source).cloned() else {
-            return Ok(None);
-        };
+
         let operations = operations(&node, attachment.access, path == CONTENT_ROOT);
         // Missing nodes are explicit absence observations for safe create, not files.
         if operations.is_empty() && node.kind == WorkspaceConfigNodeKind::Missing {
@@ -389,14 +406,8 @@ impl WipSubtreeProvider for ConfigProvider {
         let Some(Some(attachment)) = stage.visible(self.backend.current_async().await)? else {
             return Ok(Vec::new());
         };
-        let Some(snapshot) = stage.visible(
-            observe(
-                &self.backend,
-                &attachment.connection_id,
-                vec![source.clone()],
-                1,
-            )
-            .await,
+        let Some((snapshot, _)) = stage.visible(
+            observe_selected(&self.backend, &attachment.connection_id, &source, 1).await,
         )?
         else {
             return Ok(Vec::new());
@@ -737,7 +748,7 @@ impl WipOperationHandler for ConfigHandler {
         );
         tokio::time::timeout(
             super::DEADLINE,
-            self.execute(operation, arguments, context, &dispatched, &diagnostic),
+            self.execute(operation, arguments, &dispatched, &diagnostic),
         )
         .await
         .map_err(|_| {
@@ -759,7 +770,6 @@ impl ConfigHandler {
         &self,
         operation: &str,
         arguments: &BTreeMap<String, Value>,
-        context: WipCallContext,
         dispatched: &std::sync::atomic::AtomicBool,
         operation_diagnostic: &Diagnostic,
     ) -> Result<WipOperationOutput, WipOperationError> {
