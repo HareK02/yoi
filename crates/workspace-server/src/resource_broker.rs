@@ -13,6 +13,19 @@ use worker_runtime::resource::{
     REPOSITORY_SSH_ACCESS_CONTENT_TYPE, RepositorySshAccessSecret, ResourceRedactionPolicy,
 };
 
+// Record the failed step without retaining capabilities, private versions,
+// source paths or verifier diagnostics.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ProfileArchiveFailure {
+    Denied,
+    LockPoisoned,
+    Missing,
+    Expired,
+    Unreadable,
+    VerificationFailed,
+    ResolutionFailed,
+}
+
 #[derive(Clone, Default)]
 pub struct BackendResourceBroker {
     resources: Arc<Mutex<HashMap<String, StoredResource>>>,
@@ -193,16 +206,50 @@ impl BackendResourceBroker {
         Ok(handle)
     }
 
-    pub fn profile_source_archive(
+    // A digest identifies content, not an issuance. Recheck the exact grant
+    // on every read; neither consume it nor substitute another copy.
+    pub(crate) fn profile_source_archive(
         &self,
-        digest: &str,
-    ) -> Option<worker_runtime::profile_archive::ProfileSourceArchive> {
-        self.resources
-            .lock()
-            .ok()?
-            .values()
-            .find(|resource| resource.handle.digest == digest)
-            .and_then(|resource| resource.archive.clone())
+        workspace: &str,
+        worker: &RuntimeWorkerRef,
+        handle: &BackendResourceHandle,
+    ) -> Result<worker_runtime::profile_archive::VerifiedProfileSourceArchive, ProfileArchiveFailure>
+    {
+        use ProfileArchiveFailure as Failure;
+        if handle.kind != BackendResourceKind::ProfileSourceArchive
+            || handle.workspace_id != workspace
+            || handle
+                .runtime_id
+                .as_ref()
+                .is_some_and(|id| id != &worker.runtime_id)
+            || handle
+                .worker_id
+                .as_ref()
+                .is_some_and(|id| id != &worker.worker_id)
+            || verify_handle_shape(handle).is_err()
+        {
+            return Err(Failure::Denied);
+        }
+        let archive = {
+            let resources = self.resources.lock().map_err(|_| Failure::LockPoisoned)?;
+            let stored = resources.get(&handle.nonce).ok_or(Failure::Missing)?;
+            if &stored.handle != handle || stored.one_shot {
+                return Err(Failure::Denied);
+            }
+            if stored.handle.expires_at_unix_seconds < Utc::now().timestamp() {
+                return Err(Failure::Expired);
+            }
+            let archive = stored.archive.as_ref().ok_or(Failure::Unreadable)?;
+            if archive.reference.digest != handle.digest
+                || archive.reference.id != handle.resource_id
+                || Some(&archive.reference.source_graph) != handle.profile_source_graph.as_ref()
+                || archive.content.len() as u64 > handle.max_bytes
+            {
+                return Err(Failure::Unreadable);
+            }
+            archive.clone()
+        };
+        archive.verify().map_err(|_| Failure::VerificationFailed)
     }
 
     pub fn fetch_resource(
@@ -527,4 +574,87 @@ mod tests {
             .unwrap_err();
         assert!(matches!(err, BackendResourceError::Oversized { .. }));
     }
+}
+
+#[cfg(test)]
+pub(crate) fn private_profile_fixture() -> ProfileSourceArchive {
+    ProfileSourceArchive::build_evaluated_profile(
+        "private-archive".into(),
+        "project:private".into(),
+        serde_json::json!({"slug":"private", "description":"private-content", "scope":"workspace_read"}),
+    )
+    .unwrap()
+}
+
+#[test]
+fn internal_profile_archive_rechecks_issuance_and_distinguishes_failed_observations() {
+    use ProfileArchiveFailure as Failure;
+    let broker = BackendResourceBroker::default();
+    let worker = RuntimeWorkerRef::new("runtime", "worker");
+    let archive = private_profile_fixture();
+    let issue = || {
+        broker.issue_profile_source_archive_handle(
+            "workspace",
+            BackendResourceTarget::Worker(&worker),
+            archive.clone(),
+        )
+    };
+    let read = |handle: &BackendResourceHandle| {
+        broker.profile_source_archive("workspace", &worker, handle)
+    };
+    let handle = issue();
+    let mut expired = issue();
+    expired.expires_at_unix_seconds = 0;
+    let missing = issue();
+    {
+        let mut resources = broker.resources.lock().unwrap();
+        resources.remove(&missing.nonce);
+        resources.get_mut(&expired.nonce).unwrap().handle = expired.clone();
+    }
+    // A live copy of the same version cannot rescue another issuance.
+    assert_eq!(read(&handle).unwrap().reference(), &archive.reference);
+    assert_eq!(read(&missing).unwrap_err(), Failure::Missing);
+    assert_eq!(read(&expired).unwrap_err(), Failure::Expired);
+    expired.expires_at_unix_seconds = i64::MAX;
+    assert_eq!(read(&expired).unwrap_err(), Failure::Denied);
+    for (workspace, runtime, id) in [
+        ("other", "runtime", "worker"),
+        ("workspace", "other", "worker"),
+        ("workspace", "runtime", "other"),
+    ] {
+        assert_eq!(
+            broker
+                .profile_source_archive(workspace, &RuntimeWorkerRef::new(runtime, id), &handle)
+                .unwrap_err(),
+            Failure::Denied
+        );
+    }
+    let replace = |value| {
+        broker
+            .resources
+            .lock()
+            .unwrap()
+            .get_mut(&handle.nonce)
+            .unwrap()
+            .archive = value
+    };
+    replace(None);
+    assert_eq!(read(&handle).unwrap_err(), Failure::Unreadable);
+    let mut corrupt = archive.clone();
+    corrupt.content[0] ^= 1;
+    replace(Some(corrupt));
+    assert_eq!(read(&handle).unwrap_err(), Failure::VerificationFailed);
+    replace(Some(archive.clone()));
+    let poisoned = std::panic::catch_unwind(|| {
+        let _lock = broker.resources.lock().unwrap();
+        panic!("synthetic lock failure");
+    });
+    assert!(poisoned.is_err());
+    for _ in 0..2 {
+        assert_eq!(read(&handle).unwrap_err(), Failure::LockPoisoned);
+    }
+    // Only the fixture repairs the lock; reads cannot reset it or renew a grant.
+    broker.resources.clear_poison();
+    assert_eq!(read(&handle).unwrap().reference(), &archive.reference);
+    assert_eq!(broker.resources.lock().unwrap().len(), 2);
 }
