@@ -4162,3 +4162,93 @@ async fn manual_compaction_obeys_initial_cancel_without_starting_compactor() {
     assert_eq!(worker.segment_id(), source);
     assert_eq!(serde_json::to_value(worker.history()).unwrap(), history);
 }
+
+// Exercise both low-level and Controller-style trace wiring. The provider is
+// scripted; Task execution, pause/resume, compaction and FsStore are real.
+#[tokio::test]
+async fn task_create_paused_before_compaction_commits_once_on_resume() {
+    struct PauseFirst(AtomicBool);
+    #[async_trait]
+    impl worker::hook::Hook<worker::hook::PreToolCall> for PauseFirst {
+        async fn call(
+            &self,
+            _: &worker::hook::ToolCallSummary,
+        ) -> Result<worker::hook::HookPreToolAction, worker::hook::HookError> {
+            Ok(if self.0.swap(false, Ordering::SeqCst) {
+                worker::hook::HookPreToolAction::Pause
+            } else {
+                worker::hook::HookPreToolAction::Continue
+            })
+        }
+    }
+    for (wired, pause) in [(false, false), (true, true)] {
+        let mut call = grow_tool_use_events("c1", 5000);
+        call[0] = LlmEvent::tool_use_start(0, "c1", "TaskCreate");
+        call[1] = LlmEvent::tool_input_delta(0, r#"{"subject":"x","description":"d"}"#);
+        let mut events = vec![call];
+        if pause {
+            events.extend([
+                write_summary_tool_use_events("s1", "summary"),
+                single_text_events("ok"),
+            ]);
+        }
+        events.extend([
+            single_text_events("done"),
+            write_summary_tool_use_events("s2", "summary"),
+            single_text_events("ok"),
+        ]);
+        let mut fixture =
+            SummaryInputFixture::new(MANUAL_ONLY_MANIFEST_TOML, MockClient::new(events)).await;
+        let worker = &mut fixture.worker;
+        let report = worker.install_features(
+            worker::feature::FeatureRegistryBuilder::new()
+                .with_module(worker::feature::builtin::TaskFeature::new()),
+        );
+        assert!(!report.has_errors());
+        if wired {
+            worker.wire_history_persistence();
+        }
+        if pause {
+            worker.add_pre_tool_call_hook(PauseFirst(AtomicBool::new(true)));
+        }
+        let outcome = worker.run_text("pad ".repeat(3000)).await.unwrap();
+        if pause {
+            assert_eq!(outcome, worker::WorkerRunResult::Paused);
+            worker.compact(400).await.unwrap();
+            assert_eq!(
+                worker.resume().await.unwrap(),
+                worker::WorkerRunResult::Finished
+            );
+        }
+        let records = worker
+            .store()
+            .read_all(worker.session_id(), worker.segment_id())
+            .unwrap();
+        let mut counts = [0; 3];
+        for record in records {
+            match record {
+                LogEntry::AnnotatedSegmentStart{history,..}=>counts[0]+=history.iter().filter(|entry|matches!(&entry.item,session_store::LoggedItem::ToolCall{call_id,..} if call_id=="c1")).count(),
+                LogEntry::AnnotatedAssistantItem{entry,..} if matches!(&entry.item,session_store::LoggedItem::ToolCall{call_id,..} if call_id=="c1")=>counts[1]+=1,
+                LogEntry::AnnotatedToolResult{entry,..} if matches!(&entry.item,session_store::LoggedItem::ToolResult{call_id,disposition:agen::ToolResultDisposition::Success,..} if call_id=="c1")=>counts[2]+=1,
+                _=>{}
+            }
+        }
+        assert_eq!(counts, if pause { [1, 0, 1] } else { [0, 1, 1] });
+        worker.compact(0).await.unwrap();
+        let state = worker
+            .store()
+            .read_all(worker.session_id(), worker.segment_id())
+            .unwrap()
+            .into_iter()
+            .find_map(|record| match record {
+                LogEntry::Extension {
+                    domain, payload, ..
+                } if domain == "worker.task.seed.v1" => Some(payload["state"].clone()),
+                _ => None,
+            })
+            .unwrap();
+        assert_eq!(state["tasks"][0]["taskid"], 1);
+        assert_eq!(state["high_water"], 1);
+        assert_eq!(state["unverified"], false);
+    }
+}

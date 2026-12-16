@@ -123,11 +123,25 @@ impl TaskFeature {
         if seed.len() > items.len() {
             return Err("inconsistent task segment seed".into());
         }
-        if !checkpoint {
-            state.replay(&items[..seed.len()]);
+        // A pre-tool pause may leave a call in the seed and its first result
+        // in the suffix. Carry only the exact unanswered entry identities from
+        // the source checkpoint. In particular, a retained call whose result
+        // was compacted away is NOT pending, even if its provider ID recurs.
+        let mut pending = std::mem::take(&mut state.pending_calls)
+            .into_iter()
+            .collect::<HashSet<_>>();
+        let mut occurrences = Vec::new();
+        let mut replay = Vec::new();
+        for (index, (item, valid)) in items.into_iter().enumerate() {
+            let id = &history[index].annotation.entry_id;
+            if checkpoint && index < seed.len() && !pending.remove(id) {
+                continue;
+            }
+            occurrences.push(id);
+            replay.push((item, valid));
         }
-        // A suffix result must never complete a call from the inherited seed.
-        state.replay(&items[seed.len()..]);
+        state.unverified |= !pending.is_empty();
+        state.replay(&replay, &occurrences);
         state.high_water = state.high_water.max(floor);
         state.unknown_id |= uncertain;
         Ok(Self::from_store(TaskStore::with_state(state)))
@@ -191,7 +205,10 @@ impl TaskStore {
     }
     pub fn from_history(history: &[Item]) -> Self {
         let mut state = Inner::default();
-        state.replay(&history.iter().map(|item| (item, true)).collect::<Vec<_>>());
+        state.replay(
+            &history.iter().map(|item| (item, true)).collect::<Vec<_>>(),
+            &[],
+        );
         Self::with_state(state)
     }
 }
@@ -236,7 +253,11 @@ fn pair_results(items: &[(&Item, bool)]) -> Vec<Pair> {
 }
 
 impl Inner {
-    fn replay(&mut self, items: &[(&Item, bool)]) {
+    fn replay(
+        &mut self,
+        items: &[(&Item, bool)],
+        identities: &[&session_store::LoggedSessionHistoryEntryId],
+    ) {
         let pairs = pair_results(items);
         let mut mutations = Vec::new();
         let mut legacy_ends = HashMap::new();
@@ -258,6 +279,14 @@ impl Inner {
                 continue;
             }
             let Pair::Matched(j) = pairs[i] else {
+                if matches!(pairs[i], Pair::Pending)
+                    && *valid
+                    && !call_id.is_empty()
+                    && let Some(id) = identities.get(i)
+                {
+                    self.pending_calls.push((**id).clone());
+                    continue;
+                }
                 self.unverified = true;
                 self.unknown_id |= create && matches!(pairs[i], Pair::Ambiguous);
                 continue;
@@ -567,5 +596,87 @@ mod tests {
         ]);
         assert_eq!(store.get(1).unwrap().status, TaskStatus::Completed);
         assert!(store.overview().contains("overlapping legacy"));
+    }
+    #[test]
+    fn only_pending_seed_entry_can_receive_a_corrected_terminal_result() {
+        use crate::session_history::{
+            history_entry, restore_history_entries, to_logged_history_entry,
+        };
+        let session = SessionId::now_v7();
+        let parent = session_store::new_segment_id();
+        let segment = session_store::new_segment_id();
+        let [call, success] = create(1);
+        let caller = || {
+            history_entry(
+                call.clone(),
+                WorkerHistoryProvenance::ModelOutput {
+                    worker: worker_subject(session),
+                },
+            )
+        };
+        let output = |item| {
+            history_entry(
+                item,
+                WorkerHistoryProvenance::ToolOutput {
+                    worker: worker_subject(session),
+                },
+            )
+        };
+        let mut root = header(session, parent);
+        if let LogEntry::AnnotatedSegmentStart { compacted_from, .. } = &mut root {
+            *compacted_from = None;
+        }
+        let pending = caller();
+        let completed = caller();
+        let rejected = Item::tool_result_error("call-1", "denied");
+        let prefix = [completed.clone(), output(rejected.clone()), pending.clone()];
+        let source = TaskFeature::recover(session, parent, &[root], &prefix).unwrap();
+        let mut seed = header(session, parent);
+        if let LogEntry::AnnotatedSegmentStart { history, .. } = &mut seed {
+            // Retain both calls, not the first result. Only the second entry
+            // can be pending, despite identical call IDs and arguments.
+            *history = vec![
+                to_logged_history_entry(&completed),
+                to_logged_history_entry(&pending),
+            ];
+        }
+        let mut interrupted = success.clone();
+        if let Item::ToolResult { disposition, .. } = &mut interrupted {
+            *disposition = ToolResultDisposition::Interrupted;
+        }
+        for (terminal, confirmed) in [
+            (success.clone(), true),
+            (rejected, false),
+            (interrupted, false),
+        ] {
+            let result = to_logged_history_entry(&output(success.clone()));
+            let mut corrected = result.clone();
+            corrected.item = terminal.into();
+            let log = [
+                seed.clone(),
+                source.checkpoint(session, parent, segment),
+                LogEntry::AnnotatedToolResult {
+                    ts: 1,
+                    entry: result,
+                },
+                LogEntry::ToolResultCorrected {
+                    ts: 2,
+                    entry: corrected,
+                },
+            ];
+            let history = restore_history_entries(session, segment, &log).unwrap();
+            let store = TaskFeature::recover(session, segment, &log, &history)
+                .unwrap()
+                .task_store();
+            assert_eq!(store.get(1).is_some(), confirmed);
+            assert_eq!(
+                store
+                    .create(String::new(), String::new())
+                    .unwrap()
+                    .task
+                    .taskid,
+                if confirmed { 2 } else { 1 }
+            );
+        }
     }
 }

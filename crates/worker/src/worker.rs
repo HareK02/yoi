@@ -5017,15 +5017,6 @@ pub struct Worker<C: LlmClient, St: Store> {
     /// clients see a `(snapshot, live)` stream consistent with what's
     /// on disk.
     sink: SegmentLogSink,
-    /// `true` once `wire_history_persistence` has installed the
-    /// `Engine::on_history_append` callback that commits each appended
-    /// item as a singular `LogEntry::AnnotatedAssistantItem` /
-    /// `AnnotatedToolResult`
-    /// directly through the writer. Tests that drive `Worker::new` without
-    /// going through the controller leave this `false`; `persist_turn`
-    /// then walks the post-`history_before` slice inline so entries
-    /// still land on disk.
-    history_persistence_wired: bool,
     /// Type-erased commit handle wired by the controller (or by tests
     /// via `attach_log_writer`). The interceptor uses it to commit
     /// `SystemItem`s directly without being generic over `St`. `None`
@@ -5223,20 +5214,8 @@ impl<C: LlmClient + 'static, St: Store + Clone + 'static> Worker<C, St> {
         }
     }
 
-    /// Wire `Engine::on_history_append` to commit each appended item
-    /// directly as a singular `LogEntry::AnnotatedAssistantItem` /
-    /// `AnnotatedToolResult`
-    /// through the writer. The controller calls this once per spawned
-    /// Worker after the worker is built; tests that drive `Worker::new` may
-    /// opt in to the same wiring or leave it off (in which case
-    /// `persist_turn`'s inline fallback writes entries at turn end).
-    ///
-    /// `user_message` items are skipped because they are committed
-    /// up-front via `commit_entry(LogEntry::AnnotatedUserInput { segments })`.
-    /// `role:system` items are committed as typed `LogEntry::AnnotatedSystemItem`
-    /// entries by their producers (for example `WorkerInterceptor` and
-    /// interrupted-turn prep) before they reach the worker's history, so this
-    /// callback would otherwise double-write them.
+    /// Install optional event tracing. All Worker entry points persist typed
+    /// history through the annotation callback regardless of trace wiring.
     pub fn wire_history_persistence(&mut self) {
         // History records are committed by the annotation callback before Agen
         // applies the corresponding entry. A second observer callback would
@@ -5274,7 +5253,6 @@ impl<C: LlmClient + 'static, St: Store + Clone + 'static> Worker<C, St> {
                     }
                 });
         }
-        self.history_persistence_wired = true;
     }
 }
 
@@ -5372,7 +5350,6 @@ impl<C: LlmClient + 'static, St: Store> Worker<C, St> {
             feature_system_prompt_override: None,
             user_segments: Vec::new(),
             sink: SegmentLogSink::new(),
-            history_persistence_wired: false,
             log_writer: None,
             notification_committer: None,
         };
@@ -7376,7 +7353,6 @@ impl<C: LlmClient + 'static, St: Store> Worker<C, St> {
                 .expect("pending_attachments poisoned") = attachments;
         }
 
-        let history_before = self.session.history().len();
         let pending_input = projected_input;
         let input_entry = pending_input
             .last()
@@ -7437,7 +7413,7 @@ impl<C: LlmClient + 'static, St: Store> Worker<C, St> {
             return Ok(WorkerRunResult::RolledBack);
         }
 
-        self.handle_worker_result(result, history_before).await
+        self.handle_worker_result(result).await
     }
 
     /// Processes committed Submit invocations in segment order and returns whether dependent LLM
@@ -8038,7 +8014,6 @@ impl<C: LlmClient + 'static, St: Store> Worker<C, St> {
             trigger: kind,
         })?;
 
-        let history_before = self.session.history().len();
         let mut annotate = history_annotator(
             self.log_writer_handle(),
             Vec::new(),
@@ -8051,7 +8026,7 @@ impl<C: LlmClient + 'static, St: Store> Worker<C, St> {
             .await;
         self.engine = Some(locked.unlock());
 
-        self.handle_worker_result(result, history_before).await
+        self.handle_worker_result(result).await
     }
 
     /// Resume from an intentional user pause. The durable transition is
@@ -8101,7 +8076,6 @@ impl<C: LlmClient + 'static, St: Store> Worker<C, St> {
             active_run_turn_count,
         })?;
 
-        let history_before = self.session.history().len();
         let mut annotate = history_annotator(
             self.log_writer_handle(),
             Vec::new(),
@@ -8114,7 +8088,7 @@ impl<C: LlmClient + 'static, St: Store> Worker<C, St> {
             .await;
         self.engine = Some(locked.unlock());
 
-        self.handle_worker_result(result, history_before).await
+        self.handle_worker_result(result).await
     }
 
     fn ensure_no_pending_usage_for_segment_replacement(&self) -> Result<(), WorkerError> {
@@ -8409,7 +8383,6 @@ impl<C: LlmClient + 'static, St: Store> Worker<C, St> {
     async fn handle_worker_result(
         &mut self,
         result: EngineRunExit,
-        history_before: usize,
     ) -> Result<WorkerRunResult, WorkerError>
     where
         St: Clone + 'static,
@@ -8457,7 +8430,7 @@ impl<C: LlmClient + 'static, St: Store> Worker<C, St> {
                 )
             )
         });
-        self.persist_turn(history_before, &result, request_block_message.as_deref())
+        self.persist_turn(&result, request_block_message.as_deref())
             .await?;
         self.dispatch_run_committed(run_id, hook_exit).await;
 
@@ -8829,50 +8802,14 @@ impl<C: LlmClient + 'static, St: Store> Worker<C, St> {
         }
     }
 
-    /// Persist delta + turn end + outcome after a run/resume.
+    /// Persist turn end + outcome after a run/resume.
     async fn persist_turn(
         &mut self,
-        history_before: usize,
         result: &EngineRunExit,
         compaction_failure: Option<&str>,
     ) -> Result<(), StoreError> {
-        // Per-item commits for AssistantItem / ToolResult / SystemItem
-        // entries are expected to have landed synchronously: the
-        // worker `on_history_append` callback (wired by the controller
-        // via `wire_history_persistence`) commits each appended item
-        // directly through the writer, and the interceptor commits
-        // SystemItem entries up-front in `on_prompt_submit` /
-        // `pending_history_appends` before returning the matching
-        // `Item::system_message`s.
-        //
-        // Low-level test paths that build `Worker::new` without wiring
-        // the callback fall through this branch: they classify the
-        // slice from `history_before` inline so the test's
-        // `restore`-style assertions still see entries on disk.
-        if !self.history_persistence_wired {
-            let new_entries: Vec<_> = self.session.history().entries()[history_before..]
-                .iter()
-                .map(to_logged_history_entry)
-                .collect();
-            let ts = segment_log::now_millis();
-            for history_entry in new_entries {
-                let item = Item::from(history_entry.item.clone());
-                if item.is_user_message() {
-                    continue;
-                }
-                if matches!(
-                    item,
-                    Item::Message {
-                        role: agen::Role::System,
-                        ..
-                    }
-                ) {
-                    continue;
-                }
-                let entry = session_store::classify_logged_history_entry(history_entry, ts);
-                self.commit_entry(entry)?;
-            }
-        }
+        // history_annotator commits every model and tool entry before applying
+        // it, even without trace wiring. Never append that same delta again.
 
         let turn_count = self.engine.as_ref().unwrap().turn_count();
         self.commit_entry(LogEntry::TurnEnd {
@@ -9735,7 +9672,6 @@ where
             feature_system_prompt_override: None,
             user_segments: Vec::new(),
             sink: SegmentLogSink::new(),
-            history_persistence_wired: false,
             log_writer: None,
             notification_committer: None,
         };
@@ -9860,7 +9796,6 @@ where
             feature_system_prompt_override: None,
             user_segments: Vec::new(),
             sink: SegmentLogSink::new(),
-            history_persistence_wired: false,
             log_writer: None,
             notification_committer: None,
         };
@@ -10356,7 +10291,6 @@ where
             // late-attaching client sees the full prefix without an
             // extra round trip.
             sink: SegmentLogSink::with_initial(mirror_entries),
-            history_persistence_wired: false,
             log_writer: None,
             notification_committer: None,
         };
@@ -13708,7 +13642,7 @@ status: 200,
         worker.engine_mut().set_active_run_turn_count(Some(2));
 
         worker
-            .persist_turn(0, &EngineRunExit::Yielded, None)
+            .persist_turn(&EngineRunExit::Yielded, None)
             .await
             .unwrap();
 
@@ -13749,7 +13683,7 @@ status: 200,
         worker.ensure_segment_head().await.unwrap();
         worker.engine_mut().set_active_run_turn_count(Some(2));
         worker
-            .persist_turn(0, &EngineRunExit::Yielded, None)
+            .persist_turn(&EngineRunExit::Yielded, None)
             .await
             .unwrap();
         worker.last_run_interrupted = true;
@@ -13903,10 +13837,7 @@ status: 200,
         worker.engine_mut().set_active_run_turn_count(Some(1));
 
         let result = worker
-            .handle_worker_result(
-                EngineRunExit::Interrupted(RunInterruptionReason::Cancelled),
-                0,
-            )
+            .handle_worker_result(EngineRunExit::Interrupted(RunInterruptionReason::Cancelled))
             .await
             .unwrap();
 
@@ -16897,10 +16828,7 @@ status: 200,
             Item::tool_call("call-orphan", "Bash", "{}"),
         ]);
         let _ = worker
-            .handle_worker_result(
-                EngineRunExit::Interrupted(RunInterruptionReason::Cancelled),
-                worker.history().len(),
-            )
+            .handle_worker_result(EngineRunExit::Interrupted(RunInterruptionReason::Cancelled))
             .await
             .unwrap();
 

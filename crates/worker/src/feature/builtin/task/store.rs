@@ -52,6 +52,7 @@ pub(crate) struct TaskMutation {
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 struct Inner {
     high_water: u64,
+    pending_calls: Vec<session_store::LoggedSessionHistoryEntryId>,
     mutation_order: u64,
     uncertain_order: bool,
     missing_prefix: bool,
@@ -228,6 +229,9 @@ impl TaskStore {
         }
         if state.uncertain_order {
             text.push_str(" Incomplete task history: overlapping legacy mutations lack execution order; using saved result order.");
+        }
+        if !state.pending_calls.is_empty() {
+            text.push_str(" Pending task calls without terminal results are not included.");
         }
         if state.unverified {
             text.push_str(" Incomplete task history: missing, ambiguous or unverifiable mutation results were excluded.");
