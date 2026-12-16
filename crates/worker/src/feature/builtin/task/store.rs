@@ -40,9 +40,20 @@ pub struct TaskEntry {
     pub description: String,
 }
 
+// Mutation order is part of the success receipt only, never TaskGet/List.
+// Earlier results contain the same flattened task without an order.
+#[derive(Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct TaskMutation {
+    #[serde(flatten)]
+    pub task: TaskEntry,
+    pub mutation_order: Option<u64>,
+}
+
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 struct Inner {
     high_water: u64,
+    mutation_order: u64,
+    uncertain_order: bool,
     missing_prefix: bool,
     unverified: bool,
     unknown_id: bool,
@@ -66,15 +77,19 @@ impl TaskStore {
         Self::default()
     }
 
-    pub fn create(
+    pub(crate) fn create(
         &self,
         subject: String,
         description: String,
-    ) -> Result<TaskEntry, TaskStoreError> {
+    ) -> Result<TaskMutation, TaskStoreError> {
         let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         if inner.missing_prefix || inner.unknown_id {
             return Err(TaskStoreError::UnknownHighWater);
         }
+        let order = inner
+            .mutation_order
+            .checked_add(1)
+            .ok_or(TaskStoreError::Exhausted)?;
         let task = TaskEntry {
             taskid: inner
                 .high_water
@@ -86,7 +101,11 @@ impl TaskStore {
         };
         inner.high_water = task.taskid;
         inner.tasks.push(task.clone());
-        Ok(task)
+        inner.mutation_order = order;
+        Ok(TaskMutation {
+            task,
+            mutation_order: Some(order),
+        })
     }
 
     pub fn list(&self) -> Vec<TaskEntry> {
@@ -107,13 +126,13 @@ impl TaskStore {
             .cloned()
     }
 
-    pub fn update(
+    pub(crate) fn update(
         &self,
         taskid: u64,
         status: Option<TaskStatus>,
         subject: Option<String>,
         description: Option<String>,
-    ) -> Result<TaskEntry, TaskStoreError> {
+    ) -> Result<TaskMutation, TaskStoreError> {
         if status.is_none() && subject.is_none() && description.is_none() {
             return Err(TaskStoreError::NoFields);
         }
@@ -123,6 +142,10 @@ impl TaskStore {
             .iter()
             .position(|t| t.taskid == taskid)
             .ok_or(TaskStoreError::Missing(taskid))?;
+        let order = inner
+            .mutation_order
+            .checked_add(1)
+            .ok_or(TaskStoreError::Exhausted)?;
         let task = &mut inner.tasks[task_position];
         if let Some(status) = status {
             task.status = status;
@@ -137,7 +160,11 @@ impl TaskStore {
         if !updated.status.is_retained() {
             inner.tasks.remove(task_position);
         }
-        Ok(updated)
+        inner.mutation_order = order;
+        Ok(TaskMutation {
+            task: updated,
+            mutation_order: Some(order),
+        })
     }
 }
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -199,6 +226,9 @@ impl TaskStore {
         if state.missing_prefix {
             text.push_str(" Incomplete task history: inherited segment lacks a recovery checkpoint; earlier tasks and IDs may be missing.");
         }
+        if state.uncertain_order {
+            text.push_str(" Incomplete task history: overlapping legacy mutations lack execution order; using saved result order.");
+        }
         if state.unverified {
             text.push_str(" Incomplete task history: missing, ambiguous or unverifiable mutation results were excluded.");
         }
@@ -247,7 +277,7 @@ mod tests {
         let deleted = store
             .update(1, Some(TaskStatus::Deleted), None, None)
             .unwrap();
-        assert_eq!(deleted.status, TaskStatus::Deleted);
+        assert_eq!(deleted.task.status, TaskStatus::Deleted);
         assert!(store.list().is_empty());
     }
 }

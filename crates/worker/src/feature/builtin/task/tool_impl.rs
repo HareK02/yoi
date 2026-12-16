@@ -95,8 +95,8 @@ impl Tool for TaskCreateTool {
         Ok(task_output(
             format!(
                 "Created task {} ({})\n{}",
-                created.taskid,
-                created.status,
+                created.task.taskid,
+                created.task.status,
                 self.store.describe(snapshot_overview(&tasks))
             ),
             &created,
@@ -177,8 +177,8 @@ impl Tool for TaskUpdateTool {
         Ok(task_output(
             format!(
                 "Updated task {} ({})\n{}",
-                updated.taskid,
-                updated.status,
+                updated.task.taskid,
+                updated.task.status,
                 self.store.describe(snapshot_overview(&tasks))
             ),
             &updated,
@@ -186,7 +186,7 @@ impl Tool for TaskUpdateTool {
     }
 }
 
-fn task_output(summary: String, task: &TaskEntry) -> ToolOutput {
+fn task_output(summary: String, task: &super::store::TaskMutation) -> ToolOutput {
     ToolOutput {
         summary,
         content: Some(serde_json::to_string_pretty(task).unwrap_or_default()),

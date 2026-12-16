@@ -16179,16 +16179,16 @@ status: 200,
         let session = worker.session_id();
         let handle = worker.task_feature.task_store();
         let append = |worker: &Worker<NoopClient, session_store::FsStore>, id: u64| {
-            let call = format!("create-{id}");
+            let call = "call_0";
             let subject = format!("step-{id}-private");
             let args = serde_json::json!({"subject":subject,"description":"details"});
             let call_entry = history_entry(
-                Item::tool_call(&call, "TaskCreate", args.to_string()),
+                Item::tool_call(call, "TaskCreate", args.to_string()),
                 WorkerHistoryProvenance::ModelOutput {
                     worker: worker_subject(session),
                 },
             );
-            let result=history_entry(Item::tool_result_with_content(&call,"created",serde_json::json!({"taskid":id,"status":"pending","subject":subject,"description":"details"}).to_string()),WorkerHistoryProvenance::ToolOutput{worker:worker_subject(session)});
+            let result=history_entry(Item::tool_result_with_content(call,"created",serde_json::json!({"taskid":id,"status":"pending","subject":subject,"description":"details"}).to_string()),WorkerHistoryProvenance::ToolOutput{worker:worker_subject(session)});
             append_test_entry(
                 worker,
                 LogEntry::AnnotatedAssistantItem {
@@ -16210,7 +16210,7 @@ status: 200,
             append(&worker, id);
         }
         let mut corrected = append(&worker, 22);
-        corrected.item = Item::tool_result_error("create-22", "rejected").into();
+        corrected.item = Item::tool_result_error("call_0", "rejected").into();
         append_test_entry(
             &worker,
             LogEntry::ToolResultCorrected {
@@ -16257,9 +16257,106 @@ status: 200,
         for store in [handle, recover(&worker)] {
             assert_eq!(store.list().len(), 22);
             assert_eq!(
-                store.create("after".into(), String::new()).unwrap().taskid,
+                store
+                    .create("after".into(), String::new())
+                    .unwrap()
+                    .task
+                    .taskid,
                 24
             );
+        }
+    }
+    // Real Task tools and FsStore; schedule B before A deterministically and
+    // vary result persistence independently from lock acquisition order.
+    #[tokio::test]
+    async fn task_checkpoint_orders_overlapping_updates_and_reused_provider_ids() {
+        for b in [
+            r#"{"taskid":1,"status":"inprogress"}"#,
+            r#"{"taskid":1,"subject":"new"}"#,
+        ] {
+            for save_a_first in [true, false] {
+                let (_dir, mut worker) = rewind_test_worker().await;
+                let session = worker.session_id();
+                let store = worker.task_feature.task_store();
+                let tools = crate::feature::builtin::task::task_tools(store.clone());
+                let create = tools[0]().1;
+                let update = tools[3]().1;
+                let args = r#"{"subject":"old","description":"d"}"#;
+                let a = r#"{"taskid":1,"status":"completed"}"#;
+                let initial = create.execute(args, Default::default()).await.unwrap();
+                let second = update.execute(b, Default::default()).await.unwrap();
+                let first = update.execute(a, Default::default()).await.unwrap();
+                let expected = store.list();
+                let mut results = [
+                    Item::tool_result_with_content("call_0", first.summary, first.content.unwrap()),
+                    Item::tool_result_with_content(
+                        "call_1",
+                        second.summary,
+                        second.content.unwrap(),
+                    ),
+                ];
+                if !save_a_first {
+                    results.reverse();
+                }
+                for item in [
+                    Item::tool_call("call_0", "TaskCreate", args),
+                    Item::tool_result_with_content(
+                        "call_0",
+                        initial.summary,
+                        initial.content.unwrap(),
+                    ),
+                    Item::tool_call("call_0", "TaskList", "{}"),
+                    Item::tool_result("call_0", "read"),
+                    Item::tool_call("call_0", "TaskUpdate", a),
+                    Item::tool_call("call_1", "TaskUpdate", b),
+                ]
+                .into_iter()
+                .chain(results)
+                {
+                    let worker_id = worker_subject(session);
+                    let record = if item.is_tool_result() {
+                        LogEntry::AnnotatedToolResult {
+                            ts: 1,
+                            entry: to_logged_history_entry(&history_entry(
+                                item,
+                                WorkerHistoryProvenance::ToolOutput { worker: worker_id },
+                            )),
+                        }
+                    } else {
+                        LogEntry::AnnotatedAssistantItem {
+                            ts: 1,
+                            entry: to_logged_history_entry(&history_entry(
+                                item,
+                                WorkerHistoryProvenance::ModelOutput { worker: worker_id },
+                            )),
+                        }
+                    };
+                    append_test_entry(&worker, record);
+                }
+                append_annotated_user_turn(&worker, 10, "rewind");
+                worker
+                    .rewind_to(rewind_test_inputs(&worker)[0].0.clone())
+                    .await
+                    .unwrap();
+                assert_eq!(store.list(), expected);
+                let (source, history) = worker.session_rewrite_snapshot().unwrap();
+                let segment = worker
+                    .activate_session_rewrite(source, history, vec![])
+                    .unwrap();
+                assert_eq!(store.list(), expected);
+                let log = worker.store.read_all(session, segment).unwrap();
+                let restored = restore_history_entries(session, segment, &log).unwrap();
+                let recovered = TaskFeature::recover(session, segment, &log, &restored).unwrap();
+                assert_eq!(recovered.task_store().list(), expected);
+                assert_eq!(
+                    recovered
+                        .task_store()
+                        .create(String::new(), String::new())
+                        .unwrap()
+                        .mutation_order,
+                    Some(4)
+                );
+            }
         }
     }
     fn append_test_entry(worker: &Worker<NoopClient, session_store::FsStore>, entry: LogEntry) {

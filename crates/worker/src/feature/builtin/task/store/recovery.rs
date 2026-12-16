@@ -196,22 +196,50 @@ impl TaskStore {
     }
 }
 
-impl Inner {
-    // Match unique call/result identities within one segment. Results can be
-    // committed out of call order; never allocate IDs by counting calls.
-    fn replay(&mut self, items: &[(&Item, bool)]) {
-        let mut calls = HashMap::new();
-        let mut results = HashMap::new();
-        for (index, (item, _)) in items.iter().enumerate() {
-            let (map, id) = match item {
-                Item::ToolCall { call_id, .. } => (&mut calls, call_id),
-                Item::ToolResult { call_id, .. } => (&mut results, call_id),
-                _ => continue,
-            };
-            map.entry(id)
-                .and_modify(|value| *value = None)
-                .or_insert(Some(index));
+// Provider IDs (notably Gemini's call_0) may restart in every response.
+// Bound each occurrence by its next call, accounting for other tools too.
+// If calls overlap on a single ID, consume all their results without
+// assigning any of them to a particular mutation.
+#[derive(Clone, Copy)]
+enum Pair {
+    Pending,
+    Matched(usize),
+    Ambiguous,
+}
+fn pair_results(items: &[(&Item, bool)]) -> Vec<Pair> {
+    let mut pairs = vec![Pair::Pending; items.len()];
+    let mut active: HashMap<&str, (usize, usize)> = HashMap::new();
+    for (i, (item, _)) in items.iter().enumerate() {
+        match item {
+            Item::ToolCall { call_id, .. } => {
+                let (previous, pending) = active.entry(call_id).or_insert((i, 0));
+                if *pending != 0 {
+                    pairs[*previous] = Pair::Ambiguous;
+                    pairs[i] = Pair::Ambiguous;
+                }
+                *previous = i;
+                *pending += 1;
+            }
+            Item::ToolResult { call_id, .. } => {
+                if let Some((call, pending)) = active.get_mut(call_id.as_str()) {
+                    pairs[*call] = match pairs[*call] {
+                        Pair::Pending => Pair::Matched(i),
+                        _ => Pair::Ambiguous,
+                    };
+                    *pending = pending.saturating_sub(1);
+                }
+            }
+            _ => {}
         }
+    }
+    pairs
+}
+
+impl Inner {
+    fn replay(&mut self, items: &[(&Item, bool)]) {
+        let pairs = pair_results(items);
+        let mut mutations = Vec::new();
+        let mut legacy_ends = HashMap::new();
         let base = self.high_water;
         let mut created = HashSet::new();
         for (i, (item, valid)) in items.iter().enumerate() {
@@ -229,9 +257,9 @@ impl Inner {
             if !create && name != "TaskUpdate" {
                 continue;
             }
-            let Some(Some(j)) = results.get(call_id) else {
+            let Pair::Matched(j) = pairs[i] else {
                 self.unverified = true;
-                self.unknown_id |= create && results.contains_key(call_id);
+                self.unknown_id |= create && matches!(pairs[i], Pair::Ambiguous);
                 continue;
             };
             let (
@@ -242,7 +270,7 @@ impl Inner {
                     ..
                 },
                 trusted,
-            ) = items[*j]
+            ) = items[j]
             else {
                 unreachable!()
             };
@@ -256,8 +284,6 @@ impl Inner {
             if !valid
                 || !trusted
                 || call_id.is_empty()
-                || calls.get(call_id) != Some(&Some(i))
-                || *j <= i
                 // Early dispatch persists InProgress even after terminal success.
                 || matches!(status, Some(ItemStatus::Incomplete))
             {
@@ -267,12 +293,33 @@ impl Inner {
             }
             let Some(result) = content
                 .as_deref()
-                .and_then(|text| serde_json::from_str::<TaskEntry>(text).ok())
+                .and_then(|text| serde_json::from_str::<TaskMutation>(text).ok())
             else {
                 self.unverified = true;
                 self.unknown_id |= create;
                 continue;
             };
+            if result.mutation_order.is_none() {
+                let prev = legacy_ends.entry(result.task.taskid).or_insert(0);
+                if *prev > i {
+                    self.uncertain_order = true;
+                }
+                *prev = (*prev).max(j);
+            }
+            mutations.push((result.mutation_order, j, create, arguments, result.task));
+        }
+        // Legacy receipts precede ordered receipts. Order new successes by
+        // lock acquisition, not call position or completion/persistence order.
+        mutations.sort_by_key(|(order, j, ..)| (*order, *j));
+        for (order, _, create, arguments, result) in mutations {
+            if let Some(order) = order {
+                if order <= self.mutation_order {
+                    self.unverified = true;
+                    self.unknown_id |= create;
+                    continue;
+                }
+                self.mutation_order = order;
+            }
             if create {
                 let valid = serde_json::from_str::<TaskCreateParams>(arguments).is_ok_and(|p| {
                     p.subject == result.subject && p.description == result.description
@@ -371,6 +418,7 @@ mod tests {
                 recovered
                     .create(String::new(), String::new())
                     .unwrap()
+                    .task
                     .taskid,
                 count + 1
             );
@@ -404,6 +452,7 @@ mod tests {
             restored
                 .create(String::new(), String::new())
                 .unwrap()
+                .task
                 .taskid,
             10
         );
@@ -460,5 +509,63 @@ mod tests {
             recovered.task_store().create(String::new(), String::new()),
             Err(TaskStoreError::UnknownHighWater)
         );
+    }
+    #[test]
+    fn overlapping_provider_ids_are_ambiguous_but_later_occurrences_still_match() {
+        use crate::session_history::history_entry;
+        let session = SessionId::now_v7();
+        let segment = session_store::new_segment_id();
+        let mut log = vec![header(session, session_store::new_segment_id())];
+        if let LogEntry::AnnotatedSegmentStart { compacted_from, .. } = &mut log[0] {
+            *compacted_from = None;
+        }
+        let [call, result] = create(1);
+        let mut history = Vec::new();
+        for item in [
+            call.clone(),
+            call.clone(),
+            result.clone(),
+            result.clone(),
+            call,
+            result,
+        ] {
+            let worker = worker_subject(session);
+            let origin = if item.is_tool_result() {
+                WorkerHistoryProvenance::ToolOutput { worker }
+            } else {
+                WorkerHistoryProvenance::ModelOutput { worker }
+            };
+            history.push(history_entry(item, origin));
+        }
+        let ambiguous = TaskFeature::recover(session, segment, &log, &history[..4]).unwrap();
+        assert!(ambiguous.task_store().list().is_empty());
+        let partial = TaskFeature::recover(session, segment, &log, &history).unwrap();
+        assert_eq!(partial.task_store().list().len(), 1);
+        assert!(partial.snapshot_overview().contains("ambiguous"));
+    }
+
+    #[test]
+    fn overlapping_legacy_updates_use_saved_result_order_with_a_warning() {
+        let [call, result] = create(1);
+        let update = |id: &str, status: &str| {
+            Item::tool_call(
+                id,
+                "TaskUpdate",
+                serde_json::json!({"taskid":1,"status":status}).to_string(),
+            )
+        };
+        let success = |id: &str, status: &str| {
+            Item::tool_result_with_content(id,"updated",serde_json::json!({"taskid":1,"status":status,"subject":"plan","description":"multiline\n```"}).to_string())
+        };
+        let store = TaskStore::from_history(&[
+            call,
+            result,
+            update("a", "completed"),
+            update("b", "inprogress"),
+            success("b", "inprogress"),
+            success("a", "completed"),
+        ]);
+        assert_eq!(store.get(1).unwrap().status, TaskStatus::Completed);
+        assert!(store.overview().contains("overlapping legacy"));
     }
 }

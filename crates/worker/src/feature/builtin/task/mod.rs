@@ -363,7 +363,7 @@ mod tests {
             .task_store()
             .create("body".into(), String::new())
             .unwrap();
-        let body = render_task_reminder_body(&[task]);
+        let body = render_task_reminder_body(&[task.task]);
 
         assert!(body.contains("taskid 1"));
     }
@@ -450,6 +450,7 @@ mod tests {
             .task_store()
             .create("done".into(), String::new())
             .unwrap()
+            .task
             .taskid;
         feature
             .task_store()
