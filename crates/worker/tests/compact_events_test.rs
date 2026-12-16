@@ -4252,3 +4252,76 @@ async fn task_create_paused_before_compaction_commits_once_on_resume() {
         assert_eq!(state["unverified"], false);
     }
 }
+
+#[tokio::test]
+async fn installed_task_tools_follow_rewind_without_controller_wiring() {
+    fn create(id: &str, subject: &str) -> Vec<LlmEvent> {
+        let mut request = grow_tool_use_events(id, 5000);
+        request[0] = LlmEvent::tool_use_start(0, id, "TaskCreate");
+        request[1] = LlmEvent::tool_input_delta(
+            0,
+            serde_json::json!({"subject":subject,"description":"d"}).to_string(),
+        );
+        request
+    }
+    let mut fixture = SummaryInputFixture::new(
+        MANUAL_ONLY_MANIFEST_TOML,
+        MockClient::new(vec![
+            create("c1", "keep"),
+            single_text_events("ok"),
+            create("c2", "discard"),
+            single_text_events("ok"),
+        ]),
+    )
+    .await;
+    let worker = &mut fixture.worker;
+    let report = worker.install_features(
+        worker::feature::FeatureRegistryBuilder::new()
+            .with_module(worker::feature::builtin::TaskFeature::new()),
+    );
+    assert!(!report.has_errors());
+    worker.run_text("first").await.unwrap();
+    worker.run_text("second").await.unwrap();
+    let records = worker
+        .store()
+        .read_all(worker.session_id(), worker.segment_id())
+        .unwrap();
+    let public = session_store::public_snapshot::project_current_session_snapshot(&records);
+    let discard = public
+        .entries
+        .iter()
+        .rev()
+        .find(|e| matches!(e.data, protocol::SessionSnapshotEntryData::UserInput { .. }))
+        .unwrap();
+    worker.rewind_to(discard.entry_id.clone()).await.unwrap();
+    let tools = worker.engine().tool_server_handle();
+    let update = tools.get_tool("TaskUpdate").unwrap().1;
+    assert!(
+        update
+            .execute(r#"{"taskid":2,"status":"completed"}"#, Default::default())
+            .await
+            .is_err()
+    );
+    let kept = update
+        .execute(r#"{"taskid":1,"status":"completed"}"#, Default::default())
+        .await
+        .unwrap();
+    assert_eq!(
+        serde_json::from_str::<serde_json::Value>(&kept.content.unwrap()).unwrap()["subject"],
+        "keep"
+    );
+    let created = tools
+        .get_tool("TaskCreate")
+        .unwrap()
+        .1
+        .execute(
+            r#"{"subject":"after","description":"d"}"#,
+            Default::default(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        serde_json::from_str::<serde_json::Value>(&created.content.unwrap()).unwrap()["taskid"],
+        3
+    );
+}

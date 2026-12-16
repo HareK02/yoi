@@ -3876,7 +3876,10 @@ mod tests {
             ]
         );
         assert!(descriptor.background_tasks.is_empty());
-        assert!(descriptor.provides_services.is_empty());
+        assert_eq!(
+            descriptor.provides_services[0].id,
+            builtin::TaskFeature::service_id()
+        );
         assert!(descriptor.requires_services.is_empty());
         assert_eq!(
             tool_names,

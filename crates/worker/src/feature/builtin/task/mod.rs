@@ -54,7 +54,30 @@ struct TaskFeatureState {
     reminder_state: TaskReminderState,
 }
 
+// Only the installing Worker needs to resolve this handle. It must edit the
+// same store the tools and reminder hooks see, including low-level installs.
+pub(crate) struct InstalledTasks(pub TaskFeature);
+
 impl TaskFeature {
+    pub(crate) fn service_id() -> crate::feature::ServiceId {
+        crate::feature::ServiceId::builtin("session-tasks")
+    }
+    fn service_declaration() -> crate::feature::ServiceDeclaration {
+        crate::feature::ServiceDeclaration::new(
+            Self::service_id(),
+            "1",
+            "Installed session Task store",
+        )
+    }
+    pub(crate) fn bind_installed(&mut self, installed: &TaskFeature, initialized: bool) {
+        if Arc::ptr_eq(&self.state, &installed.state) {
+            return;
+        }
+        if initialized {
+            installed.install_recovery(self.clone());
+        }
+        *self = installed.clone();
+    }
     pub fn new() -> Self {
         Self::from_store(TaskStore::new())
     }
@@ -105,6 +128,7 @@ impl Default for TaskFeature {
 impl FeatureModule for TaskFeature {
     fn descriptor(&self) -> FeatureDescriptor {
         FeatureDescriptor::builtin("task-tools", "Task tools")
+            .with_provided_service(Self::service_declaration())
             .with_description("Session-lifetime task tracking builtin tools")
             .with_tool(ToolDeclaration::new(
                 "TaskCreate",
@@ -133,6 +157,10 @@ impl FeatureModule for TaskFeature {
     }
 
     fn install(&self, context: &mut FeatureInstallContext<'_>) -> Result<(), FeatureInstallError> {
+        context.services().provide(
+            Self::service_declaration(),
+            Arc::new(InstalledTasks(self.clone())),
+        )?;
         let names = ["TaskCreate", "TaskList", "TaskGet", "TaskUpdate"];
         for (name, definition) in names
             .into_iter()

@@ -5877,6 +5877,13 @@ impl<C: LlmClient + 'static, St: Store> Worker<C, St> {
         if report.has_errors() {
             return report;
         }
+        if let Ok(tasks) = report
+            .services
+            .service::<crate::feature::builtin::task::InstalledTasks>(&TaskFeature::service_id())
+        {
+            self.task_feature
+                .bind_installed(&tasks.0, self.segment_state.entries_written() != 0);
+        }
         if report
             .services
             .provides(&crate::compact::feature::CompactionFeature::service_id())
@@ -8292,7 +8299,12 @@ impl<C: LlmClient + 'static, St: Store> Worker<C, St> {
             self.session.history().entries(),
         )
         .map_err(WorkerError::InvalidState)?;
-        initial_entries.push(tasks.checkpoint(loc.session_id, loc.segment_id, fork_segment_id));
+        initial_entries.push(tasks.checkpoint(
+            loc.session_id,
+            loc.segment_id,
+            fork_segment_id,
+            self.session.history().entries(),
+        ));
         initial_entries.push(self.protected_input_checkpoint());
         if let Some(checkpoint) = self.configuration_checkpoint() {
             initial_entries.push(checkpoint);
@@ -9246,6 +9258,7 @@ impl<C: LlmClient + 'static, St: Store> Worker<C, St> {
             old_loc.session_id,
             old_loc.segment_id,
             new_segment_id,
+            &replacement_history,
         ));
         initial_entries.push(self.protected_input_checkpoint());
         if let Some(checkpoint) = self.configuration_checkpoint() {

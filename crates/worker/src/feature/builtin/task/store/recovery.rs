@@ -91,6 +91,20 @@ impl TaskFeature {
                 _ => {}
             }
         }
+        // A correction to an already folded result invalidates the base. The
+        // segment may no longer contain the prior value, so do not silently
+        // restore a superseded success or guess how to reverse the mutation.
+        let covered = state.covered_results.iter().collect::<HashSet<_>>();
+        for record in log {
+            if let LogEntry::ToolResultCorrected { entry, .. } = record
+                && covered.contains(&entry.metadata.entry_id)
+            {
+                return Err(format!(
+                    "cannot restore Task checkpoint: retained Task result {} corrected after compaction/fork",
+                    entry.metadata.entry_id.0
+                ));
+            }
+        }
         let subject = worker_subject(session);
         let mut ids = HashSet::new();
         let mut repeated = HashSet::new();
@@ -152,8 +166,14 @@ impl TaskFeature {
         session: SessionId,
         source: SegmentId,
         segment: SegmentId,
+        seed: &[HistoryEntry<SessionHistoryMetadata>],
     ) -> LogEntry {
-        let state = self.state.task_store.state_copy();
+        let mut state = self.state.task_store.state_copy();
+        let retained = seed
+            .iter()
+            .map(|entry| &entry.annotation.entry_id)
+            .collect::<HashSet<_>>();
+        state.covered_results.retain(|id| retained.contains(id));
         LogEntry::Extension {
             ts: segment_log::now_millis(),
             domain: BASE.into(),
@@ -291,6 +311,9 @@ impl Inner {
                 self.unknown_id |= create && matches!(pairs[i], Pair::Ambiguous);
                 continue;
             };
+            if let Some(id) = identities.get(j) {
+                self.covered_results.push((**id).clone());
+            }
             let (
                 Item::ToolResult {
                     content,
@@ -436,7 +459,7 @@ mod tests {
             let original = TaskFeature::from_history(&history);
             let log = [
                 header(session, source),
-                original.checkpoint(session, source, segment),
+                original.checkpoint(session, source, segment, &[]),
             ];
             let recovered = TaskFeature::recover(session, segment, &log, &[])
                 .unwrap()
@@ -529,7 +552,7 @@ mod tests {
             next,
             &[
                 header(session, segment),
-                feature.checkpoint(session, segment, next),
+                feature.checkpoint(session, segment, next, &[]),
             ],
             &[],
         )
@@ -654,7 +677,7 @@ mod tests {
             corrected.item = terminal.into();
             let log = [
                 seed.clone(),
-                source.checkpoint(session, parent, segment),
+                source.checkpoint(session, parent, segment, &[]),
                 LogEntry::AnnotatedToolResult {
                     ts: 1,
                     entry: result,
@@ -678,5 +701,59 @@ mod tests {
                 if confirmed { 2 } else { 1 }
             );
         }
+    }
+    #[test]
+    fn correction_of_a_folded_task_result_invalidates_the_checkpoint() {
+        use crate::session_history::{
+            history_entry, restore_history_entries, to_logged_history_entry,
+        };
+        let session = SessionId::now_v7();
+        let source = session_store::new_segment_id();
+        let segment = session_store::new_segment_id();
+        let [call, success] = create(1);
+        let history = [
+            history_entry(
+                call,
+                WorkerHistoryProvenance::ModelOutput {
+                    worker: worker_subject(session),
+                },
+            ),
+            history_entry(
+                success,
+                WorkerHistoryProvenance::ToolOutput {
+                    worker: worker_subject(session),
+                },
+            ),
+        ];
+        let mut root = header(session, source);
+        if let LogEntry::AnnotatedSegmentStart { compacted_from, .. } = &mut root {
+            *compacted_from = None;
+        }
+        let original = TaskFeature::recover(session, source, &[root], &history).unwrap();
+        let mut seed = header(session, source);
+        if let LogEntry::AnnotatedSegmentStart {
+            history: entries, ..
+        } = &mut seed
+        {
+            *entries = history.iter().map(to_logged_history_entry).collect();
+        }
+        let mut log = vec![
+            seed,
+            original.checkpoint(session, source, segment, &history),
+        ];
+        assert_eq!(
+            TaskFeature::recover(session, segment, &log, &history)
+                .unwrap()
+                .task_store()
+                .list()
+                .len(),
+            1
+        );
+        let mut entry = to_logged_history_entry(&history[1]);
+        entry.item = Item::tool_result_error("call-1", "denied").into();
+        log.push(LogEntry::ToolResultCorrected { ts: 1, entry });
+        let corrected = restore_history_entries(session, segment, &log).unwrap();
+        let error = TaskFeature::recover(session, segment, &log, &corrected).unwrap_err();
+        assert!(error.contains("corrected") && error.contains(&history[1].annotation.entry_id.0));
     }
 }

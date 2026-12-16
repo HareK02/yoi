@@ -53,6 +53,7 @@ pub(crate) struct TaskMutation {
 struct Inner {
     high_water: u64,
     pending_calls: Vec<session_store::LoggedSessionHistoryEntryId>,
+    covered_results: Vec<session_store::LoggedSessionHistoryEntryId>,
     mutation_order: u64,
     uncertain_order: bool,
     missing_prefix: bool,
