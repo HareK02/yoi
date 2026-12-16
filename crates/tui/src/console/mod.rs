@@ -627,22 +627,40 @@ pub(crate) async fn run_backend_runtime(
 ) -> Result<(), Box<dyn std::error::Error>> {
     if let Some(snapshot) = target.initial_snapshot.clone() {
         let client = Client::new(RetainedSnapshotSocket::new(snapshot)?);
-        return run_backend_console(target, client, false).await;
+        return run_backend_console(target, client, false, None).await;
     }
     let client = connect_backend_runtime(target.clone()).await?;
-    run_backend_console(target, client, true).await
+    run_backend_console(target, client, true, None).await
+}
+
+pub(crate) async fn run_created_worker(
+    target: BackendRuntimeTarget,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let mut client = connect_backend_runtime(target.clone()).await?;
+    let opening = created_worker_opening(&mut client).await?;
+    run_backend_console(target, client, true, Some(opening)).await
+}
+
+// The Backend upgrades WS before connecting the Worker. Until the protocol
+// opens, even a well-formed Error can be a private connection diagnostic, not
+// a Worker alert. Do not draw the target or accept input during this interval.
+pub(super) async fn created_worker_opening<T: Socket>(client: &mut Client<T>) -> io::Result<Event> {
+    match tokio::time::timeout(Duration::from_secs(30), client.next_event()).await {
+        Ok(Ok(Some(event @ (Event::Snapshot { .. } | Event::Greeting { .. })))) => Ok(event),
+        _ => Err(io::Error::other("Worker protocol did not open")),
+    }
 }
 
 async fn run_backend_console<T: Socket>(
     target: BackendRuntimeTarget,
     client: Client<T>,
     connected: bool,
+    opening: Option<Event>,
 ) -> Result<(), Box<dyn std::error::Error>> {
     let worker_label = match target.initial_notice.as_deref() {
         Some(notice) => format!("{} — {notice}", target.display_label()),
         None => target.display_label(),
     };
-    let mut terminal = enter_fullscreen()?;
     let workspace_root = std::env::current_dir().unwrap_or_else(|_| std::path::PathBuf::from("."));
     let mut app = App::new_with_persistent_input_history(worker_label, &workspace_root);
     app.set_completion_target(
@@ -656,6 +674,10 @@ async fn run_backend_console<T: Socket>(
     );
     app.connected = connected;
     let mut connection = ConsoleConnection::with_backend_target(client, target);
+    if let Some(event) = opening {
+        handle_console_event(&mut app, &mut connection, ConsoleEvent::Parent(Some(event))).await?;
+    }
+    let mut terminal = enter_fullscreen()?;
     let result = run_loop(&mut terminal, &mut app, &mut connection).await;
     let _ = leave_fullscreen(&mut terminal);
     result

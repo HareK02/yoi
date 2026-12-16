@@ -236,12 +236,20 @@ async fn prepare_selected_worker(
 }
 
 fn confirm_restore_recovery(detail: &str) -> io::Result<bool> {
+    confirm_recovery(
+        "Restore needs explicit result recovery",
+        "retry the SAME request",
+        detail,
+    )
+}
+
+pub(super) fn confirm_recovery(title: &str, action: &str, detail: &str) -> io::Result<bool> {
     with_inline_terminal(8, |terminal| {
         loop {
             terminal.draw(|frame| {
                 let message = vec![
-                    Line::from("Restore needs explicit result recovery"),
-                    Line::from("Enter: retry the SAME request   Esc/Ctrl-C: cancel recovery"),
+                    Line::from(title),
+                    Line::from(format!("Enter: {action}   Esc/Ctrl-C: cancel recovery")),
                     Line::from(detail),
                 ];
                 frame.render_widget(
