@@ -998,7 +998,7 @@ fn check_pdf_page_contents(
     let check_stream = |object: &Object| {
         let stream = object.as_stream()?;
         if stream.dict.has(b"Filter") {
-            stream.decompressed_content()?;
+            check_pdf_filters(stream)?;
         }
         Ok(())
     };
@@ -1011,6 +1011,86 @@ fn check_pdf_page_contents(
             Ok(())
         }
         stream => check_stream(stream),
+    }
+}
+
+// lopdf 0.38 can log a decoder error and return the prefix as Ok. Verify
+// termination independently, before accepting even a non-empty page. For
+// filter chains, feed each check the preceding stage's decoded bytes.
+fn check_pdf_filters(stream: &pdf_extract::Stream) -> Result<(), pdf_extract::Error> {
+    use pdf_extract::{Error, Object, Stream};
+    let filters = stream.filters()?;
+    let mut input = stream.content.as_slice();
+    let mut decoded;
+    for (index, filter) in filters.iter().enumerate() {
+        let complete = match *filter {
+            b"FlateDecode" => complete_zlib(input),
+            b"LZWDecode" => {
+                use weezl::{BitOrder, decode::Decoder};
+                let early = stream
+                    .dict
+                    .get(b"DecodeParms")
+                    .and_then(Object::as_dict)
+                    .and_then(|params| params.get(b"EarlyChange"))
+                    .and_then(Object::as_i64)
+                    .unwrap_or(1);
+                let mut decoder = if early == 0 {
+                    Decoder::new(BitOrder::Msb, 8)
+                } else {
+                    Decoder::with_tiff_size_switch(BitOrder::Msb, 8)
+                };
+                decoder
+                    .into_stream(std::io::sink())
+                    .decode_all(input)
+                    .status
+                    .is_ok()
+            }
+            b"ASCII85Decode" => input
+                .trim_ascii_end()
+                .strip_suffix(b"~>")
+                .is_some_and(|body| {
+                    // A final one-character group would silently produce zero bytes.
+                    let digits = body
+                        .iter()
+                        .filter(|b| !b.is_ascii_whitespace() && **b != b'z');
+                    digits.clone().all(|b| (b'!'..=b'u').contains(b)) && digits.count() % 5 != 1
+                }),
+            _ => false,
+        };
+        if !complete {
+            return Err(Error::InvalidStream(
+                "incomplete or unsupported page content".into(),
+            ));
+        }
+        // Also propagate lopdf's own errors (ASCII85 groups and predictors).
+        if index + 1 < filters.len()
+            || *filter == b"ASCII85Decode"
+            || stream.dict.has(b"DecodeParms")
+        {
+            let mut dict = stream.dict.clone();
+            dict.set("Filter", Object::Name(filter.to_vec()));
+            decoded = Stream::new(dict, input.to_vec()).decompressed_content()?;
+            input = &decoded;
+        }
+    }
+    Ok(())
+}
+
+fn complete_zlib(input: &[u8]) -> bool {
+    use flate2::{Decompress, FlushDecompress, Status};
+    let mut decoder = Decompress::new(true);
+    let mut scratch = [0; 8192];
+    loop {
+        let before = (decoder.total_in(), decoder.total_out());
+        match decoder.decompress(
+            &input[before.0 as usize..],
+            &mut scratch,
+            FlushDecompress::None,
+        ) {
+            Ok(Status::StreamEnd) => return true,
+            Ok(_) if before != (decoder.total_in(), decoder.total_out()) => continue,
+            _ => return false,
+        }
     }
 }
 
@@ -2032,14 +2112,18 @@ mod tests {
     }
 
     fn two_page_streams(content_1: &str, content_2: &str) -> Vec<u8> {
+        two_page_objects(stream_object(content_1), stream_object(content_2))
+    }
+
+    fn two_page_objects(first: Vec<u8>, second: Vec<u8>) -> Vec<u8> {
         let objects = vec![
             b"<< /Type /Catalog /Pages 2 0 R >>".to_vec(),
             b"<< /Type /Pages /Kids [3 0 R 4 0 R] /Count 2 >>".to_vec(),
             b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Resources << /Font << /F1 5 0 R >> >> /Contents 6 0 R >>".to_vec(),
             b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Resources << /Font << /F1 5 0 R >> >> /Contents 7 0 R >>".to_vec(),
             b"<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>".to_vec(),
-            stream_object(content_1),
-            stream_object(content_2),
+            first,
+            second,
         ];
 
         let mut pdf = b"%PDF-1.4\n%\xE2\xE3\xCF\xD3\n".to_vec();
@@ -3241,6 +3325,81 @@ mod tests {
             .to_string();
         assert!(error.contains("PDF text extraction failed"), "{error}");
         assert!(!error.contains("integrity") && !error.contains("private"));
+    }
+
+    fn filtered_stream(filter: &str, bytes: &[u8]) -> Vec<u8> {
+        let mut object =
+            format!("<< /Length {} /Filter {filter} >>\nstream\n", bytes.len()).into_bytes();
+        object.extend_from_slice(bytes);
+        object.extend_from_slice(b"\nendstream");
+        object
+    }
+
+    #[test]
+    fn attachment_pdf_requires_complete_compressed_streams_not_nonempty_pages() {
+        use crate::attachment::{AttachmentReadError, PdfExtractionError};
+        use flate2::{Compression, write::ZlibEncoder};
+        use std::io::Write;
+        let flate = |input: &[u8]| {
+            let mut encoder = ZlibEncoder::new(Vec::new(), Compression::default());
+            encoder.write_all(input).unwrap();
+            encoder.finish().unwrap()
+        };
+        let lzw = |input: &[u8]| {
+            weezl::encode::Encoder::with_tiff_size_switch(weezl::BitOrder::Msb, 8)
+                .encode(input)
+                .unwrap()
+        };
+        let first = filtered_stream("/FlateDecode", &flate(page_stream("First").as_bytes()));
+        let chained = |data: &[u8]| {
+            two_page_objects(
+                first.clone(),
+                filtered_stream("[/FlateDecode /FlateDecode]", &flate(data)),
+            )
+        };
+        let long = flate(page_stream(&"Z".repeat(20_000)).as_bytes());
+        assert!(
+            attachment_pdf_text(&chained(&long))
+                .unwrap()
+                .ends_with(&"Z".repeat(20_000))
+        );
+        assert!(matches!(
+            attachment_pdf_text(&chained(&long[..long.len() - 1])),
+            Err(AttachmentReadError::PdfExtraction(
+                PdfExtractionError::Incomplete
+            ))
+        ));
+
+        for (filter, encode) in [
+            ("/FlateDecode", &flate as &dyn Fn(&[u8]) -> Vec<u8>),
+            ("/LZWDecode", &lzw),
+        ] {
+            let pdf = |data: &[u8]| two_page_objects(first.clone(), filtered_stream(filter, data));
+            let second = encode(page_stream("Second").as_bytes());
+            let output = attachment_pdf_text(&pdf(&second)).unwrap();
+            assert!(output.contains("First") && output.contains("Second"));
+            let blank = attachment_pdf_text(&pdf(&encode(b""))).unwrap();
+            assert!(blank.contains("First") && blank.contains("## Page 2"));
+            for bad in [
+                b"not zlib".as_slice(),
+                &second[..12],
+                &second[..second.len() - 1],
+            ] {
+                let broken = filtered_stream(filter, bad);
+                for bytes in [pdf(bad), two_page_objects(broken.clone(), broken)] {
+                    assert!(
+                        matches!(
+                            attachment_pdf_text(&bytes),
+                            Err(AttachmentReadError::PdfExtraction(
+                                PdfExtractionError::Incomplete
+                            ))
+                        ),
+                        "{filter} len {}",
+                        bad.len()
+                    );
+                }
+            }
+        }
     }
 
     #[test]

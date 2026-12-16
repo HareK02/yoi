@@ -6,6 +6,7 @@ license.workspace = true
 
 [dependencies]
 async-trait = { workspace = true }
+flate2 = "1"
 fs-operation.workspace = true
 html5ever = "0.26"
 agen = { workspace = true }
@@ -23,6 +24,7 @@ tempfile = { workspace = true }
 thiserror = { workspace = true }
 tokio = { workspace = true, features = ["process", "rt", "sync", "time"] }
 tracing = { workspace = true }
+weezl = "0.1"
 workdir = { workspace = true }
 uuid = { workspace = true, features = ["v7"] }
 
