@@ -362,6 +362,7 @@ Deno.test("Runtime removal accepts only a verified direct result and bounds erro
     },
   });
   const conflict = { error: "Conflict", message: "PRIVATE", diagnostics: [] };
+  const stale = { ...conflict, error: "stale_binding" };
   const blocked = {
     code: "runtime_removal_active_worker_blocked",
     severity: "error",
@@ -383,6 +384,16 @@ Deno.test("Runtime removal accepts only a verified direct result and bounds erro
       ["format", new Response(JSON.stringify(success))],
       ["status", Response.json(success, { status: 202 })],
       ["rejected", Response.json(conflict, { status: 409 })],
+      ["rejected", Response.json(stale, { status: 409 })],
+      ["format", Response.json(stale, { status: 400 })],
+      [
+        "format",
+        Response.json({ ...stale, diagnostics: [blocked] }, { status: 409 }),
+      ],
+      [
+        "format",
+        Response.json({ ...stale, error: "unknown" }, { status: 409 }),
+      ],
       [
         "rejected",
         Response.json({ ...conflict, diagnostics: [blocked] }, { status: 409 }),

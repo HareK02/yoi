@@ -52,6 +52,7 @@ Deno.test("Runtime removal separates receipt, current registration and navigatio
         ["hour", 768, "light"],
         ["lost", 390, "light"],
         ["rejected", 768, "dark"],
+        ["stale", 390, "light"],
         ["success", 1440, "light"],
         ["changed", 390, "dark"],
         ["member", 768, "light"],
@@ -100,6 +101,16 @@ Deno.test("Runtime removal separates receipt, current registration and navigatio
             return route.fulfill({
               contentType: "application/json",
               body: "{PRIVATE",
+            });
+          }
+          if (scenario === "stale") {
+            return route.fulfill({
+              status: 409,
+              json: {
+                error: "stale_binding",
+                message: "PRIVATE binding-3",
+                diagnostics: [],
+              },
             });
           }
           if (scenario === "rejected") {
@@ -176,7 +187,7 @@ Deno.test("Runtime removal separates receipt, current registration and navigatio
         }
         const json = detail();
         if (scenario === "mismatch") json.trust_key.binding_id = "PRIVATE";
-        if (writes.length && scenario === "goto") {
+        if (writes.length && (scenario === "goto" || scenario === "stale")) {
           json.trust_key.binding_id =
             json.runtime.management.binding
               .binding_id =
@@ -266,6 +277,7 @@ Deno.test("Runtime removal separates receipt, current registration and navigatio
             missing: "No response",
             session: "No response",
             rejected: "Request rejected",
+            stale: "Request rejected",
             goto: "Registration removed",
             changed: "Cannot verify access",
             member: "Cannot verify access",
@@ -302,11 +314,13 @@ Deno.test("Runtime removal separates receipt, current registration and navigatio
             );
             await capture("read");
           } else if (
-            ["goto", "invalid", "lost", "wrong", "rejected"].includes(scenario)
+            ["goto", "invalid", "lost", "wrong", "rejected", "stale"].includes(
+              scenario,
+            )
           ) {
             await button("Check current registration").click();
             await has(
-              scenario === "goto"
+              (scenario === "goto" || scenario === "stale")
                 ? "different registration"
                 : "original registration is present",
             );

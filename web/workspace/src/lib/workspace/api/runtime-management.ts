@@ -1069,10 +1069,14 @@ export async function removeRemoteRuntime(
         item.code === "runtime_removal_active_worker_blocked" &&
         item.severity === "error" && item.message.trim() !== ""
       );
-    if (
-      error.error !== removalRejections.get(status) || !error.message.trim() ||
-      (error.diagnostics?.length !== 0 && !blocked)
-    ) throw new RuntimeRemovalError("format", status);
+    // runtime_removeは登録交代の競合だけを専用コードで表す。
+    const stale = status === 409 && error.error === "stale_binding" &&
+      error.diagnostics?.length === 0;
+    const standard = error.error === removalRejections.get(status) &&
+      (error.diagnostics?.length === 0 || blocked);
+    if (!error.message.trim() || !(stale || standard)) {
+      throw new RuntimeRemovalError("format", status);
+    }
     throw new RuntimeRemovalError(
       status === 401 || status === 403 ? "denied" : "rejected",
       status,
