@@ -917,6 +917,9 @@ fn failure(code: ProtocolErrorCode, message: impl Into<String>) -> WipOperationE
     })
 }
 fn map_lifecycle_error(error: super::LifecycleError) -> WipOperationError {
+    if let Some(observation) = error.unverified {
+        return WipOperationError::OutcomeUnknown(observation.message());
+    }
     let original = map_tool_error(error.source);
     match (original, error.report) {
         (WipOperationError::Protocol(error), Some(report)) => {
@@ -1605,6 +1608,34 @@ pub(crate) mod tests {
         for invalid in ["~", "~xx", "~é", "~6162", "a.b", "..", "~C3A9"] {
             assert!(decode_identity(invalid).is_none(), "{invalid}");
         }
+    }
+
+    #[tokio::test]
+    async fn catalog_create_does_not_turn_unverified_http_into_protocol_rejection() {
+        let client = Arc::new(CatalogClient::default());
+        client.state.lock().unwrap().create_failure = Some(WorkspaceResponse {
+            status: 403,
+            content_type: Some("text/html".into()),
+            body: "<html>SECRET</html>".into(),
+        });
+        let handler = CollectionHandler {
+            provider: provider(client.clone(), true, true),
+            domain: Domain::Workdir,
+        };
+        let result = handler
+            .call(
+                "create",
+                &arguments(json!({"repository_key":"registered-key"})),
+                context(),
+            )
+            .await;
+        let Err(WipOperationError::OutcomeUnknown(message)) = result else {
+            panic!("expected unknown")
+        };
+        assert!(message.contains("HTTP 403"));
+        assert!(message.contains("Do not resend"));
+        assert!(!message.contains("SECRET"));
+        assert_eq!(client.state.lock().unwrap().requests.len(), 1);
     }
 
     #[tokio::test]
