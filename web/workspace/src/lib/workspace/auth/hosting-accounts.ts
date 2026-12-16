@@ -1,19 +1,9 @@
 import type { ActivationCodeResponse } from "#lib/generated/auth-api.ts";
 import { readBoundedAuthResponseJson } from "./api.ts";
 import { HostingRequestError } from "./hosting.ts";
-import { parseAuthUser } from "./model.ts";
+import { normalizeActivationHandle, parseAuthUser } from "./model.ts";
 
-// Serverのnormalize_handleと同じASCII正規化。Unicode case foldingはしない。
-export function normalizeActivationHandle(value: string): string {
-  const handle = value.trim().replace(
-    /[A-Z]/g,
-    (letter) => letter.toLowerCase(),
-  );
-  if (!/^[a-z0-9_-]{1,64}$/.test(handle)) {
-    throw new Error("Invalid account ID.");
-  }
-  return handle;
-}
+export { normalizeActivationHandle } from "./model.ts";
 
 // 管理者は新規IDを作成して、発行結果のcodeと/activateの場所を本人へ別々に渡す。
 // 再発行は仮accountにだけ行い、旧code/ceremonyは失効する。応答喪失時は自動再送せず、

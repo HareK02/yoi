@@ -4,8 +4,14 @@
 import { afterEach, expect, test, vi } from "vitest";
 import { BrowserAuth } from "./browser-session.svelte.ts";
 import { browserSession, sessionMutation } from "./session-state.ts";
-import { addPasskey, loginWithPasskey, logout } from "./api.ts";
 import {
+  addPasskey,
+  loginWithPasskey,
+  logout,
+  registerPasskey,
+} from "./api.ts";
+import {
+  authDenial,
   authUser,
   credentialFixture,
   loginOptions,
@@ -540,7 +546,7 @@ for (const phase of ["options", "complete"] as const) {
 }
 for (
   const code of [
-    "passkey_authentication_changed",
+    "passkey_registration_binding_mismatch",
     "webauthn_registration_verification_failed",
   ] as const
 ) {
@@ -551,21 +557,20 @@ for (
     fetcher.mockImplementation((input, init) =>
       String(input).endsWith("/complete")
         ? Promise.resolve(
-          Response.json({
-            message: `${code}: RAW-EXCEPTION-BODY`,
-            secret: "RAW-TOKEN",
-          }, { status: 401 }),
+          Response.json(authDenial(code, "RAW-EXCEPTION-BODY"), {
+            status: 400,
+          }),
         )
         : request(input, init)
     );
     expect(await auth.run("Waiting", "Added", addPasskey)).toBe(false);
     expect(auth.error).not.toContain("RAW-");
     expect(auth.error).toContain(
-      code === "passkey_authentication_changed"
+      code === "passkey_registration_binding_mismatch"
         ? "session-changed"
         : "rejected",
     );
-    expect(auth.error).toContain("HTTP-401");
+    expect(auth.error).toContain("HTTP-400");
     expect(auth.error).not.toContain("Completion was not sent");
   });
 }
@@ -646,3 +651,99 @@ test("session failure after saved addition is not rejection or login; keep recei
   expect(auth.additionSaved).toBe(false);
   expect(completions).toBe(1);
 });
+
+test("current authenticated whoami cannot confirm a login with a message-only refusal", async () => {
+  const { auth, fetcher, state } = harness();
+  state.user = null;
+  await auth.refresh();
+  const original = fetcher.getMockImplementation()!;
+  fetcher.mockImplementation(async (input, init) => {
+    if (!String(input).endsWith("/complete")) return original(input, init);
+    state.user = authUser;
+    return Response.json({
+      message: "webauthn_login_verification_failed: RAW-EXCEPTION-BODY",
+      secret: "RAW-TOKEN",
+    }, { status: 400 });
+  });
+  expect(await auth.run("Waiting", "Logged in", loginWithPasskey)).toBe(false);
+  expect(auth.actor?.user_id).toBe(authUser.user_id);
+  expect(auth.status).toBe("");
+  expect(auth.error).toContain("result is unknown");
+  expect(auth.error).not.toMatch(/RAW-|rejected|did not accept/);
+  expect(
+    fetcher.mock.calls.filter(([path]) => String(path).endsWith("/complete")),
+  ).toHaveLength(1);
+});
+
+for (const mismatch of ["handle", "user_id", "account_id"] as const) {
+  test(`a different ${mismatch} in a valid completion cannot prove enrollment`, async () => {
+    const { auth, fetcher, state } = harness();
+    const registering = mismatch === "handle";
+    if (registering) state.user = null;
+    await auth.refresh();
+    const original = fetcher.getMockImplementation()!;
+    const user = { ...authUser, [mismatch]: "private-other" };
+    fetcher.mockImplementation(async (input, init) => {
+      if (!String(input).endsWith("/complete")) return original(input, init);
+      if (registering) state.user = user;
+      return Response.json({
+        user,
+        authentication_reference: "fixture-authentication",
+      });
+    });
+    expect(
+      await auth.run(
+        "Waiting",
+        "Saved",
+        registering
+          ? (signal) => registerPasskey("Alice", undefined, signal)
+          : addPasskey,
+        registering ? "registration" : "authentication",
+      ),
+    ).toBe(false);
+    expect(auth.status).toBe("");
+    expect(auth.error).toContain("result is unknown");
+    expect(auth.error).not.toMatch(/Passkey saved|rejected|private-other/);
+    if (!registering) {
+      expect(auth.additionAttempt?.expected_account_id).toBe(
+        authUser.account_id,
+      );
+      expect(auth.additionSaved).toBe(false);
+    }
+  });
+}
+
+for (const registering of [true, false]) {
+  test(`stopping session confirmation keeps ${registering ? "registration" : "addition"} saved`, async () => {
+    const { auth, fetcher, state } = harness();
+    if (registering) state.user = null;
+    await auth.refresh();
+    const original = fetcher.getMockImplementation()!;
+    const started = gate<void>(), confirmation = gate<Response>();
+    fetcher.mockImplementation((input, init) => {
+      if (state.completed && String(input).endsWith("whoami")) {
+        started.resolve();
+        return confirmation.promise;
+      }
+      return original(input, init);
+    });
+    const run = auth.run(
+      "Waiting",
+      "Saved",
+      registering
+        ? (signal) => registerPasskey(" ALICE ", undefined, signal)
+        : addPasskey,
+      registering ? "registration" : "authentication",
+    );
+    await started.promise;
+    auth.cancel();
+    expect(auth.error).toContain("Passkey saved");
+    confirmation.resolve(identity(authUser));
+    expect(await run).toBe(false);
+    expect(auth.error).toContain("Do not register again");
+    expect(auth.status).toBe("");
+    expect(
+      fetcher.mock.calls.filter(([path]) => String(path).endsWith("/complete")),
+    ).toHaveLength(1);
+  });
+}

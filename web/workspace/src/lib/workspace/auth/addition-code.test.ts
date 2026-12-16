@@ -7,6 +7,7 @@ import {
   revokeAdditionCode,
 } from "./addition-code.ts";
 import {
+  authDenial,
   authUser,
   credentialFixture,
   registrationOptions,
@@ -162,15 +163,10 @@ Deno.test("addition code issuance distinguishes recent-auth denial and unknown o
       if (String(input).endsWith("whoami")) return Response.json(whoami());
       calls++;
       if (mode === "network") throw new Error(issued.code);
-      return Response.json({
-        message: issued.code,
-        diagnostics: [{
-          code: mode === "fresh"
-            ? "passkey_recent_authentication_required"
-            : "other",
-          message: issued.code,
-        }],
-      }, { status: mode === "fresh" ? 403 : 503 });
+      return Response.json(
+        authDenial("passkey_recent_authentication_required", issued.code),
+        { status: mode === "fresh" ? 400 : 503 },
+      );
     }, async () => {
       await reject(
         issueAdditionCode(authUser, target, new AbortController().signal),
@@ -219,13 +215,28 @@ Deno.test("code redemption binds destination and account, sends code only to opt
   });
 });
 Deno.test("cancelled code WebAuthn never sends completion and lost completion is unknown without retry", async () => {
-  for (const mode of ["cancel", "lost", "wrong-owner", "saved"] as const) {
+  for (
+    const mode of [
+      "cancel",
+      "lost",
+      "wrong-owner",
+      "saved",
+      "invalid",
+      "denied",
+    ] as const
+  ) {
     let completions = 0;
     await boundary(async (input) => {
       if (String(input).endsWith("/options")) {
         return Response.json(registrationOptions);
       }
       completions++;
+      if (mode === "invalid") return new Response(issued.code, { status: 400 });
+      if (mode === "denied") {
+        return Response.json(authDenial("passkey_addition_code_invalid"), {
+          status: 400,
+        });
+      }
       if (mode === "lost") throw new Error(issued.code);
       if (mode === "saved") {
         return Response.json({
@@ -242,6 +253,8 @@ Deno.test("cancelled code WebAuthn never sends completion and lost completion is
       await reject(
         redeemAdditionCode("alice", issued.code, new AbortController().signal),
         mode === "cancel"
+          ? "not-sent"
+          : mode === "denied"
           ? "rejected"
           : mode === "saved"
           ? "saved"

@@ -554,6 +554,18 @@ export function parseAuthUser(value: unknown): AuthUser {
   return parseAuthenticatedUser(value, "auth_user.user");
 }
 
+// Serverのnormalize_handleと同じASCII正規化。Unicode case foldingはしない。
+export function normalizeActivationHandle(value: string): string {
+  const handle = value.trim().replace(
+    /[A-Z]/g,
+    (letter) => letter.toLowerCase(),
+  );
+  if (!/^[a-z0-9_-]{1,64}$/.test(handle)) {
+    invalid("handle", "Invalid account ID.");
+  }
+  return handle;
+}
+
 export function parseAuthUserResponse(value: unknown): PasskeyUserResponse {
   const response = asRecord(value, "auth_user");
   requireExactKeys(response, "auth_user", ["user", "authentication_reference"]);

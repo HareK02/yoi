@@ -253,9 +253,9 @@ for (const status of [400, 401, 410]) {
     expect(result).toBe(false);
     expect(auth.busy).toBe(false);
     expect(auth.status).toBe("");
-    expect(auth.error).toMatch(/server rejected the request or verification/);
-    expect(auth.error).toContain(`[complete/rejected/HTTP-${status}]`);
-    expect(auth.error).toContain("server did not accept completion");
+    expect(auth.error).toContain("addition result is unknown");
+    expect(auth.error).toContain(`[complete/invalid-response/HTTP-${status}]`);
+    expect(auth.error).not.toMatch(/rejected|did not accept/);
     expect(auth.session.kind).toBe("ready");
     expect(auth.actor?.handle ?? null).toBe(status === 401 ? null : "alice");
     expect(paths(fetcher)).toEqual([

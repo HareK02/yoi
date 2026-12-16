@@ -2,7 +2,7 @@
   import { onDestroy, onMount } from 'svelte';
   import { browserSession, observeBrowserSession, sessionMutation } from "#lib/workspace/auth/session-state.ts";
   import { loginWithPasskey, loadWhoami } from '#lib/workspace/auth/api.ts';
-  import { observeAuthOperation } from '#lib/workspace/auth/operation.ts';
+  import { observeAuthOperation, AuthOperationError, operationErrorMessage } from '#lib/workspace/auth/operation.ts';
   import { enrollHostingPasskey, HostingEnrollmentError } from '#lib/workspace/auth/hosting-enrollment.ts';
   import { loadHostingAccess, notifySessionChanged } from '#lib/workspace/auth/hosting.ts';
   import type { AuthUser } from '#lib/workspace/auth/model.ts';
@@ -59,7 +59,7 @@
         ? 'The server rejected the setup request. The token was cleared. Check with the host operator.'
         : outcome === 'not-sent'
         ? 'Enrollment completion was not sent. The token was cleared. Check the setup token and passkey prompt.'
-        : 'The enrollment result is unknown. The token was cleared. Do not enroll again; try signing in from Account with this key and check Registered keys.';
+        : 'The enrollment result is unknown. The token was cleared. Do not enroll again. Check Registered keys in Account or contact the host operator.';
     } finally {
       token = '';
       if (active) busy = false;
@@ -113,8 +113,10 @@
       verifiedStamp = stamp;
       verifiedLogin = true;
       notifySessionChanged();
-    } catch {
-      if (active) error = 'Passkey login or hosting administrator access could not be verified. Try signing in again, or ask the host operator to check this account.';
+    } catch (failure) {
+      if (active) error = failure instanceof AuthOperationError
+        ? operationErrorMessage(failure)
+        : 'Passkey login or hosting administrator access could not be verified. Ask the host operator to check this account.';
       // 応答不明時の再確認は自身がまだ現世代の時だけ。古いfinallyで新logout/loginを
       // invalidateしたり、その確定結果を再取得のloadingへ戻したりしない。
       if (isCurrent(generation, stamp)) {
