@@ -1698,21 +1698,30 @@ pub(super) fn release_subject(
     // lost reply can no longer reopen original publication after the scope check.
     // Unknown disconnect retains both writer and occupancy; no status inference.
     confirm_runtime_disconnect(api, &lease, request)?;
-    let _guard = gate
-        .lock()
-        .map_err(|_| Error::Store("Journal lifecycle lock poisoned".into()))?;
+    // Do not lose the terminal ACK and saved proof if re-reading the same
+    // originals fails. Provider and decoder errors may contain private input.
+    let after_proof = |reason: &str| {
+        release_failure(
+            &input.operation_id,
+            &format!("disconnect=confirmed proof=recorded cancel=not_required {reason}"),
+        )
+    };
+    let _guard = gate.lock().map_err(|_| after_proof("lock=unavailable"))?;
     let recording_scope = recording_scope
         .as_ref()
-        .ok_or_else(|| Error::RepositoryConflict("Release recording scope missing".into()))?;
-    let storage_guard = database.guard(&identity).map_err(Error::SubjektivStorage)?;
-    api.config_store.require_subject_release_intent(
-        api.workspace_id(),
-        &lease,
-        &input.binding_id,
-        &input.operation_id,
-    )?;
-    // Revalidate the fixed originals after terminal disconnect. Journal attempts
-    // keep their own authority; releasing the body does not close their generation.
+        .ok_or_else(|| after_proof("scope=absent"))?;
+    let storage_guard = database
+        .guard(&identity)
+        .map_err(|_| after_proof("storage=unavailable"))?;
+    api.config_store
+        .require_subject_release_intent(
+            api.workspace_id(),
+            &lease,
+            &input.binding_id,
+            &input.operation_id,
+        )
+        .map_err(|_| after_proof("intent=unverified"))?;
+    // Journal attempts keep their own authority; releasing the body does not close their generation.
     retained::prepare_release(
         api,
         &store,
@@ -1721,16 +1730,19 @@ pub(super) fn release_subject(
         &binding,
         &input.operation_id,
         recording_scope,
-    )?;
+    )
+    .map_err(|_| after_proof("handoff=revalidation_failed"))?;
     store
         .release_retained_journal_writer(&binding)
-        .map_err(domain)?;
-    api.config_store.release_subject_singleton(
-        api.workspace_id(),
-        &lease,
-        &input.binding_id,
-        &input.operation_id,
-    )?;
+        .map_err(|_| after_proof("handoff=revalidated writer_release=unconfirmed"))?;
+    api.config_store
+        .release_subject_singleton(
+            api.workspace_id(),
+            &lease,
+            &input.binding_id,
+            &input.operation_id,
+        )
+        .map_err(|_| after_proof("handoff=revalidated singleton_release=unconfirmed"))?;
     drop(storage_guard);
     drop(_guard);
     if let Err(error) = retained::recover_release_input_handoffs(api) {
@@ -1756,7 +1768,12 @@ pub(super) async fn release_route(
         .run(move || {
             validate_workspace_scope(&api, &path.workspace_id)?;
             release_subject(&api, input)
-                .map(|response|Json(serde_json::json!({"state":response.state,"operation_id":response.operation_id})))
+                .map(|response| {
+                    Json(serde_json::json!({
+                        "state": response.state,
+                        "operation_id": response.operation_id,
+                    }))
+                })
                 .map_err(ApiError::from)
         })
         .await

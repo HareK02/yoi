@@ -405,3 +405,69 @@ async fn release_evidence_disconnect_survives_unreadable_handoff() {
             .unwrap()
     );
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn release_evidence_http_revalidation_failure_keeps_disconnect_proof_private_input_hidden() {
+    let f = idle_source().await;
+    let token = seed_test_owner_api_token(f.api(), "release-revalidation");
+    let conn = rusqlite::Connection::open(&f.api().config.database_path).unwrap();
+    // Only the second read fails: the real Runtime receipt has already been
+    // matched against the prepared scope and the Host records its proof.
+    conn.execute_batch("CREATE TRIGGER corrupt_after_proof AFTER UPDATE OF proof ON subject_worker_releases
+        WHEN NEW.operation_id='release-revalidate' AND NEW.proof='runtime_disconnected'
+        BEGIN UPDATE subject_worker_releases SET recording_json=json_set(recording_json,'$.handoff_status','private-input')
+        WHERE operation_id=NEW.operation_id; END;").unwrap();
+    let request = |suffix: &str| {
+        axum::http::Request::builder()
+            .method("POST")
+            .uri(format!(
+                "/api/w/{TEST_WORKSPACE_ID}/subjektiv/journal/release{suffix}"
+            ))
+            .header(CONTENT_TYPE, "application/json")
+            .header("authorization", format!("Bearer {token}"))
+            .body(Body::from(
+                json!({"worker":f.source,"operation_id":"release-revalidate"}).to_string(),
+            ))
+            .unwrap()
+    };
+    let router = build_router(f.api().clone());
+    let response = tower::ServiceExt::oneshot(router.clone(), request(""))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::CONFLICT);
+    let body = axum::body::to_bytes(response.into_body(), MAX_JOURNAL_RESPONSE_BYTES)
+        .await
+        .unwrap();
+    let text = std::str::from_utf8(&body).unwrap();
+    for fact in [
+        "operation_hash=",
+        "disconnect=confirmed",
+        "proof=recorded",
+        "handoff=revalidation_failed",
+    ] {
+        assert!(text.contains(fact), "missing {fact}");
+    }
+    assert!(!text.contains("private-input"));
+    // SQLite also accepts valid JSON bytes stored as a non-TEXT value. The
+    // unreadable column must not hide the independent Host and Runtime facts.
+    assert_eq!(conn.execute("UPDATE subject_worker_releases SET recording_json=CAST(recording_json AS BLOB) WHERE operation_id='release-revalidate'",[]).unwrap(),1);
+    let response = tower::ServiceExt::oneshot(router, request("/observe"))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let body = axum::body::to_bytes(response.into_body(), MAX_JOURNAL_RESPONSE_BYTES)
+        .await
+        .unwrap();
+    let observed: Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(observed["runtime_snapshot"], "disconnected");
+    assert_eq!(observed["host_disconnect_proof"], true);
+    assert_eq!(observed["handoff"], "unreadable");
+    assert_eq!(observed["current_owner"], true);
+    assert!(!observed.to_string().contains("private-input"));
+    assert!(
+        f.api()
+            .config_store
+            .subject_release_pending(TEST_WORKSPACE_ID, &f.source)
+            .unwrap()
+    );
+}

@@ -339,7 +339,7 @@ pub(crate) struct ReleaseEvidence {
     pub cancelled: bool,
     pub completed: bool,
     pub proof: Option<String>,
-    pub handoff: serde_json::Result<Option<SubjectReleaseInputHandoff>>,
+    pub handoff: std::result::Result<Option<SubjectReleaseInputHandoff>, ()>,
 }
 
 impl SqliteWorkspaceStore {
@@ -355,7 +355,9 @@ impl SqliteWorkspaceStore {
                 params![workspace,lease.worker.runtime_id,lease.worker.worker_id,lease.key,lease.generation as i64,operation],
                 |row| Ok(ReleaseEvidence {
                     binding:row.get(0)?,cancelled:row.get(1)?,completed:row.get(2)?,proof:row.get(3)?,
-                    handoff:row.get::<_,Option<String>>(4)?.as_deref().map(serde_json::from_str).transpose(),
+                    handoff:row.get::<_,Option<String>>(4).map_err(|_| ()).and_then(|text| {
+                        text.as_deref().map(serde_json::from_str).transpose().map_err(|_| ())
+                    }),
                 })).optional()?.ok_or_else(||Error::RepositoryConflict("No matching retained Subject release".into()))
         })
     }
