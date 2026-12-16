@@ -187,3 +187,94 @@ async fn empty_plugin_selection_is_sealed_and_retained_on_exact_replay() {
     assert!(replay.plugin_execution.is_none());
     assert_eq!(replay.create_fingerprint, reservation.create_fingerprint);
 }
+
+// Inject a Host-resolved bundle at the real pre-seal boundary. Normal config
+// resolution currently supplies inline bytes, not a client-provided handle.
+#[tokio::test]
+async fn internal_profile_archive_failure_does_not_seal_or_disclose_a_launch() {
+    use crate::resource_broker::{
+        BackendResourceTarget, ProfileArchiveFailure, private_profile_fixture,
+    };
+    let workspace = tempfile::tempdir().unwrap();
+    let api = test_api(workspace.path()).await;
+    let runtime = EMBEDDED_WORKER_RUNTIME_ID;
+    let reservation = api
+        .config_store
+        .reserve_worker_create(
+            api.workspace_id(),
+            runtime,
+            "archive-test",
+            "archive-request",
+            None,
+        )
+        .unwrap();
+    let worker = RuntimeWorkerRef::new(runtime, reservation.worker_id.to_string());
+    let mut request: WorkerSpawnRequest = serde_json::from_value(serde_json::json!({
+        "intent":{"kind":"workspace_coding"}, "acceptance":{"kind":"socket_ready"},
+        "profile":{"kind":"named","value":"project:private"}
+    }))
+    .unwrap();
+    let mut bundle = runtime_test_bundle();
+    bundle.metadata.workspace_id = api.workspace_id().into();
+    bundle.profiles[0].selector = request.profile.clone();
+    let archive = private_profile_fixture();
+    let issue = |broker: &BackendResourceBroker, archive| {
+        broker.issue_profile_source_archive_handle(
+            api.workspace_id(),
+            BackendResourceTarget::Worker(&worker),
+            archive,
+        )
+    };
+    let live = issue(&api.resource_broker, archive.clone());
+    let absent = issue(&BackendResourceBroker::default(), archive.clone());
+    let mut corrupt = archive;
+    corrupt.content[0] ^= 1;
+    let unreadable = issue(&api.resource_broker, corrupt);
+    let mut forged = live.clone();
+    forged.audit_correlation_id = "private-input".into();
+    let selection = || {
+        api.config_store
+            .with_conn(|conn| {
+                crate::plugin_plan::worker_launch_selection(
+                    conn,
+                    api.workspace_id(),
+                    runtime,
+                    &worker.worker_id,
+                )
+            })
+            .unwrap()
+    };
+    for (handle, expected) in [
+        (absent, ProfileArchiveFailure::Missing),
+        (forged, ProfileArchiveFailure::Denied),
+        (unreadable, ProfileArchiveFailure::VerificationFailed),
+    ] {
+        bundle.profile_source_archive_handle = Some(handle);
+        request.resolved_config_bundle = Some(bundle.clone().with_computed_digest());
+        for _ in 0..2 {
+            let error = api
+                .plugin_launch_binding(runtime, &request, &reservation)
+                .unwrap_err();
+            assert!(
+                matches!(error, Error::PluginProfileArchive {worker_id,cause} if worker_id == reservation.worker_id && cause == expected)
+            );
+            assert_eq!(
+                api_error_response_message(&error),
+                "Plugin Profile archive unavailable"
+            );
+            assert!(selection().is_none());
+            assert!(
+                api.store
+                    .has_active_worker_create_reservation(api.workspace_id(), &worker)
+                    .unwrap()
+            );
+        }
+    }
+    bundle.profile_source_archive_handle = Some(live);
+    request.resolved_config_bundle = Some(bundle.with_computed_digest());
+    let binding = api
+        .plugin_launch_binding(runtime, &request, &reservation)
+        .unwrap();
+    assert_eq!(binding.create_fingerprint, reservation.create_fingerprint);
+    assert!(matches!(selection(), Some(None)));
+}
