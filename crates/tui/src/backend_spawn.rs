@@ -151,7 +151,7 @@ pub async fn run(mut target: BackendWorkerLaunchTarget) -> Result<(), Box<dyn st
         &target,
         selection,
         create_backend_worker,
-        console::run_backend_runtime,
+        console::run_created_worker,
         observe_backend_worker_session,
         |detail| {
             crate::backend_worker_picker::confirm_recovery(
@@ -218,7 +218,7 @@ async fn launch(
     {
         return Err(format!("Worker creation reported success ({operation}), but console target unconfirmed. Do not create again.").into());
     }
-    let mut runtime = target
+    let runtime = target
         .runtime_target(created.runtime_id, created.worker_id)
         .map_err(|_| {
             format!(
@@ -226,7 +226,6 @@ async fn launch(
             )
         })?;
     eprintln!("Worker created ({operation}); connecting console...\r");
-    runtime.initial_notice = Some(format!("created: {operation}"));
     // Never interpolate a stale target or underlying error into recovery output.
     // A new GET must confirm the exact live subject; WS authorizes separately.
     while connect(runtime.clone()).await.is_err() {
@@ -639,6 +638,7 @@ mod tests {
             "success",
             "cancel",
             "reconnect",
+            "early_eof",
             "revoked",
             "wrong_subject",
             "unavailable",
@@ -655,11 +655,46 @@ mod tests {
                 },
                 async |runtime| {
                     connections.push(runtime);
-                    if case == "success" || connections.len() == 2 {
-                        Ok(())
-                    } else {
-                        Err("private-console".into())
+                    let (socket, peer) = client::transport::in_process::Socket::pair();
+                    let mut client = client::Client::new(socket);
+                    let error = protocol::Event::Error {
+                        code: protocol::ErrorCode::Internal,
+                        message: "private-console".into(),
+                    };
+                    let ready = case == "success" || connections.len() == 2;
+                    if ready {
+                        let greeting = protocol::Event::Greeting {
+                            greeting: protocol::Greeting {
+                                worker_name: "test".into(),
+                                cwd: "".into(),
+                                provider: "test".into(),
+                                model: "test".into(),
+                                reasoning: None,
+                                scope_summary: "".into(),
+                                tools: vec![],
+                                context_window: 0,
+                                context_tokens: 0,
+                                context_usage: None,
+                            },
+                        };
+                        peer.send(protocol::stream::encode_event(&greeting).unwrap())
+                            .await
+                            .unwrap();
                     }
+                    if case != "early_eof" || ready {
+                        peer.send(protocol::stream::encode_event(&error).unwrap())
+                            .await
+                            .unwrap();
+                    }
+                    drop(peer);
+                    // The same Error after the opening belongs to the ordinary console.
+                    let first = console::created_worker_opening(&mut client).await?;
+                    assert!(matches!(first, protocol::Event::Greeting { .. }));
+                    assert!(matches!(
+                        client.next_event().await.unwrap(),
+                        Some(protocol::Event::Error { .. })
+                    ));
+                    Ok(())
                 },
                 async |runtime| {
                     assert!(!matches!(case, "success" | "cancel"));
@@ -695,17 +730,18 @@ mod tests {
             )
             .await;
             assert_eq!(posts.len(), 1);
-            assert_eq!(connections.len(), if case == "reconnect" { 2 } else { 1 });
-            assert_eq!(connections.first(), connections.last());
-            assert!(
-                connections[0]
-                    .initial_notice
-                    .as_ref()
-                    .unwrap()
-                    .contains(&posts[0])
+            assert_eq!(
+                connections.len(),
+                if matches!(case, "reconnect" | "early_eof") {
+                    2
+                } else {
+                    1
+                }
             );
+            assert_eq!(connections.first(), connections.last());
+            assert!(connections[0].initial_notice.is_none());
             assert_eq!(prompts.len(), usize::from(case != "success"));
-            if matches!(case, "success" | "reconnect") {
+            if matches!(case, "success" | "reconnect" | "early_eof") {
                 result.unwrap();
             } else {
                 prompts.push(result.unwrap_err().to_string());
