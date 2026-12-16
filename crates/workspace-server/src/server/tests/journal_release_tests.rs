@@ -351,3 +351,57 @@ async fn explicit_release_hands_off_unadmitted_multisession_history_without_wait
     RemovalFixture::stop_body(f.api(), &next).await;
     RemovalFixture::stop_body(f.api(), &f.source).await;
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn release_evidence_disconnect_survives_unreadable_handoff() {
+    let f = idle_source().await;
+    let mut api = f.api().clone();
+    let runtime = api.runtime.clone();
+    let db = api.config.database_path.clone();
+    Arc::make_mut(&mut api.runtime).release_transport = Some(Arc::new(move |id, req| {
+        let action = req.action;
+        let receipt = runtime.subject_release(id, req)?;
+        if action == runtime_api::SubjectReleaseAction::Disconnect {
+            assert_eq!(
+                receipt.state,
+                runtime_api::SubjectReleaseState::Disconnected
+            );
+            let conn = rusqlite::Connection::open(&db).unwrap();
+            assert_eq!(conn.execute("UPDATE subject_worker_releases SET recording_json=json_set(recording_json,'$.handoff_status','private-input') WHERE operation_id='release-unreadable' AND recording_json IS NOT NULL",[]).unwrap(),1);
+        }
+        Ok(receipt)
+    }));
+    let input =
+        serde_json::from_value(json!({"worker":f.source,"operation_id":"release-unreadable"}))
+            .unwrap();
+    let message =
+        tokio::task::spawn_blocking(move || subjektiv_journal::release_subject(&api, input))
+            .await
+            .unwrap()
+            .unwrap_err()
+            .to_string();
+    assert!(
+        message.contains("disconnect=confirmed")
+            && message.contains("handoff=unreadable")
+            && !message.contains("private-input"),
+        "{message}"
+    );
+    let observed = subjektiv_journal::observation::observe_release(
+        f.api(),
+        serde_json::from_value(json!({"worker":f.source,"operation_id":"release-unreadable"}))
+            .unwrap(),
+    )
+    .unwrap();
+    let observed = serde_json::to_value(observed).unwrap();
+    assert_eq!(observed["runtime_snapshot"], "disconnected");
+    assert_eq!(observed["handoff"], "unreadable");
+    assert_eq!(observed["host_disconnect_proof"], false);
+    assert_eq!(observed["host_completed"], false);
+    assert!(!observed.to_string().contains("private-input"));
+    assert!(
+        f.api()
+            .config_store
+            .subject_release_pending(TEST_WORKSPACE_ID, &f.source)
+            .unwrap()
+    );
+}

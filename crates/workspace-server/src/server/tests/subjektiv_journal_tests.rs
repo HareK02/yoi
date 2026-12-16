@@ -8410,3 +8410,102 @@ async fn legacy_release_import_respects_deletion_for_incomplete_and_completed_ro
         );
     }
 }
+
+#[tokio::test]
+async fn release_evidence_preserves_reserve_failure_across_cancellation() {
+    use runtime_api::{SubjectReleaseAction as A, SubjectReleaseState as S};
+    for (reject, cancel, expected) in [
+        (false, "lost", "unconfirmed"),
+        (true, "success", "confirmed"),
+        (false, "success", "confirmed"),
+        (true, "wrong", "receipt_mismatch"),
+        (false, "poison", "lock_before_send"),
+    ] {
+        let mut f = SubjectRemovalFixture::new().await;
+        let gate = subjektiv_journal::lifecycle_lock(&f.api, &f.attr.subject_id).unwrap();
+        Arc::make_mut(&mut f.api.runtime).release_transport = Some(Arc::new(move |id, req| {
+            let failure = || RuntimeRegistryError::RuntimeOperationFailed {
+                runtime_id: id.into(),
+                code: "subject_release_unproven".into(),
+                message: "private-input".into(),
+            };
+            match req.action {
+                A::Reserve if reject => return Err(failure()),
+                A::Reserve if cancel == "poison" => {
+                    let _ = std::panic::catch_unwind(|| {
+                        let _lock = gate.lock().unwrap();
+                        panic!("fixture poison")
+                    });
+                }
+                A::Cancel if cancel == "lost" => return Err(failure()),
+                A::Reserve | A::Cancel => {}
+                _ => panic!("unexpected release effect"),
+            }
+            Ok(runtime_api::SubjectReleaseResponse {
+                operation_id: if req.action == A::Reserve || cancel == "wrong" {
+                    "foreign".into()
+                } else {
+                    req.operation_id
+                },
+                binding_id: req.binding_id,
+                state: if req.action == A::Reserve {
+                    S::Reserved
+                } else {
+                    S::Cancelled
+                },
+                recording_scope: None,
+            })
+        }));
+        let input = serde_json::from_value(
+            serde_json::json!({"worker":f.target,"operation_id":"release-probe"}),
+        )
+        .unwrap();
+        let message = subjektiv_journal::release_subject(&f.api, input)
+            .unwrap_err()
+            .to_string();
+        let primary = if reject {
+            "reserve=runtime_unconfirmed"
+        } else {
+            "reserve=receipt_mismatch"
+        };
+        assert!(
+            message.contains(primary) && message.contains(&format!("cancel={expected}")),
+            "{message}"
+        );
+        assert!(
+            !message.contains("private-input")
+                && !message.contains(f.host.writer_binding_id().unwrap())
+        );
+        f.assert_occupied();
+        // A different receipt is never proof, and even after a poisoned gate
+        // observation must neither rearm nor cancel this intent.
+        Arc::make_mut(&mut f.api.runtime).release_transport = Some(Arc::new(|_, req| {
+            assert_eq!(req.action, A::Observe);
+            Ok(runtime_api::SubjectReleaseResponse {
+                operation_id: req.operation_id,
+                binding_id: "foreign".into(),
+                state: S::Cancelled,
+                recording_scope: None,
+            })
+        }));
+        let observe = |op: &str| {
+            subjektiv_journal::observation::observe_release(
+                &f.api,
+                serde_json::from_value(serde_json::json!({"worker":f.target,"operation_id":op}))
+                    .unwrap(),
+            )
+        };
+        assert!(observe("foreign").is_err());
+        let snapshot = serde_json::to_value(observe("release-probe").unwrap()).unwrap();
+        assert_eq!(snapshot["runtime_snapshot"], "receipt_mismatch");
+        assert_eq!(snapshot["host_cancelled"], cancel == "success");
+        assert_eq!(snapshot["handoff"], "absent");
+        assert_eq!(
+            f.api
+                .config_store
+                .subject_release_pending(TEST_WORKSPACE_ID, &f.target)
+                .unwrap(),
+            cancel != "success"
+        );
+    }
+}

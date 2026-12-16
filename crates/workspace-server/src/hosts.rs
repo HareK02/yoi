@@ -2225,6 +2225,18 @@ type RuntimeBindingGate = Arc<dyn Fn(&str) -> bool + Send + Sync>;
 
 #[derive(Clone)]
 pub struct RuntimeRegistry {
+    #[cfg(test)]
+    pub(crate) release_transport: Option<
+        Arc<
+            dyn Fn(
+                    &str,
+                    runtime_api::SubjectReleaseRequest,
+                )
+                    -> Result<runtime_api::SubjectReleaseResponse, RuntimeRegistryError>
+                + Send
+                + Sync,
+        >,
+    >,
     runtimes: Arc<RwLock<Vec<Arc<dyn WorkspaceWorkerRuntime>>>>,
     runtime_binding_gate: Arc<RwLock<Option<RuntimeBindingGate>>>,
     retired_workdir_session_owners:
@@ -2234,6 +2246,8 @@ pub struct RuntimeRegistry {
 impl RuntimeRegistry {
     pub fn new(runtimes: Vec<Arc<dyn WorkspaceWorkerRuntime>>) -> Self {
         Self {
+            #[cfg(test)]
+            release_transport: None,
             runtimes: Arc::new(RwLock::new(runtimes)),
             runtime_binding_gate: Arc::new(RwLock::new(None)),
             retired_workdir_session_owners: Default::default(),
@@ -3509,6 +3523,10 @@ impl RuntimeRegistry {
         request: runtime_api::SubjectReleaseRequest,
     ) -> Result<runtime_api::SubjectReleaseResponse, RuntimeRegistryError> {
         validate_backend_identifier("runtime_id", runtime_id)?;
+        #[cfg(test)]
+        if let Some(send) = &self.release_transport {
+            return send(runtime_id, request);
+        }
         self.runtime(runtime_id)?
             .subject_release(request)
             .map_err(|message| RuntimeRegistryError::RuntimeOperationFailed {

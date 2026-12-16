@@ -1804,6 +1804,9 @@ pub struct SubjectReleaseRequest {
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum SubjectReleaseAction {
+    /// Read only the exact Runtime snapshot. Reserved may be admission alone;
+    /// terminal states do not certify publication cleanup or Host handoff.
+    Observe,
     Reserve,
     Disconnect,
     Cancel,
