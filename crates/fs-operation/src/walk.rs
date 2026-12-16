@@ -39,8 +39,20 @@ impl ScanScope<'_> {
     }
     fn walk_error(&self, error: ignore::Error) -> Option<FsError> {
         match error {
-            ignore::Error::WithPath { path, err } if self.visible(&path) => {
-                err.into_io_error().map(|source| FsError::io(path, source))
+            ignore::Error::WithPath { path, err } => {
+                // A sparse grant can require traversing an ancestor without
+                // granting read access to the ancestor itself. Attribute this
+                // failure to the search base, not to the private intermediate.
+                let needed = self.visible(&path)
+                    || self
+                        .access
+                        .plain_directory_filter(self.base, self.resolved_base)
+                        .is_some_and(|filter| filter(&path, true));
+                if !needed {
+                    return None;
+                }
+                err.into_io_error()
+                    .map(|source| FsError::io(self.base, source))
             }
             // A read_dir stream failure can have no entry name at all.
             ignore::Error::Io(source) => Some(FsError::io(self.base, source)),

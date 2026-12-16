@@ -882,3 +882,74 @@ async fn scoped_scan_propagates_only_authorized_os_denials() {
         }
     }
 }
+
+#[tokio::test]
+async fn sparse_scan_reports_failed_ancestor_only_when_needed_to_reach_a_grant() {
+    use std::os::unix::fs::PermissionsExt;
+    let root = tempfile::tempdir().unwrap();
+    let root = root.path();
+    let grant = |name: &str, recursive| manifest::ScopeRule {
+        target: root.join(name),
+        recursive,
+        permission: manifest::Permission::Read,
+        symlink_policy: Default::default(),
+    };
+    let scope = manifest::Scope::from_config(&manifest::ScopeConfig {
+        allow: vec![
+            grant("", false),
+            grant("a/bridge/deep", true),
+            grant("a/ignored/deep", true),
+        ],
+        deny: vec![],
+    })
+    .unwrap();
+    std::fs::write(root.join(".ignore"), "ignored/\n").unwrap();
+    for name in ["bridge", "excluded", "ignored"] {
+        let dir = root.join("a").join(name).join("deep");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("hit.txt"), "needle").unwrap();
+    }
+    let session = LocalWorkdirSession::new(scope, root.into());
+    let scan = async |base: &str| {
+        let glob = session
+            .glob(GlobRequest {
+                path: path(base),
+                pattern: "**/*.txt".into(),
+                limit: 100,
+            })
+            .await;
+        let grep = session
+            .grep(GrepRequest {
+                path: path(base),
+                ..grep(GrepOutputMode::Content)
+            })
+            .await;
+        [glob.map(|r| r.paths), grep.map(|r| r.paths)]
+    };
+    for name in ["excluded", "ignored", "bridge"] {
+        let dir = root.join("a").join(name);
+        let permissions = dir.metadata().unwrap().permissions();
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o111)).unwrap();
+        let denied = dir
+            .read_dir()
+            .is_err_and(|e| e.kind() == std::io::ErrorKind::PermissionDenied);
+        let results = scan("").await;
+        let direct = scan("a/bridge/deep").await;
+        std::fs::set_permissions(dir, permissions).unwrap();
+        for result in direct {
+            assert_eq!(result.unwrap(), vec![path("a/bridge/deep/hit.txt")]);
+        }
+        for result in results {
+            if denied && name == "bridge" {
+                let error = result.unwrap_err();
+                assert_eq!(
+                    error.denial_reason(),
+                    Some(WorkdirDenialReason::OsPermissionDenied)
+                );
+                assert!(!error.to_string().contains("bridge"));
+            } else {
+                assert_eq!(result.unwrap(), vec![path("a/bridge/deep/hit.txt")]);
+            }
+        }
+    }
+}
