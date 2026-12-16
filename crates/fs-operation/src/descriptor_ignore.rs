@@ -268,6 +268,15 @@ impl DescriptorIgnores {
     }
 
     pub fn is_ignored(&mut self, path: &Path, is_dir: bool) -> bool {
+        // Grep skips hidden entries; the explicit base is never passed here.
+        if !self.require_git
+            && path
+                .file_name()
+                .and_then(|name| name.to_str())
+                .is_some_and(|name| name.starts_with('.'))
+        {
+            return true;
+        }
         self.directories
             .retain(|rules| path.starts_with(&rules.path));
         // .ignore has priority over all .gitignore/exclude rules. Within each

@@ -351,6 +351,44 @@ impl ScopeAccess {
 }
 
 impl fs_operation::FsAccessPolicy for ScopeAccess {
+    fn plain_directory_filter(
+        &self,
+        base: &Path,
+        resolved_base: &Path,
+        include_file_links: bool,
+    ) -> Option<fs_operation::FsTraversalFilter> {
+        let include_file_links = include_file_links
+            && self
+                .scope
+                .allow_rules()
+                .iter()
+                .any(|rule| rule.symlink_policy == SymlinkPolicy::Resolved);
+        let mut access = self.clone();
+        // A shallow deny is not a denial of all descendants. Keep it in
+        // the live policy for entry checks, not in this subtree predicate.
+        if let Some(source) = &mut access.source_scope {
+            Arc::make_mut(source).deny.retain(|rule| rule.recursive);
+        }
+        let base = base.to_path_buf();
+        let resolved_base = resolved_base.to_path_buf();
+        Some(Arc::new(move |path, _| {
+            let Ok(relative) = path.strip_prefix(&base) else {
+                return false;
+            };
+            let resolved = resolved_base.join(relative);
+            // Glob can select a file link in a readable directory even
+            // when no ordinary child is readable under its own name. Only
+            // the later link resolution can decide access to the target.
+            (access.scope.may_read_below(path, &resolved)
+                || (include_file_links && access.permission_at_paths(path, &resolved).is_some()))
+                && access.source_scope.as_ref().is_none_or(|source| {
+                    source
+                        .permission_at_paths(&access.root, path, &resolved)
+                        .is_some()
+                })
+        }))
+    }
+
     fn is_readable(&self, path: &Path) -> bool {
         self.resolve_access_path(path)
             .is_ok_and(|resolved| self.is_readable_paths(path, &resolved))
