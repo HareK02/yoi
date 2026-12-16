@@ -932,6 +932,7 @@ mod tests {
                 })
                 .await
                 .unwrap();
+            assert!(empty.truncated);
             assert!(empty.output.is_empty());
             assert!(empty.paths.is_empty());
             let direct = session

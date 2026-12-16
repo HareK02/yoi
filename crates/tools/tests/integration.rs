@@ -1447,6 +1447,12 @@ async fn write_then_grep_finds_content() {
     let body = g.content.unwrap();
     assert!(body.contains("notes.txt"));
     assert!(body.contains("NEEDLE"));
+    let limited = call(&grep, json!({"pattern":"NEEDLE", "head_limit":0})).await;
+    assert!(limited.content.is_none());
+    assert!(limited.summary.contains("not scanned"));
+    assert!(!limited.summary.contains("No matches"));
+    let empty = call(&grep, json!({"pattern":"absent", "output_mode":"content"})).await;
+    assert!(empty.summary.contains("No matches"));
 }
 
 #[tokio::test]
