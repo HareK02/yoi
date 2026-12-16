@@ -29,8 +29,17 @@ import type {
   WorkspaceRuntimeResource,
 } from "#lib/generated/runtime-api.ts";
 import type { RepositoryApiError } from "#lib/generated/repository-api.ts";
-import { workspaceApiPath } from "./http.ts";
-import { runtimeControlHttpError } from "#lib/workspace/failure/runtime-control.ts";
+import { parseUnambiguousJson } from "#lib/workspace/failure/receive.ts";
+import {
+  readBoundedText,
+  ResponseByteLimitError,
+  ResponseTextDecodeError,
+  workspaceApiPath,
+} from "./http.ts";
+import {
+  RuntimeControlHttpError,
+  runtimeControlHttpError,
+} from "#lib/workspace/failure/runtime-control.ts";
 
 async function receiveControlProblem(response: Response): Promise<void> {
   if (
@@ -738,15 +747,13 @@ export function parseRuntimeRemovalOperationResponse(
       "Runtime removal response.failure_category",
       LIMITS.diagnosticCodeBytes,
     ),
-    created_at: boundedString(
+    created_at: timestamp(
       response.created_at,
       "Runtime removal response.created_at",
-      LIMITS.timestampBytes,
     ),
-    updated_at: boundedString(
+    updated_at: timestamp(
       response.updated_at,
       "Runtime removal response.updated_at",
-      LIMITS.timestampBytes,
     ),
     completed_at: optionalNullableTimestamp(
       response.completed_at,
@@ -950,20 +957,59 @@ export async function updateRemoteRuntime(
   return finishMutation(response, workspaceId, runtimeId);
 }
 
-export class RuntimeRemovalAttempt {
-  #operationId: string | null = null;
+// DELETEの成功DTOはbindingを返さない。送信時に固定した条件と操作IDをServerが
+// 一対一に照合するため、その要求への直接の応答だけを確定根拠にする。
+export type RuntimeRemovalIssue =
+  | "transport"
+  | "stream"
+  | "size"
+  | "encoding"
+  | "json"
+  | "format"
+  | "status"
+  | "mismatch"
+  | "rejected"
+  | "denied";
 
-  operationId(create: () => string = () => crypto.randomUUID()): string {
-    if (this.#operationId === null) this.#operationId = create();
-    return this.#operationId;
+export class RuntimeRemovalError extends Error {
+  constructor(readonly issue: RuntimeRemovalIssue, readonly status?: number) {
+    super(`Runtime removal: ${issue}`);
   }
+}
 
-  complete(operationId: string): void {
-    if (this.#operationId === operationId) this.#operationId = null;
+const removalRejections = new Map([
+  [400, "Bad Request"],
+  [401, "Unauthorized"],
+  [403, "Forbidden"],
+  [409, "Conflict"],
+]);
+
+async function removalJson(response: Response): Promise<unknown> {
+  const { status } = response;
+  if (
+    response.redirected ||
+    response.headers.get("content-type")?.split(";")[0].trim().toLowerCase() !==
+      "application/json"
+  ) {
+    throw new RuntimeRemovalError("format", status);
   }
-
-  reset(): void {
-    this.#operationId = null;
+  let text: string;
+  try {
+    text = await readBoundedText(response, LIMITS.responseBytes);
+  } catch (error) {
+    throw new RuntimeRemovalError(
+      error instanceof ResponseByteLimitError
+        ? "size"
+        : error instanceof ResponseTextDecodeError
+        ? "encoding"
+        : "stream",
+      status,
+    );
+  }
+  try {
+    return parseUnambiguousJson(text);
+  } catch {
+    throw new RuntimeRemovalError("json", status);
   }
 }
 
@@ -973,46 +1019,79 @@ export async function removeRemoteRuntime(
   request: RemoveRuntimeRequest,
   fetchImpl: typeof fetch = fetch,
 ): Promise<RuntimeRemovalOperationResponse> {
-  const response = await fetchImpl(
-    workspaceApiPath(
-      workspaceId,
-      `/runtimes/${encodeURIComponent(runtimeId)}`,
-    ),
-    {
-      method: "DELETE",
-      headers: { "content-type": "application/json" },
-      body: JSON.stringify(request),
-    },
-  );
-  await receiveControlProblem(response);
-  let payload: unknown;
+  const { operation_id, expected_binding_id } = request;
+  let response: Response;
   try {
-    payload = await readBoundedJson(response);
+    response = await fetchImpl(
+      workspaceApiPath(
+        workspaceId,
+        `/runtimes/${encodeURIComponent(runtimeId)}`,
+      ),
+      {
+        method: "DELETE",
+        redirect: "error",
+        signal: AbortSignal.timeout(30000),
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ operation_id, expected_binding_id }),
+      },
+    );
   } catch {
-    throw new RuntimeTrustRequestError(
-      `Runtime removal failed (${response.status})`,
+    throw new RuntimeRemovalError("transport");
+  }
+  await receiveControlProblem(response);
+  const { status } = response;
+  if (status !== 200 && !removalRejections.has(status)) {
+    throw new RuntimeRemovalError("status", status);
+  }
+  const payload = await removalJson(response);
+  if (status !== 200) {
+    let error: RepositoryApiError;
+    try {
+      error = repositoryApiError(payload);
+    } catch {
+      throw new RuntimeRemovalError("format", status);
+    }
+    if (
+      error.error !== removalRejections.get(status) || !error.message.trim() ||
+      error.diagnostics?.length !== 0
+    ) throw new RuntimeRemovalError("format", status);
+    throw new RuntimeRemovalError(
+      status === 401 || status === 403 ? "denied" : "rejected",
+      status,
     );
   }
-  if (!response.ok) throw requestErrorFrom(payload, response.status);
-  const operation = parseRuntimeRemovalOperationResponse(payload);
+  let operation: RuntimeRemovalOperationResponse;
+  try {
+    operation = parseRuntimeRemovalOperationResponse(payload);
+  } catch {
+    throw new RuntimeRemovalError("format", status);
+  }
   if (
-    operation.workspace_id !== workspaceId ||
-    operation.runtime_id !== runtimeId
-  ) {
-    throw new RuntimeTrustRequestError(
-      "Runtime removal response did not match the selected Runtime",
-    );
-  }
+    operation.operation_id !== operation_id ||
+    operation.workspace_id !== workspaceId || operation.runtime_id !== runtimeId
+  ) throw new RuntimeRemovalError("mismatch", status);
   if (
-    operation.state !== "succeeded" ||
-    !operation.binding_removed ||
-    operation.runtime_registration_removed !== true
-  ) {
-    throw new RuntimeTrustRequestError(
-      "Runtime removal did not reach authoritative completion",
-    );
-  }
+    operation.state !== "succeeded" || !operation.binding_removed ||
+    operation.runtime_registration_removed !== true ||
+    operation.failure_category != null || !operation.completed_at ||
+    operation.completed_at !== operation.updated_at ||
+    !Number.isFinite(Date.parse(operation.created_at)) ||
+    !Number.isFinite(Date.parse(operation.updated_at))
+  ) throw new RuntimeRemovalError("format", status);
   return operation;
+}
+
+// 現登録の読取りは元操作の照会ではない。権限・詳細とも不正な本文で補完しない。
+export async function readRemovalSnapshot(path: string, signal: AbortSignal) {
+  const response = await fetch(path, {
+    cache: "no-store",
+    redirect: "error",
+    signal,
+  });
+  if (response.status !== 200) {
+    throw new RuntimeRemovalError("status", response.status);
+  }
+  return removalJson(response);
 }
 
 export async function revealRuntimeTrustKey(
@@ -1096,4 +1175,34 @@ export async function revokeRuntimeTrustKey(
     },
   );
   return await finishMutation(response, workspaceId, runtimeId);
+}
+
+const removalMessages: Record<RuntimeRemovalIssue, string> = {
+  transport: "No response received.",
+  stream: "Response interrupted.",
+  size: "Response too large.",
+  encoding: "Invalid UTF-8.",
+  json: "Response contains invalid JSON.",
+  format: "Unexpected response format.",
+  status: "Unexpected HTTP status.",
+  mismatch: "Response does not match this removal.",
+  rejected: "Request rejected.",
+  denied: "Access denied.",
+};
+
+export function removalNotice(error: unknown): string {
+  if (error instanceof RuntimeControlHttpError) {
+    const { receipt, status } = error;
+    const message = receipt.kind === "problem"
+      ? "Server reported an error."
+      : receipt.kind === "too_large"
+      ? removalMessages.size
+      : receipt.kind === "transport"
+      ? removalMessages.stream
+      : removalMessages.format;
+    return `Removal unconfirmed (HTTP ${status}). ${message}`;
+  }
+  if (!(error instanceof RuntimeRemovalError)) return "Removal unconfirmed.";
+  const status = error.status ? ` (HTTP ${error.status})` : "";
+  return `Removal unconfirmed${status}. ${removalMessages[error.issue]}`;
 }

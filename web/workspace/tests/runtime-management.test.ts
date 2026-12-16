@@ -20,9 +20,10 @@ import {
   parseWorkspaceRuntimeDetail,
   parseWorkspaceRuntimeList,
   previewRuntimePublicKeyFingerprint,
+  removalNotice,
   removeRemoteRuntime,
   revokeRuntimeTrustKey,
-  RuntimeRemovalAttempt,
+  RuntimeRemovalError,
   RuntimeTrustConflictError,
   RuntimeTrustRequestError,
   RuntimeTrustRouteFence,
@@ -338,56 +339,92 @@ Deno.test("Runtime metadata update never sends public key authority", async () =
   assert(!("public_key" in body), "metadata update sent public_key");
 });
 
-Deno.test("Runtime removal attempt retains its id across response-loss retry", async () => {
-  const attempt = new RuntimeRemovalAttempt();
-  const operationIds: string[] = [];
-  let calls = 0;
-  const submit = async () => {
-    const operationId = attempt.operationId(() => "stable-removal-operation");
-    operationIds.push(operationId);
-    const operation = await removeRemoteRuntime(
-      "workspace-a",
-      "runtime-a",
-      { operation_id: operationId, expected_binding_id: "binding-4" },
-      () => {
-        calls += 1;
-        if (calls === 1) return Promise.reject(new Error("response lost"));
-        return Promise.resolve(Response.json({
-          operation_id: operationId,
-          workspace_id: "workspace-a",
-          runtime_id: "runtime-a",
-          state: "succeeded",
-          binding_removed: true,
-          runtime_registration_removed: true,
-          created_at: "2026-01-01T00:00:00Z",
-          updated_at: "2026-01-01T00:00:01Z",
-          completed_at: "2026-01-01T00:00:01Z",
-        }));
-      },
-    );
-    attempt.complete(operation.operation_id);
+Deno.test("Runtime removal accepts only a verified direct result and bounds errors", async () => {
+  const success = {
+    operation_id: "original",
+    workspace_id: "workspace-a",
+    runtime_id: "runtime-a",
+    state: "succeeded",
+    binding_removed: true,
+    runtime_registration_removed: true,
+    created_at: "2026-01-01T00:00:00Z",
+    updated_at: "2026-01-01T00:00:01Z",
+    completed_at: "2026-01-01T00:00:01Z",
   };
-
-  try {
-    await submit();
-    throw new Error("expected response-loss retry to fail");
-  } catch (error) {
-    assert(
-      error instanceof Error && error.message.includes("response lost"),
-      `unexpected response-loss error: ${String(error)}`,
-    );
+  const json = (body: BodyInit) =>
+    new Response(body, { headers: { "content-type": "application/json" } });
+  const broken = new ReadableStream<Uint8Array>({
+    start(controller) {
+      controller.enqueue(new TextEncoder().encode(JSON.stringify(success)));
+    },
+    pull(controller) {
+      controller.error(new Error("PRIVATE"));
+    },
+  });
+  const conflict = { error: "Conflict", message: "PRIVATE", diagnostics: [] };
+  for (
+    const [expected, response] of [
+      ["transport", null],
+      ["stream", json(broken)],
+      ["encoding", json(new Uint8Array([255]))],
+      ["size", json(" ".repeat(512 * 1024) + JSON.stringify(success))],
+      ["json", json("{PRIVATE")],
+      [
+        "json",
+        json(
+          '{"operation\\u005fid":"PRIVATE",' + JSON.stringify(success).slice(1),
+        ),
+      ],
+      ["format", new Response(JSON.stringify(success))],
+      ["status", Response.json(success, { status: 202 })],
+      ["rejected", Response.json(conflict, { status: 409 })],
+      [
+        "format",
+        Response.json({ ...conflict, private: "PRIVATE" }, { status: 409 }),
+      ],
+      ["format", Response.json(conflict, { status: 403 })],
+      ["status", Response.json(conflict, { status: 500 })],
+      ...["operation_id", "workspace_id", "runtime_id"].map((key) =>
+        ["mismatch", Response.json({ ...success, [key]: "PRIVATE" })] as const
+      ),
+      ...[
+        { binding_removed: false },
+        { runtime_registration_removed: null },
+        { completed_at: null },
+        { created_at: "invalid" },
+        { state: "cleanup_pending" },
+        { failure_category: "PRIVATE" },
+        { expected_binding_id: "PRIVATE" },
+      ].map((change) =>
+        ["format", Response.json({ ...success, ...change })] as const
+      ),
+    ] as const
+  ) {
+    let calls = 0;
+    try {
+      await removeRemoteRuntime("workspace-a", "runtime-a", {
+        operation_id: "original",
+        expected_binding_id: "binding-4",
+      }, (_input, init) => {
+        calls++;
+        assert(init?.redirect === "error", "redirect replay");
+        return response
+          ? Promise.resolve(response)
+          : Promise.reject(new Error("PRIVATE"));
+      });
+      throw new Error("accepted " + expected);
+    } catch (error) {
+      assert(
+        error instanceof RuntimeRemovalError && error.issue === expected &&
+          error.status === response?.status,
+        `expected ${expected}, got ${String(error)}`,
+      );
+      assert(
+        !removalNotice(error).includes("PRIVATE") && calls === 1,
+        "leaked details or retried",
+      );
+    }
   }
-  await submit();
-  assert(
-    operationIds.length === 2 &&
-      operationIds.every((id) => id === "stable-removal-operation"),
-    `response-loss retry changed operation id: ${operationIds.join(",")}`,
-  );
-  assert(
-    attempt.operationId(() => "next-removal-operation") ===
-      "next-removal-operation",
-    "authoritative success did not clear the completed operation id",
-  );
 });
 
 Deno.test("Runtime removal uses the Workspace-scoped operation route", async () => {
