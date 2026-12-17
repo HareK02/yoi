@@ -275,23 +275,29 @@ impl fmt::Display for BackendRuntimeClientError {
 }
 
 impl BackendRuntimeClientError {
-    // Only the decoded owner's verdict settles this attempt. A status, message or
-    // transport failure cannot establish whether creation was accepted.
     pub fn is_worker_create_rejected(&self) -> bool {
+        self.worker_create_rejection_detail().is_some()
+    }
+
+    /// A short public reason, only for a decoded, definitive creation rejection.
+    /// Neither an HTTP status, received prose nor a transport error can settle this attempt.
+    pub fn worker_create_rejection_detail(&self) -> Option<&'static str> {
         let Self::WorkerCreateApi(server_api::client_support::ClientError::Public {
             error, ..
         }) = self
         else {
-            return false;
+            return None;
         };
         match error.failure() {
-            Some(failure) => {
-                failure.operation().acceptance == runtime_api::startup::CreationAcceptance::Rejected
-            }
-            None => {
-                error.legacy().control_cause()
-                    == Some(protocol::control_failure::RuntimeControlCause::SpawnWorkdirMissing)
-            }
+            Some(failure) => (failure.operation().acceptance
+                == runtime_api::startup::CreationAcceptance::Rejected)
+                .then_some("Worker startup rejected"),
+            None => match error.legacy().control_cause() {
+                Some(protocol::control_failure::RuntimeControlCause::SpawnWorkdirMissing) => {
+                    Some("a requested Workdir is not registered in this Workspace")
+                }
+                _ => None,
+            },
         }
     }
 

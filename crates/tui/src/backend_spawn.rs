@@ -1,3 +1,6 @@
+use std::io::{self, IsTerminal, Write};
+use std::time::Duration;
+
 use client::{
     BackendCreateWorkerRequest, BackendCreateWorkerResponse, BackendRuntimeClientError,
     BackendRuntimeTarget, BackendWorkerLaunchOptions, BackendWorkerLaunchProfileCandidate,
@@ -12,7 +15,7 @@ use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Borders, Paragraph, Wrap};
 
 use crate::backend_workspace_picker::select_backend_workspace;
-use crate::console;
+use crate::console::{self, CreatedWorkerConsoleError};
 use crate::inline_terminal::{InlineTerminal, with_inline_terminal};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -153,13 +156,7 @@ pub async fn run(mut target: BackendWorkerLaunchTarget) -> Result<(), Box<dyn st
         create_backend_worker,
         console::run_created_worker,
         observe_backend_worker_session,
-        |detail| {
-            crate::backend_worker_picker::confirm_recovery(
-                "Worker created; console failed",
-                "check access and reconnect only",
-                detail,
-            )
-        },
+        confirm_console_reconnect,
     )
     .await
 }
@@ -176,31 +173,23 @@ async fn launch(
         &BackendWorkerLaunchTarget,
         &BackendCreateWorkerRequest,
     ) -> Result<BackendCreateWorkerResponse, BackendRuntimeClientError>,
-    mut connect: impl AsyncFnMut(BackendRuntimeTarget) -> ConsoleResult,
+    mut connect: impl AsyncFnMut(BackendRuntimeTarget) -> Result<(), CreatedWorkerConsoleError>,
     observe: impl AsyncFn(
         &BackendRuntimeTarget,
     ) -> Result<WorkspaceWorkerSessionResponse, BackendRuntimeClientError>,
     mut confirm: impl FnMut(&str) -> std::io::Result<bool>,
 ) -> ConsoleResult {
     let request = request_from_selection(selection);
-    let id = request
-        .control_operation_id
-        .as_deref()
-        .expect("TUI sets a create operation ID");
-    let operation = format!("control_operation_id={id}");
-    eprintln!("Creating Worker: {operation}\r");
     let created = match create(target, &request).await {
         Ok(response) => response,
-        Err(error) if error.is_worker_create_rejected() => {
-            return Err(
-                format!("Worker creation rejected ({operation}); console not started.").into(),
-            );
-        }
-        Err(_) => {
-            return Err(format!(
-                "Worker creation unconfirmed ({operation}); console not started. \
-                 Do not create again; verify the original operation first."
-            )
+        Err(error) => {
+            return Err(match error.worker_create_rejection_detail() {
+                Some(detail) => format!("Worker creation rejected: {detail}. Console not started."),
+                None => {
+                    "Worker creation outcome unknown; console not started. Do not create again."
+                        .to_owned()
+                }
+            }
             .into());
         }
     };
@@ -216,41 +205,104 @@ async fn launch(
             .as_ref()
             .is_some_and(|ws| ws != &created.workspace_id)
     {
-        return Err(format!("Worker creation reported success ({operation}), but console target unconfirmed. Do not create again.").into());
+        return Err("Worker creation result could not be verified; console not started. Do not create again.".into());
     }
     let runtime = target
         .runtime_target(created.runtime_id, created.worker_id)
-        .map_err(|_| {
-            format!(
-                "Worker created ({operation}); console target unavailable. Do not create again."
+        .map_err(|_| "Worker created; console target unavailable. Do not create again.")?;
+    // Only failures before protocol opening offer a reconnect. Errors from the
+    // running console aren't evidence that the connection failed to start.
+    const CONNECTION_FAILED: &str =
+        "Worker created; console connection failed. Do not create again.";
+    const CONSOLE_FAILED: &str =
+        "Worker created and connected; console failed. Do not create again.";
+    match connect(runtime.clone()).await {
+        Ok(()) => return Ok(()),
+        Err(CreatedWorkerConsoleError::AfterOpening) => return Err(CONSOLE_FAILED.into()),
+        Err(CreatedWorkerConsoleError::Connection) => {}
+    }
+    match confirm(CONNECTION_FAILED) {
+        Ok(true) => {}
+        Ok(false) => return Err(CONNECTION_FAILED.into()),
+        Err(_) => return Err(format!("{CONNECTION_FAILED} Could not ask to reconnect.").into()),
+    }
+    // The original scoped target is immutable. The current GET must confirm a
+    // matching live subject before the new WS request (which authorizes separately).
+    match observe(&runtime).await {
+        Ok(WorkspaceWorkerSessionResponse {
+            subject:
+                WorkspaceWorkerSubject::RuntimeWorker {
+                    runtime_id,
+                    worker_id,
+                },
+            observation: WorkerSessionAvailability::LiveProtocol,
+        }) if runtime_id == runtime.runtime_id && worker_id == runtime.worker_id => {}
+        _ => {
+            return Err(format!(
+                "{CONNECTION_FAILED} Cannot verify current access to the same live Worker; not reconnected."
             )
-        })?;
-    eprintln!("Worker created ({operation}); connecting console...\r");
-    // Never interpolate a stale target or underlying error into recovery output.
-    // A new GET must confirm the exact live subject; WS authorizes separately.
-    while connect(runtime.clone()).await.is_err() {
-        let detail = format!("Worker created ({operation}); console failed. Do not create again.");
-        if !confirm(&detail).map_err(|_| format!("{detail} Recovery prompt failed."))? {
-            return Err(detail.into());
-        }
-        match observe(&runtime).await {
-            Ok(WorkspaceWorkerSessionResponse {
-                subject:
-                    WorkspaceWorkerSubject::RuntimeWorker {
-                        runtime_id,
-                        worker_id,
-                    },
-                observation: WorkerSessionAvailability::LiveProtocol,
-            }) if runtime_id == runtime.runtime_id && worker_id == runtime.worker_id => {}
-            _ => {
-                return Err(format!(
-                    "{detail} Cannot verify current access to the live Worker; not reconnected."
-                )
-                .into());
-            }
+            .into());
         }
     }
-    Ok(())
+    match connect(runtime).await {
+        Ok(()) => Ok(()),
+        Err(CreatedWorkerConsoleError::Connection) => {
+            Err("Worker created; console reconnect failed. Do not create again.".into())
+        }
+        Err(CreatedWorkerConsoleError::AfterOpening) => Err(CONSOLE_FAILED.into()),
+    }
+}
+
+fn confirm_console_reconnect(detail: &str) -> io::Result<bool> {
+    let stderr = io::stderr();
+    if !stderr.is_terminal() || !io::stdin().is_terminal() {
+        // Without a visible prompt, do not consume input or infer consent.
+        return Ok(false);
+    }
+    ask_console_reconnect(stderr, || event::poll(Duration::ZERO), event::read, detail)
+}
+
+fn ask_console_reconnect(
+    mut output: impl Write,
+    mut input_pending: impl FnMut() -> io::Result<bool>,
+    mut read: impl FnMut() -> io::Result<Event>,
+    detail: &str,
+) -> io::Result<bool> {
+    // Follow the ordinary stderr error format without a second viewport.
+    // The enclosing TUI still owns raw mode.
+    writeln!(output, "yoi: {detail} [r] Reconnect only  [Esc] Cancel\r")?;
+    output.flush()?;
+    // The write may block. Discard input queued before or during it, not just
+    // keys already pending when the prompt started. Fail closed on a busy queue.
+    let mut drained = 0;
+    while input_pending()? {
+        if drained == 256 {
+            return Err(io::Error::other("Pending terminal input did not drain"));
+        }
+        // A queued Escape or Ctrl-C may cancel, but never authorize recovery.
+        if reconnect_decision(read()?) == Some(false) {
+            return Ok(false);
+        }
+        drained += 1;
+    }
+    loop {
+        if let Some(reconnect) = reconnect_decision(read()?) {
+            return Ok(reconnect);
+        }
+    }
+}
+
+fn reconnect_decision(event: Event) -> Option<bool> {
+    if let Event::Key(key) = event
+        && key.kind == KeyEventKind::Press
+    {
+        match (key.code, key.modifiers) {
+            (KeyCode::Char('r'), KeyModifiers::NONE) => return Some(true),
+            (KeyCode::Esc, _) | (KeyCode::Char('c'), KeyModifiers::CONTROL) => return Some(false),
+            _ => {}
+        }
+    }
+    None
 }
 
 fn request_from_selection(selection: Selection) -> BackendCreateWorkerRequest {
@@ -601,22 +653,51 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn unconfirmed_creation_or_mismatched_target_stops_with_original_operation_only() {
+    async fn rejected_unknown_and_mismatched_creation_have_distinct_safe_errors() {
+        use protocol::control_failure::RuntimeControlCause;
+        use server_api::{RepositoryApiError, client_support::ClientError};
+
         let mut mismatched = receipt();
         mismatched.worker.worker_id = "private-other".into();
+        let rejection = |typed| {
+            let error =
+                RepositoryApiError::new(400, "spawn_workdir_missing", "private-cause", vec![]);
+            let error = if typed {
+                error.with_control(RuntimeControlCause::SpawnWorkdirMissing)
+            } else {
+                error
+            };
+            Err(BackendRuntimeClientError::WorkerCreateApi(
+                ClientError::Public {
+                    status: "400".parse().unwrap(),
+                    error: error.into(),
+                },
+            ))
+        };
         for (result, expected) in [
             (
-                Err(BackendRuntimeClientError::Protocol("private-lost".into())),
-                "creation unconfirmed",
+                rejection(true),
+                "Worker creation rejected: a requested Workdir is not registered in this Workspace. Console not started.",
             ),
-            (Ok(mismatched), "target unconfirmed"),
+            (
+                rejection(false),
+                "Worker creation outcome unknown; console not started. Do not create again.",
+            ),
+            (
+                Err(BackendRuntimeClientError::Protocol("private-lost".into())),
+                "Worker creation outcome unknown; console not started. Do not create again.",
+            ),
+            (
+                Ok(mismatched),
+                "Worker creation result could not be verified; console not started. Do not create again.",
+            ),
         ] {
-            let mut operation = None;
+            let mut posts = Vec::new();
             let message = launch(
                 &target(),
                 selection(),
                 async |_, request| {
-                    operation = request.control_operation_id.clone();
+                    posts.push(request.control_operation_id.clone().unwrap());
                     result
                 },
                 async |_| panic!("no console"),
@@ -626,9 +707,72 @@ mod tests {
             .await
             .unwrap_err()
             .to_string();
-            assert!(message.contains(expected));
-            assert!(message.contains(&operation.unwrap()));
+            assert_eq!(posts.len(), 1);
+            assert_eq!(message, expected);
+            assert!(!message.contains(&posts[0]));
             assert!(!message.contains("private-"));
+        }
+    }
+
+    #[test]
+    fn input_queued_before_or_during_prompt_output_cannot_authorize_reconnect() {
+        use crossterm::event::KeyEvent;
+        use std::cell::Cell;
+
+        struct PromptOutput<'a> {
+            bytes: &'a mut Vec<u8>,
+            pending: &'a Cell<usize>,
+        }
+
+        impl Write for PromptOutput<'_> {
+            fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+                self.bytes.write(bytes)
+            }
+
+            fn flush(&mut self) -> io::Result<()> {
+                // Another key arrives while the prompt is still being written.
+                self.pending.set(self.pending.get() + 1);
+                Ok(())
+            }
+        }
+
+        for (decision, accepted) in [(KeyCode::Esc, false), (KeyCode::Char('r'), true)] {
+            let mut bytes = Vec::new();
+            let pending = Cell::new(1); // One key was queued before the prompt.
+            let output = PromptOutput {
+                bytes: &mut bytes,
+                pending: &pending,
+            };
+            let mut keys = [
+                KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE),
+                KeyEvent::new(KeyCode::Char('r'), KeyModifiers::CONTROL),
+                KeyEvent::new_with_kind(
+                    KeyCode::Char('r'),
+                    KeyModifiers::NONE,
+                    KeyEventKind::Repeat,
+                ),
+                KeyEvent::new(decision, KeyModifiers::NONE),
+            ]
+            .into_iter();
+            let result = ask_console_reconnect(
+                output,
+                || Ok(pending.get() > 0),
+                || {
+                    let key = if let Some(count) = pending.get().checked_sub(1) {
+                        pending.set(count);
+                        KeyEvent::new(KeyCode::Char('r'), KeyModifiers::NONE)
+                    } else {
+                        keys.next().expect("prompt consumed a decision")
+                    };
+                    Ok(Event::Key(key))
+                },
+                "Worker created; console connection failed. Do not create again.",
+            )
+            .unwrap();
+            assert_eq!(result, accepted);
+            assert_eq!(pending.get(), 0);
+            assert!(keys.next().is_none());
+            assert_eq!(bytes, b"yoi: Worker created; console connection failed. Do not create again. [r] Reconnect only  [Esc] Cancel\r\n");
         }
     }
 
@@ -637,15 +781,19 @@ mod tests {
         for case in [
             "success",
             "cancel",
+            "after_opening",
             "reconnect",
+            "reconnect_failed",
             "early_eof",
             "revoked",
-            "wrong_subject",
+            "wrong_worker",
+            "wrong_runtime",
             "unavailable",
         ] {
             let mut posts = vec![];
             let mut connections = vec![];
             let mut prompts = vec![];
+            let observations = std::cell::RefCell::new(Vec::new());
             let result = launch(
                 &target(),
                 selection(),
@@ -661,7 +809,8 @@ mod tests {
                         code: protocol::ErrorCode::Internal,
                         message: "private-console".into(),
                     };
-                    let ready = case == "success" || connections.len() == 2;
+                    let ready = matches!(case, "success" | "after_opening")
+                        || (case != "reconnect_failed" && connections.len() == 2);
                     if ready {
                         let greeting = protocol::Event::Greeting {
                             greeting: protocol::Greeting {
@@ -688,16 +837,23 @@ mod tests {
                     }
                     drop(peer);
                     // The same Error after the opening belongs to the ordinary console.
-                    let first = console::created_worker_opening(&mut client).await?;
+                    let first = console::created_worker_opening(&mut client)
+                        .await
+                        .map_err(|_| CreatedWorkerConsoleError::Connection)?;
                     assert!(matches!(first, protocol::Event::Greeting { .. }));
                     assert!(matches!(
                         client.next_event().await.unwrap(),
                         Some(protocol::Event::Error { .. })
                     ));
-                    Ok(())
+                    if case == "after_opening" {
+                        Err(CreatedWorkerConsoleError::AfterOpening)
+                    } else {
+                        Ok(())
+                    }
                 },
                 async |runtime| {
-                    assert!(!matches!(case, "success" | "cancel"));
+                    observations.borrow_mut().push(runtime.clone());
+                    assert!(!matches!(case, "success" | "cancel" | "after_opening"));
                     assert_eq!(runtime.worker_id, "private-worker");
                     let observation = match case {
                         "revoked" => {
@@ -713,8 +869,12 @@ mod tests {
                     };
                     Ok(WorkspaceWorkerSessionResponse {
                         subject: WorkspaceWorkerSubject::RuntimeWorker {
-                            runtime_id: runtime.runtime_id.clone(),
-                            worker_id: if case == "wrong_subject" {
+                            runtime_id: if case == "wrong_runtime" {
+                                "private-other-runtime".into()
+                            } else {
+                                runtime.runtime_id.clone()
+                            },
+                            worker_id: if case == "wrong_worker" {
                                 "private-other".into()
                             } else {
                                 runtime.worker_id.clone()
@@ -732,7 +892,7 @@ mod tests {
             assert_eq!(posts.len(), 1);
             assert_eq!(
                 connections.len(),
-                if matches!(case, "reconnect" | "early_eof") {
+                if matches!(case, "reconnect" | "early_eof" | "reconnect_failed") {
                     2
                 } else {
                     1
@@ -740,15 +900,44 @@ mod tests {
             );
             assert_eq!(connections.first(), connections.last());
             assert!(connections[0].initial_notice.is_none());
-            assert_eq!(prompts.len(), usize::from(case != "success"));
+            assert_eq!(
+                prompts.len(),
+                usize::from(!matches!(case, "success" | "after_opening"))
+            );
+            let observations = observations.into_inner();
+            assert_eq!(
+                observations.len(),
+                usize::from(!matches!(case, "success" | "cancel" | "after_opening"))
+            );
+            if let Some(observed) = observations.first() {
+                assert_eq!(observed, &connections[0]);
+            }
             if matches!(case, "success" | "reconnect" | "early_eof") {
                 result.unwrap();
             } else {
-                prompts.push(result.unwrap_err().to_string());
+                let detail = result.unwrap_err().to_string();
+                let expected = match case {
+                    "after_opening" => {
+                        "Worker created and connected; console failed. Do not create again."
+                    }
+                    "reconnect_failed" => {
+                        "Worker created; console reconnect failed. Do not create again."
+                    }
+                    "cancel" => "Worker created; console connection failed. Do not create again.",
+                    _ => {
+                        "Worker created; console connection failed. Do not create again. Cannot verify current access to the same live Worker; not reconnected."
+                    }
+                };
+                assert_eq!(detail, expected);
+                assert!(!detail.contains(&posts[0]));
+                assert!(!detail.contains("private-"));
             }
             for message in prompts {
-                assert!(message.contains("created") && message.contains("console failed"));
-                assert!(message.contains(&posts[0]));
+                assert_eq!(
+                    message,
+                    "Worker created; console connection failed. Do not create again."
+                );
+                assert!(!message.contains(&posts[0]));
                 assert!(!message.contains("private-"));
             }
         }
