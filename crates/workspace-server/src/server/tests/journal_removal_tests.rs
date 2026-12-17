@@ -2655,10 +2655,17 @@ async fn archived_removal_rejects_wrong_receipts_and_restarts_original_catalog_c
         "{}",
         response.body
     );
-    assert_eq!(
-        serde_json::from_str::<Value>(&response.body).unwrap()["code"],
-        "worker_removal_authority_unavailable"
-    );
+    assert!(removal_attempt(&response).is_none());
+    assert!(response.body.contains("removal_store_unavailable"));
+    let remote = worker_remove_tool_test::remote(response).await.unwrap();
+    let agen::tool::ToolError::ExecutionFailure(report) =
+        worker_remove_tool_test::consume(remote).await.unwrap_err()
+    else {
+        panic!("expected store observation failure")
+    };
+    let report: Value = serde_json::from_str(report.content.as_deref().unwrap()).unwrap();
+    assert_eq!(report["boundary"], "observation");
+    assert_eq!(report["failure"]["reason"], "removal_store_unavailable");
     f.wait_for_input().await;
     let failed = f.prepared();
     assert_eq!(

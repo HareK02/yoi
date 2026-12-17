@@ -96,7 +96,9 @@ fn domain_error(
         workspace_drive::Error::NotFound => failure(404),
         workspace_drive::Error::Conflict | workspace_drive::Error::Fenced => failure(409),
         workspace_drive::Error::Invalid(_) => failure(400),
-        workspace_drive::Error::Blob(_) => failure(503),
+        workspace_drive::Error::Blob(_) | workspace_drive::Error::BlobLengthMismatch => {
+            failure(503)
+        }
         _ if mutation => DriveHttpApiError::new(DriveApiErrorCode::OutcomeUnknown),
         _ => failure(503),
     };

@@ -2433,6 +2433,7 @@
           "storage_failure",
           "metadata_failure",
           "blob_failure",
+          "blob_length_mismatch",
           "encoding_failure"
         ],
         "type": "string"
@@ -12418,6 +12419,8 @@
               "removal_held",
               "removal_ticket_claim_pending",
               "removal_blocked",
+              "removal_managed_workdir_conflict",
+              "removal_store_unavailable",
               "worker_not_stopped",
               "invalid_request",
               "workspace_binding_mismatch",
@@ -13531,6 +13534,8 @@
           "removal_held",
           "removal_ticket_claim_pending",
           "removal_blocked",
+          "removal_managed_workdir_conflict",
+          "removal_store_unavailable",
           "worker_not_stopped",
           "invalid_request",
           "workspace_binding_mismatch",
@@ -21989,6 +21994,8 @@
               "removal_held",
               "removal_ticket_claim_pending",
               "removal_blocked",
+              "removal_managed_workdir_conflict",
+              "removal_store_unavailable",
               "worker_not_stopped",
               "invalid_request",
               "workspace_binding_mismatch",
@@ -26434,7 +26441,7 @@
   "info": {
     "title": "Yoi Server API",
     "version": "0.1.0",
-    "x-yoi-source-digest": "sha256:3412b294e790754a071ffe104451652f3a83ae85fe6b4e90e65b7d1b83f2a6c4"
+    "x-yoi-source-digest": "sha256:ce96c52fd76dc7f85cbf110b26192cd6d4ad7f5a1ea7ded7ec5331b4a4ca68f5"
   },
   "openapi": "3.1.0",
   "paths": {

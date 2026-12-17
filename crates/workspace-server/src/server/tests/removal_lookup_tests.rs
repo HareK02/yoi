@@ -13,8 +13,81 @@ struct Calls {
     other: AtomicUsize,
 }
 
+#[tokio::test]
+async fn remote_worker_remove_contradictory_success_is_an_invalid_observation() {
+    // Reject both wrong targets and wrong statuses. Send it over loopback
+    // so the generated client and Runtime forwarder precede the installed Tool.
+    let worker = WorkerId::now_v7().to_string();
+    for (status, body) in [
+        (
+            200,
+            json!({"removed":true,"runtime_id":"fixture-runtime","worker_id":WorkerId::now_v7().to_string()}),
+        ),
+        (
+            202,
+            json!({"removed":false,"runtime_id":"private-canary","worker_id":worker,"operation_id":"saved-removal","state":"waiting","phase":"input_handoff","cause":"job_pending"}),
+        ),
+        (
+            202,
+            json!({"removed":true,"runtime_id":"fixture-runtime","worker_id":worker}),
+        ),
+        (
+            200,
+            json!({
+                "removed":false,"runtime_id":"fixture-runtime","worker_id":worker,
+                "operation_id":"private-canary","state":"waiting","phase":"input_handoff",
+                "cause":"job_pending"
+            }),
+        ),
+    ] {
+        let response = worker_remove_tool_test::remote(worker::WorkspaceResponse {
+            status,
+            content_type: Some("application/json".into()),
+            body: body.to_string(),
+        })
+        .await
+        .unwrap();
+        assert_eq!(response.status, status);
+        let agen::tool::ToolError::ExecutionFailure(output) =
+            worker_remove_tool_test::consume_for(response, "fixture-runtime", &worker)
+                .await
+                .unwrap_err()
+        else {
+            panic!("expected a typed observation failure for HTTP {status}")
+        };
+        let report: Value = serde_json::from_str(output.content.as_deref().unwrap()).unwrap();
+        assert_eq!(report["boundary"], "observation", "HTTP {status}");
+        assert_eq!(
+            report["failure"]["reason"], "invalid_response",
+            "HTTP {status}"
+        );
+        assert!(!format!("{output:?}").contains("private-canary"));
+    }
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 3)]
 async fn worker_remove_lookup_distinguishes_missing_unobserved_and_denied() {
+    exercise_removal(Scenario::Lookup).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 3)]
+async fn worker_remove_managed_conflict_preserves_saved_plan_and_change_after_stop() {
+    exercise_removal(Scenario::Conflict).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 3)]
+async fn detach_store_failure_reaches_tool_and_cleanup_with_saved_plan() {
+    exercise_removal(Scenario::Detach).await;
+}
+
+enum Scenario {
+    Lookup,
+    Conflict,
+    Detach,
+}
+
+async fn exercise_removal(scenario: Scenario) {
+    let provide_inventory = !matches!(scenario, Scenario::Lookup);
     let temp = tempfile::tempdir().unwrap();
     let config = test_server_config(temp.path());
     let store = Arc::new(test_control_store(&config));
@@ -37,9 +110,12 @@ async fn worker_remove_lookup_distinguishes_missing_unobserved_and_denied() {
     )
     .await
     .unwrap();
-    let source = seed_test_orchestrator_as_owner(&api, &[("worker", &["worker.remove"])])
-        .worker
-        .unwrap();
+    let source = seed_test_orchestrator_as_owner(
+        &api,
+        &[("worker", &["worker.remove", "worker.workdir_connections"])],
+    )
+    .worker
+    .unwrap();
     let source = RuntimeWorkerRef::new(&source.runtime_id, &source.worker_id);
     let forwarder = worker_runtime::worker_source::RuntimeWorkerMutationForwarder::embedded(
         &source.runtime_id,
@@ -92,6 +168,9 @@ async fn worker_remove_lookup_distinguishes_missing_unobserved_and_denied() {
                     && uri.path() == format!("{path}/retention/inventory")
                 {
                     calls.inventory.fetch_add(1, SeqCst);
+                    if provide_inventory {
+                        return Json(json!({"worker_id":path.rsplit('/').next().unwrap(),"workspace_id":TEST_WORKSPACE_ID,"runtime_id":"runtime-test", "session_id":null,"segment_ids":[],"session_bytes":0,"diagnostics_bytes":0})).into_response();
+                    }
                     return StatusCode::SERVICE_UNAVAILABLE.into_response();
                 }
                 if method != axum::http::Method::GET || uri.path() != path {
@@ -221,6 +300,51 @@ async fn worker_remove_lookup_distinguishes_missing_unobserved_and_denied() {
     assert!(!denied.body.contains(&target.worker_id));
     assert!(!denied.body.contains("target_lookup"));
     assert_eq!(calls.lookup.load(SeqCst), 0);
+    let candidate = server_api::CleanupWorkerCandidate {
+        target_id: "lookup-target".into(),
+        action: server_api::CleanupTargetKind::WorkerDelete,
+        worker_id: api
+            .store
+            .worker_resource_key(TEST_WORKSPACE_ID, &target)
+            .unwrap()
+            .unwrap(),
+        runtime_worker_id: target.worker_id.clone(),
+        runtime_id: target.runtime_id.clone(),
+        removal_operation_id: None,
+        reason: "lookup regression".into(),
+        blocking_reason: None,
+        pinned: false,
+        retention_state: "normal".into(),
+        linked_workdir_ids: vec![],
+        running_linked: false,
+        estimated_reclaim_bytes: None,
+    };
+    if provide_inventory {
+        api.store
+            .create_worker_control_grant(&WorkerControlGrantRecord {
+                workspace_id: TEST_WORKSPACE_ID.into(),
+                grant_id: "grant-removal-lookup".into(),
+                controller: source.clone(),
+                subject: target.clone(),
+                relation: "spawned".into(),
+                origin: "test".into(),
+                permissions: vec!["remove".into(), "workdir_connections".into()],
+                operation_id: "removal-lookup".into(),
+                created_at: now_registry_timestamp(),
+                revoked_at: None,
+            })
+            .unwrap();
+        index.store(100, SeqCst);
+        if matches!(scenario, Scenario::Detach) {
+            detach_store(&api, &source, &target, remove, &candidate).await;
+        } else {
+            managed_conflict(&api, &source, &target, remove, &candidate).await;
+        }
+        assert_eq!(calls.deletes.load(SeqCst), 0);
+        assert_eq!(calls.other.load(SeqCst), 0);
+        server.abort();
+        return;
+    }
     seed_worker_control_grant(&api, &source, &target, "removal-lookup");
     let failures = [
         Cause::WorkerMissing,
@@ -305,25 +429,6 @@ async fn worker_remove_lookup_distinguishes_missing_unobserved_and_denied() {
 
     // Browser cleanup has a different HTTP adapter from WorkerRemove. Exercise
     // the same lookup with a resolved candidate, not a saved operation retry.
-    let candidate = server_api::CleanupWorkerCandidate {
-        target_id: "lookup-target".into(),
-        action: server_api::CleanupTargetKind::WorkerDelete,
-        worker_id: api
-            .store
-            .worker_resource_key(TEST_WORKSPACE_ID, &target)
-            .unwrap()
-            .unwrap(),
-        runtime_worker_id: target.worker_id.clone(),
-        runtime_id: target.runtime_id.clone(),
-        removal_operation_id: None,
-        reason: "lookup regression".into(),
-        blocking_reason: None,
-        pinned: false,
-        retention_state: "normal".into(),
-        linked_workdir_ids: vec![],
-        running_linked: false,
-        estimated_reclaim_bytes: None,
-    };
     let cleanup_cases = [
         (0, Cause::WorkerMissing),
         (1, Cause::InvalidResponse),
@@ -535,4 +640,262 @@ async fn removal_lookup_generated_consolidation_client_preserves_problem() {
     };
     assert_eq!(status, 504);
     assert_eq!(error.removal_lookup, Some(lookup));
+}
+
+// Only the external Runtime is simulated. The saved journal, fences, plan,
+// caller checks and error projections (including the generated client) are real.
+async fn managed_conflict(
+    api: &WorkspaceApi,
+    source: &RuntimeWorkerRef,
+    target: &RuntimeWorkerRef,
+    remove: impl Fn() -> worker::WorkspaceResponse,
+    candidate: &server_api::CleanupWorkerCandidate,
+) {
+    use protocol::control_failure::RemovalConflictStage as Stage;
+    use server_api::worker_workdirs::{
+        ChangeCheckpoint, ManagedWorkerWorkdirTarget, RemovalCheckpoint, WorkdirEvidenceRequest,
+    };
+    let context = WorkerOperationContext::WorkerControl {
+        controller: source.clone(),
+    };
+    let identity = ManagedWorkerWorkdirTarget {
+        runtime_id: target.runtime_id.clone(),
+        worker_id: target.worker_id.clone(),
+    };
+    let request = json!({"operation_id":"private-change", "target":identity, "alias":"source", "expected_connection":null, "desired":null});
+    let child = json!({"request_id":"private-binding","expected_generation":"secret-generation","logical_workdir_attachments":[]});
+    let namespace = serde_json::to_string(&protocol::AuthenticatedInputSource::Worker {
+        runtime_id: source.runtime_id.clone(),
+        worker_id: source.worker_id.clone(),
+    })
+    .unwrap();
+    api.config_store.with_conn(|conn| {
+        conn.execute("INSERT INTO managed_worker_workdir_operations(workspace_id,operation_id,source_namespace,request_json,runtime_request_json,state_json) VALUES (?1,'private-change',?2,?3,?4,?5)",
+            rusqlite::params![TEST_WORKSPACE_ID, namespace,request.to_string(),child.to_string(),json!({"state":"settling","connection":null}).to_string()])?;
+        Ok(())
+    }).unwrap();
+    let response = remove();
+    let conflict = removal_attempt(&response).unwrap_or_else(|| panic!("{response:?}"));
+    assert_eq!(conflict.stage, Stage::Prepare);
+    assert_eq!(conflict.worker_id.to_string(), target.worker_id);
+    let remote = worker_remove_tool_test::remote(response.clone())
+        .await
+        .unwrap();
+    for result in [response, remote] {
+        assert_eq!(removal_attempt(&result), Some(conflict.clone()));
+        assert!(!result.body.contains("private-"));
+        let agen::tool::ToolError::ExecutionFailure(output) =
+            worker_remove_tool_test::consume_for(result, &target.runtime_id, &target.worker_id)
+                .await
+                .unwrap_err()
+        else {
+            panic!("expected typed conflict")
+        };
+        let report: Value = serde_json::from_str(output.content.as_deref().unwrap()).unwrap();
+        assert_eq!(report["boundary"], "execution");
+        assert_eq!(
+            report["failure"]["reason"],
+            "removal_managed_workdir_conflict"
+        );
+        let facts = &report["failure"]["context"];
+        assert_eq!(
+            facts["operations"][0]["operation_ref"],
+            conflict.operation_id
+        );
+        assert_eq!(facts["operations"][0]["stage"], "prepare");
+        assert_eq!(facts["correlation"], conflict.correlation.to_string());
+    }
+    let error = WorkerRemovalService::new(api)
+        .execute_cleanup_removal(candidate)
+        .await
+        .unwrap_err()
+        .into_repository_api_error();
+    let problem = api_macros::HttpError::custom_response(&error).unwrap();
+    let browser = server_api::removal_lookup::decode_attempt(
+        &problem.body,
+        problem.status,
+        problem.content_type,
+    )
+    .unwrap();
+    assert_eq!(browser.stage, Stage::Prepare);
+    assert_eq!(browser.worker_id, conflict.worker_id);
+    assert_ne!(browser.correlation, conflict.correlation);
+    let query = WorkdirEvidenceRequest::Removal {
+        target: identity.clone(),
+        removal_operation_id: conflict.operation_id.clone(),
+        correlation: Some(conflict.correlation.to_string()),
+    };
+    let check = |req| managed_workdirs::read_evidence(api, &context, req);
+    let saved = check(query.clone()).await.unwrap();
+    let body = serde_json::to_string(&saved).unwrap();
+    assert!(!body.contains("private-binding") && !body.contains("secret-generation"));
+    let removal = saved.removal.unwrap();
+    assert_eq!(removal.plan, RemovalCheckpoint::Planned);
+    assert_eq!(
+        removal.recorded_conflict.unwrap().correlation,
+        conflict.correlation.to_string()
+    );
+    let change = saved.change.unwrap();
+    assert_eq!(change.change_operation_id, "private-change");
+    assert_eq!(
+        change.checkpoint,
+        ChangeCheckpoint::AppliedReleaseUnconfirmed
+    );
+    let by_change = WorkdirEvidenceRequest::Change {
+        target: identity,
+        change_operation_id: change.change_operation_id.clone(),
+    };
+    assert_eq!(check(by_change.clone()).await.unwrap().change, Some(change));
+    let set_state = |state: Value| {
+        api.config_store.with_conn(|conn| {
+        conn.execute("UPDATE managed_worker_workdir_operations SET state_json=?1 WHERE workspace_id=?2 AND operation_id='private-change'",rusqlite::params![state.to_string(),TEST_WORKSPACE_ID])?;
+        Ok(())
+    }).unwrap()
+    };
+    for (state, expected) in [
+        (
+            json!({"state":"applied","connection":null}),
+            ChangeCheckpoint::AppliedReleaseConfirmed,
+        ),
+        (
+            json!({"state":"failed","reason":"secret"}),
+            ChangeCheckpoint::NotApplied,
+        ),
+        (
+            json!({"state":"unknown","reason":"secret"}),
+            ChangeCheckpoint::ApplicationUnknown,
+        ),
+        (
+            json!({"state":"accepted"}),
+            ChangeCheckpoint::AcceptedApplicationUnconfirmed,
+        ),
+    ] {
+        set_state(state);
+        assert_eq!(
+            check(query.clone())
+                .await
+                .unwrap()
+                .change
+                .unwrap()
+                .checkpoint,
+            expected
+        );
+    }
+    api.config_store.with_conn(|conn| {
+        conn.execute("UPDATE managed_worker_workdir_operations SET source_namespace='other-owner' WHERE workspace_id=?1",[TEST_WORKSPACE_ID])?;
+        Ok(())
+    }).unwrap();
+    let redacted = check(query.clone()).await.unwrap();
+    assert!(redacted.change.is_none() && redacted.removal.is_some());
+    assert!(check(by_change).await.unwrap().change.is_none());
+    api.store
+        .revoke_worker_control_grant(
+            TEST_WORKSPACE_ID,
+            "grant-removal-lookup",
+            &now_registry_timestamp(),
+        )
+        .unwrap();
+    assert!(check(query).await.is_err());
+}
+
+async fn detach_store(
+    api: &WorkspaceApi,
+    source: &RuntimeWorkerRef,
+    target: &RuntimeWorkerRef,
+    remove: impl Fn() -> worker::WorkspaceResponse,
+    candidate: &server_api::CleanupWorkerCandidate,
+) {
+    use protocol::control_failure::RemovalConflictStage;
+    seed_cleanup_workdir(api, "fixture-dir", "present", "clean");
+    api.store
+        .attach_worker_workdir(&WorkerWorkdirLinkRecord {
+            connection_id: String::new(),
+            workspace_id: TEST_WORKSPACE_ID.into(),
+            worker: target.clone(),
+            workdir_id: "fixture-dir".into(),
+            alias: "source".into(),
+            capabilities: workdir::WorkdirSessionCapabilities::READ_ONLY,
+            linked_at: now_registry_timestamp(),
+            unlinked_at: None,
+        })
+        .unwrap();
+    api.config_store.with_conn(|conn| {
+        conn.execute_batch("CREATE TRIGGER fail_fixture_detach BEFORE UPDATE OF unlinked_at ON worker_workdir_links BEGIN SELECT RAISE(ABORT,'private-detach'); END;")?;
+        Ok(())
+    }).unwrap();
+    let response = remove();
+    assert_eq!(response.status, 503, "{response:?}");
+    let attempt = removal_attempt(&response).expect("typed detach failure");
+    assert_eq!(attempt.stage, RemovalConflictStage::Detach);
+    assert_eq!(attempt.cause, Cause::RemovalStoreUnavailable);
+    assert_eq!(attempt.worker_id.to_string(), target.worker_id);
+    let remote = worker_remove_tool_test::remote(response.clone())
+        .await
+        .unwrap();
+    for result in [response, remote] {
+        assert_eq!(removal_attempt(&result), Some(attempt.clone()));
+        assert!(!result.body.contains("private-detach"));
+        let agen::tool::ToolError::ExecutionFailure(output) =
+            worker_remove_tool_test::consume_for(result, &target.runtime_id, &target.worker_id)
+                .await
+                .unwrap_err()
+        else {
+            panic!("expected Tool failure")
+        };
+        let report: Value = serde_json::from_str(output.content.as_deref().unwrap()).unwrap();
+        assert_eq!(report["boundary"], "observation");
+        let failure = &report["failure"];
+        assert_eq!(failure["reason"], "removal_store_unavailable");
+        assert_eq!(failure["context"]["operations"][0]["stage"], "detach");
+        assert_eq!(
+            failure["context"]["operations"][0]["operation_ref"],
+            attempt.operation_id
+        );
+    }
+    use server_api::worker_workdirs::{
+        ManagedWorkerWorkdirTarget, RemovalCheckpoint, WorkdirEvidenceRequest,
+    };
+    let evidence = managed_workdirs::read_evidence(
+        api,
+        &WorkerOperationContext::WorkerControl {
+            controller: source.clone(),
+        },
+        WorkdirEvidenceRequest::Removal {
+            target: ManagedWorkerWorkdirTarget {
+                runtime_id: target.runtime_id.clone(),
+                worker_id: target.worker_id.clone(),
+            },
+            removal_operation_id: attempt.operation_id.clone(),
+            correlation: Some(attempt.correlation.to_string()),
+        },
+    )
+    .await
+    .unwrap();
+    let saved = evidence.removal.unwrap();
+    assert_eq!(saved.plan, RemovalCheckpoint::Failed);
+    assert_eq!(saved.removal_operation_id, attempt.operation_id);
+    assert!(saved.recorded_conflict.is_none() && evidence.change.is_none());
+    let mut resume = candidate.clone();
+    resume.removal_operation_id = Some(attempt.operation_id.clone());
+    let error = WorkerRemovalService::new(api)
+        .execute_cleanup_removal(&resume)
+        .await
+        .unwrap_err()
+        .into_repository_api_error();
+    let problem = api_macros::HttpError::custom_response(&error).unwrap();
+    let browser = server_api::removal_lookup::decode_attempt(
+        &problem.body,
+        problem.status,
+        problem.content_type,
+    )
+    .expect("cleanup must preserve detach evidence");
+    assert_eq!(browser.operation_id, attempt.operation_id);
+    assert_eq!(browser.cause, attempt.cause);
+    assert_eq!(browser.stage, attempt.stage);
+    assert_ne!(browser.correlation, attempt.correlation);
+    api.config_store.with_conn(|conn| {
+        let category: String = conn.query_row("SELECT failure_category FROM worker_removal_operations WHERE operation_id=?1 AND state='failed'", [&attempt.operation_id],|row| row.get(0))?;
+        assert_eq!(category,"workdir_attachment_release_failed");
+        Ok(())
+    }).unwrap();
 }

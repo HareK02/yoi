@@ -210,12 +210,14 @@ export function stopCleanupMessage(receipts: WorkdirCleanupReceipt[]): string {
 
 export function deletionErrorNotice(error: unknown, key: Worker["resource_key"]) {
   const receipt = error instanceof RuntimeControlHttpError ? error.receipt : null;
-  const lookup = receipt?.kind === "problem" &&
-    receipt.problem.yoi_failure.context.operations.some((op) =>
+  const failure = receipt?.kind === "problem" ? receipt.problem.yoi_failure : null;
+  const unconfirmed = failure?.reason === "removal_managed_workdir_conflict" ||
+    failure?.reason === "removal_store_unavailable" ||
+    failure?.context.operations.some((op) =>
       op.operation === "worker_remove" && op.stage === "target_lookup"
     );
   return {
-    title: lookup
+    title: unconfirmed
       ? (key ? key + ": deletion unconfirmed" : "Worker deletion unconfirmed")
       : "Worker deletion failed",
     message: error instanceof Error ? error.message : "Worker deletion failed",
@@ -255,7 +257,7 @@ export async function deleteSidebarWorker(
     },
   );
   if (!executionResponse.ok) {
-    throw await responseError(executionResponse);
+    throw await responseError(executionResponse, candidate);
   }
 
   const execution = parseRuntimeCleanupExecution(

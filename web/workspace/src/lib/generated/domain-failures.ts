@@ -29,7 +29,7 @@ export type DriveFailureDetails = { operation: DriveFailureOperation; reason: Dr
 
 export type DriveFailureOperation = "open" | "attach_workspace_authority" | "check_authorized" | "root" | "metadata" | "list" | "request_status" | "create_folder" | "create_file" | "update" | "relocate" | "delete" | "read" | "read_text" | "search" | "collect" | "fence" | "purge";
 
-export type DriveFailureReason = "invalid" | "not_found" | "conflict" | "denied" | "fenced" | "storage_failure" | "metadata_failure" | "blob_failure" | "encoding_failure";
+export type DriveFailureReason = "invalid" | "not_found" | "conflict" | "denied" | "fenced" | "storage_failure" | "metadata_failure" | "blob_failure" | "blob_length_mismatch" | "encoding_failure";
 
 export type DriveHttpFailureDetails = { classification: DriveFailureClassification; code: DriveApiErrorCode; operation: DriveHttpOperation; storage?: DriveFailureDetails | null; };
 
@@ -186,6 +186,7 @@ export const DOMAIN_FAILURE_CONTRACTS = {
   "drive": {
     "categories": {
       "blob_failure": "internal",
+      "blob_length_mismatch": "internal",
       "conflict": "conflict",
       "denied": "authorization",
       "encoding_failure": "internal",
@@ -226,6 +227,7 @@ export const DOMAIN_FAILURE_CONTRACTS = {
         "storage_failure",
         "metadata_failure",
         "blob_failure",
+        "blob_length_mismatch",
         "encoding_failure"
       ]
     },
@@ -234,6 +236,7 @@ export const DOMAIN_FAILURE_CONTRACTS = {
     ],
     "reasons": [
       "blob_failure",
+      "blob_length_mismatch",
       "conflict",
       "denied",
       "encoding_failure",
@@ -324,6 +327,7 @@ export const DOMAIN_FAILURE_CONTRACTS = {
                 "storage_failure",
                 "metadata_failure",
                 "blob_failure",
+                "blob_length_mismatch",
                 "encoding_failure"
               ]
             },
@@ -1366,6 +1370,7 @@ export const DOMAIN_FAILURE_CONTRACTS = {
                         "storage_failure",
                         "metadata_failure",
                         "blob_failure",
+                        "blob_length_mismatch",
                         "encoding_failure"
                       ]
                     },

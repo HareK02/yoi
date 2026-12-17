@@ -54,6 +54,14 @@ impl agen::llm_client::LlmClient for UnusedModel {
 }
 
 pub(super) async fn consume(response: WorkspaceResponse) -> Result<ToolOutput, ToolError> {
+    consume_for(response, "fixture-runtime", "fixture-target").await
+}
+
+pub(super) async fn consume_for(
+    response: WorkspaceResponse,
+    runtime_id: &str,
+    worker_id: &str,
+) -> Result<ToolOutput, ToolError> {
     let root = tempfile::tempdir().unwrap();
     let client: Arc<dyn WorkspaceClient> = Arc::new(ResponseClient(response));
     let manifest = worker::WorkerManifest::from_toml("[worker]\nname='remove-reader'\n[model]\nscheme='anthropic'\nmodel_id='unused'\n[engine]\n[scope]\nallow=[]\n[feature.subjektiv.profile]\nenabled=false").unwrap();
@@ -80,7 +88,13 @@ pub(super) async fn consume(response: WorkspaceResponse) -> Result<ToolOutput, T
     assert!(!report.has_errors());
     let tools = host.engine().tool_server_handle();
     tools.flush_pending();
-    tools.get_tool("WorkerRemove").unwrap().1.execute(r#"{"target":{"kind":"runtime_worker","runtime_id":"fixture-runtime","worker_id":"fixture-target"},"reason":"test retention response"}"#, ToolExecutionContext::direct()).await
+    let input = serde_json::json!({"target":{"kind":"runtime_worker","runtime_id":runtime_id,"worker_id":worker_id},"reason":"test retention response"});
+    tools
+        .get_tool("WorkerRemove")
+        .unwrap()
+        .1
+        .execute(&input.to_string(), ToolExecutionContext::direct())
+        .await
 }
 
 // The HTTP receiver is substituted, not the response producer or generated
