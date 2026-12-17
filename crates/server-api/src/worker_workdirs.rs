@@ -160,6 +160,83 @@ pub struct ManagedWorkerWorkdirOperation {
     pub workspace_id: String,
     pub request: ManagedWorkerWorkdirMutationRequest,
     pub state: ManagedWorkerWorkdirOperationState,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub failure: Option<ChangeFailure>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub runtime_observation: Option<ChangeObservation>,
+}
+
+/// This response only; never part of a journal checkpoint. A confirmed Runtime
+/// checkpoint does not certify the canonical link or release the Server fence.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct ChangeFailure {
+    pub stage: ChangeStage,
+    pub cause: ChangeCause,
+    pub confirmed: Option<RuntimeCheckpoint>,
+}
+
+/// A Server journal error is not a Runtime failure. When recording a
+/// refusal fails, both the refusal and the parent error are known.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(untagged, deny_unknown_fields)]
+pub enum ChangeCause {
+    Control(protocol::control_failure::RuntimeControlCause),
+    Parent {
+        parent: ParentFailure,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        rejection: Option<protocol::control_failure::RuntimeControlCause>,
+    },
+}
+
+/// Only the error category, not a claim about transaction outcome.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum ParentFailure {
+    StoreError,
+    Conflict,
+    CommitUnconfirmed,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum ChangeStage {
+    DispatchIntent,
+    Reservation,
+    Application,
+    ResourceRecheck,
+    LinkCommit,
+    SessionClose,
+    Settlement,
+    ReleaseCommit,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum RuntimeCheckpoint {
+    ReservationRejected,
+    Reserved,
+    /// Explicit pre-publication refusal after reservation. Not release proof.
+    ApplicationRejected,
+    AppliedReleaseUnconfirmed,
+    AppliedReleaseConfirmed,
+}
+
+/// Independent exact-child observation. No missing record or read error
+/// negates an earlier checkpoint or proves that a dispatch did not happen.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(tag = "result", rename_all = "snake_case", deny_unknown_fields)]
+pub enum ChangeObservation {
+    Confirmed {
+        checkpoint: RuntimeCheckpoint,
+    },
+    AdmissionPending,
+    NoMatchingReceipt,
+    RequestConflict,
+    InvalidSavedChild,
+    Unavailable {
+        cause: protocol::control_failure::RuntimeControlCause,
+    },
 }
 
 /// A reference read, not a partial mutation or an exact-retry key. A correlation
@@ -202,6 +279,8 @@ pub enum ChangeCheckpoint {
 pub struct ChangeEvidence {
     pub change_operation_id: String,
     pub checkpoint: ChangeCheckpoint,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub runtime_observation: Option<ChangeObservation>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

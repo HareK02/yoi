@@ -204,7 +204,7 @@ fn transport_accepted_without_receipt_and_unknown_are_never_applied_or_failed() 
             },
             receipt: None,
         });
-        assert!(matches!(evidence, RuntimeEvidence::Unconfirmed));
+        assert!(matches!(evidence, RuntimeEvidence::Unconfirmed(_)));
     }
     for status in [
         RuntimeOperationStatus::Rejected,
