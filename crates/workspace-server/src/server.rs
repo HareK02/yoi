@@ -2464,6 +2464,22 @@ impl WorkerRemovalFailure {
         }
     }
 
+    // After replay, an inventory mismatch is not a refusal of the original
+    // removal. No new plan is allowed without a successful supersession.
+    fn unreconciled_archive_response(
+        cleanup: Option<&CleanupWorkerCandidate>,
+        error: Option<crate::retention::WorkerRetentionError>,
+    ) -> std::result::Result<worker::WorkspaceResponse, Self> {
+        if let (None, Some(error)) = (cleanup, error) {
+            return Self::retention_response(error);
+        }
+        Ok(worker_remove_error_response(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "erased_removal_outcome_unknown",
+            "Old Runtime outcome cannot be reconciled; removal remains recoverable",
+        ))
+    }
+
     // StalePlan can mean either prepare refusal or a metadata race after
     // Runtime execution. Preserve that distinction before the wire conversion.
     fn commit_response(
@@ -2845,18 +2861,19 @@ impl WorkerRemovalService {
                         let inventory = match runtime.worker_retention_inventory(target) {
                             Ok(inventory) => inventory,
                             Err(_) => {
-                                return Ok(worker_remove_error_response(
-                                    StatusCode::SERVICE_UNAVAILABLE,
-                                    "erased_removal_outcome_unknown",
-                                    "Old Runtime outcome cannot be reconciled; removal remains recoverable",
-                                ));
+                                return WorkerRemovalFailure::unreconciled_archive_response(
+                                    cleanup, None,
+                                );
                             }
                         };
                         if let Err(error) = self
                             .store
                             .supersede_erased_worker_removal(&prepared, &ack, &inventory)
                         {
-                            return WorkerRemovalFailure::retention_response(error);
+                            return WorkerRemovalFailure::unreconciled_archive_response(
+                                cleanup,
+                                Some(error),
+                            );
                         }
                         let request = crate::retention::WorkerRemovalPlanRequest {
                             workspace_id: self.workspace_id.clone(),

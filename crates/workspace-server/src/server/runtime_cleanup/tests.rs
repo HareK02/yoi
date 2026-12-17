@@ -194,12 +194,36 @@ async fn cleanup_batch_preserves_prefix_and_stops_at_preflight_or_execution_fail
             estimated_reclaim_bytes: None,
         });
     }
-    for (reason, expected) in [
-        ("retention_inventory_unavailable", "rejected"),
-        ("runtime_retention_failed", "unknown"),
+    // Compare the same typed Invalid before dispatch and while reconciling
+    // the saved Archive after Runtime returned an uncertain outcome.
+    let invalid = || crate::retention::WorkerRetentionError::Invalid("private-canary".into());
+    snapshot.workers[1].removal_operation_id = Some("saved-operation".into());
+    let candidate = &snapshot.workers[1];
+    let preflight = WorkerRemovalFailure::before_retention_response(invalid()).unwrap();
+    let mismatch =
+        WorkerRemovalFailure::unreconciled_archive_response(Some(candidate), Some(invalid()))
+            .unwrap();
+    let unavailable =
+        WorkerRemovalFailure::unreconciled_archive_response(Some(candidate), None).unwrap();
+    assert_eq!(mismatch.status, StatusCode::SERVICE_UNAVAILABLE.as_u16());
+    assert_eq!(mismatch.body, unavailable.body);
+    let failure = |reason| {
+        worker_remove_error_response(StatusCode::SERVICE_UNAVAILABLE, reason, "private-canary")
+    };
+    for (failure, reason, expected) in [
+        (
+            failure("retention_inventory_unavailable"),
+            "retention_inventory_unavailable",
+            "rejected",
+        ),
+        (
+            failure("runtime_retention_failed"),
+            "runtime_retention_failed",
+            "unknown",
+        ),
+        (preflight, "invalid_worker_remove", "rejected"),
+        (mismatch, "erased_removal_outcome_unknown", "unknown"),
     ] {
-        let failure =
-            worker_remove_error_response(StatusCode::SERVICE_UNAVAILABLE, reason, "private-canary");
         let batch = dispatch(
             &api,
             &context,
@@ -228,7 +252,7 @@ async fn cleanup_batch_preserves_prefix_and_stops_at_preflight_or_execution_fail
         assert!(!second.message.contains("private-canary"));
         assert_eq!(
             second.message.contains("before deletion"),
-            expected == "rejected"
+            reason == "retention_inventory_unavailable"
         );
         assert_eq!(batch.results[2].status, "not_started");
     }

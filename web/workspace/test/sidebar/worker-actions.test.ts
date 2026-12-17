@@ -1115,6 +1115,23 @@ Deno.test("Delete validates the nested refusal rather than trusting the cleanup 
   }
 });
 
+Deno.test("Delete keeps a saved Archive outcome unconfirmed after reconciliation fails", async () => {
+  const saved = "wro_" + "a".repeat(32);
+  for (const [code, title] of [
+    ["invalid_worker_remove", "Worker deletion rejected"],
+    ["erased_removal_outcome_unknown", "Worker deletion unconfirmed"],
+  ]) {
+    const body = cleanupRemovalFailure(JSON.stringify({ code, message: "private-canary" }));
+    const { notice } = await sidebarDeleteFailure(jsonResponse(body, 400), saved);
+    assertEquals(notice.title, title);
+    assert(!notice.message.includes("private-canary"));
+    if (code === "erased_removal_outcome_unknown") {
+      assert(notice.message.includes("Do not repeat deletion"));
+      assert(!notice.message.includes("stopped before"));
+    }
+  }
+});
+
 Deno.test("Delete isolates unusable diagnostics but still bounds and correlates the result", async () => {
   const plan = parseRuntimeCleanupPlan(removalPlan(null));
   const target = { ...worker, worker_id: removalWorkerId };
