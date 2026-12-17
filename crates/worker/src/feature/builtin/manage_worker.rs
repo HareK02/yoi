@@ -1607,7 +1607,10 @@ fn control_tool_error(error: WorkspaceClientError) -> ToolError {
         WorkspaceClientError::InvalidPath(_) => C::InvalidRequest,
         // Legacy clients have not attested a typed domain verdict. Their text is
         // neither a cause classifier nor safe material to copy into model history.
-        WorkspaceClientError::Request(_) => C::ResultUnavailable,
+        WorkspaceClientError::ResponseTooLarge { .. }
+        | WorkspaceClientError::InvalidResponseEncoding { .. }
+        | WorkspaceClientError::ResponseInterrupted { .. }
+        | WorkspaceClientError::Request(_) => C::ResultUnavailable,
         WorkspaceClientError::AuthorizationFailed(diagnostic)
             if diagnostic.classification
                 == workdir::authorization::HostAuthorizationClassification::Denied =>

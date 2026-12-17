@@ -87,6 +87,7 @@ async fn execute_value(
         &query.merge_request_id,
         &query.job_id,
         &query.source_event_id,
+        &query.assignment_id,
         &query.delivery_id,
         &query.source_id,
         &query.cursor,
@@ -152,32 +153,119 @@ async fn execute_value(
             )
             .map_err(map_ticket_authorization_error)?;
     }
-    let response = client
-        .execute_server_operation(WorkspaceServerOperation::NotificationDiagnostics { query })
-        .map_err(|e| ToolError::ExecutionFailed(e.to_string()))?;
-    if !response.is_success() {
-        // Do not expose an arbitrary error body from upstream.
-        return Err(ToolError::ExecutionFailed(format!(
-            "Notification diagnostics failed with HTTP status {}",
-            response.status
-        )));
-    }
-    if response.body.len() > 1024 * 1024 {
-        return Err(ToolError::ExecutionFailed(
-            "Notification response exceeds 1 MiB".into(),
+    let result =
+        client.execute_server_operation(WorkspaceServerOperation::NotificationDiagnostics {
+            query: query.clone(),
+        });
+    let reply = Reply::tool(
+        result,
+        query
+            .source_event_id
+            .clone()
+            .map(Origin::SourceEventId)
+            .or_else(|| query.source_id.clone().map(Origin::NotificationSourceId))
+            .or_else(|| query.delivery_id.clone().map(Origin::DeliveryId)),
+        NAME,
+        1024 * 1024,
+    )?;
+    let mut page: server_api::NotificationDiagnosticsPage = reply.decode(NAME)?;
+    if page.items.len() > query.limit.unwrap_or(50) {
+        return Err(ticket::tool::backend_error(
+            NAME,
+            reply.failure(ticket::TicketResponseCause::Oversized),
         ));
     }
-    let page: server_api::NotificationDiagnosticsPage = serde_json::from_str(&response.body)
-        .map_err(|_| {
-            ToolError::ExecutionFailed("Invalid notification diagnostics response".into())
-        })?;
-    if page.items.len() > 100 {
-        return Err(ToolError::ExecutionFailed(
-            "Notification response exceeds 100 items".into(),
-        ));
+    // Source checks are independent probes, not necessarily represented by a row.
+    for check in &page.source_checks {
+        let expected = match check.resource_kind.as_str() {
+            "source_event" => query.source_event_id.as_deref(),
+            "merge_request_events" => query.merge_request_id.as_deref(),
+            "job_result" => query.job_id.as_deref(),
+            _ => None,
+        };
+        if expected != Some(check.reference.as_str()) {
+            return Err(ticket::tool::backend_error(NAME, reply.invalid()));
+        }
+    }
+    if let Some(event) = &query.source_event_id
+        && page.items.iter().any(|item| &item.source_event_id != event)
+    {
+        return Err(ticket::tool::backend_error(NAME, reply.invalid()));
+    }
+    // Ticket ordinals repeat. Require one consistent Ticket across all rows.
+    // Internal selectors may be projected to a key only with a matching ID
+    // from the same row. Never fetch a Ticket body for a diagnostics read.
+    let mut displayed = None;
+    let mut previous = query.cursor.as_deref().and_then(sequence).unwrap_or(0);
+    for row in &mut page.items {
+        let Some(id) = sequence(&row.source_id) else {
+            return Err(ticket::tool::backend_error(NAME, reply.invalid()));
+        };
+        if id <= previous || !matches_row(&query, row, id) {
+            return Err(ticket::tool::backend_error(NAME, reply.invalid()));
+        }
+        previous = id;
+        let alias = row.matched_ticket_id.take();
+        if let Some(requested) = query.ticket.as_deref() {
+            let Some(ticket) = row.ticket.as_deref() else {
+                return Err(ticket::tool::backend_error(NAME, reply.invalid()));
+            };
+            let matches = match alias.as_deref() {
+                None => ticket == requested,
+                Some(id) => {
+                    !is_canonical_ticket_resource_key(requested)
+                        && id == requested
+                        && is_canonical_ticket_resource_key(ticket)
+                }
+            };
+            if !matches
+                || displayed
+                    .replace(ticket)
+                    .is_some_and(|previous| previous != ticket)
+            {
+                return Err(ticket::tool::backend_error(NAME, reply.invalid()));
+            }
+        } else if alias.is_some() {
+            return Err(ticket::tool::backend_error(NAME, reply.invalid()));
+        }
     }
     serde_json::to_value(page).map_err(|e| ToolError::Internal(e.to_string()))
 }
+
+// Match the positive decimal sequence used by the Server, not its spelling.
+fn sequence(id: &str) -> Option<i64> {
+    id.strip_prefix("notification-source:")?
+        .parse::<i64>()
+        .ok()
+        .filter(|n| *n > 0)
+}
+
+fn matches_row(
+    query: &server_api::NotificationDiagnosticsQuery,
+    row: &server_api::NotificationDiagnostic,
+    id: i64,
+) -> bool {
+    use server_api::{
+        NotificationDiagnosticStage as Stage, NotificationTargetResolution as Target,
+    };
+    let accepted = row.stage == Stage::RuntimeAccepted;
+    !row.model_processing_confirmed
+        && accepted == (row.target_resolution == Target::RuntimeAccepted)
+        && !(accepted && (row.acceptance_outcome_unknown || row.retry_candidate))
+        && query
+            .source_id
+            .as_deref()
+            .is_none_or(|requested| sequence(requested) == Some(id))
+        && [
+            (&query.delivery_id, &row.delivery_id),
+            (&query.assignment_id, &row.assignment_id),
+            (&query.job_id, &row.job_id),
+            (&query.merge_request_id, &row.merge_request_id),
+        ]
+        .into_iter()
+        .all(|(requested, actual)| requested.is_none() || requested == actual)
+}
+
 #[cfg(test)]
 mod authorization_tests {
     use super::*;
@@ -440,7 +528,7 @@ mod authorization_tests {
 
     #[tokio::test]
     async fn notification_source_uses_host_target_not_asserted_job_or_workspace_fallback() {
-        let client = tests::BoundClient::new();
+        let client = tests::BoundClient::new("legacy-B");
         let (_, tool) = definition(client.clone())();
         client
             .inner
@@ -461,25 +549,28 @@ mod authorization_tests {
         }
         assert!(client.inner.requests.lock().unwrap().is_empty());
         for event in ["backend-job-notification:hash-A", "legacy-A"] {
-            let input = json!({"source_event_id":event});
-            let output = tool
-                .execute(&input.to_string(), ToolExecutionContext::direct())
+            let allowed = tests::BoundClient::new(event);
+            allowed
+                .inner
+                .grant("notification.diagnostics.read", job("Job-A"));
+            let (_, reader) = definition(allowed.clone())();
+            let input = json!({"source_event_id":event}).to_string();
+            let output = reader
+                .execute(&input, ToolExecutionContext::direct())
                 .await
                 .unwrap();
             let page: Value = serde_json::from_str(output.content.as_deref().unwrap()).unwrap();
             assert_eq!(page["source_checks"][0]["captured"], true);
+            allowed.inner.grants.lock().unwrap().clear();
+            assert!(
+                reader
+                    .execute(&input, ToolExecutionContext::direct())
+                    .await
+                    .is_err()
+            );
+            assert_eq!(allowed.inner.requests.lock().unwrap().len(), 1);
         }
-        assert_eq!(client.inner.requests.lock().unwrap().len(), 2);
         client.inner.grants.lock().unwrap().clear();
-        assert!(
-            tool.execute(
-                r#"{"source_event_id":"legacy-A"}"#,
-                ToolExecutionContext::direct()
-            )
-            .await
-            .is_err()
-        );
-        assert_eq!(client.inner.requests.lock().unwrap().len(), 2);
         // A Workspace grant cannot authorize an individual Job source.
         client
             .inner
@@ -492,7 +583,7 @@ mod authorization_tests {
             .await
             .is_err()
         );
-        assert_eq!(client.inner.requests.lock().unwrap().len(), 2);
+        assert!(client.inner.requests.lock().unwrap().is_empty());
         client
             .inner
             .grant("notification.diagnostics.read", job("Job-B"));

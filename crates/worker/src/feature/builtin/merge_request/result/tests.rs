@@ -337,12 +337,10 @@ async fn selected_denied_or_deleted_entry_never_retries_successful_open() {
             .await
             .unwrap_err();
         assert!(
-            // This is a provider reply after dispatch, not a typed Host denial.
-            failure.to_string().contains(if status == 403 {
-                "outcome unknown; do not retry automatically"
-            } else {
-                "NotFound"
-            }),
+            // Neither raw status establishes a domain outcome or safe retry.
+            failure
+                .to_string()
+                .contains("outcome unknown; do not retry automatically"),
             "{failure}"
         );
         assert_eq!(opened["data"]["merge_request_id"], "MR-1");

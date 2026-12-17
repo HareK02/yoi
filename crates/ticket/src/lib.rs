@@ -84,8 +84,73 @@ fn is_japanese_record_language(language: Option<&str>) -> bool {
 
 pub type Result<T> = std::result::Result<T, TicketError>;
 
+// Remote evidence is independent of local domain errors and Host preflight.
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum TicketResponseCause {
+    Conflict,
+    InvalidRequest,
+    NotFound,
+    NotDisclosed,
+    Rejected,
+    OtherPublic,
+    InvalidEnvelope,
+    Oversized,
+    InvalidSuccess,
+    Unconfirmed,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum TicketOperationRef {
+    OperationKey(String),
+    SourceEventId(String),
+    NotificationSourceId(String),
+    DeliveryId(String),
+    ResultId(String),
+}
+
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum TicketResponseStage {
+    NoUsableResponse,
+    ErrorResponse,
+    SuccessResponse,
+}
+
+#[derive(Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct TicketResponseFailure {
+    pub stage: TicketResponseStage,
+    pub status: Option<u16>,
+    pub cause: TicketResponseCause,
+    pub operation: Option<TicketOperationRef>,
+}
+
+impl std::fmt::Display for TicketResponseFailure {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        if let Some(status) = self.status {
+            write!(f, "HTTP status {status}: ")?;
+        }
+        write!(
+            f,
+            "{}",
+            serde_json::to_string(self).map_err(|_| std::fmt::Error)?
+        )
+    }
+}
+
 #[derive(Debug, Error)]
 pub enum TicketError {
+    #[error("Ticket response: {0}")]
+    Response(TicketResponseFailure),
+    // The backend trait requires a full current record. Its absence cannot
+    // invalidate the authenticated response to the original judgment.
+    #[error("Case accepted ({operation_key:?}); current observation unavailable: {observation}")]
+    CaseAccepted {
+        operation_key: String,
+        observation: Box<TicketError>,
+    },
     #[error("ticket backend I/O error at {path}: {source}")]
     Io { path: PathBuf, source: io::Error },
     #[error("ticket not found: {0}")]

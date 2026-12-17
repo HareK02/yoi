@@ -250,13 +250,12 @@ async fn execute_domain(
                 required("after", after)?;
             }
             let limit = input.limit.unwrap_or(200);
-            let mut tags = backend
+            let tags = backend
                 .list_workspace_tags(ticket::TagListRequest {
                     after: input.after,
                     limit: Some(limit),
                 })
                 .map_err(|error| ticket::tool::backend_error(kind.name(), error))?;
-            tags.truncate(limit);
             json!(tags)
         }
         Command::Set(input) => {
@@ -274,11 +273,6 @@ async fn execute_domain(
                     },
                 )
                 .map_err(|error| ticket::tool::backend_error(kind.name(), error))?;
-            if tags.len() > 100 {
-                return Err(ToolError::ExecutionFailed(
-                    "Backend returned more than 100 Ticket tags".into(),
-                ));
-            }
             json!(tags)
         }
         mutation @ (Command::Create(_) | Command::Rename(_) | Command::Delete(_)) => {
@@ -359,7 +353,7 @@ mod native_command_tests {
 
     #[tokio::test]
     async fn internal_tag_commands_preserve_resource_authorization_cas_and_replay_requests() {
-        let tag = json!({"workspace_id":"workspace", "id":"tag-1", "name":"Name", "last_operation_key":"observed", "deleted":false});
+        let tag = json!({"workspace_id":"workspace", "id":"tag-1", "name":"Name", "last_operation_key":"stable", "deleted":false});
         for (kind, operation, input, response, resource) in [
             (
                 TagToolKind::List,
@@ -392,7 +386,11 @@ mod native_command_tests {
                 TagToolKind::Delete,
                 "ticket.tag.delete",
                 json!({"tag_id":"tag-1","expected_last_operation_key":"observed","operation_key":"stable"}),
-                tag.clone(),
+                {
+                    let mut deleted = tag.clone();
+                    deleted["deleted"] = json!(true);
+                    deleted
+                },
                 PermissionResource::Workspace {
                     workspace_id: "workspace".into(),
                 },

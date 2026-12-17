@@ -1753,7 +1753,20 @@ fn parse_input<T: for<'de> Deserialize<'de>>(tool: &str, input_json: &str) -> Re
 /// Preserve Host preflight classification across domain adapters. General Backend errors
 /// retain their existing path; only the dedicated authorization variants use these codes.
 pub fn backend_error(tool: &str, error: TicketError) -> ToolError {
+    use crate::TicketResponseCause as Cause;
     match error {
+        TicketError::Response(response) => {
+            let outcome = match response.cause {
+                Cause::Conflict | Cause::InvalidRequest => "InvalidArguments",
+                Cause::NotFound => "NotFound",
+                _ => "outcome unknown; do not retry automatically",
+            };
+            ToolError::ExecutionFailure(ToolOutput {
+                summary: format!("{tool}: {outcome}: {response}"),
+                content: Some(serde_json::to_string(&response).expect("closed Ticket failure")),
+                attachments: vec![],
+            })
+        }
         TicketError::AuthorizationDenied(message) => ToolError::StructuredConflict {
             code: "host_authorization_denied".into(),
             message,

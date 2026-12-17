@@ -94,7 +94,14 @@ impl WorkspaceClient for TicketRouterClient {
                 .get(CONTENT_TYPE)
                 .and_then(|value| value.to_str().ok())
                 .map(str::to_owned);
-            let bytes = to_bytes(response.into_body(), 2 * 1024 * 1024)
+            // Permit a bounded oversized record in the fixture so the Worker
+            // response parser, rather than this adapter, enforces its 8 MiB cap.
+            let limit = if request.path.ends_with("/record") {
+                10
+            } else {
+                2
+            };
+            let bytes = to_bytes(response.into_body(), limit * 1024 * 1024)
                 .await
                 .map_err(|e| WorkspaceClientError::Request(e.to_string()))?;
             let body = String::from_utf8(bytes.to_vec()).unwrap();
@@ -241,6 +248,22 @@ impl TicketSurface {
             ToolExecutionContext::direct(),
         )
         .await?;
+        if name == "TicketCaseUpdate" {
+            // This shared scenario closes an open Ticket with no prior judgment.
+            assert_eq!(
+                input["expected_closure_operation_key"],
+                serde_json::Value::Null
+            );
+            assert_eq!(input["action"]["action"], "close");
+            let arguments = serde_json::json!({
+                "operation_key":input["operation_key"],
+                "observed":{"content_digest":input["expected_content_digest"],"state":input["expected_state"],"closure_key":{"$case":"null"}},
+                "action":{"$case":"close","value":{"reason":{"$case":input["action"]["reason"]}}},
+                "explanation":input["explanation"]
+            });
+            let output=execute_tool(self.tools["Invoke"].clone(),serde_json::json!({"path":path,"interface":inspected["interfaces"][0]["reference"],"operation":"case_update","arguments":arguments}),context).await?;
+            return Ok(Self::native_data(output, &path));
+        }
         if name == "ShowTicket" {
             let mut page = serde_json::Map::new();
             for (tool_field, native_field) in [("event_cursor", "cursor"), ("event_limit", "limit")]
@@ -667,7 +690,7 @@ fn report_counts(api: &WorkspaceApi) -> (i64, i64) {
     )
 }
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn implementation_result_tool_and_wip_keep_host_owned_retry_identity() {
+async fn implementation_result_tool_and_wip_do_not_retry_or_guess_a_lost_id() {
     for wip in [false, true] {
         let dir = tempfile::tempdir().unwrap();
         let (api, subject, identity, source, ticket) = ticket_tools_fixture(
@@ -710,62 +733,56 @@ async fn implementation_result_tool_and_wip_keep_host_owned_retry_identity() {
                 .collect::<Vec<_>>()
         };
         assert_eq!(writes().len(), 1);
-        let committed: serde_json::Value = serde_json::from_str(&writes()[0].2).unwrap();
-        let receipt = surface
-            .call(
-                "TicketImplementationResult",
-                input.clone(),
-                context("report-a"),
-            )
-            .await
-            .unwrap();
-        assert_eq!(receipt, committed);
-        assert_eq!(
-            surface
-                .call(
-                    "TicketImplementationResult",
-                    input.clone(),
-                    context("report-a")
-                )
-                .await
-                .unwrap(),
-            receipt
-        );
-        assert_eq!(receipt["request"]["body"], input["body"]);
-        assert_eq!(report_counts(&api), (1, 1));
-        let query = serde_json::json!({"ticket":ticket,"result_id":receipt["result_id"]});
-        let denied = surface
-            .call(
-                "TicketImplementationResultQuery",
-                query.clone(),
-                context("query-denied"),
-            )
-            .await
-            .unwrap_err();
-        assert!(
-            denied.to_string().contains("host_authorization_denied"),
-            "{denied}"
-        );
-        // Writing a result does not implicitly authorize reading it.
-        extend_test_subject_operations(&api, &subject, &["ticket.implementation_result.read"]);
-        let queried = surface
-            .call("TicketImplementationResultQuery", query, context("query"))
-            .await
-            .unwrap();
-        assert_eq!(queried, receipt);
-        let mut changed = input.clone();
-        changed["body"] = "Different body".into();
-        let error = surface
-            .call("TicketImplementationResult", changed, context("report-a"))
-            .await
-            .unwrap_err();
-        assert!(error.to_string().contains("409"), "{error}");
-        assert_eq!(report_counts(&api), (1, 1));
+        let host_key = format!("ticket-implementation-result:{ticket}:report-a");
+        assert!(error.to_string().contains(&host_key), "{error}");
+        // Neither a saved response nor its result_id reached the caller. A second
+        // independent report with identical text cannot reconcile the first one.
+        assert!(!error.to_string().contains("Repository-free findings"));
         let other = surface
             .call("TicketImplementationResult", input, context("report-b"))
             .await
             .unwrap();
-        assert_ne!(other["result_id"], receipt["result_id"]);
+        assert_ne!(other["request"]["operation_key"], host_key);
+        let query = serde_json::json!({"ticket":ticket,"result_id":other["result_id"]});
+        let denied = surface
+            .call(
+                "TicketImplementationResultQuery",
+                query.clone(),
+                context("denied"),
+            )
+            .await
+            .unwrap_err();
+        assert!(denied.to_string().contains("host_authorization_denied"));
+        extend_test_subject_operations(&api, &subject, &["ticket.implementation_result.read"]);
+        let lookup = surface
+            .call(
+                "TicketImplementationResultQuery",
+                query.clone(),
+                context("by-id"),
+            )
+            .await
+            .unwrap();
+        assert_eq!(lookup, other);
+        let policy = api
+            .config_store
+            .current_subject_permission_policy(api.workspace_id(), &subject)
+            .unwrap()
+            .unwrap();
+        set_test_subject_policy_as_owner(&api, &subject, Default::default(), policy.delegation);
+        let before_denied = client.requests.lock().unwrap().len();
+        let revoked = surface
+            .call("TicketImplementationResultQuery", query, context("revoked"))
+            .await
+            .unwrap_err();
+        assert!(revoked.to_string().contains("host_authorization_denied"));
+        assert!(!revoked.to_string().contains("Repository-free findings"));
+        assert!(
+            !client.requests.lock().unwrap()[before_denied..]
+                .iter()
+                .any(|(p, _, _)| p.contains("implementation-results"))
+        );
+        assert_eq!(writes().len(), 2);
+
         assert_eq!(report_counts(&api), (2, 2));
         assert_eq!(
             browser_ticket_backend(&api)
@@ -783,8 +800,11 @@ async fn implementation_result_tool_and_wip_keep_host_owned_retry_identity() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn conversation_tool_signed_roundtrip_preserves_reply_and_exact_unknown_receipt() {
     let dir = tempfile::tempdir().unwrap();
-    let (api, subject, identity, source, ticket) =
-        ticket_tools_fixture(dir.path(), &["ticket.event.add", "ticket.read"]).await;
+    let (api, subject, identity, source, ticket) = ticket_tools_fixture(
+        dir.path(),
+        &["ticket.event.add", "ticket.read", "ticket.relation.read"],
+    )
+    .await;
     let backend = browser_ticket_backend(&api).unwrap();
     let root = backend
         .conversation_comment(
@@ -809,6 +829,59 @@ async fn conversation_tool_signed_roundtrip_preserves_reply_and_exact_unknown_re
         .await
         .unwrap_err();
     assert!(error.to_string().contains("outcome unknown"), "{error}");
+    let history = surface
+        .call(
+            "ShowTicket",
+            serde_json::json!({"id":ticket,"view":"history"}),
+            context("observe-conversation"),
+        )
+        .await
+        .unwrap();
+    let post = history["thread"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|p| p["operation_key"] == "conversation-reply-tool")
+        .unwrap();
+    let source = post["notification_source_event_ids"][0].as_str().unwrap();
+    assert!(source.starts_with("conversation-user-post:"));
+    let key = backend
+        .show(ticket.clone().into())
+        .unwrap()
+        .meta
+        .resource_key
+        .unwrap();
+    for filter in [&ticket, &key] {
+        let page = api
+            .store
+            .notification_diagnostics(
+                api.workspace_id(),
+                &server_api::NotificationDiagnosticsQuery {
+                    ticket: Some(filter.clone()),
+                    source_event_id: Some(source.to_owned()),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        assert!(!page.items.is_empty());
+        for item in page.items {
+            assert_eq!(item.ticket.as_ref(), Some(&key));
+            assert_eq!(
+                item.matched_ticket_id.as_ref(),
+                (filter == &ticket).then_some(&ticket)
+            );
+        }
+    }
+    assert_eq!(
+        client
+            .requests
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|(path, _, _)| path.ends_with("/conversation-comments"))
+            .count(),
+        1
+    );
     let replay = surface
         .call(
             "TicketComment",
@@ -854,4 +927,180 @@ async fn conversation_tool_signed_roundtrip_preserves_reply_and_exact_unknown_re
 
 mod identity_search {
     include!("server_identity_search_tests.rs");
+}
+
+#[tokio::test]
+async fn signed_case_references_never_require_relation_metadata() {
+    let dir = tempfile::tempdir().unwrap();
+    let operations = ["ticket.case.update", "ticket.read"];
+    let (api, subject, identity, source, id) = ticket_tools_fixture(dir.path(), &operations).await;
+    let policy = api
+        .config_store
+        .current_subject_permission_policy(api.workspace_id(), &subject)
+        .unwrap()
+        .unwrap();
+    set_test_subject_policy_as_owner(
+        &api,
+        &subject,
+        test_operation_assignment(&api, &operations),
+        policy.delegation.clone(),
+    );
+    let client = ticket_client(&api, identity, &source);
+    let surface = TicketSurface::new(dir.path(), client.clone(), false).await;
+    let backend = browser_ticket_backend(&api).unwrap();
+    let initial = backend.show(id.clone().into()).unwrap();
+    for (reference, key, action) in [
+        (
+            initial.meta.resource_key.unwrap(),
+            "close",
+            ticket::TicketCaseAction::Close {
+                reason: ticket::TicketClosureReason::Completed,
+            },
+        ),
+        (
+            id.clone(),
+            "correct",
+            ticket::TicketCaseAction::CorrectClosure {
+                reason: ticket::TicketClosureReason::NotPlanned,
+            },
+        ),
+        (
+            initial.meta.slug,
+            "reopen",
+            ticket::TicketCaseAction::Reopen,
+        ),
+    ] {
+        let before = backend.show(id.clone().into()).unwrap();
+        let mut input = serde_json::to_value(case_test_request(&before, key, action)).unwrap();
+        input.as_object_mut().unwrap().remove("author");
+        input["ticket"] = serde_json::json!(reference);
+        let receipt = surface
+            .call("TicketCaseUpdate", input, context(key))
+            .await
+            .unwrap();
+        assert_eq!(receipt["accepted"], true);
+        assert_eq!(receipt["operation_key"], key);
+        assert_eq!(receipt["current_observation"]["status"], "observed");
+    }
+    assert_eq!(backend.show(id.into()).unwrap().case_history.len(), 3);
+
+    // An exact replay via the actual key identifies the same judgment as
+    // the first request via a key-shaped slug, without a second history entry.
+    let mut numeric = ticket::NewTicket::new("Numeric slug");
+    numeric.slug = Some("T-90001".into());
+    let created = backend.create(numeric).unwrap();
+    let before = backend.show(created.id.clone().into()).unwrap();
+    let slug = before.meta.slug.as_str();
+    let key = before.meta.resource_key.as_deref().unwrap();
+    assert_eq!(slug, "T-90001");
+    assert_ne!(key, slug);
+    let operation_key = "numeric-slug-close";
+    let mut input = serde_json::to_value(case_test_request(
+        &before,
+        operation_key,
+        ticket::TicketCaseAction::Close {
+            reason: ticket::TicketClosureReason::Completed,
+        },
+    ))
+    .unwrap();
+    input.as_object_mut().unwrap().remove("author");
+    for reference in [slug, key] {
+        input["ticket"] = serde_json::json!(reference);
+        let receipt = surface
+            .call("TicketCaseUpdate", input.clone(), context(operation_key))
+            .await
+            .unwrap();
+        assert_eq!(receipt["accepted"], true);
+        assert_eq!(receipt["operation_key"], operation_key);
+        assert_eq!(receipt["current_observation"]["state"], "closed");
+        let after = backend.show(created.id.clone().into()).unwrap();
+        assert_eq!(after.case_history.len(), 1);
+        assert_eq!(after.case_history[0].operation_key, operation_key);
+    }
+    assert!(
+        client
+            .requests
+            .lock()
+            .unwrap()
+            .iter()
+            .all(|(p, _, _)| p.ends_with("/case")
+                || p.ends_with("/record")
+                || p.ends_with("/authorization/check"))
+    );
+}
+
+#[tokio::test]
+async fn signed_case_large_history_keeps_one_acceptance_on_tool_and_wip() {
+    for wip in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let operations = ["ticket.case.update", "ticket.read"];
+        let (api, subject, identity, source, id) =
+            ticket_tools_fixture(dir.path(), &operations).await;
+        let policy = api
+            .config_store
+            .current_subject_permission_policy(api.workspace_id(), &subject)
+            .unwrap()
+            .unwrap();
+        set_test_subject_policy_as_owner(
+            &api,
+            &subject,
+            test_operation_assignment(&api, &operations),
+            policy.delegation.clone(),
+        );
+        let backend = browser_ticket_backend(&api).unwrap();
+        for index in 0..5 {
+            backend
+                .conversation_comment(
+                    id.clone().into(),
+                    ticket::TicketConversationComment {
+                        operation_key: format!("comment-{index}"),
+                        body: "private-thread".repeat(64000).into(),
+                        mentions: vec![],
+                        reply_to: None,
+                        author: Some(ticket::TicketConversationPrincipal::User {
+                            account_id: test_owner_actor().account_id.clone(),
+                        }),
+                    },
+                )
+                .unwrap();
+        }
+        let before = backend.show(id.clone().into()).unwrap();
+        let key = "large-close";
+        let mut input = serde_json::to_value(case_test_request(
+            &before,
+            key,
+            ticket::TicketCaseAction::Close {
+                reason: ticket::TicketClosureReason::Completed,
+            },
+        ))
+        .unwrap();
+        input.as_object_mut().unwrap().remove("author");
+        input["ticket"] = serde_json::json!(before.meta.resource_key.unwrap());
+        let client = ticket_client(&api, identity, &source);
+        let surface = TicketSurface::new(dir.path(), client.clone(), wip).await;
+        let receipt = surface
+            .call("TicketCaseUpdate", input, context(key))
+            .await
+            .unwrap();
+        assert_eq!(receipt["accepted"], true);
+        assert_eq!(receipt["operation_key"], key);
+        assert_eq!(receipt["current_observation"]["status"], "unavailable");
+        assert_eq!(receipt["current_observation"]["stage"], "record");
+        assert_eq!(
+            receipt["current_observation"]["failure"]["cause"],
+            "oversized"
+        );
+        assert!(!receipt.to_string().contains("private-thread"));
+        let after = backend.show(id.into()).unwrap();
+        assert_eq!(after.case_history.len(), 1);
+        assert_eq!(after.case_history[0].operation_key, key);
+        let requests = client.requests.lock().unwrap();
+        let business: Vec<_> = requests
+            .iter()
+            .filter(|(path, _, _)| !path.ends_with("/authorization/check"))
+            .collect();
+        assert_eq!(business.len(), 2);
+        assert!(business[0].0.ends_with("/case"));
+        assert!(business[1].0.ends_with("/record") && business[1].2.len() > 8 * 1024 * 1024);
+    }
 }
