@@ -16130,7 +16130,7 @@ fn build_inner_router(api: WorkspaceApi) -> Router {
     )
     .route(
         "/api/w/{workspace_id}/workers/self/backend-job-result",
-        post(backend_job_receipt::submit).get(backend_job_receipt::lookup),
+        post(backend_job_receipt::submit),
     )
     .route("/api/w/{workspace_id}/subjektiv/journal/release", post(subjektiv_journal::release_route))
     .route("/api/w/{workspace_id}/subjektiv/journal/release/observe", post(subjektiv_journal::observation::observe_route))
@@ -16146,9 +16146,16 @@ fn build_inner_router(api: WorkspaceApi) -> Router {
     .merge(generated_workspace_contract_router(contract_service));
     auth.merge(workspace)
         .layer(middleware::from_fn_with_state(
-            api,
+            api.clone(),
             backend_job_recovery::admit_host_request,
         ))
+        // Acceptance closes execution admission. A read-only receipt is not a
+        // Job callback: require its own verified Worker and current binding,
+        // without reopening admission for POST or any other Host operation.
+        .route(
+            "/api/w/{workspace_id}/workers/self/backend-job-result",
+            get(backend_job_receipt::lookup).with_state(api),
+        )
         .layer(middleware::from_fn(log_failed_api_response))
 }
 

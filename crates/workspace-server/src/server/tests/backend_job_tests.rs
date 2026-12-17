@@ -1675,6 +1675,28 @@ async fn backend_job_result_http_response_precedes_cleanup_until_tracked_run_fin
         BackendJobState::Finalizing
     );
     assert_eq!(lookup().await, (StatusCode::OK, Some(expected)));
+    let mut unbound = runtime_source_request(&signer, None, "GET", &uri, Vec::new());
+    unbound.headers_mut().extend(ticket_check_headers(&worker));
+    assert!(
+        !app.clone()
+            .oneshot(unbound)
+            .await
+            .unwrap()
+            .status()
+            .is_success()
+    );
+    // The observation route must not reopen closed Job execution admission.
+    let closed = runtime_source_request(
+        &signer,
+        Some(&worker.worker_id),
+        "POST",
+        &uri,
+        b"{}".to_vec(),
+    );
+    assert_eq!(
+        app.clone().oneshot(closed).await.unwrap().status(),
+        StatusCode::FORBIDDEN
+    );
     let still_running = api.runtime.worker(&worker).unwrap();
     assert!(still_running.worker_state.is_some_and(|snapshot| {
         snapshot.state

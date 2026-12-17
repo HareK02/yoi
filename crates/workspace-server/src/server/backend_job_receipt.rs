@@ -8,6 +8,8 @@ fn unavailable() -> Error {
     Error::WorkspacePermissionDenied("Backend Job receipt unavailable".into())
 }
 
+type SignedCaller = Option<axum::Extension<crate::worker_source::VerifiedRuntimeRequestSource>>;
+
 struct BoundResult {
     worker: RuntimeWorkerRef,
     job: BackendJobRecord,
@@ -15,9 +17,32 @@ struct BoundResult {
 }
 
 impl BoundResult {
-    fn resolve(api: &WorkspaceApi, workspace: &str, headers: &HeaderMap) -> ApiResult<Self> {
+    fn resolve(
+        api: &WorkspaceApi,
+        workspace: &str,
+        headers: &HeaderMap,
+        source: SignedCaller,
+    ) -> ApiResult<Self> {
         validate_workspace_scope(api, workspace)?;
-        let worker = current_worker_identity(api, workspace, headers)?;
+        let source = source.ok_or_else(unavailable)?.0;
+        let worker =
+            RuntimeWorkerRef::new(source.runtime_id, source.worker_id.ok_or_else(unavailable)?);
+        // Legacy hints are optional assertions, never a second source of authority.
+        if headers.contains_key("x-yoi-worker-id") || headers.contains_key("x-yoi-runtime-id") {
+            if current_worker_identity(api, workspace, headers)? != worker {
+                return Err(unavailable().into());
+            }
+        } else if api
+            .runtime
+            .worker(&worker)
+            .map_err(|_| unavailable())?
+            .workspace
+            .workspace_id
+            .as_deref()
+            != Some(workspace)
+        {
+            return Err(unavailable().into());
+        }
         let binding = api
             .store
             .worker_registry_projection(workspace, &worker)?
@@ -161,12 +186,13 @@ pub(super) async fn submit(
     State(api): State<WorkspaceApi>,
     AxumPath(path): AxumPath<ScopedWorkspacePath>,
     headers: HeaderMap,
+    source: SignedCaller,
     Json(request): Json<SubmitResult>,
 ) -> ApiResult<(StatusCode, Json<ResultReceipt>)> {
     api.host_executors
         .host()?
         .run(move || {
-            BoundResult::resolve(&api, &path.workspace_id, &headers)?.submit(&api, request)
+            BoundResult::resolve(&api, &path.workspace_id, &headers, source)?.submit(&api, request)
         })
         .await
 }
@@ -175,11 +201,13 @@ pub(super) async fn lookup(
     State(api): State<WorkspaceApi>,
     AxumPath(path): AxumPath<ScopedWorkspacePath>,
     headers: HeaderMap,
+    source: SignedCaller,
 ) -> ApiResult<([(&'static str, &'static str); 1], Json<ResultReceipt>)> {
     api.host_executors
         .host()?
         .run(move || {
-            let identity = BoundResult::resolve(&api, &path.workspace_id, &headers)?.saved()?;
+            let identity =
+                BoundResult::resolve(&api, &path.workspace_id, &headers, source)?.saved()?;
             Ok((
                 [("cache-control", "no-store")],
                 Json(ResultReceipt::Accepted { identity }),
