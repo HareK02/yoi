@@ -111,7 +111,8 @@ fn prepared_fixture_connections_observe_only_committed_writes_and_keep_foreign_k
     let catalog = FixtureCatalog::new(&path).unwrap();
     let config = catalog.connect(&path).unwrap();
     let reader = catalog.clone().connect(&path).unwrap();
-    let other = temp.path().join("other.db");
+    let other_home = tempfile::tempdir().unwrap();
+    let other = other_home.path().join("other.db");
     let _other = SqliteWorkspaceStore::open_api_fixture(&other).unwrap();
     assert!(FixtureCatalog::new(&other).unwrap().connect(&other).is_ok());
     assert!(matches!(

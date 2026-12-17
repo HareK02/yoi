@@ -4508,6 +4508,52 @@ impl RuntimeExecutionTaskScope {
         }
     }
 
+    #[cfg(feature = "test-support")]
+    fn report_failed_stop(
+        &self,
+        worker: &WorkerRef,
+        operation: crate::execution::WorkerLifecycleOperationId,
+    ) {
+        // Capture only structural evidence, not request contents, user paths,
+        // submission receipts or feature-provided error text.
+        let admission = self.shutdown_admission.try_lock().ok().map(|guard| {
+            guard.as_ref().map(|a| {
+                (
+                    a.command_id,
+                    a.send.is_some(),
+                    a.acknowledgement.as_ref().map(|ack| ack.disposition),
+                )
+            })
+        });
+        let feature_failures = self
+            .shutdown_report
+            .try_lock()
+            .ok()
+            .map(|report| report.as_ref().map(Vec::len));
+        let outstanding = self.tasks.try_lock().ok().map(|tasks| {
+            tasks
+                .iter()
+                .map(|task| {
+                    let status = task.completion.try_lock().ok().map(|c| {
+                        (
+                            c.task.as_ref().map(|handle| handle.is_finished()),
+                            c.failure.is_some(),
+                        )
+                    });
+                    (task.name, status)
+                })
+                .collect::<Vec<_>>()
+        });
+        eprintln!(
+            "stop-scope worker={worker:?} operation={operation} execution={} admission={admission:?} feature_failures={feature_failures:?} outstanding={outstanding:?} cleanup_candidates={:?}",
+            self.execution_id,
+            self.cleanup_candidates
+                .try_lock()
+                .ok()
+                .map(|candidates| candidates.len()),
+        );
+    }
+
     fn termination(
         &self,
         worker_ref: &WorkerRef,
@@ -6423,6 +6469,12 @@ where
         if result.termination.is_none()
             && let Some(execution) = execution
         {
+            #[cfg(feature = "test-support")]
+            if !result.is_accepted() {
+                execution
+                    .tasks
+                    .report_failed_stop(&request.worker_ref, request.operation_id);
+            }
             result.termination = execution
                 .tasks
                 .termination(&request.worker_ref, request.operation_id);

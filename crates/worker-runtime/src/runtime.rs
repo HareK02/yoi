@@ -5042,6 +5042,27 @@ impl Runtime {
             operation_id,
             worker_ref: worker_ref.clone(),
         });
+        #[cfg(feature = "test-support")]
+        if !result.is_accepted()
+            || !result.termination.as_ref().is_some_and(|t| {
+                result.execution_id == Some(t.execution_id)
+                    && t.confirms_scope_shutdown(worker_ref, operation_id)
+            })
+        {
+            let proof = result.termination.as_ref().map(|t| {
+                (
+                    &t.worker_ref,
+                    t.stop_operation_id,
+                    t.execution_id,
+                    t.shutdown_command_id,
+                    t.feature_failures.len(),
+                )
+            });
+            eprintln!(
+                "stop-before-projection worker={worker_ref:?} operation={operation_id} outcome={:?} execution={:?} proof={proof:?}",
+                result.outcome, result.execution_id,
+            );
+        }
         self.commit_stopped_worker(worker_ref, operation_id, result)
     }
 
