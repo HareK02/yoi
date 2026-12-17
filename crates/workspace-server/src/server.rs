@@ -2563,7 +2563,7 @@ impl WorkerRemovalFailure {
                     stage: RemovalConflictStage::Detach,
                     operation_id: plan.operation_id.clone(),
                     worker_id,
-                    correlation,
+                    correlation: Some(correlation),
                 })
             }
             Err(_) => worker_remove_control_response(cause),

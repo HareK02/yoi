@@ -220,18 +220,30 @@ Deno.test("Runtime HTTP error retains typed details but never forwards unknown r
   }
 });
 
-Deno.test("managed Workdir conflicts preserve each removal stage, target and support reference", async () => {
+Deno.test("managed Workdir conflicts preserve each removal stage and target with or without a legacy reference", async () => {
   for (const stage of ["prepare", "detach", "metadata_commit"] as const) {
-    const value = removalConflictProblem(stage);
-    const error = await runtimeControlHttpError(Response.json(value, {
-      status: 409,
-      headers: { "content-type": "application/problem+json" },
-    }));
-    assert(error.receipt.kind === "problem", stage);
-    equal(error.receipt.problem.yoi_failure, value.yoi_failure);
-    equal(error.message, value.detail);
-    assert(error.notice.details.some(({ value }) => value === "worker_remove / " + stage), stage);
-    assert(error.notice.details.some(({ value: ref }) => ref === value.yoi_failure.context.correlation), stage);
+    for (const legacy of [false, true]) {
+      const value = removalConflictProblem(stage, legacy);
+      const error = await runtimeControlHttpError(Response.json(value, {
+        status: 409,
+        headers: { "content-type": "application/problem+json" },
+      }));
+      assert(error.receipt.kind === "problem", stage);
+      equal(error.receipt.problem.yoi_failure, value.yoi_failure);
+      equal(error.message, value.detail);
+      assert(
+        error.notice.details.some(({ value }) =>
+          value === "worker_remove / " + stage
+        ),
+        stage,
+      );
+      equal(
+        error.notice.details.some(({ value: ref }) =>
+          ref === value.yoi_failure.context.correlation
+        ),
+        legacy,
+      );
+    }
   }
 });
 
@@ -251,8 +263,8 @@ Deno.test("invalid removal context never discloses the explanation or implies an
     { operations: [removal, { ...target, operation_ref: target.operation_ref.toUpperCase() }] },
     { operations: [removal, { ...target, operation_ref: target.operation_ref.replace("-7", "-4") }] },
     { operations: [removal, { ...target, binding: "private" }] },
-    { correlation: null },
-    { correlation: context.correlation.replace("-8", "-c") },
+    { correlation: "not-a-uuid" },
+    { correlation: context.correlation?.replace("-8", "-c") },
     { diagnostics: [{ code: "private", explanation: "private" }] },
     { supplementary_omitted: true },
     { internal: "private" },

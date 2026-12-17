@@ -413,8 +413,8 @@ impl SqliteWorkspaceStore {
             require_current_subject_deletion_plan(&tx, &plan)?;
             let journal_pinned = journal_removal_is_pinned(&tx, &plan.operation_id)?;
             if plan.state==WorkerRemovalPlanState::Succeeded{tx.commit()?;return Ok(plan);}
-            let tx = crate::store::managed_workdirs::admit_removal(
-                tx, &plan, protocol::control_failure::RemovalConflictStage::Prepare,
+            crate::store::managed_workdirs::admit_removal(
+                &tx, &plan, protocol::control_failure::RemovalConflictStage::Prepare,
             )?;
             if plan.state==WorkerRemovalPlanState::Blocked {
                 return Err(StoreError::InvalidInput(format!("blocked:{}",serde_json::to_string(&plan.blockers).unwrap())));
@@ -784,8 +784,8 @@ impl SqliteWorkspaceStore {
             }
             // Only attribute a Runtime effect to this plan after validating the
             // source-removal receipt. No metadata write precedes the fence.
-            let tx = crate::store::managed_workdirs::admit_removal(
-                tx, &plan, protocol::control_failure::RemovalConflictStage::MetadataCommit,
+            crate::store::managed_workdirs::admit_removal(
+                &tx, &plan, protocol::control_failure::RemovalConflictStage::MetadataCommit,
             )?;
             let reconciliation=crate::store::subject_deletion_removal_matches(&tx,workspace_id,&plan.worker,&plan.operation_id,&plan.input_fingerprint)?;
             let worker=load_worker(&tx,workspace_id,&plan.worker)?.ok_or_else(||StoreError::InvalidInput("Worker missing before commit".into()))?;
@@ -3489,7 +3489,8 @@ mod tests {
         };
         assert_eq!(commit.stage, Stage::MetadataCommit);
         assert_eq!(commit.operation_id, plan.operation_id);
-        assert_ne!(commit.correlation, detach.correlation);
+        assert_eq!(detach.correlation, None);
+        assert_eq!(commit.correlation, None);
         assert_eq!(
             store
                 .recover_worker_removal_plan("w", &req().worker)

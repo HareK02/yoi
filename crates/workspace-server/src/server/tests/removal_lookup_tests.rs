@@ -338,7 +338,7 @@ async fn exercise_removal(scenario: Scenario) {
         if matches!(scenario, Scenario::Detach) {
             detach_store(&api, &source, &target, remove, &candidate).await;
         } else {
-            managed_conflict(&api, &source, &target, remove, &candidate).await;
+            managed_conflict(&api, &source, &target, remove).await;
         }
         assert_eq!(calls.deletes.load(SeqCst), 0);
         assert_eq!(calls.other.load(SeqCst), 0);
@@ -649,7 +649,6 @@ async fn managed_conflict(
     source: &RuntimeWorkerRef,
     target: &RuntimeWorkerRef,
     remove: impl Fn() -> worker::WorkspaceResponse,
-    candidate: &server_api::CleanupWorkerCandidate,
 ) {
     use protocol::control_failure::RemovalConflictStage as Stage;
     use server_api::worker_workdirs::{
@@ -677,6 +676,7 @@ async fn managed_conflict(
     let response = remove();
     let conflict = removal_attempt(&response).unwrap_or_else(|| panic!("{response:?}"));
     assert_eq!(conflict.stage, Stage::Prepare);
+    assert_eq!(conflict.correlation, None);
     assert_eq!(conflict.worker_id.to_string(), target.worker_id);
     let remote = worker_remove_tool_test::remote(response.clone())
         .await
@@ -703,29 +703,35 @@ async fn managed_conflict(
             conflict.operation_id
         );
         assert_eq!(facts["operations"][0]["stage"], "prepare");
-        assert_eq!(facts["correlation"], conflict.correlation.to_string());
+        assert!(facts["correlation"].is_null());
     }
-    let error = WorkerRemovalService::new(api)
-        .execute_cleanup_removal(candidate)
-        .await
-        .unwrap_err()
-        .into_repository_api_error();
-    let problem = api_macros::HttpError::custom_response(&error).unwrap();
-    let browser = server_api::removal_lookup::decode_attempt(
-        &problem.body,
-        problem.status,
-        problem.content_type,
-    )
+    let check = |req| managed_workdirs::read_evidence(api, &context, req);
+    let current = check(WorkdirEvidenceRequest::Removal {
+        target: identity.clone(),
+        removal_operation_id: conflict.operation_id.clone(),
+        correlation: None,
+    })
+    .await
     .unwrap();
-    assert_eq!(browser.stage, Stage::Prepare);
-    assert_eq!(browser.worker_id, conflict.worker_id);
-    assert_ne!(browser.correlation, conflict.correlation);
+    assert!(current.change.is_none());
+    let removal = current.removal.unwrap();
+    assert_eq!(removal.plan, RemovalCheckpoint::Planned);
+    assert!(removal.recorded_conflict.is_none());
+    let legacy_correlation = "01968f08-2122-7000-8000-000000000002";
+    api.config_store.with_conn(|conn| {
+        conn.execute(
+            "INSERT INTO worker_retention_audit_events(event_id,operation_id,workspace_id,event_kind,detail,created_at)
+             VALUES(?1,?2,?3,'managed_workdir_conflict',?4,?5)",
+            rusqlite::params![legacy_correlation,conflict.operation_id,TEST_WORKSPACE_ID,
+                json!({"stage":"prepare", "change_operation_id":"private-change"}).to_string(),now_registry_timestamp()],
+        )?;
+        Ok(())
+    }).unwrap();
     let query = WorkdirEvidenceRequest::Removal {
         target: identity.clone(),
         removal_operation_id: conflict.operation_id.clone(),
-        correlation: Some(conflict.correlation.to_string()),
+        correlation: Some(legacy_correlation.into()),
     };
-    let check = |req| managed_workdirs::read_evidence(api, &context, req);
     let saved = check(query.clone()).await.unwrap();
     let body = serde_json::to_string(&saved).unwrap();
     assert!(!body.contains("private-binding") && !body.contains("secret-generation"));
@@ -733,7 +739,7 @@ async fn managed_conflict(
     assert_eq!(removal.plan, RemovalCheckpoint::Planned);
     assert_eq!(
         removal.recorded_conflict.unwrap().correlation,
-        conflict.correlation.to_string()
+        legacy_correlation
     );
     let change = saved.change.unwrap();
     assert_eq!(change.change_operation_id, "private-change");
@@ -863,7 +869,7 @@ async fn detach_store(
                 worker_id: target.worker_id.clone(),
             },
             removal_operation_id: attempt.operation_id.clone(),
-            correlation: Some(attempt.correlation.to_string()),
+            correlation: attempt.correlation.map(|id| id.to_string()),
         },
     )
     .await

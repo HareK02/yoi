@@ -193,7 +193,7 @@ pub(crate) fn require_managed_workdir_admission_on(
     workdir_ids: &[&str],
     owner: Option<&ManagedWorkdirOperationRecord>,
 ) -> Result<()> {
-    if pending_owner(conn, workspace, worker, workdir_ids, owner)?.is_some() {
+    if has_pending_conflict(conn, workspace, worker, workdir_ids, owner)? {
         return Err(Error::WorkdirAttachmentConflict(
             "Worker or Workdir has a pending durable managed attachment operation".into(),
         ));
@@ -201,13 +201,13 @@ pub(crate) fn require_managed_workdir_admission_on(
     Ok(())
 }
 
-fn pending_owner(
+fn has_pending_conflict(
     conn: &Connection,
     workspace: &str,
     worker: Option<&RuntimeWorkerRef>,
     workdir_ids: &[&str],
     owner: Option<&ManagedWorkdirOperationRecord>,
-) -> Result<Option<String>> {
+) -> Result<bool> {
     if let Some(owner) = owner {
         let target = RuntimeWorkerRef::new(
             owner.operation.request.target.runtime_id.clone(),
@@ -259,10 +259,10 @@ fn pending_owner(
             .collect::<Vec<_>>();
         protected.extend(operation_workdir_ids(&saved).into_iter().map(str::to_owned));
         if same_worker || protected.iter().any(|id| touched.contains(id)) {
-            return Ok(Some(id));
+            return Ok(true);
         }
     }
-    Ok(None)
+    Ok(false)
 }
 
 use protocol::control_failure::{RemovalAttempt, RemovalConflictStage};
@@ -271,52 +271,37 @@ use server_api::worker_workdirs::{
     WorkdirEvidence, WorkdirEvidenceRequest,
 };
 
-// Private reference only. The change can concern a *different* Worker via a
-// shared Workdir. Never put its ID in a public conflict or an operator log.
-#[derive(serde::Serialize, serde::Deserialize)]
-struct ConflictLink {
+// Read-only compatibility for historical audit links. The linked change can
+// concern a different Worker via a shared Workdir; apply current scope below.
+#[derive(serde::Deserialize)]
+struct LegacyConflictLink {
     stage: RemovalConflictStage,
     change_operation_id: String,
 }
 
-/// Called before any writes, inside the same IMMEDIATE transaction as the
-/// protected step. On refusal commit only an audit link, not a plan transition.
-pub(crate) fn admit_removal<'a>(
-    tx: rusqlite::Transaction<'a>,
+/// Check before any writes, inside the same IMMEDIATE transaction as the
+/// protected step. A known refusal needs no audit write or plan transition.
+pub(crate) fn admit_removal(
+    tx: &rusqlite::Transaction<'_>,
     plan: &crate::retention::WorkerRemovalPlan,
     stage: RemovalConflictStage,
-) -> Result<rusqlite::Transaction<'a>> {
-    let Some(change_operation_id) =
-        pending_owner(&tx, &plan.workspace_id, Some(&plan.worker), &[], None)?
-    else {
-        return Ok(tx);
-    };
+) -> Result<()> {
+    if !has_pending_conflict(tx, &plan.workspace_id, Some(&plan.worker), &[], None)? {
+        return Ok(());
+    }
     let worker_id = uuid::Uuid::parse_str(&plan.worker.worker_id)
         .ok()
         .filter(|id| id.get_version_num() == 7 && id.to_string() == plan.worker.worker_id)
         .ok_or_else(|| Error::RegistryInconsistency("Invalid Worker removal target".into()))?;
-    let conflict = RemovalAttempt {
+    tracing::warn!(workspace = %plan.workspace_id, runtime = %plan.worker.runtime_id, %worker_id,
+        operation = %plan.operation_id, ?stage, "Worker removal blocked by managed Workdir operation");
+    Err(Error::RemovalAttempt(RemovalAttempt {
         cause: protocol::control_failure::RuntimeControlCause::RemovalManagedWorkdirConflict,
         stage,
         operation_id: plan.operation_id.clone(),
         worker_id,
-        correlation: uuid::Uuid::now_v7(),
-    };
-    let link = ConflictLink {
-        stage,
-        change_operation_id,
-    };
-    let recorded = tx.execute(
-        "INSERT INTO worker_retention_audit_events(event_id,operation_id,workspace_id,event_kind,detail,created_at)
-         VALUES(?1,?2,?3,'managed_workdir_conflict',?4,?5)",
-        params![conflict.correlation.to_string(),plan.operation_id,plan.workspace_id,json(&link)?,chrono::Utc::now().to_rfc3339()],
-    ).and_then(|_| tx.commit()).is_ok();
-    // Losing the diagnostic write cannot turn a confirmed fence into an
-    // uncertain execution. Callers can check for the exact correlation later.
-    tracing::warn!(workspace = %plan.workspace_id, runtime = %plan.worker.runtime_id, %worker_id,
-        operation = %plan.operation_id, correlation = %conflict.correlation, ?stage, recorded,
-        "Worker removal blocked by managed Workdir operation");
-    Err(Error::RemovalAttempt(conflict))
+        correlation: None,
+    }))
 }
 
 fn read_evidence(
@@ -369,7 +354,7 @@ fn read_evidence(
                 evidence.removal = Some(removal);
                 return Ok((evidence, None));
             };
-            let link: ConflictLink = serde_json::from_str(&detail)
+            let link: LegacyConflictLink = serde_json::from_str(&detail)
                 .map_err(|_| Error::Store("Invalid conflict link".into()))?;
             removal.recorded_conflict = Some(ConflictEvidence {
                 correlation,
