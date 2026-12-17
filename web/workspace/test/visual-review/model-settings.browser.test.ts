@@ -176,6 +176,11 @@ Deno.test("Worker model settings in the actual isolated Console", async () => {
                               kind: "effort",
                               effort: config.effective.reasoning,
                             }
+                            : typeof config.effective.reasoning === "number"
+                            ? {
+                              kind: "budget_tokens",
+                              budget_tokens: config.effective.reasoning,
+                            }
                             : null,
                         context_window: config.effective.ref === second
                           ? 32000
@@ -588,6 +593,55 @@ Deno.test("Worker model settings in the actual isolated Console", async () => {
                 holdRead = false;
                 (release as () => void)();
               }
+              config = {
+                ...config,
+                effective: { ref: first, reasoning: 4096 },
+                pending: null,
+                failure: null,
+                state_sequence: config.state_sequence + 1,
+              };
+              mode = "accept";
+              await page.reload();
+              await page.getByText("Ready. Choose a Feature", { exact: false })
+                .waitFor();
+              await editor.click();
+              await page.keyboard.type(":rewind");
+              await page.keyboard.press("Control+Enter");
+              const rewind = page.getByRole("button", {
+                name: "Rewind to selected input",
+              });
+              await rewind.waitFor();
+              await trigger.press("Enter");
+              await chooser.waitFor();
+              await capture("legacy-budget");
+              await chooser.press("Enter");
+              await panel.locator(".choices").waitFor();
+              await page.keyboard.press("ArrowDown");
+              await page.keyboard.press("Escape");
+              await panel.locator(".choices").waitFor({ state: "hidden" });
+              await chooser.press("Enter");
+              await panel.locator(".choices").waitFor();
+              await page.keyboard.press("ArrowDown");
+              await page.keyboard.press("Enter");
+              await pending.waitFor();
+              assertEquals(config.pending, { ref: second, reasoning: null });
+              await page.keyboard.press("Escape");
+              await panel.waitFor({ state: "hidden" });
+              await rewind.waitFor();
+              assert(!trace.includes("rewind_to"));
+              config = {
+                ...config,
+                pending: null,
+                state_sequence: config.state_sequence + 1,
+              };
+              await page.reload();
+              await open();
+              await panel.getByText("Token budget: 4096", { exact: true })
+                .waitFor();
+              await slider.press("ArrowRight");
+              await pending.waitFor();
+              assertEquals(config.pending, { ref: first, reasoning: "low" });
+              await capture("budget-to-effort");
               writable = false;
               config = {
                 ...config,
@@ -600,6 +654,9 @@ Deno.test("Worker model settings in the actual isolated Console", async () => {
               await trigger.click();
               await panel.getByText("Read-only").waitFor();
               await panel.getByText("Dynamic token budget").waitFor();
+              assert(
+                (await trigger.innerText()).includes("dynamic token budget"),
+              );
               assertEquals(await slider.count(), 0);
               await capture("read-only");
               await page.getByRole("switch", { name: "Overview", exact: true })

@@ -34,7 +34,10 @@
   let gesture = $state.raw<ModelSettingsSnapshot["current"]>(null);
   let preview = $state<number | null>(null);
   const staleGesture = $derived(gesture !== null && gesture !== snapshot.current);
-  const label = $derived(reasoningLabel(preview === null || staleGesture ? reasoning : efforts[preview - 1] ?? null));
+  const budget = $derived(typeof reasoning === "number" ? reasoning : null);
+  const label = $derived(preview === null || staleGesture
+    ? budget === null ? reasoningLabel(reasoning) : "Not selected"
+    : reasoningLabel(efforts[preview - 1] ?? null));
 
   function reasoningLabel(value: ModelPair["reasoning"]) {
     if (typeof value === "number") return value === -1 ? "Dynamic token budget" : `Token budget: ${value}`;
@@ -74,6 +77,8 @@
   }
 
   function navigate(event: KeyboardEvent) {
+    // パネル内のキーをConsole全体の巻き戻し操作に渡さない。
+    event.stopPropagation();
     if (!open || !listing) return;
     if (event.key === "Escape") {
       event.preventDefault();
@@ -90,13 +95,13 @@
   }
 </script>
 
-<svelte:window onresize={() => open && place()} onkeydown={navigate} />
-<button type="button" class="trigger" bind:this={trigger} popovertarget={id}
+<svelte:window onresize={() => open && place()} />
+<button type="button" class="trigger" bind:this={trigger} popovertarget={id} onkeydown={(event) => event.stopPropagation()}
   aria-label="Model for this Worker: {summary}" aria-expanded={open} aria-haspopup="dialog">
   {summary}{snapshot.current?.pending && !viewingChild ? " · Pending" : ""}
 </button>
 <div bind:this={panel} {id} popover="auto" class="panel" role="dialog" tabindex="-1"
-  aria-label="Worker model settings" ontoggle={toggle}>
+  aria-label="Worker model settings" ontoggle={toggle} onkeydown={navigate}>
   <Bevel as="div">
     <div class="settings">
       {#if viewingChild}<div class="detail">Parent Worker settings</div>{/if}
@@ -125,8 +130,13 @@
             {/each}
           </div>
         {:else}
-          <div>{efforts.length ? "Effort · " : ""}{label}</div>
-          {#if writable && efforts.length && typeof reasoning !== "number"}
+          {#if budget !== null}
+            <div>{reasoningLabel(budget)}</div>
+          {/if}
+          {#if efforts.length || budget === null}
+            <div>{efforts.length ? "Effort · " : ""}{label}</div>
+          {/if}
+          {#if writable && efforts.length}
             <input type="range" min="0" max={efforts.length} step="1" value={staleGesture ? position : preview ?? position}
               aria-label="Reasoning effort" aria-valuetext={label} aria-disabled={locked}
               onpointerdown={() => gesture = snapshot.current}
