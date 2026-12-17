@@ -65,3 +65,11 @@ wallにはmetadata・列挙等も含む。Bの2回は外部rustc 336/336・327/3
 - その後の10:02の通常確認ではStop成功、変更のないWorker Runtime第12の `postcommit_activation_timeout_autonomously_publishes_same_controller_and_paired_streams` が `worker_backend_restore_publication_tests.rs:179` の `pending.task.try_lock()` で `TryLockError`。分割の期限切れではない。`PendingRuntimeRestore::wait` がロック保持中に待つ経路はあるが、その瞬間の保持者は未確認。コマンドはA・B同一、同じ35件の再検証は5.125秒で成功。どちらの失敗も現基点で同因再現・回帰・環境依存の別は未確定で、この変更による修理とはしない。
 
 一次記録は測定時の `target/` 下。`p264{warm,verify}/{new,load,meta}`、`p265/{new,recheck}` の指す `normal-tests/` のinventory、summary、分割ログ、`restore-test-environment/runner-{c9011b248e2d,882f42ac409a}*` の各番号の隔離先の時刻。`p265/` の `time.cjs`、`verify.cjs`、`extra`、`local.ts`・`{A1,B1,B2,A2}/times.json`、`pair.ts`・`P{1,2}/{A,B}.json`、`monitor` と `*.load`・`*.meta`、`stop/`・`rt/`。履歴の原因を特定するなら次は同じ操作のRemote変換直前の終了証明とRestoreのロック保持区間が必要。
+
+### 組合せ確認と採否
+
+**1分割の時間の余裕を理由に8件上限を採用する。** 同時対照での最長短縮と通常の該当分割の実測を根拠とする。個別名・番号による例外を作らず、件数の端数も均等にする。1本の180秒は変更しないが、プロセスが増えるため全本が上限に達した場合の累積予算は増える。停止自体を速く検出する対策ではない。
+
+上記2件の失敗は異なる回で、部分実行を合わせても同時成功にはならない。別のServer実行中は開始を見送り、直前3標本で別Server・Runtimeのテストが見えない時点で一式を1回確認した。Bに文書だけを加えた `8eb52bf5f`、10:18 UTC、同じ標準16枠。**588/588、exit 0、654.272秒**（metadata 0.039、build 1.582、列挙0.834、doc準備0.879、実行650.901、残りは計時境界等）。Server lib延べ8962.708、95百分位60.453、最長97.835、旧26/30の名前を含む分割の最長66.072。140 binary全てfresh。Rust 8869成功・同じ58 ignored、旧等78名成功。docとWeb各群・toolsは前2回と同数成功、失敗・取消・分割timeout・通常未到達なし。実行中は外部rustc 324/324・外部Server名186/324標本で、無競合の比較ではない。
+
+`target/p265/{jointid,joint.meta,joint.load,all.cjs,allcheck}`。各試行で分割参照・実行名・ignoredと旧担当を照合。toolsでは重複・不明な列挙、失敗伝播、孫を含むtimeout、強制終了、SIGINT/TERMの回収と後続未起動を確認。先のStopとRestoreの未分類失敗は残り、今回の成功から安定性や失敗率の低下までは主張しない。
