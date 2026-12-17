@@ -143,7 +143,14 @@ for (const adding of [true, false]) test(`ambiguous membership change confirms o
   expect(writes).toBe(1);
 });
 
-test.each([400, 404, 409])('invalid handles stay editable; only a verified member rejection permits correction (%i)', async status => {
+test.each([
+  { status: 400, verified: true },
+  { status: 404, verified: true },
+  { status: 409, verified: true },
+  { status: 400, verified: false },
+  { status: 404, verified: false },
+  { status: 409, verified: false },
+])('only a verified member rejection permits correction ($status, verified=$verified)', async ({ status, verified }) => {
   let reads = 0;
   let writes = 0;
   vi.stubGlobal('fetch', vi.fn<typeof fetch>().mockImplementation(async (_input, init) => {
@@ -151,7 +158,7 @@ test.each([400, 404, 409])('invalid handles stay editable; only a verified membe
       writes++;
       const error = status === 400 ? 'Bad Request' : status === 404 ? 'Not Found' : 'Conflict';
       const diagnostics = status === 400 ? [{ code: 'invalid_handle', severity: 'error', message: 'PRIVATE' }] : [];
-      return Response.json({ error, message: 'PRIVATE', diagnostics }, { status });
+      return Response.json({ error: verified ? error : 'Unexpected', message: 'PRIVATE', diagnostics }, { status });
     }
     if (++reads === 2) return new Response(null, { status: 403 });
     return Response.json({ workspace_id: 'workspace-a', membership_change_key: 'original', members: [owner], next_after_account_id: null });
@@ -167,16 +174,24 @@ test.each([400, 404, 409])('invalid handles stay editable; only a verified membe
   expect(writes).toBe(0);
   await fireEvent.input(input, { target: { value: 'bob' } });
   await fireEvent.click(add());
-  await screen.findByText(status === 400 ? /handle is invalid/ : status === 404 ? /Account not found/ : /Membership conflict/);
+  await screen.findByText(!verified ? /could not be confirmed/ : status === 400 ? /handle is invalid/ : status === 404 ? /Account not found/ : /Membership conflict/);
   expect(screen.getByRole('alert').textContent).not.toContain('PRIVATE');
-  expect(add().hasAttribute('disabled')).toBe(status !== 400);
-  if (status !== 400) {
+  expect(add().hasAttribute('disabled')).toBe(!verified || status !== 400);
+  if (!verified || status !== 400) {
     await fireEvent.click(screen.getByRole('button', { name: 'Reload members' }));
     await screen.findByText(/Only the Workspace owner/);
     expect(screen.queryByRole('button', { name: 'Add member' })).toBeNull();
     window.dispatchEvent(new Event(SESSION_CHANGED_EVENT));
     await screen.findByText('Workspace owner');
-    expect(add().hasAttribute('disabled')).toBe(false);
+    expect(add().hasAttribute('disabled')).toBe(!verified);
+    if (verified) await fireEvent.click(add());
+    else await screen.findByText(/does not confirm your change/);
+  }
+  if (verified) {
+    const editable = screen.getByLabelText('Account ID (handle)') as HTMLInputElement;
+    expect(editable.disabled).toBe(false);
+    await fireEvent.input(editable, { target: { value: 'carol' } });
+    expect(editable.value).toBe('carol');
   }
   expect(writes).toBe(1);
 });
