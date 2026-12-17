@@ -672,7 +672,17 @@ fn failure(code: ProtocolErrorCode, message: &str) -> WipOperationError {
     })
 }
 fn protocol_code(error: &DriveError) -> Option<ProtocolErrorCode> {
+    use super::backend::WorkdirReadFailure;
     Some(match error {
+        DriveError::WorkdirRead(reason) => match reason {
+            WorkdirReadFailure::Inaccessible => ProtocolErrorCode::PermissionDenied,
+            WorkdirReadFailure::InvalidPath => ProtocolErrorCode::InvalidArguments,
+            WorkdirReadFailure::Limit => ProtocolErrorCode::ResourceLimitExceeded,
+            WorkdirReadFailure::Changed => ProtocolErrorCode::ValidatorMismatch,
+            WorkdirReadFailure::InvalidResponse | WorkdirReadFailure::Provider => {
+                ProtocolErrorCode::Internal
+            }
+        },
         DriveError::Denied | DriveError::Authorization { denied: true, .. } => {
             ProtocolErrorCode::PermissionDenied
         }

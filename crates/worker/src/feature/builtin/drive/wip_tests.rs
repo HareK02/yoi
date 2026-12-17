@@ -12,6 +12,9 @@ use serde::Serialize;
 use std::collections::{BTreeMap, BTreeSet};
 use wip_protocol::InterfaceReference;
 
+#[path = "save_workdir_tests.rs"]
+mod save_workdir;
+
 const NATIVE: &str = "yoi.drive/entry/v2";
 
 fn execution() -> ToolExecutionContext {

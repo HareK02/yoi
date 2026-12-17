@@ -29,6 +29,47 @@ pub struct DriveBackend {
     deadline: Duration,
 }
 
+/// A failed source read precedes upload, even if the provider outcome is unknown.
+/// Never carry provider prose or distinguish missing paths from inaccessible ones.
+#[derive(Debug, Clone, Copy)]
+pub enum WorkdirReadFailure {
+    Inaccessible,
+    InvalidPath,
+    Limit,
+    Changed,
+    InvalidResponse,
+    Provider,
+}
+
+impl From<tools::view_image::BoundedReadError> for WorkdirReadFailure {
+    fn from(error: tools::view_image::BoundedReadError) -> Self {
+        use tools::view_image::BoundedReadError;
+        let error = match error {
+            BoundedReadError::SourceChanged => return Self::Changed,
+            BoundedReadError::Workdir(error) => error,
+        };
+        use workdir::{WorkdirError as Error, WorkdirFailureReason as Reason};
+        if error.denial_reason().is_some() || error.host_authorization().is_some() {
+            return Self::Inaccessible;
+        }
+        // A diagnostic alone cannot establish access or override a denial.
+        match (error.classification_source(), error.failure_reason()) {
+            (Error::InvalidArgument(_), Some(Reason::ReadLimitExceeded)) => Self::Limit,
+            (Error::Transport(_), Some(Reason::OperationResultMismatch)) => Self::InvalidResponse,
+            (
+                Error::Transport(_)
+                | Error::Unavailable(_)
+                | Error::SessionClosed
+                | Error::OperationFailed
+                | Error::NotDispatched
+                | Error::OutcomeUnknown(_),
+                _,
+            ) => Self::Provider,
+            _ => Self::Inaccessible,
+        }
+    }
+}
+
 #[derive(Debug, Clone, thiserror::Error)]
 pub enum DriveError {
     #[error(
@@ -39,6 +80,8 @@ pub enum DriveError {
         resource: PermissionResource,
         denied: bool,
     },
+    #[error("Workdir source read failed ({0:?}); Drive upload not sent for this attempt")]
+    WorkdirRead(WorkdirReadFailure),
     #[error("Drive access denied")]
     Denied,
     #[error("Drive resource not found")]
