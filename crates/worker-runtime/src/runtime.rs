@@ -19252,7 +19252,7 @@ mod tests {
         let worker = runtime
             .create_worker_scoped(&owner, scoped_task_request("history", "workspace-a"))
             .unwrap();
-        let read = |scope| {
+        let read = |scope: &RuntimeWorkspaceScope| {
             runtime.worker_session_history_scoped(
                 scope,
                 &worker.worker_ref,
