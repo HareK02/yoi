@@ -161,21 +161,19 @@ pub struct ManagedWorkerWorkdirOperation {
     pub request: ManagedWorkerWorkdirMutationRequest,
     pub state: ManagedWorkerWorkdirOperationState,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub last_attempt: Option<ChangeAttempt>,
+    pub failure: Option<ChangeFailure>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub runtime_observation: Option<ChangeObservation>,
 }
 
-/// Historical follow-up failure, not a retry decision. A confirmed Runtime
+/// This response only; never part of a journal checkpoint. A confirmed Runtime
 /// checkpoint does not certify the canonical link or release the Server fence.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
-pub struct ChangeAttempt {
+pub struct ChangeFailure {
     pub stage: ChangeStage,
     pub cause: protocol::control_failure::RuntimeControlCause,
     pub confirmed: Option<RuntimeCheckpoint>,
-    /// True when recording the diagnostic itself could not be confirmed.
-    pub save_unconfirmed: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
@@ -183,7 +181,6 @@ pub struct ChangeAttempt {
 pub enum ChangeStage {
     DispatchIntent,
     Reservation,
-    ControlRecheck,
     Application,
     ResourceRecheck,
     LinkCommit,
@@ -260,8 +257,6 @@ pub enum ChangeCheckpoint {
 pub struct ChangeEvidence {
     pub change_operation_id: String,
     pub checkpoint: ChangeCheckpoint,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub last_attempt: Option<ChangeAttempt>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub runtime_observation: Option<ChangeObservation>,
 }

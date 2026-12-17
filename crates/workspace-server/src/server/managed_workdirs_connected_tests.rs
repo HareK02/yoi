@@ -921,12 +921,12 @@ async fn production_subject_spawn_ticket_addition_public_upgrade_and_exact_repla
     assert_eq!(status, StatusCode::OK, "{body}");
     assert_eq!(
         body,
-        json!({"target":f.target(),"removal":null,"change":{"change_operation_id":mutation.operation_id,"checkpoint":"applied_release_confirmed","runtime_observation":{"result":"confirmed","checkpoint":"applied_release_unconfirmed"}}})
+        json!({"target":f.target(),"removal":null,"change":{"change_operation_id":mutation.operation_id,"checkpoint":"applied_release_confirmed"}})
     );
     assert_eq!(
         f.runtime.calls(),
-        [calls, vec!["observe_operation"]].concat(),
-        "the reference read only observes the saved child"
+        calls,
+        "a terminal reference read must not contact Runtime"
     );
     assert!(f.runtime.state.lock().unwrap().reservations.is_empty());
     let attachments = f.runtime.inner.logical_attachments(&f.child.worker_id);
@@ -1058,7 +1058,13 @@ async fn lost_runtime_apply_ack_status_is_pure_and_exact_retry_observes_without_
     ));
     drop(guard);
     let calls = f.runtime.calls();
-    assert_eq!(f.status(&mutation).await, Some(unknown));
+    assert_eq!(
+        f.status(&mutation).await,
+        Some(Operation {
+            failure: None,
+            ..unknown
+        })
+    );
     assert_eq!(
         f.runtime.calls(),
         calls,
@@ -1115,7 +1121,13 @@ async fn lost_reservation_ack_never_authorizes_apply_or_a_second_reservation() {
         "{first:?}"
     );
     let calls = f.runtime.calls();
-    assert_eq!(f.status(&mutation).await, Some(first.clone()));
+    assert_eq!(
+        f.status(&mutation).await,
+        Some(Operation {
+            failure: None,
+            ..first
+        })
+    );
     assert_eq!(f.runtime.calls(), calls);
     let retried = f.change(&mutation).await;
     assert!(matches!(retried.state, OperationState::Unknown { .. }));
@@ -1399,6 +1411,15 @@ async fn signed_change_evidence_distinguishes_lost_apply_from_current_read_failu
     let mutation = f.upgrade("lost-apply").await;
     f.runtime.state.lock().unwrap().lose_apply_ack = true;
     let unknown = f.change(&mutation).await;
+    let failure = unknown.failure.unwrap();
+    assert_eq!(
+        failure.stage,
+        server_api::worker_workdirs::ChangeStage::Application
+    );
+    assert_eq!(
+        failure.confirmed,
+        Some(server_api::worker_workdirs::RuntimeCheckpoint::Reserved)
+    );
     let query = json!({"target":mutation.target,"change_operation_id":mutation.operation_id});
     for disconnect in [false, true] {
         f.runtime.state.lock().unwrap().disconnect = disconnect;
@@ -1406,8 +1427,7 @@ async fn signed_change_evidence_distinguishes_lost_apply_from_current_read_failu
         assert_eq!(status, StatusCode::OK, "{body}");
         let change = &body["change"];
         assert_eq!(change["checkpoint"], "application_unknown", "{body}");
-        assert_eq!(change["last_attempt"]["stage"], "application");
-        assert_eq!(change["last_attempt"]["confirmed"], "reserved");
+        assert!(change.get("failure").is_none());
         let observed = &change["runtime_observation"];
         if disconnect {
             assert_eq!(observed["cause"], "transport_failed");
@@ -1416,7 +1436,13 @@ async fn signed_change_evidence_distinguishes_lost_apply_from_current_read_failu
         }
         assert!(!body.to_string().contains("generation"));
     }
-    assert_eq!(f.status(&mutation).await, Some(unknown));
+    assert_eq!(
+        f.status(&mutation).await,
+        Some(Operation {
+            failure: None,
+            ..unknown
+        })
+    );
     assert_eq!(f.runtime.count("reserve"), 1);
     assert_eq!(f.runtime.count("apply"), 1);
     assert_eq!(f.runtime.count("settle"), 0);
@@ -1456,35 +1482,55 @@ async fn signed_loss_of_control_during_apply_conceals_receipt_until_reauthorized
     assert!(!status.is_success(), "{body}");
     assert!(
         !body.to_string().contains("revoke-before-ack")
-            && body.get("last_attempt").is_none()
+            && body.get("failure").is_none()
             && body.get("state").is_none()
     );
     restrict_to(&f.api, &f.subject, &f.child);
     let saved = f.status(&mutation).await.unwrap();
-    let attempt = saved.last_attempt.unwrap();
+    assert!(saved.failure.is_none());
+    let (status, body) = f
+        .public(
+            &f.source,
+            "evidence",
+            json!({"target":mutation.target,"change_operation_id":mutation.operation_id}),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK);
     assert_eq!(
-        attempt.stage,
-        server_api::worker_workdirs::ChangeStage::ControlRecheck
-    );
-    assert_eq!(
-        attempt.confirmed,
-        Some(server_api::worker_workdirs::RuntimeCheckpoint::AppliedReleaseUnconfirmed)
+        body["change"]["runtime_observation"]["checkpoint"],
+        "applied_release_unconfirmed"
     );
     assert_eq!(f.runtime.count("apply"), 1);
     assert_eq!(f.runtime.count("settle"), 0);
 }
 
 #[tokio::test]
-async fn exact_retry_without_runtime_keeps_settlement_diagnosis() {
+async fn exact_retry_without_runtime_keeps_applied_checkpoint() {
     let f = Fixture::new(true).await;
     let mutation = f.upgrade("failed-settle").await;
+    // Count writes, not just the final state: a second failure-only update
+    // would be invisible after decoding the parent.
+    f.api.config_store.with_conn(|conn| {
+        conn.execute_batch("CREATE TABLE change_writes(stage TEXT); CREATE TRIGGER count_changes AFTER UPDATE ON managed_worker_workdir_operations BEGIN INSERT INTO change_writes VALUES (json_extract(NEW.state_json,'$.state')); END;")?;
+        Ok(())
+    }).unwrap();
     f.runtime.state.lock().unwrap().fail_settlement = true;
-    let saved = f.change(&mutation).await;
+    let mut saved = f.change(&mutation).await;
     assert_eq!(
-        saved.last_attempt.unwrap().stage,
+        saved.failure.take().unwrap().stage,
         server_api::worker_workdirs::ChangeStage::Settlement
     );
     let calls = f.runtime.calls();
+    let (status, body) = f
+        .public(
+            &f.source,
+            "evidence",
+            json!({"target":mutation.target,"change_operation_id":mutation.operation_id}),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body["change"]["checkpoint"], "applied_release_unconfirmed");
+    assert!(body["change"].get("runtime_observation").is_none());
     let mut offline = f.api.clone();
     offline.runtime = Arc::new(RuntimeRegistry::new(vec![]));
     let mut observed = managed_workdirs::mutate_managed_worker_workdir(
@@ -1504,10 +1550,22 @@ async fn exact_retry_without_runtime_keeps_settlement_diagnosis() {
     assert_eq!(observed, saved);
     assert_eq!(f.status(&mutation).await, Some(saved));
     assert_eq!(calls, f.runtime.calls());
+    f.api
+        .config_store
+        .with_conn(|conn| {
+            let writes: String = conn.query_row(
+                "SELECT group_concat(stage) FROM (SELECT stage FROM change_writes ORDER BY rowid)",
+                [],
+                |r| r.get(0),
+            )?;
+            assert_eq!(writes, "unknown,settling");
+            Ok(())
+        })
+        .unwrap();
 }
 
 #[tokio::test]
-async fn failed_diagnostic_write_keeps_typed_application_refusal_distinct_from_uncertainty() {
+async fn failed_rejection_commit_keeps_typed_application_refusal_distinct_from_uncertainty() {
     use server_api::worker_workdirs::RuntimeCheckpoint::*;
     for (outcome, checkpoint) in [
         (host::RuntimeOperationStatus::Rejected, ApplicationRejected),
@@ -1518,8 +1576,7 @@ async fn failed_diagnostic_write_keeps_typed_application_refusal_distinct_from_u
         f.runtime.state.lock().unwrap().application_failure = Some(outcome);
         f.api.config_store.with_conn(|conn|{conn.execute_batch("CREATE TRIGGER fail_attempt BEFORE UPDATE OF state_json ON managed_worker_workdir_operations WHEN json_extract(OLD.state_json,'$.state')='unknown' BEGIN SELECT RAISE(ABORT,'private-write-error'); END;")?;Ok(())}).unwrap();
         let response = f.change(&mutation).await;
-        let attempt = response.last_attempt.unwrap();
-        assert!(attempt.save_unconfirmed);
+        let attempt = response.failure.unwrap();
         assert_eq!(attempt.confirmed, Some(checkpoint));
         assert_eq!(
             attempt.cause,
@@ -1528,7 +1585,7 @@ async fn failed_diagnostic_write_keeps_typed_application_refusal_distinct_from_u
         let saved = f.status(&mutation).await.unwrap();
         assert!(matches!(saved.state, OperationState::Unknown { .. }));
         assert_eq!(saved.state, response.state);
-        assert!(saved.last_attempt.is_none());
+        assert!(saved.failure.is_none());
         assert_eq!(f.runtime.count("settle"), 0);
     }
 }

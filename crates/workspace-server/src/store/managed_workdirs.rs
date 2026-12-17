@@ -2,8 +2,8 @@
 //! This table is not an attachment registry, grant, or a copy of Runtime outcomes.
 use super::*;
 use server_api::worker_workdirs::{
-    ChangeAttempt, ManagedWorkerWorkdirMutationRequest as Request,
-    ManagedWorkerWorkdirOperation as Operation, ManagedWorkerWorkdirOperationState as State,
+    ManagedWorkerWorkdirMutationRequest as Request, ManagedWorkerWorkdirOperation as Operation,
+    ManagedWorkerWorkdirOperationState as State,
 };
 
 /// Install through the normal schema migration owner, never lazily on an API call.
@@ -34,16 +34,6 @@ pub(crate) struct ManagedWorkdirOperationRecord {
     pub runtime_request: runtime_api::WorkerWorkdirAttachmentsOperationRequest,
 }
 
-// Optional metadata in the existing journal payload. Old checkpoints have no
-// failure; diagnostic writes cannot change state or authorize transitions.
-#[derive(serde::Serialize, serde::Deserialize)]
-struct StoredCheckpoint {
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    last_attempt: Option<ChangeAttempt>,
-    #[serde(flatten)]
-    state: State,
-}
-
 pub(crate) type EvidenceRead = (WorkdirEvidence, Option<ManagedWorkdirOperationRecord>);
 
 /// Shared canonical DB lane, not a second connection or independent service store.
@@ -55,11 +45,6 @@ pub(crate) trait ManagedWorkdirOperationStore: Send + Sync {
         source: &str,
         request: &WorkdirEvidenceRequest,
     ) -> Result<EvidenceRead>;
-    fn record_attempt(
-        &self,
-        expected: &ManagedWorkdirOperationRecord,
-        attempt: ChangeAttempt,
-    ) -> Result<()>;
     fn managed_workdir_operation(
         &self,
         workspace: &str,
@@ -79,7 +64,6 @@ pub(crate) trait ManagedWorkdirOperationStore: Send + Sync {
         &self,
         expected: &ManagedWorkdirOperationRecord,
         response: &crate::hosts::RuntimeOperationResponse,
-        attempt: ChangeAttempt,
     ) -> Result<ManagedWorkdirOperationRecord>;
     /// Commit an authenticated Runtime receipt and the canonical link together.
     /// `runtime_worker` is the Host's routed identity: Runtime receipts contain
@@ -134,16 +118,15 @@ fn load(
         )
         .optional()?;
     row.map(|(source_namespace, request, runtime_request, state)| {
-        let saved: StoredCheckpoint =
-            serde_json::from_str(&state).map_err(|error| Error::Store(error.to_string()))?;
         let record = ManagedWorkdirOperationRecord {
             operation: Operation {
+                failure: None,
+                runtime_observation: None,
                 workspace_id: workspace.to_owned(),
                 request: serde_json::from_str(&request)
                     .map_err(|error| Error::Store(error.to_string()))?,
-                state: saved.state,
-                last_attempt: saved.last_attempt,
-                runtime_observation: None,
+                state: serde_json::from_str(&state)
+                    .map_err(|error| Error::Store(error.to_string()))?,
             },
             source_namespace,
             runtime_request: serde_json::from_str(&runtime_request)
@@ -397,27 +380,23 @@ fn read_evidence(
         }
     };
     // Restrict the row before decoding. Even a corrupt private child payload
-    // must not turn an out-of-scope ID into an existence oracle. This read only
-    // needs the parent checkpoint, not a live route or an internal binding.
-    let row: Option<(String, String)> = conn
-        .query_row(
-            "SELECT request_json, state_json FROM managed_worker_workdir_operations
+    // must not turn an out-of-scope ID into an existence oracle.
+    let mut query = conn.prepare(
+        "SELECT request_json,state_json,runtime_request_json FROM managed_worker_workdir_operations
          WHERE workspace_id=?1 AND operation_id=?2 AND source_namespace=?3",
-            params![workspace, change_id, source],
-            |row| Ok((row.get(0)?, row.get(1)?)),
-        )
-        .optional()?;
-    if let Some((request, state)) = row
-        && let Ok(owner) = serde_json::from_str::<Request>(&request)
+    )?;
+    let mut rows = query.query(params![workspace, change_id, source])?;
+    let mut unresolved = None;
+    if let Some(row) = rows.next()?
+        && let Ok(owner) = serde_json::from_str::<Request>(&row.get::<_, String>(0)?)
         && &owner.target == target
         && owner.operation_id == change_id
-        && let Ok(saved) = serde_json::from_str::<StoredCheckpoint>(&state)
+        && let Ok(state) = serde_json::from_str::<State>(&row.get::<_, String>(1)?)
     {
         evidence.change = Some(ChangeEvidence {
-            change_operation_id: change_id.clone(),
-            last_attempt: saved.last_attempt,
+            change_operation_id: change_id,
             runtime_observation: None,
-            checkpoint: match saved.state {
+            checkpoint: match state {
                 State::Accepted => ChangeCheckpoint::AcceptedApplicationUnconfirmed,
                 State::Unknown { .. } => ChangeCheckpoint::ApplicationUnknown,
                 State::Failed { .. } => ChangeCheckpoint::NotApplied,
@@ -425,15 +404,27 @@ fn read_evidence(
                 State::Applied { .. } => ChangeCheckpoint::AppliedReleaseConfirmed,
             },
         });
+        // Only an explicit reference to an unresolved change can need a child.
+        // A damaged child never takes away the visible parent or removal facts.
+        if matches!(request, WorkdirEvidenceRequest::Change { .. })
+            && matches!(state, State::Unknown { .. })
+            && let Ok(child) = row.get_ref(2)?.as_str()
+            && let Ok(runtime_request) = serde_json::from_str(child)
+        {
+            unresolved = Some(ManagedWorkdirOperationRecord {
+                operation: Operation {
+                    workspace_id: workspace.to_owned(),
+                    request: owner,
+                    state,
+                    failure: None,
+                    runtime_observation: None,
+                },
+                source_namespace: source.to_owned(),
+                runtime_request,
+            });
+        }
     }
-    // Decode the private child only after binding the visible parent. A damaged
-    // child must not suppress the removal or link checkpoint.
-    let child = if evidence.change.is_some() {
-        load(conn, workspace, &change_id).ok().flatten()
-    } else {
-        None
-    };
-    Ok((evidence, child))
+    Ok((evidence, unresolved))
 }
 
 /// Before-effects Restore/restart admission, including planned bindings which
@@ -597,16 +588,6 @@ fn replace_with_rejection_proof(
     state: State,
     rejected_before_publication: bool,
 ) -> Result<ManagedWorkdirOperationRecord> {
-    write_checkpoint(conn, expected, state, rejected_before_publication, None)
-}
-
-fn write_checkpoint(
-    conn: &Connection,
-    expected: &ManagedWorkdirOperationRecord,
-    state: State,
-    rejected_before_publication: bool,
-    last_attempt: Option<ChangeAttempt>,
-) -> Result<ManagedWorkdirOperationRecord> {
     // Accepted -> Unknown is committed before dispatch. Once uncertain, only an
     // exact receipt + ledger commit or typed pre-publication rejection can settle it.
     let valid = match (&expected.operation.state, &state) {
@@ -644,10 +625,7 @@ fn write_checkpoint(
         "UPDATE managed_worker_workdir_operations SET state_json=?1
          WHERE workspace_id=?2 AND operation_id=?3",
         params![
-            json(&StoredCheckpoint {
-                state: state.clone(),
-                last_attempt
-            })?,
+            json(&state)?,
             expected.operation.workspace_id,
             expected.operation.request.operation_id,
         ],
@@ -655,7 +633,6 @@ fn write_checkpoint(
     tx.commit()?;
     let mut updated = expected.clone();
     updated.operation.state = state;
-    updated.operation.last_attempt = last_attempt;
     Ok(updated)
 }
 
@@ -886,7 +863,6 @@ fn commit(
     };
     let mut applied = saved;
     applied.operation.state = State::Settling { connection };
-    applied.operation.last_attempt = None;
     let changed = tx.execute(
         "UPDATE managed_worker_workdir_operations SET state_json=?1
          WHERE workspace_id=?2 AND operation_id=?3",
@@ -953,21 +929,6 @@ impl SqliteWorkspaceStore {
 }
 
 impl ManagedWorkdirOperationStore for SqliteWorkspaceStore {
-    fn record_attempt(
-        &self,
-        expected: &ManagedWorkdirOperationRecord,
-        attempt: ChangeAttempt,
-    ) -> Result<()> {
-        self.with_conn(|conn| {
-            let tx = rusqlite::Transaction::new_unchecked(conn,TransactionBehavior::Immediate)?;
-            let operation = &expected.operation;
-            if load(&tx, &operation.workspace_id, &operation.request.operation_id)?.as_ref() != Some(expected) { return Err(conflict()); }
-            let saved = StoredCheckpoint { state: operation.state.clone(), last_attempt: Some(attempt) };
-            if tx.execute("UPDATE managed_worker_workdir_operations SET state_json=?1 WHERE workspace_id=?2 AND operation_id=?3",params![json(&saved)?, operation.workspace_id, operation.request.operation_id])? != 1 { return Err(conflict()); }
-            tx.commit()?;
-            Ok(())
-        })
-    }
     fn workdir_evidence(
         &self,
         workspace: &str,
@@ -1008,7 +969,6 @@ impl ManagedWorkdirOperationStore for SqliteWorkspaceStore {
         &self,
         expected: &ManagedWorkdirOperationRecord,
         response: &crate::hosts::RuntimeOperationResponse,
-        attempt: ChangeAttempt,
     ) -> Result<ManagedWorkdirOperationRecord> {
         use crate::hosts::RuntimeOperationStatus;
         if !matches!(
@@ -1018,14 +978,13 @@ impl ManagedWorkdirOperationStore for SqliteWorkspaceStore {
             return Err(conflict());
         }
         self.with_conn(|conn| {
-            write_checkpoint(
+            replace_with_rejection_proof(
                 conn,
                 expected,
                 State::Failed {
                     reason: "runtime_rejected_before_publication".into(),
                 },
                 true,
-                Some(attempt),
             )
         })
     }
@@ -1067,11 +1026,11 @@ mod tests {
             conn,
             ManagedWorkdirOperationRecord {
                 operation: Operation {
+                    failure: None,
+                    runtime_observation: None,
                     workspace_id: "w".into(),
                     request,
                     state: State::Accepted,
-                    last_attempt: None,
-                    runtime_observation: None,
                 },
                 source_namespace: "host-source".into(),
                 runtime_request: runtime_api::WorkerWorkdirAttachmentsOperationRequest {
