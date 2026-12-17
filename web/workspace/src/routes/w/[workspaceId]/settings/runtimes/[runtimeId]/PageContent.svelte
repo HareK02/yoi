@@ -5,7 +5,7 @@
   import { onDestroy, tick } from 'svelte';
   import { loadJson, workspaceApiPath } from '#lib/workspace/api/http.ts';
   import { parseWorkspaceResponse } from '#lib/workspace/api/workspace-model.ts';
-  import { parseWhoamiResponse } from '#lib/workspace/auth/model.ts';
+  import { dismissWorkspaceAlert, pushWorkspaceAlert } from '#lib/workspace/alerts/store.ts';
   import { RuntimeControlHttpError } from '#lib/workspace/failure/runtime-control.ts';
   import { loadWhoami } from '#lib/workspace/auth/api.ts';
   import { browserSession } from '#lib/workspace/auth/session-state.ts';
@@ -27,8 +27,6 @@
     RuntimeTrustConflictError,
     RuntimeTrustRouteFence,
     RuntimeRemovalError,
-    readRemovalSnapshot,
-    parseWorkspaceRuntimeDetail,
     removalNotice,
     RuntimeTrustRequestError,
     type RuntimeTrustConflictKind,
@@ -68,23 +66,17 @@
   let recovery = $state.raw<Conflict | null>(null);
   const conflict = $derived(recovery?.source === routeData ? recovery : null);
   const data = $derived(conflict?.fresh ?? routeData);
-  // 元の要求と受信結果はこの画面のメモリだけに置く。現登録の再読取りは
-  // 操作結果の照会ではなく、失権時にも以前の情報を表示し続けない。
-  type Removal = {
-    source: PageData;
-    auth: TrustAuth;
-    operationId: string;
-    binding: string;
-  };
-  let removal = $state.raw<Removal | null>(null);
-  const attempt = $derived(removal?.source === data ? removal : null);
-  let receipt = $state('');
-  let navigationFailed = $state(false);
-  let inspection = $state('');
-  let access = $state<'checking' | 'verified' | 'unavailable' | 'denied'>('checking');
-  let outcome = $state<HTMLDivElement>();
+  type Registration = { workspaceId: string; runtimeId: string; binding: string };
+  function matchesRegistration(registration: Registration, detail: PageData['runtimeDetail']): boolean {
+    return detail?.workspace_id === registration.workspaceId && detail.runtime.runtime_id === registration.runtimeId &&
+      detail.runtime.management.binding?.binding_id === registration.binding && detail.trust_key.binding_id === registration.binding;
+  }
 
-  const unavailable = $derived(attempt || (conflict && !conflict.fresh));
+  // 不明な結果の再DELETEと、世代条件のない設定更新は当該登録だけで抑止する。
+  let pendingRemoval = $state.raw<Registration | null>(null);
+  const removalLocked = $derived(pendingRemoval !== null && matchesRegistration(pendingRemoval, data.runtimeDetail));
+  let hiddenDetail = $state.raw<PageData | null>(null);
+  const unavailable = $derived(hiddenDetail === data || (conflict && !conflict.fresh));
   const title = $derived(unavailable ? 'Runtime' : data.runtimeDetail?.runtime.label ?? data.runtimeId);
   let notice = $state<HTMLDivElement>();
   let disposed = false;
@@ -92,13 +84,10 @@
   let showPublicKey = $state(false);
   let revealedPublicKey = $state<string | null>(null);
   let publicKey = $state('');
-  let displayName = $state('');
-  let endpoint = $state('');
-  let editingMetadata = $state(false);
+  let draft = $state<(Registration & { displayName: string; endpoint: string }) | null>(null);
   let deleteRuntimeConfirmation = $state('');
   let busyAction = $state<'metadata' | 'trust' | 'revoke' | 'reveal' | 'copy' | 'delete' | 'test' | null>(null);
   let fieldError = $state<string | null>(null);
-  let deleteRuntimeError = $state<string | null>(null);
   let requestError = $state<string | null>(null);
   let successMessage = $state<string | null>(null);
   let replacementFingerprint = $state<string | null>(null);
@@ -119,13 +108,10 @@
     showPublicKey = false;
     revealedPublicKey = null;
     publicKey = '';
-    displayName = data.runtimeDetail?.runtime.label ?? '';
-    endpoint = data.runtimeDetail?.endpoint ?? '';
-    editingMetadata = false;
+    draft = null;
     deleteRuntimeConfirmation = '';
     busyAction = null;
     fieldError = null;
-    deleteRuntimeError = null;
     requestError = null;
     successMessage = null;
     replacementFingerprint = null;
@@ -214,7 +200,6 @@
     const request = { source, reason, auth, state: 'loading' } as const;
     recovery = request;
     deleteRuntimeConfirmation = '';
-    deleteRuntimeError = null;
     showPublicKey = false;
     revealedPublicKey = null;
     connectionResult = null;
@@ -254,10 +239,9 @@
       return;
     }
     if (!workspace.data.permissions.manage_runtimes) publicKey = '';
-    if (!editingMetadata || !workspace.data.permissions.manage_runtimes) {
-      displayName = detail.data.runtime.label;
-      endpoint = detail.data.endpoint ?? '';
-      editingMetadata = false;
+    // 読込み中のdataは元のrouteDataに戻る。何度交代しても、編集開始時の登録と直接比べる。
+    if (draft && (!workspace.data.permissions.manage_runtimes || !matchesRegistration(draft, detail.data))) {
+      draft = null;
     }
     recovery = {
       source, reason, auth, state: 'loaded',
@@ -265,21 +249,27 @@
     };
   }
 
+  function editRuntimeMetadata(): void {
+    const { workspaceId, runtimeId, runtimeDetail } = data;
+    const binding = runtimeDetail?.runtime.management.binding?.binding_id;
+    if (!runtimeDetail || !binding || binding !== runtimeDetail.trust_key.binding_id || removalLocked) return;
+    draft = { workspaceId, runtimeId, binding, displayName: runtimeDetail.runtime.label, endpoint: runtimeDetail.endpoint ?? '' };
+  }
+
   function cancelRuntimeMetadataEdit(): void {
-    displayName = data.runtimeDetail?.runtime.label ?? '';
-    endpoint = data.runtimeDetail?.endpoint ?? '';
-    editingMetadata = false;
+    draft = null;
     requestError = null;
   }
 
   async function saveRuntimeMetadata(event: SubmitEvent): Promise<void> {
     event.preventDefault();
-    if (busyAction !== null || !data.runtimeDetail) return;
+    if (busyAction !== null || unavailable || removalLocked || !draft || !matchesRegistration(draft, data.runtimeDetail) ||
+        !data.workspace.permissions.manage_runtimes || !sameSession(data)) return;
 
     requestError = null;
     successMessage = null;
-    const normalizedDisplayName = displayName.trim();
-    const normalizedEndpoint = endpoint.trim();
+    const normalizedDisplayName = draft.displayName.trim();
+    const normalizedEndpoint = draft.endpoint.trim();
     if (!normalizedDisplayName) {
       requestError = 'Enter a Runtime label.';
       return;
@@ -298,7 +288,7 @@
       });
       if (!isCurrentRoute(operation)) return;
       successMessage = 'Runtime settings were updated.';
-      editingMetadata = false;
+      draft = null;
       await reloadAuthority();
     } catch (error) {
       if (!isCurrentRoute(operation)) return;
@@ -430,121 +420,93 @@
     }
   }
 
-  function sameSession(request: Removal, session: TrustAuth['session']) {
-    const original = request.auth.session;
-    return !changed(request.auth) && original?.actor && session?.actor &&
-      original.authentication_reference === session.authentication_reference &&
-      original.actor.account_id === session.actor.account_id && original.actor.user_id === session.actor.user_id;
+  function sameSession(source: PageData): boolean {
+    const session = browserSession.snapshot;
+    return source.generation !== null && source.generation === browserSession.verifiedGeneration &&
+      session.kind === 'ready' && !!session.value.actor &&
+      session.value.authentication_reference === source.authentication &&
+      session.value.actor.account_id === source.actor?.account_id &&
+      session.value.actor.user_id === source.actor?.user_id;
   }
 
-  $effect(() => browserSession.subscribe((snapshot) => {
-    if (attempt && !sameSession(attempt, snapshot.kind === 'ready' ? snapshot.value : null)) {
-      access = 'unavailable';
-    }
-  }));
-
-  function inactive(request: Removal) {
-    return disposed || attempt !== request;
+  let removalAlert: string | undefined;
+  function clearRemovalAlert() {
+    if (removalAlert) dismissWorkspaceAlert(removalAlert);
+    removalAlert = undefined;
   }
 
-  async function canShow(request: Removal): Promise<boolean> {
-    if (inactive(request)) return false;
-    access = 'checking';
-    try {
-      const signal = AbortSignal.timeout(15000);
-      const { workspaceId } = request.source;
-      const workspace = parseWorkspaceResponse(await readRemovalSnapshot(workspaceApiPath(workspaceId, '/workspace'), signal));
-      const session = parseWhoamiResponse(await readRemovalSnapshot('/api/auth/whoami', signal));
-      if (inactive(request)) return false;
-      if (workspace.workspace_id === workspaceId && workspace.permissions.manage_runtimes && sameSession(request, session)) {
-        access = 'verified';
-        return true;
+  function reportRemoval(message: string) {
+    clearRemovalAlert();
+    removalAlert = pushWorkspaceAlert('error', message, { title: 'Runtime registration' });
+  }
+
+  $effect(() => {
+    const source = data;
+    const unsubscribe = browserSession.subscribe(() => {
+      if (removalAlert && !sameSession(source)) {
+        clearRemovalAlert();
+        hiddenDetail = source;
       }
-    } catch { /* 権限を確認できない場合も以前の情報は表示しない。 */ }
-    if (!inactive(request)) access = 'unavailable';
-    return false;
-  }
-
-  async function checkRegistration(request: Removal) {
-    if (access === 'checking' || attempt !== request) return;
-    access = 'checking';
-    inspection = '';
-    const { workspaceId, runtimeId } = request.source;
-    let current = 'The current registration could not be verified.';
-    try {
-      const path = workspaceApiPath(workspaceId, `/runtimes/${encodeURIComponent(runtimeId)}`);
-      const detail = parseWorkspaceRuntimeDetail(await readRemovalSnapshot(path, AbortSignal.timeout(15000)));
-      const binding = detail.trust_key.binding_id;
-      if (detail.workspace_id === workspaceId && detail.runtime.runtime_id === runtimeId &&
-          binding && binding === detail.runtime.management.binding?.binding_id) {
-        current = binding === request.binding ? 'The original registration is present.' : 'A different registration is present.';
-      }
-    } catch (error) {
-      if (error instanceof RuntimeRemovalError && (error.status === 401 || error.status === 403)) {
-        if (!inactive(request)) access = 'unavailable';
-        return;
-      }
-    }
-    if (await canShow(request) && !inactive(request)) inspection = current;
-  }
+    });
+    return () => { unsubscribe(); clearRemovalAlert(); };
+  });
 
   async function deleteRegistration(): Promise<void> {
-    if (busyAction !== null || attempt || !data.runtimeDetail || !data.workspace.permissions.manage_runtimes) return;
-    const runtime = data.runtimeDetail.runtime;
-    if (runtime.management.built_in) return;
-    if (deleteRuntimeConfirmation.trim() !== data.runtimeId) {
-      deleteRuntimeError = 'Enter the Runtime ID exactly to confirm deletion.';
-      return;
-    }
-    const trust = data.runtimeDetail.trust_key;
-    if (!trust.binding_id || trust.binding_id !== runtime.management.binding?.binding_id) {
-      deleteRuntimeError = 'The Runtime registration could not be verified. Reload before removal.';
-      return;
-    }
-    const operationId = crypto.randomUUID();
-    const request = { source: data, auth: captureAuth(), operationId, binding: trust.binding_id };
-    removal = request;
-    receipt = inspection = '';
-    navigationFailed = false;
-    access = 'checking';
+    if (busyAction !== null || removalLocked || unavailable || !data.runtimeDetail ||
+        !data.workspace.permissions.manage_runtimes || data.runtimeDetail.runtime.management.built_in ||
+        deleteRuntimeConfirmation.trim() !== data.runtimeId) return;
+    const source = data;
+    const { workspaceId, runtimeId } = source;
+    const { runtime, trust_key: trust } = data.runtimeDetail;
     deleteRuntimeConfirmation = '';
+    if (!sameSession(source)) {
+      hiddenDetail = source;
+      reportRemoval('Your session changed. Removal was not sent.');
+      return;
+    }
+    if (!trust.binding_id || trust.binding_id !== runtime.management.binding?.binding_id) {
+      reportRemoval('The Runtime registration could not be verified. Reload before removal.');
+      return;
+    }
+    function current(): boolean {
+      if (disposed || source !== data) return false;
+      if (sameSession(source)) return true;
+      hiddenDetail = source;
+      reportRemoval('Your session changed. Cannot display the removal result.');
+      return false;
+    }
+    clearRemovalAlert();
     busyAction = 'delete';
-    await tick();
-    outcome?.focus();
+    pendingRemoval = { workspaceId, runtimeId, binding: trust.binding_id };
     try {
-      if (!await canShow(request) || inactive(request)) return;
-      access = 'checking';
-      let result: string;
-      let succeeded = false;
+      // 現在の所有権と登録条件はDELETE自体が検査する。
       try {
-        await removeRemoteRuntime(data.workspaceId, data.runtimeId, {
-          operation_id: request.operationId,
+        await removeRemoteRuntime(workspaceId, runtimeId, {
+          operation_id: crypto.randomUUID(),
           expected_binding_id: trust.binding_id,
         });
-        result = 'Registration removed (HTTP 200).';
-        succeeded = true;
       } catch (error) {
-        if (inactive(request)) return;
-        if ((error instanceof RuntimeRemovalError || error instanceof RuntimeControlHttpError) &&
-            (error.status === 401 || error.status === 403)) {
-          access = error instanceof RuntimeRemovalError && error.issue === 'denied' ? 'denied' : 'unavailable';
-          return;
+        if (!current()) return;
+        // 登録交代後は世代条件のない設定更新も後継登録に届くため、旧詳細を使わせない。
+        if (error instanceof RuntimeRemovalError || error instanceof RuntimeControlHttpError) {
+          if (error.status === 401 || error.status === 403 ||
+              (error instanceof RuntimeRemovalError && error.issue === 'stale_binding')) hiddenDetail = source;
         }
-        result = removalNotice(error);
+        // 一般の拒否は既定Runtimeの検査など、登録世代の照合前にも返る。
+        // Workerによる拒否の両経路だけはexpected_binding_idの照合後に到達する。
+        if (error instanceof RuntimeRemovalError && error.issue === 'active_workers') pendingRemoval = null;
+        reportRemoval(removalNotice(error));
+        return;
       }
-      if (inactive(request)) return;
-      receipt = result;
-      if (!await canShow(request) || inactive(request) || !succeeded) return;
+      if (!current()) return;
+      hiddenDetail = source;
       try {
-        await goto(`/w/${encodeURIComponent(request.source.workspaceId)}/settings/runtimes`, { replace: true });
+        await goto(`/w/${encodeURIComponent(workspaceId)}/settings/runtimes`, { replace: true });
       } catch {
-        if (inactive(request)) return;
-        navigationFailed = true;
-        access = 'checking';
-        await canShow(request);
+        if (current()) reportRemoval('Registration removed. Could not open the Runtime list. Use the Runtimes link.');
       }
     } finally {
-      if (!inactive(request)) busyAction = null;
+      if (!disposed && source === data) busyAction = null;
     }
   }
 
@@ -605,7 +567,7 @@
     <div>
       <a class="inline-link" href={`/w/${encodeURIComponent(data.workspaceId)}/settings/runtimes`}>Runtimes</a>
       <h1 id="runtime-detail-heading">{title}</h1>
-      {#if !unavailable || (attempt && access === 'verified')}<p><code>{data.runtimeId}</code></p>{/if}
+      {#if !unavailable}<p><code>{data.runtimeId}</code></p>{/if}
     </div>
     {#if !unavailable}
       <a class="button-link" href={`/w/${encodeURIComponent(data.workspaceId)}/settings/runtimes/${encodeURIComponent(data.runtimeId)}/workdirs`}>
@@ -614,33 +576,7 @@
     {/if}
   </header>
 
-  {#if attempt}
-    <div class="runtime-detail-section" bind:this={outcome} tabindex="-1">
-      <h2>Registration removal</h2>
-      {#if access === 'denied'}
-        <p class="section-state error" role="alert">Access denied. Reload the page to check your permissions.</p>
-      {:else if access === 'unavailable'}
-        <p class="section-state error" role="alert">Cannot verify access for the original session. Reload the page to check your permissions.</p>
-        {#if receipt}
-          <div class="settings-action-row">
-            <button type="button" onclick={() => attempt && canShow(attempt)}>Check access</button>
-          </div>
-        {/if}
-      {:else if access === 'checking'}
-        <p class="section-state" role="status">{busyAction ? 'Checking removal…' : 'Checking current registration…'}</p>
-      {:else}
-        <p class="section-state" role="status">{receipt}</p>
-        {#if navigationFailed}
-          <p class="section-state error" role="alert">Could not open the Runtime list. Use the Runtimes link above.</p>
-        {/if}
-        <p>This result is only available on this page. Checking the current registration does not repeat or confirm the removal.</p>
-        {#if inspection}<p class="section-state" role="status">{inspection}</p>{/if}
-        <div class="settings-action-row">
-          <button type="button" disabled={busyAction !== null} onclick={() => attempt && checkRegistration(attempt)}>Check current registration</button>
-        </div>
-      {/if}
-    </div>
-  {:else if conflict && conflict.state !== 'dismissed'}
+  {#if hiddenDetail !== data && conflict && conflict.state !== 'dismissed'}
     <div class="runtime-detail-section" bind:this={notice} tabindex="-1">
       <p class="section-state error" role="alert">Trust conflict: {conflict.reason === 'stale_binding'
         ? 'The Runtime binding changed.' : 'The key fingerprint is already in use.'}</p>
@@ -721,26 +657,26 @@
     {#if data.workspace.permissions.manage_runtimes && !runtime.management.built_in}
       <section class="runtime-detail-section" aria-labelledby="runtime-settings-heading">
         <h2 id="runtime-settings-heading">Runtime settings</h2>
-        {#if editingMetadata}
+        {#if draft && matchesRegistration(draft, detail)}
           <form class="runtime-trust-form" onsubmit={saveRuntimeMetadata}>
             <label for="runtime-display-name-input">Label</label>
             <input
               id="runtime-display-name-input"
-              bind:value={displayName}
+              bind:value={draft.displayName}
               autocomplete="off"
-              disabled={busyAction !== null}
+              disabled={busyAction !== null || removalLocked}
             />
             <label for="runtime-endpoint-input">Endpoint</label>
             <input
               id="runtime-endpoint-input"
-              bind:value={endpoint}
+              bind:value={draft.endpoint}
               inputmode="url"
               autocomplete="url"
               spellcheck="false"
-              disabled={busyAction !== null}
+              disabled={busyAction !== null || removalLocked}
             />
             <div class="settings-action-row">
-              <button type="submit" disabled={busyAction !== null}>
+              <button type="submit" disabled={busyAction !== null || removalLocked}>
                 {busyAction === 'metadata' ? 'Saving…' : 'Save Runtime settings'}
               </button>
               <button
@@ -756,8 +692,8 @@
             <button
               class="settings-secondary-action"
               type="button"
-              onclick={() => (editingMetadata = true)}
-              disabled={busyAction !== null}
+              onclick={editRuntimeMetadata}
+              disabled={busyAction !== null || removalLocked || !trust.binding_id || trust.binding_id !== runtime.management.binding?.binding_id}
             >Edit Runtime</button>
           </div>
         {/if}
@@ -886,18 +822,15 @@
           bind:value={deleteRuntimeConfirmation}
           autocomplete="off"
           spellcheck="false"
-          disabled={busyAction !== null}
+          disabled={busyAction !== null || removalLocked}
           placeholder={data.runtimeId}
         />
         <small>Enter <code>{data.runtimeId}</code> exactly.</small>
-        {#if deleteRuntimeError}
-          <p class="section-state error" role="alert">{deleteRuntimeError}</p>
-        {/if}
         <div class="settings-action-row">
           <button
             type="button"
             class="danger"
-            disabled={busyAction !== null || deleteRuntimeConfirmation.trim() !== data.runtimeId}
+            disabled={busyAction !== null || removalLocked || deleteRuntimeConfirmation.trim() !== data.runtimeId}
             onclick={deleteRegistration}
           >{busyAction === 'delete' ? 'Removing…' : 'Remove Runtime registration'}</button>
         </div>
