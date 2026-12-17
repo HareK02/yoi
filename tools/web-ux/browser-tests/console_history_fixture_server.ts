@@ -74,6 +74,7 @@ function historyTurnEntries(index: number) {
 
 function historyPage(indices: number[], cursor: string | null) {
   return {
+    subject: { kind: "runtime_worker", runtime_id: runtimeId, worker_id: workerId },
     availability: "page",
     page: {
       session_id: "session-a",
@@ -219,7 +220,7 @@ Deno.serve({ hostname: "127.0.0.1", port }, async (request) => {
       case "older-3":
         return json(historyPage([1, 2], null));
       default:
-        return json({ availability: "unavailable", reason: "invalid_cursor", message: "invalid" });
+        return json({ subject: { kind: "runtime_worker", runtime_id: runtimeId, worker_id: workerId }, availability: "unavailable", reason: "invalid_cursor", message: "invalid" });
     }
   }
   if (
