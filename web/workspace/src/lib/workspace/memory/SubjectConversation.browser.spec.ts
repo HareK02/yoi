@@ -352,6 +352,8 @@ test("accepted clear failure blocks new input; local recheck clears only the mat
   await compose("accepted once");
   await screen.findByText('Local storage could not be updated. Sending is paused.');
   expect(screen.getByText('delivered').closest('li')?.dataset.messageId).toBe(h.messages[0].id);
+  expect(screen.queryByText(/Save conflict|Save not confirmed|Delivery not confirmed/)).toBeNull();
+  expect(requests()).toEqual(['open', 'history', 'subscribe', 'post']);
   expect(screen.queryByRole('button', { name: 'Retry message' })).toBeNull();
   expect(readConversationAttempt(sessionStorage, props)).not.toBeNull();
   expect(h.posts).toHaveLength(1);
@@ -535,7 +537,7 @@ for (const field of ['text', 'work_ref', 'reply_to'] as const) {
   });
 }
 
-test('a verified conflict is visible while local storage blocks posting and is withdrawn on access loss', async () => {
+test.each(['match', 'conflict'] as const)('verified %s resolves save uncertainty even while local storage blocks posting', async result => {
   const h = harness();
   const retained = { conversationId: 'c', operationId: 'retained-op', text: 'retained private input', replyTo: null, workRef: null };
   const originalStorage = sessionStorage;
@@ -552,27 +554,30 @@ test('a verified conflict is visible while local storage blocks posting and is w
   const storageError = 'Local storage could not be updated. Sending is paused.';
   await screen.findByText(storageError);
   expect(requests()).toEqual(['open', 'history', 'subscribe']);
-  expect(screen.queryByText(/Save conflict/)).toBeNull();
+  expect(screen.getByText('Save not confirmed. Do not resend to check.').getAttribute('role')).toBe('alert');
+  expect(screen.queryByText(/Save conflict|Delivery not confirmed/)).toBeNull();
 
   h.messages.push({
     id: 'confirmed', sequence: 1, conversation_id: retained.conversationId, operation_id: retained.operationId,
-    text: 'different saved input', sender: { kind: 'user', account_id: props.accountId },
+    text: result === 'match' ? retained.text : 'different saved input', sender: { kind: 'user', account_id: props.accountId },
     reply_to: null, work_ref: null, last_user_message_id: 'confirmed', created_at: null,
   });
   h.publish();
-  const notices = await screen.findAllByText(/Save conflict/);
+  const notices = await screen.findAllByText(result === 'conflict' ? /Save conflict/ : /Delivery not confirmed/);
   expect(notices).toHaveLength(1);
-  expect(notices[0].getAttribute('role')).toBe('alert');
+  expect(notices[0].getAttribute('role')).toBe(result === 'conflict' ? 'alert' : 'status');
+  expect(screen.queryByText(/Save not confirmed/)).toBeNull();
   expect(screen.getByText(storageError).getAttribute('role')).toBe('alert');
   expect(screen.queryByText('conflict', { exact: true })).toBeNull();
-  expect(screen.queryByRole('button', { name: 'Retry message' })).toBeNull();
+  if (result === 'conflict') expect(screen.queryByRole('button', { name: 'Retry message' })).toBeNull();
+  else expect((screen.getByRole('button', { name: 'Retry message' }) as HTMLButtonElement).disabled).toBe(true);
   expect((send() as HTMLButtonElement).disabled).toBe(true);
-  expect(screen.getAllByRole('listitem', { name: 'You' })).toHaveLength(2);
+  expect(screen.getAllByRole('listitem', { name: 'You' })).toHaveLength(result === 'conflict' ? 2 : 1);
   expect(requests()).toEqual(['open', 'history', 'subscribe']);
 
   transport.listener!.onEvent({ kind: 'closed', subscription_id: 'sub', reason: 'access_revoked' });
   await screen.findByText('You do not have access to this conversation.');
-  expect(screen.queryByText(/Save conflict|Sending is paused|retained private input|different saved input/)).toBeNull();
+  expect(screen.queryByText(/Save conflict|Save not confirmed|Delivery not confirmed|Sending is paused|retained private input|different saved input/)).toBeNull();
   expect(screen.queryByRole('textbox')).toBeNull();
   expect(screen.queryByRole('button', { name: 'Recheck local storage' })).toBeNull();
   expect(h.posts).toHaveLength(0);

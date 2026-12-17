@@ -70,7 +70,7 @@
     if (historyEvidence === 'conflict') {
       return { text: 'Save conflict: this operation already saved a different message. Your input is retained. Do not resend it.', error: true };
     }
-    if (sending || storageBlocked) return null;
+    if (sending || delivery?.state === 'accepted') return null;
     if (historyEvidence === 'match' || delivery) {
       return { text: 'Message saved. Delivery not confirmed.', error: false };
     }
