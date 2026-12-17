@@ -13985,6 +13985,7 @@ impl server_api::ServerApi for ServerApiContractService {
 
     async fn merge_request_show(
         &self,
+        context: server_api::ServerRequestContext,
         workspace_id: String,
         merge_request_id: String,
         query: server_api::MergeRequestThreadQuery,
@@ -13992,6 +13993,9 @@ impl server_api::ServerApi for ServerApiContractService {
     {
         let Json(response) = scoped_show_merge_request(
             State(self.workspace_api()?.clone()),
+            authenticated_ticket_worker_source(&contract_request_headers(&context)?, &context)
+                .map_err(ApiError::from)
+                .map_err(ApiError::into_repository_api_error)?,
             AxumPath((workspace_id, merge_request_id)),
             Query(query),
         )
@@ -14020,6 +14024,7 @@ impl server_api::ServerApi for ServerApiContractService {
 
     async fn merge_request_thread(
         &self,
+        context: server_api::ServerRequestContext,
         workspace_id: String,
         id: String,
         query: server_api::MergeRequestThreadQuery,
@@ -14027,6 +14032,9 @@ impl server_api::ServerApi for ServerApiContractService {
     {
         let Json(response) = scoped_merge_request_thread(
             State(self.workspace_api()?.clone()),
+            authenticated_ticket_worker_source(&contract_request_headers(&context)?, &context)
+                .map_err(ApiError::from)
+                .map_err(ApiError::into_repository_api_error)?,
             AxumPath((workspace_id, id)),
             Query(query),
         )
@@ -19803,6 +19811,7 @@ fn project_merge_request_thread(
 
 async fn scoped_show_merge_request(
     State(api): State<WorkspaceApi>,
+    caller: Option<WorkerMutationSource>,
     AxumPath((workspace_id, merge_request_id)): AxumPath<(String, String)>,
     Query(query): Query<server_api::MergeRequestThreadQuery>,
 ) -> ApiResult<Json<server_api::MergeRequestDetailResponse>> {
@@ -19811,6 +19820,9 @@ async fn scoped_show_merge_request(
         .run(move || {
             let workspace_id = parse_workspace_id(&workspace_id)?;
             require_workspace_access(&workspace_id, &api)?;
+            if let Some(worker) = &caller {
+                require_mr_operation(&api, worker, &merge_request_id, "merge_request.read")?;
+            }
             let store = merge_request_store(&api, &workspace_id)?;
             let mut mr = store.get_by_id(&workspace_id, &merge_request_id)?;
             let integrated_refs = integrated_merge_refs(&mr);
@@ -20020,6 +20032,7 @@ async fn scoped_open_merge_request(
 
 async fn scoped_merge_request_thread(
     State(api): State<WorkspaceApi>,
+    caller: Option<WorkerMutationSource>,
     AxumPath((workspace_id, merge_request_id)): AxumPath<(String, String)>,
     Query(query): Query<server_api::MergeRequestThreadQuery>,
 ) -> ApiResult<Json<Vec<server_api::MergeRequestThreadEvent>>> {
@@ -20027,6 +20040,10 @@ async fn scoped_merge_request_thread(
         .host()?
         .run(move || {
             let workspace_id = parse_workspace_id(&workspace_id)?;
+            require_workspace_access(&workspace_id, &api)?;
+            if let Some(worker) = &caller {
+                require_mr_operation(&api, worker, &merge_request_id, "merge_request.read")?;
+            }
             let events = merge_request_store(&api, &workspace_id)?.thread_page_by_id(
                 &workspace_id,
                 &merge_request_id,

@@ -517,6 +517,7 @@ async fn mr_query_http_checks_collection_and_item_permissions_and_authenticated_
     for path in [
         detail_path.clone(),
         detail_path.replace("query-mr", "missing-mr"),
+        detail_path.replace("?view=summary", "/thread"),
     ] {
         let (status, denied) = response(&f.api, send(&path)).await;
         assert_eq!(status, StatusCode::FORBIDDEN);

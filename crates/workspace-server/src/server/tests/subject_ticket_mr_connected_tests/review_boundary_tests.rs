@@ -392,6 +392,7 @@ async fn run_boundary(boundary: Boundary) {
     let fault_path = Arc::new(Mutex::new(None::<String>));
     let model = BoundaryModel {
         base: AttemptModel {
+            duplicate_control: true,
             reject_publication: true,
             finished,
             emitted: Default::default(),

@@ -104,6 +104,7 @@ fn rejected_attempt(request: &agen::llm_client::Request, id: &str) -> Option<Val
 
 #[derive(Clone)]
 struct AttemptModel {
+    duplicate_control: bool,
     reject_publication: bool,
     finished: tokio::sync::mpsc::Sender<std::result::Result<Value, String>>,
     emitted: Arc<Mutex<bool>>,
@@ -327,10 +328,12 @@ impl AttemptModel {
             assert_eq!(serde_json::to_value(&returned.review).unwrap(), canonical);
             assert_saved(&saved, persisted, decision, ReviewSnapshotState::Unknown);
             assert_saved(&after, persisted, decision, ReviewSnapshotState::Current);
-            assert_eq!(
-                attempt(&saved),
-                attempt(&rejected_attempt(request, "attempt-review-duplicate").unwrap())
-            );
+            if self.duplicate_control {
+                assert_eq!(
+                    attempt(&saved),
+                    attempt(&rejected_attempt(request, "attempt-review-duplicate").unwrap())
+                );
+            }
             let publication: server_api::ReviewPublicationState =
                 serde_json::from_value(saved["publication"].clone()).unwrap();
             if first {
@@ -371,7 +374,10 @@ impl AttemptModel {
             );
             return done();
         }
-        if rejected_attempt(request, "attempt-review-duplicate").is_some() {
+        if (!self.duplicate_control && success(request, "attempt-review-save").is_some())
+            || (self.duplicate_control
+                && rejected_attempt(request, "attempt-review-duplicate").is_some())
+        {
             return call(
                 request,
                 "attempt-review-after",
@@ -496,17 +502,17 @@ impl agen::llm_client::LlmClient for AttemptModel {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 8)]
 async fn unchanged_snapshot_new_formal_request_saves_approval_after_changes_and_input_correction() {
-    run_attempts(false, false).await;
+    run_attempts(false, false, true).await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 8)]
 async fn publication_rejection_keeps_saved_approval_and_refuses_duplicate_verdict() {
-    run_attempts(true, false).await;
+    run_attempts(true, false, true).await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 8)]
 async fn target_only_movement_preserves_saved_approval_and_current_attempt_snapshot() {
-    run_attempts(true, true).await;
+    run_attempts(true, true, true).await;
 }
 
 struct AttemptFixture {
@@ -651,10 +657,11 @@ async fn launch_fixture(
     }
 }
 
-async fn run_attempts(reject_publication: bool, move_target: bool) {
+async fn run_attempts(reject_publication: bool, move_target: bool, duplicate_control: bool) {
     crate::restore_test_environment::require_restore_test_environment();
     let (finished, mut completion) = tokio::sync::mpsc::channel(1);
     let h = ConnectedWorkerHarness::start(AttemptModel {
+        duplicate_control,
         reject_publication,
         finished,
         emitted: Default::default(),
@@ -890,6 +897,7 @@ async fn confirmed_target_survives_merge_and_diagnostic_write_failures() {
     crate::restore_test_environment::require_restore_test_environment();
     let (finished, mut completion) = tokio::sync::mpsc::channel(1);
     let h = ConnectedWorkerHarness::start(AttemptModel {
+        duplicate_control: false,
         reject_publication: true,
         finished,
         emitted: Default::default(),
@@ -950,4 +958,12 @@ async fn confirmed_target_survives_merge_and_diagnostic_write_failures() {
         fs::read_to_string(h._dir.path().join(".git/attempt-target-push-count")).unwrap(),
         "attempt\n"
     );
+}
+
+// Unlike the verdict-rejection controls, exercise publication recovery with
+// no duplicate submission. Each fixture owns its own DB and bare target.
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+async fn automatic_publication_reconciles_success_and_rejection_without_resubmission() {
+    run_attempts(false, false, false).await;
+    run_attempts(true, true, false).await;
 }
