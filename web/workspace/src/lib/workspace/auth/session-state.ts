@@ -16,6 +16,16 @@ export class SessionState {
   private pending: Promise<SessionSnapshot> | null = null;
   private listeners = new Set<(state: SessionSnapshot) => void>();
   private stale = true;
+  private verifiedStamp: string | null = null;
+
+  // 別タブ通知では旧readyを描画用に残す。操作前の照合にはwhoamiが確認した
+  // 世代だけを返し、storage通知の到着前もstampの変化を見落とさない。
+  get verifiedGeneration(): number | null {
+    return !this.stale && this.snapshot.kind === "ready" &&
+        this.verifiedStamp === storageStamp()
+      ? this.generation
+      : null;
+  }
 
   get authenticationStamp(): string | null {
     return storageStamp();
@@ -78,6 +88,7 @@ export class SessionState {
         return await this.refresh();
       }
       this.pending = null;
+      this.verifiedStamp = stamp;
       this.stale = false;
       this.publish(result);
       return result;

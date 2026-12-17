@@ -35,4 +35,5 @@ toml = { workspace = true }
 uuid = { workspace = true, features = ["v4"] }
 
 [dev-dependencies]
+tokio = { workspace = true, features = ["process", "time"] }
 tempfile = { workspace = true }

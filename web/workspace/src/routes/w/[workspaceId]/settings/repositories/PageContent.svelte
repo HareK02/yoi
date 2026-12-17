@@ -1,4 +1,15 @@
+<script module lang="ts">
+  import { SvelteMap } from 'svelte/reactivity';
+  import type { Creation } from './creation.ts';
+
+  // Workspace再取得失敗でlayoutが子を破棄する。タブ内で直近の要求だけを保持し、
+  // 入力したsource、応答本文や権限を保存しない。一覧の同名行は作成の証拠ではない。
+  const creations = new SvelteMap<string, Creation>();
+</script>
+
 <script lang="ts">
+  import { browserSession } from '#lib/workspace/auth/session-state.ts';
+  import { creationOutcome } from './creation.ts';
   import { refreshPageData } from '#lib/workspace/navigation/refresh.ts';
   import { workspaceRoute } from '#lib/workspace/api/http.ts';
   import { createWorkspaceRepository } from '#lib/workspace/api/repositories.ts';
@@ -20,54 +31,76 @@
     return 'Remote Git';
   }
 
-  const canManageRepositories = $derived(data.workspace.permissions.manage_repositories);
+  let generation = $state(browserSession.verifiedGeneration);
+  function checkSession() {
+    generation = browserSession.verifiedGeneration;
+  }
+  // 送信元が破棄された場合も含め、結果を読むたびに受け手でstampを照合する。
+  // 通知より先に応答が届く場合、購読で得た世代だけでは判定できない。
+  const { authenticated, canManageRepositories, creation } = $derived.by(() => {
+    const latest = creations.get(data.workspaceId);
+    const authenticated = generation !== null && generation === data.generation &&
+      browserSession.verifiedGeneration === generation && data.authentication !== null &&
+      $browserSession.kind === 'ready' && $browserSession.value.authentication_reference === data.authentication &&
+      data.workspaceId === data.workspace.workspace_id;
+    const canManageRepositories = authenticated && data.workspace.permissions.manage_repositories;
+    const creation = canManageRepositories && latest?.authentication === data.authentication ? latest : null;
+    return { authenticated, canManageRepositories, creation };
+  });
+  const pending = $derived(creation?.kind === 'pending');
+  let repositoryKey = $state('');
+  const uncertainKey = $derived(creation?.kind === 'unknown' && creation.key === repositoryKey);
+  const listUnavailable = $derived(!data.repositories || data.repositories.workspace_id !== data.workspaceId);
   const canManageAccess = $derived(data.workspace.permissions.manage_secrets);
   let showAddRepository = $state(false);
-  let repositoryKey = $state('');
   let source = $state('');
   let defaultRef = $state('');
-  let pending = $state(false);
-  let requestError = $state<string | null>(null);
+  let active = false;
   let completionMessage = $state<string | null>(null);
-  let refreshError = $state<string | null>(null);
+  let refreshError = $state(false);
   let refreshingList = $state(false);
 
   async function retryList(): Promise<void> {
-    if (refreshingList) return;
+    if (!active || refreshingList || pending) return;
     refreshingList = true;
-    refreshError = null;
-    try { await refreshPageData(); }
-    catch { refreshError = 'Repositories could not be refreshed. Retry this page.'; }
+    try {
+      await refreshPageData();
+      refreshError = false;
+    } catch { refreshError = true; }
     finally { refreshingList = false; }
   }
 
   onMount(() => {
+    active = true;
+    const unsubscribe = browserSession.subscribe(checkSession);
     const key = takeUnregisteredNotice(data.workspaceId);
     if (key) completionMessage = `${key}: the saved registration was unregistered. A later registration under the same key is not affected. No Git, source directory, Workdir or SSH resources were deleted.`;
+    return () => { active = false; unsubscribe(); };
   });
 
   async function addRepository(event: SubmitEvent): Promise<void> {
     event.preventDefault();
-    if (pending || !canManageRepositories) return;
-    pending = true;
-    requestError = null;
+    checkSession();
+    const { workspaceId, authentication } = data;
+    if (!active || !authentication || pending || refreshingList || uncertainKey || !canManageRepositories) return;
     const request: CreateWorkspaceRepositoryRequest = {
       repository_key: repositoryKey,
       source,
       default_ref: defaultRef || null,
     };
-    const result = await createWorkspaceRepository(fetch, data.workspaceId, request);
-    if (result.data === null) {
-      requestError = result.error ?? 'Repository creation failed';
-      pending = false;
-      return;
-    }
+    const attempt: Creation = { key: repositoryKey, authentication, kind: 'pending' };
+    creations.set(workspaceId, attempt);
+    const result = await createWorkspaceRepository(fetch, workspaceId, request);
+    if (creations.get(workspaceId) !== attempt) return;
+    const kind = creationOutcome(workspaceId, request.repository_key, result);
+    creations.set(workspaceId, { ...attempt, kind });
+    if (!active || data.workspaceId !== workspaceId || !canManageRepositories) return;
+    if (kind === 'invalid' || kind === 'conflict') return;
     repositoryKey = '';
     source = '';
     defaultRef = '';
     showAddRepository = false;
-    await refreshPageData();
-    pending = false;
+    if (kind !== 'unknown') await retryList();
   }
 </script>
 
@@ -77,6 +110,16 @@
 </svelte:head>
 
 <section class="repositories-page" aria-labelledby="repositories-heading">
+  {#if !authenticated}
+    <h1 id="repositories-heading">Repositories</h1>
+    <p role="status">Refresh to verify your current access.</p>
+    {#if refreshError}<p role="alert">Access could not be verified.</p>{/if}
+    <div>
+      <button class="workspace-secondary-button" type="button" disabled={refreshingList} onclick={retryList}>
+        {refreshingList ? 'Refreshing…' : 'Refresh access'}
+      </button>
+    </div>
+  {:else}
   <header class="page-header-row">
     <div>
       <h1 id="repositories-heading">Repositories</h1>
@@ -86,7 +129,7 @@
         <a class="inline-link" href={workspaceRoute(data.workspaceId, '/settings/repository-access')}>Shared Repository Access</a>
       {/if}
       {#if canManageRepositories}
-        <button class="workspace-secondary-button" type="button" aria-expanded={showAddRepository} aria-controls="add-repository-form" disabled={pending} onclick={() => showAddRepository = !showAddRepository}>
+        <button class="workspace-secondary-button" type="button" aria-expanded={showAddRepository} aria-controls="add-repository-form" disabled={pending || refreshingList} onclick={() => showAddRepository = !showAddRepository}>
           {showAddRepository ? 'Close form' : 'Add Repository'}
         </button>
       {/if}
@@ -99,17 +142,17 @@
       <div class="settings-form-grid">
         <label>
           Repository key
-          <input bind:value={repositoryKey} required pattern="[a-z0-9]|[a-z0-9][a-z0-9-]*[a-z0-9]" maxlength="64" autocomplete="off" />
+          <input disabled={pending} bind:value={repositoryKey} required pattern="[a-z0-9]|[a-z0-9][a-z0-9\-]*[a-z0-9]" maxlength="64" autocomplete="off" />
           <small>1–64 lowercase letters, digits, or hyphens; no leading or trailing hyphen.</small>
         </label>
         <label class="settings-form-field-wide">
           Source
-          <input bind:value={source} required autocomplete="off" placeholder="/absolute/path or ssh://git@example.test/org/repository.git" />
+          <input disabled={pending} bind:value={source} required autocomplete="off" placeholder="/absolute/path or ssh://git@example.test/org/repository.git" />
           <small>Registration validates the source without accessing the filesystem or network.</small>
         </label>
         <label>
           Default ref
-          <input bind:value={defaultRef} maxlength="512" autocomplete="off" placeholder="main" />
+          <input disabled={pending} bind:value={defaultRef} maxlength="512" autocomplete="off" placeholder="main" />
         </label>
       </div>
       <p class="status-message">
@@ -117,27 +160,43 @@
         <a class="inline-link" href={workspaceRoute(data.workspaceId, '/settings/repository-access')}>Repository Access</a>.
       </p>
       <div class="settings-action-row">
-        <button type="submit" disabled={pending}>{pending ? 'Adding…' : 'Add Repository'}</button>
+        <button type="submit" disabled={pending || refreshingList || uncertainKey}>{pending ? 'Adding…' : 'Add Repository'}</button>
         <button type="button" disabled={pending} onclick={() => showAddRepository = false}>Cancel</button>
       </div>
     </form>
   {/if}
 
-  {#if requestError}
-    <p class="section-state error">{requestError}</p>
+  {#if creation}
+    <p class="creation" role={['unknown', 'invalid', 'denied', 'conflict'].includes(creation.kind) ? 'alert' : 'status'}>
+      <code>{creation.key}</code>:
+      {#if creation.kind === 'created'}Repository created.
+      {:else if creation.kind === 'existing'}A matching registration already existed.
+      {:else if creation.kind === 'unknown'}Creation outcome unknown. Check the current registration without resubmitting.
+      {:else if creation.kind === 'denied'}Registration denied. Check your access.
+      {:else if creation.kind === 'invalid'}Registration rejected. Check the key, source and default ref.
+      {:else if creation.kind === 'conflict'}Registration rejected. This key has a different registration.
+      {:else}Registering…{/if}
+    </p>
   {/if}
-
   {#if completionMessage}<p role="status">{completionMessage}</p>{/if}
-  {#if refreshError}<p role="alert" class="section-state error">{refreshError}</p>{/if}
-
-
-  {#if data.repositoriesError}
-    <p class="section-state error" role="alert">{data.repositoriesError}</p>
-    <button class="workspace-secondary-button" type="button" disabled={refreshingList} onclick={retryList}>{refreshingList ? 'Refreshing…' : 'Retry list'}</button>
-  {:else if !data.repositories}
-    <p class="section-state">Loading Repositories…</p>
+  {#if creation && !pending && !refreshError && !listUnavailable}
+    <div>
+      <button class="workspace-secondary-button" type="button" disabled={refreshingList} onclick={retryList}>Refresh list</button>
+    </div>
+  {/if}
+  {#if refreshingList}
+    <p role="status">Refreshing repository list…</p>
+  {/if}
+  {#if refreshError || listUnavailable || !data.repositories}
+    <p role="alert" class="section-state error">
+      {refreshError ? 'The repository list could not be refreshed.' : 'Repository list unavailable.'}
+      {#if !refreshError && data.repositoriesStatus} (HTTP {data.repositoriesStatus}){/if}
+    </p>
+    <div>
+      <button class="workspace-secondary-button" type="button" disabled={refreshingList || pending} onclick={retryList}>Retry list</button>
+    </div>
   {:else if data.repositories.items.length === 0}
-    <p class="section-state">No Repositories are registered.</p>
+    <p class="section-state">{creation ? 'No Repositories in the last loaded list.' : 'No Repositories are registered.'}</p>
   {:else}
     <!-- svelte-ignore a11y_no_noninteractive_tabindex (Keyboard users must be able to scroll this bounded comparison table.) -->
     <div class="settings-repository-table-wrap" role="region" aria-label="Registered Repositories" tabindex="0">
@@ -168,4 +227,9 @@
       </table>
     </div>
   {/if}
+  {/if}
 </section>
+
+<style>
+  .creation { margin: 0; overflow-wrap: anywhere; }
+</style>
