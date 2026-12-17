@@ -425,7 +425,7 @@ impl CompactionFeature {
             });
         }
         let Execution {
-            manifest,
+            mut manifest,
             fallback_client,
             prompts,
             protected_supply,
@@ -632,7 +632,10 @@ impl CompactionFeature {
             .as_ref()
             .and_then(|config| config.model.as_ref())
         {
-            Some(model_config) => crate::model_client::build_client(model_config)?,
+            Some(model_config) => {
+                manifest.model = model_config.clone();
+                crate::model_client::build_client(&manifest.model)?
+            }
             None => fallback_client,
         };
         let summary_client: Box<dyn LlmClient> = Box::new(ProtectedCompactorClient {

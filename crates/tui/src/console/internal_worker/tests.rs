@@ -169,6 +169,15 @@ async fn selected_child_snapshot_live_and_commands_use_independent_channels() {
     )
     .await;
     receive(&mut connection, &mut app).await;
+    // Parent snapshot triggers model discovery independently of child attachment.
+    let discovery = timeout(Duration::from_secs(2), root_peer.next())
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(matches!(
+        protocol::stream::decode_method(&discovery).unwrap(),
+        protocol::Method::ConfigList { .. }
+    ));
     assert!(
         connection.internal_worker.is_none(),
         "discovery must not fetch every child"

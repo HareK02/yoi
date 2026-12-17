@@ -1,4 +1,5 @@
 #![doc = include_str!("../README.md")]
+pub mod receipt;
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;

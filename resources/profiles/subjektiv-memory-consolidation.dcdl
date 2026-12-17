@@ -2,8 +2,8 @@ import "./base.dcdl" // {
     slug = "subjektiv-memory-consolidation";
     description = "Delegated subject Memory staging consolidation profile.";
     scope = "workspace_read";
-    model = { ref = "codex-oauth/gpt-6-luna"; };
-    engine = { reasoning = "medium"; instruction = "internal.subjektiv_memory_consolidation_system"; };
+    model = { ref = "codex-oauth/gpt-6-luna"; reasoning = "medium"; };
+    engine = { instruction = "internal.subjektiv_memory_consolidation_system"; };
     web = { enabled = false; };
 
     feature = {

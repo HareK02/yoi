@@ -382,7 +382,7 @@ async fn selected_builtin_job_executes_with_catalog_contract_and_only_result_too
     );
     assert_eq!(
         job.manifest.model.ref_.as_deref(),
-        Some("codex-oauth/gpt-5.6-luna")
+        Some("codex-oauth/gpt-6-luna")
     );
     assert_eq!(job.manifest.engine.max_turns.unwrap().get(), MAX_JOB_TURNS);
     assert!(job.manifest.scope.allow.is_empty());
@@ -416,6 +416,7 @@ async fn selected_builtin_job_executes_with_catalog_contract_and_only_result_too
             [SUBMIT_JOB_RESULT_TOOL]
         );
         assert_eq!(request.config.max_tokens, Some(MAX_JOB_TOKENS));
+        assert_eq!(serde_json::json!(request.config.reasoning), "medium");
     }
 }
 

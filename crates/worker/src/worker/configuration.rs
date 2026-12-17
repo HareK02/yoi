@@ -22,6 +22,12 @@ pub trait TypedConfigOwner<C: LlmClient, St: Store>: Send + Sync + 'static {
     fn descriptor(&self) -> protocol::ConfigDescriptor;
     fn initial_value(&self) -> Self::Value;
     fn validate(&self, value: &Self::Value) -> Result<(), String>;
+    fn selection(&self, input: &Value, _current: &protocol::ConfigState) -> Result<Value, String> {
+        let typed = serde_json::from_value(input.clone())
+            .map_err(|_| "setting value has the wrong type".to_string())?;
+        self.validate(&typed)?;
+        Ok(input.clone())
+    }
     fn prepare(
         &self,
         worker: &Worker<C, St>,
@@ -112,11 +118,7 @@ impl<C: LlmClient + 'static, St: Store + Clone + 'static> Worker<C, St> {
             Definition {
                 descriptor,
                 prepare_immediate,
-                validate: Arc::new(move |value| {
-                    let typed = serde_json::from_value(value.clone())
-                        .map_err(|_| "setting value has the wrong type".to_string())?;
-                    validator_owner.validate(&typed)
-                }),
+                validate: Arc::new(move |value, current| validator_owner.selection(value, current)),
             },
         );
         self.configuration
@@ -239,148 +241,9 @@ impl<C: LlmClient + 'static, St: Store + Clone + 'static> Worker<C, St> {
     }
 }
 
-struct MainModelOwner {
-    initial: String,
-    initial_model: manifest::ModelManifest,
-    models: BTreeMap<String, manifest::ModelManifest>,
-    choices: Vec<protocol::ConfigChoice>,
-}
-impl<St: Store + Clone + Send + Sync + 'static> TypedConfigOwner<Box<dyn LlmClient>, St>
-    for MainModelOwner
-{
-    type Value = String;
-    fn descriptor(&self) -> protocol::ConfigDescriptor {
-        protocol::ConfigDescriptor {
-            key: "core.model".into(),
-            owner: "core".into(),
-            value_schema: serde_json::json!({"type":"string"}),
-            writable: true,
-            apply_at: protocol::ConfigApplyAt::RunBoundary,
-            choices: self.choices.clone(),
-        }
-    }
-    fn initial_value(&self) -> String {
-        self.initial.clone()
-    }
-    fn restore(
-        &self,
-        _worker: &Worker<Box<dyn LlmClient>, St>,
-        _value: String,
-        recovery: &Value,
-    ) -> Result<PreparedConfig<Box<dyn LlmClient>, St>, String> {
-        Ok(PreparedConfig {
-            recovery: recovery.clone(),
-            apply: Box::new(|_| {}),
-        })
-    }
-    fn validate(&self, value: &String) -> Result<(), String> {
-        if self
-            .choices
-            .iter()
-            .any(|choice| choice.value.as_str() == Some(value.as_str()))
-        {
-            Ok(())
-        } else {
-            Err("model is not in the Runtime catalog".into())
-        }
-    }
-    fn prepare(
-        &self,
-        worker: &Worker<Box<dyn LlmClient>, St>,
-        value: String,
-    ) -> Result<PreparedConfig<Box<dyn LlmClient>, St>, String> {
-        let selected = if value == self.initial {
-            self.initial_model.clone()
-        } else {
-            self.models
-                .get(&value)
-                .cloned()
-                .ok_or_else(|| "model catalog selection unavailable".to_string())?
-        };
-        let resolved = crate::model_client::resolve_execution_model(&selected)
-            .map_err(|_| "model resolution failed".to_string())?;
-        // Freeze public execution parameters and credential references, not
-        // secret material. Catalog/endpoint changes cannot rewrite past use.
-        let pinned = crate::model_client::resolved_model_snapshot(&resolved);
-        let client = crate::model_client::build_client_from_config(&resolved)
-            .map_err(|_| "model client/credential preparation failed".to_string())?;
-        worker
-            .engine()
-            .validate_client_change(&client, worker.session.history())?;
-        let recovery = serde_json::to_value(&pinned).unwrap();
-        Ok(PreparedConfig {
-            recovery,
-            apply: Box::new(move |worker| {
-                if let Some(service) = worker.following_memory_model.as_ref() {
-                    service.refresh_following_model(pinned.clone(), client.clone());
-                }
-                worker.engine_mut().replace_client(client);
-                worker.usage_history.lock().unwrap().clear();
-                worker.manifest.model = pinned;
-                worker.apply_prune_from_manifest();
-            }),
-        })
-    }
-}
-impl<St: Store + Clone + Send + Sync + 'static> Worker<Box<dyn LlmClient>, St> {
-    pub(crate) fn install_model_configuration(&mut self) -> Result<(), WorkerError> {
-        let initial = self
-            .configuration
-            .journal
-            .lock()
-            .unwrap()
-            .states
-            .get("core.model")
-            .and_then(|state| state.effective.as_str())
-            .map(str::to_owned)
-            .unwrap_or_else(|| {
-                self.manifest
-                    .model
-                    .ref_
-                    .clone()
-                    .unwrap_or_else(|| self.manifest.model.model_id.clone().unwrap_or_default())
-            });
-        let mut choices: Vec<protocol::ConfigChoice> = manifest::model_catalog::load_models()
-            .map_err(|_| WorkerError::InvalidState("Runtime model catalog unavailable".into()))?
-            .into_iter()
-            .map(|model| {
-                let reference = format!("{}/{}", model.provider, model.id);
-                protocol::ConfigChoice {
-                    label: reference.clone(),
-                    value: Value::String(reference),
-                }
-            })
-            .collect();
-        if !choices
-            .iter()
-            .any(|choice| choice.value.as_str() == Some(initial.as_str()))
-        {
-            choices.push(protocol::ConfigChoice {
-                label: initial.clone(),
-                value: Value::String(initial.clone()),
-            });
-        }
-        let models = choices
-            .iter()
-            .filter_map(|choice| choice.value.as_str())
-            .map(|reference| {
-                (
-                    reference.to_string(),
-                    manifest::ModelManifest {
-                        ref_: Some(reference.to_string()),
-                        ..Default::default()
-                    },
-                )
-            })
-            .collect();
-        self.register_config_owner(MainModelOwner {
-            initial,
-            initial_model: self.manifest.model.clone(),
-            models,
-            choices,
-        })
-    }
-}
+mod model;
+#[cfg(test)]
+use model::MainModelOwner;
 
 impl<C: LlmClient, St: Store> Worker<C, St> {
     pub(crate) fn configuration_checkpoint(&self) -> Option<LogEntry> {

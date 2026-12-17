@@ -181,6 +181,8 @@ where
         let mut result_feature =
             crate::feature::builtin::backend_job_result::BackendJobResultFeature::new(
                 workspace_client.clone(),
+                binding.clone(),
+                worker.feature_external_storage(super::backend_job_result::STORAGE_NAMESPACE),
             );
         if binding.subjektiv_consolidation {
             let surface = crate::feature::builtin::memory_surface_lifecycle::SubjektivSurfaceLifecycleFeature::for_host(
