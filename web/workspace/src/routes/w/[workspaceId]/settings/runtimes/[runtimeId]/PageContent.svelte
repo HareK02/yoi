@@ -259,7 +259,7 @@
 
   async function saveRuntimeMetadata(event: SubmitEvent): Promise<void> {
     event.preventDefault();
-    if (busyAction !== null || !data.runtimeDetail) return;
+    if (busyAction !== null || unavailable || !data.runtimeDetail) return;
 
     requestError = null;
     successMessage = null;
@@ -482,8 +482,11 @@
         });
       } catch (error) {
         if (!current()) return;
-        if ((error instanceof RuntimeRemovalError || error instanceof RuntimeControlHttpError) &&
-            (error.status === 401 || error.status === 403)) hiddenDetail = source;
+        // 登録交代後は世代条件のない設定更新も後継登録に届くため、旧詳細を使わせない。
+        if (error instanceof RuntimeRemovalError || error instanceof RuntimeControlHttpError) {
+          if (error.status === 401 || error.status === 403 ||
+              (error instanceof RuntimeRemovalError && error.issue === 'stale_binding')) hiddenDetail = source;
+        }
         if (error instanceof RuntimeRemovalError &&
             (error.issue === 'active_workers' || error.issue === 'rejected')) pendingRemoval = null;
         reportRemoval(removalNotice(error));

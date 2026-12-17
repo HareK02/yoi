@@ -245,6 +245,13 @@ Deno.test("Runtime removal uses one DELETE and reports only failures", async () 
           assertEquals(writes, []);
           continue;
         }
+        const edit = button("Edit Runtime");
+        const save = button("Save Runtime settings");
+        if (scenario === "stale" || scenario === "rejected") {
+          await edit.click();
+          await page.getByLabel("Label", { exact: true }).fill("Old label");
+          assert(await save.isEnabled());
+        }
         const confirmation = page.getByLabel("Confirm Runtime ID");
         await confirmation.fill("another");
         assert(await remove.isDisabled());
@@ -326,13 +333,18 @@ Deno.test("Runtime removal uses one DELETE and reports only failures", async () 
           }
           assertEquals(await button("Check current registration").count(), 0);
           assertEquals(await button("Check access").count(), 0);
-          if (["denied", "preflight", "session"].includes(scenario)) {
+          if (["denied", "preflight", "session", "stale"].includes(scenario)) {
             assert(!(await region.innerText()).includes("SHA256:current"));
           } else if (scenario !== "goto") {
             await has("Identity and binding");
           }
           await capture("result");
-          if (scenario === "rejected") {
+          if (scenario === "stale") {
+            assertEquals(await edit.count(), 0);
+            assertEquals(await save.count(), 0);
+            assertEquals(await remove.count(), 0);
+          } else if (scenario === "rejected") {
+            assert(await save.isEnabled());
             assert(await button("Test").isEnabled());
             assertEquals(await confirmation.inputValue(), "");
             assert(await remove.isDisabled());
