@@ -119,7 +119,24 @@ function publish(store: ReturnType<typeof catalog>, items: Worker[]) {
     catalogRefreshing: false,
   }));
 }
+const auth = vi.hoisted(() => ({ generation: 1, account: "account-a" }));
+vi.mock("#lib/workspace/auth/session-state.ts", () => ({
+  browserSession: {
+    get verifiedGeneration() { return auth.generation; },
+    get snapshot() {
+      return { kind: "ready", value: { session: { kind: "authenticated" }, actor: { account_id: auth.account } } };
+    },
+    subscribe(listener: (snapshot: unknown) => void) {
+      listener(this.snapshot);
+      return () => {};
+    },
+  },
+}));
+
 afterEach(() => {
+  auth.generation++;
+  auth.account = "account-a";
+  sessionStorage.clear();
   cleanup();
   shared.stores.clear();
   vi.clearAllMocks();
@@ -544,6 +561,7 @@ test.each(["unavailable", "observed"] as const)(
         ? Response.json({
           workspace_id: "page-test",
           runtime_id: "runtime-a",
+          batch_id: JSON.parse(String(_init?.body)).batch_id,
           executed_at: "2026-12-09T00:00:01Z",
           results: [{ target_id: cleanupPlan.workers[0].target_id, action: "worker_delete", status: "accepted", message: "", removal }],
           plan_after: cleanupPlan,
@@ -566,6 +584,7 @@ test.each(["unavailable", "observed"] as const)(
     expect(operations[0][0]).toBe("/api/w/page-test/runtimes/runtime-a/cleanup-executions");
     expect(operations[0][1]?.method).toBe("POST");
     expect(JSON.parse(String(operations[0][1]?.body))).toEqual({
+      batch_id: expect.stringMatching(/^[0-9a-f-]{36}$/),
       expected_plan_digest: cleanupPlan.digest,
       worker_target_ids: [cleanupPlan.workers[0].target_id],
       workdir_target_ids: [],
@@ -762,4 +781,111 @@ test.each([
   } finally {
     unsubscribe();
   }
+});
+
+function execution(body: string, status: string, extra = {}) {
+  const original = JSON.parse(body);
+  return Response.json({
+    batch_id: original.batch_id,
+    workspace_id: "page-test",
+    runtime_id: "runtime-a",
+    executed_at: "2026-12-09T00:00:01Z",
+    results: [{ target_id: original.worker_target_ids[0], operation_id: "op-1", status, message: "owner explanation" }],
+    diagnostics: [],
+    plan_after_error: "plan_unavailable",
+    ...extra,
+  });
+}
+
+test("lost deletion response: reload with no row, check only the original request, never overwrite deletion", async () => {
+  const store = catalog();
+  const endpoint = "/api/w/page-test/runtimes/runtime-a/cleanup-executions";
+  const posts: { url: string; body: string }[] = [];
+  vi.stubGlobal("fetch", vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+    if (init?.method !== "POST") return Response.json(plan("before"));
+    const body = String(init.body);
+    posts.push({ url: String(input), body });
+    if (posts.length === 1) throw new Error("private transport details");
+    if (posts.length === 2) return execution(body, "deleted", { batch_error: "batch_interrupted" });
+    if (posts.length === 3) return execution(body, "unknown");
+    return Response.json({ message: "private response details" }, { status: 403 });
+  }));
+  const view = render(WorkersPage, { data: data() });
+  publish(store, [worker({ pinned: false })]);
+  await fireEvent.click(await screen.findByRole("button", { name: "Delete Catalog worker" }));
+  await screen.findByText(/Deletion outcome unknown/);
+  expect(screen.queryByText(/private/)).toBeNull();
+  view.unmount();
+  publish(store, []);
+  auth.generation++;
+  auth.account = "account-b";
+  const other = render(WorkersPage, { data: data() });
+  expect(screen.queryByText("Check deletion result")).toBeNull();
+  other.unmount();
+  auth.account = "account-a";
+  auth.generation++;
+  render(WorkersPage, { data: data() });
+  await screen.findByText("No Workers are visible.");
+  const check = await screen.findByRole("button", { name: "Check deletion result" });
+  expect(posts).toHaveLength(1);
+  expect(screen.getByText("digest-before")).toBeTruthy();
+  await fireEvent.click(check);
+  const status = await screen.findByRole("status");
+  await waitFor(() => expect(status.textContent).toContain("Worker deleted"));
+  expect(status.textContent).toContain("plan_unavailable");
+  expect(status.textContent).toContain("batch_interrupted");
+  expect(screen.getByText("op-1")).toBeTruthy();
+  await fireEvent.click(check);
+  await screen.findByText(/last confirmed result/);
+  expect(status.textContent).toContain("Worker deleted");
+  await fireEvent.click(check);
+  await waitFor(() => expect(posts).toHaveLength(4));
+  expect(status.textContent).toContain("Worker deleted");
+  expect(status.textContent).not.toContain("private");
+  const { body } = posts[0];
+  expect(posts).toEqual([{ url: endpoint, body }, ...Array(3).fill({ url: `${endpoint}/lookup`, body })]);
+  expect(shared.refresh).not.toHaveBeenCalled();
+});
+
+test.each([
+  ["rejected", "Worker deletion rejected"],
+  ["not_started", "Worker deletion not started"],
+  ["unknown", "Outcome unknown"],
+  ["deleted", "Worker deleted"],
+])("%s survives post-plan and catalog observation failure", async (status, expected) => {
+  const store = catalog();
+  shared.refresh.mockRejectedValueOnce(new Error("private"));
+  vi.stubGlobal("fetch", vi.fn(async (_input: RequestInfo | URL, init?: RequestInit) =>
+    init?.method === "POST" ? execution(String(init.body), status) : Response.json(plan())
+  ));
+  render(WorkersPage, { data: data() });
+  publish(store, [worker({ pinned: false })]);
+  await fireEvent.click(await screen.findByRole("button", { name: "Delete Catalog worker" }));
+  await waitFor(() => expect(shared.refresh).toHaveBeenCalledOnce());
+  const receipt = screen.getByRole("status").textContent;
+  expect(receipt).toContain(expected);
+  expect(receipt).toContain("owner explanation");
+  expect(receipt).toContain("plan_unavailable");
+  let alerts: unknown[] = [];
+  workspaceAlerts.subscribe((value) => { alerts = value; })();
+  expect(alerts).toContainEqual(expect.objectContaining({ level: "warning", message: expect.stringMatching(/refresh Workers/) }));
+  expect(JSON.stringify(alerts)).not.toMatch(/private|Worker deletion failed/);
+});
+
+test.each([
+  { batch_id: "other" }, { runtime_id: "other" }, { workspace_id: "other" },
+  { results: [] },
+  { results: [{ target_id: "other", status: "deleted", message: "private" }] },
+  { results: [{ target_id: "target-plan-1", action: "workdir_record_delete", status: "deleted", message: "private" }] },
+])("cleanup cannot attribute unrelated or missing results: %j", async (extra) => {
+  const store = catalog();
+  vi.stubGlobal("fetch", vi.fn(async (_input: RequestInfo | URL, init?: RequestInit) =>
+    init?.method === "POST" ? execution(String(init.body), "deleted", extra) : Response.json(plan())
+  ));
+  render(WorkersPage, { data: data() });
+  publish(store, [worker({ pinned: false })]);
+  await fireEvent.click(await screen.findByRole("button", { name: "Delete Catalog worker" }));
+  const receipt = await screen.findByRole("status");
+  await waitFor(() => expect(receipt.textContent).toMatch(/Deletion unconfirmed/));
+  expect(receipt.textContent).not.toMatch(/private|Worker deleted/);
 });

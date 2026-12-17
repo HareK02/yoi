@@ -138,10 +138,9 @@ use server_api::{
     RepositorySshConnectionProbeRequest, RepositorySshConnectionProbeResponse,
     RepositorySshConnectionTrustState, RepositorySshCredential, RepositorySshHostKeyCandidate,
     RepositorySshHostTrust, RepositorySshPublicKey, RequestActor,
-    RotateRepositorySshCredentialRequest, RuntimeCleanupExecutionResponse,
-    RuntimeCleanupExecutionResult, RuntimeCleanupPlanResponse, RuntimeConnectionTestFailureKind,
-    RuntimeConnectionTestResponse, RuntimeConnectionTestStatus, RuntimeManagementSummary,
-    RuntimeRemovalOperationResponse,
+    RotateRepositorySshCredentialRequest, RuntimeCleanupPlanResponse,
+    RuntimeConnectionTestFailureKind, RuntimeConnectionTestResponse, RuntimeConnectionTestStatus,
+    RuntimeManagementSummary, RuntimeRemovalOperationResponse,
     RuntimeRemovalOperationState as ApiRuntimeRemovalOperationState, RuntimeTrustAuditAction,
     RuntimeTrustAuditEntry, RuntimeTrustKeyRevealResponse, RuntimeTrustKeyState,
     RuntimeTrustKeyStatus, UpdateRemoteRuntimeRequest, UpdateWorkspaceMetadataRequest,
@@ -2568,6 +2567,7 @@ impl WorkerRemovalFailure {
 
 #[derive(Clone)]
 struct WorkerRemovalService {
+    cleanup_child: Option<runtime_cleanup::ChildBinding>,
     workspace_id: String,
     journal_storage: crate::WorkspaceFeatureStorage,
     journal_registration: crate::RegisteredFeature,
@@ -2586,6 +2586,7 @@ struct WorkerRemovalService {
 impl WorkerRemovalService {
     fn new(api: &WorkspaceApi) -> Self {
         Self {
+            cleanup_child: None,
             workspace_id: api.config.workspace_id.clone(),
             worker_authority: subject_authorization::WorkerAuthorityView::from(api),
             journal_storage: api.feature_storage.clone(),
@@ -2657,8 +2658,12 @@ impl WorkerRemovalService {
                     &server_api::control_failure::ControlBoundary,
                     error_contract::Budget::new(16384, 16384),
                 )
-                && *failure.facts().cause()
-                    == protocol::control_failure::RuntimeControlCause::RemovalStoreUnavailable
+                && matches!(
+                    *failure.facts().cause(),
+                    protocol::control_failure::RuntimeControlCause::RemovalStoreUnavailable
+                        | protocol::control_failure::RuntimeControlCause::RemovalNotStopped
+                        | protocol::control_failure::RuntimeControlCause::RemovalBlocked
+                )
             {
                 return Err(Error::RuntimeControlFailed {
                     runtime_id: candidate.runtime_id.clone(),
@@ -3156,6 +3161,9 @@ impl WorkerRemovalService {
                 "Saved Worker removal changed or disappeared; refresh the cleanup plan",
             ));
         }
+        if let (Some(child), Some(plan)) = (&self.cleanup_child, &recovered_plan) {
+            child.bind(plan)?;
+        }
         let expected_removal = job_cleanup_owner
             .map(|owner| {
                 owner
@@ -3417,6 +3425,9 @@ impl WorkerRemovalService {
             Ok(plan) => plan,
             Err(error) => return WorkerRemovalFailure::before_retention_response(error),
         };
+        if let Some(child) = &self.cleanup_child {
+            child.bind(&plan)?;
+        }
         // A Blocked diagnostic plan cannot pass prepare and has no Runtime child.
         // Keep continuity pinned for every executable/uncertain child, not a Hold.
         if let Some(owner) = job_cleanup_owner
@@ -9098,6 +9109,9 @@ fn generated_workspace_contract_router(service: ServerApiContractService) -> Rou
         .merge(server_api::server_api_axum::runtime_cleanup_execute(
             service.clone(),
         ))
+        .merge(server_api::server_api_axum::runtime_cleanup_lookup(
+            service.clone(),
+        ))
         .merge(server_api::server_api_axum::runtime_worker_input_alias(
             service.clone(),
         ))
@@ -13135,6 +13149,25 @@ impl server_api::ServerApi for ServerApiContractService {
         validate_workspace_scope(&api, &workspace_id)
             .map_err(ApiError::into_repository_api_error)?;
         execute_runtime_cleanup_with_context(&api, &runtime_id, request, &operation_context)
+            .await
+            .map_err(ApiError::into_repository_api_error)
+    }
+
+    async fn runtime_cleanup_lookup(
+        &self,
+        context: server_api::ServerRequestContext,
+        workspace_id: String,
+        runtime_id: String,
+        request: server_api::ExecuteRuntimeCleanupRequest,
+    ) -> std::result::Result<
+        server_api::RuntimeCleanupExecutionResponse,
+        server_api::RepositoryApiError,
+    > {
+        let api = self.workspace_api()?.clone();
+        let operation_context = WorkerOperationContext::from_request_async(&api, &context).await?;
+        validate_workspace_scope(&api, &workspace_id)
+            .map_err(ApiError::into_repository_api_error)?;
+        runtime_cleanup::lookup(&api, &runtime_id, request, &operation_context)
             .await
             .map_err(ApiError::into_repository_api_error)
     }
@@ -31158,193 +31191,13 @@ async fn execute_runtime_cleanup(
     api: &WorkspaceApi,
     runtime_id: &str,
     request: ExecuteRuntimeCleanupRequest,
-) -> ApiResult<RuntimeCleanupExecutionResponse> {
+) -> ApiResult<server_api::RuntimeCleanupExecutionResponse> {
     execute_runtime_cleanup_with_context(api, runtime_id, request, &WorkerOperationContext::Backend)
         .await
 }
 
-async fn execute_runtime_cleanup_with_context(
-    api: &WorkspaceApi,
-    runtime_id: &str,
-    request: ExecuteRuntimeCleanupRequest,
-    context: &WorkerOperationContext,
-) -> ApiResult<RuntimeCleanupExecutionResponse> {
-    if matches!(context, WorkerOperationContext::WorkerControl { .. }) {
-        return Err(Error::WorkspacePermissionDenied(
-            "Worker control uses target-bound WorkerRemove authority, not aggregate cleanup".into(),
-        )
-        .into());
-    }
-
-    context.authorize_workspace(api).await?;
-    let plan_api = api.clone();
-    let plan_runtime = runtime_id.to_owned();
-    let plan = api
-        .host_executors
-        .host()?
-        .run(move || build_runtime_cleanup_plan(&plan_api, &plan_runtime))
-        .await?;
-    // Rebuild the actual candidate set immediately before executing. The digest
-    // binds targets, dependencies and blockers; per-target authority is checked again below.
-    if request.expected_plan_digest != plan.digest {
-        return Err(cleanup_api_error(
-            runtime_id,
-            "workspace_cleanup_plan_stale",
-            "cleanup candidates or blockers changed; refresh the preview before executing",
-        ));
-    }
-    let worker_targets: HashSet<_> = request.worker_target_ids.iter().cloned().collect();
-    let workdir_targets: HashSet<_> = request.workdir_target_ids.iter().cloned().collect();
-    let mut results = Vec::new();
-
-    for candidate in plan
-        .workers
-        .iter()
-        .filter(|candidate| worker_targets.contains(candidate.target_id.as_str()))
-    {
-        let worker = RuntimeWorkerRef::new(
-            candidate.runtime_id.clone(),
-            candidate.runtime_worker_id.clone(),
-        );
-        if let Some(reason) = &candidate.blocking_reason {
-            return Err(cleanup_api_error(
-                runtime_id,
-                "workspace_cleanup_worker_blocked",
-                reason,
-            ));
-        }
-        if candidate.pinned {
-            return Err(cleanup_api_error(
-                runtime_id,
-                "workspace_cleanup_worker_pinned",
-                "pinned Worker/history cannot be deleted",
-            ));
-        }
-        parse_runtime_worker_id_for_registry(&candidate.runtime_worker_id)?;
-        let removal = WorkspaceWorker::resolve_async(api, &worker.runtime_id, &worker.worker_id)
-            .await?
-            .delete_from_plan(context, candidate)
-            .await?;
-        if removal.removed {
-            api.workdir_session_locks
-                .lock()
-                .expect("Workdir session lock registry poisoned")
-                .remove(&worker);
-        }
-        results.push(RuntimeCleanupExecutionResult {
-            target_id: candidate.target_id.clone(),
-            action: candidate.action.clone(),
-            status: if removal.removed { "deleted" } else if removal.state == Some(server_api::WorkerRemovalState::Held) { "held" } else { "waiting" }.into(),
-            message: if removal.removed { "Worker deleted from Runtime and Backend registry" }
-                else { "Removal intent retained; source release awaits confirmed execution termination and history handoff" }.into(),
-            removal: removal.observation(),
-        });
-    }
-
-    for candidate in plan
-        .workdirs
-        .iter()
-        .filter(|candidate| workdir_targets.contains(candidate.target_id.as_str()))
-    {
-        if let Some(reason) = &candidate.blocking_reason {
-            return Err(cleanup_api_error(
-                runtime_id,
-                "workspace_cleanup_workdir_blocked",
-                reason,
-            ));
-        }
-        match candidate.action {
-            CleanupTargetKind::WorkdirDirtyDiscard => {
-                results.push(RuntimeCleanupExecutionResult {
-                    target_id: candidate.target_id.clone(),
-                    action: candidate.action.clone(),
-                    status: "retained".to_string(),
-                    removal: None,
-                    message:
-                        "Dirty or unknown Workdir was retained; forced deletion is not supported"
-                            .to_string(),
-                });
-            }
-            CleanupTargetKind::WorkdirCleanCleanup | CleanupTargetKind::WorkdirRecordDelete => {
-                let removal_api = api.clone();
-                let removal_candidate = candidate.clone();
-                let requester = format!("runtime-cleanup:{runtime_id}");
-                let removal = api
-                    .host_executors
-                    .host()?
-                    .run(move || {
-                        execute_workdir_removal(
-                            &removal_api,
-                            removal_candidate.workdir_id.as_str(),
-                            &requester,
-                            &format!("cleanup target {}", removal_candidate.target_id),
-                            &uuid::Uuid::now_v7().to_string(),
-                        )
-                    })
-                    .await?;
-                let (status, message) = match removal.disposition {
-                    WorkingDirectoryRemovalDisposition::Removed => (
-                        "deleted",
-                        "Workdir removed through the durable Backend operation",
-                    ),
-                    WorkingDirectoryRemovalDisposition::Retained => (
-                        "retained",
-                        "Workdir retained after live authority revalidation",
-                    ),
-                    WorkingDirectoryRemovalDisposition::AttentionRequired => (
-                        "attention_required",
-                        "Workdir removal requires attention and may be retried",
-                    ),
-                };
-                results.push(RuntimeCleanupExecutionResult {
-                    target_id: candidate.target_id.clone(),
-                    action: candidate.action.clone(),
-                    status: status.to_string(),
-                    removal: None,
-                    message: removal.failure_category.as_deref().map_or_else(
-                        || message.to_string(),
-                        |category| {
-                            format!("{category}: {}", workdir_removal_failure_guidance(category))
-                        },
-                    ),
-                });
-            }
-            CleanupTargetKind::WorkerDelete => {
-                return Err(cleanup_api_error(
-                    runtime_id,
-                    "workspace_cleanup_invalid_target_kind",
-                    "worker delete action cannot be executed as a Workdir target",
-                ));
-            }
-        }
-    }
-
-    let requested_target_count = worker_targets.len() + workdir_targets.len();
-    if requested_target_count > 0 && results.len() != requested_target_count {
-        return Err(cleanup_api_error(
-            runtime_id,
-            "workspace_cleanup_target_not_executed",
-            "one or more selected cleanup targets were not present in the current cleanup plan",
-        ));
-    }
-
-    let plan_api = api.clone();
-    let plan_runtime = runtime_id.to_owned();
-    let plan_after = api
-        .host_executors
-        .host()?
-        .run(move || build_runtime_cleanup_plan(&plan_api, &plan_runtime))
-        .await?;
-    let executed_at = now_registry_timestamp();
-    Ok(RuntimeCleanupExecutionResponse {
-        workspace_id: api.config.workspace_id.clone(),
-        runtime_id: runtime_id.to_string(),
-        executed_at,
-        results,
-        diagnostics: plan_after.diagnostics.clone(),
-        plan_after,
-    })
-}
+mod runtime_cleanup;
+use runtime_cleanup::execute as execute_runtime_cleanup_with_context;
 
 fn cleanup_api_error(runtime_id: &str, code: &str, message: &str) -> ApiError {
     Error::RuntimeOperationFailed {
@@ -31647,7 +31500,7 @@ async fn scoped_execute_runtime_cleanup(
     State(api): State<WorkspaceApi>,
     AxumPath(path): AxumPath<ScopedRuntimePath>,
     Json(request): Json<ExecuteRuntimeCleanupRequest>,
-) -> ApiResult<Json<RuntimeCleanupExecutionResponse>> {
+) -> ApiResult<Json<server_api::RuntimeCleanupExecutionResponse>> {
     validate_workspace_scope(&api, &path.workspace_id)?;
     let response = execute_runtime_cleanup(&api, path.runtime_id.as_str(), request).await?;
     Ok(Json(response))
@@ -40480,7 +40333,7 @@ mod tests {
     mod worker_drive_tests;
     mod worker_launch_policy_api_tests;
     mod worker_list_tests;
-    mod worker_operations_tests;
+    pub(super) mod worker_operations_tests;
     mod worker_protocol_tests;
     mod worker_registry_access_tests;
     mod workspace_admission_tests;
@@ -58600,7 +58453,7 @@ mod tests {
         assert_eq!(scoped_workspace_id("/api/workspace"), None);
     }
 
-    fn init_clean_git_workspace(path: &std::path::Path) {
+    pub(super) fn init_clean_git_workspace(path: &std::path::Path) {
         for args in [
             vec!["init", "--initial-branch=develop"],
             vec!["config", "user.email", "test@example.invalid"],
@@ -60407,7 +60260,7 @@ mod tests {
         (api, execution)
     }
 
-    async fn test_api(workspace_root: impl Into<PathBuf>) -> WorkspaceApi {
+    pub(super) async fn test_api(workspace_root: impl Into<PathBuf>) -> WorkspaceApi {
         test_api_with_recording_backend(workspace_root).await.0
     }
 
@@ -62084,7 +61937,7 @@ mod tests {
         seed_cleanup_workdir_for_runtime(api, workdir_id, "runtime-test", status, cleanliness);
     }
 
-    fn seed_cleanup_workdir_for_runtime(
+    pub(super) fn seed_cleanup_workdir_for_runtime(
         api: &WorkspaceApi,
         workdir_id: &str,
         runtime_id: &str,
@@ -65226,6 +65079,7 @@ mod tests {
         // Change the candidate set after preview, without changing the requested target.
         seed_cleanup_worker(&api, 2, "normal");
         let stale = ExecuteRuntimeCleanupRequest {
+            batch_id: uuid::Uuid::new_v4().to_string(),
             expected_plan_digest: plan.digest.clone(),
             worker_target_ids: vec![target.clone()],
             workdir_target_ids: Vec::new(),
@@ -65242,6 +65096,7 @@ mod tests {
         let refreshed = build_runtime_cleanup_plan(&api, "runtime-test").unwrap();
         assert_ne!(plan.digest, refreshed.digest);
         let pinned = ExecuteRuntimeCleanupRequest {
+            batch_id: uuid::Uuid::new_v4().to_string(),
             expected_plan_digest: refreshed.digest,
             worker_target_ids: vec![target],
             workdir_target_ids: Vec::new(),
@@ -65348,11 +65203,10 @@ mod tests {
         assert_ne!(recreated.worker_id, worker.worker_id);
     }
 
-    #[tokio::test]
-    async fn cleanup_http_entry_publishes_atomic_catalog_removal_without_runtime_event() {
-        let workspace = tempfile::tempdir().unwrap();
-        init_clean_git_workspace(workspace.path());
-        let api = test_api(workspace.path()).await;
+    pub(super) async fn stopped_cleanup_target(
+        api: &WorkspaceApi,
+        workspace: &tempfile::TempDir,
+    ) -> RuntimeWorkerRef {
         let spawned = spawn_workspace_worker_as_owner(
             &api,
             EMBEDDED_WORKER_RUNTIME_ID,
@@ -65420,6 +65274,15 @@ mod tests {
         // Deliberately drop Runtime observation delivery: catalog removal itself
         // must drive every connected Workspace subscription.
         api.worker_projection.shutdown();
+        worker
+    }
+
+    #[tokio::test]
+    async fn cleanup_http_entry_publishes_atomic_catalog_removal_without_runtime_event() {
+        let workspace = tempfile::tempdir().unwrap();
+        init_clean_git_workspace(workspace.path());
+        let api = test_api(workspace.path()).await;
+        let worker = stopped_cleanup_target(&api, &workspace).await;
         let worker_id = worker.worker_id.clone();
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = listener.local_addr().unwrap();
@@ -65454,6 +65317,7 @@ mod tests {
             .find(|candidate| candidate.worker_id == worker_id)
             .unwrap();
         let request = ExecuteRuntimeCleanupRequest {
+            batch_id: uuid::Uuid::new_v4().to_string(),
             expected_plan_digest: plan.digest,
             worker_target_ids: vec![candidate.target_id.clone()],
             workdir_target_ids: Vec::new(),
@@ -65657,6 +65521,7 @@ mod tests {
             .target_id
             .clone();
         let missing_confirmation = ExecuteRuntimeCleanupRequest {
+            batch_id: uuid::Uuid::new_v4().to_string(),
             expected_plan_digest: plan.digest.clone(),
             worker_target_ids: Vec::new(),
             workdir_target_ids: vec![dirty_target],
@@ -65673,6 +65538,7 @@ mod tests {
                 .is_some()
         );
         let delete_removed = ExecuteRuntimeCleanupRequest {
+            batch_id: uuid::Uuid::new_v4().to_string(),
             expected_plan_digest: plan.digest,
             worker_target_ids: Vec::new(),
             workdir_target_ids: vec![removed_target],

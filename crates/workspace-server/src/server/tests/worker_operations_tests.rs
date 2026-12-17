@@ -70,7 +70,9 @@ fn operation_cleanup_candidate(identity: &RuntimeWorkerRef) -> CleanupWorkerCand
     }
 }
 
-async fn browser_operation_context(api: &WorkspaceApi) -> (WorkerOperationContext, String) {
+pub(in crate::server) async fn browser_operation_context(
+    api: &WorkspaceApi,
+) -> (WorkerOperationContext, String) {
     seed_test_api_token(api.store.as_ref(), "worker-operation-browser");
     seed_test_workspace_member(api, "worker-operation-browser").await;
     let token = "worker-operation-browser-session";
@@ -907,6 +909,7 @@ async fn generic_management_aliases_cannot_bypass_worker_grants_or_target_bound_
             TEST_WORKSPACE_ID.into(),
             "offline-runtime".into(),
             ExecuteRuntimeCleanupRequest {
+                batch_id: uuid::Uuid::new_v4().to_string(),
                 expected_plan_digest: "irrelevant".into(),
                 worker_target_ids: Vec::new(),
                 workdir_target_ids: Vec::new(),
@@ -1045,6 +1048,7 @@ async fn browser_protocol_connection_and_cleanup_reject_cookie_origin_mismatch()
         &api,
         EMBEDDED_WORKER_RUNTIME_ID,
         ExecuteRuntimeCleanupRequest {
+            batch_id: uuid::Uuid::new_v4().to_string(),
             expected_plan_digest: "irrelevant".into(),
             worker_target_ids: Vec::new(),
             workdir_target_ids: Vec::new(),

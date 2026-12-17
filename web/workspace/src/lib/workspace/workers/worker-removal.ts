@@ -35,7 +35,8 @@ export function removalDescription(removal: WorkerRemovalObservation): string {
 
 export type WorkerDeletionOutcome =
   | { removed: true }
-  | { removed: false; removal: WorkerRemovalObservation };
+  | { removed: false; removal: WorkerRemovalObservation }
+  | { removed: false; status: string };
 
 /** Cleanup status and the saved removal observation must both confirm deletion. */
 export function workerDeletionOutcome(
@@ -43,11 +44,11 @@ export function workerDeletionOutcome(
 ): WorkerDeletionOutcome {
   if (result?.removal) return { removed: false, removal: result.removal };
   if (result?.status === "deleted") return { removed: true };
-  throw new Error(result?.message || "Worker deletion was not completed");
+  return { removed: false, status: result?.status ?? "unknown" };
 }
 
 export function deletionNotice(outcome: WorkerDeletionOutcome): {
-  level: "info" | "warning";
+  level: "info" | "warning" | "error";
   title: string;
   message: string;
 } {
@@ -56,6 +57,19 @@ export function deletionNotice(outcome: WorkerDeletionOutcome): {
       level: "info",
       title: "Worker deleted",
       message: "Worker deleted",
+    };
+  }
+  if ("status" in outcome) {
+    const { status } = outcome;
+    const title = status === "rejected" ? "Worker deletion rejected"
+      : status === "not_started" ? "Worker deletion not started"
+      : status === "accepted" ? "Worker removal accepted"
+      : "Worker deletion unconfirmed";
+    return {
+      level: status === "rejected" ? "error" : "warning",
+      title,
+      message: status === "unknown" ? "Outcome unknown. Check the original request in Workers."
+        : `${title} (${status}).`,
     };
   }
   return {

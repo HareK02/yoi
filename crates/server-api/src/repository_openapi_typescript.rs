@@ -1141,6 +1141,13 @@ fn validate_runtime_operations(
             &[("200", "RuntimeCleanupExecutionResponse")],
         ),
         runtime_operation(
+            "/api/w/{workspace_id}/runtimes/{runtime_id}/cleanup-executions/lookup",
+            "post",
+            "runtime_cleanup_lookup",
+            Some("ExecuteRuntimeCleanupRequest"),
+            &[("200", "RuntimeCleanupExecutionResponse")],
+        ),
+        runtime_operation(
             "/api/runtimes/{runtime_id}/workers/{worker_id}/input",
             "post",
             "runtime_worker_input_alias",

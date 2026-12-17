@@ -2,7 +2,8 @@
   import { untrack } from 'svelte';
   import Spinner from '#lib/workspace/console/Spinner.svelte';
   import WorkerRemovalStatus from '#lib/workspace/workers/WorkerRemovalStatus.svelte';
-  import { deletionNotice } from '#lib/workspace/workers/worker-removal.ts';
+  import { cleanupNotice, needsCleanupCheck } from '#lib/workspace/workers/cleanup.ts';
+  import { cleanupSession } from '#lib/workspace/workers/cleanup-session.ts';
   import { workerConsoleHref } from '#lib/workspace/resource-links.ts';
   import { pushWorkspaceAlert } from '#lib/workspace/alerts/store.ts';
   import {
@@ -48,6 +49,8 @@
   let menuElement = $state<HTMLElement | null>(null);
   let menuTrigger = $state<HTMLButtonElement | null>(null);
   let restoreRetries = $state<Record<string, RestoreRequest>>({});
+  const session = $derived(cleanupSession(workspaceId));
+  const cleanups = $derived($session);
   let busyAction = $state<{ workerKey: string; kind: WorkerActionKind } | null>(null);
   let visibleWorkers = $derived(
     visibleWorkersForSidebar(workers, {
@@ -170,22 +173,21 @@
   }
 
   async function deleteWorker(worker: SidebarWorker) {
-    if (busyAction || !canDeleteSidebarWorker(worker)) return;
+    const history = cleanups;
+    if (busyAction || !history || !canDeleteSidebarWorker(worker) || needsCleanupCheck($cleanups ?? [], worker)) return;
     const scope = actionScope();
     closeWorkerMenu();
     busyAction = { workerKey: workerKey(worker), kind: 'delete' };
     try {
-      const outcome = await deleteSidebarWorker(scope.workspaceId, worker, (input, init) => {
-        if (!scope.isCurrent()) throw new Error('Worker action is no longer current');
-        return fetch(input, init);
-      });
-      if (!scope.isCurrent()) return;
-      await refreshWorkspaceWorkers(scope.workspaceId);
-      if (!scope.isCurrent()) return;
-      const notice = deletionNotice(outcome);
+      const outcome = await deleteSidebarWorker(history, worker, fetch, scope.isCurrent);
+      if (!scope.isCurrent() || !history.current()) return;
+      const notice = cleanupNotice(outcome);
       pushWorkspaceAlert(notice.level, notice.message, { title: notice.title });
+      await refreshWorkspaceWorkers(scope.workspaceId).catch(() => {
+        if (scope.isCurrent() && history.current()) pushWorkspaceAlert('warning', 'Could not refresh Workers. Check deletion results in Workers.');
+      });
     } catch (cause) {
-      if (!scope.isCurrent()) return;
+      if (!scope.isCurrent() || !history.current()) return;
       const notice = deletionErrorNotice(cause, worker.resource_key);
       pushWorkspaceAlert('error', notice.message, { title: notice.title });
     } finally {
@@ -236,6 +238,9 @@
     {/if}
   </div>
 
+  {#if $cleanups?.length && currentPath !== `/w/${workspaceId}/workers`}
+    <a class="section-action" href={`/w/${workspaceId}/workers`}>Check deletion results</a>
+  {/if}
   {#if loading}
     <p class="section-state">Checking workers…</p>
   {:else if workers.length === 0}
@@ -317,7 +322,7 @@
                 class="danger"
                 type="button"
                 role="menuitem"
-                disabled={busyAction !== null || !canDeleteSidebarWorker(worker)}
+                disabled={busyAction !== null || !cleanups || !canDeleteSidebarWorker(worker) || needsCleanupCheck($cleanups ?? [], worker)}
                 onclick={() => deleteWorker(worker)}
               >
                 {isBusy(worker, 'delete') ? 'Deleting…' : 'Delete'}

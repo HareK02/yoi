@@ -3174,6 +3174,9 @@
       "ExecuteRuntimeCleanupRequest": {
         "additionalProperties": false,
         "properties": {
+          "batch_id": {
+            "type": "string"
+          },
           "confirm_dirty_discard_target_ids": {
             "default": [],
             "items": {
@@ -3200,6 +3203,7 @@
           }
         },
         "required": [
+          "batch_id",
           "expected_plan_digest"
         ],
         "type": "object"
@@ -13259,6 +13263,15 @@
       "RuntimeCleanupExecutionResponse": {
         "additionalProperties": false,
         "properties": {
+          "batch_error": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "batch_id": {
+            "type": "string"
+          },
           "diagnostics": {
             "items": {
               "$ref": "#/components/schemas/Diagnostic"
@@ -13269,7 +13282,20 @@
             "type": "string"
           },
           "plan_after": {
-            "$ref": "#/components/schemas/RuntimeCleanupPlanResponse"
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/RuntimeCleanupPlanResponse"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "plan_after_error": {
+            "type": [
+              "string",
+              "null"
+            ]
           },
           "results": {
             "items": {
@@ -13289,7 +13315,7 @@
           "runtime_id",
           "executed_at",
           "results",
-          "plan_after",
+          "batch_id",
           "diagnostics"
         ],
         "type": "object"
@@ -13298,10 +13324,23 @@
         "additionalProperties": false,
         "properties": {
           "action": {
-            "$ref": "#/components/schemas/CleanupTargetKind"
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/CleanupTargetKind"
+              },
+              {
+                "type": "null"
+              }
+            ]
           },
           "message": {
             "type": "string"
+          },
+          "operation_id": {
+            "type": [
+              "string",
+              "null"
+            ]
           },
           "removal": {
             "anyOf": [
@@ -13322,7 +13361,6 @@
         },
         "required": [
           "target_id",
-          "action",
           "status",
           "message"
         ],
@@ -26441,7 +26479,7 @@
   "info": {
     "title": "Yoi Server API",
     "version": "0.1.0",
-    "x-yoi-source-digest": "sha256:ce96c52fd76dc7f85cbf110b26192cd6d4ad7f5a1ea7ded7ec5331b4a4ca68f5"
+    "x-yoi-source-digest": "sha256:b11d3499ffb88ca713453f136ea810c9df90b24351235a1cb72112070bd14f0e"
   },
   "openapi": "3.1.0",
   "paths": {
@@ -41280,6 +41318,198 @@
     "/api/w/{workspace_id}/runtimes/{runtime_id}/cleanup-executions": {
       "post": {
         "operationId": "runtime_cleanup_execute",
+        "parameters": [
+          {
+            "explode": false,
+            "in": "path",
+            "name": "workspace_id",
+            "required": true,
+            "schema": {
+              "$ref": "#/components/schemas/string"
+            },
+            "style": "simple"
+          },
+          {
+            "explode": false,
+            "in": "path",
+            "name": "runtime_id",
+            "required": true,
+            "schema": {
+              "$ref": "#/components/schemas/string"
+            },
+            "style": "simple"
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ExecuteRuntimeCleanupRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RuntimeCleanupExecutionResponse"
+                }
+              }
+            },
+            "description": "Successful response"
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RepositoryApiError"
+                }
+              },
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RepositoryProblemPublicationSchema"
+                }
+              }
+            },
+            "description": "Error response"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RepositoryApiError"
+                }
+              },
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RepositoryProblemPublicationSchema"
+                }
+              }
+            },
+            "description": "Error response"
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RepositoryApiError"
+                }
+              },
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RepositoryProblemPublicationSchema"
+                }
+              }
+            },
+            "description": "Error response"
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RepositoryApiError"
+                }
+              },
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RepositoryProblemPublicationSchema"
+                }
+              }
+            },
+            "description": "Error response"
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RepositoryApiError"
+                }
+              },
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RepositoryProblemPublicationSchema"
+                }
+              }
+            },
+            "description": "Error response"
+          },
+          "500": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RepositoryApiError"
+                }
+              },
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RepositoryProblemPublicationSchema"
+                }
+              }
+            },
+            "description": "Error response"
+          },
+          "502": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RepositoryApiError"
+                }
+              },
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RepositoryProblemPublicationSchema"
+                }
+              }
+            },
+            "description": "Error response"
+          },
+          "503": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RepositoryApiError"
+                }
+              },
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RepositoryProblemPublicationSchema"
+                }
+              }
+            },
+            "description": "Error response"
+          },
+          "504": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RepositoryApiError"
+                }
+              },
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RepositoryProblemPublicationSchema"
+                }
+              }
+            },
+            "description": "Error response"
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          },
+          {
+            "browserSession": []
+          }
+        ]
+      }
+    },
+    "/api/w/{workspace_id}/runtimes/{runtime_id}/cleanup-executions/lookup": {
+      "post": {
+        "operationId": "runtime_cleanup_lookup",
         "parameters": [
           {
             "explode": false,

@@ -149,6 +149,7 @@ Deno.test("Worker removal receipts retain Workers and expose saved progress afte
             let active = -1;
             let deleted = false;
             let mutations = 0;
+            let original: string | null = null;
             let canonicalOperation: string | null = null;
             let blockingReason: string | null = null;
             const plan = () => ({
@@ -198,6 +199,7 @@ Deno.test("Worker removal receipts retain Workers and expose saved progress afte
             await page.route(
               "**/api/w/*/runtimes/runtime-a/cleanup-executions",
               (route) => {
+                original = route.request().postData();
                 mutations++;
                 if (active >= 1) deleted = true;
                 else active++;
@@ -206,6 +208,7 @@ Deno.test("Worker removal receipts retain Workers and expose saved progress afte
                   json: {
                     workspace_id: workspace,
                     runtime_id: "runtime-a",
+                    batch_id: route.request().postDataJSON().batch_id,
                     executed_at: "2026-01-01T00:00:01Z",
                     results: [{
                       target_id: "worker-target",
@@ -220,6 +223,25 @@ Deno.test("Worker removal receipts retain Workers and expose saved progress afte
                 });
               },
             );
+            await page.route("**/api/w/*/runtimes/runtime-a/cleanup-executions/lookup", (route) => {
+              assertEquals(route.request().method(), "POST");
+              assertEquals(route.request().postData(), original);
+              return route.fulfill({ json: {
+                batch_id: route.request().postDataJSON().batch_id,
+                workspace_id: workspace,
+                runtime_id: "runtime-a",
+                executed_at: "2026-01-01T00:00:01Z",
+                results: [{
+                  target_id: "worker-target",
+                  action: "worker_delete",
+                  status: "accepted",
+                  message: "",
+                  removal: observations[active],
+                }],
+                plan_after_error: "plan_unavailable",
+                diagnostics: [],
+              } });
+            });
             const sendEvents = new Set<(payload: unknown) => void>();
             const streamWorker = {
               worker_id: worker.worker_id,
@@ -421,6 +443,9 @@ Deno.test("Worker removal receipts retain Workers and expose saved progress afte
               await page.locator("main").getByText("Removal waiting", {
                 exact: true,
               }).waitFor();
+              assertEquals(mutations, 1);
+              await page.getByRole("button", { name: "Check deletion result" }).click();
+              await page.locator("main").getByText(/Post-cleanup plan unavailable: plan_unavailable/).waitFor();
               assertEquals(mutations, 1);
               await capture("waiting-reload", documentStatus);
               // Change the saved intent observation, not a new user mutation.

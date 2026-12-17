@@ -715,19 +715,33 @@ function executionResult(
   const item = object(value, path);
   exactKeys(
     item,
-    ["target_id", "action", "status", "message"],
-    ["removal"],
+    ["target_id", "status", "message"],
+    ["action", "operation_id", "removal"],
     path,
   );
   return {
     target_id: boundedString(item.target_id, `${path}.target_id`),
-    action: targetKind(item.action, `${path}.action`),
+    action: item.action == null ? item.action : targetKind(item.action, `${path}.action`),
+    operation_id: item.operation_id === undefined
+      ? undefined
+      : boundedString(item.operation_id, `${path}.operation_id`),
     status: boundedString(item.status, `${path}.status`),
     message: boundedString(item.message, `${path}.message`, true),
     removal: item.removal == null
       ? item.removal as null | undefined
       : parseWorkerRemovalObservation(item.removal, `${path}.removal`),
   };
+}
+
+// 事後の一覧は操作の証拠ではない。読み取れない一覧を採用せず、対象ごとの receipt は残す。
+function cleanupPlanAfter(value: unknown) {
+  if (value == null) return value;
+  try {
+    return parseRuntimeCleanupPlan(value);
+  } catch (cause) {
+    if (cause instanceof RuntimeWorkerValidationError) return null;
+    throw cause;
+  }
 }
 
 export function parseRuntimeCleanupExecution(
@@ -741,13 +755,20 @@ export function parseRuntimeCleanupExecution(
       "runtime_id",
       "executed_at",
       "results",
-      "plan_after",
+      "batch_id",
       "diagnostics",
     ],
-    [],
+    ["plan_after", "plan_after_error", "batch_error"],
     "Runtime cleanup execution",
   );
   return {
+    batch_id: boundedString(item.batch_id, "Runtime cleanup execution.batch_id"),
+    batch_error: item.batch_error === undefined
+      ? undefined
+      : boundedString(item.batch_error, "Runtime cleanup execution.batch_error"),
+    plan_after_error: item.plan_after_error === undefined
+      ? undefined
+      : boundedString(item.plan_after_error, "Runtime cleanup execution.plan_after_error"),
     workspace_id: boundedString(
       item.workspace_id,
       "Runtime cleanup execution.workspace_id",
@@ -767,7 +788,7 @@ export function parseRuntimeCleanupExecution(
     ).map(
       (entry, index) => executionResult(entry, `Runtime cleanup execution.results[${index}]`),
     ),
-    plan_after: parseRuntimeCleanupPlan(item.plan_after),
+    plan_after: cleanupPlanAfter(item.plan_after),
     diagnostics: diagnostics(
       item.diagnostics,
       "Runtime cleanup execution.diagnostics",

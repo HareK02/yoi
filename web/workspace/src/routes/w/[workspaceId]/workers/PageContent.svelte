@@ -1,15 +1,15 @@
 <script lang="ts">
   import { untrack } from 'svelte';
   import WorkerRemovalStatus from '#lib/workspace/workers/WorkerRemovalStatus.svelte';
-  import { workerDeletionOutcome, deletionNotice } from '#lib/workspace/workers/worker-removal.ts';
+  import { cleanupNotice, needsCleanupCheck } from '#lib/workspace/workers/cleanup.ts';
+  import { cleanupSession } from '#lib/workspace/workers/cleanup-session.ts';
   import WorkerDriveGrants from '#lib/workspace/drive-grants/WorkerDriveGrants.svelte';
-  import { runtimeControlHttpError } from '#lib/workspace/failure/runtime-control.ts';
+  import CleanupReceipts from '#lib/workspace/workers/CleanupReceipts.svelte';
   import { deletionErrorNotice, canDeleteSidebarWorker as canDeleteWorker, canRestoreWorker, createRestoreRequest, restoreWorkspaceWorker, restoreNotice, restoreErrorNotice, type RestoreRequest } from '#lib/workspace/sidebar/worker-actions.ts';
   import { workspaceWorkersStore, refreshWorkspaceWorkers } from '#lib/workspace/sidebar/worker-subscription.ts';
   import { pushWorkspaceAlert } from '#lib/workspace/alerts/store.ts';
   import { workspaceApiPath } from '#lib/workspace/api/http.ts';
   import {
-    parseRuntimeCleanupExecution,
     parseRuntimeCleanupPlan,
     parseWorkerRetentionResponse,
   } from '#lib/workspace/api/runtime-workers.ts';
@@ -29,6 +29,8 @@
   let cleanupPlans = $state<Record<string, RuntimeCleanupPlanResponse>>({});
   let workers = $state<Worker[]>([]);
   let restoreRetries = $state<Record<string, RestoreRequest>>({});
+  const session = $derived(cleanupSession(data.workspaceId));
+  const cleanups = $derived($session);
   let busyAction = $state<{ workerKey: string; kind: WorkerActionKind } | null>(null);
 
   let lifetime = 0;
@@ -124,15 +126,17 @@
     runtimeId: string,
     scope = actionScope(),
     epoch = cleanupEpoch,
-  ): Promise<void> {
+  ): Promise<boolean | undefined> {
     if (!scope.isCurrent() || catalogRefreshing || cleanupEpoch !== epoch) return;
     const response = await fetch(
       workspaceApiPath(scope.workspaceId, `/runtimes/${encodeURIComponent(runtimeId)}/cleanup-plan`),
     );
-    if (!response.ok) return;
+    if (!response.ok) return false;
     const plan = parseRuntimeCleanupPlan(await response.json());
+    if (plan.workspace_id !== scope.workspaceId || plan.runtime_id !== runtimeId) return false;
     if (!scope.isCurrent() || catalogRefreshing || cleanupEpoch !== epoch) return;
     cleanupPlans = { ...cleanupPlans, [runtimeId]: plan };
+    return true;
   }
 
   async function restoreWorker(worker: Worker, retry = false): Promise<void> {
@@ -207,7 +211,7 @@
   }
 
   function canDeleteCandidate(worker: Worker, candidate: CleanupWorkerCandidate): boolean {
-    return candidate.action === 'worker_delete' &&
+    return !!cleanups && !needsCleanupCheck($cleanups ?? [], worker) && candidate.action === 'worker_delete' &&
       candidate.runtime_id === worker.runtime_id && candidate.runtime_worker_id === worker.worker_id &&
       !worker.pinned && !candidate.pinned && !candidate.running_linked && !candidate.blocking_reason &&
       (canDeleteWorker(worker) || isDeletionRecovery(worker, candidate));
@@ -215,42 +219,29 @@
 
   async function deleteWorker(worker: Worker, candidate: CleanupWorkerCandidate): Promise<void> {
     const plan = cleanupPlans?.[worker.runtime_id];
-    if (!plan || busyAction || !canDeleteCandidate(worker, candidate) || cleanupCandidate(worker) !== candidate) return;
+    const history = cleanups;
+    if (!history || !plan || busyAction || !canDeleteCandidate(worker, candidate) || cleanupCandidate(worker) !== candidate) return;
     const scope = actionScope();
     busyAction = { workerKey: workerKey(worker), kind: 'delete' };
     cleanupPlans = {};
     ++cleanupEpoch;
     try {
-      const response = await fetch(
-        workspaceApiPath(scope.workspaceId, `/runtimes/${encodeURIComponent(worker.runtime_id)}/cleanup-executions`),
-        {
-          method: 'POST',
-          headers: { 'content-type': 'application/json' },
-          body: JSON.stringify({
-
-            expected_plan_digest: plan.digest,
-            worker_target_ids: [candidate.target_id],
-            workdir_target_ids: [],
-            confirm_dirty_discard_target_ids: [],
-          }),
-        },
-      );
-      if (!response.ok && response.headers.get('content-type')?.split(';')[0].trim().toLowerCase() === 'application/problem+json') {
-        throw await runtimeControlHttpError(response, candidate);
-      }
-      const payload = await response.json().catch(() => null);
-      if (!scope.isCurrent()) return;
-      if (!response.ok) throw new Error(errorMessage(payload, response.statusText));
-      const execution = parseRuntimeCleanupExecution(payload);
-      const result = execution.results.find((entry) => entry.target_id === candidate.target_id);
-      const outcome = workerDeletionOutcome(result);
-      const notice = deletionNotice(outcome);
+      const receipt = await history.execute(worker, plan, candidate);
+      if (!scope.isCurrent() || !history.current()) return;
+      const notice = cleanupNotice(receipt);
       pushWorkspaceAlert(notice.level, notice.message, { title: notice.title });
-      await refreshWorkspaceWorkers(scope.workspaceId);
-      if (!scope.isCurrent()) return;
-      await refreshCleanupPlan(worker.runtime_id, scope);
+      try {
+        await refreshWorkspaceWorkers(scope.workspaceId);
+        if (!scope.isCurrent() || !history.current()) return;
+        const refreshed = await refreshCleanupPlan(worker.runtime_id, scope);
+        if (refreshed === false && scope.isCurrent() && history.current()) {
+          pushWorkspaceAlert('warning', 'Could not refresh the cleanup plan. Deletion results are shown separately.');
+        }
+      } catch {
+        if (scope.isCurrent() && history.current()) pushWorkspaceAlert('warning', 'Could not refresh Workers or cleanup plan. Check deletion results in Workers.');
+      }
     } catch (error) {
-      if (!scope.isCurrent()) return;
+      if (!scope.isCurrent() || !history.current()) return;
       const notice = deletionErrorNotice(error, worker.resource_key);
       pushWorkspaceAlert('error', notice.message, { title: notice.title });
     } finally {
@@ -298,6 +289,8 @@
     </div>
     <a class="section-action" href={`/w/${data.workspaceId}/workers/new`}>New Worker</a>
   </header>
+
+  {#if cleanups}<CleanupReceipts {cleanups} />{/if}
 
   {#if !catalogReady && data.workersError}
     <p class="section-state error">{data.workersError}</p>

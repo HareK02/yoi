@@ -3087,6 +3087,21 @@ pub trait ServerApi {
     ) -> Result<RuntimeCleanupExecutionResponse, RepositoryApiError>;
 
     #[post(
+        "/api/w/{workspace_id}/runtimes/{runtime_id}/cleanup-executions/lookup",
+        status = 200,
+        error_status = 400,
+        additional_error_statuses = [401, 403, 404, 409, 500, 502, 503, 504],
+        bearer_auth = true,
+        browser_auth = true, client_error_hook = true, additional_error_content_types = ["application/problem+json"])]
+    async fn runtime_cleanup_lookup(
+        &self,
+        #[extension] context: ServerRequestContext,
+        #[path] workspace_id: String,
+        #[path] runtime_id: String,
+        #[body] request: ExecuteRuntimeCleanupRequest,
+    ) -> Result<RuntimeCleanupExecutionResponse, RepositoryApiError>;
+
+    #[post(
         "/api/runtimes/{runtime_id}/workers/{worker_id}/input",
         status = 200,
         error_status = 400,
@@ -10455,6 +10470,7 @@ pub struct RuntimeCleanupPlanResponse {
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct ExecuteRuntimeCleanupRequest {
+    pub batch_id: String,
     pub expected_plan_digest: String,
     #[serde(default)]
     pub worker_target_ids: Vec<String>,
@@ -10468,7 +10484,10 @@ pub struct ExecuteRuntimeCleanupRequest {
 #[serde(deny_unknown_fields)]
 pub struct RuntimeCleanupExecutionResult {
     pub target_id: String,
-    pub action: CleanupTargetKind,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub action: Option<CleanupTargetKind>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub operation_id: Option<String>,
     pub status: String,
     pub message: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -10482,7 +10501,13 @@ pub struct RuntimeCleanupExecutionResponse {
     pub runtime_id: String,
     pub executed_at: String,
     pub results: Vec<RuntimeCleanupExecutionResult>,
-    pub plan_after: RuntimeCleanupPlanResponse,
+    pub batch_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub batch_error: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub plan_after_error: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub plan_after: Option<RuntimeCleanupPlanResponse>,
     pub diagnostics: Vec<Diagnostic>,
 }
 

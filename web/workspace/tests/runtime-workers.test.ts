@@ -87,6 +87,7 @@ Deno.test("Runtime cleanup parsers accept the generated exact response shapes", 
   );
 
   const execution = parseRuntimeCleanupExecution({
+    batch_id: crypto.randomUUID(),
     workspace_id: "workspace-a",
     runtime_id: "runtime-a",
     executed_at: "2026-09-01T00:01:00Z",
@@ -867,4 +868,39 @@ Deno.test("Restore owner-produced wire preserves Session cause, cleanup and pers
       payload.result.control_explanation,
     "owner explanation did not reach display",
   );
+});
+
+Deno.test("cleanup keeps mixed Worker and Workdir receipts independent of batch and plan errors", () => {
+  const wire = {
+    workspace_id: "workspace-a",
+    runtime_id: "runtime-a",
+    batch_id: crypto.randomUUID(),
+    executed_at: "2026-09-01T00:01:00Z",
+    batch_error: "count_mismatch",
+    plan_after_error: "plan_unavailable",
+    results: [
+      { target_id: "a", action: "worker_delete", operation_id: "op-a", status: "deleted", message: "" },
+      { target_id: "b", action: null, status: "rejected", message: "blocked" },
+      {
+        target_id: "c", action: "worker_delete", status: "accepted", message: "",
+        removal: { operation_id: "op-c", state: "waiting", phase: "input_handoff", cause: "job_pending" },
+      },
+      { target_id: "d", action: "workdir_record_delete", status: "unknown", message: "not observed" },
+      { target_id: "e", status: "not_started", message: "interrupted" },
+    ],
+    diagnostics: [],
+  };
+  for (const response of [wire, { ...wire, plan_after: null }]) {
+    const batch = parseRuntimeCleanupExecution(response);
+    assert(batch.batch_id === wire.batch_id && batch.batch_error === wire.batch_error, "batch mismatch");
+    assert(!batch.plan_after && batch.plan_after_error === wire.plan_after_error, "plan error lost");
+    assert(batch.results.length === 5, "partial results lost");
+    for (const [i, result] of batch.results.entries()) {
+      assert(result.status === wire.results[i].status && result.message === wire.results[i].message, "result changed");
+    }
+    assert(batch.results[0].operation_id === "op-a" && batch.results[2].removal?.state === "waiting", "operation lost");
+  }
+  assertThrows(() => parseRuntimeCleanupExecution({ ...wire, batch_id: "" }), "batch_id");
+  assertThrows(() => parseRuntimeCleanupExecution({ ...wire, plan_after_error: 123 }), "plan_after_error");
+  assertThrows(() => parseRuntimeCleanupExecution({ ...wire, results: [{ ...wire.results[0], operation_id: {} }] }), "operation_id");
 });

@@ -957,10 +957,20 @@ impl WorkspaceWorker {
 
     /// The caller owns the full cleanup-plan digest check. The removal service
     /// rechecks live assignment/retention/use at its existing commit boundary.
+    #[cfg(test)]
     pub(super) async fn delete_from_plan(
         &self,
         context: &WorkerOperationContext,
         candidate: &CleanupWorkerCandidate,
+    ) -> ApiResult<server_api::WorkerRemoveResponse> {
+        self.delete_cleanup_target(context, candidate, None).await
+    }
+
+    pub(super) async fn delete_cleanup_target(
+        &self,
+        context: &WorkerOperationContext,
+        candidate: &CleanupWorkerCandidate,
+        child: Option<runtime_cleanup::ChildBinding>,
     ) -> ApiResult<server_api::WorkerRemoveResponse> {
         let _guard = self.authorize_operation(context, "remove").await?;
         if candidate.runtime_id != self.identity.runtime_id
@@ -971,9 +981,9 @@ impl WorkspaceWorker {
             )
             .into());
         }
-        WorkerRemovalService::new(&self.api)
-            .execute_cleanup_removal(candidate)
-            .await
+        let mut service = WorkerRemovalService::new(&self.api);
+        service.cleanup_child = child;
+        service.execute_cleanup_removal(candidate).await
     }
 
     pub(crate) async fn connect_event_subscription(

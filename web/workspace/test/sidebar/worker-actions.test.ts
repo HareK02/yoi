@@ -1,3 +1,4 @@
+import { type CleanupReceipt, WorkerCleanups } from "../../src/lib/workspace/workers/cleanup.ts";
 import {
   controlProblem,
   controlProblemResponse,
@@ -65,6 +66,10 @@ const worker = {
   worker_id: "worker /",
   state: "running",
 } as Worker;
+
+function cleanupHistory() {
+  return new WorkerCleanups("team", "account", { getItem: () => null, setItem() {} }, () => true);
+}
 
 function jsonResponse(payload: unknown, status = 200): Response {
   return new Response(JSON.stringify(payload), {
@@ -329,6 +334,7 @@ Deno.test("sidebar Delete executes the authoritative runtime cleanup plan", asyn
     return jsonResponse({
       workspace_id: "team",
       runtime_id: worker.runtime_id,
+      batch_id: JSON.parse(String(init?.body)).batch_id,
       executed_at: "2026-01-01T00:00:01Z",
       results: [{
         target_id: "worker-target",
@@ -350,14 +356,17 @@ Deno.test("sidebar Delete executes the authoritative runtime cleanup plan", asyn
     });
   }) as typeof fetch;
 
-  await deleteSidebarWorker("team", { ...worker, state: "stopped" }, fetchFn);
+  await deleteSidebarWorker(cleanupHistory(), { ...worker, state: "stopped" }, fetchFn);
 
   assertEquals(requests.map((request) => request.url), [
     "/api/w/team/runtimes/runtime%20%2F/cleanup-plan",
     "/api/w/team/runtimes/runtime%20%2F/cleanup-executions",
   ]);
   assertEquals(requests[1]?.init?.method, "POST");
+  const { batch_id } = JSON.parse(String(requests[1]?.init?.body));
+  assert(/^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/.test(batch_id));
   assertEquals(JSON.parse(String(requests[1]?.init?.body)), {
+    batch_id,
     expected_plan_digest: "digest-7",
     worker_target_ids: ["worker-target"],
     workdir_target_ids: [],
@@ -394,7 +403,7 @@ Deno.test("sidebar Delete reports cleanup-plan blocking reasons", async () => {
     )) as typeof fetch;
 
   await assertRejects(
-    () => deleteSidebarWorker("team", { ...worker, state: "stopped" }, fetchFn),
+    () => deleteSidebarWorker(cleanupHistory(), { ...worker, state: "stopped" }, fetchFn),
     "Worker is pinned",
   );
 });
@@ -599,6 +608,7 @@ Deno.test("sidebar Delete accepts HTTP 202 but retains the Worker and saved oper
       cause: state === "held" ? "job_failed" as const : "job_pending" as const,
     };
     const receipt = {
+      batch_id: "",
       workspace_id: "team",
       runtime_id: worker.runtime_id,
       executed_at: "2026-01-01T00:00:01Z",
@@ -613,18 +623,20 @@ Deno.test("sidebar Delete accepts HTTP 202 but retains the Worker and saved oper
       diagnostics: [],
     };
     const requests: string[] = [];
-    const fetchFn = ((input: RequestInfo | URL) => {
+    const fetchFn = ((input: RequestInfo | URL, init?: RequestInit) => {
       requests.push(String(input));
+      if (init?.body) receipt.batch_id = JSON.parse(String(init.body)).batch_id;
       return Promise.resolve(
         Response.json(requests.length === 1 ? plan : receipt, {
           status: requests.length === 1 ? 200 : 202,
         }),
       );
     }) as typeof fetch;
-    const outcome = await deleteSidebarWorker("team", {
+    const entry = await deleteSidebarWorker(cleanupHistory(), {
       ...worker,
       state: "stopped",
     }, fetchFn);
+    const outcome = workerDeletionOutcome(entry.result);
     assertEquals(outcome, { removed: false, removal });
     assertEquals(requests.length, 2); // No polling or retrying mutations.
     const notice = deletionNotice(outcome);
@@ -991,7 +1003,7 @@ async function sidebarDeleteFailure(response: Response, savedOperation: string |
     return response;
   }) as typeof fetch;
   const target = { ...worker, worker_id: removalWorkerId, state: "stopped" };
-  const error = await deleteSidebarWorker("team", target, request).catch((cause: unknown) => cause);
+  const error = await deleteSidebarWorker(cleanupHistory(), target, request).catch((cause: unknown) => cause);
   assert(error instanceof RuntimeControlHttpError, "expected a control error");
   assertEquals(posts, 1);
   return { error, notice: deletionErrorNotice(error, "W-1") };
@@ -1030,4 +1042,63 @@ Deno.test("sidebar Delete cannot attribute another target or saved operation to 
     assert(notice.message.includes("not been confirmed"));
     assert(!notice.message.includes(removal.operation_ref));
   }
+});
+
+Deno.test("cleanup needs durable original intent before sending and keeps separate lookups even when another target fails", async () => {
+  const storage = new Map<string, string>();
+  function history(writable = true) {
+    return new WorkerCleanups("team", "account", {
+      getItem: (key) => storage.get(key) ?? null,
+      setItem(key, value) {
+        if (!writable) throw new Error("storage unavailable");
+        storage.set(key, value);
+      },
+    }, () => true);
+  }
+  const calls: string[] = [];
+  const fetchFn = (async (input: RequestInfo | URL, init?: RequestInit) => {
+    if (init?.method !== "POST") throw new Error("unexpected plan refresh");
+    const body = String(init.body);
+    calls.push(body);
+    assert([...storage.values()].some((value) => value.includes(body)), "not saved before POST");
+    const { batch_id, worker_target_ids: [target_id] } = JSON.parse(body);
+    if (calls.length === 2) throw new Error("transport interrupted");
+    if (calls.length > 2) assert(String(input).endsWith("/cleanup-executions/lookup"));
+    return jsonResponse({
+      workspace_id: "team", runtime_id: worker.runtime_id, batch_id, diagnostics: [],
+      executed_at: "2026-01-01T00:00:01Z",
+      results: [{ target_id, status: target_id === "a" ? "deleted" : "rejected", message: "safe explanation" }],
+      plan_after: { malformed: true },
+    });
+  }) as typeof fetch;
+  const execute = (store: WorkerCleanups, id: string) => {
+    const candidate = {
+      runtime_id: worker.runtime_id, runtime_worker_id: id, worker_id: id, target_id: id,
+      action: "worker_delete" as const, reason: "stopped", pinned: false, running_linked: false,
+      linked_workdir_ids: [], removal_operation_id: null, retention_state: "normal",
+    };
+    return store.execute({ ...worker, worker_id: id }, {
+      workspace_id: "team", runtime_id: worker.runtime_id, digest: `digest-${id}`,
+      generated_at: "2026-01-01T00:00:00Z", workers: [candidate], workdirs: [], diagnostics: [],
+    }, candidate, fetchFn);
+  };
+  await assertRejects(() => execute(history(false), "a"), "not sent");
+  assertEquals(calls.length, 0);
+  const store = history();
+  const first = await execute(store, "a");
+  await assertRejects(() => execute(store, "b"), "outcome unknown");
+  assertEquals(first.result?.status, "deleted");
+  assertEquals(first.planError, "not observed");
+  const restored = history();
+  await assertRejects(() => execute(restored, "b"), "original deletion");
+  const entries = () => {
+    let data: CleanupReceipt[] = [];
+    restored.subscribe((value) => data = value)();
+    return data;
+  };
+  assert(entries().every((entry) => !entry.result), "results must come from authorized lookup");
+  for (const entry of entries()) await restored.lookup(entry, fetchFn);
+  assertEquals(entries().map((entry) => entry.result?.status), ["rejected", "deleted"]);
+  assert(JSON.parse(calls[0]).batch_id !== JSON.parse(calls[1]).batch_id);
+  assertEquals(calls, [calls[0], calls[1], calls[1], calls[0]]);
 });

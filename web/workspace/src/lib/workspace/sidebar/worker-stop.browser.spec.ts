@@ -35,7 +35,24 @@ vi.mock("#lib/workspace/multiplexer.ts", () => ({
   }),
 }));
 
+const auth = vi.hoisted(() => ({ generation: 1, account: "account-a" }));
+vi.mock("#lib/workspace/auth/session-state.ts", () => ({
+  browserSession: {
+    get verifiedGeneration() { return auth.generation; },
+    get snapshot() {
+      return { kind: "ready", value: { session: { kind: "authenticated" }, actor: { account_id: auth.account } } };
+    },
+    subscribe(listener: (snapshot: unknown) => void) {
+      listener(this.snapshot);
+      return () => {};
+    },
+  },
+}));
+
 afterEach(() => {
+  auth.generation++;
+  auth.account = "account-a";
+  sessionStorage.clear();
   cleanup();
   disposeWorkspaceWorkersStore("stop-test");
   disposeWorkspaceWorkersStore("next-test");
@@ -402,7 +419,19 @@ test("sidebar Delete cannot proceed to execution when its cleanup plan arrives a
   ).toBe(true);
   await view.rerender({ workspaceId: "next-test" });
   clearWorkspaceAlerts();
-  resolve(Response.json({
+  resolve(Response.json(deletionPlan()));
+  await pending;
+  await new Promise((done) => setTimeout(done, 0));
+  expect(sessionStorage.length).toBe(0);
+  expect(
+    request.mock.calls.some(([url]) =>
+      String(url).endsWith("/cleanup-executions")
+    ),
+  ).toBe(false);
+});
+
+function deletionPlan() {
+  return {
     workspace_id: "stop-test",
     runtime_id: "runtime-a",
     generated_at: "2026-10-06T00:00:00Z",
@@ -423,12 +452,35 @@ test("sidebar Delete cannot proceed to execution when its cleanup plan arrives a
       running_linked: false,
       removal_operation_id: null,
     }],
-  }));
-  await pending;
-  await new Promise((done) => setTimeout(done, 0));
-  expect(
-    request.mock.calls.some(([url]) =>
-      String(url).endsWith("/cleanup-executions")
-    ),
-  ).toBe(false);
+  };
+}
+
+test("sidebar saves the request before dispatch and links to lookup after reload, without another Delete", async () => {
+  let body = "";
+  const request = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+    if (String(input).endsWith("/cleanup-plan")) return Response.json(deletionPlan());
+    if (String(input).endsWith("/cleanup-executions")) {
+      body = String(init?.body);
+      throw new Error("private transport details");
+    }
+    return new Response(null, { status: 404 });
+  });
+  vi.stubGlobal("fetch", request);
+  const view = render(WorkersNavSection, { workspaceId: "stop-test" });
+  await waitFor(() => expect(transport.listener).not.toBeNull());
+  transport.listener!.onFrame(snapshot("stopped", "observed"));
+  await fireEvent.click(await screen.findByRole("button", { name: "Actions for Test worker" }));
+  await fireEvent.click(screen.getByRole("menuitem", { name: "Delete" }));
+  await screen.findByRole("link", { name: "Check deletion results" });
+  expect(JSON.parse(body).expected_plan_digest).toBe("old-digest");
+  expect(JSON.parse(body).batch_id).toBeTruthy();
+  view.unmount();
+  auth.generation++;
+  render(WorkersNavSection, { workspaceId: "stop-test" });
+  const link = await screen.findByRole("link", { name: "Check deletion results" });
+  expect(link.getAttribute("href")).toBe("/w/stop-test/workers");
+  transport.listener!.onFrame(snapshot("stopped", "observed"));
+  await fireEvent.click(await screen.findByRole("button", { name: "Actions for Test worker" }));
+  expect((screen.getByRole("menuitem", { name: "Delete" }) as HTMLButtonElement).disabled).toBe(true);
+  expect(request.mock.calls.filter(([, init]) => init?.method === "POST")).toHaveLength(1);
 });
