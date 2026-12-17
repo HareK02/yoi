@@ -62,7 +62,7 @@ pub fn initialize_result_storage(storage: &FeatureExternalStorage) -> std::io::R
 enum Seal {
     Open,
     Fixed {
-        original: Value,
+        original_json: String,
         completed: Value,
         identity: ResultIdentity,
     },
@@ -79,25 +79,37 @@ fn unknown() -> ToolError {
     ToolError::ExecutionFailed("Backend Job result acceptance unconfirmed; keep the exact result. An identical call only checks the saved receipt; do not change or resubmit.".into())
 }
 
+// A failed registry read or publish does not prove which seal is durable.
+// In particular an error may precede or follow the atomic rename.
+fn seal_unavailable() -> ToolError {
+    ToolError::ExecutionFailed("Backend Job result seal unavailable; preserve the exact result and stop. Do not call again until the Host reconciles storage.".into())
+}
+
+fn encoded_result(value: &Value) -> Result<(String, String), ToolError> {
+    job::result_digest(value, job::ABSOLUTE_MAX_RESULT_BYTES).map_err(|_| {
+        ToolError::InvalidArgument("Backend Job result exceeds the submission limit".into())
+    })
+}
+
 impl Submission {
     fn read(&self) -> Result<Seal, ToolError> {
         let bytes = self
             .storage
             .as_ref()
-            .ok_or_else(unknown)?
+            .ok_or_else(seal_unavailable)?
             .read_registry()
-            .map_err(|_| unknown())?
-            .ok_or_else(unknown)?;
-        serde_json::from_slice(&bytes).map_err(|_| unknown())
+            .map_err(|_| seal_unavailable())?
+            .ok_or_else(seal_unavailable)?;
+        serde_json::from_slice(&bytes).map_err(|_| seal_unavailable())
     }
 
     fn publish(&self, seal: &Seal) -> Result<(), ToolError> {
-        let bytes = serde_json::to_vec(seal).map_err(|_| unknown())?;
+        let bytes = serde_json::to_vec(seal).map_err(|_| seal_unavailable())?;
         self.storage
             .as_ref()
-            .ok_or_else(unknown)?
+            .ok_or_else(seal_unavailable)?
             .publish_registry(&bytes)
-            .map_err(|_| unknown())
+            .map_err(|_| seal_unavailable())
     }
 
     fn identity(&self, workspace_id: &str, result: &Value) -> Result<ResultIdentity, ToolError> {
@@ -106,14 +118,8 @@ impl Submission {
             workspace_id: workspace_id.into(),
             job_id: binding.job_id.clone(),
             attempt_id: binding.attempt_id.clone(),
-            input_digest: binding.input_digest.clone().ok_or_else(unknown)?,
-            submission_digest: job::result_digest(result, job::ABSOLUTE_MAX_RESULT_BYTES)
-                .map_err(|_| {
-                    ToolError::InvalidArgument(
-                        "Backend Job result exceeds the submission limit".into(),
-                    )
-                })?
-                .0,
+            input_digest: binding.input_digest.clone().ok_or_else(seal_unavailable)?,
+            submission_digest: encoded_result(result)?.0,
         })
     }
 }
@@ -197,23 +203,31 @@ impl Tool for SubmitResultTool {
             guard = self.submission.reusable_surface.lock() => guard,
             _ = cancellation.cancelled() => return Err(cancelled_output()),
         };
-        let workspace_id = self.client.workspace_id().ok_or_else(unknown)?;
+        let workspace_id = self.client.workspace_id().ok_or_else(seal_unavailable)?;
         let path = format!("/api/w/{workspace_id}/workers/self/backend-job-result");
         let (request, expected, dispatch) = match self.submission.read()? {
             Seal::Fixed {
-                original,
+                original_json,
                 completed,
                 identity,
             } => {
-                if original != input.result
-                    || identity != self.submission.identity(workspace_id, &completed)?
-                {
+                // Value equality collapses signed zero. Compare exactly the
+                // encoding hashed by the Backend, without rerunning Host work.
+                if original_json != encoded_result(&input.result)?.1 {
                     return Err(unknown());
+                }
+                if identity != self.submission.identity(workspace_id, &completed)?
+                    || (self.surface.is_none()
+                        && self.finalizer.is_none()
+                        && identity != self.submission.identity(workspace_id, &input.result)?)
+                {
+                    return Err(seal_unavailable());
                 }
                 (WorkspaceRequest::get(path), identity, None)
             }
             Seal::Open => {
-                let mut result = input.result.clone();
+                let original_json = encoded_result(&input.result)?.1;
+                let mut result = input.result;
                 if let Some(surface) = &self.surface {
                     let checked =
                         serde_json::from_str::<SubmitConsolidationResultInput>(input_json)
@@ -265,12 +279,12 @@ impl Tool for SubmitResultTool {
                     dispatch_id: dispatch_id.clone(),
                     result: result.clone(),
                 })
-                .map_err(|_| unknown())?;
+                .map_err(|_| seal_unavailable())?;
                 if cancellation.is_cancelled() {
                     return Err(cancelled_output());
                 }
                 self.submission.publish(&Seal::Fixed {
-                    original: input.result,
+                    original_json,
                     completed: result,
                     identity: expected.clone(),
                 })?;
@@ -508,6 +522,58 @@ mod tests {
     fn tool_for(client: Arc<RecordingClient>, root: &std::path::Path) -> Arc<dyn Tool> {
         let feature = fixture(client.clone(), root);
         definition(feature.submission, client, None, None)().1
+    }
+
+    #[tokio::test]
+    async fn reopened_seal_only_confirms_the_original_signed_zero_encoding() {
+        let dir = tempfile::tempdir().unwrap();
+        let client = Arc::new(RecordingClient::default());
+        *client.fault.lock().unwrap() = Some("lost");
+        let original = r#"{"result":-0.0}"#;
+        let tool = tool_for(client.clone(), dir.path());
+        assert!(
+            tool.execute(original, ToolExecutionContext::direct())
+                .await
+                .is_err()
+        );
+        drop(tool);
+        let restored = tool_for(client.clone(), dir.path());
+        assert!(
+            restored
+                .execute(r#"{"result":0.0}"#, ToolExecutionContext::direct())
+                .await
+                .is_err()
+        );
+        assert_eq!(client.requests.lock().unwrap().len(), 1);
+        restored
+            .execute(original, ToolExecutionContext::direct())
+            .await
+            .unwrap();
+        let calls = client.requests.lock().unwrap();
+        assert_eq!(calls.len(), 2);
+        assert_eq!(calls[0].method, WorkspaceRequestMethod::Post);
+        assert_eq!(calls[1].method, WorkspaceRequestMethod::Get);
+    }
+
+    #[tokio::test]
+    async fn unavailable_registry_does_not_promise_a_read_only_next_call() {
+        let dir = tempfile::tempdir().unwrap();
+        let client = Arc::new(RecordingClient::default());
+        let feature = fixture(client.clone(), dir.path());
+        feature
+            .submission
+            .storage
+            .as_ref()
+            .unwrap()
+            .publish_registry(b"invalid")
+            .unwrap();
+        let err = definition(feature.submission, client.clone(), None, None)()
+            .1
+            .execute(r#"{"result":true}"#, ToolExecutionContext::direct())
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("Do not call again"));
+        assert!(client.requests.lock().unwrap().is_empty());
     }
 
     #[tokio::test]
