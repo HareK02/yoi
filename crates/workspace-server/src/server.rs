@@ -52444,6 +52444,7 @@ mod tests {
             >,
         >,
         lose_input_ack: std::sync::atomic::AtomicBool,
+        hold_submission_open: std::sync::atomic::AtomicBool,
         reject_input_definitively: std::sync::atomic::AtomicBool,
         subject_release_enabled: std::sync::atomic::AtomicBool,
         contexts: std::sync::Mutex<
@@ -52502,6 +52503,7 @@ mod tests {
                 receipts: Mutex::new(HashMap::new()),
                 terminations: Arc::default(),
                 lose_input_ack: std::sync::atomic::AtomicBool::new(false),
+                hold_submission_open: Default::default(),
                 reject_input_definitively: std::sync::atomic::AtomicBool::new(false),
                 subject_release_enabled: std::sync::atomic::AtomicBool::new(false),
                 contexts: std::sync::Mutex::new(std::collections::HashMap::new()),
@@ -53376,8 +53378,17 @@ mod tests {
                     flow: protocol::WorkerFlowObservation::Unavailable,
                     state_sequence: 0,
                     last_command_id: 0,
-                    last_finished_submission_request_id: Some(submission_request_id),
-                    state: protocol::WorkerState::Idle,
+                    last_finished_submission_request_id: (!self
+                        .hold_submission_open
+                        .load(Ordering::Acquire))
+                    .then_some(submission_request_id),
+                    state: if self.hold_submission_open.load(Ordering::Acquire) {
+                        protocol::WorkerState::Busy(protocol::WorkerBusyState::Run(
+                            protocol::WorkerRunState::Running,
+                        ))
+                    } else {
+                        protocol::WorkerState::Idle
+                    },
                 })
             } else {
                 worker_runtime::execution::WorkerExecutionResult::accepted(

@@ -1576,22 +1576,15 @@ async fn backend_job_result_http_response_precedes_cleanup_until_tracked_run_fin
         notification_target: None,
         limits: crate::backend_job::BackendJobLimits::default(),
     };
+    // The default fixture acknowledges input with an already-finished id. A
+    // later Busy event cannot retract that durable finish marker during lookup.
+    execution
+        .hold_submission_open
+        .store(true, std::sync::atomic::Ordering::Release);
     let dispatched = api.dispatch_backend_job(&request).unwrap();
     let worker = dispatched.attempt.worker.clone().unwrap();
     let runtime_run_id = dispatched.attempt.runtime_run_id.clone().unwrap();
     seed_worker_session_for_cleanup(temp.path(), &worker);
-    execution.publish_worker_state(
-        &worker,
-        protocol::WorkerStateSnapshot {
-            flow: protocol::WorkerFlowObservation::Unavailable,
-            state_sequence: 0,
-            last_command_id: 0,
-            last_finished_submission_request_id: None,
-            state: protocol::WorkerState::Busy(protocol::WorkerBusyState::Run(
-                protocol::WorkerRunState::Running,
-            )),
-        },
-    );
     assert!(
         api.runtime
             .worker(&worker)
