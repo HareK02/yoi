@@ -1,6 +1,6 @@
 # Job応答と停止証明の観測順、DB二重保存の通常対照
 
-T-921 #275。基点 `53be69dd3` は #273–274 の公開済みsource。以下は #275 の未公開候補であり、#273–274の公開証拠とは別である。
+T-921 #275/#277。基点 `53be69dd3` は #273–274 の公開済みsource。前半は #275の対照・修理、後半は #277の再レビュー用検証。公開の判定にはMRの保存記録と実remoteを用いる。
 
 ## 失敗の切り分けと修理
 
@@ -23,4 +23,24 @@ Linux、rustc 1.99.1、Deno 2.9.8、標準feature、通常の隔離を使用。`
 
 B−Aは先行ペアで −13.369秒、逆順で +3.369秒。低競合でも方向が一致しない。#272の局所短縮は既存証拠として区別し、全体短縮・順序や競合への帰属を確定しない。競合のあった #273 の値との単純な差分も改善量にしない。
 
-ログは `target/p275/{B1,A1,A2,B2}.id` をキーとする `target/normal-tests/<id>/`、条件と外部標本は同じキーの `.meta`／`.load`、棚卸しは `target/p275/inventory.out`。全4走で選択名・コマンド・既存ignored集合一致。Rust 583分割・8,870成功＋既存58 ignored（基点比はStop回帰1件追加）、旧担当78/78、doc 13成功＋既存21 ignored、Web/UX/tools成功。欠落、重複、失敗、timeout、取消なし。B2後のroot check（警告あり）、format、状態名・差分検査成功。明示E2E、他OS、CI、候補の正式レビュー・公開は未実施。
+ログは `target/p275/{B1,A1,A2,B2}.id` をキーとする `target/normal-tests/<id>/`、条件と外部標本は同じキーの `.meta`／`.load`、棚卸しは `target/p275/inventory.out`。全4走で選択名・コマンド・既存ignored集合一致。Rust 583分割・8,870成功＋既存58 ignored（基点比はStop回帰1件追加）、旧担当78/78、doc 13成功＋既存21 ignored、Web/UX/tools成功。欠落、重複、失敗、timeout、取消なし。B2後のroot check（警告あり）、format、状態名・差分検査成功。明示E2E、他OS、CIは未実施。
+
+## #277：待機の実観測とStopの復旧・部分失敗
+
+- **Jobの待機**：初回の再レビュー候補 `a52037f22` は通常587/588で第118の強化試験が失敗し、単独でも再現した（`target/p275/{final277.id,verify277-old-job-shard,job277-trace}`）。診断では、照会が `Running`／投影欠落でも同じrunの終了マーカーは保存済みだった。決定的fixtureの通常のSubmit receiptが先に終了を通知し、後から発行したRunningではRuntimeの保持するマーカーを消せないため。試験だけで当該Submitを未終了のまま開始し、実cleanupが投影欠落を見て待機分岐を2回通ること、所有者はRunning・処理行はExecuting、Stop入口には実際にfinishを発行した後に同じrun IDが届くことを確認した。製品の待機条件・期限は不変。投影欠落で待機を抜ける対照は2回目の観測で失敗した（`job277-final-negative`、101）。旧 #275当時の再照会値をこの結果で確定しない。
+- **Stopの証明欠落と復旧**：実Controllerのjoin後・証明取得前にShutdown受付の読取を保持し、内外両方の読取が証明なし、`ExecutionRejected`、未無効化、同一実行の登録が残ることを確認。解除後は新しいStop操作で元の実行・Shutdown commandのController証明を取得し回収する。登録を先に消す対照では登録保持で失敗した。
+- **Stopの部分失敗**：証明採取後に無効化を失敗させ、同時に証明再読も妨げる。`StopTerminatedCleanupFailed` でも同一操作の証明とStoppedを保持し、次回はShutdown再発行ではなく後処理だけを再試行する。証明を添付しない対照は `ExecutionRejected` になって失敗した。Stopの2対照は `stop277-negative`（101）、影響6件は `stop277-selected`（成功）；未join拒否、別操作への証明流用拒否、同じ操作のreceipt replayとも区別した。
+
+## #277：固定版の通常検証（追加の性能比較ではない）
+
+`75c5d894af2d722aa7fdaf8c3bb52f1615bb23ff` / tree `91f6fce7713a39387bc39308ab4460d0818b7c9f`。上と同じLinux/toolchain/標準feature、準備済み、通常16並列で **588/588、失敗・取消・timeout・未到達なし**。内側wall 583.548秒（本体581.212、build 0.854、列挙0.708、doc準備0.704）、外側監視込み584.851秒。外側Rust/doc準備は別測294.281/127.908秒。通常実行中に外部rustcを検出した標本は0/290。Rust 140 binary/583分割、8,872成功・既存58 ignored、旧失敗の現担当78/78、doc 13成功・既存21 ignored、Web unit/component/UX/検証tool 990/975/29/35成功。B2比のRust追加はStopの2名のみで欠落・重複なし。root `cargo check`（警告あり）、format、状態名・差分検査成功。任意の明示Server/Runtime E2E、他OS、CIは未実行。
+
+一次証拠は `target/p275/verify277.id` → `target/normal-tests/` の `summary.json`、`inventory.json`、個別ログ。同名 `.meta/.load`、`verify277-{build,doc,inventory}.*`、`root-check277.*`。対照の実験差分と個別ログは `target/p275/` の `job277-final-early-break.patch`、`stop277-regressions.patch` と各対照ディレクトリ。診断marker・負例差分は採用版に含めない。
+
+## 受入範囲
+
+1–2. 既採用の局所改善と通常計測は維持。今回のDB対照の全体差は未確定とし、局所短縮を全体へ換算しない。#18の第122は[分解済みの記録](followup-273.md)を参照。最後の確定後の試験側検出は2–4msで、poll短縮の根拠はない。Ticket全体で短縮を主張する主要時間要因には、実測と要否・故障検出の対応が引き続き必要。第122の子起動・cleanup確定からHost再観測への追加分解と最適化は任意。DB再比較を反復しない。
+
+3・6. 固定版の通常範囲・内訳・失敗0は上記。旧失敗の意図・対処・現担当とは[行別台帳](../t921-history55-20261216.md)で対応し、[旧ログで区別できない原因](audit-253.md)や #273の自然発生409の同因を、現行の成功で埋めない。旧原因の未確定部分はTicket全体の行別説明の証拠不足であり、新しい現行失敗を意味しない。
+
+4. Jobは実HTTP handler・DB・cleanup lane・Runtime照会の順序、Stopは実Controllerのjoin・証明・後処理の境界を担当。runner・本番認可・隔離・DB移行範囲に変更なし。5. 独立正式再レビュー・target反映は同MRの後続証拠で判断し、上記の実行を承認・公開の代用にしない。
