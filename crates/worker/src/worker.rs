@@ -10426,8 +10426,7 @@ where
         // (which may be the only copy of the catalog reference), commit the
         // normalized selection and pinned endpoint together. A lost response
         // is reconciled from the latest checkpoint on the next restore.
-        if !crate::configuration::SharedConfiguration::checkpoint(&entries)
-            .is_some_and(|saved| saved["states"]["core.model"]["effective"].is_object())
+        if self.needs_model_checkpoint(&entries)
             && let Some(checkpoint) = self.configuration_checkpoint()
         {
             self.log_writer_handle().append_entry(checkpoint)?;
