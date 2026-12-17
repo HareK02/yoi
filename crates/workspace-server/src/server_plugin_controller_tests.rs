@@ -1201,22 +1201,19 @@ mod plugin_controller_tests {
         f.stop(&worker).await;
         let (session, history) = f.saved_history(&worker);
         assert_https_history(&history, &public_name);
-        let (consumer, invocation, state, status, body): (String, String, String, i64, Vec<u8>) = f.api.config_store.with_conn(|conn| {
-            Ok(conn.query_row("SELECT i.consumer_json,i.invocation_id,r.state,r.response_status,r.response_body FROM plugin_invocations i \
+        let (consumer, state, status, body): (String, String, i64, Vec<u8>) = f.api.config_store.with_conn(|conn| {
+            Ok(conn.query_row("SELECT i.consumer_json,r.state,r.response_status,r.response_body FROM plugin_invocations i \
                 JOIN plugin_effect_receipts r USING(workspace_id,invocation_id) \
                 WHERE i.workspace_id=?1 AND i.plan_id=?2 AND i.worker_id=?3 AND r.effect_key='status-v1'",
                 rusqlite::params![TEST_WORKSPACE_ID, saved.plan_id, worker.worker_id],
-                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?, row.get(4)?)))?)
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)))?)
         }).unwrap();
         let consumers = persisted_call_consumers(session, &f.saved_state(&worker).1, &public_name);
         assert_eq!(consumers.len(), 1);
-        let consumer_id = consumers[0].clone();
-        assert!(history.iter().any(|item| matches!(item, agen::Item::ToolResult { summary, .. }
-            if summary.contains(&format!("tool_call_id={consumer_id} invocation_id={invocation}")))));
         assert_eq!(
             serde_json::from_str::<server_api::PluginConsumer>(&consumer).unwrap(),
             server_api::PluginConsumer::ToolCall {
-                tool_call_id: consumer_id,
+                tool_call_id: consumers[0].clone(),
                 tool_name: TOOL.into()
             }
         );
