@@ -76,7 +76,7 @@ Deno.test("Repository create client validates request, response, and typed API e
           workspace_id: "workspace-a",
           repository_key: "main",
           replayed: false,
-        }),
+        }, { status: 201 }),
       );
     },
     "workspace-a",
