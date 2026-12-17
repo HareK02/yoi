@@ -500,7 +500,7 @@ async fn mr_query_http_checks_collection_and_item_permissions_and_authenticated_
         released_detail["worker_assignment"]
     );
 
-    // Publication failures are ordinary thread comments, not an operation ledger.
+    // Legacy diagnostic comments alone do not create an attempt.
     let listing = format!("/api/w/{TEST_WORKSPACE_ID}/merge-requests");
     store
         .record_publication_problem(
@@ -514,6 +514,14 @@ async fn mr_query_http_checks_collection_and_item_permissions_and_authenticated_
     assert_eq!(status, StatusCode::OK, "{detail}");
     assert!(detail.get("publications").is_none());
     f.seed_saved_policy(vec![query_permission], vec![]);
+    for path in [
+        detail_path.clone(),
+        detail_path.replace("query-mr", "missing-mr"),
+    ] {
+        let (status, denied) = response(&f.api, send(&path)).await;
+        assert_eq!(status, StatusCode::FORBIDDEN);
+        assert!(denied.get("automatic_publications").is_none());
+    }
     let (status, denied) = response(&f.api, send(&listing)).await;
     assert_eq!(status, StatusCode::FORBIDDEN, "{denied}");
     assert!(

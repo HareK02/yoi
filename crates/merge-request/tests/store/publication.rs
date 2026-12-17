@@ -309,3 +309,65 @@ fn publication_schema_migration_is_atomic_and_preserves_ownership() {
     assert_eq!(store.get_by_id("W", "MR").unwrap(), before);
     assert!(store.publications("W", "MR").unwrap().is_empty());
 }
+
+#[test]
+fn lost_response_cannot_be_redispatched_or_overwritten_on_reopen() {
+    let (dir, store) = fixture();
+    open(&store);
+    let mut b = binding(&store);
+    b.operation_id = store
+        .start_automatic_publication("W", "MR", &b.approval_event_id)
+        .unwrap();
+    assert!(
+        store
+            .admit_publication(&b, |_| Err(MergeRequestError::Unauthorized(
+                "revoked".into()
+            )))
+            .is_err()
+    );
+    assert!(
+        store
+            .automatic_publication("W", "MR", &b.approval_event_id)
+            .unwrap()
+            .unwrap()
+            .evidence
+            .target_before
+            .is_none()
+    );
+    store.admit_publication(&b, |_| Ok(())).unwrap();
+    store
+        .save_publication_effect("W", &b.operation_id, PublicationEffect::ResponseUnavailable)
+        .unwrap();
+    drop(store);
+    let store = MergeRequestStore::open(
+        dir.path().join("db"),
+        Arc::new(AllowOpen),
+        Arc::new(Repositories),
+    )
+    .unwrap();
+    assert!(
+        store
+            .start_automatic_publication("W", "MR", &b.approval_event_id)
+            .is_err()
+    );
+    assert!(store.admit_publication(&b, |_| Ok(())).is_err());
+    assert!(
+        store
+            .save_publication_effect("W", &b.operation_id, PublicationEffect::NotPublished)
+            .is_err()
+    );
+    assert!(
+        store
+            .automatic_publication("W", "other", &b.approval_event_id)
+            .unwrap()
+            .is_none()
+    );
+    let saved = store
+        .automatic_publication("W", "MR", &b.approval_event_id)
+        .unwrap()
+        .unwrap()
+        .evidence;
+    assert_eq!(saved.effect, Some(PublicationEffect::ResponseUnavailable));
+    assert_eq!(saved.operation_id, b.operation_id);
+    assert!(saved.merge_event_id.is_none());
+}

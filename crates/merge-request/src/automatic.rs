@@ -159,7 +159,7 @@ impl MergeRequestStore {
         approval: &str,
     ) -> Result<Option<PublicationObservation>, MergeRequestError> {
         let c = self.lock()?;
-        let mut query = c.prepare_cached("SELECT p.operation_id,json_extract(a.payload_json,'$.subject_ref'),m.selector_to,
+        let mut query = c.prepare_cached("SELECT p.operation_id,json_extract(a.payload_json,'$.subject_ref'),COALESCE(json_extract(p.dispatch_json,'$.target'),m.selector_to),
             json_extract(p.dispatch_json,'$.target_before'),json_extract(p.dispatch_json,'$.repository_source_fingerprint'),
             p.effect_json,p.record_error,p.comment_error,g.event_id,d.event_id
             FROM merge_request_automatic_publications p
@@ -209,5 +209,5 @@ impl MergeRequestStore {
 pub(super) fn admit(c: &Connection, b: &PublicationBinding) -> Result<(), MergeRequestError> {
     changed(c.execute("UPDATE merge_request_automatic_publications SET dispatch_json=?5
         WHERE workspace_id=?1 AND merge_request_id=?2 AND approval_event_id=?3 AND operation_id=?4 AND dispatch_json IS NULL AND effect_json IS NULL",
-        params![b.workspace_id,b.merge_request_id,b.approval_event_id,b.operation_id,encode(b)?])?)
+        params![b.workspace_id,b.merge_request_id,b.approval_event_id,b.operation_id,encode(serde_json::json!({"target_before":b.target_before,"repository_source_fingerprint":b.repository_source_fingerprint,"target":b.target}))?])?)
 }

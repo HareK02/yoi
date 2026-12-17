@@ -395,12 +395,6 @@ pub(super) fn complete(
     }
     require_mr_operation(api, worker, mr_id, "merge_request.complete")?;
     require_mr_operation(api, worker, mr_id, "merge_request.read")?;
-    if request.operation_id.starts_with("mr-publication-") {
-        return Err(Error::InvalidInput(
-            "automatic publication operations cannot be used for manual completion".into(),
-        )
-        .into());
-    }
     let store = merge_request_store(api, api.workspace_id())?;
     let mr = store.get_by_id(api.workspace_id(), mr_id)?;
     // Check ownership before any provider access as well as under the writer lock.
@@ -483,6 +477,9 @@ pub(super) fn complete(
     // every path rechecks current policy and ownership, including exact replay.
     let result = with_completion_authority(api, worker, |authority| {
         let admit = |conn: &rusqlite::Connection, current: &merge_request::MergeRequest| {
+            // A manual completion must not masquerade as the outcome of a saved
+            // automatic attempt, even when the approved source is identical.
+            if conn.query_row("SELECT EXISTS(SELECT 1 FROM merge_request_automatic_publications WHERE workspace_id=?1 AND merge_request_id=?2 AND operation_id=?3)", rusqlite::params![api.workspace_id(),mr_id,request.operation_id], |row|row.get::<_,bool>(0))? {return Err(merge_request::MergeRequestError::Conflict("automatic publication operation cannot be reused for manual completion".into()));}
             require_mr_operation(authority, worker, mr_id, "merge_request.complete")
                 .and_then(|_| require_mr_operation(authority, worker, mr_id, "merge_request.read"))
                 .map_err(|e| merge_request::MergeRequestError::Unauthorized(e.error.to_string()))?;
@@ -589,5 +586,62 @@ pub(super) fn approval_id(event: &merge_request::MergeRequestThreadEvent) -> Opt
             Some(&review.event_id)
         }
         _ => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn lost_reply_wrong_binding_and_wrong_target_never_confirm_the_publication() {
+        let binding = RepositoryPublicationBinding {
+            workspace_id: "W".into(),
+            merge_request_id: "MR".into(),
+            operation_id: "attempt".into(),
+            repository_id: "R".into(),
+            repository_source_fingerprint: "private".into(),
+            target: "refs/heads/main".into(),
+            source: "approved".into(),
+            approval_event_id: "approval".into(),
+            owner_operation_id: "owner".into(),
+            worker: RuntimeWorkerRef::new("runtime", "worker"),
+            working_directory_id: "workdir".into(),
+            connection_id: "private".into(),
+            alias: workdir::WorkdirAttachmentAlias::new("source").unwrap(),
+            target_before: "base".into(),
+        };
+        let reply = |target: &str| RepositoryPublicationResult {
+            binding: binding.clone(),
+            outcome: RepositoryPublicationOutcome::Published {
+                target_after: target.into(),
+                observed_at_epoch_seconds: 42,
+            },
+        };
+        let mut foreign = reply("approved");
+        foreign.binding.target = "refs/heads/other".into();
+        assert_eq!(classify(&binding, Ok(foreign)), Effect::BindingMismatch);
+        assert_eq!(
+            classify(&binding, Ok(reply("other"))),
+            Effect::TargetMismatch
+        );
+        for (code, expected) in [
+            (
+                "repository_publication_result_mismatch",
+                Effect::BindingMismatch,
+            ),
+            ("transport_failed", Effect::ResponseUnavailable),
+        ] {
+            assert_eq!(
+                classify(
+                    &binding,
+                    Err(crate::hosts::RuntimeRegistryError::RuntimeOperationFailed {
+                        runtime_id: "runtime".into(),
+                        code: code.into(),
+                        message: "private".into()
+                    })
+                ),
+                expected
+            );
+        }
     }
 }
