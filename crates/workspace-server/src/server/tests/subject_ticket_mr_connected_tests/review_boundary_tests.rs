@@ -12,6 +12,8 @@ const VERDICT_BODY: &str = "Boundary review requires additional evidence";
 enum Boundary {
     BeforeSave,
     AfterSave,
+    Interrupted,
+    InvalidSuccess,
     AfterSaveReadUnavailable,
     SourceChanged,
     RequirementsChanged,
@@ -32,7 +34,6 @@ struct BoundaryModel {
     boundary: Boundary,
     linked_ticket: Arc<Mutex<Option<String>>>,
     diagnosed: Arc<AtomicBool>,
-    reconciliation_pending: Arc<AtomicBool>,
     correction_ready: Arc<AtomicBool>,
 }
 impl BoundaryModel {
@@ -166,14 +167,12 @@ impl BoundaryModel {
             );
         }
         if self.boundary.mutation() {
-            let refused = rejected_attempt(request, "boundary-submit").unwrap();
-            let status = attempt(&refused);
-            assert_eq!(
-                status.request_event_id,
-                requested["event_id"].as_str().unwrap()
+            let (error, refusal) = tool_result(request, "boundary-submit").unwrap();
+            assert!(
+                error
+                    && refusal.contains("rejected: HTTP 409")
+                    && refusal.contains(requested["event_id"].as_str().unwrap())
             );
-            assert_eq!(status.verdict, ReviewVerdictState::NotSaved);
-            assert_eq!(status.next_action, ReviewNextAction::RequestFreshReview);
             let Some(after) = success(request, "boundary-reconciled") else {
                 return call(
                     request,
@@ -183,7 +182,10 @@ impl BoundaryModel {
                 );
             };
             let reconciled = attempt(&after);
-            assert_eq!(reconciled.request_event_id, status.request_event_id);
+            assert_eq!(
+                reconciled.request_event_id,
+                requested["event_id"].as_str().unwrap()
+            );
             assert_eq!(reconciled.verdict, ReviewVerdictState::NotSaved);
             assert_eq!(reconciled.snapshot, ReviewSnapshotState::Changed);
             assert_eq!(reconciled.next_action, ReviewNextAction::RequestFreshReview);
@@ -192,7 +194,7 @@ impl BoundaryModel {
                 assert_eq!(reconciled.grant, ReviewGrantState::Revoked);
                 // Explicit negative control, not recovery: a second use of the
                 // now known revoked capability still refuses without a verdict.
-                let Some(revoked) = rejected_attempt(request, "boundary-known-revoked") else {
+                let Some((error, revoked)) = tool_result(request, "boundary-known-revoked") else {
                     return call(
                         request,
                         "boundary-known-revoked",
@@ -201,8 +203,11 @@ impl BoundaryModel {
                         "decision":"approve","body":"Known revoked negative control","findings":[]}),
                     );
                 };
-                assert_eq!(attempt(&revoked).grant, ReviewGrantState::Revoked);
-                assert_eq!(attempt(&revoked).verdict, ReviewVerdictState::NotSaved);
+                assert!(
+                    error
+                        && revoked.contains("before dispatch")
+                        && revoked.contains("review_continuation_grant_revoked")
+                );
             } else {
                 assert_eq!(reconciled.grant, ReviewGrantState::Issued);
                 // Issued alone does not permit correction after requirements or
@@ -213,43 +218,45 @@ impl BoundaryModel {
         }
 
         let (is_error, output) = tool_result(request, "boundary-submit").unwrap();
-        // The production adapter deliberately withholds arbitrary 5xx bodies:
-        // dispatch happened, but the reply cannot prove whether a verdict saved.
         assert!(
-            is_error
-                && output.contains("Review submission outcome is unknown after dispatch.")
-                && output.contains("Reconcile ShowMergeRequest")
-                && output.contains("This submit has no exact-replay guarantee"),
-            "the public Tool must require reconciliation, not imply no save: {output}"
+            !output.contains("FixtureReplyUnavailable")
+                && !output.contains("FixtureReadUnavailable")
         );
-        assert!(!output.contains("FixtureReplyUnavailable"));
-        let Some((read_error, read_output)) = tool_result(request, "boundary-reconciled") else {
-            self.reconciliation_pending.store(true, Ordering::SeqCst);
-            eprintln!(
-                "boundary={:?} public submit result: {output}",
-                self.boundary
+        assert!(output.contains(requested["event_id"].as_str().unwrap()) && output.contains(mr_id));
+        if matches!(
+            self.boundary,
+            Boundary::BeforeSave | Boundary::AfterSaveReadUnavailable
+        ) {
+            assert!(
+                is_error
+                    && output.contains("outcome is unknown")
+                    && output.contains("status=503")
+                    && output.contains("do not resubmit or re-request")
             );
+            if self.boundary == Boundary::AfterSaveReadUnavailable {
+                assert!(output.contains("read status=503"));
+                return self.stop_for_diagnosis();
+            }
+            assert!(output.contains("no saved verdict observed"));
+        } else {
+            let confirmed = success(request, "boundary-submit").unwrap();
+            assert_eq!(confirmed["verdict"], "saved");
+            assert_eq!(confirmed["decision"], "request_changes");
+            let cause = match self.boundary {
+                Boundary::AfterSave => "status=503",
+                Boundary::Interrupted => "response body interrupted (status=200)",
+                Boundary::InvalidSuccess => "invalid JSON",
+                _ => unreachable!(),
+            };
+            assert!(output.contains(cause));
+        }
+        if tool_result(request, "boundary-reconciled").is_none() {
             return call(
                 request,
                 "boundary-reconciled",
                 "ShowMergeRequest",
                 json!({"merge_request_id":mr_id,"view":"detail","limit":50}),
             );
-        };
-        self.reconciliation_pending.store(false, Ordering::SeqCst);
-        if read_error {
-            assert_eq!(self.boundary, Boundary::AfterSaveReadUnavailable);
-            assert!(
-                read_output.contains("HTTP 503") && read_output.contains("FixtureReadUnavailable")
-            );
-            eprintln!(
-                "boundary={:?} public reconciliation result: {read_output}",
-                self.boundary
-            );
-            // A transport error is not evidence of NotSaved or Consumed. Stop
-            // with an explicit diagnostic fact; no correction or new request.
-            assert!(tool_result(request, "boundary-correction").is_none());
-            return self.stop_for_diagnosis();
         }
         let reconciled = success(request, "boundary-reconciled").unwrap();
         let status = attempt(&reconciled);
@@ -265,7 +272,10 @@ impl BoundaryModel {
                 ReviewSnapshotState::Current,
                 ReviewNextAction::RequestFreshReview,
             ) => {
-                assert_eq!(self.boundary, Boundary::AfterSave);
+                assert_eq!(
+                    success(request, "boundary-submit").unwrap()["event_id"],
+                    events_of(&reconciled, "review")[0]["event_id"]
+                );
                 let reviews = events_of(&reconciled, "review");
                 assert_eq!(reviews.len(), 1);
                 assert_saved(
@@ -360,6 +370,8 @@ async fn review_reply_loss_reconciles_before_correction_and_stops_when_record_is
     for boundary in [
         Boundary::BeforeSave,
         Boundary::AfterSave,
+        Boundary::Interrupted,
+        Boundary::InvalidSuccess,
         Boundary::AfterSaveReadUnavailable,
     ] {
         run_boundary(boundary).await;
@@ -387,7 +399,6 @@ async fn run_boundary(boundary: Boundary) {
     let read_replaced = Arc::new(AtomicBool::new(false));
     let diagnosed = Arc::new(AtomicBool::new(false));
     let linked_ticket = Arc::new(Mutex::new(None));
-    let reconciliation_pending = Arc::new(AtomicBool::new(false));
     let correction_ready = Arc::new(AtomicBool::new(false));
     let fault_path = Arc::new(Mutex::new(None::<String>));
     let model = BoundaryModel {
@@ -399,13 +410,11 @@ async fn run_boundary(boundary: Boundary) {
         boundary,
         linked_ticket: linked_ticket.clone(),
         diagnosed: diagnosed.clone(),
-        reconciliation_pending: reconciliation_pending.clone(),
         correction_ready: correction_ready.clone(),
     };
     let layer_count = post_count.clone();
     let layer_replaced = replaced.clone();
     let layer_read = read_replaced.clone();
-    let layer_pending = reconciliation_pending.clone();
     let layer_ready = correction_ready.clone();
     let h = ConnectedWorkerHarness::start_with_layer(model, move |router| {
         router.layer(axum::middleware::from_fn(move |request: axum::extract::Request, next: axum::middleware::Next| {
@@ -413,7 +422,6 @@ async fn run_boundary(boundary: Boundary) {
             let replaced = layer_replaced.clone();
             let read_replaced = layer_read.clone();
             let mutation = mutation.clone();
-            let pending = layer_pending.clone();
             let ready = layer_ready.clone();
             let fault_path = fault_path.clone();
             async move {
@@ -423,7 +431,6 @@ async fn run_boundary(boundary: Boundary) {
                     && path.ends_with("/reviews");
                 if boundary == Boundary::AfterSaveReadUnavailable
                     && request.method() == axum::http::Method::GET
-                    && pending.load(Ordering::SeqCst)
                     && fault_path.lock().unwrap().as_deref() == Some(path.as_str())
                     && replaced.load(Ordering::SeqCst)
                     && !read_replaced.swap(true, Ordering::SeqCst)
@@ -453,6 +460,14 @@ async fn run_boundary(boundary: Boundary) {
                     let response = next.run(request).await;
                     assert!(response.status().is_success());
                     drop(response);
+                    replaced.store(true, Ordering::SeqCst);
+                    if boundary == Boundary::InvalidSuccess { return "FixtureReplyUnavailable".into_response(); }
+                    if boundary == Boundary::Interrupted {
+                        // A short body after valid headers forces the blocking transport
+                        // to distinguish a receive error from a JSON decoding failure.
+                        let stream=futures::stream::iter([Ok::<_,std::io::Error>(axum::body::Bytes::from_static(b"{"))]);
+                        return axum::response::Response::builder().header("content-length","1000").body(axum::body::Body::from_stream(stream)).unwrap();
+                    }
                 }
                 replaced.store(true, Ordering::SeqCst);
                 (StatusCode::SERVICE_UNAVAILABLE, Json(json!({"error":"FixtureReplyUnavailable","message":"review outcome unconfirmed","diagnostics":[]}))).into_response()
@@ -642,11 +657,8 @@ async fn run_boundary(boundary: Boundary) {
         }
         assert_eq!(
             post_count.load(Ordering::SeqCst),
-            if boundary == Boundary::SourceChanged {
-                2
-            } else {
-                1
-            }
+            1,
+            "revoked attempts stop at preflight"
         );
     } else {
         assert!(replaced.load(Ordering::SeqCst));
@@ -682,7 +694,6 @@ async fn run_boundary(boundary: Boundary) {
             correction_ready.load(Ordering::SeqCst),
             boundary == Boundary::BeforeSave
         );
-        assert!(!reconciliation_pending.load(Ordering::SeqCst));
         eprintln!(
             "boundary={boundary:?} verified: verdicts={} grant={grant} posts={} correction_after_reconciliation={} read_fault={} no_publication=true",
             reviews.len(),

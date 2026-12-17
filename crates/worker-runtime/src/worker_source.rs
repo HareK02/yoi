@@ -489,18 +489,23 @@ impl RuntimeOwnedWorkspaceClient {
         })
     }
 
-    fn execute_with_optional_timeout(
-        &self,
-        request: WorkspaceRequest,
-        timeout: Option<Duration>,
-    ) -> Result<WorkspaceResponse, WorkspaceClientError> {
-        let method = match request.method {
+    fn text_method(method: WorkspaceRequestMethod) -> reqwest::Method {
+        match method {
             WorkspaceRequestMethod::Get => reqwest::Method::GET,
             WorkspaceRequestMethod::Post => reqwest::Method::POST,
             WorkspaceRequestMethod::Put => reqwest::Method::PUT,
             WorkspaceRequestMethod::Patch => reqwest::Method::PATCH,
             WorkspaceRequestMethod::Delete => reqwest::Method::DELETE,
-        };
+        }
+    }
+
+    fn send_text(
+        &self,
+        request: WorkspaceRequest,
+        timeout: Option<Duration>,
+    ) -> Result<crate::workspace_request::RuntimeWorkspaceResponse, RuntimeWorkspaceRequestError>
+    {
+        let method = Self::text_method(request.method);
         let body = request.body.unwrap_or_default().into_bytes();
         let mut headers = reqwest::header::HeaderMap::new();
         if !body.is_empty() {
@@ -509,10 +514,6 @@ impl RuntimeOwnedWorkspaceClient {
                 reqwest::header::HeaderValue::from_static("application/json"),
             );
         }
-        let authorization_request = request.path.split('?').next().is_some_and(|path| {
-            path.ends_with("/authorization/check") || path.ends_with("/authorization/bound-check")
-        });
-        let request_label = format!("{method} {}", request.path);
         let started = std::time::Instant::now();
         tracing::debug!(target: "yoi::workspace_request_timing", stage = "text_request_started", timeout_ms = ?timeout.map(|value| value.as_millis()));
         let response = self
@@ -527,10 +528,10 @@ impl RuntimeOwnedWorkspaceClient {
                 timeout,
                 max_response_bytes: 8 * 1024 * 1024,
             })
-            .map_err(|error| {
+            .inspect_err(|error| {
                 // Keep transport classification before the legacy text conversion.
                 // No URL, proof, response body, or source error enters this event.
-                let kind = match &error {
+                let kind = match error {
                     RuntimeWorkspaceRequestError::InvalidRequest(_) => "invalid_request",
                     RuntimeWorkspaceRequestError::Sign(_) => "signing",
                     RuntimeWorkspaceRequestError::ResponseTooLarge { .. } => "response_budget",
@@ -543,12 +544,26 @@ impl RuntimeOwnedWorkspaceClient {
                     elapsed_ms = started.elapsed().as_millis(),
                     "Runtime Workspace request failed"
                 );
-                if authorization_request {
-                    return host_authorization_transport_error(error);
-                }
-                WorkspaceClientError::Request(format!("{request_label} failed: {error}"))
             })?;
         tracing::debug!(target: "yoi::workspace_request_timing", stage = "text_request_finished", elapsed_ms = started.elapsed().as_millis(), status = response.status.as_u16());
+        Ok(response)
+    }
+
+    fn execute_with_optional_timeout(
+        &self,
+        request: WorkspaceRequest,
+        timeout: Option<Duration>,
+    ) -> Result<WorkspaceResponse, WorkspaceClientError> {
+        let authorization_request = request.path.split('?').next().is_some_and(|path| {
+            path.ends_with("/authorization/check") || path.ends_with("/authorization/bound-check")
+        });
+        let request_label = format!("{} {}", Self::text_method(request.method), request.path);
+        let response = self.send_text(request, timeout).map_err(|error| {
+            if authorization_request {
+                return host_authorization_transport_error(error);
+            }
+            WorkspaceClientError::Request(format!("{request_label} failed: {error}"))
+        })?;
         let content_type = response_content_type(&response.headers);
         let body = String::from_utf8(response.body).map_err(|error| {
             if authorization_request {
@@ -713,6 +728,32 @@ impl WorkspaceClient for RuntimeOwnedWorkspaceClient {
         request: WorkspaceRequest,
     ) -> Result<WorkspaceResponse, WorkspaceClientError> {
         self.execute_with_optional_timeout(request, self.request_timeout)
+    }
+
+    fn execute_review(
+        &self,
+        request: WorkspaceRequest,
+    ) -> Result<WorkspaceResponse, worker::ReviewDispatchError> {
+        use RuntimeWorkspaceRequestError as R;
+        use worker::ReviewDispatchError as E;
+        let response =
+            self.send_text(request, self.request_timeout)
+                .map_err(|error| match error {
+                    R::InvalidRequest(_) | R::Sign(_) => E::Preparation,
+                    R::ResponseTooLarge { .. } => E::TooLarge,
+                    R::Transport {
+                        response_status: Some(status),
+                        ..
+                    } => E::Interrupted(status),
+                    R::Transport { timeout: true, .. } => E::Timeout,
+                    R::Transport { .. } => E::Transport,
+                })?;
+        let status = response.status.as_u16();
+        Ok(WorkspaceResponse {
+            status,
+            content_type: response_content_type(&response.headers),
+            body: String::from_utf8(response.body).map_err(|_| E::Encoding(status))?,
+        })
     }
 
     fn execute_binary(
@@ -2312,6 +2353,7 @@ mod authorization_transport_tests {
             ),
             (
                 RuntimeWorkspaceRequestError::Transport {
+                    response_status: None,
                     message: "proof-secret /private/path".into(),
                     timeout: false,
                 },
@@ -2319,6 +2361,7 @@ mod authorization_transport_tests {
             ),
             (
                 RuntimeWorkspaceRequestError::Transport {
+                    response_status: None,
                     message: "proof-secret /private/path".into(),
                     timeout: true,
                 },

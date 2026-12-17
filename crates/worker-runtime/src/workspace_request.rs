@@ -73,7 +73,11 @@ pub(crate) enum RuntimeWorkspaceRequestError {
     #[error("failed to sign Workspace request: {0}")]
     Sign(#[from] RuntimeAuthError),
     #[error("Workspace request failed: {message}")]
-    Transport { message: String, timeout: bool },
+    Transport {
+        message: String,
+        timeout: bool,
+        response_status: Option<u16>,
+    },
     #[error("Workspace response exceeded {max_response_bytes} bytes")]
     ResponseTooLarge { max_response_bytes: usize },
 }
@@ -83,6 +87,7 @@ impl RuntimeWorkspaceRequestError {
         let timeout = error.is_timeout();
         Self::Transport {
             message: reqwest_error_chain(&error),
+            response_status: None,
             timeout,
         }
     }
@@ -346,6 +351,7 @@ impl RuntimeWorkspaceRequestClient {
         })
         .join()
         .map_err(|_| RuntimeWorkspaceRequestError::Transport {
+            response_status: None,
             message: "Workspace request thread panicked".to_string(),
             timeout: false,
         })?
@@ -362,6 +368,7 @@ impl RuntimeWorkspaceRequestClient {
         })
         .join()
         .map_err(|_| RuntimeWorkspaceRequestError::Transport {
+            response_status: None,
             message: "Workspace binary request thread panicked".to_string(),
             timeout: false,
         })?
@@ -397,6 +404,7 @@ impl RuntimeWorkspaceRequestClient {
                     .enable_all()
                     .build()
                     .map_err(|_| RuntimeWorkspaceRequestError::Transport {
+                        response_status: None,
                         message: "Workspace local transport unavailable".into(),
                         timeout: false,
                     })?;
@@ -456,6 +464,7 @@ impl RuntimeWorkspaceRequestClient {
                 .take(limit)
                 .read_to_end(&mut body)
                 .map_err(|error| RuntimeWorkspaceRequestError::Transport {
+                    response_status: Some(status.as_u16()),
                     message: error.to_string(),
                     timeout: false,
                 })?;
@@ -518,6 +527,7 @@ impl RuntimeWorkspaceRequestClient {
         let response = match request.timeout {
             Some(timeout) => tokio::time::timeout(timeout, dispatch).await.map_err(|_| {
                 RuntimeWorkspaceRequestError::Transport {
+                    response_status: None,
                     message: "Workspace local request timed out".into(),
                     timeout: true,
                 }
@@ -528,6 +538,7 @@ impl RuntimeWorkspaceRequestClient {
             return Ok(None);
         };
         let response = response.map_err(|_| RuntimeWorkspaceRequestError::Transport {
+            response_status: None,
             message: "Workspace local request failed".into(),
             timeout: false,
         })?;
