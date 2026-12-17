@@ -9,17 +9,22 @@
   type Props = {
     metadata: ConsoleWorkerMetadata | null;
     controls?: Snippet;
+    modelControl?: Snippet<[string]>;
     detailsOpen?: boolean;
     onToggleDetails?: () => void;
   };
 
-  let { metadata, controls, detailsOpen = false, onToggleDetails }: Props = $props();
+  let { metadata, modelControl, controls, detailsOpen = false, onToggleDetails }: Props = $props();
   const modelSummary = $derived(formatModelSummary(metadata));
   const contextSummary = $derived(formatContextSummary(metadata));
 </script>
 
 <div class="worker-context-status" aria-label="Worker model and context">
-  <span class="worker-model" title={modelSummary}>{modelSummary}</span>
+  {#if modelControl}
+    {@render modelControl(modelSummary)}
+  {:else}
+    <span class="worker-model" title={modelSummary}>{modelSummary}</span>
+  {/if}
   <span class="separator" aria-hidden="true">·</span>
   <span class="worker-context" title={contextSummary}>{contextSummary}</span>
   {#if controls || onToggleDetails}
