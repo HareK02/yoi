@@ -7,6 +7,7 @@ mod cli_connection;
 mod local_cli;
 mod mcp_cli;
 mod plugin_cli;
+mod prune_report;
 mod session_cli;
 mod subject_cli;
 mod ticket_cli;

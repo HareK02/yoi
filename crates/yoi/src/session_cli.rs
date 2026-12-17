@@ -4,12 +4,11 @@ use std::path::PathBuf;
 use std::time::{Duration, SystemTime};
 
 use manifest::paths;
-use session_store::{FsStore, SessionId, Store};
+use session_store::{FsStore, SessionId, Store, StoreError};
 use session_store::{FsWorkerStore, WorkerMetadataStore};
 
+use crate::prune_report::{Outcome, PruneReport, Scope, Stop};
 use crate::worker_cleanup_cli::parse_duration;
-
-const MAX_REPORT_ITEMS: usize = 50;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SessionCli {
@@ -205,6 +204,14 @@ pub fn run_prune_with_roots(
     let session_store = FsStore::new(data_dir.join("sessions")).map_err(to_error)?;
     let worker_metadata_store = FsWorkerStore::new(data_dir.join("workers")).map_err(to_error)?;
     let referenced_sessions = referenced_sessions(&worker_metadata_store)?;
+    prune_sessions(options, &session_store, &referenced_sessions)
+}
+
+fn prune_sessions(
+    options: SessionPruneOptions,
+    session_store: &FsStore,
+    referenced_sessions: &BTreeSet<SessionId>,
+) -> Result<SessionCliOutput, SessionCliError> {
     let cutoff = options
         .older_than
         .map(|older_than| {
@@ -215,11 +222,6 @@ pub fn run_prune_with_roots(
         .transpose()?;
     let delete = options.force && !options.dry_run;
 
-    let mut deleted = 0usize;
-    let mut would_delete = 0usize;
-    let mut kept_referenced = 0usize;
-    let mut kept_newer = 0usize;
-    let mut refused = 0usize;
     let mut stdout = String::new();
     stdout.push_str("yoi session prune\n");
     stdout.push_str(if delete {
@@ -233,86 +235,62 @@ pub fn run_prune_with_roots(
     }
 
     let sessions = session_store.list_sessions().map_err(to_error)?;
-    for (index, session_id) in sessions.iter().enumerate() {
-        if referenced_sessions.contains(session_id) {
-            kept_referenced += 1;
-            push_item_line(
-                &mut stdout,
-                index,
-                "kept",
-                *session_id,
-                "referenced by worker metadata",
-            );
-            continue;
-        }
-        if let Some(cutoff) = cutoff {
-            let modified = session_store
-                .session_modified_at(*session_id)
-                .map_err(to_error)?;
-            match modified {
-                Some(modified) if modified > cutoff => {
-                    kept_newer += 1;
-                    push_item_line(
-                        &mut stdout,
-                        index,
-                        "kept",
-                        *session_id,
-                        "newer than threshold",
-                    );
-                    continue;
-                }
-                Some(_) => {}
-                None => {
-                    refused += 1;
-                    push_item_line(
-                        &mut stdout,
-                        index,
-                        "refused",
-                        *session_id,
-                        "session mtime is unavailable",
-                    );
-                    continue;
-                }
-            }
-        }
-        if delete {
-            session_store
-                .delete_session(*session_id)
-                .map_err(to_error)?;
-            deleted += 1;
-            push_item_line(
-                &mut stdout,
-                index,
-                "deleted",
-                *session_id,
-                "unreferenced session",
-            );
+    let mut report = PruneReport::default();
+    for (index, &id) in sessions.iter().enumerate() {
+        let result = if referenced_sessions.contains(&id) {
+            Ok(Outcome::Referenced)
         } else {
-            would_delete += 1;
-            push_item_line(
-                &mut stdout,
-                index,
-                "would_delete",
-                *session_id,
-                "unreferenced session",
-            );
+            prune_unreferenced(session_store, id, cutoff, delete)
+        };
+        if !report.record(index, result) {
+            break;
         }
     }
-    stdout.push_str(&format!(
-        "summary: deleted={deleted} would_delete={would_delete} kept_referenced={kept_referenced} kept_newer={kept_newer} refused={refused}\n"
-    ));
-    if !delete {
+    report.append(&mut stdout, Scope::Session, &sessions);
+    if !delete && !report.failed() {
         stdout
             .push_str("note: pass --force to delete sessions; --dry-run keeps report-only mode\n");
     }
     Ok(SessionCliOutput {
         stdout,
-        status: if refused > 0 {
+        status: if report.failed() {
             SessionCliStatus::Failure
         } else {
             SessionCliStatus::Success
         },
     })
+}
+
+fn prune_unreferenced(
+    store: &FsStore,
+    id: SessionId,
+    cutoff: Option<SystemTime>,
+    delete: bool,
+) -> Result<Outcome, Stop> {
+    if let Some(cutoff) = cutoff {
+        match store
+            .session_modified_at(id)
+            .map_err(|_| Stop::CheckFailed("cannot check session mtime"))?
+        {
+            Some(modified) if modified > cutoff => {
+                return Ok(Outcome::Kept("newer than threshold"));
+            }
+            Some(_) => {}
+            None => return Ok(Outcome::Refused("session mtime is unavailable")),
+        }
+    }
+    if !delete {
+        return Ok(Outcome::WouldDelete("unreferenced session"));
+    }
+    match store.delete_session(id) {
+        Ok(true) => Ok(Outcome::Deleted("unreferenced session")),
+        Ok(false) => Ok(Outcome::Absent),
+        // Retention rejects ordinary deletion before invoking remove_dir_all.
+        Err(StoreError::SessionPinned(_) | StoreError::SessionErased(_)) => {
+            Err(Stop::DeleteFailed("retention refused deletion"))
+        }
+        Err(_) => Err(Stop::DeleteUnknown),
+    }
 }
 
 fn referenced_sessions(
@@ -333,20 +311,6 @@ fn referenced_sessions(
         }
     }
     Ok(sessions)
-}
-
-fn push_item_line(
-    stdout: &mut String,
-    index: usize,
-    action: &str,
-    session_id: SessionId,
-    reason: &str,
-) {
-    if index < MAX_REPORT_ITEMS {
-        stdout.push_str(&format!("{action}: {session_id} ({reason})\n"));
-    } else if index == MAX_REPORT_ITEMS {
-        stdout.push_str("... additional items omitted from bounded report ...\n");
-    }
 }
 
 fn to_error<E: fmt::Display>(error: E) -> SessionCliError {
@@ -477,6 +441,12 @@ mod tests {
 
         assert_eq!(output.status, SessionCliStatus::Success);
         assert!(output.stdout.contains("deleted=1"));
+        assert!(output.stdout.contains("kept_referenced=1"));
+        assert!(
+            output
+                .stdout
+                .contains(&format!("kept: {referenced_session} "))
+        );
         assert!(
             session_store
                 .exists(referenced_session, referenced_segment)
@@ -486,6 +456,49 @@ mod tests {
             !session_store
                 .exists(orphan_session, orphan_segment)
                 .unwrap()
+        );
+    }
+
+    #[test]
+    fn ambiguous_store_error_reports_unknown_even_beyond_output_limit() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("sessions");
+        let store = FsStore::new(&root).unwrap();
+        for _ in 0..53 {
+            store
+                .create_segment(new_session_id(), new_segment_id(), &[])
+                .unwrap();
+        }
+        let ids = store.list_sessions().unwrap();
+        // Retention read failure and partial recursive removal both surface as StoreError::Io.
+        // Fail after store initialization: reopening first would reject this fixture before prune.
+        std::fs::create_dir_all(root.join(".retention").join(format!("{}.json", ids[51]))).unwrap();
+        let output = prune_sessions(
+            SessionPruneOptions {
+                unreferenced: true,
+                force: true,
+                dry_run: false,
+                older_than: None,
+            },
+            &store,
+            &BTreeSet::new(),
+        )
+        .unwrap();
+        assert_eq!(output.status, SessionCliStatus::Failure);
+        let report = output.stdout;
+        assert_eq!(store.list_sessions().unwrap(), ids[51..]);
+        assert!(report.contains(&format!("deleted: {} ", ids[50])));
+        assert!(report.contains(&format!("delete_unknown: {} ", ids[51])));
+        assert!(report.contains(&format!("not_started: {} ", ids[52])));
+        assert!(report.contains("deleted=51"));
+        assert!(report.contains("delete_unknown=1 not_started=1"));
+        assert!(report.contains("3 items omitted"));
+        assert_eq!(
+            report
+                .lines()
+                .filter(|line| line.starts_with("deleted:"))
+                .count(),
+            48
         );
     }
 
@@ -513,6 +526,7 @@ mod tests {
 
         assert_eq!(output.status, SessionCliStatus::Success);
         assert!(output.stdout.contains("mode: dry-run"));
+        assert!(output.stdout.contains("deleted=0 would_delete=1"));
         assert!(
             session_store
                 .exists(orphan_session, orphan_segment)

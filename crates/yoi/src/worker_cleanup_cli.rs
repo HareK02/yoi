@@ -11,7 +11,7 @@ use std::time::{Duration, SystemTime};
 use manifest::paths;
 use session_store::{FsWorkerStore, WorkerMetadata, WorkerMetadataStore, validate_worker_name};
 
-const MAX_REPORT_ITEMS: usize = 50;
+use crate::prune_report::{Outcome, PruneReport, Scope, Stop};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum WorkerCleanupCli {
@@ -310,81 +310,65 @@ async fn run_prune(
     });
     stdout.push_str(&format!("older_than: {:?}\n", options.older_than));
 
-    let mut deleted = 0usize;
-    let mut would_delete = 0usize;
-    let mut kept = 0usize;
-    let mut refused = 0usize;
+    let mut report = PruneReport::default();
     for (index, name) in names.iter().enumerate() {
-        let metadata = store.read_by_name(name).map_err(to_error)?;
-        let Some(metadata) = metadata else {
-            kept += 1;
-            push_item_line(&mut stdout, index, "kept", name, "metadata disappeared");
-            continue;
-        };
-        let modified = metadata_modified_at(store.root_dir().as_deref(), name).map_err(to_error)?;
-        let Some(modified) = modified else {
-            refused += 1;
-            push_item_line(
-                &mut stdout,
-                index,
-                "refused",
-                name,
-                "metadata mtime is unavailable",
-            );
-            continue;
-        };
-        if modified > cutoff {
-            kept += 1;
-            push_item_line(
-                &mut stdout,
-                index,
-                "kept",
-                name,
-                "metadata is newer than threshold",
-            );
-            continue;
-        }
-        let probe = probe_worker_liveness(&runtime_dir, name).await;
-        if let Some(reason) = probe.refusal_reason() {
-            refused += 1;
-            push_item_line(&mut stdout, index, "refused", name, &reason);
-            continue;
-        }
-        if delete {
-            store.delete_by_name(name).map_err(to_error)?;
-            deleted += 1;
-            push_item_line(
-                &mut stdout,
-                index,
-                "deleted",
-                name,
-                "old worker metadata; session logs/history preserved",
-            );
-        } else {
-            would_delete += 1;
-            let reason = metadata
-                .active
-                .as_ref()
-                .map(|active| format!("old metadata; active_session={}", active.session_id))
-                .unwrap_or_else(|| "old metadata; no active session".to_string());
-            push_item_line(&mut stdout, index, "would_delete", name, &reason);
+        let result = prune_worker(&store, &runtime_dir, name, cutoff, delete).await;
+        if !report.record(index, result) {
+            break;
         }
     }
-    stdout.push_str(&format!(
-        "summary: deleted={deleted} would_delete={would_delete} kept={kept} refused={refused}\n"
-    ));
-    if !delete {
+    report.append(&mut stdout, Scope::Worker, &names);
+    if !delete && !report.failed() {
         stdout
             .push_str("note: pass --force to delete metadata; --dry-run keeps report-only mode\n");
     }
     Ok(WorkerCleanupCliOutput {
         stdout,
-        status: if refused > 0 {
+        status: if report.failed() {
             WorkerCleanupCliStatus::Failure
         } else {
             WorkerCleanupCliStatus::Success
         },
     })
+}
+
+async fn prune_worker(
+    store: &FsWorkerStore,
+    runtime_dir: &Path,
+    name: &str,
+    cutoff: SystemTime,
+    delete: bool,
+) -> Result<Outcome, Stop> {
+    let Some(_) = store
+        .read_by_name(name)
+        .map_err(|_| Stop::CheckFailed("cannot read metadata"))?
+    else {
+        return Ok(Outcome::Kept("metadata disappeared"));
+    };
+    let Some(modified) = metadata_modified_at(store.root_dir().as_deref(), name)
+        .map_err(|_| Stop::CheckFailed("cannot check metadata mtime"))?
+    else {
+        return Ok(Outcome::Refused("metadata mtime is unavailable"));
+    };
+    if modified > cutoff {
+        return Ok(Outcome::Kept("metadata is newer than threshold"));
+    }
+    match probe_worker_liveness(runtime_dir, name).await.result {
+        LivenessResult::Reachable => return Ok(Outcome::Refused("worker is live/reachable")),
+        LivenessResult::Uncertain(_) => {
+            return Ok(Outcome::Refused("worker liveness is uncertain"));
+        }
+        LivenessResult::NotReachable => {}
+    }
+    if !delete {
+        return Ok(Outcome::WouldDelete("old worker metadata"));
+    }
+    store
+        .delete_by_name(name)
+        .map_err(|_| Stop::DeleteUnknown)?;
+    Ok(Outcome::Deleted(
+        "metadata removed or already absent; session logs/history preserved",
+    ))
 }
 
 fn describe_metadata(stdout: &mut String, metadata: &WorkerMetadata) {
@@ -413,14 +397,6 @@ fn metadata_modified_at(
         Ok(metadata) => metadata.modified().map(Some),
         Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(None),
         Err(err) => Err(err),
-    }
-}
-
-fn push_item_line(stdout: &mut String, index: usize, action: &str, name: &str, reason: &str) {
-    if index < MAX_REPORT_ITEMS {
-        stdout.push_str(&format!("{action}: {name} ({reason})\n"));
-    } else if index == MAX_REPORT_ITEMS {
-        stdout.push_str("... additional items omitted from bounded report ...\n");
     }
 }
 
