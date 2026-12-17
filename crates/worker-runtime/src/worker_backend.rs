@@ -2977,6 +2977,32 @@ impl RuntimeWorkerFactory for ProfileRuntimeWorkerFactory {
             worker.bind_plugin_tools(tools);
         }
         if let Some(binding) = request.request.backend_job.as_ref() {
+            use worker::feature::builtin::backend_job_result::{
+                STORAGE_NAMESPACE, initialize_result_storage,
+            };
+            let storage = session_store::external_storage::FeatureExternalStorage::open(
+                worker_aggregate_dir
+                    .join("external")
+                    .join(STORAGE_NAMESPACE),
+            )
+            .map_err(|_| {
+                failed(
+                    Reason::FeatureStorageFailed,
+                    "Job result storage unavailable".into(),
+                )
+            })?
+            .with_parent_retention(
+                self.session_retention()
+                    .map_err(|error| failed(Reason::SessionStoreFailed, error))?,
+                worker.session_id(),
+            );
+            initialize_result_storage(&storage).map_err(|_| {
+                failed(
+                    Reason::FeatureStorageFailed,
+                    "Job result initialization failed".into(),
+                )
+            })?;
+            worker.bind_feature_external_storage(STORAGE_NAMESPACE, storage);
             worker
                 .bind_backend_job(binding.clone())
                 .map_err(|error| failed(Reason::BackendJobBindingFailed, error.to_string()))?;
@@ -3762,6 +3788,24 @@ impl ProfileRuntimeWorkerFactory {
         let mut io_kind = None;
         let mut primary_failure = None;
         let result: Result<ProfileRestoreCandidate, &str> = async {
+            if request.request.backend_job.is_some() {
+                use worker::feature::builtin::backend_job_result::STORAGE_NAMESPACE;
+                let aggregate = self
+                    .worker_aggregate_dir(&request.worker_ref)
+                    .map_err(|_| "restore Job aggregate unavailable")?;
+                let storage = session_store::external_storage::FeatureExternalStorage::open(
+                    aggregate.join("external").join(STORAGE_NAMESPACE),
+                )
+                .map_err(|_| "restore Job result storage unavailable")?
+                .with_parent_retention(
+                    self.session_retention()
+                        .map_err(|_| "restore retention unavailable")?,
+                    candidate.session_id(),
+                );
+                candidate
+                    .bind_feature_external_storage(STORAGE_NAMESPACE, storage)
+                    .map_err(|_| "restore Worker unavailable")?;
+            }
             if candidate.manifest().feature.sub_worker.enabled {
                 let aggregate = self
                     .worker_aggregate_dir(&request.worker_ref)

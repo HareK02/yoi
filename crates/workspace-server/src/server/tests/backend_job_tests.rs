@@ -1562,7 +1562,7 @@ async fn backend_job_fast_result_is_accepted_after_prebound_tracked_run() {
 #[tokio::test]
 async fn backend_job_result_http_response_precedes_cleanup_until_tracked_run_finishes() {
     let temp = tempfile::tempdir().unwrap();
-    let (api, execution) = test_api_with_recording_backend(temp.path()).await;
+    let (mut api, execution) = test_api_with_recording_backend(temp.path()).await;
     let request = BackendJobRequest {
         job_id: "runner-result-response-fence-1".to_string(),
         purpose: "result_response_fence_check".to_string(),
@@ -1576,22 +1576,15 @@ async fn backend_job_result_http_response_precedes_cleanup_until_tracked_run_fin
         notification_target: None,
         limits: crate::backend_job::BackendJobLimits::default(),
     };
+    // The default fixture acknowledges input with an already-finished id. A
+    // later Busy event cannot retract that durable finish marker during lookup.
+    execution
+        .hold_submission_open
+        .store(true, std::sync::atomic::Ordering::Release);
     let dispatched = api.dispatch_backend_job(&request).unwrap();
     let worker = dispatched.attempt.worker.clone().unwrap();
     let runtime_run_id = dispatched.attempt.runtime_run_id.clone().unwrap();
     seed_worker_session_for_cleanup(temp.path(), &worker);
-    execution.publish_worker_state(
-        &worker,
-        protocol::WorkerStateSnapshot {
-            flow: protocol::WorkerFlowObservation::Unavailable,
-            state_sequence: 0,
-            last_command_id: 0,
-            last_finished_submission_request_id: None,
-            state: protocol::WorkerState::Busy(protocol::WorkerBusyState::Run(
-                protocol::WorkerRunState::Running,
-            )),
-        },
-    );
     assert!(
         api.runtime
             .worker(&worker)
@@ -1603,19 +1596,100 @@ async fn backend_job_result_http_response_precedes_cleanup_until_tracked_run_fin
                 )))
     );
 
-    let Json(acceptance) = scoped_submit_backend_job_result(
-        State(api.clone()),
-        AxumPath(ScopedWorkspacePath {
-            workspace_id: TEST_WORKSPACE_ID.to_string(),
-        }),
-        ticket_check_headers(&worker),
-        Json(SubmitBackendJobResultRequest {
-            result: serde_json::json!({"valid": true}),
-        }),
-    )
-    .await
-    .unwrap();
-    assert_eq!(acceptance.job.state, BackendJobState::Finalizing);
+    use job::receipt::{ResultIdentity, ResultReceipt, SubmitResult};
+    // Sign every call, including lookups after the authority has gone away.
+    let signer =
+        worker_runtime::auth::RuntimeIdentityMaterial::generate(&worker.runtime_id).unwrap();
+    configure_runtime_request_auth(&mut api, &signer, &worker.runtime_id);
+    let app = build_router(api.clone());
+    let uri = format!("/api/w/{TEST_WORKSPACE_ID}/workers/self/backend-job-result");
+    let send = |method: &str, payload: Vec<u8>| {
+        let req = runtime_source_request(&signer, Some(&worker.worker_id), method, &uri, payload);
+        let router = app.clone();
+        async move {
+            let response = router.oneshot(req).await.unwrap();
+            let status = response.status();
+            let media = response.headers().get(CONTENT_TYPE).cloned();
+            let bytes = to_bytes(response.into_body(), 8192).await.unwrap();
+            assert!(!String::from_utf8_lossy(&bytes).contains("immutable"));
+            let receipt = serde_json::from_slice::<ResultReceipt>(&bytes).ok();
+            if receipt.is_some() {
+                assert_eq!(media.unwrap(), "application/json");
+            }
+            (status, receipt)
+        }
+    };
+    let submission = |result: serde_json::Value| SubmitResult {
+        dispatch_id: "dispatch".into(),
+        expected: ResultIdentity {
+            workspace_id: TEST_WORKSPACE_ID.into(),
+            job_id: request.job_id.clone(),
+            attempt_id: dispatched.attempt.attempt_id.clone(),
+            input_digest: dispatched.attempt.input_digest.clone(),
+            submission_digest: job::result_digest(&result, job::ABSOLUTE_MAX_RESULT_BYTES)
+                .unwrap()
+                .0,
+        },
+        result,
+    };
+    let submit = |body: SubmitResult| send("POST", serde_json::to_vec(&body).unwrap());
+    let lookup = || send("GET", Vec::new());
+    assert_eq!(lookup().await.1, None);
+    let mut wrong = submission(serde_json::json!(true));
+    wrong.expected.attempt_id.push('x');
+    assert_eq!(submit(wrong).await.1, None);
+    let oversized = submission(serde_json::json!(
+        "x".repeat(request.limits.max_result_bytes as usize)
+    ));
+    let expected = oversized.expected.clone();
+    let (status, rejected) = submit(oversized).await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+    assert_eq!(
+        rejected.unwrap(),
+        ResultReceipt::Correctable {
+            identity: expected,
+            dispatch_id: "dispatch".into(),
+            rebuild_surface: false
+        }
+    );
+    let body = submission(serde_json::json!({"valid": true}));
+    let expected = ResultReceipt::Accepted {
+        identity: body.expected.clone(),
+    };
+    let (status, accepted) = submit(body).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(accepted.as_ref(), Some(&expected));
+    assert_eq!(
+        api.store
+            .get_backend_job(TEST_WORKSPACE_ID, &request.job_id)
+            .unwrap()
+            .unwrap()
+            .state,
+        BackendJobState::Finalizing
+    );
+    assert_eq!(lookup().await, (StatusCode::OK, Some(expected)));
+    let mut unbound = runtime_source_request(&signer, None, "GET", &uri, Vec::new());
+    unbound.headers_mut().extend(ticket_check_headers(&worker));
+    assert!(
+        !app.clone()
+            .oneshot(unbound)
+            .await
+            .unwrap()
+            .status()
+            .is_success()
+    );
+    // The observation route must not reopen closed Job execution admission.
+    let closed = runtime_source_request(
+        &signer,
+        Some(&worker.worker_id),
+        "POST",
+        &uri,
+        b"{}".to_vec(),
+    );
+    assert_eq!(
+        app.clone().oneshot(closed).await.unwrap().status(),
+        StatusCode::FORBIDDEN
+    );
     let still_running = api.runtime.worker(&worker).unwrap();
     assert!(still_running.worker_state.is_some_and(|snapshot| {
         snapshot.state
@@ -1656,6 +1730,10 @@ async fn backend_job_result_http_response_precedes_cleanup_until_tracked_run_fin
         BackendJobWorkerCleanupState::Completed,
     )
     .await;
+    assert!(
+        lookup().await.1.is_none(),
+        "retained evidence is not a live Worker grant"
+    );
     assert!(matches!(
         api.runtime.worker(&worker),
         Err(RuntimeRegistryError::UnknownWorker { .. })

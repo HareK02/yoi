@@ -17,6 +17,7 @@ use subjektiv::api::*;
 mod attachment_failure;
 mod backend_job_application;
 mod backend_job_profile;
+mod backend_job_receipt;
 mod backend_job_recovery;
 mod backend_recording_job;
 mod chat;
@@ -16137,7 +16138,7 @@ fn build_inner_router(api: WorkspaceApi) -> Router {
     )
     .route(
         "/api/w/{workspace_id}/workers/self/backend-job-result",
-        post(scoped_submit_backend_job_result),
+        post(backend_job_receipt::submit),
     )
     .route("/api/w/{workspace_id}/subjektiv/journal/release", post(subjektiv_journal::release_route))
     .route("/api/w/{workspace_id}/subjektiv/journal/release/observe", post(subjektiv_journal::observation::observe_route))
@@ -16153,9 +16154,16 @@ fn build_inner_router(api: WorkspaceApi) -> Router {
     .merge(generated_workspace_contract_router(contract_service));
     auth.merge(workspace)
         .layer(middleware::from_fn_with_state(
-            api,
+            api.clone(),
             backend_job_recovery::admit_host_request,
         ))
+        // Acceptance closes execution admission. A read-only receipt is not a
+        // Job callback: require its own verified Worker and current binding,
+        // without reopening admission for POST or any other Host operation.
+        .route(
+            "/api/w/{workspace_id}/workers/self/backend-job-result",
+            get(backend_job_receipt::lookup).with_state(api),
+        )
         .layer(middleware::from_fn(log_failed_api_response))
 }
 
@@ -21693,56 +21701,6 @@ fn active_filesystem_workdir_links(
                 })
         })
         .collect())
-}
-
-#[derive(Debug, Deserialize)]
-#[serde(deny_unknown_fields)]
-struct SubmitBackendJobResultRequest {
-    result: serde_json::Value,
-}
-
-async fn scoped_submit_backend_job_result(
-    State(api): State<WorkspaceApi>,
-    AxumPath(path): AxumPath<ScopedWorkspacePath>,
-    headers: HeaderMap,
-    Json(request): Json<SubmitBackendJobResultRequest>,
-) -> ApiResult<Json<BackendJobResultAcceptance>> {
-    api.host_executors
-        .host()?
-        .run(move || {
-            validate_workspace_scope(&api, &path.workspace_id)?;
-            let worker = current_worker_identity(&api, &path.workspace_id, &headers)?;
-            let binding = api
-                .store
-                .worker_registry_projection(&api.config.workspace_id, &worker)?
-                .and_then(|projection| projection.job)
-                .ok_or_else(|| {
-                    Error::InvalidInput(
-                        "current Worker is not bound to an active Backend Job attempt".to_string(),
-                    )
-                })?;
-            let attempt = api
-                .store
-                .get_backend_job_attempt(
-                    &api.config.workspace_id,
-                    &binding.job_id,
-                    &binding.attempt_id,
-                )?
-                .ok_or_else(|| {
-                    Error::Store("Backend Job attempt binding disappeared".to_string())
-                })?;
-            let acceptance = api.accept_backend_job_result(
-                &worker,
-                &BackendJobResultSubmission {
-                    job_id: binding.job_id,
-                    attempt_id: binding.attempt_id,
-                    input_digest: attempt.input_digest,
-                    result: request.result,
-                },
-            )?;
-            Ok(Json(acceptance))
-        })
-        .await
 }
 
 async fn import_current_worker_workdir_observation(
@@ -52570,6 +52528,7 @@ mod tests {
             >,
         >,
         lose_input_ack: std::sync::atomic::AtomicBool,
+        hold_submission_open: std::sync::atomic::AtomicBool,
         reject_input_definitively: std::sync::atomic::AtomicBool,
         subject_release_enabled: std::sync::atomic::AtomicBool,
         contexts: std::sync::Mutex<
@@ -52628,6 +52587,7 @@ mod tests {
                 receipts: Mutex::new(HashMap::new()),
                 terminations: Arc::default(),
                 lose_input_ack: std::sync::atomic::AtomicBool::new(false),
+                hold_submission_open: Default::default(),
                 reject_input_definitively: std::sync::atomic::AtomicBool::new(false),
                 subject_release_enabled: std::sync::atomic::AtomicBool::new(false),
                 contexts: std::sync::Mutex::new(std::collections::HashMap::new()),
@@ -53502,8 +53462,17 @@ mod tests {
                     flow: protocol::WorkerFlowObservation::Unavailable,
                     state_sequence: 0,
                     last_command_id: 0,
-                    last_finished_submission_request_id: Some(submission_request_id),
-                    state: protocol::WorkerState::Idle,
+                    last_finished_submission_request_id: (!self
+                        .hold_submission_open
+                        .load(Ordering::Acquire))
+                    .then_some(submission_request_id),
+                    state: if self.hold_submission_open.load(Ordering::Acquire) {
+                        protocol::WorkerState::Busy(protocol::WorkerBusyState::Run(
+                            protocol::WorkerRunState::Running,
+                        ))
+                    } else {
+                        protocol::WorkerState::Idle
+                    },
                 })
             } else {
                 worker_runtime::execution::WorkerExecutionResult::accepted(
