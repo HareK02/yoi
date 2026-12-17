@@ -74,9 +74,10 @@ export function shardRustCommand(
   const serial = ["worker", "worker-runtime", "yoi-workspace-server"].includes(
     packageName,
   );
-  // Server cases include real DB migration and Runtime startup. Measured groups
-  // of 36 exceeded the unchanged 180s deadline even after fixture optimization.
-  const caseBudget = packageName === "yoi-workspace-server" ? 16 : 36;
+  // Server tests share one serial deadline. With 16 cases, earlier tests
+  // under contention left as little as a second for the next case.
+  // Limit accumulated work per process, not the deadline or concurrency.
+  const caseBudget = packageName === "yoi-workspace-server" ? 8 : 36;
   if (names.length <= (serial ? caseBudget : 72)) {
     return [{
       task: serial
