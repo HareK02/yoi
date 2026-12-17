@@ -286,6 +286,19 @@ impl WorkerControlService for WorkspaceWorkerControlService {
         )
     }
 
+    async fn workdir_evidence(
+        &self,
+        request: WorkdirEvidenceRequest,
+    ) -> Result<WorkspaceResponse, WorkspaceClientError> {
+        self.authorize_runtime_operation("worker.workdir_connections")?;
+        if matches!(request, WorkdirEvidenceRequest::Removal { .. }) {
+            self.authorize_runtime_operation("worker.remove")?;
+        }
+        self.client.execute_server_operation(
+            crate::worker::WorkspaceServerOperation::WorkerControlWorkdirEvidence(request),
+        )
+    }
+
     async fn workdir_status(
         &self,
         request: ManagedWorkerWorkdirStatusRequest,
@@ -1001,6 +1014,15 @@ struct WorkerRemoveInput {
     reason: String,
 }
 
+use server_api::worker_workdirs::{WorkdirEvidence, WorkdirEvidenceRequest};
+
+#[derive(Deserialize, JsonSchema)]
+#[serde(untagged)]
+enum WorkdirStatusInput {
+    Exact(ManagedWorkerWorkdirStatusRequest),
+    Evidence(WorkdirEvidenceRequest),
+}
+
 struct WorkspaceWorkerTool {
     operation: WorkerOperation,
     control: Arc<dyn WorkerControlService>,
@@ -1074,7 +1096,7 @@ impl WorkerOperation {
                 "Request a managed Runtime Worker's Workdir connection change independently of Ticket lifecycle. Inspect first; provide a stable operation_id, exact target and alias, required expected_connection (the complete observation or explicit null), and required desired (Workdir id/capabilities or explicit null to disconnect). Backend checks target control authority, current resource grants, provider ceilings and safe application. Preserve the exact full input and operation_id for replay; stale conflicts require rereading and deliberate new intent. Accepted, settling, failed and unknown are not completed application and settlement. After an uncertain outcome inspect WorkerWorkdirStatus with the original full request; never blindly resend or mint another operation. No scope/cwd/Profile changes or internal SubWorker management."
             }
             Self::WorkdirStatus => {
-                "Read a saved managed Runtime Worker Workdir operation using its exact original full mutation: operation_id, target, alias, required nullable expected_connection and required nullable desired. Backend rechecks current control authority and exact request identity. Distinguishes accepted, settling, applied, failed and unknown; null means no accepted operation record was found, not failure or permission to resend. This read never dispatches, retries, attaches, disconnects, changes Ticket case state, or manages internal SubWorkers. Do not treat an unknown outcome as failure or automatically create a new operation."
+                "Read saved Worker Workdir evidence without a live Controller. Use target and change_operation_id for your own change, or target and removal_operation_id (also requires remove authority; optionally pin correlation, otherwise last recorded conflict) for the removal plan and any visible linked change. Missing or denied evidence does not revoke earlier confirmed results. For exact request matching use the full mutation: operation_id, target, alias, required nullable expected_connection and required nullable desired. Backend rechecks current control authority and exact request identity. Distinguishes accepted, settling, applied, failed and unknown; null means no accepted operation record was found, not failure or permission to resend. This read never dispatches, retries, attaches, disconnects, changes Ticket case state, or manages internal SubWorkers. Do not treat an unknown outcome as failure or automatically create a new operation."
             }
             Self::Spawn => {
                 "Spawn an ordinary Backend/Runtime Worker with zero or more existing Workdir attachments. Worker creation, Ticket participation and WorkerSendInput are independent operations. Record Ticket involvement with TicketRelatedWorkerAdd without granting resources or starting work; manage Workdir connections with WorkerWorkdirInspect/Change/Status under current control and resource grants. Continuing an existing MR as another authorized Worker uses the MR's separate SetMergeRequestWorker binding, not replacement of Ticket involvement records; obtain the required resource/operation grants through the ordinary launch path, never a Ticketless bypass of a refusal. The Workdir id is authority; filesystem paths and Runtime URLs are not accepted. `initial_submit` carries the normal typed user submission; an optional Flow segment requests a new Flow instance, not continuation. Selecting a profile or Flow does not grant review authority. Omit authorization to use the shared worker_default; an explicit assignment (including empty) or Policy selection is forwarded without fallback. profile must be a source-qualified builtin: or project: selector; Profile selection does not grant permissions. Reuse operation_id and the full input after an unknown outcome."
@@ -1154,14 +1176,24 @@ impl Tool for WorkspaceWorkerTool {
                     .map_err(control_tool_error)?
             }
             WorkerOperation::WorkdirStatus => {
-                let request = parse::<ManagedWorkerWorkdirStatusRequest>(
-                    input_json,
-                    self.operation.tool_name(),
-                )?;
-                self.control
-                    .workdir_status(request)
-                    .await
-                    .map_err(control_tool_error)?
+                match parse::<WorkdirStatusInput>(input_json, self.operation.tool_name())? {
+                    WorkdirStatusInput::Exact(request) => self
+                        .control
+                        .workdir_status(request)
+                        .await
+                        .map_err(control_tool_error)?,
+                    WorkdirStatusInput::Evidence(request) => {
+                        let response = self
+                            .control
+                            .workdir_evidence(request.clone())
+                            .await
+                            .map_err(control_tool_error)?;
+                        if response.is_success() {
+                            return evidence_output(&request, response);
+                        }
+                        response
+                    }
+                }
             }
             WorkerOperation::Spawn => {
                 let input = parse::<WorkerSpawnInput>(input_json, "WorkerSpawn")?;
@@ -1404,9 +1436,23 @@ impl Tool for WorkspaceWorkerTool {
                         "reason must contain at most 512 bytes".to_string(),
                     ));
                 }
-                self.control
+                let response = self
+                    .control
                     .remove_runtime_worker(&runtime_id, &worker_id, &reason)
-                    .map_err(control_tool_error)?
+                    .map_err(control_tool_error)?;
+                // Resource keys are resolved by the authorized Backend. If the
+                // caller already supplied a canonical ID, reject mismatched evidence.
+                if let Ok(expected) = uuid::Uuid::parse_str(&worker_id)
+                    && let Some(conflict) = server_api::removal_lookup::decode_conflict(
+                        response.body.as_bytes(),
+                        response.status,
+                        response.content_type.as_deref().unwrap_or(""),
+                    )
+                    && conflict.worker_id != expected
+                {
+                    return Err(invalid_worker_target_response());
+                }
+                response
             }
         };
         tool_output(self.operation, response)
@@ -1648,6 +1694,56 @@ fn project_worker_target(value: &mut serde_json::Value) -> Result<(), ToolError>
     Ok(())
 }
 
+fn evidence_output(
+    request: &WorkdirEvidenceRequest,
+    response: WorkspaceResponse,
+) -> Result<ToolOutput, ToolError> {
+    let invalid = || {
+        worker_tool_failure(
+            protocol::control_failure::RuntimeControlCause::InvalidResponse,
+            tools::failure::ToolFailureBoundary::Observation,
+            &(),
+        )
+    };
+    let evidence: WorkdirEvidence = serde_json::from_str(&response.body).map_err(|_| invalid())?;
+    let bound = match request {
+        WorkdirEvidenceRequest::Change {
+            change_operation_id,
+            ..
+        } => {
+            evidence.removal.is_none()
+                && evidence
+                    .change
+                    .as_ref()
+                    .is_none_or(|change| &change.change_operation_id == change_operation_id)
+        }
+        WorkdirEvidenceRequest::Removal {
+            removal_operation_id,
+            correlation,
+            ..
+        } => {
+            let event = evidence
+                .removal
+                .as_ref()
+                .and_then(|r| r.recorded_conflict.as_ref());
+            evidence
+                .removal
+                .as_ref()
+                .is_none_or(|r| &r.removal_operation_id == removal_operation_id)
+                && (evidence.change.is_none() || event.is_some())
+                && event.is_none_or(|e| correlation.as_ref().is_none_or(|id| id == &e.correlation))
+        }
+    };
+    if response.status != 200 || !bound || &evidence.target != request.target() {
+        return Err(invalid());
+    }
+    Ok(ToolOutput {
+        summary: "WorkerWorkdirStatus saved checkpoints only. Null means no matching visible evidence (check target, IDs, source and authority), not non-execution. A plan or prior conflict does not confirm deletion or current blocking. No live check or retry.".into(),
+        content: Some(serde_json::to_string(&evidence).map_err(|_| invalid())?),
+        attachments: Vec::new(),
+    })
+}
+
 fn tool_output(
     operation: WorkerOperation,
     response: WorkspaceResponse,
@@ -1713,6 +1809,31 @@ fn tool_output(
             submission: Option<runtime_api::WorkerSubmissionAck>,
         }
         if operation == WorkerOperation::Remove
+            && let Some(conflict) = server_api::removal_lookup::decode_conflict(
+                response.body.as_bytes(),
+                response.status,
+                response.content_type.as_deref().unwrap_or(""),
+            )
+        {
+            let boundary = match conflict.stage {
+                protocol::control_failure::RemovalConflictStage::Prepare => B::Execution,
+                _ => B::Observation,
+            };
+            let facts = error_contract::FailureFacts::new(conflict).expect("validated conflict");
+            let failure = error_contract::project_failure::<error_contract::Tool, _>(&facts, &())
+                .expect("bounded conflict");
+            return Err(tools::failure::execution_failure(
+                &failure,
+                boundary,
+                &HttpObservation {
+                    status: response.status,
+                    command: None,
+                    submission: None,
+                },
+                64 * 1024,
+            ));
+        }
+        if operation == WorkerOperation::Remove
             && let Some(lookup) = server_api::removal_lookup::decode(
                 response.body.as_bytes(),
                 response.status,
@@ -1750,6 +1871,9 @@ fn tool_output(
             .map(|details| details.cause)
             .or_else(|| api_macros_control_decode(&response))
         {
+            Some(C::RemovalManagedWorkdirConflict) if operation == WorkerOperation::Remove => {
+                C::InvalidResponse
+            }
             Some(cause) => cause,
             None => C::ResultUnavailable,
         };
@@ -1864,10 +1988,21 @@ fn tool_output(
         });
     }
     if operation == WorkerOperation::Remove {
-        let removed: server_api::WorkerRemoveResponse = serde_json::from_str(&response.body)
-            .map_err(|error| {
-                ToolError::ExecutionFailed(format!("invalid WorkerRemove response: {error}"))
-            })?;
+        let invalid = || worker_tool_failure(C::InvalidResponse, B::Observation, &());
+        let removed: server_api::WorkerRemoveResponse =
+            serde_json::from_str(&response.body).map_err(|_| invalid())?;
+        if !matches!(
+            (response.status, removed.removed),
+            (200, true) | (202, false)
+        ) || (removed.removed
+            && (removed.phase.is_some() || removed.state.is_some() || removed.cause.is_some()))
+            || (!removed.removed
+                && removed
+                    .observation()
+                    .is_none_or(|obs| obs.operation_id.trim().is_empty()))
+        {
+            return Err(invalid());
+        }
         let summary = if removed.removed && response.status != 202 {
             "WorkerRemove completed; Worker removed"
         } else {
@@ -2141,11 +2276,9 @@ fn worker_tool_contribution(
             control,
             runtime_worker_control,
         ),
-        WorkerOperation::WorkdirStatus => definition::<ManagedWorkerWorkdirStatusRequest>(
-            operation,
-            control,
-            runtime_worker_control,
-        ),
+        WorkerOperation::WorkdirStatus => {
+            definition::<WorkdirStatusInput>(operation, control, runtime_worker_control)
+        }
         WorkerOperation::Spawn => {
             definition::<WorkerSpawnInput>(operation, control, runtime_worker_control)
         }
@@ -2317,7 +2450,14 @@ mod tests {
             let is_workdir_inspect = request.path.ends_with("/workdir-connections/inspect");
             let is_workdir_mutation = request.path.ends_with("/workdir-connections/change")
                 || request.path.ends_with("/workdir-connections/status");
-            let workdir_response = if is_workdir_inspect || is_workdir_mutation {
+            let workdir_response = if request.path.ends_with("/workdir-connections/evidence") {
+                let body: serde_json::Value =
+                    serde_json::from_str(request.body.as_deref().unwrap()).unwrap();
+                Some(
+                    serde_json::json!({"target":body["target"],"removal":null,"change":null})
+                        .to_string(),
+                )
+            } else if is_workdir_inspect || is_workdir_mutation {
                 let body: serde_json::Value =
                     serde_json::from_str(request.body.as_deref().unwrap()).unwrap();
                 Some(
@@ -3937,6 +4077,31 @@ mod tests {
                 "capabilities":workdir::WorkdirSessionCapabilities::READ_WRITE,
             },
         });
+        let (meta, tool) = tools
+            .iter()
+            .find(|(meta, _)| meta.name == "WorkerWorkdirStatus")
+            .unwrap();
+        for reference in [
+            serde_json::json!({"change_operation_id":"exact-intent"}),
+            serde_json::json!({"removal_operation_id":"saved-removal","correlation":"support"}),
+        ] {
+            let mut input = reference;
+            input["target"] = inspect["target"].clone();
+            assert!(jsonschema::is_valid(&meta.input_schema, &input));
+            let output = tool
+                .execute(&input.to_string(), ToolExecutionContext::direct())
+                .await
+                .unwrap();
+            assert!(output.summary.contains("saved checkpoints"));
+            let requests = client.requests.lock().unwrap();
+            assert!(
+                requests
+                    .last()
+                    .unwrap()
+                    .path
+                    .ends_with("/workdir-connections/evidence")
+            );
+        }
         for (name, route, operation, input) in [
             ("WorkerWorkdirInspect", "inspect", "worker.list", inspect),
             (

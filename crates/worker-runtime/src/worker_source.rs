@@ -770,6 +770,9 @@ impl WorkspaceClient for RuntimeOwnedWorkspaceClient {
                         WorkspaceServerOperation::WorkerControlWorkdirChange(request) => generated_workspace_response(
                             client.worker_workdir_change(workspace_id, request).await,
                         ),
+                        WorkspaceServerOperation::WorkerControlWorkdirEvidence(request) => generated_workspace_response(
+                            client.worker_workdir_evidence(workspace_id, request).await,
+                        ),
                         WorkspaceServerOperation::WorkerControlWorkdirStatus(request) => generated_workspace_response(
                             client.worker_workdir_status(workspace_id, request).await,
                         ),

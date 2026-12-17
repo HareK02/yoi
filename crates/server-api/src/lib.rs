@@ -118,6 +118,8 @@ pub type ServerApiClientError = client_support::ClientError<ServerApiError>;
 pub struct RepositoryApiError {
     #[serde(skip)]
     pub removal_lookup: Option<removal_lookup::RemovalLookup>,
+    #[serde(skip)]
+    pub removal_conflict: Option<removal_lookup::RemovalConflict>,
     /// Closed Host proof diagnostics; no proof, raw claims or store causes.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub authorization: Option<workdir::authorization::HostAuthorizationFailure>,
@@ -199,10 +201,25 @@ const fn default_repository_error_status() -> u16 {
 }
 
 impl RepositoryApiError {
+    pub fn from_removal_conflict(conflict: removal_lookup::RemovalConflict) -> Self {
+        let cause = removal_lookup::RemovalConflict::CAUSE;
+        let mut error = Self::new(
+            removal_lookup::status(cause),
+            cause.reason(),
+            conflict
+                .explanation()
+                .unwrap_or_else(|_| cause.explanation().into()),
+            Vec::new(),
+        )
+        .with_control(cause);
+        error.removal_conflict = Some(conflict);
+        error
+    }
+
     pub fn from_removal_lookup(lookup: removal_lookup::RemovalLookup) -> Self {
         let cause = lookup.cause;
         let mut error = Self::new(
-            removal_lookup::status(lookup),
+            removal_lookup::status(cause),
             cause.reason(),
             cause.explanation(),
             Vec::new(),
@@ -237,6 +254,7 @@ impl RepositoryApiError {
         Self {
             error: error.into(),
             removal_lookup: None,
+            removal_conflict: None,
             message: message.into(),
             diagnostics,
             authorization: None,
@@ -263,6 +281,9 @@ impl api_macros::HttpError for RepositoryApiError {
     fn custom_response(&self) -> Option<api_macros::HttpErrorResponse> {
         if let Some(lookup) = self.removal_lookup {
             return Some(removal_lookup::problem(lookup));
+        }
+        if let Some(conflict) = &self.removal_conflict {
+            return Some(removal_lookup::conflict_problem(conflict.clone()));
         }
         if let Some(body) = &self.repository_problem {
             return Some(api_macros::HttpErrorResponse {
@@ -328,6 +349,12 @@ impl api_macros::reqwest::HttpClientError for RepositoryApiError {
                 .ok_or(ClientFailure::UnsupportedErrorResponse {
                     status: response.status().as_u16(),
                 })?;
+            if cause == removal_lookup::RemovalConflict::CAUSE {
+                let status = response.status().as_u16();
+                return removal_lookup::decode_conflict(response.body(), status, media)
+                    .map(Self::from_removal_conflict)
+                    .ok_or(ClientFailure::ErrorResponseDecode { status });
+            }
             return Ok(Self::new(
                 response.status().as_u16(),
                 cause.reason(),
@@ -2263,6 +2290,17 @@ pub trait ServerApi {
         #[path] workspace_id: String,
         #[body] request: worker_workdirs::ManagedWorkerWorkdirStatusRequest,
     ) -> Result<worker_workdirs::ManagedWorkerWorkdirStatusResponse, RepositoryApiError>;
+    #[post(
+        "/api/w/{workspace_id}/worker-control/workdir-connections/evidence",
+        status = 200, error_status = 400,
+        additional_error_statuses = [401, 403, 404, 409, 500, 502, 503, 504],
+        openapi = false, client_error_hook = true, additional_error_content_types = ["application/problem+json"])]
+    async fn worker_workdir_evidence(
+        &self,
+        #[extension] context: ServerRequestContext,
+        #[path] workspace_id: String,
+        #[body] request: worker_workdirs::WorkdirEvidenceRequest,
+    ) -> Result<worker_workdirs::WorkdirEvidence, RepositoryApiError>;
     #[get(
         "/api/w/{workspace_id}/worker-control/workers/{runtime_id}/{worker_id}/permissions/{permission}",
         status = 204,
@@ -11106,6 +11144,8 @@ impl api_macros::HttpSuccess for WorkerRemoveResponse {
 pub struct WorkerRemoveApiError {
     #[serde(skip)]
     pub removal_lookup: Option<removal_lookup::RemovalLookup>,
+    #[serde(skip)]
+    pub removal_conflict: Option<removal_lookup::RemovalConflict>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -11124,10 +11164,28 @@ pub struct WorkerRemoveApiError {
 }
 
 impl WorkerRemoveApiError {
+    pub fn from_removal_conflict(conflict: removal_lookup::RemovalConflict) -> Self {
+        let cause = removal_lookup::RemovalConflict::CAUSE;
+        let mut error = Self::new(
+            removal_lookup::status(cause),
+            None,
+            Some(cause.reason().into()),
+            Some(
+                conflict
+                    .explanation()
+                    .unwrap_or_else(|_| cause.explanation().into()),
+            ),
+            None,
+        )
+        .with_control(cause);
+        error.removal_conflict = Some(conflict);
+        error
+    }
+
     pub fn from_removal_lookup(lookup: removal_lookup::RemovalLookup) -> Self {
         let cause = lookup.cause;
         let mut error = Self::new(
-            removal_lookup::status(lookup),
+            removal_lookup::status(cause),
             None,
             Some(cause.reason().into()),
             Some(cause.explanation().into()),
@@ -11148,6 +11206,7 @@ impl WorkerRemoveApiError {
         Self {
             error,
             removal_lookup: None,
+            removal_conflict: None,
             code,
             message,
             diagnostics,
@@ -11184,6 +11243,9 @@ impl api_macros::HttpError for WorkerRemoveApiError {
         if let Some(lookup) = self.removal_lookup {
             return Some(removal_lookup::problem(lookup));
         }
+        if let Some(conflict) = &self.removal_conflict {
+            return Some(removal_lookup::conflict_problem(conflict.clone()));
+        }
         self.control
             .and_then(|cause| control_failure::control_problem(cause).ok())
     }
@@ -11214,6 +11276,12 @@ impl api_macros::reqwest::HttpClientError for WorkerRemoveApiError {
                 .ok_or(ClientFailure::UnsupportedErrorResponse {
                     status: response.status().as_u16(),
                 })?;
+            if cause == removal_lookup::RemovalConflict::CAUSE {
+                let status = response.status().as_u16();
+                return removal_lookup::decode_conflict(response.body(), status, media)
+                    .map(Self::from_removal_conflict)
+                    .ok_or(ClientFailure::ErrorResponseDecode { status });
+            }
             return Ok(Self::new(
                 response.status().as_u16(),
                 None,
@@ -16088,6 +16156,7 @@ mod openapi_artifact_tests {
             "worker_workdir_inspect",
             "worker_workdir_change",
             "worker_workdir_status",
+            "worker_workdir_evidence",
             "worker_observation_capture",
             "worker_observation_sessions",
             "subjektiv_stage_candidate",

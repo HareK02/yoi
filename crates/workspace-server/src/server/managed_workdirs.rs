@@ -1366,6 +1366,60 @@ pub(super) async fn change_public(
     .await
 }
 
+pub(super) async fn evidence_public(
+    api: WorkspaceApi,
+    workspace: String,
+    context: server_api::ServerRequestContext,
+    request: server_api::worker_workdirs::WorkdirEvidenceRequest,
+) -> ApiResult<server_api::worker_workdirs::WorkdirEvidence> {
+    let context = public_context(&api, &workspace, &context).await?;
+    read_evidence(&api, &context, request).await
+}
+
+// The registry, control grant and saved source suffice after Stop. A live
+// Controller, provider or current connection cannot attest a past result.
+pub(super) async fn read_evidence(
+    api: &WorkspaceApi,
+    context: &WorkerOperationContext,
+    request: server_api::worker_workdirs::WorkdirEvidenceRequest,
+) -> ApiResult<server_api::worker_workdirs::WorkdirEvidence> {
+    use server_api::worker_workdirs::WorkdirEvidenceRequest;
+    let target = request.target();
+    let identity = RuntimeWorkerRef::new(&target.runtime_id, &target.worker_id);
+    let worker = WorkspaceWorker::resolve_async(api, &target.runtime_id, &target.worker_id).await?;
+    let _guard = worker
+        .authorize_operation(context, "workdir_connections")
+        .await?;
+    if worker.identity() != &identity {
+        return Err(Error::UnknownWorker { worker: identity }.into());
+    }
+    match &request {
+        WorkdirEvidenceRequest::Change {
+            change_operation_id,
+            ..
+        } => validate_text("change_operation_id", change_operation_id)?,
+        WorkdirEvidenceRequest::Removal {
+            removal_operation_id,
+            correlation,
+            ..
+        } => {
+            validate_text("removal_operation_id", removal_operation_id)?;
+            if let Some(id) = correlation {
+                validate_text("correlation", id)?;
+            }
+            recheck_control(api, context, &identity, "remove").await?;
+        }
+    }
+    let source = management_source_namespace(api, context).await?;
+    let store = api.config_store.clone();
+    let workspace = api.workspace_id().to_owned();
+    Ok(api
+        .store
+        .db_executor()
+        .run(move || store.workdir_evidence(&workspace, &source, &request))
+        .await?)
+}
+
 pub(super) async fn status_public(
     api: WorkspaceApi,
     workspace: String,

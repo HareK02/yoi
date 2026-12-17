@@ -18,6 +18,7 @@ export type DetailsDecode<D> =
   | { kind: "invalid" };
 export type DetailsDecoder<D> = (
   envelope: FailureEnvelope<unknown>,
+  wire?: { status?: number; context: unknown },
 ) => DetailsDecode<D>;
 
 export type ProblemExtensionDecoder<E> = (
@@ -162,7 +163,7 @@ export function decodeFailure<D>(text: string, decode: DetailsDecoder<D>):
     };
   }
 }
-function decodeEnvelope<D>(value: unknown, decode: DetailsDecoder<D>):
+function decodeEnvelope<D>(value: unknown, decode: DetailsDecoder<D>, status?: number):
   | { kind: "known"; failure: FailureEnvelope<D> }
   | { kind: "unsupported" }
   | { kind: "invalid" } {
@@ -203,7 +204,8 @@ function decodeEnvelope<D>(value: unknown, decode: DetailsDecoder<D>):
     explanation,
     context: metadata,
   };
-  const result = decode(envelope);
+  // 閉じたcontextを要求するdomainは、共通projectionで省かれる追加fieldも検査する。
+  const result = decode(envelope, { status, context: raw.context });
   return result.kind === "known"
     ? { kind: "known", failure: { ...envelope, details: result.details } }
     : result;
@@ -277,7 +279,7 @@ export function decodeProblem<D, E = undefined>(
     const instance = uriReference(raw.instance);
     const title = failureString(raw.title);
     const detail = failureString(raw.detail);
-    const failure = decodeEnvelope(raw.yoi_failure, decode);
+    const failure = decodeEnvelope(raw.yoi_failure, decode, status);
     if (detail !== failureRecord(raw.yoi_failure).explanation) return invalid();
     if (failure.kind !== "known") return failure;
     const extension = decodeExtension?.(raw);

@@ -247,6 +247,8 @@ pub struct WorkerOrphanDiagnostic {
 pub enum WorkerRetentionError {
     #[error(transparent)]
     Store(#[from] StoreError),
+    #[error("Managed Workdir operation prevents Worker removal")]
+    ManagedConflict(protocol::control_failure::RemovalConflict),
     #[error("Worker retention policy is not configured for Workspace {workspace_id}")]
     PolicyMissing { workspace_id: String },
     #[error("Worker retention policy digest conflict: expected {expected}, current {actual}")]
@@ -411,8 +413,8 @@ impl SqliteWorkspaceStore {
             require_current_subject_deletion_plan(&tx, &plan)?;
             let journal_pinned = journal_removal_is_pinned(&tx, &plan.operation_id)?;
             if plan.state==WorkerRemovalPlanState::Succeeded{tx.commit()?;return Ok(plan);}
-            crate::store::managed_workdirs::require_managed_workdir_admission_on(
-                &tx, workspace_id, Some(&plan.worker), &[], None,
+            let tx = crate::store::managed_workdirs::admit_removal(
+                tx, &plan, protocol::control_failure::RemovalConflictStage::Prepare,
             )?;
             if plan.state==WorkerRemovalPlanState::Blocked {
                 return Err(StoreError::InvalidInput(format!("blocked:{}",serde_json::to_string(&plan.blockers).unwrap())));
@@ -762,9 +764,6 @@ impl SqliteWorkspaceStore {
                 tx.commit()?;
                 return Ok(WorkerRemovalCommit { plan, catalog });
             }
-            crate::store::managed_workdirs::require_managed_workdir_admission_on(
-                &tx, workspace_id, Some(&plan.worker), &[], None,
-            )?;
             if plan.state != WorkerRemovalPlanState::Executing {
                 return Err(StoreError::InvalidInput(format!("stale:{}:plan state {} is not committable", plan.plan_id, state_s(plan.state))));
             }
@@ -783,6 +782,11 @@ impl SqliteWorkspaceStore {
                     return Err(StoreError::InvalidInput("Erased removal receipt requires matching source and physical Runtime erasure acknowledgement".into()));
                 }
             }
+            // Only attribute a Runtime effect to this plan after validating the
+            // source-removal receipt. No metadata write precedes the fence.
+            let tx = crate::store::managed_workdirs::admit_removal(
+                tx, &plan, protocol::control_failure::RemovalConflictStage::MetadataCommit,
+            )?;
             let reconciliation=crate::store::subject_deletion_removal_matches(&tx,workspace_id,&plan.worker,&plan.operation_id,&plan.input_fingerprint)?;
             let worker=load_worker(&tx,workspace_id,&plan.worker)?.ok_or_else(||StoreError::InvalidInput("Worker missing before commit".into()))?;
             // A pinned pre-deletion request is reconciled unchanged under the permanent
@@ -1482,6 +1486,9 @@ fn bounded(k: &str, v: &str, n: usize) -> Result<(), WorkerRetentionError> {
     }
 }
 fn map_error(e: StoreError) -> WorkerRetentionError {
+    if let StoreError::RemovalConflict(conflict) = e {
+        return WorkerRetentionError::ManagedConflict(conflict);
+    }
     let StoreError::InvalidInput(m) = &e else {
         return WorkerRetentionError::Store(e);
     };
@@ -3444,6 +3451,57 @@ mod tests {
             [WorkerCatalogChange::Removed(worker)] if worker == &plan.worker
         ));
         assert_eq!(committed.plan.state, WorkerRemovalPlanState::Succeeded);
+    }
+
+    #[test]
+    fn late_managed_conflicts_preserve_executing_plan_and_guard_metadata() {
+        use protocol::control_failure::RemovalConflictStage as Stage;
+        let store = setup();
+        let plan = store.plan_worker_removal(&req(), &inv()).unwrap();
+        let plan = store
+            .begin_worker_removal("w", &plan.plan_id, &plan.input_fingerprint)
+            .unwrap();
+        store.with_conn(|conn| {
+            let request = serde_json::json!({"operation_id":"pending","target":req().worker,"alias":"source","expected_connection":null,"desired":null});
+            let child = serde_json::json!({"request_id":"private","expected_generation":"g","logical_workdir_attachments":[]});
+            conn.execute(r#"INSERT INTO managed_worker_workdir_operations VALUES ('w','pending','owner',?1,?2,'{"state":"accepted"}')"#,params![request.to_string(),child.to_string()])?;
+            Ok(())
+        }).unwrap();
+        let Err(StoreError::RemovalConflict(detach)) = store.detach_removal_workdir(&plan, "now")
+        else {
+            panic!("detach must be fenced")
+        };
+        assert_eq!(detach.stage, Stage::Detach);
+        let result = WorkerRetentionExecutionResult {
+            operation_id: plan.operation_id.clone(),
+            input_fingerprint: plan.input_fingerprint.clone(),
+            worker_id: worker_id(),
+            session_disposition: plan.session_disposition,
+            diagnostics_disposition: plan.diagnostics_disposition,
+            archive: None,
+            source_removed: true,
+            diagnostics_retained: false,
+        };
+        let Err(WorkerRetentionError::ManagedConflict(commit)) =
+            store.commit_worker_removal("w", &plan.operation_id, &plan.input_fingerprint, &result)
+        else {
+            panic!("commit must be fenced")
+        };
+        assert_eq!(commit.stage, Stage::MetadataCommit);
+        assert_eq!(commit.operation_id, plan.operation_id);
+        assert_ne!(commit.correlation, detach.correlation);
+        assert_eq!(
+            store
+                .recover_worker_removal_plan("w", &req().worker)
+                .unwrap(),
+            Some(plan)
+        );
+        assert!(
+            store
+                .get_worker_registry("w", &req().worker)
+                .unwrap()
+                .is_some()
+        );
     }
 
     #[test]

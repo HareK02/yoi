@@ -878,6 +878,18 @@ async fn production_subject_spawn_ticket_addition_public_upgrade_and_exact_repla
         "exact replay returns the saved connection lifetime despite stale original CAS"
     );
     assert_eq!(f.status(&mutation).await, Some(applied.clone()));
+    let (status, body) = f
+        .public(
+            &f.source,
+            "evidence",
+            json!({"target":f.target(), "change_operation_id":mutation.operation_id}),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(
+        body,
+        json!({"target":f.target(),"removal":null,"change":{"change_operation_id":mutation.operation_id,"checkpoint":"applied_release_confirmed"}})
+    );
     assert_eq!(
         f.runtime.calls(),
         calls,
@@ -1113,6 +1125,10 @@ async fn another_subject_cannot_inspect_change_or_read_status_and_former_body_ca
     for (route, input) in [
         ("inspect", json!({"target":f.target(), "alias":"checkout"})),
         ("status", serde_json::to_value(&mutation).unwrap()),
+        (
+            "evidence",
+            json!({"target":f.target(),"change_operation_id":mutation.operation_id}),
+        ),
         ("change", serde_json::to_value(&mutation).unwrap()),
     ] {
         let (status, body) = f.public(&other, route, input).await;

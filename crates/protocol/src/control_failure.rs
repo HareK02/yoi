@@ -5,8 +5,11 @@
 //! deliberately small domain is not a replacement for Restore/Stop/command result types.
 use error_contract::{Category, ContractError, FailureCause, FailureIdentity, WireDetails};
 use serde::{Deserialize, Serialize};
+#[path = "removal_conflict.rs"]
+mod removal_conflict;
 #[path = "removal_lookup.rs"]
 mod removal_lookup;
+pub use removal_conflict::{RemovalConflict, RemovalConflictStage};
 pub use removal_lookup::RemovalLookup;
 
 // One table owns wire identity, category and explanation. Adding a reason does not require
@@ -80,6 +83,8 @@ control_causes! {
     RemovalHeld => ("removal_held", Conflict, "Worker removal was refused because a hold protects retained resources. This attempt stopped before retention execution; no deletion is confirmed and earlier operations are not ruled out."),
     RemovalTicketClaimPending => ("removal_ticket_claim_pending", Conflict, "Worker removal was refused because a pending Ticket claim protects an active operation. This attempt stopped before retention execution; no deletion is confirmed and earlier operations are not ruled out."),
     RemovalBlocked => ("removal_blocked", Conflict, "Worker removal was refused by retained removal blockers. This rejection does not establish the retention execution stage or the outcome of earlier effects; reconcile the saved removal operation."),
+    RemovalManagedWorkdirConflict => ("removal_managed_workdir_conflict", Conflict, "Worker removal conflicts with a managed Workdir attachment change."),
+    RemovalStoreUnavailable => ("removal_store_unavailable", Dependency, "The Worker removal store is unavailable. This does not establish which removal steps ran or whether removal completed."),
     RemovalNotStopped => ("worker_not_stopped", Conflict, "Worker removal was refused because the Worker is not stopped. This attempt stopped before retention execution; no deletion is confirmed and earlier operations are not ruled out."),
     InvalidRequest => ("invalid_request", InvalidInput, "The Runtime request does not satisfy its input contract."),
     WorkspaceBindingMismatch => ("workspace_binding_mismatch", Authorization, "The Workspace binding does not match the Runtime owner."),

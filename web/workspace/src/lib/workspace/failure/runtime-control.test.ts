@@ -6,10 +6,15 @@ import { FAILURE_LIMITS } from "#lib/generated/error-contract.ts";
 import {
   decodeRuntimeControl,
   RuntimeControlHttpError,
+  runtimeControlHttpError,
   runtimeControlJson,
 } from "./runtime-control.ts";
 import { decodeProblem } from "./receive.ts";
-import { controlProblem } from "./runtime-control.test-fixtures.ts";
+import {
+  controlProblem,
+  removalConflictProblem,
+  removalStoreProblem,
+} from "./runtime-control.test-fixtures.ts";
 
 function assert(value: unknown, message: string): asserts value {
   if (!value) throw new Error(message);
@@ -211,5 +216,73 @@ Deno.test("Runtime HTTP error retains typed details but never forwards unknown r
     equal(error.receipt.kind, "http");
     assert(!error.message.includes("secret-session-body"), "raw body displayed");
     assert(!error.message.includes("command_invalid_state"), "cause inferred from body");
+  }
+});
+
+Deno.test("managed Workdir conflicts preserve each removal stage, target and support reference", async () => {
+  for (const stage of ["prepare", "detach", "metadata_commit"] as const) {
+    const value = removalConflictProblem(stage);
+    const error = await runtimeControlHttpError(Response.json(value, {
+      status: 409,
+      headers: { "content-type": "application/problem+json" },
+    }));
+    assert(error.receipt.kind === "problem", stage);
+    equal(error.receipt.problem.yoi_failure, value.yoi_failure);
+    equal(error.message, value.detail);
+    assert(error.notice.details.some(({ value }) => value === "worker_remove / " + stage), stage);
+    assert(error.notice.details.some(({ value: ref }) => ref === value.yoi_failure.context.correlation), stage);
+  }
+});
+
+Deno.test("invalid removal context never discloses the explanation or implies an outcome", async () => {
+  const value = removalConflictProblem("prepare");
+  const failure = value.yoi_failure;
+  const context = failure.context;
+  const [removal, target] = context.operations;
+  for (const patch of [
+    { operations: [removal] },
+    { operations: [target, removal] },
+    { operations: [removal, target, target] },
+    { operations: [{ ...removal, stage: "completed" }, target] },
+    { operations: [{ ...removal, operation_ref: "wro_" + "A".repeat(32) }, target] },
+    { operations: [{ ...removal, operation_ref: removal.operation_ref.slice(0, -1) }, target] },
+    { operations: [removal, { ...target, stage: "unknown" }] },
+    { operations: [removal, { ...target, operation_ref: target.operation_ref.toUpperCase() }] },
+    { operations: [removal, { ...target, operation_ref: target.operation_ref.replace("-7", "-4") }] },
+    { operations: [removal, { ...target, binding: "private" }] },
+    { correlation: null },
+    { correlation: context.correlation.replace("-8", "-c") },
+    { diagnostics: [{ code: "private", explanation: "private" }] },
+    { supplementary_omitted: true },
+    { internal: "private" },
+  ]) {
+    const problem = { ...value, yoi_failure: { ...failure, context: { ...context, ...patch } } };
+    const error = await runtimeControlHttpError(Response.json(problem, {
+      status: 409,
+      headers: { "content-type": "application/problem+json" },
+    }));
+    equal(error.receipt.kind, "invalid");
+    assert(error.message.includes("not been confirmed"), "result not protected");
+    assert(!error.message.includes("WorkerWorkdirStatus"), "invalid evidence was displayed");
+    equal(error.notice.details, []);
+  }
+});
+
+Deno.test("removal conflict and store failure require coherent HTTP status, category and cause-only details", () => {
+  const conflict = removalConflictProblem("detach");
+  const store = removalStoreProblem();
+  for (const value of [conflict, store]) {
+    const failure = value.yoi_failure;
+    const other = value === conflict ? store : conflict;
+    equal(decode(value, value.status).kind, "problem");
+    equal(decode({ ...value, status: other.status }, other.status).kind, "invalid");
+    for (const patch of [
+      { category: other.yoi_failure.category },
+      { details: other.yoi_failure.reason },
+      { details: { cause: failure.reason } },
+      { context: other.yoi_failure.context },
+    ]) {
+      equal(decode({ ...value, yoi_failure: { ...failure, ...patch } }, value.status).kind, "invalid");
+    }
   }
 });
