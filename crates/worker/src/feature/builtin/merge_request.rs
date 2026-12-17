@@ -988,7 +988,7 @@ mod tests {
         }
     }
 
-    fn pending_review_observation_fixture() -> WorkspaceResponse {
+    pub(super) fn pending_review_observation_fixture() -> WorkspaceResponse {
         response(json!({
             "workspace_id": "ws", "merge_request_id": "MR-1",
             "source":server_api::MergeRequestRefResponse {
