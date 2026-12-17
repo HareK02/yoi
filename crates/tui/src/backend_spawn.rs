@@ -1,3 +1,5 @@
+use std::io::{self, IsTerminal, Write};
+
 use client::{
     BackendCreateWorkerRequest, BackendCreateWorkerResponse, BackendRuntimeClientError,
     BackendRuntimeTarget, BackendWorkerLaunchOptions, BackendWorkerLaunchProfileCandidate,
@@ -153,13 +155,7 @@ pub async fn run(mut target: BackendWorkerLaunchTarget) -> Result<(), Box<dyn st
         create_backend_worker,
         console::run_created_worker,
         observe_backend_worker_session,
-        |detail| {
-            crate::backend_worker_picker::confirm_recovery(
-                "Worker created; console failed",
-                "check access and reconnect only",
-                detail,
-            )
-        },
+        confirm_console_reconnect,
     )
     .await
 }
@@ -183,25 +179,17 @@ async fn launch(
     mut confirm: impl FnMut(&str) -> std::io::Result<bool>,
 ) -> ConsoleResult {
     let request = request_from_selection(selection);
-    let id = request
-        .control_operation_id
-        .as_deref()
-        .expect("TUI sets a create operation ID");
-    let operation = format!("control_operation_id={id}");
-    eprintln!("Creating Worker: {operation}\r");
     let created = match create(target, &request).await {
         Ok(response) => response,
         Err(error) if error.is_worker_create_rejected() => {
-            return Err(
-                format!("Worker creation rejected ({operation}); console not started.").into(),
-            );
+            // The decoded rejection has a public client projection. Raw transport
+            // and connection errors may contain an unverified target or private data.
+            return Err(format!("Worker creation rejected: {error}. Console not started.").into());
         }
         Err(_) => {
-            return Err(format!(
-                "Worker creation unconfirmed ({operation}); console not started. \
-                 Do not create again; verify the original operation first."
-            )
-            .into());
+            return Err(
+                "Worker creation outcome unknown; console not started. Do not create again.".into(),
+            );
         }
     };
     if target.workspace_id() != Some(&created.workspace_id)
@@ -216,22 +204,19 @@ async fn launch(
             .as_ref()
             .is_some_and(|ws| ws != &created.workspace_id)
     {
-        return Err(format!("Worker creation reported success ({operation}), but console target unconfirmed. Do not create again.").into());
+        return Err("Worker creation result could not be verified; console not started. Do not create again.".into());
     }
     let runtime = target
         .runtime_target(created.runtime_id, created.worker_id)
-        .map_err(|_| {
-            format!(
-                "Worker created ({operation}); console target unavailable. Do not create again."
-            )
-        })?;
-    eprintln!("Worker created ({operation}); connecting console...\r");
+        .map_err(|_| "Worker created; console target unavailable. Do not create again.")?;
     // Never interpolate a stale target or underlying error into recovery output.
     // A new GET must confirm the exact live subject; WS authorizes separately.
+    const CONSOLE_FAILED: &str = "Worker created; console failed. Do not create again.";
     while connect(runtime.clone()).await.is_err() {
-        let detail = format!("Worker created ({operation}); console failed. Do not create again.");
-        if !confirm(&detail).map_err(|_| format!("{detail} Recovery prompt failed."))? {
-            return Err(detail.into());
+        match confirm(CONSOLE_FAILED) {
+            Ok(true) => {}
+            Ok(false) => return Err(CONSOLE_FAILED.into()),
+            Err(_) => return Err(format!("{CONSOLE_FAILED} Could not ask to reconnect.").into()),
         }
         match observe(&runtime).await {
             Ok(WorkspaceWorkerSessionResponse {
@@ -244,13 +229,46 @@ async fn launch(
             }) if runtime_id == runtime.runtime_id && worker_id == runtime.worker_id => {}
             _ => {
                 return Err(format!(
-                    "{detail} Cannot verify current access to the live Worker; not reconnected."
+                    "{CONSOLE_FAILED} Cannot verify current access to the same live Worker; not reconnected."
                 )
                 .into());
             }
         }
     }
     Ok(())
+}
+
+fn confirm_console_reconnect(detail: &str) -> io::Result<bool> {
+    let stderr = io::stderr();
+    if !stderr.is_terminal() || !io::stdin().is_terminal() {
+        // Without a visible prompt, do not consume input or infer consent.
+        return Ok(false);
+    }
+    ask_console_reconnect(stderr, event::read, detail)
+}
+
+fn ask_console_reconnect(
+    mut output: impl Write,
+    mut read: impl FnMut() -> io::Result<Event>,
+    detail: &str,
+) -> io::Result<bool> {
+    // Follow the ordinary stderr error format, without opening another viewport.
+    // The enclosing TUI still owns raw mode, so write an explicit carriage return.
+    writeln!(output, "yoi: {detail} [r] Reconnect only  [Esc] Cancel\r")?;
+    output.flush()?;
+    loop {
+        if let Event::Key(key) = read()?
+            && key.kind == KeyEventKind::Press
+        {
+            match (key.code, key.modifiers) {
+                (KeyCode::Char('r'), KeyModifiers::NONE) => return Ok(true),
+                (KeyCode::Esc, _) | (KeyCode::Char('c'), KeyModifiers::CONTROL) => {
+                    return Ok(false);
+                }
+                _ => {}
+            }
+        }
+    }
 }
 
 fn request_from_selection(selection: Selection) -> BackendCreateWorkerRequest {
@@ -601,22 +619,51 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn unconfirmed_creation_or_mismatched_target_stops_with_original_operation_only() {
+    async fn rejected_unknown_and_mismatched_creation_have_distinct_safe_errors() {
+        use protocol::control_failure::RuntimeControlCause;
+        use server_api::{RepositoryApiError, client_support::ClientError};
+
         let mut mismatched = receipt();
         mismatched.worker.worker_id = "private-other".into();
+        let rejection = |typed| {
+            let error =
+                RepositoryApiError::new(400, "spawn_workdir_missing", "private-cause", vec![]);
+            let error = if typed {
+                error.with_control(RuntimeControlCause::SpawnWorkdirMissing)
+            } else {
+                error
+            };
+            Err(BackendRuntimeClientError::WorkerCreateApi(
+                ClientError::Public {
+                    status: "400".parse().unwrap(),
+                    error: error.into(),
+                },
+            ))
+        };
         for (result, expected) in [
             (
-                Err(BackendRuntimeClientError::Protocol("private-lost".into())),
-                "creation unconfirmed",
+                rejection(true),
+                "Worker creation rejected: Runtime control: spawn_workdir_missing. Console not started.",
             ),
-            (Ok(mismatched), "target unconfirmed"),
+            (
+                rejection(false),
+                "Worker creation outcome unknown; console not started. Do not create again.",
+            ),
+            (
+                Err(BackendRuntimeClientError::Protocol("private-lost".into())),
+                "Worker creation outcome unknown; console not started. Do not create again.",
+            ),
+            (
+                Ok(mismatched),
+                "Worker creation result could not be verified; console not started. Do not create again.",
+            ),
         ] {
-            let mut operation = None;
+            let mut posts = Vec::new();
             let message = launch(
                 &target(),
                 selection(),
                 async |_, request| {
-                    operation = request.control_operation_id.clone();
+                    posts.push(request.control_operation_id.clone().unwrap());
                     result
                 },
                 async |_| panic!("no console"),
@@ -626,9 +673,39 @@ mod tests {
             .await
             .unwrap_err()
             .to_string();
-            assert!(message.contains(expected));
-            assert!(message.contains(&operation.unwrap()));
+            assert_eq!(posts.len(), 1);
+            assert_eq!(message, expected);
+            assert!(!message.contains(&posts[0]));
             assert!(!message.contains("private-"));
+        }
+    }
+
+    #[test]
+    fn inline_error_offers_only_explicit_reconnect_or_cancel() {
+        use crossterm::event::KeyEvent;
+
+        for (decision, accepted) in [(KeyCode::Esc, false), (KeyCode::Char('r'), true)] {
+            let mut output = Vec::new();
+            let mut keys = [
+                KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE),
+                KeyEvent::new(KeyCode::Char('r'), KeyModifiers::CONTROL),
+                KeyEvent::new_with_kind(
+                    KeyCode::Char('r'),
+                    KeyModifiers::NONE,
+                    KeyEventKind::Repeat,
+                ),
+                KeyEvent::new(decision, KeyModifiers::NONE),
+            ]
+            .into_iter();
+            let result = ask_console_reconnect(
+                &mut output,
+                || Ok(Event::Key(keys.next().expect("prompt consumed a decision"))),
+                "Worker created; console failed. Do not create again.",
+            )
+            .unwrap();
+            assert_eq!(result, accepted);
+            assert!(keys.next().is_none());
+            assert_eq!(output, b"yoi: Worker created; console failed. Do not create again. [r] Reconnect only  [Esc] Cancel\r\n");
         }
     }
 
@@ -640,12 +717,14 @@ mod tests {
             "reconnect",
             "early_eof",
             "revoked",
-            "wrong_subject",
+            "wrong_worker",
+            "wrong_runtime",
             "unavailable",
         ] {
             let mut posts = vec![];
             let mut connections = vec![];
             let mut prompts = vec![];
+            let mut observations = std::cell::RefCell::new(Vec::new());
             let result = launch(
                 &target(),
                 selection(),
@@ -697,6 +776,7 @@ mod tests {
                     Ok(())
                 },
                 async |runtime| {
+                    observations.borrow_mut().push(runtime.clone());
                     assert!(!matches!(case, "success" | "cancel"));
                     assert_eq!(runtime.worker_id, "private-worker");
                     let observation = match case {
@@ -713,8 +793,12 @@ mod tests {
                     };
                     Ok(WorkspaceWorkerSessionResponse {
                         subject: WorkspaceWorkerSubject::RuntimeWorker {
-                            runtime_id: runtime.runtime_id.clone(),
-                            worker_id: if case == "wrong_subject" {
+                            runtime_id: if case == "wrong_runtime" {
+                                "private-other-runtime".into()
+                            } else {
+                                runtime.runtime_id.clone()
+                            },
+                            worker_id: if case == "wrong_worker" {
                                 "private-other".into()
                             } else {
                                 runtime.worker_id.clone()
@@ -741,14 +825,26 @@ mod tests {
             assert_eq!(connections.first(), connections.last());
             assert!(connections[0].initial_notice.is_none());
             assert_eq!(prompts.len(), usize::from(case != "success"));
+            let observations = observations.into_inner();
+            assert_eq!(
+                observations.len(),
+                usize::from(!matches!(case, "success" | "cancel"))
+            );
+            if let Some(observed) = observations.first() {
+                assert_eq!(observed, &connections[0]);
+            }
             if matches!(case, "success" | "reconnect" | "early_eof") {
                 result.unwrap();
             } else {
-                prompts.push(result.unwrap_err().to_string());
+                let detail = result.unwrap_err().to_string();
+                assert_eq!(detail.contains("not reconnected"), case != "cancel");
+                prompts.push(detail);
             }
             for message in prompts {
-                assert!(message.contains("created") && message.contains("console failed"));
-                assert!(message.contains(&posts[0]));
+                assert!(
+                    message.starts_with("Worker created; console failed. Do not create again.")
+                );
+                assert!(!message.contains(&posts[0]));
                 assert!(!message.contains("private-"));
             }
         }
