@@ -563,6 +563,7 @@ impl RuntimeOwnedWorkspaceClient {
         exact_target: bool,
     ) -> Result<WorkspaceResponse, WorkspaceClientError> {
         let exact_target = exact_target || is_ticket_endpoint(&request.path);
+        let job_result = request.path.ends_with("/workers/self/backend-job-result");
         let authorization_request = request.path.split('?').next().is_some_and(|path| {
             path.ends_with("/authorization/check") || path.ends_with("/authorization/bound-check")
         });
@@ -571,7 +572,7 @@ impl RuntimeOwnedWorkspaceClient {
             .send_text(
                 if exact_target {
                     TextPolicy::Ticket
-                } else if request.path.ends_with("/workers/self/backend-job-result") {
+                } else if job_result {
                     // Both sealed submission and receipt lookup are single-attempt.
                     TextPolicy::SingleAttempt
                 } else {
@@ -584,7 +585,7 @@ impl RuntimeOwnedWorkspaceClient {
                 if authorization_request {
                     return host_authorization_transport_error(error);
                 }
-                if exact_target {
+                if exact_target || job_result {
                     match error {
                         RuntimeWorkspaceRequestError::ResponseTooLarge { status, .. } => {
                             return WorkspaceClientError::ResponseTooLarge { status };
@@ -609,7 +610,7 @@ impl RuntimeOwnedWorkspaceClient {
                     C::InvalidResponse,
                     R::ResponseInvalid,
                 ))
-            } else if exact_target {
+            } else if exact_target || job_result {
                 WorkspaceClientError::InvalidResponseEncoding {
                     status: response.status.as_u16(),
                 }
@@ -1701,6 +1702,37 @@ mod tests {
             }).unwrap_err();
             server.join().unwrap();
             assert_eq!(error.to_string(), "workspace request failed: Workspace binary response exceeded limit");
+        }
+    }
+
+    #[cfg(feature = "http-server")]
+    #[test]
+    fn backend_job_receipt_preserves_response_failures_without_body_text() {
+        let identity = RuntimeIdentityMaterial::generate("runtime-a").unwrap();
+        let path = "/api/w/workspace-a/workers/self/backend-job-result";
+        for (length, body) in [(2, "x".as_bytes()), (1, &[0xff][..]), (9000000, &[][..])] {
+            let mut response =
+                format!("HTTP/1.1 200 OK\r\nContent-Length: {length}\r\nConnection: close\r\n\r\n")
+                    .into_bytes();
+            response.extend_from_slice(body);
+            let (url, server) = binary_loopback(response);
+            let client =
+                RuntimeOwnedWorkspaceClient::new("workspace-a", url, "runtime-a", "worker-a")
+                    .with_runtime_request_source(&identity, "server-a");
+            let err = client.execute(WorkspaceRequest::get(path)).unwrap_err();
+            server.join().unwrap();
+            assert!(matches!(
+                (length, err),
+                (2, WorkspaceClientError::ResponseInterrupted { status: 200 })
+                    | (
+                        1,
+                        WorkspaceClientError::InvalidResponseEncoding { status: 200 }
+                    )
+                    | (
+                        9000000,
+                        WorkspaceClientError::ResponseTooLarge { status: 200 }
+                    )
+            ));
         }
     }
 
