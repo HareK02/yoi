@@ -1,11 +1,12 @@
 // @vitest-environment happy-dom
 import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/svelte';
 import { afterEach, expect, test, vi } from 'vitest';
+import { clearWorkspaceAlerts, workspaceAlerts, type WorkspaceAlert } from '#lib/workspace/alerts/store.ts';
 import Members from './Members.svelte';
 import { SESSION_CHANGED_EVENT } from '#lib/workspace/auth/hosting.ts';
 const owner = { account_id: 'owner-account', handle: 'owner', display_name: 'Workspace owner', is_owner: true, membership_key: null };
 const member = { account_id: 'member-account', handle: 'alice', display_name: 'Alice Example', is_owner: false, membership_key: 'membership-original' };
-afterEach(() => { cleanup(); vi.unstubAllGlobals(); });
+afterEach(() => { cleanup(); clearWorkspaceAlerts(); vi.unstubAllGlobals(); });
 function boundary(options: { listStatus?: number; saveStatus?: number; unknown?: boolean } = {}) {
   let members = [owner, member];
   let changeKey = 'change-original';
@@ -28,6 +29,8 @@ function boundary(options: { listStatus?: number; saveStatus?: number; unknown?:
   return fetcher;
 }
 test('owner can directly add by account ID, then sees fresh identity and removes with observed key', async () => {
+  const changes = vi.fn();
+  const unsubscribe = workspaceAlerts.subscribe(changes);
   const fetcher = boundary();
   render(Members, { workspaceId: 'workspace-a' });
   expect(await screen.findByText('Alice Example')).toBeTruthy();
@@ -45,6 +48,9 @@ test('owner can directly add by account ID, then sees fresh identity and removes
   await waitFor(() => expect(screen.queryByText('Alice Example')).toBeNull());
   expect(await screen.findByText('Bob Example')).toBeTruthy();
   const remove = fetcher.mock.calls.find(([, init]) => init?.method === 'DELETE')!;
+  expect(fetcher.mock.calls.map(([, init]) => init?.method ?? 'GET')).toEqual(['GET', 'POST', 'GET', 'DELETE', 'GET']);
+  unsubscribe();
+  expect(changes.mock.calls).toEqual([[[]]]);
   expect(remove[0]).toBe('/api/w/workspace-a/members/member-account');
   expect(JSON.parse(String(remove[1]?.body)).expected_membership_key).toBe('membership-original');
 });
@@ -54,7 +60,7 @@ for (const status of [401, 403, 404]) test(`HTTP ${status} hides privileged memb
   expect(screen.queryByRole('button', { name: 'Add member' })).toBeNull();
   expect(screen.queryByText('Alice Example')).toBeNull();
 });
-for (const options of [{ saveStatus: 409 }, { unknown: true }]) test(`failed/unknown removal preserves list and blocks further mutation until reread ${JSON.stringify(options)}`, async () => {
+for (const options of [{ saveStatus: 409 }, { unknown: true }]) test(`failed/unknown removal preserves list and blocks duplicate removal even after reread ${JSON.stringify(options)}`, async () => {
   const fetcher = boundary(options); render(Members, { workspaceId: 'workspace-a' });
   await screen.findByText('Alice Example');
   await fireEvent.click(screen.getByRole('button', { name: 'Remove @alice' }));
@@ -136,7 +142,7 @@ for (const adding of [true, false]) test(`ambiguous membership change confirms o
   for (let i = 0; i < 2; i++) {
     await fireEvent.click(screen.getByRole('button', { name: 'Reload members' }));
     await screen.findByText(/does not confirm your change/);
-    expect(screen.getByRole('button', { name: 'Add member' }).hasAttribute('disabled')).toBe(true);
+    expect(screen.getByRole('button', { name: 'Add member' }).hasAttribute('disabled')).toBe(false);
   }
   await fireEvent.click(screen.getByRole('button', { name: 'Reload members' }));
   await screen.findByText(/Change confirmed/);
@@ -183,9 +189,10 @@ test.each([
     expect(screen.queryByRole('button', { name: 'Add member' })).toBeNull();
     window.dispatchEvent(new Event(SESSION_CHANGED_EVENT));
     await screen.findByText('Workspace owner');
+    expect(add().hasAttribute('disabled')).toBe(false);
+    await fireEvent.click(add());
+    await fireEvent.input(screen.getByLabelText('Account ID (handle)'), { target: { value: ' BoB ' } });
     expect(add().hasAttribute('disabled')).toBe(!verified);
-    if (verified) await fireEvent.click(add());
-    else await screen.findByText(/does not confirm your change/);
   }
   if (verified) {
     const editable = screen.getByLabelText('Account ID (handle)') as HTMLInputElement;
@@ -194,4 +201,56 @@ test.each([
     expect(editable.value).toBe('carol');
   }
   expect(writes).toBe(1);
+});
+
+test('lost changes stay scoped across another update, reload and an unrelated success', async () => {
+  const bob = { ...member, account_id: 'bob-account', handle: 'bob', membership_key: 'bob-key' };
+  let change = 'original';
+  let members = [owner, member, bob];
+  const writes: string[] = [];
+  let alerts: WorkspaceAlert[] = [];
+  const unsubscribe = workspaceAlerts.subscribe(value => { alerts = value; });
+  vi.stubGlobal('fetch', vi.fn<typeof fetch>().mockImplementation(async (input, init) => {
+    if (init?.method === 'DELETE' || init?.method === 'POST') {
+      const body = JSON.parse(String(init.body));
+      if (init.method === 'DELETE') {
+        writes.push(String(input));
+        if (!String(input).endsWith('/bob-account')) throw new TypeError('PRIVATE');
+        members = members.filter(m => m !== bob);
+        change = body.operation_key;
+        return Response.json({ workspace_id: 'workspace-a', account_id: bob.account_id,
+          present: false, membership_key: null, membership_change_key: change, replayed: false });
+      }
+      writes.push(body.account_handle);
+      return new Response('PRIVATE', { status: 409 });
+    }
+    return Response.json({ workspace_id: 'workspace-a', membership_change_key: change, members, next_after_account_id: null });
+  }));
+  render(Members, { workspaceId: 'workspace-a' });
+  const button = (name: string) => screen.getByRole('button', { name });
+  await screen.findByText('Workspace owner');
+  await fireEvent.click(button('Remove @alice'));
+  await screen.findByRole('alert');
+  await fireEvent.click(button('Add member'));
+  await fireEvent.input(screen.getByRole('textbox'), { target: { value: 'Carol' } });
+  await fireEvent.click(button('Add member'));
+  await screen.findByText(/HTTP 409/);
+  change = 'other-update';
+  await fireEvent.click(button('Reload members'));
+  await screen.findByText(/does not confirm/);
+  expect(button('Remove @alice')).toHaveProperty('disabled', true);
+  await fireEvent.click(button('Remove @bob'));
+  await screen.findByText(/Change recorded/);
+  expect(button('Remove @alice')).toHaveProperty('disabled', true);
+  await fireEvent.click(button('Add member'));
+  await fireEvent.input(screen.getByRole('textbox'), { target: { value: ' CAROL ' } });
+  expect(button('Add member')).toHaveProperty('disabled', true);
+  await fireEvent.submit(screen.getByRole('textbox').closest('form')!);
+  await fireEvent.input(screen.getByRole('textbox'), { target: { value: 'dave' } });
+  expect(button('Add member')).toHaveProperty('disabled', false);
+  expect(writes).toEqual(['/api/w/workspace-a/members/member-account', 'carol', '/api/w/workspace-a/members/bob-account']);
+  unsubscribe();
+  expect(alerts).toHaveLength(2);
+  expect(alerts[1].message).toContain('HTTP 409');
+  expect(JSON.stringify(alerts)).not.toContain('PRIVATE');
 });

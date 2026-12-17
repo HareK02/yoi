@@ -320,7 +320,7 @@ test("unverified Close keeps the draft until this Ticket history confirms its ke
     await fireEvent.click(view.composer.getByRole("button", { name: "Refresh and reconcile case" }));
     if (i < 4) {
       await waitFor(() => expect(view.composer.getByRole("alert").textContent).toContain(i === 1 ? "403" : "does not confirm"));
-      expect(view.composer.getByRole("textbox", { name: "Comment" })).toHaveProperty("disabled", true);
+      expect(view.composer.getByRole("button", { name: "Add comment" })).toHaveProperty("disabled", true);
     }
   }
   await waitFor(() => expect(view.composer.getByText("Comment and case change saved.")).toBeTruthy());
@@ -362,4 +362,39 @@ test.each([false, true])("only a first validated case conflict allows editing af
   expect(view.composer.getByRole("textbox", { name: "Comment" })).toHaveProperty("value", "Still editing");
   expect(bodies).toHaveLength(priorUnknown ? 2 : 1);
   expect(new Set(bodies).size).toBe(1);
+});
+
+test("ordinary comment and refresh remain available without resending a lost case", async () => {
+  const ticket = initial();
+  const paths: string[] = [];
+  let key = "";
+  installFetch((path, init) => {
+    if (path.endsWith("/ticket-tags")) return Response.json([]);
+    paths.push(path);
+    if (path === casePath) {
+      key = JSON.parse(String(init?.body)).operation_key;
+      throw new TypeError("lost");
+    }
+    if (path === detailPath) {
+      const entry = { operation_key: key, action: { action: "close", reason: "unknown" },
+        explanation: "Decision", at: "2026-10-13T00:00:00Z", author: "User", previous_closure_operation_key: null, references: [] };
+      return Response.json({ ...closed(ticket, "Decision"), closure_history: [entry], closure_operation_key: key });
+    }
+    const body = JSON.parse(String(init?.body));
+    return Response.json({ ticket_id: ticket.id, event_ref: "event-1", operation_key: body.operation_key,
+      author: { kind: "user", account_id: "current-user" }, body: body.body, mentions: [], reply_to: null, at: "2026-10-13T00:00:00Z" });
+  });
+  const view = mount(ticket);
+  const button = (name: string) => view.composer.getByRole("button", { name });
+  await typeComment(view, "Decision");
+  await fireEvent.click(button("Comment and close"));
+  await waitFor(() => expect(button("Retry exact case decision")).toHaveProperty("disabled", false));
+  await typeComment(view, " Decision ");
+  await fireEvent.submit(view.form);
+  expect(paths).toEqual([casePath]);
+  await typeComment(view, "Additional information");
+  expect(button("Comment and close")).toHaveProperty("disabled", true);
+  await fireEvent.click(button("Add comment"));
+  await waitFor(() => expect(view.composer.getByText("Comment and case change saved.")).toBeTruthy());
+  expect(paths).toEqual([casePath, `${detailPath}/conversation-comments`, detailPath]);
 });

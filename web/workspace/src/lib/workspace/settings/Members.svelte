@@ -1,6 +1,7 @@
 <script lang="ts">
   import { onMount, tick, untrack } from 'svelte';
   import { addMember, loadMembers, removeMember, type WorkspaceMember, type WorkspaceMemberListResponse } from '#lib/workspace/api/members.ts';
+  import { pushWorkspaceAlert } from '#lib/workspace/alerts/store.ts';
   import { SESSION_CHANGED_EVENT } from '#lib/workspace/auth/hosting.ts';
   import { workspaceRoute } from '#lib/workspace/api/http.ts';
   let { workspaceId }: { workspaceId: string } = $props();
@@ -12,8 +13,14 @@
   let handle = $state('');
   let busy = $state(false);
   let blocked = $state(false);
-  type Attempt = { key: string; workspace: string } & ({ add: string } | { remove: string });
-  let pending = $state<Attempt | null>(null);
+  type Attempt = { key: string; workspace: string } & ({ add: string } | { remove: string; membership: string });
+  // 最新の変更キーは確認の手掛かりであり、別アカウントの操作条件ではない。
+  let pending = $state<Attempt[]>([]);
+  const accountHandle = $derived(handle.trim().replace(/[A-Z]/g, c => c.toLowerCase()));
+  const adding = $derived(pending.some(a => 'add' in a && a.add === accountHandle));
+  function removing(member: WorkspaceMember) {
+    return pending.some(a => 'remove' in a && a.remove === member.account_id && a.membership === member.membership_key);
+  }
   // Absence proves nothing on a partial page or after an intervening change.
   function confirms(page: WorkspaceMemberListResponse, attempt: Attempt): boolean {
     if (page.workspace_id !== attempt.workspace || page.membership_change_key !== attempt.key) return false;
@@ -37,11 +44,12 @@
     controller?.abort(); controller = new AbortController();
     if (append) busy = true;
     else { snapshot = null; loadState = 'loading'; showAdd = false; handle = ''; busy = false; }
-    error = ''; blocked = pending !== null;
+    error = ''; blocked = false;
     const result = await loadMembers(fetch, id, after, controller.signal);
     if (current !== generation) return;
     busy = false;
     if (!result.data) {
+      pushWorkspaceAlert('error', result.error ?? 'Members could not be loaded.');
       if (result.status === 401 || result.status === 403 || result.status === 404) {
         snapshot = null; showAdd = false; loadState = 'denied';
       } else { loadState = prior ? 'ready' : 'error'; blocked = true; error = 'Members could not be loaded. Reload before making changes.'; }
@@ -51,20 +59,17 @@
       blocked = true; error = 'Membership changed while loading. Reload members before making changes.'; return;
     }
     snapshot = prior ? { ...result.data, members: [...prior.members, ...result.data.members] } : result.data;
-    if (pending) {
-      if (confirms(snapshot, pending)) {
-        pending = null;
-        blocked = false;
-        status = 'Change confirmed by the current membership list.';
-      } else {
-        error = 'The current list does not confirm your change. Check remaining pages or reload members.';
-      }
+    const page = snapshot;
+    const remaining = pending.filter(attempt => !confirms(page, attempt));
+    if (remaining.length < pending.length) {
+      pending = remaining;
+      status = 'Change confirmed by the current membership list.';
     }
     loadState = 'ready';
   }
   $effect(() => {
     workspaceId;
-    untrack(() => { pending = null; status = ''; void load(); });
+    untrack(() => { pending = []; status = ''; void load(); });
     return () => { ++generation; controller?.abort(); };
   });
   onMount(() => {
@@ -82,15 +87,18 @@
     if (member?.is_owner || (member && !member.membership_key) || (!member && !handle.trim())) return;
     const current = generation;
     const id = workspaceId;
-    const operation_key = crypto.randomUUID();
-    // Match normalize_handle without accepting Unicode case folding aliases.
-    const accountHandle = handle.trim().replace(/[A-Z]/g, c => c.toLowerCase());
+    if (member ? removing(member) : adding) return;
     if (!member && !/^[a-z0-9_-]{1,64}$/.test(accountHandle)) {
       error = 'Use 1–64 letters (A–Z), digits, underscores or hyphens for the account handle.';
       return;
     }
     busy = true; error = ''; status = '';
-    pending = { workspace: id, key: operation_key, ...(member ? { remove: member.account_id } : { add: accountHandle }) };
+    const operation_key = crypto.randomUUID();
+    const attempt: Attempt = member
+      ? { workspace: id, key: operation_key, remove: member.account_id, membership: member.membership_key! }
+      : { workspace: id, key: operation_key, add: accountHandle };
+    pending.push(attempt);
+    const forget = () => { pending = pending.filter(a => a.key !== operation_key); };
     const result = member
       ? await removeMember(fetch, id, member.account_id, { operation_key, expected_membership_key: member.membership_key! }, controller?.signal)
       : await addMember(fetch, id, { operation_key, account_handle: accountHandle, expected_membership_change_key: snapshot.membership_change_key }, controller?.signal);
@@ -100,6 +108,7 @@
     if (!receipt || receipt.membership_change_key !== operation_key ||
       (member ? receipt.present || receipt.account_id !== member.account_id || receipt.membership_key !== null
         : !receipt.present || receipt.membership_key !== operation_key)) {
+      pushWorkspaceAlert('error', result.error ?? 'Membership response did not confirm the change.');
       if (result.status === 401 || result.status === 403) {
         snapshot = null; showAdd = false; loadState = 'denied'; return;
       }
@@ -108,22 +117,22 @@
       // Require the canonical RepositoryApiError, never a bare HTTP status.
       const failure = result.failure;
       if (!member && failure?.kind === 'diagnostic' && failure.code === 'invalid_handle') {
-        pending = null;
+        forget();
         error = 'The account handle is invalid. Check the Account ID.';
         return;
       }
-      blocked = true;
       if (failure?.kind === 'legacy_status' && (failure.status === 409 || (!member && failure.status === 404))) {
-        pending = null;
+        forget();
+        blocked = true;
         error = failure.status === 409
           ? 'Membership conflict. Reload members and review the current list before making another change.'
           : 'Account not found. Reload members and check the Account ID.';
         return;
       }
-      error = 'The change could not be confirmed. Reload members to check the result before making another change. ' + (result.error ?? '');
+      error = 'The change could not be confirmed. Reload members to check the result. ' + (result.error ?? '');
       return;
     }
-    pending = null;
+    forget();
     status = 'Change recorded. Current membership is shown below.';
     await load();
     await tick();
@@ -156,12 +165,15 @@
         <input bind:this={input} id="member-handle" bind:value={handle} required maxlength="128" autocomplete="off" autocapitalize="off" spellcheck="false" disabled={busy || blocked} aria-describedby="member-help" />
         <p id="member-help" class="muted">Use an existing account’s ID, not its display name. Adding grants immediate Workspace access; no invitation acceptance is required.</p>
         <div class="actions">
-          <button type="submit" class="primary" disabled={busy || blocked || !handle.trim()}>{busy ? 'Saving…' : 'Add member'}</button>
+          <button type="submit" class="primary" disabled={busy || blocked || adding || !handle.trim()}>{busy ? 'Saving…' : 'Add member'}</button>
           <button type="button" disabled={busy} onclick={cancel}>Cancel</button>
         </div>
       </form>
     {/if}
     {#if error}<p role="alert" class="error">{error}</p>{/if}
+    {#if pending.length && !busy && !error}
+      <p class="muted">The current list does not confirm your change. Other members can still be updated.</p>
+    {/if}
     {#if status}<p role="status">{status}</p>{/if}
     <p class="muted">Members can view and use this Workspace. Only the owner can change settings and membership.</p>
     <ul aria-label="Workspace members">
@@ -170,13 +182,13 @@
           <div class="identity"><strong>{member.display_name}</strong><code>@{member.handle}</code></div>
           <span>{member.is_owner ? 'Owner' : 'Member'}</span>
           {#if !member.is_owner}
-            <button type="button" disabled={busy || blocked} aria-label={`Remove @${member.handle}`} onclick={() => mutate(member)}>Remove</button>
+            <button type="button" disabled={busy || blocked || removing(member)} aria-label={`Remove @${member.handle}`} onclick={() => mutate(member)}>Remove</button>
           {/if}
         </li>
       {/each}
     </ul>
     {#if snapshot.next_after_account_id}
-      <button type="button" disabled={busy || (blocked && !pending)} onclick={() => load(true)}>{busy ? 'Loading…' : 'Load more members'}</button>
+      <button type="button" disabled={busy || blocked} onclick={() => load(true)}>{busy ? 'Loading…' : 'Load more members'}</button>
     {/if}
     <p class="muted">Removing a member revokes their Workspace access, including active subscriptions. Their account is not deleted.</p>
     <a href={workspaceRoute(workspaceId)}>Back to Workspace</a>

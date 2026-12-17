@@ -61,8 +61,7 @@
   );
   const editBlocked = $derived(
     $controller.saving || $controller.pending !== null ||
-      $controller.loadingParent || $controller.parentError !== null ||
-      $controller.retentionError !== null,
+      $controller.loadingParent || $controller.parentError !== null,
   );
   const childrenSearch = $derived(
     `/w/${encodeURIComponent(workspaceId)}/tickets?${
@@ -246,14 +245,7 @@
         disabled={$controller.saving || $controller.loadingParent}
         onclick={() => void controller.readParent()}
       >Reread and reconcile parent</button>
-      {#if $controller.pending.rejected && $controller.reconciled}
-        <button
-          class="workspace-secondary-button"
-          type="button"
-          disabled={$controller.saving}
-          onclick={() => controller.useRefreshedObservation()}
-        >Use refreshed parent observation</button>
-      {:else if $controller.reconciled}
+      {#if $controller.reconciled}
         <p>
           The latest observation does not confirm this operation. Its original key
           and body remain available for exact retry; a different parent alone does
