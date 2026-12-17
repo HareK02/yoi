@@ -404,7 +404,12 @@ pub(super) fn directory_on_host(
     })
 }
 
-pub(super) fn project_post(api: &WorkspaceApi, post: &mut server_api::TicketEventDetail) {
+pub(super) fn project_post(
+    api: &WorkspaceApi,
+    ticket_id: &str,
+    post: &mut server_api::TicketEventDetail,
+) {
+    post.attributes.remove("notification_source_event_ids");
     let label = |principal: &TicketConversationPrincipal| -> String {
         candidate(api, principal.clone())
             .map(|item| match item {
@@ -428,6 +433,25 @@ pub(super) fn project_post(api: &WorkspaceApi, post: &mut server_api::TicketEven
         .get("mentions")
         .and_then(|value| serde_json::from_str::<Vec<TicketConversationPrincipal>>(value).ok())
     {
+        let ids = mentions
+            .iter()
+            .map(|principal| {
+                ticket_conversation_delivery::source_event_id(
+                    api.workspace_id(),
+                    ticket_id,
+                    &post.event_ref,
+                    principal,
+                )
+            })
+            .collect::<Result<Vec<_>>>();
+        if let Ok(ids) = ids
+            && !ids.is_empty()
+        {
+            post.attributes.insert(
+                "notification_source_event_ids".into(),
+                serde_json::to_string(&ids).expect("serializable lookup coordinates"),
+            );
+        }
         let mentions: Vec<_> = mentions
             .into_iter()
             .map(|principal| {
@@ -444,8 +468,8 @@ pub(super) fn project_post(api: &WorkspaceApi, post: &mut server_api::TicketEven
 }
 
 pub(super) fn project_detail(api: &WorkspaceApi, detail: &mut TicketDetail) {
-    project_post(api, &mut detail.initial_post);
+    project_post(api, &detail.id, &mut detail.initial_post);
     for post in &mut detail.events {
-        project_post(api, post);
+        project_post(api, &detail.id, post);
     }
 }

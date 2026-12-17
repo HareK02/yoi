@@ -136,7 +136,10 @@ async fn dispatched_create_prose_cannot_attest_never_executed_denial() {
     )
     .await
     .unwrap_err();
-    assert!(matches!(error, WipOperationError::OutcomeUnknown(_)));
+    assert!(matches!(
+        error,
+        WipOperationError::OutcomeUnknownWithFailure { .. }
+    ));
     assert_eq!(host.effects.load(Ordering::SeqCst), 1);
     assert_eq!(host.checks.load(Ordering::SeqCst), 1);
 }
@@ -198,7 +201,54 @@ async fn related_worker_page_missing_or_malformed_never_becomes_empty_history() 
         )
         .await
         .unwrap_err();
-        assert!(matches!(error, WipOperationError::OutcomeUnknown(_)));
+        assert!(matches!(
+            error,
+            WipOperationError::OutcomeUnknownWithFailure { .. }
+        ));
         assert_eq!(client.requests.lock().unwrap().len(), 1);
+    }
+}
+
+#[tokio::test]
+async fn malformed_success_never_echoes_field_values_in_tool_or_wip_failures() {
+    for view in ["summary", "detail"] {
+        let mut detail = target_detail_fixture(json!([]));
+        if view == "summary" {
+            detail["state"] = json!("PRIVATE");
+        } else {
+            detail["parent_link"]["ticket_id"] = json!({"secret":"PRIVATE"});
+        }
+        let client = Arc::new(DecisionClient {
+            requests: Default::default(),
+            response: WorkspaceResponse {
+                status: 200,
+                content_type: Some("application/json".into()),
+                body: detail.to_string(),
+            },
+        });
+        let input = json!({"id":"T-739","view":view});
+        let (_, regular) =
+            workspace_ticket_read_definition(client.clone(), WorkspaceTicketReadKind::Show)();
+        let ToolError::ExecutionFailure(output) = regular
+            .execute(&input.to_string(), ToolExecutionContext::direct())
+            .await
+            .unwrap_err()
+        else {
+            panic!("missing Tool evidence")
+        };
+        let WipOperationError::OutcomeUnknownWithFailure { failure, .. } =
+            execute_native_ticket_tool(&tool(client, "ShowTicket"), input, context())
+                .await
+                .unwrap_err()
+        else {
+            panic!("missing WIP evidence")
+        };
+        for result in [output, failure] {
+            let evidence: ticket::TicketResponseFailure =
+                serde_json::from_str(result.content.as_deref().unwrap()).unwrap();
+            assert_eq!(evidence.cause, ticket::TicketResponseCause::InvalidSuccess);
+            assert_eq!(evidence.stage, ticket::TicketResponseStage::SuccessResponse);
+            assert!(!result.summary.contains("PRIVATE"));
+        }
     }
 }

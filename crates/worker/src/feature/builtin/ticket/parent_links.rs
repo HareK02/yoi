@@ -231,17 +231,15 @@ pub(super) fn authorize_link(
 pub(super) fn project_detail(
     client: &dyn WorkspaceClient,
     value: Value,
+    reply: &Reply,
 ) -> Result<Value, ToolError> {
+    let invalid = || ticket::tool::backend_error("ShowTicket", reply.invalid());
     let parent_link: ticket::TicketParentLink =
-        serde_json::from_value(value.get("parent_link").cloned().ok_or_else(|| {
-            ToolError::ExecutionFailed("Ticket detail is missing parent_link".into())
-        })?)
-        .map_err(|error| {
-            ToolError::ExecutionFailed(format!("decode Ticket parent_link: {error}"))
-        })?;
+        serde_json::from_value(value.get("parent_link").cloned().ok_or_else(invalid)?)
+            .map_err(|_| invalid())?;
     authorize_link(client, &parent_link)
         .map_err(|error| ticket::tool::backend_error("Ticket parent link", error))?;
-    let detail = project_ticket_detail(value).map_err(ToolError::ExecutionFailed)?;
+    let detail = project_ticket_detail(value).map_err(|_| invalid())?;
     serde_json::to_value(detail).map_err(|error| ToolError::Internal(error.to_string()))
 }
 

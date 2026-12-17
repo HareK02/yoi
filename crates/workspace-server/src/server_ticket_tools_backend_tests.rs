@@ -783,8 +783,11 @@ async fn implementation_result_tool_and_wip_keep_host_owned_retry_identity() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn conversation_tool_signed_roundtrip_preserves_reply_and_exact_unknown_receipt() {
     let dir = tempfile::tempdir().unwrap();
-    let (api, subject, identity, source, ticket) =
-        ticket_tools_fixture(dir.path(), &["ticket.event.add", "ticket.read"]).await;
+    let (api, subject, identity, source, ticket) = ticket_tools_fixture(
+        dir.path(),
+        &["ticket.event.add", "ticket.read", "ticket.relation.read"],
+    )
+    .await;
     let backend = browser_ticket_backend(&api).unwrap();
     let root = backend
         .conversation_comment(
@@ -809,6 +812,32 @@ async fn conversation_tool_signed_roundtrip_preserves_reply_and_exact_unknown_re
         .await
         .unwrap_err();
     assert!(error.to_string().contains("outcome unknown"), "{error}");
+    let history = surface
+        .call(
+            "ShowTicket",
+            serde_json::json!({"id":ticket,"view":"history"}),
+            context("observe-conversation"),
+        )
+        .await
+        .unwrap();
+    let post = history["thread"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|p| p["operation_key"] == "conversation-reply-tool")
+        .unwrap();
+    let source = post["notification_source_event_ids"][0].as_str().unwrap();
+    assert!(source.starts_with("conversation-user-post:"));
+    assert_eq!(
+        client
+            .requests
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|(path, _, _)| path.ends_with("/conversation-comments"))
+            .count(),
+        1
+    );
     let replay = surface
         .call(
             "TicketComment",

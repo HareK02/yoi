@@ -820,7 +820,17 @@ async fn show_rejects_missing_null_or_malformed_parent_link_without_inventing_ob
             .execute(r#"{"id":"internalchild"}"#, ToolExecutionContext::direct())
             .await
             .unwrap_err();
-        assert!(error.to_string().contains("parent_link"));
+        let ToolError::ExecutionFailure(output) = error else {
+            panic!("missing structured failure")
+        };
+        assert_eq!(
+            serde_json::from_str::<ticket::TicketResponseFailure>(
+                output.content.as_deref().unwrap()
+            )
+            .unwrap()
+            .cause,
+            ticket::TicketResponseCause::InvalidSuccess
+        );
         assert!(
             handler(client)
                 .call("read", &BTreeMap::new(), context())

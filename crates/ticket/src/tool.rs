@@ -1756,20 +1756,16 @@ pub fn backend_error(tool: &str, error: TicketError) -> ToolError {
     use crate::TicketResponseCause as Cause;
     match error {
         TicketError::Response(response) => {
-            let code = match response.cause {
-                Cause::Conflict => "ticket_conflict",
-                Cause::InvalidRequest => "invalid_ticket_request",
-                Cause::NotFound => "ticket_not_found",
-                _ => {
-                    return ToolError::ExecutionFailed(format!(
-                        "{tool}: outcome unknown; reconcile without resending: {response}"
-                    ));
-                }
+            let outcome = match response.cause {
+                Cause::Conflict | Cause::InvalidRequest => "InvalidArguments",
+                Cause::NotFound => "NotFound",
+                _ => "outcome unknown; do not retry automatically",
             };
-            ToolError::StructuredConflict {
-                code: code.into(),
-                message: format!("{tool}: {response}"),
-            }
+            ToolError::ExecutionFailure(ToolOutput {
+                summary: format!("{tool}: {outcome}: {response}"),
+                content: Some(serde_json::to_string(&response).expect("closed Ticket failure")),
+                attachments: vec![],
+            })
         }
         TicketError::AuthorizationDenied(message) => ToolError::StructuredConflict {
             code: "host_authorization_denied".into(),

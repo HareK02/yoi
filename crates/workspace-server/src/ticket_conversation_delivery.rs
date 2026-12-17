@@ -149,10 +149,43 @@ fn saved_post(
     })
 }
 
+// Read projections supply only lookup coordinates, not delivery evidence.
+// Share the canonical length-delimited identity with capture; event ordinals
+// are not conversation notification identifiers.
+fn subject_digest(workspace: &str, ticket: &str, post: &str, subject: &str) -> Result<String> {
+    digest(&(workspace, ticket, post, subject))
+}
+fn user_digest(
+    workspace: &str,
+    ticket: &str,
+    post: &str,
+    user: &TicketConversationPrincipal,
+) -> Result<String> {
+    digest(&(workspace, ticket, post, user))
+}
+
+pub(super) fn source_event_id(
+    workspace: &str,
+    ticket: &str,
+    post: &str,
+    principal: &TicketConversationPrincipal,
+) -> Result<String> {
+    match principal {
+        TicketConversationPrincipal::Subject { subject_id } => Ok(format!(
+            "conversation-post:{}",
+            subject_digest(workspace, ticket, post, subject_id)?
+        )),
+        TicketConversationPrincipal::User { .. } => Ok(format!(
+            "conversation-user-post:{}",
+            user_digest(workspace, ticket, post, principal)?
+        )),
+    }
+}
+
 fn notification(workspace: &str, post: &SavedPost, subject: &str) -> Result<PostNotification> {
     // Length-delimited canonical JSON avoids delimiter/alias collisions. This is
     // a notification identity, not a business request identity.
-    let digest = digest(&(workspace, &post.ticket_id, &post.post_ref, subject))?;
+    let digest = subject_digest(workspace, &post.ticket_id, &post.post_ref, subject)?;
     Ok(PostNotification {
         post: post.clone(),
         subject_id: subject.into(),
@@ -219,12 +252,12 @@ fn capture_inner(conn: &Connection, event: &SqliteTicketMutationEvent) -> Result
                 )
             }
             TicketConversationPrincipal::User { account_id } => {
-                let identity = digest(&(
+                let identity = user_digest(
                     &event.workspace_id,
                     &post.ticket_id,
                     &post.post_ref,
                     principal,
-                ))?;
+                )?;
                 (
                     "user",
                     account_id,

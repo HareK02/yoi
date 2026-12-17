@@ -85,7 +85,7 @@ fn is_japanese_record_language(language: Option<&str>) -> bool {
 pub type Result<T> = std::result::Result<T, TicketError>;
 
 // Remote evidence is independent of local domain errors and Host preflight.
-#[derive(Clone, Copy, Debug, Serialize)]
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub enum TicketResponseCause {
     Conflict,
@@ -100,7 +100,7 @@ pub enum TicketResponseCause {
     Unconfirmed,
 }
 
-#[derive(Clone, Debug, Serialize)]
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub enum TicketOperationRef {
     OperationKey(String),
@@ -108,8 +108,18 @@ pub enum TicketOperationRef {
     ResultId(String),
 }
 
-#[derive(Debug, Serialize)]
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum TicketResponseStage {
+    NoUsableResponse,
+    ErrorResponse,
+    SuccessResponse,
+}
+
+#[derive(Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
 pub struct TicketResponseFailure {
+    pub stage: TicketResponseStage,
     pub status: Option<u16>,
     pub cause: TicketResponseCause,
     pub operation: Option<TicketOperationRef>,

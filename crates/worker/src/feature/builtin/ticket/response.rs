@@ -71,6 +71,11 @@ impl Reply {
             Err(_) => (None, Cause::Unconfirmed),
         };
         Err(TicketError::Response(TicketResponseFailure {
+            stage: if status.is_some() {
+                ticket::TicketResponseStage::ErrorResponse
+            } else {
+                ticket::TicketResponseStage::NoUsableResponse
+            },
             status,
             cause,
             operation: origin,
@@ -114,6 +119,7 @@ impl Reply {
 
     pub(super) fn failure(&self, cause: Cause) -> TicketError {
         TicketError::Response(TicketResponseFailure {
+            stage: ticket::TicketResponseStage::SuccessResponse,
             status: Some(self.status),
             cause,
             operation: self.origin.clone(),

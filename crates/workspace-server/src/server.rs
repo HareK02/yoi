@@ -17856,7 +17856,7 @@ async fn scoped_get_ticket_post(
             )
             .ok();
             ticket_post_edit::project(editor.as_ref(), std::iter::once(&mut detail));
-            ticket_conversation::project_post(&api, &mut detail);
+            ticket_conversation::project_post(&api, &ticket.meta.id, &mut detail);
             crate::authority::project_ticket_post_worker_keys(
                 api.store.as_ref(),
                 &workspace_id,

@@ -146,7 +146,7 @@ impl WorkspaceTicketReadKind {
                 "Query authoritative Workspace Tickets with bounded typed filters (including direct parent or parentless roots), stable snippets, evidence summaries, and cursor metadata. Parent decomposition does not imply state, dependency or inherited authority."
             }
             Self::Show => {
-                "Read one authoritative Workspace Ticket. Use view=summary for current state/CAS, targets, and MR evidence without prose/history; detail (default) for canonical initial_post and bounded discussion; history with event_cursor for only thread/page metadata; post with an observed event_ref for the exact full post. Never use truncated text for edit CAS or guess event IDs. Read targets before choosing a repository; a null selector remains unspecified. Read parent_link in detail for its exact nullable CAS observation before TicketParentSet; direct children use TicketChildrenQuery. Parent links grant no inherited authority. Summary alone is not approval or completion authority."
+                "Read one authoritative Workspace Ticket. Use view=summary for current state/CAS, targets, and MR evidence without prose/history; detail (default) for canonical initial_post and bounded discussion; history with event_cursor for only thread/page metadata; post with an observed event_ref for the exact full post. Reconcile keyed comments by operation_key and event_ref across pages; absence is inconclusive. Use notification_source_event_ids with NotificationDiagnostics under current authority. A saved comment does not prove acceptance or processing. Never use truncated text for edit CAS or guess event IDs. Read targets before choosing a repository; a null selector remains unspecified. Read parent_link in detail for its exact nullable CAS observation before TicketParentSet; direct children use TicketChildrenQuery. Parent links grant no inherited authority. Summary alone is not approval or completion authority."
             }
         }
     }
@@ -405,24 +405,29 @@ impl WorkspaceTicketReadTool {
                         .map_err(|error| ToolError::Internal(error.to_string()))?,
                 )
             });
-        let response_value: Value = Reply::tool(result, None, self.kind.name(), 8 * 1024 * 1024)?
-            .decode(self.kind.name())?;
+        let reply = Reply::tool(result, None, self.kind.name(), 8 * 1024 * 1024)?;
+        let response_value: Value = reply.decode(self.kind.name())?;
+        let invalid = |_: String| ticket::tool::backend_error(self.kind.name(), reply.invalid());
         match self.kind {
-            WorkspaceTicketReadKind::Query => serde_json::to_value(
-                &project_ticket_query(response_value).map_err(ToolError::ExecutionFailed)?,
-            ),
+            WorkspaceTicketReadKind::Query => {
+                serde_json::to_value(&project_ticket_query(response_value).map_err(invalid)?)
+            }
             WorkspaceTicketReadKind::Show => match view {
                 ShowTicketView::Detail => {
-                    return parent_links::project_detail(self.client.as_ref(), response_value);
-                },
-                ShowTicketView::Summary => serde_json::to_value(
-                    &project_ticket_status(response_value).map_err(ToolError::ExecutionFailed)?,
-                ),
-                ShowTicketView::History => serde_json::to_value(
-                    &project_ticket_history(response_value).map_err(ToolError::ExecutionFailed)?,
-                ),
+                    return parent_links::project_detail(
+                        self.client.as_ref(),
+                        response_value,
+                        &reply,
+                    );
+                }
+                ShowTicketView::Summary => {
+                    serde_json::to_value(&project_ticket_status(response_value).map_err(invalid)?)
+                }
+                ShowTicketView::History => {
+                    serde_json::to_value(&project_ticket_history(response_value).map_err(invalid)?)
+                }
                 ShowTicketView::Post => serde_json::to_value(
-                    &json!({"post": project_ticket_post(response_value).map_err(ToolError::ExecutionFailed)?}),
+                    &json!({"post": project_ticket_post(response_value).map_err(invalid)?}),
                 ),
             },
         }
@@ -1449,7 +1454,7 @@ impl WorkspaceHttpTicketBackend {
                     .expect("typed case update is an object")
                     .remove("author");
                 // Migration aliases do not share sequence numbers with Ticket keys.
-                let expected = if ticket.starts_with("O-") {
+                let expected = if !is_canonical_ticket_resource_key(&ticket) {
                     Self::resolve_ticket_resource_key(client.clone(), &base, &id)?
                 } else {
                     ticket
@@ -2606,7 +2611,38 @@ fn map_ticket_tool_error(error: ToolError) -> WipOperationError {
             ProtocolErrorCode::InvalidArguments,
             format!("Ticket domain rejection: {message}"),
         ),
-        ToolError::ExecutionFailure(output) => WipOperationError::ExecutionFailure(output),
+        ToolError::ExecutionFailure(output) => {
+            use ticket::TicketResponseCause as Cause;
+            // Decode only our closed ToolOutput content schema. The summary is presentation,
+            // never the source of a protocol disposition.
+            let Some(evidence) = output
+                .content
+                .as_deref()
+                .and_then(|s| serde_json::from_str::<ticket::TicketResponseFailure>(s).ok())
+            else {
+                return WipOperationError::outcome_unknown_with_failure(
+                    "Unclassified Ticket failure",
+                    output,
+                );
+            };
+            let code = match evidence.cause {
+                Cause::Conflict | Cause::InvalidRequest => ProtocolErrorCode::InvalidArguments,
+                Cause::NotFound => ProtocolErrorCode::NotFound,
+                _ => {
+                    return WipOperationError::outcome_unknown_with_failure(
+                        output.summary.clone(),
+                        output,
+                    );
+                }
+            };
+            WipOperationError::protocol_with_failure(
+                ProtocolError {
+                    code,
+                    message: output.summary.clone(),
+                },
+                output,
+            )
+        }
         ToolError::Cancelled(output) => WipOperationError::Cancelled(output),
         ToolError::Interrupted(output) => WipOperationError::Interrupted(output),
         ToolError::StructuredConflict { code, message } if code == "host_authorization_denied" => {
@@ -2616,9 +2652,6 @@ fn map_ticket_tool_error(error: ToolError) -> WipOperationError {
             if code == "host_authorization_unconfirmed" =>
         {
             WipOperationError::OutcomeUnknown(message)
-        }
-        ToolError::StructuredConflict { code, message } if code == "ticket_not_found" => {
-            protocol_failure(ProtocolErrorCode::NotFound, message)
         }
         ToolError::StructuredConflict { code, message } => protocol_failure(
             ProtocolErrorCode::InvalidArguments,
@@ -2829,10 +2862,11 @@ mod tests {
         code: ProtocolErrorCode,
     ) -> bool {
         match error {
-            WipOperationError::OutcomeUnknown(_) => matches!(status, 401 | 403),
-            WipOperationError::Protocol(ProtocolError { code: actual, .. }) => {
-                !matches!(status, 401 | 403) && actual == code
-            }
+            WipOperationError::OutcomeUnknownWithFailure { .. } => matches!(status, 401 | 403),
+            WipOperationError::ProtocolWithFailure {
+                error: ProtocolError { code: actual, .. },
+                ..
+            } => !matches!(status, 401 | 403) && actual == code,
             _ => false,
         }
     }
@@ -2952,8 +2986,18 @@ mod tests {
                 )
                 .await
                 .unwrap_err();
+            let ToolError::ExecutionFailure(output) = &error else {
+                panic!("missing structured evidence")
+            };
+            let evidence: ticket::TicketResponseFailure =
+                serde_json::from_str(output.content.as_deref().unwrap()).unwrap();
+            assert_eq!(
+                evidence.operation,
+                Some(Origin::OperationKey("case-1".into()))
+            );
+            assert_eq!(evidence.stage, ticket::TicketResponseStage::ErrorResponse);
+            assert_eq!(evidence.status, Some(status));
             let text = error.to_string();
-            assert!(text.contains(&format!("HTTP status {status}")), "{text}");
             assert!(text.contains("case-1") && !text.contains("private"));
             assert!(native_status_matches(
                 map_ticket_tool_error(error),
@@ -2995,12 +3039,18 @@ mod tests {
             )
             .await
             .unwrap_err();
-            assert!(match &error {
-                WipOperationError::Protocol(ProtocolError { message, .. })
-                | WipOperationError::OutcomeUnknown(message) =>
-                    message.contains("case-1") && !message.contains("private"),
-                _ => false,
-            });
+            let output = match &error {
+                WipOperationError::ProtocolWithFailure { failure, .. }
+                | WipOperationError::OutcomeUnknownWithFailure { failure, .. } => failure,
+                _ => panic!("missing native evidence"),
+            };
+            assert_eq!(
+                serde_json::from_str::<ticket::TicketResponseFailure>(
+                    output.content.as_deref().unwrap()
+                )
+                .unwrap(),
+                evidence
+            );
             assert!(native_status_matches(error, status, code));
         }
     }
@@ -3037,7 +3087,7 @@ mod tests {
             assert!(error.to_string().contains(cause) && !error.to_string().contains("private"));
             assert!(matches!(
                 map_ticket_tool_error(error),
-                WipOperationError::OutcomeUnknown(_)
+                WipOperationError::OutcomeUnknownWithFailure { .. }
             ));
         }
     }
@@ -3396,7 +3446,17 @@ mod tests {
                 .execute(r#"{"id":"T-739"}"#, ToolExecutionContext::direct())
                 .await
                 .unwrap_err();
-            assert!(error.to_string().contains("targets"), "{error}");
+            let ToolError::ExecutionFailure(output) = error else {
+                panic!("missing structured failure")
+            };
+            assert_eq!(
+                serde_json::from_str::<ticket::TicketResponseFailure>(
+                    output.content.as_deref().unwrap()
+                )
+                .unwrap()
+                .cause,
+                ticket::TicketResponseCause::InvalidSuccess
+            );
         }
     }
 
@@ -4813,11 +4873,9 @@ mod tests {
                                     message,
                                     ..
                                 }) => message,
-                                WipOperationError::OutcomeUnknown(message)
-                                    if allowed && backend_status == 403 =>
-                                {
-                                    message
-                                }
+                                WipOperationError::OutcomeUnknownWithFailure {
+                                    message, ..
+                                } if allowed && backend_status == 403 => message,
                                 _ => panic!("a pre-dispatch typed denial is not outcome-unknown"),
                             })
                     }

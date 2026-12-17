@@ -187,7 +187,7 @@ mod tests {
                 .await
                 .unwrap_err();
             assert!(!error.to_string().contains("private"));
-            assert!(matches!(error, ToolError::ExecutionFailed(_)));
+            assert!(matches!(error, ToolError::ExecutionFailure(_)));
         }
     }
 }

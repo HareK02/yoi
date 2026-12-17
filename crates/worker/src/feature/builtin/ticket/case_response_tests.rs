@@ -12,6 +12,7 @@ enum ReplyAt {
     WrongMedia,
     Pending,
     ReadUnknown,
+    ReadDenied,
     LostGet,
     RejectedGet,
     LaterDecision,
@@ -40,7 +41,13 @@ impl WorkspaceClient for Transport {
         let mut paths = self.paths.lock().unwrap();
         let lost = || WorkspaceClientError::Request("PRIVATE HTTP status 409".into());
         if request.path.ends_with("/authorization/check") {
-            if !paths.is_empty() && self.fault == ReadUnknown {
+            if paths.iter().any(|p| p.ends_with("/case")) && self.fault == ReadDenied {
+                return Ok(crate::worker::test_host_authorization_response(
+                    403,
+                    String::new(),
+                ));
+            }
+            if paths.iter().any(|p| p.ends_with("/case")) && self.fault == ReadUnknown {
                 return Err(lost());
             }
             return Ok(crate::worker::test_host_authorization_response(
@@ -55,7 +62,9 @@ impl WorkspaceClient for Transport {
             content_type: Some("application/json; charset=utf-8".into()),
             body: String::new(),
         };
-        if post {
+        if request.method == WorkspaceRequestMethod::Get && paths.len() == 1 {
+            reply.body = json!({"resource_key":"T-739"}).to_string();
+        } else if post {
             let mut summary = self.record["meta"].clone();
             match self.fault {
                 LostPost => return Err(lost()),
@@ -96,6 +105,7 @@ async fn only_verified_post_acceptance_survives_independent_observation_failures
         (WrongMedia, "invalid_success", 1),
         (Pending, "invalid_success", 1),
         (ReadUnknown, "host_authorization_unconfirmed", 1),
+        (ReadDenied, "host_authorization_denied", 1),
         (LostGet, "unconfirmed", 2),
         (RejectedGet, "not_found", 2),
         (LaterDecision, "later-close", 2),
@@ -109,13 +119,15 @@ async fn only_verified_post_acceptance_survives_independent_observation_failures
             client.clone(),
             WorkspaceTicketDecisionKind::CaseUpdate,
         )();
+        let mut input = decision_input();
+        let slug = matches!(fault, ReadDenied | ReadUnknown | WrongTicket);
+        if slug {
+            input["ticket"] = json!("decision");
+        }
         let result = tool
-            .execute(
-                &decision_input().to_string(),
-                ToolExecutionContext::direct(),
-            )
+            .execute(&input.to_string(), ToolExecutionContext::direct())
             .await;
-        let text = if accesses == 2 || fault == ReadUnknown {
+        let text = if accesses == 2 || matches!(fault, ReadDenied | ReadUnknown) {
             let text = result.unwrap().content.unwrap();
             let receipt: Value = serde_json::from_str(&text).unwrap();
             assert_eq!(receipt["accepted"], true);
@@ -132,7 +144,7 @@ async fn only_verified_post_acceptance_survives_independent_observation_failures
             let text = error.to_string();
             assert!(matches!(
                 map_ticket_tool_error(error),
-                WipOperationError::OutcomeUnknown(_)
+                WipOperationError::OutcomeUnknownWithFailure { .. }
             ));
             text
         };
@@ -141,7 +153,7 @@ async fn only_verified_post_acceptance_survives_independent_observation_failures
             "{fault:?}"
         );
         let paths = client.paths.lock().unwrap();
-        assert_eq!(paths.len(), accesses);
+        assert_eq!(paths.len(), accesses + usize::from(slug));
         assert_eq!(paths.iter().filter(|p| p.ends_with("/case")).count(), 1);
     }
 }

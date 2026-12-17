@@ -285,12 +285,19 @@ async fn notification_failure_keeps_source_identity_not_proxy_text_or_a_delivery
             .await
             .unwrap_err();
         let text = error.to_string();
-        assert!(
-            text.contains("ticket-event:7") && text.contains(cause) && !text.contains("SECRET")
+        let ToolError::ExecutionFailure(output) = &error else {
+            panic!("missing source evidence")
+        };
+        let evidence: ticket::TicketResponseFailure =
+            serde_json::from_str(output.content.as_deref().unwrap()).unwrap();
+        assert_eq!(
+            evidence.operation,
+            Some(Origin::SourceEventId("ticket-event:7".into()))
         );
+        assert!(text.contains(cause) && !text.contains("SECRET"));
         assert!(matches!(
             map_ticket_tool_error(error),
-            WipOperationError::OutcomeUnknown(_)
+            WipOperationError::OutcomeUnknownWithFailure { .. }
         ));
         assert_eq!(client.requests.lock().unwrap().len(), 1);
     }
