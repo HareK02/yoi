@@ -11,6 +11,13 @@ import type {
 import { fixtureDetail } from "#lib/workspace/home/dashboard.test-fixtures.ts";
 import TicketHierarchy from "./TicketHierarchy.svelte";
 
+const session = vi.hoisted(() => ({
+  snapshot: {kind:"ready",value:{actor:{account_id:"alice"},authentication_reference:"auth-a"}},
+  verifiedGeneration: 1,
+  subscribe(listener: () => void) { listener(); return () => {}; },
+}));
+vi.mock("#lib/workspace/auth/session-state.ts", () => ({browserSession:session}));
+
 // 本番のcomponent/controller/clientを接続し、HTTP境界だけを置換する。
 // DOM操作の検証であり、実Backendの認可や実描画の確認ではない。
 afterEach(() => {
@@ -596,7 +603,8 @@ test.each([403, 409])("parent save rejection %s preserves recovery and never cla
   vi.stubGlobal("fetch", vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
     if (init?.method === "PUT") {
       bodies.push(String(init.body));
-      return new Response(null, { status });
+      const code = status === 403 ? "host_authorization_denied" : "ticket_conflict";
+      return Response.json({ error: status === 403 ? "Forbidden" : "Conflict", message: "private", diagnostics: [{ severity: "error", code, message: "private" }] }, { status });
     }
     return reads(ticket, String(input));
   }));
@@ -631,4 +639,50 @@ test.each([403, 409])("parent save rejection %s preserves recovery and never cla
     expect(view.getByRole("button", { name: "Set selected parent" }).hasAttribute("disabled"))
       .toBe(false);
   }
+});
+
+test("unreadable 409 keeps the exact attempt until a permitted GET confirms its own key", async () => {
+  const ticket = detail(true);
+  const bodies: string[] = [];
+  let permitted = false;
+  vi.stubGlobal("fetch", vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+    if (init?.method === "PUT") {
+      bodies.push(String(init.body));
+      return new Response("private", { status: 409, headers: { "content-type": "application/json" } });
+    }
+    if (String(input).endsWith("/parent") && bodies.length) {
+      if (!permitted) return new Response(null, { status: 403 });
+      return Response.json({
+        ...ticket.parent_link, parent: candidate,
+        observation: { parent_ticket_id: candidate.id, last_operation_key: JSON.parse(bodies[0]).operation_key },
+      });
+    }
+    return reads(ticket, String(input));
+  }));
+  const view = render(TicketHierarchy, { workspaceId: "ws", routeTicketId: ticket.id, ticket });
+  await waitFor(() => expect(view.getByText("No children.")).toBeTruthy());
+  await fireEvent.click(view.getByRole("button", { name: "Edit parent" }));
+  await chooseCandidate(view);
+  await fireEvent.click(view.getByRole("button", { name: "Set selected parent" }));
+  await waitFor(() => expect(view.getByRole("alert").textContent).toContain("HTTP 409"));
+  expect(view.container.textContent).not.toContain("private");
+  const retained = sessionStorage.getItem(sessionStorage.key(0)!)!;
+  expect(JSON.parse(retained)).toMatchObject({ rejected: false, operation: { body: bodies[0] } });
+  await fireEvent.click(view.getByRole("button", { name: "Reread and reconcile parent" }));
+  await waitFor(() => expect(view.container.textContent).toContain("HTTP 403"));
+  expect(view.queryByRole("button", { name: "Retry exact parent operation" })).toBeNull();
+  expect(sessionStorage.getItem(sessionStorage.key(0)!)).toBe(retained);
+  expect(view.container.textContent).not.toContain("Parent work");
+  expect(view.container.textContent).not.toContain(JSON.parse(bodies[0]).operation_key);
+  session.snapshot.value.authentication_reference = "auth-b";
+  const other = render(TicketHierarchy, { workspaceId: "ws", routeTicketId: ticket.id, ticket });
+  await waitFor(() => expect(other.container.textContent).toContain("HTTP 403"));
+  expect(other.container.textContent).not.toContain("Unresolved parent operation");
+  other.unmount();
+  session.snapshot.value.authentication_reference = "auth-a";
+  permitted = true;
+  await view.rerender({ workspaceId: "ws", routeTicketId: ticket.id, ticket: { ...ticket } });
+  await waitFor(() => expect(view.getByText("Parent change saved.")).toBeTruthy());
+  expect(bodies).toHaveLength(1);
+  expect(sessionStorage.length).toBe(0);
 });

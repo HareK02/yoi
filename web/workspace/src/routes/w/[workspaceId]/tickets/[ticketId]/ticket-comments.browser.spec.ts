@@ -295,13 +295,19 @@ test("saved Close followed by a failed refresh reports success separately and re
   expect(reads).toBe(2);
 });
 
-test("rejected Close keeps the draft and requires reconciliation rather than silently replacing its observation", async () => {
+test("unverified Close keeps the draft until this Ticket history confirms its key and action", async () => {
   const ticket = initial();
   let writes = 0;
-  installFetch((path) => {
-    if (path === casePath) { writes++; return new Response("stale", { status: 409 }); }
+  let key = "";
+  let reads = 0;
+  installFetch((path, init) => {
+    if (path === casePath) { writes++; key = JSON.parse(String(init?.body)).operation_key; return new Response("stale", { status: 409 }); }
     expect(path).toBe(detailPath);
-    return Response.json(ticket);
+    reads++;
+    if (reads === 1) return new Response(null, {status: 403});
+    const entry = { operation_key: reads === 2 ? "other" : key, action: reads === 3 ? {action:"reopen"} : {action:"close", reason:"unknown"},
+      explanation: "Keep this draft", at: "2026-10-13T00:00:00Z", author: "User", previous_closure_operation_key: null, references: [] };
+    return Response.json({ ...closed(ticket,"Keep this draft"), closure_history:[entry], closure_operation_key:entry.operation_key });
   });
   const view = mount(ticket);
   await typeComment(view, "Keep this draft");
@@ -310,7 +316,50 @@ test("rejected Close keeps the draft and requires reconciliation rather than sil
   expect(view.getByText("Case: open")).toBeTruthy();
   expect(view.composer.getByRole("textbox", { name: "Comment" })).toHaveProperty("value", "Keep this draft");
   expect(view.composer.getByRole("button", { name: "Comment and close" })).toHaveProperty("disabled", true);
-  await fireEvent.click(view.composer.getByRole("button", { name: "Refresh and reconcile case" }));
-  await waitFor(() => expect(view.composer.getByRole("button", { name: "Comment and close" })).toHaveProperty("disabled", false));
+  for (let i=1; i<=4; i++) {
+    await fireEvent.click(view.composer.getByRole("button", { name: "Refresh and reconcile case" }));
+    if (i < 4) {
+      await waitFor(() => expect(view.composer.getByRole("alert").textContent).toContain(i === 1 ? "403" : "does not confirm"));
+      expect(view.composer.getByRole("textbox", { name: "Comment" })).toHaveProperty("disabled", true);
+    }
+  }
+  await waitFor(() => expect(view.composer.getByText("Comment and case change saved.")).toBeTruthy());
   expect(writes).toBe(1);
+});
+
+test.each([false, true])("only a first validated case conflict allows editing after a permitted read (prior unknown: %s)", async priorUnknown => {
+  const ticket = initial();
+  const bodies: string[] = [];
+  let reads = 0;
+  installFetch((path, init) => {
+    if (path === casePath) {
+      bodies.push(String(init?.body));
+      if (priorUnknown && bodies.length === 1) return new Response("PRIVATE", { status: 409 });
+      return Response.json({ error: "Conflict", message: "PRIVATE", diagnostics: [
+        { code: "ticket_conflict", severity: "error", message: "PRIVATE" },
+      ] }, { status: 409 });
+    }
+    expect(path).toBe(detailPath);
+    if (++reads === 1) return new Response(null, { status: 403 });
+    return Response.json({ ...ticket, content_digest: "a".repeat(64) });
+  });
+  const view = mount(ticket);
+  await typeComment(view, "Still editing");
+  const button = (name: string) => view.composer.getByRole("button", { name });
+  await fireEvent.click(button("Comment and close"));
+  if (priorUnknown) {
+    await waitFor(() => expect(button("Retry exact case decision")).toHaveProperty("disabled", false));
+    await fireEvent.click(button("Retry exact case decision"));
+  }
+  const action = priorUnknown ? "Refresh and reconcile case" : "Refresh Ticket and edit draft";
+  await waitFor(() => expect(button(action)).toHaveProperty("disabled", false));
+  await fireEvent.click(button(action));
+  await waitFor(() => expect(view.composer.getByRole("alert").textContent).toContain("403"));
+  expect(button("Comment and close")).toHaveProperty("disabled", true);
+  await fireEvent.click(button(action));
+  await waitFor(() => expect(view.composer.getByRole("alert").textContent).toContain(priorUnknown ? "does not confirm" : "edit your draft"));
+  expect(button("Comment and close")).toHaveProperty("disabled", priorUnknown);
+  expect(view.composer.getByRole("textbox", { name: "Comment" })).toHaveProperty("value", "Still editing");
+  expect(bodies).toHaveLength(priorUnknown ? 2 : 1);
+  expect(new Set(bodies).size).toBe(1);
 });

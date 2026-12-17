@@ -2,7 +2,7 @@ import type {
   TicketDetail,
   TicketEventDetail,
 } from "#lib/generated/ticket-api.ts";
-import { loadJson } from "#lib/workspace/api/http.ts";
+import { HttpResponseError, loadJson } from "#lib/workspace/api/http.ts";
 import {
   parseTicketDetail,
   TICKET_BROWSER_API_LOAD_POLICY,
@@ -77,6 +77,7 @@ export async function readHistoryPage(
     TICKET_BROWSER_API_LOAD_POLICY,
   );
   if (!response.data) {
+    if (response.failure) throw new HttpResponseError(response.failure);
     throw new Error(response.error ?? "History could not be loaded");
   }
   return response.data;

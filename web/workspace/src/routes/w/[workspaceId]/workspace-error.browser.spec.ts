@@ -59,7 +59,7 @@ test.each([401, 403, 404, 500, 503])(
     if (result.ok) throw new Error("expected a failed Workspace load");
     expect(result.failure.status).toBe(status);
     expect(result.failure.message).toBe(
-      `Workspace API request failed with HTTP ${status}`,
+      `Workspace API request failed with HTTP ${status}: Unexpected error response format.`,
     );
     expect(result.failure.message).not.toContain("private backend body");
   },
