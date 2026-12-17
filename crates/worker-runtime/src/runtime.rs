@@ -12331,6 +12331,18 @@ mod tests {
     }
 
     impl WorkerExecutionBackend for TestExecutionBackend {
+        fn reserve_source_bound_workdir_change(
+            &self,
+            _: &WorkerRef,
+            reservation: &runtime_api::WorkerWorkdirRouteReservationRequest,
+        ) -> Result<runtime_api::WorkerWorkdirRouteReservationOutcome, String> {
+            if reservation.expected_runtime_owner == "refusing-fixture" {
+                Ok(runtime_api::WorkerWorkdirRouteReservationOutcome::Rejected)
+            } else {
+                Err("unsupported".into())
+            }
+        }
+
         // This fixture has no live Controllers. Real route/notice coverage is in
         // worker_backend and Controller connection tests.
         fn revoke_workdir_attachments(
@@ -14196,6 +14208,75 @@ mod tests {
             observed.result,
             runtime_api::WorkerWorkdirAttachmentsOperationOutcome::Receipt { receipt }
         );
+    }
+
+    #[cfg(feature = "fs-store")]
+    #[test]
+    fn attachment_operation_reopens_refusal_and_pending_admission_without_a_controller() {
+        use runtime_api::WorkerWorkdirAttachmentsOperationOutcome as Outcome;
+        let dir = tempfile::tempdir().unwrap();
+        let options = || {
+            FsRuntimeStoreOptions::new(dir.path().join("runtime")).with_runtime_id("route-restart")
+        };
+        let runtime = Runtime::with_fs_store_and_execution_backend(
+            options(),
+            Arc::new(TestExecutionBackend::default()),
+        )
+        .unwrap();
+        runtime.store_config_bundle(test_bundle()).unwrap();
+        let owner = scope("workspace-a", "server-a");
+        let worker = runtime
+            .create_worker_scoped(
+                &owner,
+                scoped_task_request("observe route admission", "workspace-a"),
+            )
+            .unwrap()
+            .worker_ref;
+        let generation = runtime
+            .observe_worker_workdir_attachments_state(&worker, Vec::new())
+            .unwrap()
+            .current_generation
+            .unwrap();
+        let request = |id: &str| runtime_api::WorkerWorkdirAttachmentsOperationRequest {
+            request_id: id.into(),
+            expected_generation: generation.clone(),
+            logical_workdir_attachments: vec![],
+        };
+        let reserve = |id: &str| {
+            runtime.reserve_source_bound_workdir_change_scoped(
+                &owner,
+                &worker,
+                runtime_api::WorkerWorkdirRouteReservationRequest {
+                    request: request(id),
+                    alias: workdir::WorkdirAttachmentAlias::new("checkout").unwrap(),
+                    expected_runtime_owner: id.into(),
+                    expected_route_generation: None,
+                },
+            )
+        };
+        assert_eq!(
+            reserve("refusing-fixture").unwrap().outcome,
+            runtime_api::WorkerWorkdirRouteReservationOutcome::Rejected
+        );
+        assert!(reserve("missing-controller").is_err());
+        drop(runtime);
+        let runtime = Runtime::with_fs_store(options()).unwrap();
+        let observe = |query| {
+            runtime
+                .observe_worker_workdir_attachments_operation_scoped(&owner, &worker, query)
+                .unwrap()
+                .result
+        };
+        assert_eq!(observe(request("no-record")), Outcome::Absent);
+        for (id, expected) in [
+            ("refusing-fixture", Outcome::ReservationRejected),
+            ("missing-controller", Outcome::ReservationPending),
+        ] {
+            let mut query = request(id);
+            assert_eq!(observe(query.clone()), expected);
+            query.expected_generation.push('x');
+            assert_eq!(observe(query), Outcome::Conflict);
+        }
     }
 
     #[cfg(feature = "fs-store")]

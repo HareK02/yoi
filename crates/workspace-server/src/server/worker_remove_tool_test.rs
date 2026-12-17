@@ -1,4 +1,4 @@
-//! Connect actual Backend responses to the installed production Remove Tool.
+//! Connect actual Backend responses to the installed production management Tools.
 //! Only the already-authorized WorkspaceClient seam is substituted here; the
 //! caller test generates the response through the real retention/embedded path.
 use std::sync::Arc;
@@ -27,6 +27,16 @@ impl WorkspaceClient for ResponseClient {
     }
     fn execute(&self, _: WorkspaceRequest) -> Result<WorkspaceResponse, WorkspaceClientError> {
         panic!("unexpected generic request")
+    }
+    fn execute_server_operation(
+        &self,
+        operation: worker::WorkspaceServerOperation,
+    ) -> Result<WorkspaceResponse, WorkspaceClientError> {
+        assert!(matches!(
+            operation,
+            worker::WorkspaceServerOperation::WorkerControlWorkdirEvidence(_)
+        ));
+        Ok(self.0.clone())
     }
     fn execute_worker_remove(
         &self,
@@ -62,6 +72,15 @@ pub(super) async fn consume_for(
     runtime_id: &str,
     worker_id: &str,
 ) -> Result<ToolOutput, ToolError> {
+    let input = serde_json::json!({"target":{"kind":"runtime_worker","runtime_id":runtime_id,"worker_id":worker_id},"reason":"test retention response"});
+    consume_tool(response, "WorkerRemove", input).await
+}
+
+pub(super) async fn consume_tool(
+    response: WorkspaceResponse,
+    tool: &str,
+    input: serde_json::Value,
+) -> Result<ToolOutput, ToolError> {
     let root = tempfile::tempdir().unwrap();
     let client: Arc<dyn WorkspaceClient> = Arc::new(ResponseClient(response));
     let manifest = worker::WorkerManifest::from_toml("[worker]\nname='remove-reader'\n[model]\nscheme='anthropic'\nmodel_id='unused'\n[engine]\n[scope]\nallow=[]\n[feature.subjektiv.profile]\nenabled=false").unwrap();
@@ -88,9 +107,8 @@ pub(super) async fn consume_for(
     assert!(!report.has_errors());
     let tools = host.engine().tool_server_handle();
     tools.flush_pending();
-    let input = serde_json::json!({"target":{"kind":"runtime_worker","runtime_id":runtime_id,"worker_id":worker_id},"reason":"test retention response"});
     tools
-        .get_tool("WorkerRemove")
+        .get_tool(tool)
         .unwrap()
         .1
         .execute(&input.to_string(), ToolExecutionContext::direct())

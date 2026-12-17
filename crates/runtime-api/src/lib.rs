@@ -599,6 +599,15 @@ pub struct WorkerWorkdirAttachmentsOperationReceipt {
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(tag = "state", rename_all = "snake_case", deny_unknown_fields)]
 pub enum WorkerWorkdirAttachmentsOperationOutcome {
+    /// Completed refusal before application, retained without an apply owner.
+    ReservationRejected,
+    /// Durable admission fence only. Controller acknowledgement and application
+    /// cannot be inferred from this record, even after a restart.
+    ReservationPending,
+    /// The source-bound owner also durably acknowledged settlement.
+    Settled {
+        receipt: WorkerWorkdirAttachmentsOperationReceipt,
+    },
     Absent,
     Conflict,
     Receipt {
