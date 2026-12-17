@@ -724,7 +724,7 @@ mod tests {
             let mut posts = vec![];
             let mut connections = vec![];
             let mut prompts = vec![];
-            let mut observations = std::cell::RefCell::new(Vec::new());
+            let observations = std::cell::RefCell::new(Vec::new());
             let result = launch(
                 &target(),
                 selection(),
