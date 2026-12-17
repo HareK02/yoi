@@ -367,14 +367,15 @@ async fn native_contract_and_command_rejections_precede_authorization_and_dispat
 async fn native_review_typed_findings_reaches_only_injected_route_and_never_retries_unknown() {
     use crate::worker::{ReviewerChildWorkspaceClient, ReviewerContext};
     let inner = Arc::new(RecordingWorkspaceClient::new(vec![
-        response(json!({"event_id":"review-1"})),
+        super::super::tests::pending_review_observation_fixture(),
+        super::super::tests::pending_review_observation_fixture(),
         crate::worker::WorkspaceResponse {
             content_type: None,
             status: 503,
             body: "unavailable".into(),
         },
     ]));
-    let client: Arc<dyn WorkspaceClient> = Arc::new(ReviewerChildWorkspaceClient::new(
+    let client = Arc::new(ReviewerChildWorkspaceClient::new(
         inner.clone(),
         ReviewerContext {
             ticket_id: "T-797".into(),
@@ -382,7 +383,7 @@ async fn native_review_typed_findings_reaches_only_injected_route_and_never_retr
         },
         "secret-capability".into(),
     ));
-    let runtime = runtime(client);
+    let runtime = runtime(client.clone());
     let signature = inspect_interface(&runtime, "/changes/MR-1").await;
     assert!(signature.contains("request_changes"));
     assert!(signature.contains("major"));
@@ -420,15 +421,8 @@ async fn native_review_typed_findings_reaches_only_injected_route_and_never_retr
         );
     }
     assert!(inner.authorizations.lock().unwrap().is_empty());
-    runtime
-        .invoke(
-            "/changes/MR-1".into(),
-            crate::wip::root_reference(MERGE_REQUEST_ITEM_INTERFACE),
-            "review".into(),
-            input.clone(),
-            ToolExecutionContext::direct(),
-        )
-        .await
+    client
+        .bind_registered_request("review-session", "request-1")
         .unwrap();
     let failed = runtime
         .invoke(
@@ -441,8 +435,15 @@ async fn native_review_typed_findings_reaches_only_injected_route_and_never_retr
         .await;
     assert!(failed.is_err());
     let requests = inner.requests.lock().unwrap();
-    assert_eq!(requests.len(), 2, "unknown dispatch must not retry");
-    let body: Value = serde_json::from_str(requests[0].body.as_deref().unwrap()).unwrap();
+    assert_eq!(
+        requests.len(),
+        4,
+        "only binding, preflight, one POST and reconciliation"
+    );
+    assert_eq!(requests[2].method, WorkspaceRequestMethod::Post);
+    assert_eq!(requests[2].path, "/api/w/ws/merge-requests/MR-1/reviews");
+    assert_eq!(requests[3].method, WorkspaceRequestMethod::Get);
+    let body: Value = serde_json::from_str(requests[2].body.as_deref().unwrap()).unwrap();
     assert_eq!(
         body["findings"][0],
         json!({"severity":"major","body":"Fix it","path":"src/main.rs","line":12,"code":null})

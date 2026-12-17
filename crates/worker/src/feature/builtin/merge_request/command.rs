@@ -4,6 +4,7 @@
 //! enter the same authorization and Workspace request boundary; neither adapter retries dispatch.
 
 use super::*;
+mod review;
 
 #[derive(Debug, Deserialize)]
 #[serde(tag = "command", rename_all = "snake_case")]
@@ -145,7 +146,6 @@ pub(super) fn execute_value(
     client: Arc<dyn WorkspaceClient>,
     command: Command,
 ) -> Result<Value, ToolError> {
-    let review_submission = matches!(&command, Command::Review { .. });
     let ownership_mutation = matches!(
         &command,
         Command::WorkerSet { .. } | Command::Comment { .. } | Command::Complete { .. }
@@ -317,16 +317,25 @@ pub(super) fn execute_value(
                     merge_request_id: ctx.merge_request_id.clone(),
                 },
             )?;
-            (
-                WorkspaceRequestMethod::Post,
-                format!(
-                    "/api/w/{ws}/merge-requests/{}/reviews",
-                    encode_path_segment(&ctx.merge_request_id)
-                ),
-                Some(
-                    json!({"decision":match decision{ReviewDecisionInput::Approve=>"approve",ReviewDecisionInput::RequestChanges=>"request_changes"},"body":body,"findings":findings.into_iter().map(|f|json!({"severity":f.severity,"code":f.code,"path":f.path,"line":f.line,"body":f.body})).collect::<Vec<_>>() }),
-                ),
-            )
+            let decision = match decision {
+                ReviewDecisionInput::Approve => server_api::ReviewDecision::Approve,
+                ReviewDecisionInput::RequestChanges => server_api::ReviewDecision::RequestChanges,
+            };
+            let path = format!(
+                "/api/w/{}/merge-requests/{}/reviews",
+                encode_path_segment(ws),
+                encode_path_segment(&ctx.merge_request_id)
+            );
+            let input = json!({"decision": decision,"body":body,"findings":findings.into_iter().map(|f|json!({"severity":f.severity,"code":f.code,"path":f.path,"line":f.line,"body":f.body})).collect::<Vec<_>>()});
+            let request =
+                WorkspaceRequest::json(WorkspaceRequestMethod::Post, path, input.to_string());
+            return review::submit(
+                executor.client.as_ref(),
+                ws,
+                &ctx.merge_request_id,
+                request,
+                decision,
+            );
         }
     };
     let req = match body {
@@ -336,8 +345,6 @@ pub(super) fn execute_value(
     let res = executor.client.execute(req).map_err(|error| {
         if ownership_mutation {
             ownership_outcome_unknown(&error.to_string())
-        } else if review_submission {
-            review_outcome_unknown()
         } else {
             ToolError::ExecutionFailed(error.to_string())
         }
@@ -346,16 +353,9 @@ pub(super) fn execute_value(
         let error = api_error("Merge Request API", &res);
         return Err(if ownership_mutation && res.status >= 500 {
             ownership_outcome_unknown(&error.to_string())
-        } else if review_submission && res.status >= 500 {
-            review_outcome_unknown()
         } else {
             error
         });
-    }
-    if review_submission {
-        let response: server_api::ReviewSubmissionResponse =
-            serde_json::from_str(&res.body).map_err(|_| review_outcome_unknown())?;
-        return serde_json::to_value(response).map_err(|_| review_outcome_unknown());
     }
     response_value(&res.body).map_err(|error| {
         if ownership_mutation {
@@ -364,10 +364,6 @@ pub(super) fn execute_value(
             error
         }
     })
-}
-
-fn review_outcome_unknown() -> ToolError {
-    ToolError::ExecutionFailed("Review submission outcome is unknown after dispatch. Reconcile ShowMergeRequest and this request event's saved review records before further action. Saved means do not resubmit; if unknown, stop and diagnose. This submit has no exact-replay guarantee, and a fresh launch must not replace an unknown attempt. Publication is separate from verdict persistence.".into())
 }
 
 fn ownership_outcome_unknown(detail: &str) -> ToolError {
