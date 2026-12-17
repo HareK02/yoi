@@ -960,7 +960,7 @@ mod tests {
     }
 
     #[test]
-    fn browser_operator_denial_requires_named_string_fields_before_acceptance_is_used() {
+    fn browser_operator_denial_preserves_rejection_only_for_valid_wire_fields() {
         use protocol::session_failure::{SessionPrincipal, SessionRegistrationCause};
         use runtime_api::startup::*;
         use server_api::client_support::ClientError;
@@ -985,33 +985,44 @@ mod tests {
             )
             .unwrap();
         assert_eq!(problem.status, 403);
-        for key in [
-            None,
-            Some("omit_finalize"),
-            Some("nullable_persistence"),
-            Some("principal"),
-            Some("reason"),
-            Some("required_operation"),
-            Some("acceptance"),
+        for (key, valid) in [
+            ("original", true),
+            ("omit_finalize", true),
+            ("nullable_persistence", true),
+            ("/yoi_failure", true),
+            ("/yoi_failure/context", true),
+            ("/yoi_failure/details", false),
+            ("/yoi_startup", false),
+            ("principal", false),
+            ("reason", false),
+            ("required_operation", false),
+            ("acceptance", false),
         ] {
             let mut body: serde_json::Value = serde_json::from_slice(problem.body()).unwrap();
-            let valid = matches!(key, None | Some("omit_finalize" | "nullable_persistence"));
-            if key == Some("omit_finalize") {
-                body["yoi_startup"]["operation"]
-                    .as_object_mut()
-                    .unwrap()
-                    .remove("finalize")
-                    .unwrap();
-            } else if key == Some("nullable_persistence") {
-                body["yoi_startup"]["backend_result_persistence"] = serde_json::Value::Null;
-            } else if let Some(key) = key {
-                let field = if key == "acceptance" {
-                    &mut body["yoi_startup"]["operation"][key]
-                } else {
-                    &mut body["yoi_failure"]["details"][key]
-                };
-                let label = field.as_str().unwrap().to_owned();
-                *field = serde_json::json!({(label):null});
+            match key {
+                "original" => {}
+                "omit_finalize" => {
+                    body["yoi_startup"]["operation"]
+                        .as_object_mut()
+                        .unwrap()
+                        .remove("finalize")
+                        .unwrap();
+                }
+                "nullable_persistence" => {
+                    body["yoi_startup"]["backend_result_persistence"] = serde_json::Value::Null;
+                }
+                path if path.starts_with('/') => {
+                    body.pointer_mut(path).unwrap()["x_optional"] = serde_json::json!("private");
+                }
+                key => {
+                    let field = if key == "acceptance" {
+                        &mut body["yoi_startup"]["operation"][key]
+                    } else {
+                        &mut body["yoi_failure"]["details"][key]
+                    };
+                    let label = field.as_str().unwrap().to_owned();
+                    *field = serde_json::json!({(label):null});
+                }
             }
             let (base_url, _requests, handle) =
                 response_with_media("403 Forbidden", problem.content_type, &body.to_string());

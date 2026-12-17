@@ -42,27 +42,23 @@ struct ErrorShape {
     _diagnostics: Vec<BTreeMap<String, String>>,
 }
 
-// Check the entire bounded problem extension, not a growing list of nested enum
-// fields. The published DTO must reproduce its JSON representation (including
-// all operation facts). Ignore unrelated RFC extensions. This only rejects
-// noncanonical shapes; the original bytes still go through the owner codec for
+// Check the wire shape of fields consumed by the DTO, including operation facts.
+// The original bytes still go through the owner codec for
 // duplicate keys, domain/status, identity, version and semantic validation.
 fn problem_shape(bytes: &[u8]) -> bool {
     use error_contract::{Budget, MAX_FAILURE_BYTES, codec::FailureEnvelope};
     use protocol::control_failure::{RuntimeControlCause, RuntimeControlFailure};
     use runtime_api::startup::{StartupCause, StartupProblemFacts};
     use serde_json::Value;
-    // Check only after deserializing the original DTO: optional fields may be
-    // absent or null, and serializers differ in which form they emit. Do not
-    // remove null array elements or accept a different container/scalar kind.
+    // Deserialize first: closed DTOs reject unknown keys, while open ones (e.g.
+    // FailureContext) ignore optional metadata. Walk the known fields only.
+    // An omitted optional can serialize as null; arrays still match exactly.
     fn same_shape(input: &Value, encoded: &Value) -> bool {
         match (input, encoded) {
-            (Value::Object(a), Value::Object(b)) => {
-                a.iter().all(|(k, v)| {
-                    b.get(k)
-                        .map_or_else(|| v.is_null(), |other| same_shape(v, other))
-                }) && b.iter().all(|(k, v)| a.contains_key(k) || v.is_null())
-            }
+            (Value::Object(wire), Value::Object(fields)) => fields.iter().all(|(key, value)| {
+                wire.get(key)
+                    .map_or_else(|| value.is_null(), |raw| same_shape(raw, value))
+            }),
             (Value::Array(a), Value::Array(b)) => {
                 a.len() == b.len() && a.iter().zip(b).all(|(x, y)| same_shape(x, y))
             }
