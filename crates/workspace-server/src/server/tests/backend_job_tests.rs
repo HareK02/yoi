@@ -1603,19 +1603,79 @@ async fn backend_job_result_http_response_precedes_cleanup_until_tracked_run_fin
                 )))
     );
 
-    let Json(acceptance) = scoped_submit_backend_job_result(
-        State(api.clone()),
+    use job::receipt::{ResultIdentity, ResultReceipt, SubmitResult};
+    let path = || {
         AxumPath(ScopedWorkspacePath {
             workspace_id: TEST_WORKSPACE_ID.to_string(),
-        }),
-        ticket_check_headers(&worker),
-        Json(SubmitBackendJobResultRequest {
-            result: serde_json::json!({"valid": true}),
-        }),
-    )
-    .await
-    .unwrap();
-    assert_eq!(acceptance.job.state, BackendJobState::Finalizing);
+        })
+    };
+    let submission = |result: serde_json::Value| SubmitResult {
+        dispatch_id: "dispatch".into(),
+        expected: ResultIdentity {
+            workspace_id: TEST_WORKSPACE_ID.into(),
+            job_id: request.job_id.clone(),
+            attempt_id: dispatched.attempt.attempt_id.clone(),
+            input_digest: dispatched.attempt.input_digest.clone(),
+            submission_digest: job::result_digest(&result, job::ABSOLUTE_MAX_RESULT_BYTES)
+                .unwrap()
+                .0,
+        },
+        result,
+    };
+    let submit = |body| {
+        backend_job_receipt::submit(
+            State(api.clone()),
+            path(),
+            ticket_check_headers(&worker),
+            Json(body),
+        )
+    };
+    let lookup =
+        || backend_job_receipt::lookup(State(api.clone()), path(), ticket_check_headers(&worker));
+    assert!(lookup().await.is_err());
+    let mut wrong = submission(serde_json::json!(true));
+    wrong.expected.attempt_id.push('x');
+    assert!(submit(wrong).await.is_err());
+    let oversized = submission(serde_json::json!(
+        "x".repeat(request.limits.max_result_bytes as usize)
+    ));
+    let expected = oversized.expected.clone();
+    let (status, Json(rejected)) = submit(oversized).await.unwrap();
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+    assert_eq!(
+        rejected,
+        ResultReceipt::Correctable {
+            identity: expected,
+            dispatch_id: "dispatch".into(),
+            rebuild_surface: false
+        }
+    );
+    let body = submission(serde_json::json!({"valid": true}));
+    let expected = ResultReceipt::Accepted {
+        identity: body.expected.clone(),
+    };
+    let (status, Json(accepted)) = submit(body).await.unwrap();
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(accepted, expected);
+    assert!(
+        !serde_json::to_string(&accepted)
+            .unwrap()
+            .contains("immutable")
+    );
+    assert_eq!(
+        api.store
+            .get_backend_job(TEST_WORKSPACE_ID, &request.job_id)
+            .unwrap()
+            .unwrap()
+            .state,
+        BackendJobState::Finalizing
+    );
+    assert_eq!(lookup().await.unwrap().1.0, expected);
+    assert!(
+        backend_job_receipt::lookup(State(api.clone()), path(), HeaderMap::new())
+            .await
+            .is_err()
+    );
     let still_running = api.runtime.worker(&worker).unwrap();
     assert!(still_running.worker_state.is_some_and(|snapshot| {
         snapshot.state
@@ -1656,6 +1716,10 @@ async fn backend_job_result_http_response_precedes_cleanup_until_tracked_run_fin
         BackendJobWorkerCleanupState::Completed,
     )
     .await;
+    assert!(
+        lookup().await.is_err(),
+        "retained evidence is not a live Worker grant"
+    );
     assert!(matches!(
         api.runtime.worker(&worker),
         Err(RuntimeRegistryError::UnknownWorker { .. })
