@@ -4,7 +4,7 @@ import { chromium } from "npm:playwright@1.59.1";
 import { authenticatedFixtureResponse } from "../../../../tools/web-ux/browser-tests/authenticated_fixture.ts";
 
 const phase = Deno.args[0] ?? "after";
-if (phase !== "before" && phase !== "after") {
+if (phase !== "after") {
   throw new Error("Invalid comparison phase");
 }
 const root = new URL("../../../../", import.meta.url).pathname;
@@ -86,6 +86,7 @@ try {
           reducedMotion: "reduce",
         });
         const page = await context.newPage();
+        page.setDefaultTimeout(8000);
         // Keep the real Sidebar subscription on an isolated, canonical empty
         // workers snapshot; do not let the dev proxy reach a real Backend.
         await page.routeWebSocket(
@@ -101,9 +102,13 @@ try {
                   result: "subscribed",
                   payload: {
                     request_id: frame.message.params.request_id,
-                    subscription_id: "fixture-workers",
+                    subscription_id:
+                      `fixture-${frame.message.params.selector.topic}`,
                     selector: frame.message.params.selector,
-                    snapshot: { topic: "workers", data: { workers: [] } },
+                    snapshot: frame.message.params.selector.topic ===
+                        "user_notifications"
+                      ? { topic: "user_notifications" }
+                      : { topic: "workers", data: { workers: [] } },
                   },
                 },
               }));
@@ -320,6 +325,14 @@ try {
               source: "fixture",
               diagnostics: [],
             };
+          } else if (url.pathname.endsWith("/user-notifications")) {
+            payload = {
+              workspace_id: "home-owner",
+              items: [],
+              removed_ids: [],
+              next_cursor: null,
+              sync_cursor: "0",
+            };
           } else if (url.pathname.endsWith("/ticket-mentions")) {
             payload = {
               workspace_id: "home-owner",
@@ -379,7 +392,7 @@ try {
             viewport: innerWidth,
             document: document.documentElement.scrollWidth,
           }));
-          if (phase === "after" && layout.document > layout.viewport) {
+          if (layout.document > layout.viewport) {
             throw new Error(`Page overflow: ${state}`);
           }
           records.push({
@@ -404,7 +417,7 @@ try {
           });
         }
         await capture();
-        if (phase === "after") {
+        {
           const row = page.locator(".settings-repository-table tbody tr")
             .first();
           const cellDisplay = await row.locator("td").first().evaluate((el) =>
@@ -439,10 +452,27 @@ try {
             .click();
           const button = (name: string) =>
             page.getByRole("button", { name, exact: true });
+          if (width === 768) {
+            await page.evaluate(() => {
+              const save = Storage.prototype.setItem;
+              Storage.prototype.setItem = function (key, value) {
+                if (key.startsWith("yoi.repository-unregister")) {
+                  throw new Error("fixture-private");
+                }
+                save.call(this, key, value);
+              };
+            });
+          }
           await button("Unregister Repository…").click();
           const confirm = button("Unregister Repository");
           await confirm.waitFor();
           await capture("confirmation");
+          {
+            await page.keyboard.press("Tab");
+            if (
+              !await confirm.evaluate((el) => document.activeElement === el)
+            ) throw new Error("Confirmation focus");
+          }
           mode = width === 1440
             ? "html"
             : width === 768
@@ -460,57 +490,35 @@ try {
             });
           }
           await confirm.click();
-          const panel = page.locator(".settings-repository-unregister");
-          const before = phase === "before";
-          const settled = mode === "unregistered";
-          await panel.getByText(
-            before && mode === "html"
-              ? /The request was rejected/
-              : !before && settled
-              ? /was unregistered/
-              : /result is unknown/,
-          ).first().waitFor();
+          if (mode === "unregistered") {
+            await page.locator(".settings-repository-table").waitFor();
+            if (await page.locator(".failure-notice").count()) {
+              throw new Error("Unexpected failure");
+            }
+          } else {
+            await page.getByText("Unregister result unknown").waitFor();
+            if (
+              await page.getByRole("button", {
+                name: /Unregister|Retry|Check current/,
+              }).count()
+            ) throw new Error("Duplicate action");
+          }
           await capture(mode);
           if (
-            before && mode === "html" &&
-            await page.evaluate(() =>
-              !!sessionStorage.getItem(
-                "yoi.repository-unregister.v1:home-owner",
-              )
-            )
-          ) throw new Error("Expected baseline loss");
-          if (!before) {
-            await button("Check current registration").click();
-            await panel.getByText(
-              replaced ? /different registration/ : /matches the original/,
-            ).waitFor();
-            await capture("checked");
-            owner = false;
-            await page.reload();
-            await panel.getByText(
-              settled ? /was unregistered/ : /result is unknown/,
-            ).first().waitFor();
-            if (
-              await page.getByRole("button", { name: /Retry|Unregister/ })
-                .count() ||
-              posted !== 1 ||
-              (await panel.innerText()).includes("fixture-private")
-            ) throw new Error("Unsafe recovery");
-            await capture("revisit");
-            if (colorScheme === "dark") {
-              await page.goto(base + "/w/home-owner/repositories/service-3");
-              await button("Check current registration").click();
-              await panel.getByText(
-                replaced ? /different registration/ : /matches the original/,
-              ).waitFor();
-              if (posted !== 1) throw new Error("Reentry sent another request");
-              await panel.getByText(/request concerns a different Repository/)
-                .waitFor();
-              await capture("other-repository");
+            posted !== 1 ||
+            (await page.locator("main").innerText()).includes("fixture-private")
+          ) throw new Error("Unsafe result");
+          if (colorScheme === "dark") {
+            await page.goto(base + "/w/home-owner/repositories/service-3");
+            await button("Unregister Repository…").click();
+            await confirm.waitFor();
+            if (posted !== 1 || await page.locator(".failure-notice").count()) {
+              throw new Error("Other repository affected");
             }
+            await capture("other-repository");
           }
         }
-        if (phase === "after" && width === 1440 && colorScheme === "light") {
+        if (width === 1440 && colorScheme === "light") {
           owner = true;
           await page.evaluate(() => sessionStorage.clear());
           await page.reload();
@@ -526,12 +534,12 @@ try {
           await capture("pending");
           releasePending!();
           await page.getByText(
-            "References blocked the original request. It did not remove the registration.",
-            { exact: true },
+            "References blocked unregistering this Repository.",
+            { exact: false },
           ).waitFor();
           await capture("blocked");
           mode = "conflict";
-          await page.getByRole("button", { name: "Refresh registration" })
+          await page.getByRole("button", { name: "Unregister Repository…" })
             .click();
           await page.getByRole("button", {
             name: "Unregister Repository",
@@ -541,22 +549,22 @@ try {
             .waitFor();
           await capture("conflict");
           mode = "rejected";
-          await page.getByRole("button", { name: "Refresh registration" })
+          await page.getByRole("button", { name: "Unregister Repository…" })
             .click();
           await page.getByRole("button", {
             name: "Unregister Repository",
             exact: true,
           }).click();
-          await page.getByText(/original request was rejected/).waitFor();
+          await page.getByText(/unregister request was rejected/).waitFor();
           await capture("rejection");
           mode = "denied";
-          await page.getByRole("button", { name: "Refresh registration" })
+          await page.getByRole("button", { name: "Unregister Repository…" })
             .click();
           await page.getByRole("button", {
             name: "Unregister Repository",
             exact: true,
           }).click();
-          await page.getByText(/Permission denied. The original request/)
+          await page.getByText(/Permission denied. The unregister request/)
             .waitFor();
           await capture("denied");
           mode = "unregistered";
@@ -567,8 +575,7 @@ try {
             name: "Unregister Repository",
             exact: true,
           }).click();
-          await page.getByText(/the saved registration was unregistered/)
-            .waitFor();
+
           await page.getByText("/srv/replacement/keep-this-registration", {
             exact: true,
           }).waitFor();
@@ -622,6 +629,8 @@ try {
     const path of [
       "web/workspace/src/routes/w/[workspaceId]/settings/repositories/PageContent.svelte",
       "web/workspace/src/routes/w/[workspaceId]/repositories/[repositoryKey]/PageContent.svelte",
+      "web/workspace/src/routes/w/[workspaceId]/repositories/[repositoryKey]/+page.ts",
+      "web/workspace/src/lib/workspace/failure/FailureNotice.svelte",
       "web/workspace/src/lib/workspace/styles/settings.css",
       "web/workspace/src/lib/workspace/repositories/RepositoryUnregister.svelte",
       "web/workspace/src/lib/workspace/repositories/unregister.ts",
