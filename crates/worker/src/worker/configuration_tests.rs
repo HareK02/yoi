@@ -966,6 +966,7 @@ async fn effort_change_validates_both_fields_and_retries_failed_application_as_o
         .unwrap();
     let initial = model_state(&worker);
     for invalid in [
+        json!(["initial", "high"]),
         json!({"ref":"initial"}),
         json!({"ref":"initial","reasoning":-1}),
         json!({"ref":"initial","reasoning":"xhigh"}),
@@ -1149,4 +1150,84 @@ async fn legacy_checkpoint_reopens_with_engine_effort_and_migrates_pending_befor
     assert_eq!(model_state(&reopened).effective, cleared);
     assert_eq!(reopened.engine().request_config().reasoning, None);
     assert_eq!(crate::controller::build_greeting(&reopened).reasoning, None);
+}
+
+// Reopen a real Session with provider-bound history. A same-endpoint edit
+// keeps that client; even a compatible target must not inherit opaque items.
+#[tokio::test]
+async fn opaque_history_allows_effort_edit_and_reopen_but_not_client_transfer() {
+    let root = tempfile::tempdir().unwrap();
+    let store = session_store::CombinedStore::new(
+        session_store::FsStore::new(root.path().join("sessions")).unwrap(),
+        session_store::FsWorkerStore::new(root.path().join("workers")).unwrap(),
+    );
+    let worker = make_worker(store.clone()).await;
+    let (session, segment) = (worker.session_id(), worker.segment_id());
+    drop(worker);
+    let opaque = Item::reasoning("").with_encrypted_content("opaque");
+    store
+        .append(
+            session,
+            segment,
+            &LogEntry::AnnotatedAssistantItem {
+                ts: 1,
+                entry: to_logged_history_entry(&HistoryEntry::new(
+                    opaque.clone(),
+                    SessionHistoryMetadata::legacy_unknown(),
+                )),
+            },
+        )
+        .unwrap();
+    let mut original = manifest();
+    original.worker.name = format!("opaque-{session}");
+    original.model.scheme = Some(manifest::SchemeKind::OpenaiResponses);
+    original.model.capability = Some(manifest::ModelCapability {
+        reasoning: Some(agen::llm_client::capability::ReasoningSupport::Effort),
+        ..manifest::ModelCapability::minimal()
+    });
+    original.model.reasoning = Some(manifest::ReasoningControl::Effort(
+        manifest::ReasoningEffort::High,
+    ));
+    let reopen = || {
+        Worker::<Box<dyn LlmClient>, _>::restore_from_manifest_with_context(
+            session,
+            segment,
+            original.clone(),
+            store.clone(),
+            crate::PromptCatalogSource::builtins_only(),
+            WorkerWorkspaceContext::no_workspace(),
+            WorkerFilesystemAuthority::None,
+        )
+    };
+    let mut worker = reopen().await.unwrap();
+    let edit = json!({"ref":"initial","reasoning":"medium"});
+    response(&worker, select_model("edit", 0, edit.clone()));
+    worker.apply_pending_configuration().unwrap();
+    assert_eq!(model_state(&worker).effective, edit);
+    assert_eq!(json!(worker.engine().request_config().reasoning), "medium");
+    drop(worker);
+    let mut worker = reopen().await.unwrap();
+    assert_eq!(model_state(&worker).effective, edit);
+    assert_eq!(json!(worker.engine().request_config().reasoning), "medium");
+    assert_eq!(
+        crate::controller::build_greeting(&worker).reasoning,
+        Some(protocol::ReasoningConfig::Effort {
+            effort: "medium".into()
+        })
+    );
+    assert!(worker.history().contains(&opaque));
+    response(
+        &worker,
+        select_model("transfer", 2, json!("ollama-local/llama3.3")),
+    );
+    assert!(worker.apply_pending_configuration().is_err());
+    let failed = model_state(&worker);
+    assert!(
+        failed
+            .failure
+            .unwrap()
+            .contains("opaque or signed reasoning")
+    );
+    assert_eq!(failed.effective, edit);
+    assert_eq!(json!(worker.engine().request_config().reasoning), "medium");
 }

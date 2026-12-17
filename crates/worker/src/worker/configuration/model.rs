@@ -20,6 +20,9 @@ pub(super) struct Selection {
 
 impl Selection {
     fn decode(value: &Value) -> Result<Self, String> {
+        if !value.is_object() {
+            return Err("expected a model selection object".into());
+        }
         serde_json::from_value(value.clone()).map_err(|_| "expected {ref, reasoning}".into())
     }
 }
@@ -181,22 +184,35 @@ impl<St: Store + Clone + Send + Sync + 'static> TypedConfigOwner<Box<dyn LlmClie
             .ok_or("model catalog selection unavailable")?
             .clone();
         pinned.reasoning = value.reasoning;
-        let resolved = crate::model_client::resolve_execution_model(&pinned)
-            .map_err(|_| "model resolution failed")?;
-        let client = crate::model_client::build_client_from_config(&resolved)
-            .map_err(|_| "model client/credential preparation failed")?;
-        worker
-            .engine()
-            .validate_client_change(&client, worker.session.history())?;
+        // Opaque reasoning is bound to the existing client. An effort edit
+        // transfers no history and must not rebuild or reauthenticate it.
+        // Compare the entire pinned endpoint, not just the public reference.
+        let mut current = worker.manifest.model.clone();
+        current.reasoning = pinned.reasoning.clone();
+        let replacement = if current == pinned {
+            None
+        } else {
+            let resolved = crate::model_client::resolve_execution_model(&pinned)
+                .map_err(|_| "model resolution failed")?;
+            let client = crate::model_client::build_client_from_config(&resolved)
+                .map_err(|_| "model client/credential preparation failed")?;
+            worker
+                .engine()
+                .validate_client_change(&client, worker.session.history())?;
+            Some(client)
+        };
         let mut config = worker.engine().request_config().clone();
         config.reasoning = pinned.reasoning.clone();
         Ok(PreparedConfig {
             recovery: json!({"reference":value.reference,"model": pinned}),
             apply: Box::new(move |worker| {
-                if let Some(service) = worker.following_memory_model.as_ref() {
-                    service.refresh_following_model(pinned.clone(), client.clone());
+                if let Some(client) = replacement {
+                    worker.engine_mut().replace_client(client);
                 }
-                worker.engine_mut().replace_client(client);
+                if let Some(service) = worker.following_memory_model.as_ref() {
+                    service
+                        .refresh_following_model(pinned.clone(), worker.engine().client().clone());
+                }
                 worker.engine_mut().set_request_config(config);
                 worker.usage_history.lock().unwrap().clear();
                 worker.manifest.model = pinned;

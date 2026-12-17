@@ -230,6 +230,11 @@ where
     if let Some(configure) = engine_configurator {
         configure(&mut engine);
     }
+    // Internal tasks may customize engine policy or use the default. The
+    // selected model owns reasoning independently of that choice.
+    let mut config = engine.request_config().clone();
+    config.reasoning = manifest.model.reasoning.clone();
+    engine.set_request_config(config);
     let store = EphemeralSessionStore::default();
     let inherited_workdir_session = authority.workdir_session.clone();
     let mut worker = Worker::new(

@@ -10153,7 +10153,6 @@ where
         configuration
             .restore_model(&mut manifest.model, &mut state.config)
             .map_err(WorkerError::InvalidState)?;
-        let manifest_snapshot = restore_snapshot_value(&manifest)?;
         if let Some(index) = raw_entries.iter().rposition(|entry| matches!(entry, LogEntry::Extension { domain, payload, .. } if domain == crate::configuration::APPLIED_DOMAIN && payload.get("key").and_then(serde_json::Value::as_str) == Some("core.model"))) {
             state.usage_history = session_store::collect_state(&raw_entries[index + 1..]).usage_history;
         }
@@ -10307,6 +10306,10 @@ where
         };
         worker.configuration = configuration;
         worker.install_model_configuration(Some(&common.model_snapshot))?;
+        // As at launch, keep the resolved endpoint used by the live client.
+        // The public catalog reference lives in the configuration journal.
+        worker.manifest.model = common.model_snapshot;
+        let manifest_snapshot = restore_snapshot_value(&worker.manifest)?;
         worker
             .session
             .restore_pending_activations(&state.extensions);
