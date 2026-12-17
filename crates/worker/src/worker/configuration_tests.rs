@@ -1445,3 +1445,123 @@ async fn compaction_model_and_effort_match_internal_greeting_and_http_request() 
         assert_eq!(request["reasoning_effort"], expected_effort);
     }
 }
+
+// Switching away replaces the effective pin. A pending return must still use
+// the Profile endpoint and constraints, even across metadata-based restart.
+#[tokio::test]
+async fn pending_return_to_profile_preserves_overrides_across_restart() {
+    use axum::{Json, Router, routing::post};
+    for restart in [false, true] {
+        let root = tempfile::tempdir().unwrap();
+        let store = session_store::CombinedStore::new(
+            session_store::FsStore::new(root.path().join("sessions")).unwrap(),
+            session_store::FsWorkerStore::new(root.path().join("workers")).unwrap(),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let reference = "ollama-local/llama3.3";
+        let mut profile = manifest();
+        profile.profile = Some(manifest::ProfileManifestSnapshot {
+            source: manifest::ProfileSource::Path {
+                path: root.path().join("profile.toml"),
+            },
+            profile: None,
+        });
+        profile.worker.name = format!("return-{}", session_store::new_session_id());
+        profile.engine.instruction = manifest::defaults::DEFAULT_INSTRUCTION.into();
+        profile.model = manifest::ModelManifest {
+            ref_: Some(reference.into()),
+            model_id: Some("special-a".into()),
+            base_url: Some(url.clone()),
+            capability: Some(manifest::ModelCapability {
+                reasoning: Some(agen::llm_client::capability::ReasoningSupport::Effort),
+                ..manifest::ModelCapability::minimal()
+            }),
+            reasoning: Some(manifest::ReasoningControl::Effort(
+                manifest::ReasoningEffort::High,
+            )),
+            ..manifest().model
+        };
+        let name = profile.worker.name.clone();
+        let mut worker = Worker::<Box<dyn LlmClient>, _>::from_manifest_with_context(
+            profile,
+            store.clone(),
+            crate::PromptCatalogSource::builtins_only(),
+            WorkerWorkspaceContext::no_workspace(),
+            WorkerFilesystemAuthority::None,
+        )
+        .await
+        .unwrap();
+        worker.materialize_durable_session_head().await.unwrap();
+        let away = json!({"ref":"ollama-local/qwen3-coder","reasoning":null});
+        let back = json!({"ref":reference,"reasoning":"high"});
+        response(&worker, select_model("away", 0, away.clone()));
+        worker.apply_pending_configuration().unwrap();
+        response(&worker, select_model("back", 2, back.clone()));
+        if restart {
+            drop(worker);
+            worker = Worker::<Box<dyn LlmClient>, _>::restore_from_worker_metadata_with_context(
+                &name,
+                manifest(),
+                store.clone(),
+                crate::PromptCatalogSource::builtins_only(),
+                WorkerWorkspaceContext::no_workspace(),
+                WorkerFilesystemAuthority::None,
+            )
+            .await
+            .unwrap();
+        }
+        let state = model_state(&worker);
+        assert_eq!(state.state_sequence, 3);
+        assert_eq!(state.effective, away);
+        assert_eq!(state.pending, Some(back.clone()));
+        let ConfigResponse::Listed { settings } = response(
+            &worker,
+            Method::ConfigList {
+                request_id: "choices".into(),
+            },
+        ) else {
+            panic!()
+        };
+        let choice = settings
+            .iter()
+            .find(|s| s.key == "core.model")
+            .unwrap()
+            .choices
+            .iter()
+            .find(|c| c.value == reference)
+            .unwrap();
+        assert_eq!(
+            choice.metadata.as_ref().unwrap()["efforts"],
+            json!(["low", "medium", "high"])
+        );
+        worker.apply_pending_configuration().unwrap();
+        assert_eq!(model_state(&worker).state_sequence, 4);
+        assert_eq!(model_state(&worker).effective, back);
+        assert_eq!(
+            worker.manifest.model.base_url.as_deref(),
+            Some(url.as_str())
+        );
+        let greeting = crate::controller::build_greeting(&worker);
+        assert_eq!(greeting.model, "special-a");
+        assert_eq!(
+            greeting.reasoning,
+            Some(protocol::ReasoningConfig::Effort {
+                effort: "high".into()
+            })
+        );
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let app = Router::new().route("/v1/chat/completions",post(move |Json(body): Json<Value>| {
+            tx.send(body).unwrap();
+            async { ([ ("content-type","text/event-stream") ], "data: {\"id\":\"r\",\"object\":\"chat.completion.chunk\",\"created\":0,\"model\":\"special-a\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"ok\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n") }
+        }));
+        tokio::select! {
+            result = axum::serve(listener, app) => panic!("provider stopped: {result:?}"),
+            _ = tokio::time::sleep(std::time::Duration::from_secs(15)) => panic!("request timed out"),
+            result = worker.run_text("after return") => { result.unwrap(); }
+        }
+        let body = rx.try_recv().unwrap();
+        assert_eq!(body["model"], "special-a");
+        assert_eq!(body["reasoning_effort"], "high");
+    }
+}

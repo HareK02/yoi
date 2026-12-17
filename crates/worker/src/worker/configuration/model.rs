@@ -67,7 +67,14 @@ fn constraints(model: &ModelManifest) -> Constraints {
     }
 }
 
+#[derive(Serialize, Deserialize)]
+struct ProfileModel {
+    reference: String,
+    model: ModelManifest,
+}
+
 pub(super) struct MainModelOwner {
+    profile_reference: String,
     initial: Selection,
     models: BTreeMap<String, ModelManifest>,
 }
@@ -83,7 +90,25 @@ impl MainModelOwner {
             reasoning: model.reasoning.clone(),
         };
         models.insert(reference, model);
-        Self { initial, models }
+        Self {
+            profile_reference: initial.reference.clone(),
+            initial,
+            models,
+        }
+    }
+
+    // While another model is effective, its checkpoint cannot reconstruct
+    // the original Profile overrides. Keep that one extra binding, not the
+    // entire catalog. When returning, the effective pin suffices again.
+    fn recovery(&self, reference: &str, model: &ModelManifest) -> Value {
+        let mut saved = json!({"reference":reference, "model":model});
+        if reference != self.profile_reference {
+            saved["profile_model"] = json!(ProfileModel {
+                reference: self.profile_reference.clone(),
+                model: self.models[&self.profile_reference].clone(),
+            });
+        }
+        saved
     }
 
     fn check(&self, value: &Selection) -> Result<(), String> {
@@ -204,7 +229,7 @@ impl<St: Store + Clone + Send + Sync + 'static> TypedConfigOwner<Box<dyn LlmClie
         let mut config = worker.engine().request_config().clone();
         config.reasoning = pinned.reasoning.clone();
         Ok(PreparedConfig {
-            recovery: json!({"reference":value.reference,"model": pinned}),
+            recovery: self.recovery(&value.reference, &pinned),
             apply: Box::new(move |worker| {
                 if let Some(client) = replacement {
                     worker.engine_mut().replace_client(client);
@@ -317,6 +342,13 @@ impl<St: Store + Clone + Send + Sync + 'static> Worker<Box<dyn LlmClient>, St> {
         let model = &self.manifest.model;
         let initial_model = snapshot.unwrap_or(model).clone();
         let mut journal = self.configuration.journal.lock().unwrap();
+        let profile_model = journal
+            .recovery
+            .get(KEY)
+            .and_then(|saved| saved.get("profile_model"))
+            .map(|value| serde_json::from_value::<ProfileModel>(value.clone()))
+            .transpose()
+            .map_err(|_| WorkerError::InvalidState("invalid saved Profile model".into()))?;
         let state = journal.states.get_mut(KEY);
         let reference = match &state {
             Some(state) => match state.effective.as_str() {
@@ -333,7 +365,16 @@ impl<St: Store + Clone + Send + Sync + 'static> Worker<Box<dyn LlmClient>, St> {
                 .or_else(|| model.model_id.clone())
                 .unwrap_or_default(),
         };
-        let owner = MainModelOwner::new(reference, initial_model, models);
+        let mut owner = MainModelOwner::new(reference, initial_model, models);
+        if let Some(profile) = profile_model {
+            if profile.reference == owner.initial.reference {
+                return Err(WorkerError::InvalidState(
+                    "duplicate saved model binding".into(),
+                ));
+            }
+            owner.profile_reference = profile.reference.clone();
+            owner.models.insert(profile.reference, profile.model);
+        }
         if let Some(state) = state {
             state.effective = json!(owner.initial);
             if let Some(pending) = &state.pending {
@@ -346,7 +387,7 @@ impl<St: Store + Clone + Send + Sync + 'static> Worker<Box<dyn LlmClient>, St> {
         }
         journal.recovery.insert(
             KEY.into(),
-            json!({"reference":owner.initial.reference, "model":snapshot.unwrap_or(model)}),
+            owner.recovery(&owner.initial.reference, snapshot.unwrap_or(model)),
         );
         drop(journal);
         self.register_config_owner(owner)
