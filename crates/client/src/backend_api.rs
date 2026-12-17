@@ -5,8 +5,8 @@
 //! to prevent credential leaks. WS requests use the same origin and bearer token.
 //!
 //! This client uses human Backend API tokens, not Workspace signing capabilities or Runtime
-//! source proofs. It returns 401/403 as authentication/authorization failures without falling
-//! back to a local Runtime or another token. Callers interpret typed results; transport success
+//! source proofs. Status alone does not establish the cause of a 401/403. The client
+//! never falls back to a local Runtime or another token. Callers interpret typed results; transport success
 //! does not imply completion of a domain operation.
 
 use chrono::{DateTime, Utc};
@@ -391,14 +391,12 @@ impl fmt::Display for BackendApiClientError {
                 "Backend token for {origin} expired at {expired_at}; run `yoi login --backend {origin}` again"
             ),
             Self::Http(error) => write!(f, "Backend request failed: {error}"),
-            Self::Unauthorized { origin } => write!(
-                f,
-                "Backend {origin} returned HTTP 401 for the saved token; it may be expired or revoked, so run `yoi login --backend {origin}` again"
-            ),
-            Self::Forbidden { origin } => write!(
-                f,
-                "Backend {origin} returned HTTP 403; the saved token is authenticated but is not authorized for this operation"
-            ),
+            Self::Unauthorized { origin } => {
+                write!(f, "Backend {origin} returned HTTP 401; cause unverified")
+            }
+            Self::Forbidden { origin } => {
+                write!(f, "Backend {origin} returned HTTP 403; cause unverified")
+            }
             Self::BackendStatus { origin, status } => {
                 write!(f, "Backend {origin} returned HTTP {status}")
             }
