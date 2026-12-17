@@ -142,6 +142,7 @@ function harness(scope = props) {
     },
   };
 }
+const requests = () => transport.request.mock.calls.map(([command]) => command.kind);
 const input = () => screen.getByRole("textbox", { name: "Message to Research companion" });
 const send = () => screen.getByRole("button", { name: "Send message" });
 function typeDraft(text: string) {
@@ -169,6 +170,8 @@ test("acceptance allows Busy follow-up without inventing a reply; multiple and d
   await screen.findByText(
     "delivered",
   );
+  expect(screen.queryByText(/Save not confirmed|Message saved|Save conflict/)).toBeNull();
+  expect(requests()).toEqual(['open', 'history', 'subscribe', 'post']);
   await compose("second input before any reply");
   await waitFor(() => expect(h.posts).toHaveLength(2));
   await waitFor(() => expect(readConversationAttempt(sessionStorage, props)).toBeNull());
@@ -508,7 +511,8 @@ for (const field of ['text', 'work_ref', 'reply_to'] as const) {
     render(SubjectConversation, props);
     await ready();
     await compose('local input');
-    await screen.findByText(/Save not confirmed/);
+    expect((await screen.findByText('Save not confirmed. Do not resend to check.')).getAttribute('role')).toBe('alert');
+    expect(requests()).toEqual(['open', 'history', 'subscribe', 'post']);
     const retained = readConversationAttempt(sessionStorage, props);
     h.reply('unrelated reply');
     h.messages[0].operation_id = retained!.operationId;
@@ -520,7 +524,9 @@ for (const field of ['text', 'work_ref', 'reply_to'] as const) {
       sender: { kind: 'user', account_id: props.accountId }, text: 'local input', [field]: 'different',
     });
     await fireEvent.click(screen.getByRole('button', { name: 'Refresh history' }));
-    await screen.findByText(/Save conflict/);
+    expect((await screen.findByText(/Save conflict/)).getAttribute('role')).toBe('alert');
+    expect(screen.queryByText('conflict', { exact: true })).toBeNull();
+    expect(requests()).toEqual(['open', 'history', 'subscribe', 'post', 'history']);
     expect(screen.getAllByRole('listitem', { name: 'You' })).toHaveLength(2);
     expect(document.querySelector('[data-local]')?.textContent).toContain('local input');
     expect(screen.queryByRole('button', { name: 'Retry message' })).toBeNull();
@@ -528,6 +534,24 @@ for (const field of ['text', 'work_ref', 'reply_to'] as const) {
     expect(readConversationAttempt(sessionStorage, props)).toEqual(retained);
   });
 }
+
+test('a verified save with unconfirmed delivery has one status with no additional request', async () => {
+  const h = harness();
+  h.mode('unknown');
+  h.deferPublication();
+  render(SubjectConversation, props);
+  await ready();
+  await compose('input saved without a delivery receipt');
+  const notice = await screen.findByText('Message saved. Delivery not confirmed.');
+  expect(notice.getAttribute('role')).toBe('status');
+  expect(screen.queryByText(/Save not confirmed|Save conflict|delivered|fixture/)).toBeNull();
+  expect(requests()).toEqual(['open', 'history', 'subscribe', 'post']);
+  h.publish();
+  await waitFor(() => expect(document.querySelector('[data-local]')).toBeNull());
+  expect(screen.getAllByRole('listitem', { name: 'You' })).toHaveLength(1);
+  expect(screen.getAllByText('Message saved. Delivery not confirmed.')).toHaveLength(1);
+  expect(requests()).toEqual(['open', 'history', 'subscribe', 'post']);
+});
 
 test('after ACK loss a read alone confirms saving, and access loss withdraws that evidence', async () => {
   const h = harness();
