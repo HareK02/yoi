@@ -968,6 +968,9 @@ export type RuntimeRemovalIssue =
   | "format"
   | "status"
   | "mismatch"
+  | "active_workers"
+  | "default_runtime"
+  | "stale_binding"
   | "rejected"
   | "denied";
 
@@ -1063,20 +1066,34 @@ export async function removeRemoteRuntime(
     } catch {
       throw new RuntimeRemovalError("format", status);
     }
-    // ServerはWorker一覧の診断にこの拒否理由を追記する。診断の本文は渡さない。
-    const blocked = status === 409 &&
-      error.diagnostics?.some((item) =>
-        item.code === "runtime_removal_active_worker_blocked" &&
-        item.severity === "error" && item.message.trim() !== ""
-      );
-    // runtime_removeは登録交代の競合だけを専用コードで表す。
-    const stale = status === 409 && error.error === "stale_binding" &&
-      error.diagnostics?.length === 0;
-    const standard = error.error === removalRejections.get(status) &&
-      (error.diagnostics?.length === 0 || blocked);
-    if (!error.message.trim() || !(stale || standard)) {
+    if (!error.message.trim()) throw new RuntimeRemovalError("format", status);
+    const noDiagnostics = error.diagnostics?.length === 0;
+    if (status === 409 && error.error === "stale_binding" && noDiagnostics) {
+      throw new RuntimeRemovalError("stale_binding", status);
+    }
+    if (error.error !== removalRejections.get(status)) {
       throw new RuntimeRemovalError("format", status);
     }
+    // Storeの事前拒否は空診断と定型文、Runtimeへの照会後は診断コードで返る。
+    // 本文を表示したり、別のConflictの一部を拒否理由として拾ったりしない。
+    if (status === 409) {
+      if (
+        noDiagnostics &&
+        error.message ===
+          "Runtime binding conflict: runtime_removal_config_reference_blocked"
+      ) {
+        throw new RuntimeRemovalError("default_runtime", status);
+      }
+      const blocked = noDiagnostics
+        ? error.message ===
+          "Runtime binding conflict: runtime_removal_active_worker_blocked"
+        : error.diagnostics?.some((item) =>
+          item.code === "runtime_removal_active_worker_blocked" &&
+          item.severity === "error" && item.message.trim() !== ""
+        );
+      if (blocked) throw new RuntimeRemovalError("active_workers", status);
+    }
+    if (!noDiagnostics) throw new RuntimeRemovalError("format", status);
     throw new RuntimeRemovalError(
       status === 401 || status === 403 ? "denied" : "rejected",
       status,
@@ -1101,19 +1118,6 @@ export async function removeRemoteRuntime(
     !validRemovalTime(operation.updated_at)
   ) throw new RuntimeRemovalError("format", status);
   return operation;
-}
-
-// 現登録の読取りは元操作の照会ではない。権限・詳細とも不正な本文で補完しない。
-export async function readRemovalSnapshot(path: string, signal: AbortSignal) {
-  const response = await fetch(path, {
-    cache: "no-store",
-    redirect: "error",
-    signal,
-  });
-  if (response.status !== 200) {
-    throw new RuntimeRemovalError("status", response.status);
-  }
-  return removalJson(response);
 }
 
 export async function revealRuntimeTrustKey(
@@ -1208,7 +1212,11 @@ const removalMessages: Record<RuntimeRemovalIssue, string> = {
   format: "Unexpected response format.",
   status: "Unexpected HTTP status.",
   mismatch: "Response does not match this removal.",
-  rejected: "Request rejected.",
+  active_workers: "Cannot remove a Runtime with active Workers.",
+  default_runtime:
+    "Cannot remove the default Runtime. Reload before editing settings.",
+  stale_binding: "The Runtime registration changed. Reload before removal.",
+  rejected: "The request did not meet the removal requirements.",
   denied: "Access denied.",
 };
 
@@ -1226,5 +1234,15 @@ export function removalNotice(error: unknown): string {
   }
   if (!(error instanceof RuntimeRemovalError)) return "Removal unconfirmed.";
   const status = error.status ? ` (HTTP ${error.status})` : "";
-  return `Removal unconfirmed${status}. ${removalMessages[error.issue]}`;
+  const message = removalMessages[error.issue];
+  switch (error.issue) {
+    case "denied":
+    case "active_workers":
+    case "default_runtime":
+    case "stale_binding":
+    case "rejected":
+      return `Removal rejected${status}. ${message}`;
+    default:
+      return `Removal unconfirmed${status}. ${message}`;
+  }
 }

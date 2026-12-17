@@ -176,7 +176,7 @@ Deno.test("Runtime detail keeps trust controls owner-only and conflict-safe", as
       "Workspace trust only; this does not delete the Runtime process, Workers, or Workdirs.",
       "await revokeRuntimeTrustKey(",
       "await removeRemoteRuntime(",
-      "operation_id: request.operationId",
+      "operation_id: crypto.randomUUID()",
       "expected_binding_id: trust.binding_id",
       "The Backend removes Workspace trust and this Runtime registration as one guarded operation.",
       "deleteRuntimeConfirmation.trim() !== data.runtimeId",
