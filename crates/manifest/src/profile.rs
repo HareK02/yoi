@@ -1352,7 +1352,7 @@ mod tests {
     }
 
     #[test]
-    fn builtin_default_and_primary_roles_resolve_latest_codex_without_changing_auxiliary_models() {
+    fn builtin_profiles_inherit_sol_or_explicitly_select_astra() {
         let tmp = TempDir::new().unwrap();
         let registry = ProfileDiscovery::with_sources(None, None)
             .discover()
@@ -1360,17 +1360,19 @@ mod tests {
         let resolver = ProfileResolver::new().with_workspace_base(tmp.path());
         let providers = crate::model_catalog::load_builtin_providers().unwrap();
         let models = crate::model_catalog::load_builtin_models().unwrap();
-        for selector in std::iter::once(ProfileSelector::Default).chain(
-            [
-                "coder",
-                "reviewer",
-                "standalone",
-                "async-chat",
-                "companion",
-                "ticket-worker",
-            ]
-            .map(|name| ProfileSelector::source_named(ProfileRegistrySource::Builtin, name)),
-        ) {
+        let builtin = |name| ProfileSelector::source_named(ProfileRegistrySource::Builtin, name);
+        for (selector, expected_model) in [
+            (ProfileSelector::Default, "gpt-6.2-sol"),
+            (builtin("coder"), "gpt-6.2-sol"),
+            (builtin("intake"), "gpt-6.2-sol"),
+            (builtin("orchestrator"), "gpt-6.2-sol"),
+            (builtin("ticket-worker"), "gpt-6.2-sol"),
+            (builtin("reviewer"), "gpt-6.3-astra"),
+            (builtin("standalone"), "gpt-6.3-astra"),
+            (builtin("standalone-subjektiv"), "gpt-6.3-astra"),
+            (builtin("async-chat"), "gpt-6.3-astra"),
+            (builtin("companion"), "gpt-6.3-astra"),
+        ] {
             let resolved = resolver
                 .resolve_from_registry(
                     &selector,
@@ -1384,7 +1386,7 @@ mod tests {
                 &models,
             )
             .unwrap();
-            assert_eq!(config.model_id, "gpt-6.3-astra", "{selector:?}");
+            assert_eq!(config.model_id, expected_model, "{selector:?}");
             assert_eq!(config.auth, AuthRef::CodexOAuth);
             assert_eq!(config.scheme, SchemeKind::OpenaiResponses);
             assert_eq!(config.context_window, 272_000);

@@ -359,7 +359,7 @@ mod tests {
             &request,
             config.capability.as_ref().unwrap(),
         );
-        assert_eq!(body["model"], "gpt-6.3-astra");
+        assert_eq!(body["model"], "gpt-6.2-sol");
         assert_eq!(body["reasoning"]["effort"], "high");
         assert_eq!(body["tools"][0]["name"], "inspect");
         assert_eq!(body["parallel_tool_calls"], true);
