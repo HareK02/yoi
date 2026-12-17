@@ -63,7 +63,7 @@
     const remaining = pending.filter(attempt => !confirms(page, attempt));
     if (remaining.length < pending.length) {
       pending = remaining;
-      status = 'Change confirmed by the current membership list.';
+      status = 'One change confirmed by the current membership list.';
     }
     loadState = 'ready';
   }
@@ -172,7 +172,7 @@
     {/if}
     {#if error}<p role="alert" class="error">{error}</p>{/if}
     {#if pending.length && !busy && !error}
-      <p class="muted">The current list does not confirm your change. Other members can still be updated.</p>
+      <p class="muted">Unconfirmed changes: {pending.length}. Other members can still be updated.</p>
     {/if}
     {#if status}<p role="status">{status}</p>{/if}
     <p class="muted">Members can view and use this Workspace. Only the owner can change settings and membership.</p>

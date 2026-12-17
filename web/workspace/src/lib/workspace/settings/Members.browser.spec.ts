@@ -69,7 +69,7 @@ for (const options of [{ saveStatus: 409 }, { unknown: true }]) test(`failed/unk
   expect((screen.getByRole('button', { name: 'Remove @alice' }) as HTMLButtonElement).disabled).toBe(true);
   expect(fetcher.mock.calls.filter(([, init]) => init?.method === 'DELETE')).toHaveLength(1);
   await fireEvent.click(screen.getByRole('button', { name: 'Reload members' }));
-  await screen.findByText(/does not confirm your change/);
+  await screen.findByText(/Unconfirmed changes: 1/);
   expect((screen.getByRole('button', { name: 'Remove @alice' }) as HTMLButtonElement).disabled).toBe(true);
   expect(fetcher.mock.calls.filter(([, init]) => init?.method === 'DELETE')).toHaveLength(1);
 });
@@ -141,11 +141,11 @@ for (const adding of [true, false]) test(`ambiguous membership change confirms o
   await screen.findByRole('alert');
   for (let i = 0; i < 2; i++) {
     await fireEvent.click(screen.getByRole('button', { name: 'Reload members' }));
-    await screen.findByText(/does not confirm your change/);
+    await screen.findByText(/Unconfirmed changes: 1/);
     expect(screen.getByRole('button', { name: 'Add member' }).hasAttribute('disabled')).toBe(false);
   }
   await fireEvent.click(screen.getByRole('button', { name: 'Reload members' }));
-  await screen.findByText(/Change confirmed/);
+  await screen.findByText(/One change confirmed/);
   expect(writes).toBe(1);
 });
 
@@ -206,6 +206,7 @@ test.each([
 test('lost changes stay scoped across another update, reload and an unrelated success', async () => {
   const bob = { ...member, account_id: 'bob-account', handle: 'bob', membership_key: 'bob-key' };
   let change = 'original';
+  let aliceRemoval = "";
   let members = [owner, member, bob];
   const writes: string[] = [];
   let alerts: WorkspaceAlert[] = [];
@@ -215,7 +216,10 @@ test('lost changes stay scoped across another update, reload and an unrelated su
       const body = JSON.parse(String(init.body));
       if (init.method === 'DELETE') {
         writes.push(String(input));
-        if (!String(input).endsWith('/bob-account')) throw new TypeError('PRIVATE');
+        if (!String(input).endsWith('/bob-account')) {
+          aliceRemoval = body.operation_key;
+          throw new TypeError('PRIVATE');
+        }
         members = members.filter(m => m !== bob);
         change = body.operation_key;
         return Response.json({ workspace_id: 'workspace-a', account_id: bob.account_id,
@@ -237,7 +241,7 @@ test('lost changes stay scoped across another update, reload and an unrelated su
   await screen.findByText(/HTTP 409/);
   change = 'other-update';
   await fireEvent.click(button('Reload members'));
-  await screen.findByText(/does not confirm/);
+  await screen.findByText(/Unconfirmed changes: 2/);
   expect(button('Remove @alice')).toHaveProperty('disabled', true);
   await fireEvent.click(button('Remove @bob'));
   await screen.findByText(/Change recorded/);
@@ -248,6 +252,11 @@ test('lost changes stay scoped across another update, reload and an unrelated su
   await fireEvent.submit(screen.getByRole('textbox').closest('form')!);
   await fireEvent.input(screen.getByRole('textbox'), { target: { value: 'dave' } });
   expect(button('Add member')).toHaveProperty('disabled', false);
+  change = aliceRemoval;
+  members = [owner];
+  await fireEvent.click(button('Reload members'));
+  await screen.findByText(/One change confirmed/);
+  expect(screen.getByText(/Unconfirmed changes: 1/)).toBeTruthy();
   expect(writes).toEqual(['/api/w/workspace-a/members/member-account', 'carol', '/api/w/workspace-a/members/bob-account']);
   unsubscribe();
   expect(alerts).toHaveLength(2);
