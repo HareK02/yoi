@@ -91,6 +91,23 @@ fn encoded_result(value: &Value) -> Result<(String, String), ToolError> {
     })
 }
 
+// Check the actual envelopes, including nesting limits. Without float_roundtrip
+// a finite decimal can change its last digit on decode. Never publish a seal
+// or send a result whose encoded identity cannot survive its next read.
+fn stable_json<T: Serialize + serde::de::DeserializeOwned>(value: &T) -> Result<String, ToolError> {
+    let unstable = || {
+        ToolError::InvalidArgument(
+            "Backend Job result cannot round-trip exactly; not sealed or submitted".into(),
+        )
+    };
+    let json = serde_json::to_string(value).map_err(|_| unstable())?;
+    let decoded: T = serde_json::from_str(&json).map_err(|_| unstable())?;
+    if serde_json::to_string(&decoded).map_err(|_| unstable())? != json {
+        return Err(unstable());
+    }
+    Ok(json)
+}
+
 impl Submission {
     fn read(&self) -> Result<Seal, ToolError> {
         let bytes = self
@@ -104,11 +121,11 @@ impl Submission {
     }
 
     fn publish(&self, seal: &Seal) -> Result<(), ToolError> {
-        let bytes = serde_json::to_vec(seal).map_err(|_| seal_unavailable())?;
+        let json = stable_json(seal)?;
         self.storage
             .as_ref()
             .ok_or_else(seal_unavailable)?
-            .publish_registry(&bytes)
+            .publish_registry(json.as_bytes())
             .map_err(|_| seal_unavailable())
     }
 
@@ -282,12 +299,11 @@ impl Tool for SubmitResultTool {
                 }
                 let expected = self.submission.identity(workspace_id, &result)?;
                 let dispatch_id = uuid::Uuid::now_v7().to_string();
-                let body = serde_json::to_string(&SubmitResult {
+                let body = stable_json(&SubmitResult {
                     expected: expected.clone(),
                     dispatch_id: dispatch_id.clone(),
                     result: result.clone(),
-                })
-                .map_err(|_| seal_unavailable())?;
+                })?;
                 if cancellation.is_cancelled() {
                     return Err(cancelled_output());
                 }
@@ -559,6 +575,43 @@ mod tests {
     fn tool_for(client: Arc<RecordingClient>, root: &std::path::Path) -> Arc<dyn Tool> {
         let feature = fixture(client.clone(), root);
         definition(feature.submission, client, None, None)().1
+    }
+
+    #[tokio::test]
+    async fn decimal_must_round_trip_before_any_seal_or_dispatch() {
+        let dir = tempfile::tempdir().unwrap();
+        let client = Arc::new(RecordingClient::default());
+        let input = r#"{"result":0.12345678901230018}"#;
+        let result = serde_json::from_str::<SubmitResultInput>(input)
+            .unwrap()
+            .result;
+        let (digest, encoded) = encoded_result(&result).unwrap();
+        let decoded = serde_json::from_str(&encoded).unwrap();
+        let tool = tool_for(client.clone(), dir.path());
+        let first = tool.execute(input, ToolExecutionContext::direct()).await;
+        drop(tool);
+        let restored = tool_for(client.clone(), dir.path());
+        if digest != encoded_result(&decoded).unwrap().0 {
+            assert!(matches!(first, Err(ToolError::InvalidArgument(_))));
+            assert!(client.requests.lock().unwrap().is_empty());
+            restored
+                .execute(r#"{"result":0.125}"#, ToolExecutionContext::direct())
+                .await
+                .unwrap();
+            let calls = client.requests.lock().unwrap();
+            assert_eq!(calls.len(), 1);
+            assert_eq!(calls[0].method, WorkspaceRequestMethod::Post);
+        } else {
+            // A build that enables precise float parsing can keep the result.
+            first.unwrap();
+            restored
+                .execute(input, ToolExecutionContext::direct())
+                .await
+                .unwrap();
+            let calls = client.requests.lock().unwrap();
+            assert_eq!(calls.len(), 2);
+            assert_eq!(calls[1].method, WorkspaceRequestMethod::Get);
+        }
     }
 
     #[tokio::test]
