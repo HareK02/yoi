@@ -317,6 +317,21 @@ async fn authenticated_subject_and_worker_identity_not_user_or_other_subject_con
     assert_eq!(after.edited_by, legacy.author);
 }
 
+fn assert_post_edit_diagnostic(response: &Value, code: &str, explanation: &str) {
+    let diagnostics = response["diagnostics"].as_array().unwrap();
+    assert_eq!(diagnostics.len(), 1);
+    assert_eq!(diagnostics[0]["code"], code);
+    assert_eq!(diagnostics[0]["severity"], "error");
+    assert_eq!(diagnostics[0]["message"], explanation);
+    let message = response["message"].as_str().unwrap();
+    assert!(message.ends_with(explanation), "{message}");
+    assert!(!message.contains("Reference:"));
+}
+
+const PREIMAGE_MESSAGE: &str =
+    "Could not read the Ticket before editing; this edit was not attempted.";
+const PROJECTION_MESSAGE: &str = "Edit transaction succeeded but Ticket detail is unavailable. Read the same post with current access; do not edit again to verify. Later edits may obscure this result.";
+
 #[tokio::test]
 async fn browser_edit_distinguishes_required_read_failure_from_missing_post_and_failed_projection()
 {
@@ -389,15 +404,12 @@ async fn browser_edit_distinguishes_required_read_failure_from_missing_post_and_
         StatusCode::INTERNAL_SERVER_ERROR,
     )
     .await;
-    assert_eq!(
-        failed["diagnostics"][0]["code"],
-        "ticket_post_preimage_unavailable"
+    assert_post_edit_diagnostic(
+        &failed,
+        "ticket_post_preimage_unavailable",
+        PREIMAGE_MESSAGE,
     );
     assert!(!failed.to_string().contains("typed_ticket_labels"));
-    let diagnostic = failed["diagnostics"][0]["message"].as_str().unwrap();
-    let reference = diagnostic.split_whitespace().last().unwrap();
-    assert!(Uuid::parse_str(reference).is_ok());
-    assert!(failed["message"].as_str().unwrap().contains(reference));
     assert!(!failed.to_string().contains(&id));
     let db = rusqlite::Connection::open(&api.config.database_path).unwrap();
     db.execute_batch("ALTER TABLE hidden_labels RENAME TO typed_ticket_labels")
@@ -414,9 +426,10 @@ async fn browser_edit_distinguishes_required_read_failure_from_missing_post_and_
         StatusCode::INTERNAL_SERVER_ERROR,
     )
     .await;
-    assert_eq!(
-        projected["diagnostics"][0]["code"],
-        "ticket_post_projection_unavailable"
+    assert_post_edit_diagnostic(
+        &projected,
+        "ticket_post_projection_unavailable",
+        PROJECTION_MESSAGE,
     );
     assert!(!projected.to_string().contains("ticket_objective_origins"));
     let current = response(
@@ -493,13 +506,11 @@ async fn signed_edit_distinguishes_editor_denial_from_denied_projection_after_co
     assert_eq!(current["event_ref"], post.event_ref);
     assert_eq!(current["body"], "Saved privately");
     assert_eq!(current["body_truncated"], false);
-    assert_eq!(
-        projected["diagnostics"][0]["code"], "ticket_post_projection_unavailable",
-        "{projected}"
+    assert_post_edit_diagnostic(
+        &projected,
+        "ticket_post_projection_unavailable",
+        PROJECTION_MESSAGE,
     );
-    let message = projected["message"].as_str().unwrap();
-    assert!(message.contains("transaction succeeded"));
-    assert!(Uuid::parse_str(message.split_whitespace().last().unwrap()).is_ok());
     for private in [
         id.as_str(),
         "Private detail",
@@ -566,12 +577,11 @@ async fn native_edit_discloses_ticket_specific_read_failures_only_with_current_a
         StatusCode::INTERNAL_SERVER_ERROR,
     )
     .await;
-    assert_eq!(
-        failed["diagnostics"][0]["code"],
-        "ticket_post_preimage_unavailable"
+    assert_post_edit_diagnostic(
+        &failed,
+        "ticket_post_preimage_unavailable",
+        PREIMAGE_MESSAGE,
     );
-    let message = failed["message"].as_str().unwrap();
-    assert!(Uuid::parse_str(message.split_whitespace().last().unwrap()).is_ok());
     db.execute(
         "DELETE FROM typed_ticket_labels WHERE workspace_id=?1 AND ticket_id=?2 AND ordinal=0",
         [TEST_WORKSPACE_ID, &id],
