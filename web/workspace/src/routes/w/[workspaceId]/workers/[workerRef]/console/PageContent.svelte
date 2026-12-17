@@ -491,7 +491,7 @@
                 ),
             );
         } finally {
-            const refreshAgain = pendingHistoryRefreshes.delete(key);
+            const refreshAgain = token === reloadToken && pendingHistoryRefreshes.delete(key);
             if (
                 refreshAgain &&
                 token === reloadToken &&
@@ -645,6 +645,20 @@
     }
 
     function advanceReloadToken(): number {
+        // A request from the previous view cannot finish a new generation,
+        // including when A is selected again before its old GET settles.
+        pendingHistoryRefreshes.clear();
+        untrack(() => {
+            for (const [key, state] of Object.entries(historyByView)) {
+                if (state.status === "loading") {
+                    setHistoryState(key, {
+                        ...state,
+                        status: "idle",
+                        requestedCursor: null,
+                    });
+                }
+            }
+        });
         nextReloadToken += 1;
         reloadToken = nextReloadToken;
         return nextReloadToken;
@@ -2116,6 +2130,7 @@
                     state={selectedDisplayState}
                     hasContent={lines.length > 0}
                     hasUnfilteredContent={selectedConsoleProjection.lines.length > 0}
+                    historyConfirmed={selectedWorkerViewSessionId !== null || selectedHistory.status === "ready"}
                     onRetry={retrySelectedConsole}
                 />
 

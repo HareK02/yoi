@@ -1393,13 +1393,44 @@ pub enum WorkerSessionHistoryUnavailableReason {
     Unsupported,
 }
 
+// Serde's derived enum also accepts externally tagged unit objects and its
+// struct decoder accepts positional arrays. Neither is the history wire shape.
+fn history_reason<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<WorkerSessionHistoryUnavailableReason, D::Error> {
+    let value = String::deserialize(deserializer)?;
+    WorkerSessionHistoryUnavailableReason::deserialize(serde::de::value::StringDeserializer::new(
+        value,
+    ))
+}
+
+fn history_page<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<protocol::SessionHistoryPage, D::Error> {
+    struct Page;
+    impl<'de> serde::de::Visitor<'de> for Page {
+        type Value = protocol::SessionHistoryPage;
+        fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str("a history page object")
+        }
+        fn visit_map<A: serde::de::MapAccess<'de>>(self, map: A) -> Result<Self::Value, A::Error> {
+            protocol::SessionHistoryPage::deserialize(serde::de::value::MapAccessDeserializer::new(
+                map,
+            ))
+        }
+    }
+    deserializer.deserialize_map(Page)
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "availability", rename_all = "snake_case", deny_unknown_fields)]
 pub enum WorkerSessionHistoryAvailability {
     Page {
+        #[serde(deserialize_with = "history_page")]
         page: protocol::SessionHistoryPage,
     },
     Unavailable {
+        #[serde(deserialize_with = "history_reason")]
         reason: WorkerSessionHistoryUnavailableReason,
         message: String,
     },

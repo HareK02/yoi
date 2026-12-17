@@ -1320,6 +1320,18 @@ async fn console_history_hides_lookup_misses_and_sanitizes_remote_observations()
 
     for (name, payload) in [
         (
+            "badreason",
+            serde_json::json!({"availability":"unavailable","reason":{"unsupported":null},"message":"diagnostic"}),
+        ),
+        (
+            "badobject",
+            serde_json::json!({"availability":"unavailable","reason":{"unsupported":{}},"message":"diagnostic"}),
+        ),
+        (
+            "badpage",
+            serde_json::json!({"availability":"page","page":["s","l",[],null,[],null,false]}),
+        ),
+        (
             "normal",
             serde_json::json!({"availability":"page","page":{"session_id":"s","lineage_id":"l","turns":[],"has_more":false}}),
         ),
@@ -1352,7 +1364,7 @@ async fn console_history_hides_lookup_misses_and_sanitizes_remote_observations()
         );
         let value = serde_json::to_value(&result).unwrap();
         assert!(!value.to_string().contains("private diagnostic"));
-        if name == "broken" {
+        if name == "broken" || name.starts_with("bad") {
             assert_eq!(result.unwrap_err().error.code, "history_invalid_response");
         } else {
             let wire = serde_json::to_value(result.unwrap()).unwrap();
