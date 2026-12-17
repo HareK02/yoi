@@ -938,10 +938,38 @@ mod tests {
         let denied = host
             .replace("Unauthorized", "Host authorization failed")
             .replace("replay", "host_authorization_denied");
+        let object_reason = host.replace(r#""replay""#, r#"{"replay":null}"#);
+        let object_stage = host.replace(r#""request_verified""#, r#"{"request_verified":null}"#);
+        let object_class = denied.replace(r#""denied""#, r#"{"denied":null}"#);
+        let domain = r#"{"error":"Forbidden","message":"private","diagnostics":[{"code":"host_authorization_denied","severity":"error","message":"private"}]}"#;
+        let invalid_severity =
+            domain.replace(r#""severity":"error""#, r#""severity":{"error":null}"#);
+        let warning = domain.replace(r#""severity":"error""#, r#""severity":"warning""#);
         let inconsistent = host.replace("request_verified", "unverified");
         let json = "application/json; charset=utf-8";
         for (status, media, body, expected) in [
             ("401 Unauthorized", json, auth, "yoi login"),
+            (
+                "401 Unauthorized",
+                json,
+                object_reason.as_str(),
+                "malformed",
+            ),
+            ("401 Unauthorized", json, object_stage.as_str(), "malformed"),
+            ("403 Forbidden", json, object_class.as_str(), "malformed"),
+            (
+                "403 Forbidden",
+                json,
+                domain,
+                "HTTP 403: host_authorization_denied",
+            ),
+            (
+                "403 Forbidden",
+                json,
+                invalid_severity.as_str(),
+                "malformed",
+            ),
+            ("403 Forbidden", json, warning.as_str(), "cause unverified"),
             (
                 "401 Unauthorized",
                 "application/json; charset=utf-8, text/html",

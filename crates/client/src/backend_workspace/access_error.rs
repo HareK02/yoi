@@ -5,7 +5,7 @@ use server_api::{
     RepositoryApiError, RuntimeManagementApiError, WorkerCreateApiError,
     client_support::ClientError,
 };
-use std::fmt;
+use std::{collections::BTreeMap, fmt};
 use workdir::authorization::HostAuthorizationClassification;
 
 // The production JSON producers send UTF-8, optionally labelled as such.
@@ -34,12 +34,16 @@ fn declared_media(content_type: &str, declared: &[&str]) -> bool {
 // or building a second tree containing arbitrary response text.
 #[derive(serde::Deserialize)]
 struct ErrorShape {
+    // A unit enum also accepts a one-key object in Serde. Here all fields of
+    // both DTOs are strings on the wire, including each enum and reference.
     #[serde(rename = "authorization")]
-    _authorization: Option<std::collections::BTreeMap<String, serde::de::IgnoredAny>>,
+    _authorization: Option<BTreeMap<String, String>>,
+    #[serde(rename = "diagnostics", default)]
+    _diagnostics: Vec<BTreeMap<String, String>>,
     #[serde(rename = "yoi_failure")]
-    _failure: Option<std::collections::BTreeMap<String, serde::de::IgnoredAny>>,
+    _failure: Option<BTreeMap<String, serde::de::IgnoredAny>>,
     #[serde(rename = "yoi_startup")]
-    _startup: Option<std::collections::BTreeMap<String, serde::de::IgnoredAny>>,
+    _startup: Option<BTreeMap<String, serde::de::IgnoredAny>>,
 }
 
 pub(crate) fn check_access_error(
@@ -177,7 +181,20 @@ fn repository_reason(
     if let Some(cause) = error.control_cause() {
         return write!(f, "Runtime control: {}", cause.reason());
     }
-    if error.failure.is_some() || error.review_attempt.is_some() || !error.diagnostics.is_empty() {
+    if error.failure.is_some() || error.review_attempt.is_some() {
+        return f.write_str(UNKNOWN);
+    }
+    // Ticket AuthorizationDenied is a domain classification, not a Host proof.
+    if status == 403
+        && error.error == "Forbidden"
+        && error.authorization.is_none()
+        && let [diagnostic] = error.diagnostics.as_slice()
+        && diagnostic.code == "host_authorization_denied"
+        && diagnostic.severity == server_api::DiagnosticSeverity::Error
+    {
+        return f.write_str("host_authorization_denied");
+    }
+    if !error.diagnostics.is_empty() {
         return f.write_str(UNKNOWN);
     }
     if let Some(host) = error.authorization {
