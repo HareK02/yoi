@@ -52,6 +52,8 @@ Deno.test("Runtime removal uses one DELETE and reports only failures", async () 
         ["hour", 768, "light"],
         ["lost", 390, "light"],
         ["rejected", 768, "dark"],
+        ["registry", 1440, "light"],
+        ["truncated", 768, "light"],
         ["stale", 390, "light"],
         ["success", 1440, "light"],
         ["member", 768, "light"],
@@ -100,6 +102,24 @@ Deno.test("Runtime removal uses one DELETE and reports only failures", async () 
             await page.evaluate(() =>
               localStorage.setItem("yoi.browser-auth-generation", "second")
             );
+          }
+          if (scenario === "registry") {
+            return route.fulfill({
+              status: 409,
+              json: {
+                error: "Conflict",
+                message:
+                  "Runtime binding conflict: runtime_removal_active_worker_blocked",
+                diagnostics: [],
+              },
+            });
+          }
+          if (scenario === "truncated") {
+            return route.fulfill({
+              status: 409,
+              contentType: "application/json",
+              body: '{"error":"stale_binding",',
+            });
           }
           if (scenario === "invalid") {
             return route.fulfill({
@@ -247,7 +267,11 @@ Deno.test("Runtime removal uses one DELETE and reports only failures", async () 
         }
         const edit = button("Edit Runtime");
         const save = button("Save Runtime settings");
-        if (scenario === "stale" || scenario === "rejected") {
+        if (
+          ["stale", "rejected", "registry", "lost", "truncated"].includes(
+            scenario,
+          )
+        ) {
           await edit.click();
           await page.getByLabel("Label", { exact: true }).fill("Old label");
           assert(await save.isEnabled());
@@ -311,6 +335,9 @@ Deno.test("Runtime removal uses one DELETE and reports only failures", async () 
             hour: "Unexpected response format",
             lost: "No response",
             rejected: "active Workers",
+            registry: "active Workers",
+            truncated:
+              "Removal unconfirmed (HTTP 409). Response contains invalid JSON",
             stale: "registration changed",
             goto: "Registration removed",
             denied: "Access denied",
@@ -343,11 +370,20 @@ Deno.test("Runtime removal uses one DELETE and reports only failures", async () 
             assertEquals(await edit.count(), 0);
             assertEquals(await save.count(), 0);
             assertEquals(await remove.count(), 0);
-          } else if (scenario === "rejected") {
+          } else if (scenario === "rejected" || scenario === "registry") {
             assert(await save.isEnabled());
             assert(await button("Test").isEnabled());
             assertEquals(await confirmation.inputValue(), "");
             assert(await remove.isDisabled());
+          } else if (scenario === "lost" || scenario === "truncated") {
+            assert(await save.isDisabled());
+            assert(await remove.isDisabled());
+            // Enter等のform送信も描画上のdisabledだけでなく入口で拒否する。
+            await save.evaluate((el: HTMLButtonElement) =>
+              el.form!.requestSubmit()
+            );
+            await button("Cancel").click();
+            assert(await edit.isDisabled());
           } else if (await remove.count() && scenario !== "mismatch") {
             if (await confirmation.isEnabled()) {
               await confirmation.fill("arcadia");

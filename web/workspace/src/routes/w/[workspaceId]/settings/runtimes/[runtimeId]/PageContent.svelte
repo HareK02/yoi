@@ -239,7 +239,9 @@
       return;
     }
     if (!workspace.data.permissions.manage_runtimes) publicKey = '';
-    if (!editingMetadata || !workspace.data.permissions.manage_runtimes) {
+    // 削除結果不明のままtrustの再取得で後継登録に切り替わっても、旧設定を持ち越さない。
+    const replaced = removalLocked && detail.data.trust_key.binding_id !== pendingRemoval?.binding;
+    if (!editingMetadata || !workspace.data.permissions.manage_runtimes || replaced) {
       displayName = detail.data.runtime.label;
       endpoint = detail.data.endpoint ?? '';
       editingMetadata = false;
@@ -259,7 +261,8 @@
 
   async function saveRuntimeMetadata(event: SubmitEvent): Promise<void> {
     event.preventDefault();
-    if (busyAction !== null || unavailable || !data.runtimeDetail) return;
+    // 設定更新にはexpected_binding_idがない。削除結果不明の旧設定を後継登録へ送らない。
+    if (busyAction !== null || unavailable || removalLocked || !data.runtimeDetail) return;
 
     requestError = null;
     successMessage = null;
@@ -658,7 +661,7 @@
               id="runtime-display-name-input"
               bind:value={displayName}
               autocomplete="off"
-              disabled={busyAction !== null}
+              disabled={busyAction !== null || removalLocked}
             />
             <label for="runtime-endpoint-input">Endpoint</label>
             <input
@@ -667,10 +670,10 @@
               inputmode="url"
               autocomplete="url"
               spellcheck="false"
-              disabled={busyAction !== null}
+              disabled={busyAction !== null || removalLocked}
             />
             <div class="settings-action-row">
-              <button type="submit" disabled={busyAction !== null}>
+              <button type="submit" disabled={busyAction !== null || removalLocked}>
                 {busyAction === 'metadata' ? 'Saving…' : 'Save Runtime settings'}
               </button>
               <button
@@ -687,7 +690,7 @@
               class="settings-secondary-action"
               type="button"
               onclick={() => (editingMetadata = true)}
-              disabled={busyAction !== null}
+              disabled={busyAction !== null || removalLocked}
             >Edit Runtime</button>
           </div>
         {/if}

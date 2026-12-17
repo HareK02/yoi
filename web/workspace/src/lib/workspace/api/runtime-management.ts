@@ -1065,12 +1065,16 @@ export async function removeRemoteRuntime(
     } catch {
       throw new RuntimeRemovalError("format", status);
     }
-    // ServerはWorker一覧の診断にこの拒否理由を追記する。診断の本文は渡さない。
-    const blocked = status === 409 &&
-      error.diagnostics?.some((item) =>
-        item.code === "runtime_removal_active_worker_blocked" &&
-        item.severity === "error" && item.message.trim() !== ""
-      );
+    // Storeの事前拒否は空診断と定型文、Runtimeへの照会後は診断コードで返る。
+    // 本文を表示したり、別のConflictの一部を拒否理由として拾ったりしない。
+    const blocked = status === 409 && error.error === "Conflict" &&
+      (error.diagnostics?.length === 0
+        ? error.message ===
+          "Runtime binding conflict: runtime_removal_active_worker_blocked"
+        : error.diagnostics?.some((item) =>
+          item.code === "runtime_removal_active_worker_blocked" &&
+          item.severity === "error" && item.message.trim() !== ""
+        ));
     // runtime_removeは登録交代の競合だけを専用コードで表す。
     const stale = status === 409 && error.error === "stale_binding" &&
       error.diagnostics?.length === 0;
