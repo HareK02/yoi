@@ -36,7 +36,7 @@ export class WorkerConfigClient {
         this.#pending.delete(id);
         reject(
           new Error(
-            "Configuration result unknown. Refresh model settings before sending or continuing.",
+            "Configuration result unknown. Refresh model settings.",
           ),
         );
       }, this.timeoutMs);
@@ -48,19 +48,20 @@ export class WorkerConfigClient {
         this.#pending.delete(id);
         reject(
           new Error(
-            "Configuration result unknown: connection unavailable. Refresh model settings before sending or continuing.",
+            "Configuration result unknown: connection unavailable. Refresh model settings.",
           ),
         );
       }
     });
   }
 
-  receive(event: ConfigResultEvent): void {
+  receive(event: ConfigResultEvent): boolean {
     const pending = this.#pending.get(event.data.request_id);
-    if (!pending) return;
+    if (!pending) return false;
     this.#pending.delete(event.data.request_id);
     clearTimeout(pending.timer);
     pending.resolve(event.data.result);
+    return true;
   }
 
   disconnect(): void {
@@ -68,7 +69,7 @@ export class WorkerConfigClient {
       clearTimeout(pending.timer);
       pending.reject(
         new Error(
-          "Configuration result unknown: connection closed. Refresh model settings before sending or continuing.",
+          "Configuration result unknown: connection closed. Refresh model settings.",
         ),
       );
     }
@@ -76,7 +77,33 @@ export class WorkerConfigClient {
   }
 }
 
-type ModelValue = string | { ref: string; reasoning: string | number | null };
+export type ModelPair = { ref: string; reasoning: string | number | null };
+type ModelValue = string | ModelPair;
+
+export function asPair(value: ModelValue): ModelPair {
+  return typeof value === "string" ? { ref: value, reasoning: null } : value;
+}
+
+export function modelChoices(descriptor: ConfigDescriptor | null) {
+  return (descriptor?.choices ?? []).flatMap(({ value, label, metadata }) => {
+    if (typeof value !== "string" || !value) return [];
+    const limits = metadata && typeof metadata === "object" ? metadata : {};
+    const levels: unknown = "efforts" in limits ? limits.efforts : null;
+    const efforts: string[] = Array.isArray(levels) &&
+        levels.every((level) =>
+          typeof level === "string" && level.length > 0
+        ) &&
+        new Set(levels).size === levels.length
+      ? levels
+      : [];
+    return [{
+      ref: value,
+      label,
+      efforts,
+      budget: "budget_tokens" in limits && limits.budget_tokens === true,
+    }];
+  });
+}
 type ModelState = ConfigState & {
   effective: ModelValue;
   pending: ModelValue | null;
@@ -105,13 +132,15 @@ export type ModelSettingsSnapshot = {
   current: ModelState | null;
   busy: boolean;
   ready: boolean;
-  requested: string | null;
+  requested: ModelPair | null;
   error: string | null;
 };
 
-export function selectedModelRef({ requested, current }: ModelSettingsSnapshot): string {
+export function selectedModel(
+  { requested, current }: ModelSettingsSnapshot,
+): ModelPair | null {
   const value = requested ?? current?.pending ?? current?.effective;
-  return typeof value === "string" ? value : value?.ref ?? "";
+  return value == null ? null : asPair(value);
 }
 
 export function configValueLabel(value: unknown): string {
@@ -136,6 +165,7 @@ export class WorkerModelSettings {
   constructor(
     readonly client: WorkerConfigClient,
     readonly changed: (snapshot: ModelSettingsSnapshot) => void,
+    readonly notify: (message: string) => void,
   ) {}
 
   snapshot(): ModelSettingsSnapshot {
@@ -202,15 +232,36 @@ export class WorkerModelSettings {
     });
   }
 
-  select(value: string): Promise<void> {
+  select(ref: string, effort?: string | null): Promise<void> {
     if (this.#operation) return this.#operation;
     const { descriptor, current } = this.#snapshot;
     if (!descriptor?.writable || !current || !this.#snapshot.ready) {
       return Promise.resolve();
     }
-    if (!descriptor.choices.some((choice) => choice.value === value)) {
-      return Promise.resolve();
+    const target = modelChoices(descriptor).find((choice) =>
+      choice.ref === ref
+    );
+    if (!target) return Promise.resolve();
+    const previous = asPair(current.pending ?? current.effective);
+    let reasoning = previous.reasoning;
+    if (effort !== undefined) {
+      if (
+        ref !== previous.ref || !target.efforts.length ||
+        (effort !== null && !target.efforts.includes(effort))
+      ) return Promise.resolve();
+      reasoning = effort;
+    } else if (
+      typeof reasoning === "string"
+        ? !target.efforts.includes(reasoning)
+        : !target.budget
+    ) {
+      reasoning = null;
     }
+    if (
+      previous.ref === ref && previous.reasoning === reasoning &&
+      current.failure === null
+    ) return Promise.resolve();
+    const value = { ref, reasoning };
     this.#update({ requested: value });
     return this.#run(async (isCurrent) => {
       const result = await this.client.request({
@@ -232,7 +283,10 @@ export class WorkerModelSettings {
         );
       }
       // 受領結果は再送時に古い場合がある。下限だけを保持し、現在値は Get で確認する。
-      this.#acceptedSequence = result.state.state_sequence;
+      this.#acceptedSequence = Math.max(
+        this.#acceptedSequence,
+        result.state.state_sequence,
+      );
       const fresh = await this.client.request({
         method: "config_get",
         params: { request_id: crypto.randomUUID(), key: MODEL_CONFIG_KEY },
@@ -250,19 +304,10 @@ export class WorkerModelSettings {
     });
   }
 
-  async beforeRun(): Promise<boolean> {
-    const generation = this.#generation;
-    while (generation === this.#generation && this.#operation) {
-      await this.#operation;
-    }
-    return generation === this.#generation && this.#snapshot.ready &&
-      !this.#snapshot.error && this.#snapshot.current?.failure === null;
-  }
-
   #acceptState(state: ConfigState, descriptor: ConfigDescriptor): void {
     if (!isModelState(state)) {
       throw new Error(
-        "Unsupported model state or state sequence. Refresh model settings before sending or continuing.",
+        "Unsupported model state or state sequence. Refresh model settings.",
       );
     }
     // A delayed older reply must not move a known state sequence backwards.
@@ -271,8 +316,15 @@ export class WorkerModelSettings {
       state.state_sequence < (this.#snapshot.current?.state_sequence ?? 0)
     ) {
       throw new Error(
-        "Stale model state. Refresh model settings before sending or continuing.",
+        "Stale model state. Refresh model settings.",
       );
+    }
+    if (
+      state.failure !== null &&
+      (this.#snapshot.current?.failure !== state.failure ||
+        this.#snapshot.current.state_sequence !== state.state_sequence)
+    ) {
+      this.notify(`Model application failed: ${state.failure}`);
     }
     this.#update({ descriptor, current: state, ready: true, error: null });
   }
@@ -288,16 +340,19 @@ export class WorkerModelSettings {
         await operation(() => generation === this.#generation);
       } catch (error) {
         if (generation === this.#generation) {
-          this.#update({
-            ready: false,
-            error: error instanceof Error ? error.message : String(error),
-          });
+          const message = error instanceof Error
+            ? error.message
+            : String(error);
+          this.notify(message);
+          // 書込みは再送せず、競合・結果不明時にも正本を取り直す。
+          if (this.#snapshot.requested) this.#refreshRequested = true;
+          this.#update({ ready: false, error: message });
         }
       } finally {
         if (generation === this.#generation) {
           this.#operation = null;
           this.#update({ busy: false, requested: null });
-          const refresh = this.#refreshRequested && !this.#snapshot.error;
+          const refresh = this.#refreshRequested;
           this.#refreshRequested = false;
           if (refresh) void this.refresh();
         }
