@@ -13,6 +13,8 @@
 //! as authentication state.
 
 mod filesystem_capacity;
+mod history;
+pub use history::HistoryFailure;
 
 use crate::Error;
 use crate::resource_broker::BackendResourceBroker;
@@ -1945,7 +1947,7 @@ pub trait WorkspaceWorkerRuntime: Send + Sync {
         _worker_ref: &EmbeddedWorkerRef,
         _cursor: Option<String>,
         _limit: Option<usize>,
-    ) -> Result<runtime_api::WorkerSessionHistoryAvailability, String> {
+    ) -> Result<runtime_api::WorkerSessionHistoryAvailability, HistoryFailure> {
         Ok(runtime_api::WorkerSessionHistoryAvailability::Unavailable {
             reason: runtime_api::WorkerSessionHistoryUnavailableReason::Unsupported,
             message: "session history paging is not supported by this Runtime".to_string(),
@@ -3421,23 +3423,16 @@ impl RuntimeRegistry {
         worker: &RuntimeWorkerRef,
         cursor: Option<String>,
         limit: Option<usize>,
-    ) -> Result<runtime_api::WorkerSessionHistoryAvailability, RuntimeRegistryError> {
-        validate_backend_identifier("runtime_id", &worker.runtime_id)?;
-        validate_backend_identifier("worker_id", &worker.worker_id)?;
-        let runtime = self.runtime(&worker.runtime_id)?;
-        let worker_ref =
-            EmbeddedWorkerRef::new(EmbeddedWorkerId::parse(&worker.worker_id).ok_or_else(
-                || RuntimeRegistryError::UnknownWorker {
-                    worker: worker.clone(),
-                },
-            )?);
-        runtime
-            .worker_session_history(workspace_id, &worker_ref, cursor, limit)
-            .map_err(|message| RuntimeRegistryError::RuntimeOperationFailed {
-                runtime_id: worker.runtime_id.clone(),
-                code: "worker_session_history_failed".to_string(),
-                message,
-            })
+    ) -> Result<runtime_api::WorkerSessionHistoryAvailability, HistoryFailure> {
+        validate_backend_identifier("runtime_id", &worker.runtime_id)
+            .map_err(|_| HistoryFailure::Hidden)?;
+        validate_backend_identifier("worker_id", &worker.worker_id)
+            .map_err(|_| HistoryFailure::Hidden)?;
+        let runtime = self
+            .runtime(&worker.runtime_id)
+            .map_err(|_| HistoryFailure::Hidden)?;
+        let id = EmbeddedWorkerId::parse(&worker.worker_id).ok_or(HistoryFailure::Hidden)?;
+        runtime.worker_session_history(workspace_id, &EmbeddedWorkerRef::new(id), cursor, limit)
     }
 
     pub fn worker_session_attachment(
@@ -5037,11 +5032,11 @@ impl WorkspaceWorkerRuntime for EmbeddedWorkerRuntime {
         worker_ref: &EmbeddedWorkerRef,
         cursor: Option<String>,
         limit: Option<usize>,
-    ) -> Result<runtime_api::WorkerSessionHistoryAvailability, String> {
+    ) -> Result<runtime_api::WorkerSessionHistoryAvailability, HistoryFailure> {
         let scope = RuntimeWorkspaceScope::new(workspace_id, "embedded-backend");
         self.runtime
             .worker_session_history_scoped(&scope, worker_ref, cursor, limit)
-            .map_err(|error| error.to_string())
+            .map_err(HistoryFailure::embedded)
     }
 
     fn worker_session_attachment(
@@ -8366,19 +8361,19 @@ impl WorkspaceWorkerRuntime for RemoteWorkerRuntime {
         worker_ref: &EmbeddedWorkerRef,
         cursor: Option<String>,
         limit: Option<usize>,
-    ) -> Result<runtime_api::WorkerSessionHistoryAvailability, String> {
+    ) -> Result<runtime_api::WorkerSessionHistoryAvailability, HistoryFailure> {
         let worker_id = worker_ref.worker_id.to_string();
         let request = runtime_api::WorkerSessionHistoryRequest {
             workspace_id: workspace_id.to_string(),
             cursor,
             limit,
         };
-        self.run_runtime_api(
+        self.run_runtime_api_typed(
             self.request_timeout,
             MAX_REMOTE_RUNTIME_RESPONSE_BYTES,
             move |client| async move { client.worker_session_history(worker_id, request).await },
         )
-        .map_err(|diagnostic| diagnostic.message)
+        .map_err(HistoryFailure::remote)
     }
 
     fn worker_session_attachment(
