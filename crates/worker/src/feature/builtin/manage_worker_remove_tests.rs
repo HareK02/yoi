@@ -4,7 +4,7 @@ use protocol::control_failure::RuntimeControlCause as C;
 
 fn report(response: WorkspaceResponse) -> serde_json::Value {
     let ToolError::ExecutionFailure(output) =
-        tool_output(WorkerOperation::Remove, response).unwrap_err()
+        targeted_tool_output(WorkerOperation::Remove, response, Some(("r", "w"))).unwrap_err()
     else {
         panic!("structured failure")
     };
@@ -79,4 +79,36 @@ fn removal_unknown_responses_cannot_become_rejections_or_leak_prose() {
     let actual: serde_json::Value =
         serde_json::from_str(output.content.as_deref().unwrap()).unwrap();
     assert_eq!(actual["failure"]["reason"], "result_unavailable");
+}
+
+#[test]
+fn contradictory_removal_success_and_missing_conflict_context_are_not_evidence() {
+    let conflict =
+        server_api::control_failure::control_problem(C::RemovalManagedWorkdirConflict).unwrap();
+    for (status, media, body) in [
+        (
+            conflict.status,
+            conflict.content_type,
+            String::from_utf8(conflict.body.to_vec()).unwrap(),
+        ),
+        (
+            202,
+            "application/json",
+            r#"{"removed":true,"runtime_id":"r","worker_id":"w"}"#.into(),
+        ),
+        (
+            200,
+            "application/json",
+            r#"{"removed":true,"runtime_id":"r","worker_id":"w","state":"held"}"#.into(),
+        ),
+        (202, "application/json", "private-canary".into()),
+    ] {
+        let actual = report(WorkspaceResponse {
+            status,
+            content_type: Some(media.into()),
+            body,
+        });
+        assert_eq!(actual["failure"]["reason"], "invalid_response");
+        assert_eq!(actual["boundary"], "observation");
+    }
 }

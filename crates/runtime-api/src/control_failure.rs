@@ -20,6 +20,7 @@ impl ApiBoundary<RuntimeControlCause> for ControlBoundary {
             | C::RemovalHeld
             | C::RemovalTicketClaimPending
             | C::RemovalBlocked
+            | C::RemovalManagedWorkdirConflict
             | C::RemovalNotStopped
             | C::CreateRequestConflict
             | C::CancelObservationStale
@@ -39,6 +40,7 @@ impl ApiBoundary<RuntimeControlCause> for ControlBoundary {
             | C::StopRequestInterrupted
             | C::ExecutionRejected => S::Conflict,
             C::RuntimeStopped
+            | C::RemovalStoreUnavailable
             | C::ExecutionUnavailable
             | C::ConfigurationUnavailable
             | C::CommandControllerClosed
