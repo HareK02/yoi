@@ -343,7 +343,7 @@ impl FeatureStorage {
                 lifecycle.reserve(
                     scope,
                     feature,
-                    path,
+                    owner::ReservationPath::new(path),
                     request,
                     lifecycle.request_kind(request)?.as_deref().ok_or_else(|| {
                         FeatureStorageError::Identity("catalog request differs".into())
@@ -354,7 +354,7 @@ impl FeatureStorage {
                 lifecycle.reserve(
                     scope,
                     feature,
-                    path,
+                    owner::ReservationPath::new(path),
                     request,
                     lifecycle
                         .request_kind(request)?
@@ -592,14 +592,13 @@ impl FeatureStorage {
                 result
             };
             #[cfg(feature = "test-support")]
-            durable_create_directory(&self.feature_dir(scope_id), &mut counted_sync)?;
-            #[cfg(not(feature = "test-support"))]
-            durable_create_directory(&self.feature_dir(scope_id), sync)?;
+            let sync = &mut counted_sync;
+            let target = owner::ReservationPath::prepare_feature(&path, sync)?;
             if let Some(admission) = admission {
                 lifecycle.reserve(
                     scope_id,
                     &registration.feature_id,
-                    &path,
+                    target,
                     admission.request(),
                     admission.kind(),
                     admission.evidence(),
@@ -608,7 +607,7 @@ impl FeatureStorage {
                 lifecycle.reserve(
                     scope_id,
                     &registration.feature_id,
-                    &path,
+                    target,
                     &format!("initial:{scope_id}:{}", registration.feature_id),
                     "provision",
                     "Host initial provisioning",
@@ -794,8 +793,14 @@ impl FeatureStorage {
                     let path = scope_dir
                         .join("features")
                         .join(format!("{feature_id}.sqlite"));
-                    let binding = lifecycle
-                        .reserve(scope_id, feature_id, &path, &request, "restore", &evidence)?;
+                    let binding = lifecycle.reserve(
+                        scope_id,
+                        feature_id,
+                        owner::ReservationPath::new(&path),
+                        &request,
+                        "restore",
+                        &evidence,
+                    )?;
                     let connection =
                         Connection::open_with_flags(&path, OpenFlags::SQLITE_OPEN_READ_WRITE)?;
                     binding.check_database(&connection)?;
@@ -825,7 +830,12 @@ impl FeatureStorage {
                 }
                 let request = format!("restore:{scope_id}:{feature_id}:{evidence}");
                 let binding = lifecycle.reserve(
-                    scope_id, feature_id, &target, &request, "restore", &evidence,
+                    scope_id,
+                    feature_id,
+                    owner::ReservationPath::new(&target),
+                    &request,
+                    "restore",
+                    &evidence,
                 )?;
                 let mut connection =
                     Connection::open_with_flags(&target, OpenFlags::SQLITE_OPEN_READ_WRITE)?;

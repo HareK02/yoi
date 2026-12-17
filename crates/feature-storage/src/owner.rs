@@ -45,6 +45,41 @@ pub(super) struct Lifecycle {
     pub observation: Arc<lifecycle_observation::Counters>,
 }
 
+// Consumed within one exclusive lifecycle lease. Only Feature admission
+// establishes the parent before reservation (including adoption and retry).
+// Catalog provisioning must still establish it immediately before creation.
+pub(super) struct ReservationPath<'a> {
+    path: &'a Path,
+    parent_synced: bool,
+}
+
+impl<'a> ReservationPath<'a> {
+    pub(super) fn new(path: &'a Path) -> Self {
+        Self {
+            path,
+            parent_synced: false,
+        }
+    }
+
+    fn sync_parent(&self, sync: &mut impl FnMut(&Path) -> std::io::Result<()>) -> Result<()> {
+        let parent = self
+            .path
+            .parent()
+            .ok_or_else(|| FeatureStorageError::Identity("missing parent".into()))?;
+        durable_create_directory(parent, sync)
+    }
+
+    pub(super) fn prepare_feature(
+        path: &'a Path,
+        sync: &mut impl FnMut(&Path) -> std::io::Result<()>,
+    ) -> Result<Self> {
+        let mut target = Self::new(path);
+        target.sync_parent(sync)?;
+        target.parent_synced = true;
+        Ok(target)
+    }
+}
+
 enum ScopeCatalog {
     Fenced,
     Missing,
@@ -230,11 +265,12 @@ CREATE TABLE IF NOT EXISTS storage_restores (scope TEXT PRIMARY KEY, evidence TE
         &self,
         scope: &str,
         feature: &str,
-        path: &Path,
+        target: ReservationPath<'_>,
         request: &str,
         kind: &str,
         evidence: &str,
     ) -> Result<Binding> {
+        let path = target.path;
         if request.trim().is_empty() || evidence.trim().is_empty() {
             return Err(FeatureStorageError::Identity(
                 "request and Host authority evidence are required".into(),
@@ -288,11 +324,9 @@ CREATE TABLE IF NOT EXISTS storage_restores (scope TEXT PRIMARY KEY, evidence TE
             ));
         }
         if kind == "provision" {
-            durable_create_directory(
-                path.parent()
-                    .ok_or_else(|| FeatureStorageError::Identity("missing parent".into()))?,
-                &mut sync_directory,
-            )?;
+            if !target.parent_synced {
+                target.sync_parent(&mut sync_directory)?;
+            }
             let file = OpenOptions::new().write(true).create_new(true).open(path)?;
             file.sync_all()?;
             sync_directory(path.parent().unwrap())?;

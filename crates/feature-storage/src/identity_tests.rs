@@ -327,7 +327,14 @@ fn reserved_adoption_reconciles_at_each_real_identity_commit_boundary() {
         let expected = {
             let _lease = lifecycle.lock(true).unwrap();
             let binding = lifecycle
-                .reserve(SCOPE, FEATURE, &path, REQUEST, "adopt", EVIDENCE)
+                .reserve(
+                    SCOPE,
+                    FEATURE,
+                    owner::ReservationPath::new(&path),
+                    REQUEST,
+                    "adopt",
+                    EVIDENCE,
+                )
                 .unwrap();
             let mut connection =
                 Connection::open_with_flags(&path, OpenFlags::SQLITE_OPEN_READ_WRITE).unwrap();
@@ -405,7 +412,14 @@ fn owner_completion_sqlite_failure_reconciles_the_already_committed_identity() {
         let _lease = lifecycle.lock(true).unwrap();
         assert!(lifecycle.lookup(SCOPE, FEATURE).unwrap().is_none());
         lifecycle
-            .reserve(SCOPE, FEATURE, &path, REQUEST, "adopt", EVIDENCE)
+            .reserve(
+                SCOPE,
+                FEATURE,
+                owner::ReservationPath::new(&path),
+                REQUEST,
+                "adopt",
+                EVIDENCE,
+            )
             .unwrap();
         let catalog = Connection::open(temp.path().join(".owner.sqlite")).unwrap();
         catalog
