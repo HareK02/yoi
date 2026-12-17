@@ -6,6 +6,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 #[cfg(feature = "http-server")]
 use crate::workspace_request::{
     RuntimeWorkspaceRequest, RuntimeWorkspaceRequestClient, RuntimeWorkspaceRequestError,
+    TextPolicy,
 };
 use worker::WorkspaceResponse;
 #[cfg(feature = "http-server")]
@@ -503,6 +504,7 @@ impl RuntimeOwnedWorkspaceClient {
 
     fn send_text(
         &self,
+        policy: TextPolicy,
         request: WorkspaceRequest,
         timeout: Option<Duration>,
     ) -> Result<crate::workspace_request::RuntimeWorkspaceResponse, RuntimeWorkspaceRequestError>
@@ -520,16 +522,19 @@ impl RuntimeOwnedWorkspaceClient {
         tracing::debug!(target: "yoi::workspace_request_timing", stage = "text_request_started", timeout_ms = ?timeout.map(|value| value.as_millis()));
         let response = self
             .request_client
-            .execute_blocking(RuntimeWorkspaceRequest {
-                method,
-                path_and_query: request.path,
-                body,
-                headers,
-                permission: WORKSPACE_REQUEST_PERMISSION.to_string(),
-                worker_id: Some(self.worker_id.clone()),
-                timeout,
-                max_response_bytes: 8 * 1024 * 1024,
-            })
+            .execute_text_blocking(
+                policy,
+                RuntimeWorkspaceRequest {
+                    method,
+                    path_and_query: request.path,
+                    body,
+                    headers,
+                    permission: WORKSPACE_REQUEST_PERMISSION.to_string(),
+                    worker_id: Some(self.worker_id.clone()),
+                    timeout,
+                    max_response_bytes: 8 * 1024 * 1024,
+                },
+            )
             .inspect_err(|error| {
                 // Keep transport classification before the legacy text conversion.
                 // No URL, proof, response body, or source error enters this event.
@@ -560,12 +565,14 @@ impl RuntimeOwnedWorkspaceClient {
             path.ends_with("/authorization/check") || path.ends_with("/authorization/bound-check")
         });
         let request_label = format!("{} {}", Self::text_method(request.method), request.path);
-        let response = self.send_text(request, timeout).map_err(|error| {
-            if authorization_request {
-                return host_authorization_transport_error(error);
-            }
-            WorkspaceClientError::Request(format!("{request_label} failed: {error}"))
-        })?;
+        let response = self
+            .send_text(TextPolicy::Ordinary, request, timeout)
+            .map_err(|error| {
+                if authorization_request {
+                    return host_authorization_transport_error(error);
+                }
+                WorkspaceClientError::Request(format!("{request_label} failed: {error}"))
+            })?;
         let content_type = response_content_type(&response.headers);
         let body = String::from_utf8(response.body).map_err(|error| {
             if authorization_request {
@@ -738,18 +745,18 @@ impl WorkspaceClient for RuntimeOwnedWorkspaceClient {
     ) -> Result<WorkspaceResponse, worker::ReviewDispatchError> {
         use RuntimeWorkspaceRequestError as R;
         use worker::ReviewDispatchError as E;
-        let response =
-            self.send_text(request, self.request_timeout)
-                .map_err(|error| match error {
-                    R::InvalidRequest(_) | R::Sign(_) => E::Preparation,
-                    R::ResponseTooLarge { .. } => E::TooLarge,
-                    R::Transport {
-                        response_status: Some(status),
-                        ..
-                    } => E::Interrupted(status),
-                    R::Transport { timeout: true, .. } => E::Timeout,
-                    R::Transport { .. } => E::Transport,
-                })?;
+        let response = self
+            .send_text(TextPolicy::SingleUseReview, request, self.request_timeout)
+            .map_err(|error| match error {
+                R::InvalidRequest(_) | R::Sign(_) => E::Preparation,
+                R::ResponseTooLarge { .. } => E::TooLarge,
+                R::Transport {
+                    response_status: Some(status),
+                    ..
+                } => E::Interrupted(status),
+                R::Transport { timeout: true, .. } => E::Timeout,
+                R::Transport { .. } => E::Transport,
+            })?;
         let status = response.status.as_u16();
         Ok(WorkspaceResponse {
             status,

@@ -59,6 +59,11 @@ pub(crate) struct RuntimeWorkspaceRequest {
     pub max_response_bytes: usize,
 }
 
+pub(crate) enum TextPolicy {
+    Ordinary,
+    SingleUseReview,
+}
+
 #[derive(Debug)]
 pub(crate) struct RuntimeWorkspaceResponse {
     pub status: reqwest::StatusCode,
@@ -339,15 +344,33 @@ impl RuntimeWorkspaceRequestClient {
         })
     }
 
-    pub(crate) fn execute_blocking(
+    #[cfg(test)]
+    fn execute_blocking(
         &self,
+        request: RuntimeWorkspaceRequest,
+    ) -> Result<RuntimeWorkspaceResponse, RuntimeWorkspaceRequestError> {
+        self.execute_text_blocking(request, TextPolicy::Ordinary)
+    }
+
+    pub(crate) fn execute_text_blocking(
+        &self,
+        policy: TextPolicy,
         request: RuntimeWorkspaceRequest,
     ) -> Result<RuntimeWorkspaceResponse, RuntimeWorkspaceRequestError> {
         let client = self.clone();
         let diagnostics = tracing::dispatcher::get_default(Clone::clone);
         std::thread::spawn(move || {
             let _diagnostics = tracing::dispatcher::set_default(&diagnostics);
-            client.execute_blocking_inner(request, true, reqwest::blocking::Client::builder())
+            // The review body is bound to one request and destination. Keep
+            // embedded routing but never forward or replay the HTTP POST.
+            let builder = reqwest::blocking::Client::builder();
+            let builder = match policy {
+                TextPolicy::Ordinary => builder,
+                TextPolicy::SingleUseReview => builder
+                    .redirect(reqwest::redirect::Policy::none())
+                    .retry(reqwest::retry::never()),
+            };
+            client.execute_blocking_inner(request, true, builder)
         })
         .join()
         .map_err(|_| RuntimeWorkspaceRequestError::Transport {
@@ -377,14 +400,14 @@ impl RuntimeWorkspaceRequestClient {
     fn execute_blocking_inner(
         &self,
         request: RuntimeWorkspaceRequest,
-        follow_redirects: bool,
+        text_request: bool,
         client_builder: reqwest::blocking::ClientBuilder,
     ) -> Result<RuntimeWorkspaceResponse, RuntimeWorkspaceRequestError> {
         let prepared = self.prepare(&request)?;
         let trace = WorkspaceRequestTrace::new(&request, &prepared);
         trace.emit("client_prepared", None, None);
         let result = (|| {
-            if !follow_redirects {
+            if !text_request {
                 let mut target = prepared.url.path().to_string();
                 if let Some(query) = prepared.url.query() {
                     target.push('?');
@@ -398,7 +421,7 @@ impl RuntimeWorkspaceRequestClient {
             }
             // Only text requests opt into a Host-local route. Binary requests retain
             // their existing exact-target, redirect and response-budget boundary.
-            if follow_redirects && self.embedded_dispatcher.is_some() {
+            if text_request && self.embedded_dispatcher.is_some() {
                 trace.emit("client_local_dispatch", None, None);
                 let runtime = tokio::runtime::Builder::new_current_thread()
                     .enable_all()
@@ -418,7 +441,7 @@ impl RuntimeWorkspaceRequestClient {
             // provider-owned command waits are not cut short by an HTTP deadline.
             trace.emit("client_http_build", None, None);
             let mut client_builder = client_builder.timeout(request.timeout);
-            if !follow_redirects {
+            if !text_request {
                 client_builder = client_builder.redirect(reqwest::redirect::Policy::none());
             }
             let client = client_builder

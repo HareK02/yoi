@@ -14,6 +14,8 @@ enum Boundary {
     AfterSave,
     Interrupted,
     InvalidSuccess,
+    TemporaryRedirect,
+    PermanentRedirect,
     AfterSaveReadUnavailable,
     SourceChanged,
     RequirementsChanged,
@@ -245,6 +247,8 @@ impl BoundaryModel {
             let cause = match self.boundary {
                 Boundary::AfterSave => "status=503",
                 Boundary::Interrupted => "response body interrupted (status=200)",
+                Boundary::TemporaryRedirect => "status=307",
+                Boundary::PermanentRedirect => "status=308",
                 Boundary::InvalidSuccess => "invalid JSON",
                 _ => unreachable!(),
             };
@@ -366,6 +370,13 @@ impl agen::llm_client::LlmClient for BoundaryModel {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+async fn review_redirects_never_forward_the_post_and_reconcile_only_the_original_request() {
+    for boundary in [Boundary::TemporaryRedirect, Boundary::PermanentRedirect] {
+        run_boundary(boundary).await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
 async fn review_reply_loss_reconciles_before_correction_and_stops_when_record_is_unreadable() {
     for boundary in [
         Boundary::BeforeSave,
@@ -412,12 +423,15 @@ async fn run_boundary(boundary: Boundary) {
         diagnosed: diagnosed.clone(),
         correction_ready: correction_ready.clone(),
     };
+    let forwarded = Arc::new(AtomicUsize::new(0));
+    let layer_forwarded = forwarded.clone();
     let layer_count = post_count.clone();
     let layer_replaced = replaced.clone();
     let layer_read = read_replaced.clone();
     let layer_ready = correction_ready.clone();
     let h = ConnectedWorkerHarness::start_with_layer(model, move |router| {
         router.layer(axum::middleware::from_fn(move |request: axum::extract::Request, next: axum::middleware::Next| {
+            let forwarded = layer_forwarded.clone();
             let count = layer_count.clone();
             let replaced = layer_replaced.clone();
             let read_replaced = layer_read.clone();
@@ -426,6 +440,11 @@ async fn run_boundary(boundary: Boundary) {
             let fault_path = fault_path.clone();
             async move {
                 let path = request.uri().path().to_owned();
+                const REDIRECT: &str = "/review-redirect-trap";
+                if path == REDIRECT {
+                    forwarded.fetch_add(1, Ordering::SeqCst);
+                    return StatusCode::FORBIDDEN.into_response();
+                }
                 let review_post = request.method() == axum::http::Method::POST
                     && path.starts_with(&format!("/api/w/{TEST_WORKSPACE_ID}/merge-requests/"))
                     && path.ends_with("/reviews");
@@ -461,6 +480,10 @@ async fn run_boundary(boundary: Boundary) {
                     assert!(response.status().is_success());
                     drop(response);
                     replaced.store(true, Ordering::SeqCst);
+                    if matches!(boundary, Boundary::TemporaryRedirect | Boundary::PermanentRedirect) {
+                        let status = if boundary == Boundary::TemporaryRedirect { StatusCode::TEMPORARY_REDIRECT } else { StatusCode::PERMANENT_REDIRECT };
+                        return (status, [(axum::http::header::LOCATION, REDIRECT)]).into_response();
+                    }
                     if boundary == Boundary::InvalidSuccess { return "FixtureReplyUnavailable".into_response(); }
                     if boundary == Boundary::Interrupted {
                         // Exceed the HTTP write buffer before the short EOF so headers
@@ -562,6 +585,7 @@ async fn run_boundary(boundary: Boundary) {
         .expect("actual child finishes after reconciliation within the existing bound")
         .unwrap()
         .unwrap_or_else(|message| panic!("scripted model failed: {message}"));
+    assert_eq!(forwarded.load(Ordering::SeqCst), 0);
     let mr = &report["mr"];
     assert_known_source(mr);
     let mr_id = mr["merge_request_id"].as_str().unwrap();
