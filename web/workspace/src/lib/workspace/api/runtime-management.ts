@@ -969,6 +969,7 @@ export type RuntimeRemovalIssue =
   | "status"
   | "mismatch"
   | "active_workers"
+  | "default_runtime"
   | "stale_binding"
   | "rejected"
   | "denied";
@@ -1065,32 +1066,36 @@ export async function removeRemoteRuntime(
     } catch {
       throw new RuntimeRemovalError("format", status);
     }
+    if (!error.message.trim()) throw new RuntimeRemovalError("format", status);
+    const noDiagnostics = error.diagnostics?.length === 0;
+    if (status === 409 && error.error === "stale_binding" && noDiagnostics) {
+      throw new RuntimeRemovalError("stale_binding", status);
+    }
+    if (error.error !== removalRejections.get(status)) {
+      throw new RuntimeRemovalError("format", status);
+    }
     // Storeの事前拒否は空診断と定型文、Runtimeへの照会後は診断コードで返る。
     // 本文を表示したり、別のConflictの一部を拒否理由として拾ったりしない。
-    const blocked = status === 409 && error.error === "Conflict" &&
-      (error.diagnostics?.length === 0
+    if (status === 409) {
+      if (
+        noDiagnostics &&
+        error.message ===
+          "Runtime binding conflict: runtime_removal_config_reference_blocked"
+      ) {
+        throw new RuntimeRemovalError("default_runtime", status);
+      }
+      const blocked = noDiagnostics
         ? error.message ===
           "Runtime binding conflict: runtime_removal_active_worker_blocked"
         : error.diagnostics?.some((item) =>
           item.code === "runtime_removal_active_worker_blocked" &&
           item.severity === "error" && item.message.trim() !== ""
-        ));
-    // runtime_removeは登録交代の競合だけを専用コードで表す。
-    const stale = status === 409 && error.error === "stale_binding" &&
-      error.diagnostics?.length === 0;
-    const standard = error.error === removalRejections.get(status) &&
-      (error.diagnostics?.length === 0 || blocked);
-    if (!error.message.trim() || !(stale || standard)) {
-      throw new RuntimeRemovalError("format", status);
+        );
+      if (blocked) throw new RuntimeRemovalError("active_workers", status);
     }
+    if (!noDiagnostics) throw new RuntimeRemovalError("format", status);
     throw new RuntimeRemovalError(
-      status === 401 || status === 403
-        ? "denied"
-        : stale
-        ? "stale_binding"
-        : blocked
-        ? "active_workers"
-        : "rejected",
+      status === 401 || status === 403 ? "denied" : "rejected",
       status,
     );
   }
@@ -1208,6 +1213,8 @@ const removalMessages: Record<RuntimeRemovalIssue, string> = {
   status: "Unexpected HTTP status.",
   mismatch: "Response does not match this removal.",
   active_workers: "Cannot remove a Runtime with active Workers.",
+  default_runtime:
+    "Cannot remove the default Runtime. Reload before editing settings.",
   stale_binding: "The Runtime registration changed. Reload before removal.",
   rejected: "The request did not meet the removal requirements.",
   denied: "Access denied.",
@@ -1231,6 +1238,7 @@ export function removalNotice(error: unknown): string {
   switch (error.issue) {
     case "denied":
     case "active_workers":
+    case "default_runtime":
     case "stale_binding":
     case "rejected":
       return `Removal rejected${status}. ${message}`;

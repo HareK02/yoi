@@ -53,6 +53,8 @@ Deno.test("Runtime removal uses one DELETE and reports only failures", async () 
         ["lost", 390, "light"],
         ["rejected", 768, "dark"],
         ["registry", 1440, "light"],
+        ["default", 768, "dark"],
+        ["successor", 1440, "light"],
         ["truncated", 768, "light"],
         ["stale", 390, "light"],
         ["success", 1440, "light"],
@@ -95,21 +97,32 @@ Deno.test("Runtime removal uses one DELETE and reports only failures", async () 
         if (req.method() !== "GET") {
           writes.push(`${req.method()} ${url.pathname}`);
           const body = req.postDataJSON();
-          assertEquals(body.expected_binding_id, "binding-3");
+          if (scenario === "successor") {
+            assertEquals(body.expected_binding_id, `generation-${reads}`);
+            if (url.pathname.endsWith("/trust-key")) {
+              return route.fulfill({
+                status: 409,
+                json: { error: "stale_binding", message: "PRIVATE" },
+              });
+            }
+          } else assertEquals(body.expected_binding_id, "binding-3");
           assert(body.operation_id);
-          if (scenario === "lost") return route.abort();
+          if (scenario === "lost" || scenario === "successor") {
+            return route.abort();
+          }
           if (scenario === "session") {
             await page.evaluate(() =>
               localStorage.setItem("yoi.browser-auth-generation", "second")
             );
           }
-          if (scenario === "registry") {
+          if (scenario === "registry" || scenario === "default") {
             return route.fulfill({
               status: 409,
               json: {
                 error: "Conflict",
-                message:
-                  "Runtime binding conflict: runtime_removal_active_worker_blocked",
+                message: scenario === "default"
+                  ? "Runtime binding conflict: runtime_removal_config_reference_blocked"
+                  : "Runtime binding conflict: runtime_removal_active_worker_blocked",
                 diagnostics: [],
               },
             });
@@ -218,6 +231,15 @@ Deno.test("Runtime removal uses one DELETE and reports only failures", async () 
         }
         reads++;
         const json = detail();
+        if (scenario === "successor") {
+          json.runtime.label = `Runtime ${reads}`;
+          json.endpoint = `https://r${reads}.example.test`;
+          json.trust_key.binding_id =
+            json.runtime.management.binding
+              .binding_id =
+              `generation-${reads}`;
+          json.recent_audit = [];
+        }
         if (scenario === "mismatch") json.trust_key.binding_id = "PRIVATE";
         return route.fulfill({ json });
       });
@@ -250,7 +272,7 @@ Deno.test("Runtime removal uses one DELETE and reports only failures", async () 
           });
           console.log(scenario, stage, reads, errors, overflow);
           if (!before) {
-            assert(!/PRIVATE|binding-3/.test(snapshot));
+            assert(!/PRIVATE|binding-3|generation-\d/.test(snapshot));
             assert(!overflow);
           }
         }
@@ -267,13 +289,34 @@ Deno.test("Runtime removal uses one DELETE and reports only failures", async () 
         }
         const edit = button("Edit Runtime");
         const save = button("Save Runtime settings");
+        const label = page.getByLabel("Label", { exact: true });
+        const endpoint = page.getByLabel("Endpoint", { exact: true });
+        async function loadSuccessor(number: number) {
+          await button("Revoke trust").click();
+          await region.getByRole("heading", {
+            name: `Runtime ${number}`,
+            exact: true,
+          }).waitFor();
+          assertEquals(await save.count(), 0);
+          await edit.click();
+          assertEquals(await label.inputValue(), `Runtime ${number}`);
+          assertEquals(
+            await endpoint.inputValue(),
+            `https://r${number}.example.test`,
+          );
+        }
+        if (scenario === "successor") {
+          await loadSuccessor(2);
+          await label.fill("Edited 2");
+        }
         if (
-          ["stale", "rejected", "registry", "lost", "truncated"].includes(
-            scenario,
-          )
+          ["stale", "rejected", "registry", "lost", "truncated", "default"]
+            .includes(
+              scenario,
+            )
         ) {
           await edit.click();
-          await page.getByLabel("Label", { exact: true }).fill("Old label");
+          await label.fill("Old label");
           assert(await save.isEnabled());
         }
         const confirmation = page.getByLabel("Confirm Runtime ID");
@@ -336,6 +379,8 @@ Deno.test("Runtime removal uses one DELETE and reports only failures", async () 
             lost: "No response",
             rejected: "active Workers",
             registry: "active Workers",
+            default: "default Runtime",
+            successor: "No response",
             truncated:
               "Removal unconfirmed (HTTP 409). Response contains invalid JSON",
             stale: "registration changed",
@@ -372,18 +417,24 @@ Deno.test("Runtime removal uses one DELETE and reports only failures", async () 
             assertEquals(await remove.count(), 0);
           } else if (scenario === "rejected" || scenario === "registry") {
             assert(await save.isEnabled());
+            assertEquals(await label.inputValue(), "Old label");
+            await label.fill("New label");
             assert(await button("Test").isEnabled());
             assertEquals(await confirmation.inputValue(), "");
             assert(await remove.isDisabled());
-          } else if (scenario === "lost" || scenario === "truncated") {
+          } else if (
+            ["lost", "truncated", "default", "successor"].includes(scenario)
+          ) {
             assert(await save.isDisabled());
             assert(await remove.isDisabled());
             // Enter等のform送信も描画上のdisabledだけでなく入口で拒否する。
             await save.evaluate((el: HTMLButtonElement) =>
               el.form!.requestSubmit()
             );
-            await button("Cancel").click();
-            assert(await edit.isDisabled());
+            if (scenario !== "successor") {
+              await button("Cancel").click();
+              assert(await edit.isDisabled());
+            }
           } else if (await remove.count() && scenario !== "mismatch") {
             if (await confirmation.isEnabled()) {
               await confirmation.fill("arcadia");
@@ -401,7 +452,14 @@ Deno.test("Runtime removal uses one DELETE and reports only failures", async () 
         const expected = ["preflight", "mismatch"].includes(scenario)
           ? []
           : ["DELETE /api/w/home-owner/runtimes/arcadia"];
-        assertEquals(writes, expected);
+        // 最初のtrust競合は削除通信の計測前。次の競合で取得するCにもBの編集を持ち越さない。
+        if (scenario === "successor") {
+          const revoke = "DELETE /api/w/home-owner/runtimes/arcadia/trust-key";
+          await loadSuccessor(3);
+          assert(await save.isEnabled());
+          await capture("fresh");
+          assertEquals(writes, [revoke, ...expected, revoke]);
+        } else assertEquals(writes, expected);
         assertEquals(
           trace.includes("goto"),
           scenario === "success" || scenario === "goto",

@@ -66,11 +66,15 @@
   let recovery = $state.raw<Conflict | null>(null);
   const conflict = $derived(recovery?.source === routeData ? recovery : null);
   const data = $derived(conflict?.fresh ?? routeData);
-  // 不明な結果を確認するための再DELETEはしない。同じ登録だけを対象にし、
-  // trust競合で詳細を再取得しても同じbindingなら保護を継続する。
-  let pendingRemoval = $state.raw<{ workspaceId: string; runtimeId: string; binding: string } | null>(null);
-  const removalLocked = $derived(pendingRemoval?.workspaceId === data.workspaceId &&
-    pendingRemoval.runtimeId === data.runtimeId && pendingRemoval.binding === data.runtimeDetail?.trust_key.binding_id);
+  type Registration = { workspaceId: string; runtimeId: string; binding: string };
+  function matchesRegistration(registration: Registration, detail: PageData['runtimeDetail']): boolean {
+    return detail?.workspace_id === registration.workspaceId && detail.runtime.runtime_id === registration.runtimeId &&
+      detail.runtime.management.binding?.binding_id === registration.binding && detail.trust_key.binding_id === registration.binding;
+  }
+
+  // 不明な結果の再DELETEと、世代条件のない設定更新は当該登録だけで抑止する。
+  let pendingRemoval = $state.raw<Registration | null>(null);
+  const removalLocked = $derived(pendingRemoval !== null && matchesRegistration(pendingRemoval, data.runtimeDetail));
   let hiddenDetail = $state.raw<PageData | null>(null);
   const unavailable = $derived(hiddenDetail === data || (conflict && !conflict.fresh));
   const title = $derived(unavailable ? 'Runtime' : data.runtimeDetail?.runtime.label ?? data.runtimeId);
@@ -80,9 +84,7 @@
   let showPublicKey = $state(false);
   let revealedPublicKey = $state<string | null>(null);
   let publicKey = $state('');
-  let displayName = $state('');
-  let endpoint = $state('');
-  let editingMetadata = $state(false);
+  let draft = $state<(Registration & { displayName: string; endpoint: string }) | null>(null);
   let deleteRuntimeConfirmation = $state('');
   let busyAction = $state<'metadata' | 'trust' | 'revoke' | 'reveal' | 'copy' | 'delete' | 'test' | null>(null);
   let fieldError = $state<string | null>(null);
@@ -106,9 +108,7 @@
     showPublicKey = false;
     revealedPublicKey = null;
     publicKey = '';
-    displayName = data.runtimeDetail?.runtime.label ?? '';
-    endpoint = data.runtimeDetail?.endpoint ?? '';
-    editingMetadata = false;
+    draft = null;
     deleteRuntimeConfirmation = '';
     busyAction = null;
     fieldError = null;
@@ -239,12 +239,9 @@
       return;
     }
     if (!workspace.data.permissions.manage_runtimes) publicKey = '';
-    // 削除結果不明のままtrustの再取得で後継登録に切り替わっても、旧設定を持ち越さない。
-    const replaced = removalLocked && detail.data.trust_key.binding_id !== pendingRemoval?.binding;
-    if (!editingMetadata || !workspace.data.permissions.manage_runtimes || replaced) {
-      displayName = detail.data.runtime.label;
-      endpoint = detail.data.endpoint ?? '';
-      editingMetadata = false;
+    // 読込み中のdataは元のrouteDataに戻る。何度交代しても、編集開始時の登録と直接比べる。
+    if (draft && (!workspace.data.permissions.manage_runtimes || !matchesRegistration(draft, detail.data))) {
+      draft = null;
     }
     recovery = {
       source, reason, auth, state: 'loaded',
@@ -252,22 +249,27 @@
     };
   }
 
+  function editRuntimeMetadata(): void {
+    const { workspaceId, runtimeId, runtimeDetail } = data;
+    const binding = runtimeDetail?.runtime.management.binding?.binding_id;
+    if (!runtimeDetail || !binding || binding !== runtimeDetail.trust_key.binding_id || removalLocked) return;
+    draft = { workspaceId, runtimeId, binding, displayName: runtimeDetail.runtime.label, endpoint: runtimeDetail.endpoint ?? '' };
+  }
+
   function cancelRuntimeMetadataEdit(): void {
-    displayName = data.runtimeDetail?.runtime.label ?? '';
-    endpoint = data.runtimeDetail?.endpoint ?? '';
-    editingMetadata = false;
+    draft = null;
     requestError = null;
   }
 
   async function saveRuntimeMetadata(event: SubmitEvent): Promise<void> {
     event.preventDefault();
-    // 設定更新にはexpected_binding_idがない。削除結果不明の旧設定を後継登録へ送らない。
-    if (busyAction !== null || unavailable || removalLocked || !data.runtimeDetail) return;
+    if (busyAction !== null || unavailable || removalLocked || !draft || !matchesRegistration(draft, data.runtimeDetail) ||
+        !data.workspace.permissions.manage_runtimes || !sameSession(data)) return;
 
     requestError = null;
     successMessage = null;
-    const normalizedDisplayName = displayName.trim();
-    const normalizedEndpoint = endpoint.trim();
+    const normalizedDisplayName = draft.displayName.trim();
+    const normalizedEndpoint = draft.endpoint.trim();
     if (!normalizedDisplayName) {
       requestError = 'Enter a Runtime label.';
       return;
@@ -286,7 +288,7 @@
       });
       if (!isCurrentRoute(operation)) return;
       successMessage = 'Runtime settings were updated.';
-      editingMetadata = false;
+      draft = null;
       await reloadAuthority();
     } catch (error) {
       if (!isCurrentRoute(operation)) return;
@@ -490,8 +492,9 @@
           if (error.status === 401 || error.status === 403 ||
               (error instanceof RuntimeRemovalError && error.issue === 'stale_binding')) hiddenDetail = source;
         }
-        if (error instanceof RuntimeRemovalError &&
-            (error.issue === 'active_workers' || error.issue === 'rejected')) pendingRemoval = null;
+        // 一般の拒否は既定Runtimeの検査など、登録世代の照合前にも返る。
+        // Workerによる拒否の両経路だけはexpected_binding_idの照合後に到達する。
+        if (error instanceof RuntimeRemovalError && error.issue === 'active_workers') pendingRemoval = null;
         reportRemoval(removalNotice(error));
         return;
       }
@@ -654,19 +657,19 @@
     {#if data.workspace.permissions.manage_runtimes && !runtime.management.built_in}
       <section class="runtime-detail-section" aria-labelledby="runtime-settings-heading">
         <h2 id="runtime-settings-heading">Runtime settings</h2>
-        {#if editingMetadata}
+        {#if draft && matchesRegistration(draft, detail)}
           <form class="runtime-trust-form" onsubmit={saveRuntimeMetadata}>
             <label for="runtime-display-name-input">Label</label>
             <input
               id="runtime-display-name-input"
-              bind:value={displayName}
+              bind:value={draft.displayName}
               autocomplete="off"
               disabled={busyAction !== null || removalLocked}
             />
             <label for="runtime-endpoint-input">Endpoint</label>
             <input
               id="runtime-endpoint-input"
-              bind:value={endpoint}
+              bind:value={draft.endpoint}
               inputmode="url"
               autocomplete="url"
               spellcheck="false"
@@ -689,8 +692,8 @@
             <button
               class="settings-secondary-action"
               type="button"
-              onclick={() => (editingMetadata = true)}
-              disabled={busyAction !== null || removalLocked}
+              onclick={editRuntimeMetadata}
+              disabled={busyAction !== null || removalLocked || !trust.binding_id || trust.binding_id !== runtime.management.binding?.binding_id}
             >Edit Runtime</button>
           </div>
         {/if}
