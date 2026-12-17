@@ -349,7 +349,7 @@ impl RuntimeWorkspaceRequestClient {
         &self,
         request: RuntimeWorkspaceRequest,
     ) -> Result<RuntimeWorkspaceResponse, RuntimeWorkspaceRequestError> {
-        self.execute_text_blocking(request, TextPolicy::Ordinary)
+        self.execute_text_blocking(TextPolicy::Ordinary, request)
     }
 
     pub(crate) fn execute_text_blocking(
