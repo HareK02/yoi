@@ -42,7 +42,7 @@
   let { data: incoming }: { data: PageData } = $props();
   // 通常読取は親の認証から先に始まる。競合の検証が終わるまでに開始したものは
   // 遅着しても権限を戻せない。同じ刻みは先行扱い。別の認証への遷移は妨げない。
-  let conflictRead = $state.raw<{ route: PageData; started: number; finished?: number } | null>(null);
+  let conflictRead = $state.raw<{ route: PageData; message: string; started: number; finished?: number } | null>(null);
   const routeData = $derived(conflictRead &&
     (conflictRead.finished === undefined || incoming.readStarted <= conflictRead.finished) &&
     incoming.workspaceId === conflictRead.route.workspaceId && incoming.runtimeId === conflictRead.route.runtimeId &&
@@ -58,13 +58,20 @@
   let pendingRemoval = $state.raw<Registration | null>(null);
   const removalLocked = $derived(pendingRemoval !== null && matchesRegistration(pendingRemoval, data.runtimeDetail));
   let hiddenDetail = $state.raw<PageData | null>(null);
-  // 競合後に重なった別の読取で、逆に失権・登録交代が見えた場合も古い権限を使わない。
-  const inconsistent = $derived(routeData !== incoming && conflictRead && incoming.readStarted >= conflictRead.started &&
-    hiddenDetail !== data && (incoming.runtimeDetail?.trust_key.binding_id !== data.runtimeDetail?.trust_key.binding_id ||
-      incoming.runtimeDetail?.runtime.management.binding?.binding_id !== data.runtimeDetail?.runtime.management.binding?.binding_id ||
-      (!incoming.workspace.permissions.manage_runtimes && data.workspace.permissions.manage_runtimes)));
+  // 親が先行しても、その待機中に競合を検証し終えることがある。親の古い認可で
+  // 上書きせず、後から読んだ別登録や失権とも両立しない場合はどちらも採用しない。
+  const inconsistent = $derived.by(() => {
+    if (!conflictRead || routeData === incoming || hiddenDetail === data) return false;
+    if (!incoming.workspace.permissions.manage_runtimes && data.workspace.permissions.manage_runtimes) return true;
+    return incoming.detailStarted >= conflictRead.started &&
+      (incoming.runtimeDetail?.trust_key.binding_id !== data.runtimeDetail?.trust_key.binding_id ||
+        incoming.runtimeDetail?.runtime.management.binding?.binding_id !== data.runtimeDetail?.runtime.management.binding?.binding_id);
+  });
   $effect(() => {
-    if (inconsistent && sameSession(data)) reportDetail('Runtime information changed during verification. Reload the page.');
+    if (inconsistent && conflictRead && sameSession(data)) {
+      hiddenDetail = data;
+      reportTrustFailure(conflictRead.message);
+    }
   });
   // 表示中の通知の有無とは独立に、取得開始時の認証が失効した遅着詳細を除外する。
   const unavailable = $derived(hiddenDetail === data || !sameSession(data) || inconsistent);
@@ -97,7 +104,7 @@
     const sameTarget = from && from.workspaceId === data.workspaceId && from.runtimeId === data.runtimeId;
     const continuing = sameTarget && sameSession(from) && sameSession(data);
     const binding = from?.runtimeDetail?.runtime.management.binding?.binding_id;
-    if (continuing && binding && from.runtimeDetail?.trust_key.binding_id === binding &&
+    if (continuing && !unavailable && binding && from.runtimeDetail?.trust_key.binding_id === binding &&
         data.workspace.permissions.manage_runtimes &&
         matchesRegistration({ workspaceId: from.workspaceId, runtimeId: from.runtimeId, binding }, data.runtimeDetail)) return;
     if (!sameTarget) busyAction = null;
@@ -233,17 +240,23 @@
     return currentResult(data);
   }
 
+  function reportTrustFailure(message: string) {
+    reportDetail(`${message} Could not verify Runtime trust. Reload the page.`);
+  }
+
   async function reloadTrust(reason: RuntimeTrustConflictKind): Promise<void> {
-    const read = { route: routeData, started: performance.now() };
+    const message = reason === 'stale_binding'
+      ? 'The Runtime binding changed.' : 'The key fingerprint is already in use.';
+    const read = { route: routeData, message, started: performance.now() };
     conflictRead = read;
     try {
-      await verifyTrust(data, reason);
+      await verifyTrust(data, message);
     } finally {
       conflictRead = { ...read, finished: performance.now() };
     }
   }
 
-  async function verifyTrust(source: PageData, reason: RuntimeTrustConflictKind): Promise<void> {
+  async function verifyTrust(source: PageData, message: string): Promise<void> {
     const { workspaceId, runtimeId } = source;
     hiddenDetail = source;
     publicKey = '';
@@ -252,8 +265,6 @@
     revealedPublicKey = null;
     connectionResult = null;
     connectionError = null;
-    const message = reason === 'stale_binding'
-      ? 'The Runtime binding changed.' : 'The key fingerprint is already in use.';
     reportDetail(message);
 
     // 詳細だけでは管理権限は分からず、どちらの応答にも認証参照はない。
@@ -261,17 +272,16 @@
     const init: RequestInit = { cache: 'no-store', signal: AbortSignal.timeout(30000) };
     const detail = (await _loadRuntimeDetail(fetch, workspaceId, runtimeId, init)).data;
     if (!currentResult(source)) return;
-    const failed = () => reportDetail(`${message} Could not verify Runtime trust. Reload the page.`);
-    if (!detail || detail.trust_key.binding_id !== detail.runtime.management.binding?.binding_id) return failed();
+    if (!detail || detail.trust_key.binding_id !== detail.runtime.management.binding?.binding_id) return reportTrustFailure(message);
     const workspace = (await loadJson(
       fetch, workspaceApiPath(workspaceId, '/workspace'), init, parseWorkspaceResponse,
       { diagnosticLabel: 'Workspace API', maxResponseBytes: 1024 * 1024 },
     )).data;
     if (!currentResult(source)) return;
-    if (workspace?.workspace_id !== workspaceId) return failed();
+    if (workspace?.workspace_id !== workspaceId) return reportTrustFailure(message);
     const session = await loadWhoami(init.signal ?? undefined).catch(() => null);
     if (!currentResult(source)) return;
-    if (!session) return failed();
+    if (!session) return reportTrustFailure(message);
     if (!sameActor(source, session)) {
       reportDetail('Your session changed. Reload the page.');
       return;
