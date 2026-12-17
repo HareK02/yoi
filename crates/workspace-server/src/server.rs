@@ -6264,7 +6264,21 @@ impl WorkspaceApi {
                     break;
                 }
                 Err(_) => break,
-                _ => tokio::time::sleep(std::time::Duration::from_millis(10)).await,
+                Ok(detail) => {
+                    #[cfg(not(test))]
+                    let _ = detail;
+                    #[cfg(test)]
+                    if let Some(observations) = self
+                        .backend_job_recovery
+                        .cleanup_run_observations
+                        .lock()
+                        .unwrap()
+                        .as_ref()
+                    {
+                        let _ = observations.try_send(detail.worker_state.is_some());
+                    }
+                    tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+                }
             }
         }
         Ok(())
@@ -55052,6 +55066,7 @@ mod tests {
             Option<Box<dyn FnOnce(&worker_runtime::identity::WorkerRef) + Send + 'static>>,
         >,
         before_snapshot: Mutex<Option<Box<dyn FnOnce() + Send>>>,
+        stop_entry: Mutex<Option<tokio::sync::oneshot::Sender<Option<String>>>>,
         input_request_ids: std::sync::Mutex<Vec<Option<String>>>,
         accept_restores: std::sync::atomic::AtomicBool,
         restore_failure:
@@ -55105,6 +55120,7 @@ mod tests {
                 cancel_failure: std::sync::Mutex::new(None),
                 input_hook: std::sync::Mutex::new(None),
                 before_snapshot: Mutex::new(None),
+                stop_entry: Mutex::new(None),
                 input_request_ids: std::sync::Mutex::new(Vec::new()),
                 accept_restores: std::sync::atomic::AtomicBool::new(false),
                 restore_failure: std::sync::Mutex::new(None),
@@ -55794,6 +55810,16 @@ mod tests {
                     "No fixture execution or matching stop receipt",
                 );
             };
+            if let Some(entry) = self.stop_entry.lock().unwrap().take() {
+                let _ = entry.send(
+                    execution
+                        .state
+                        .lock()
+                        .unwrap()
+                        .last_finished_submission_request_id
+                        .clone(),
+                );
+            }
             let shutdown_command_id = 1;
             if let Err(result) = execution.dispatch(protocol::Method::Shutdown {
                 command: protocol::WorkerCommandEnvelope::new(shutdown_command_id),

@@ -1641,33 +1641,40 @@ async fn backend_job_result_http_response_precedes_cleanup_until_tracked_run_fin
     .unwrap();
     assert_eq!(acceptance.job.state, BackendJobState::Finalizing);
     let bound = std::time::Duration::from_secs(5);
-    let hold_next_read = || {
-        let (entered, observing) = tokio::sync::oneshot::channel();
-        let (release, held) = std::sync::mpsc::channel();
-        *execution.before_snapshot.lock().unwrap() = Some(Box::new(move || {
-            let _ = entered.send(());
-            // Dropping the sender on failure releases this dedicated cleanup lane.
-            let _ = held.recv_timeout(bound);
-        }));
-        (release, observing)
-    };
-    let (release_first, observing) = hold_next_read();
-    claim.add_permits(1);
+    let (entered, observing) = tokio::sync::oneshot::channel();
+    let (release, held) = std::sync::mpsc::channel();
+    *execution.before_snapshot.lock().unwrap() = Some(Box::new(move || {
+        let _ = entered.send(());
+        // Dropping the sender on failure releases the independent state read.
+        let _ = held.recv_timeout(bound);
+    }));
+    let (observations, mut waiting) = tokio::sync::mpsc::channel(4);
+    *api.backend_job_recovery
+        .cleanup_run_observations
+        .lock()
+        .unwrap() = Some(observations);
+    let (entry, mut stop_entry) = tokio::sync::oneshot::channel();
+    *execution.stop_entry.lock().unwrap() = Some(entry);
+    let observer_api = api.clone();
+    let observer_worker = worker.clone();
+    let read = tokio::task::spawn_blocking(move || observer_api.runtime.worker(&observer_worker));
     tokio::time::timeout(bound, observing)
         .await
-        .expect("claimed cleanup must observe the tracked run before stopping it")
+        .unwrap()
         .unwrap();
+    claim.add_permits(1);
 
-    // WorkerDetails is a nonblocking projection: under another state read it
-    // can omit worker_state even though the owner is running. Reproduce that
-    // read here, then witness a second cleanup read without having sent finish.
-    assert!(api.runtime.worker(&worker).unwrap().worker_state.is_none());
-    let (release, observing_again) = hold_next_read();
-    release_first.send(()).unwrap();
-    tokio::time::timeout(bound, observing_again)
-        .await
-        .expect("cleanup must keep waiting while this run has not finished")
-        .unwrap();
+    // The independent read owns the actual operation lock. Only the production
+    // run-wait branch emits these observations; Stop's preflight cannot emit one.
+    for _ in 0..2 {
+        tokio::select! {
+            biased;
+            stopped = &mut stop_entry => panic!("Stop entered before the tracked finish: {stopped:?}"),
+            observation = tokio::time::timeout(bound, waiting.recv()) => {
+                assert_eq!(observation.expect("cleanup must keep waiting"), Some(false));
+            }
+        }
+    }
     let worker_ref = worker_runtime::identity::WorkerRef::try_from(&worker).unwrap();
     let snapshot = execution
         .contexts
@@ -1706,11 +1713,19 @@ async fn backend_job_result_http_response_precedes_cleanup_until_tracked_run_fin
             flow: protocol::WorkerFlowObservation::Unavailable,
             state_sequence: 0,
             last_command_id: 0,
-            last_finished_submission_request_id: Some(runtime_run_id),
+            last_finished_submission_request_id: Some(runtime_run_id.clone()),
             state: protocol::WorkerState::Idle,
         },
     );
     release.send(()).unwrap();
+    read.await.unwrap().unwrap();
+    assert_eq!(
+        tokio::time::timeout(bound, stop_entry)
+            .await
+            .unwrap()
+            .unwrap(),
+        Some(runtime_run_id)
+    );
     wait_for_backend_job_worker_cleanup(
         &api,
         &request.job_id,
