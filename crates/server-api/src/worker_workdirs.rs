@@ -160,6 +160,63 @@ pub struct ManagedWorkerWorkdirOperation {
     pub workspace_id: String,
     pub request: ManagedWorkerWorkdirMutationRequest,
     pub state: ManagedWorkerWorkdirOperationState,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_attempt: Option<ChangeAttempt>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub runtime_observation: Option<ChangeObservation>,
+}
+
+/// Historical follow-up failure, not a retry decision. A confirmed Runtime
+/// checkpoint does not certify the canonical link or release the Server fence.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct ChangeAttempt {
+    pub stage: ChangeStage,
+    pub cause: protocol::control_failure::RuntimeControlCause,
+    pub confirmed: Option<RuntimeCheckpoint>,
+    /// True when recording the diagnostic itself could not be confirmed.
+    pub save_unconfirmed: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum ChangeStage {
+    DispatchIntent,
+    Reservation,
+    ControlRecheck,
+    Application,
+    Observation,
+    ResourceRecheck,
+    LinkCommit,
+    SessionClose,
+    Settlement,
+    ReleaseCommit,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum RuntimeCheckpoint {
+    ReservationRejected,
+    Reserved,
+    AppliedReleaseUnconfirmed,
+    AppliedReleaseConfirmed,
+}
+
+/// Independent exact-child observation. No missing record or read error
+/// negates an earlier checkpoint or proves that a dispatch did not happen.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(tag = "result", rename_all = "snake_case", deny_unknown_fields)]
+pub enum ChangeObservation {
+    Confirmed {
+        checkpoint: RuntimeCheckpoint,
+    },
+    AdmissionPending,
+    NoMatchingReceipt,
+    RequestConflict,
+    InvalidSavedChild,
+    Unavailable {
+        cause: protocol::control_failure::RuntimeControlCause,
+    },
 }
 
 /// A reference read, not a partial mutation or an exact-retry key. A correlation
@@ -202,6 +259,10 @@ pub enum ChangeCheckpoint {
 pub struct ChangeEvidence {
     pub change_operation_id: String,
     pub checkpoint: ChangeCheckpoint,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_attempt: Option<ChangeAttempt>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub runtime_observation: Option<ChangeObservation>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

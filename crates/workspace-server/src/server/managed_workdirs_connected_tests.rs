@@ -30,6 +30,7 @@ struct RuntimeState {
     calls: Vec<&'static str>,
     lose_apply_ack: bool,
     lose_reserve_ack: bool,
+    disconnect: bool,
 }
 
 /// The ordinary deterministic Runtime supplies Worker creation/lookup/Restore;
@@ -360,6 +361,12 @@ impl WorkspaceWorkerRuntime for ConnectionRuntime {
         let generation = self.generation(worker);
         let mut state = self.state.lock().unwrap();
         state.calls.push("observe_operation");
+        if state.disconnect {
+            return host::RuntimeAttachmentOperationObservation {
+                observation: None,
+                cause: Some(protocol::control_failure::RuntimeControlCause::TransportFailed),
+            };
+        }
         let result = state
             .receipts
             .iter()
@@ -878,6 +885,11 @@ async fn production_subject_spawn_ticket_addition_public_upgrade_and_exact_repla
         "exact replay returns the saved connection lifetime despite stale original CAS"
     );
     assert_eq!(f.status(&mutation).await, Some(applied.clone()));
+    assert_eq!(
+        f.runtime.calls(),
+        calls,
+        "exact replay/status are journal only"
+    );
     let (status, body) = f
         .public(
             &f.source,
@@ -888,12 +900,12 @@ async fn production_subject_spawn_ticket_addition_public_upgrade_and_exact_repla
     assert_eq!(status, StatusCode::OK, "{body}");
     assert_eq!(
         body,
-        json!({"target":f.target(),"removal":null,"change":{"change_operation_id":mutation.operation_id,"checkpoint":"applied_release_confirmed"}})
+        json!({"target":f.target(),"removal":null,"change":{"change_operation_id":mutation.operation_id,"checkpoint":"applied_release_confirmed","runtime_observation":{"result":"confirmed","checkpoint":"applied_release_unconfirmed"}}})
     );
     assert_eq!(
         f.runtime.calls(),
-        calls,
-        "terminal replay/status do not dispatch, reserve or settle twice"
+        [calls, vec!["observe_operation"]].concat(),
+        "the reference read only observes the saved child"
     );
     assert!(f.runtime.state.lock().unwrap().reservations.is_empty());
     let attachments = f.runtime.inner.logical_attachments(&f.child.worker_id);
@@ -1373,4 +1385,33 @@ async fn retired_worker_assignment_cannot_create_a_new_compound_resource_intent(
     assert_eq!(f.ticket_snapshot(), before);
     assert_eq!(f.current_link("checkout"), link);
     assert_eq!(f.runtime.calls(), calls);
+}
+
+#[tokio::test]
+async fn signed_change_evidence_distinguishes_lost_apply_from_current_read_failure() {
+    let f = Fixture::new(true).await;
+    let mutation = f.upgrade("lost-apply").await;
+    f.runtime.state.lock().unwrap().lose_apply_ack = true;
+    let unknown = f.change(&mutation).await;
+    let query = json!({"target":mutation.target,"change_operation_id":mutation.operation_id});
+    for disconnect in [false, true] {
+        f.runtime.state.lock().unwrap().disconnect = disconnect;
+        let (status, body) = f.public(&f.source, "evidence", query.clone()).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let change = &body["change"];
+        assert_eq!(change["checkpoint"], "application_unknown", "{body}");
+        assert_eq!(change["last_attempt"]["stage"], "application");
+        assert_eq!(change["last_attempt"]["confirmed"], "reserved");
+        let observed = &change["runtime_observation"];
+        if disconnect {
+            assert_eq!(observed["cause"], "transport_failed");
+        } else {
+            assert_eq!(observed["checkpoint"], "applied_release_unconfirmed");
+        }
+        assert!(!body.to_string().contains("generation"));
+    }
+    assert_eq!(f.status(&mutation).await, Some(unknown));
+    assert_eq!(f.runtime.count("reserve"), 1);
+    assert_eq!(f.runtime.count("apply"), 1);
+    assert_eq!(f.runtime.count("settle"), 0);
 }
