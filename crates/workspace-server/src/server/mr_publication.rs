@@ -181,6 +181,9 @@ fn workdir_problem(error: ApiError) -> &'static str {
         },
         Error::MergeRequest(MergeRequestError::Conflict(reason)) => {
             match reason.split(':').next() {
+                Some(
+                    "merge_request_source_workdir_missing" | "source_workdir_repository_mismatch",
+                ) => "Not dispatched: no usable source connection",
                 Some("merge_request_source_connection_busy") => {
                     "Not dispatched: Workdir connection busy"
                 }
@@ -461,6 +464,33 @@ fn confirm(
             "Repository provider returned a non-UTF-8 ref observation" => {
                 "Not published: invalid provider ref response"
             }
+            "Git Repository exceeds Runtime object or storage limits" => {
+                "Not published: Runtime object or storage limit exceeded"
+            }
+            "operation-scoped SSH credential and host-trust authority has expired" => {
+                "Not published: SSH access expired"
+            }
+            "operation-scoped SSH credential or host-trust authority is invalid" => {
+                "Not published: invalid SSH access"
+            }
+            "operation-scoped Repository access could not be prepared" => {
+                "Not published: repository access preparation failed"
+            }
+            "Publication requires Repository write access" => {
+                "Not published: current repository write access required"
+            }
+            "Repository SSH access authority does not match the requested Repository source"
+            | "SSH Repository source does not match the operation-scoped host-trust authority" => {
+                "Not published: repository access binding mismatch"
+            }
+            "A filesystem resource is busy or changed during removal. Release the resource and retry." => {
+                "Not published: Workdir resource busy or changed"
+            }
+            "working directory working_directory is not active"
+            | "working directory working_directory was not found"
+            | "working directory working_directory record is invalid; backend-private path details were omitted" => {
+                "Not published: Workdir binding unavailable"
+            }
             _ => "Not published: Runtime declined publication",
         }),
         RepositoryPublicationOutcome::Unknown {} => {
@@ -730,6 +760,21 @@ mod tests {
 
     #[test]
     fn unavailable_workdir_does_not_disclose_unrecognized_codes_or_messages() {
+        for code in [
+            "merge_request_source_workdir_missing",
+            "source_workdir_repository_mismatch",
+        ] {
+            let conflict = MergeRequestError::Conflict(format!("{code}: private"));
+            assert_eq!(
+                workdir_problem(conflict.into()),
+                "Not dispatched: no usable source connection"
+            );
+        }
+        let unknown = MergeRequestError::Conflict("private".into());
+        assert_eq!(
+            workdir_problem(unknown.into()),
+            "Not dispatched: Workdir unavailable"
+        );
         let error = Error::RuntimeOperationFailed {
             runtime_id: "private".into(),
             code: "source_workdir_dirty-private".into(),
@@ -771,6 +816,26 @@ mod tests {
             },
         };
         for (reason, expected) in [
+            (
+                "Git Repository exceeds Runtime object or storage limits",
+                "Not published: Runtime object or storage limit exceeded",
+            ),
+            (
+                "operation-scoped SSH credential and host-trust authority has expired",
+                "Not published: SSH access expired",
+            ),
+            (
+                "operation-scoped SSH credential or host-trust authority is invalid",
+                "Not published: invalid SSH access",
+            ),
+            (
+                "operation-scoped Repository access could not be prepared",
+                "Not published: repository access preparation failed",
+            ),
+            (
+                "operation-scoped Repository access could not be prepared: private",
+                "Not published: Runtime declined publication",
+            ),
             (
                 "Repository provider did not return the requested ref",
                 "Not published: provider did not return the requested ref",
