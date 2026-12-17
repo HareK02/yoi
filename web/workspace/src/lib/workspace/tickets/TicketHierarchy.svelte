@@ -5,6 +5,7 @@
     TicketDetail,
   } from "#lib/generated/ticket-api.ts";
   import { createTicketParentClient } from "#lib/workspace/api/ticket-parent.ts";
+  import { browserSession } from "#lib/workspace/auth/session-state.ts";
   import { ticketHref } from "#lib/workspace/resource-links.ts";
   import {
     MAX_VISIBLE_CHILDREN,
@@ -18,17 +19,33 @@
     // 共通invalidate用。参照が変わると再取得し、ticketの参照更新も同様に扱う。
     refreshToken?: unknown;
   } = $props();
+  // Bind recovery to the admitted authentication, not just this tab. A
+  // different login requires fresh page data; don't reuse a prior snapshot.
+  function principal() {
+    const session = browserSession.snapshot;
+    if (browserSession.verifiedGeneration === null || session.kind !== "ready" ||
+      !session.value.actor || !session.value.authentication_reference) return null;
+    return JSON.stringify([session.value.actor.account_id, session.value.authentication_reference]);
+  }
+  const owner = principal();
+  const storageKey = (key: string) => JSON.stringify([owner, key]);
   const controller = new TicketParentController(
     createTicketParentClient(),
     {
-      getItem: (key) => sessionStorage.getItem(key),
-      setItem: (key, value) => sessionStorage.setItem(key, value),
-      removeItem: (key) => sessionStorage.removeItem(key),
+      getItem: (key) => sessionStorage.getItem(storageKey(key)),
+      setItem: (key, value) => sessionStorage.setItem(storageKey(key), value),
+      removeItem: (key) => sessionStorage.removeItem(storageKey(key)),
     },
   );
   let mounted = $state(false);
   onMount(() => {
-    mounted = true;
+    return browserSession.subscribe(() => {
+      mounted = owner !== null && principal() === owner;
+      if (!mounted) {
+        selectedIdentity = "";
+        controller.suspend();
+      }
+    });
   });
   let query = $state("");
   let reference = $state("");
@@ -134,6 +151,7 @@
   }
   async function changeParent(parent: typeof selected): Promise<void> {
     const identity = selectedIdentity;
+    if (!owner || principal() !== owner) return;
     await controller.change(parent, crypto.randomUUID());
     if (identity !== selectedIdentity || !$controller.saved || $controller.pending) {
       return;
@@ -152,7 +170,7 @@
   }
 </script>
 
-{#if $controller.workspaceId === workspaceId && $controller.ticketId === routeTicketId && ticket.id === routeTicketId}
+{#if mounted && $controller.workspaceId === workspaceId && $controller.ticketId === routeTicketId && ticket.id === routeTicketId}
   <section
     class="ticket-detail-section ticket-hierarchy"
     aria-label="Parent and children"
@@ -214,12 +232,12 @@
     {/if}
     {#if $controller.pending}
       <p>Unresolved parent operation retained. New changes are blocked.</p>
-      {#if $controller.canSetParent}
+      {#if $controller.canSetParent && $controller.parent && !$controller.parentError}
         <button
           class="workspace-secondary-button"
           type="button"
           disabled={$controller.saving || $controller.loadingParent}
-          onclick={() => void controller.retry()}
+          onclick={() => principal() === owner && void controller.retry()}
         >Retry exact parent operation</button>
       {/if}
       <button
@@ -242,10 +260,7 @@
           not prove failure.
         </p>
       {/if}
-      <details>
-        <summary>Retained parent request</summary>
-        <pre>{$controller.pending.operation.body}</pre>
-      </details>
+
     {/if}
     {#if editing && $controller.canSetParent}
       <div class="parent-editor" role="group" aria-label="Edit parent">
@@ -476,9 +491,5 @@
   .parent-candidate input {
     width: auto;
     flex: none;
-  }
-  pre {
-    white-space: pre-wrap;
-    overflow-wrap: anywhere;
   }
 </style>

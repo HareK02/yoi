@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { HttpResponseError } from "#lib/workspace/api/http.ts";
   import type { TicketEventDetail } from "#lib/generated/ticket-api.ts";
   import RichMarkdown from "#lib/workspace/console/RichMarkdown.svelte";
   import { conversationPostContext } from "#lib/workspace/api/ticket-conversation.ts";
@@ -81,7 +82,7 @@
       observed = null;
     } catch (cause) {
       const message = cause instanceof Error ? cause.message : String(cause);
-      error = /\(409\)/.test(message)
+      error = cause instanceof HttpResponseError && cause.status === 409
         ? `Post update conflict. Your draft is preserved. Load the current post before editing again. ${message}`
         : `Post save was not confirmed. Your draft is preserved; read the current post before retrying. ${message}`;
       reconcile = true;

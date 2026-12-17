@@ -1257,6 +1257,26 @@ impl ScopedWorkdirSession {
     }
 }
 
+/// Forward an already authorized binary read in the coordinate system of the
+/// next session. Verify the echoed path before restoring caller coordinates:
+/// otherwise a valid hash for a different file would pass downstream checks.
+pub async fn read_bytes_at_mapped_path(
+    session: &dyn WorkdirSession,
+    mut request: ReadBytesRequest,
+    mapped_path: FsPath,
+) -> Result<ReadBytesResult, WorkdirError> {
+    let caller_path = std::mem::replace(&mut request.path, mapped_path.clone());
+    let mut result = session.read_bytes(request).await?;
+    if result.path != mapped_path {
+        return Err(
+            WorkdirError::Transport("binary read returned a mismatched path".into())
+                .with_failure_reason(crate::WorkdirFailureReason::OperationResultMismatch),
+        );
+    }
+    result.path = caller_path;
+    Ok(result)
+}
+
 #[async_trait]
 impl WorkdirSession for ScopedWorkdirSession {
     fn attachment_connection_id(&self) -> Option<&str> {
@@ -1549,19 +1569,12 @@ impl WorkdirSession for ScopedWorkdirSession {
         Ok(result)
     }
 
-    async fn read_bytes(
-        &self,
-        mut request: ReadBytesRequest,
-    ) -> Result<ReadBytesResult, WorkdirError> {
-        let caller_path = request.path.clone();
+    async fn read_bytes(&self, request: ReadBytesRequest) -> Result<ReadBytesResult, WorkdirError> {
         let path = self
             .resolve_operation_path(&request.path, WorkdirToolScopePermission::Read)
             .await?;
         self.ensure_read(&path, WorkdirSessionCapability::Read)?;
-        request.path = path;
-        let mut result = self.source.read_bytes(request).await?;
-        result.path = caller_path;
-        Ok(result)
+        read_bytes_at_mapped_path(self.source.as_ref(), request, path).await
     }
 
     async fn write(&self, mut request: WriteRequest) -> Result<WriteResult, WorkdirError> {

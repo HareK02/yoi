@@ -401,17 +401,11 @@ impl WorkdirSession for AuthorizedWorkdirSession {
         .await
     }
 
-    async fn read_bytes(
-        &self,
-        mut request: ReadBytesRequest,
-    ) -> Result<ReadBytesResult, WorkdirError> {
+    async fn read_bytes(&self, request: ReadBytesRequest) -> Result<ReadBytesResult, WorkdirError> {
         let path = request.path.clone();
         self.with_authorized(READ, &path, false, |session, root, _| async move {
-            let original = request.path.clone();
-            request.path = relative_path(&root, &request.path)?;
-            let mut result = session.read_bytes(request).await?;
-            result.path = original;
-            Ok(result)
+            let mapped = relative_path(&root, &request.path)?;
+            workdir::read_bytes_at_mapped_path(session.as_ref(), request, mapped).await
         })
         .await
     }

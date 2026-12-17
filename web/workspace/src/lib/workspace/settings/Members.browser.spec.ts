@@ -12,12 +12,13 @@ function boundary(options: { listStatus?: number; saveStatus?: number; unknown?:
   const fetcher = vi.fn<typeof fetch>().mockImplementation(async (input, init) => {
     const path = String(input);
     if (init?.method === 'POST' || init?.method === 'DELETE') {
+      const { operation_key } = JSON.parse(String(init.body));
       if (options.unknown) throw new TypeError('offline');
       if (options.saveStatus) return new Response(null, { status: options.saveStatus });
-      if (init.method === 'POST') members = [...members, { ...member, account_id: 'bob-account', handle: 'bob', display_name: 'Bob Example', membership_key: 'membership-bob' }];
+      if (init.method === 'POST') members = [...members, { ...member, account_id: 'bob-account', handle: 'bob', display_name: 'Bob Example', membership_key: operation_key }];
       else members = members.filter(m => m.account_id !== 'member-account');
-      changeKey = 'change-new';
-      return Response.json({ workspace_id: 'workspace-a', account_id: init.method === 'POST' ? 'bob-account' : 'member-account', membership_key: init.method === 'POST' ? 'membership-bob' : null, membership_change_key: changeKey, present: init.method === 'POST', replayed: false });
+      changeKey = operation_key;
+      return Response.json({ workspace_id: 'workspace-a', account_id: init.method === 'POST' ? 'bob-account' : 'member-account', membership_key: init.method === 'POST' ? operation_key : null, membership_change_key: changeKey, present: init.method === 'POST', replayed: false });
     }
     if (!path.startsWith('/api/w/workspace-a/members')) throw new Error(`Unexpected path ${path}`);
     if (options.listStatus) return new Response(null, { status: options.listStatus });
@@ -57,12 +58,14 @@ for (const options of [{ saveStatus: 409 }, { unknown: true }]) test(`failed/unk
   const fetcher = boundary(options); render(Members, { workspaceId: 'workspace-a' });
   await screen.findByText('Alice Example');
   await fireEvent.click(screen.getByRole('button', { name: 'Remove @alice' }));
-  await screen.findByRole('alert');
+  expect((await screen.findByRole('alert')).textContent).toContain('could not be confirmed');
   expect(screen.getByText('Alice Example')).toBeTruthy();
   expect((screen.getByRole('button', { name: 'Remove @alice' }) as HTMLButtonElement).disabled).toBe(true);
   expect(fetcher.mock.calls.filter(([, init]) => init?.method === 'DELETE')).toHaveLength(1);
   await fireEvent.click(screen.getByRole('button', { name: 'Reload members' }));
-  await waitFor(() => expect((screen.getByRole('button', { name: 'Remove @alice' }) as HTMLButtonElement).disabled).toBe(false));
+  await screen.findByText(/does not confirm your change/);
+  expect((screen.getByRole('button', { name: 'Remove @alice' }) as HTMLButtonElement).disabled).toBe(true);
+  expect(fetcher.mock.calls.filter(([, init]) => init?.method === 'DELETE')).toHaveLength(1);
 });
 test('session change clears previously loaded member data on authorization loss', async () => {
   const options = { listStatus: 0 };
@@ -103,4 +106,92 @@ test('late response from previous Workspace cannot replace current denied state'
   await new Promise(r => setTimeout(r, 0));
   expect(screen.queryByText('Workspace owner')).toBeNull();
   expect(screen.queryByRole('button', { name: 'Add member' })).toBeNull();
+});
+
+for (const adding of [true, false]) test(`ambiguous membership change confirms only the original key and target, add=${adding}`, async () => {
+  let key = '';
+  let reads = 0;
+  let writes = 0;
+  vi.stubGlobal('fetch', vi.fn<typeof fetch>().mockImplementation(async (_input, init) => {
+    if (init?.method === 'POST' || init?.method === 'DELETE') {
+      writes++;
+      const request = JSON.parse(String(init.body));
+      if (adding && request.account_handle !== 'bob') return new Response(null, { status: 400 });
+      key = request.operation_key;
+      return new Response('PRIVATE', { status: 409 });
+    }
+    reads++;
+    const bob = { ...member, account_id: 'bob-account', handle: 'bob', membership_key: key };
+    const members = reads === 1 || reads === 3 ? [owner, member] : adding ? [owner, member, bob] : [owner];
+    return Response.json({ workspace_id: 'workspace-a', membership_change_key: reads < 3 ? 'other' : key, members, next_after_account_id: null });
+  }));
+  render(Members, { workspaceId: 'workspace-a' });
+  await screen.findByText('Alice Example');
+  if (adding) {
+    await fireEvent.click(screen.getByRole('button', { name: 'Add member' }));
+    await fireEvent.input(screen.getByLabelText('Account ID (handle)'), { target: { value: ' BoB ' } });
+  }
+  await fireEvent.click(screen.getByRole('button', { name: adding ? 'Add member' : 'Remove @alice' }));
+  await screen.findByRole('alert');
+  for (let i = 0; i < 2; i++) {
+    await fireEvent.click(screen.getByRole('button', { name: 'Reload members' }));
+    await screen.findByText(/does not confirm your change/);
+    expect(screen.getByRole('button', { name: 'Add member' }).hasAttribute('disabled')).toBe(true);
+  }
+  await fireEvent.click(screen.getByRole('button', { name: 'Reload members' }));
+  await screen.findByText(/Change confirmed/);
+  expect(writes).toBe(1);
+});
+
+test.each([
+  { status: 400, verified: true },
+  { status: 404, verified: true },
+  { status: 409, verified: true },
+  { status: 400, verified: false },
+  { status: 404, verified: false },
+  { status: 409, verified: false },
+])('only a verified member rejection permits correction ($status, verified=$verified)', async ({ status, verified }) => {
+  let reads = 0;
+  let writes = 0;
+  vi.stubGlobal('fetch', vi.fn<typeof fetch>().mockImplementation(async (_input, init) => {
+    if (init?.method === 'POST') {
+      writes++;
+      const error = status === 400 ? 'Bad Request' : status === 404 ? 'Not Found' : 'Conflict';
+      const diagnostics = status === 400 ? [{ code: 'invalid_handle', severity: 'error', message: 'PRIVATE' }] : [];
+      return Response.json({ error: verified ? error : 'Unexpected', message: 'PRIVATE', diagnostics }, { status });
+    }
+    if (++reads === 2) return new Response(null, { status: 403 });
+    return Response.json({ workspace_id: 'workspace-a', membership_change_key: 'original', members: [owner], next_after_account_id: null });
+  }));
+  render(Members, { workspaceId: 'workspace-a' });
+  const add = () => screen.getByRole('button', { name: 'Add member' });
+  await screen.findByText('Workspace owner');
+  await fireEvent.click(add());
+  const input = screen.getByLabelText('Account ID (handle)');
+  await fireEvent.input(input, { target: { value: 'a.b' } });
+  await fireEvent.click(add());
+  await screen.findByText(/underscores or hyphens/);
+  expect(writes).toBe(0);
+  await fireEvent.input(input, { target: { value: 'bob' } });
+  await fireEvent.click(add());
+  await screen.findByText(!verified ? /could not be confirmed/ : status === 400 ? /handle is invalid/ : status === 404 ? /Account not found/ : /Membership conflict/);
+  expect(screen.getByRole('alert').textContent).not.toContain('PRIVATE');
+  expect(add().hasAttribute('disabled')).toBe(!verified || status !== 400);
+  if (!verified || status !== 400) {
+    await fireEvent.click(screen.getByRole('button', { name: 'Reload members' }));
+    await screen.findByText(/Only the Workspace owner/);
+    expect(screen.queryByRole('button', { name: 'Add member' })).toBeNull();
+    window.dispatchEvent(new Event(SESSION_CHANGED_EVENT));
+    await screen.findByText('Workspace owner');
+    expect(add().hasAttribute('disabled')).toBe(!verified);
+    if (verified) await fireEvent.click(add());
+    else await screen.findByText(/does not confirm your change/);
+  }
+  if (verified) {
+    const editable = screen.getByLabelText('Account ID (handle)') as HTMLInputElement;
+    expect(editable.disabled).toBe(false);
+    await fireEvent.input(editable, { target: { value: 'carol' } });
+    expect(editable.value).toBe('carol');
+  }
+  expect(writes).toBe(1);
 });
