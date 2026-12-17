@@ -14,7 +14,7 @@
 //! Ticket mutation, or approval capability. SubWorker completion notifications contain no transcript;
 //! they prompt inspection rather than substitute for reading the committed Session.
 
-use std::sync::Arc;
+use std::{cell::OnceCell, sync::Arc};
 
 pub(crate) mod self_session;
 use crate::worker::WorkspaceClientError;
@@ -23,7 +23,7 @@ use workdir::diagnostic::OperationRef;
 
 #[cfg(test)]
 use agen::Item;
-use agen::tool::{Tool, ToolDefinition, ToolError, ToolMeta, ToolOutput};
+use agen::tool::{Tool, ToolDefinition, ToolError, ToolExecutionContext, ToolMeta, ToolOutput};
 use async_trait::async_trait;
 use schemars::JsonSchema;
 use serde::Deserialize;
@@ -52,15 +52,39 @@ const OBSERVATION_INSTRUCTION_ID: &str = "worker-observation.policy";
 const OBSERVATION_PROMPT_REF: &str = "common.worker_observation";
 
 tokio::task_local! {
-    static OBSERVATION_REF: OperationRef;
+    static OBSERVATION_DIAGNOSTIC: ObservationDiagnostic;
+}
+
+#[derive(Default)]
+struct ObservationDiagnostic {
+    logical_call_id: Option<String>,
+    reference: OnceCell<String>,
+}
+
+impl ObservationDiagnostic {
+    fn failure_ref(&self) -> &str {
+        self.reference.get_or_init(|| {
+            // The Host supplies the public ToolCall entry ID. Never echo the
+            // provider call ID, a target identifier, or an upstream request ref.
+            if let Some(id) = &self.logical_call_id
+                && let Ok(uuid) = uuid::Uuid::parse_str(id)
+                && uuid.get_version_num() == 7
+                && uuid.get_variant() == uuid::Variant::RFC4122
+                && uuid
+                    .hyphenated()
+                    .encode_lower(&mut uuid::Uuid::encode_buffer())
+                    == id.as_str()
+            {
+                return id.clone();
+            }
+            OperationRef::fresh().to_string()
+        })
+    }
 }
 
 // Correlate the public opaque reference with closed operational fields only.
 // Neither provider strings nor subject identifiers belong in this event.
 pub(super) fn authorization_failure(stage: &'static str, error: &WorkspaceClientError) {
-    let reference = OBSERVATION_REF
-        .try_with(|r| *r)
-        .unwrap_or_else(|_| OperationRef::fresh());
     let mut request_ref = None;
     let mut status = None;
     let reason = match error {
@@ -87,8 +111,25 @@ pub(super) fn authorization_failure(stage: &'static str, error: &WorkspaceClient
         WorkspaceClientError::Unavailable(_) => "unavailable",
         _ => "request_failed",
     };
-    tracing::warn!(event = "worker_observation_authorization_failed", observation_ref = %reference,
-        stage, reason, status, ?request_ref, "Worker observation not authorized");
+    let log = |reference: Option<&str>| {
+        tracing::warn!(
+            event = "worker_observation_authorization_failed",
+            observation_ref = reference,
+            stage,
+            reason,
+            status,
+            ?request_ref,
+            "Worker observation not authorized"
+        );
+    };
+    // Direct provider checks have no public Tool result to correlate. Keep the
+    // stage and any existing upstream request ref without issuing a new ID.
+    if OBSERVATION_DIAGNOSTIC
+        .try_with(|diagnostic| log(Some(diagnostic.failure_ref())))
+        .is_err()
+    {
+        log(None);
+    }
 }
 
 fn hidden_authorization(
@@ -597,10 +638,16 @@ impl Tool for ViewSessionOverviewTool {
     async fn execute(
         &self,
         input_json: &str,
-        _context: agen::tool::ToolExecutionContext,
+        context: ToolExecutionContext,
     ) -> Result<ToolOutput, ToolError> {
         let params: ViewSessionOverviewParams = parse_input("ViewSessionOverview", input_json)?;
-        let view = latest_view(&*self.provider, self.self_reader.as_ref(), &params.target).await?;
+        let view = latest_view(
+            &*self.provider,
+            self.self_reader.as_ref(),
+            &params.target,
+            context.logical_call_id,
+        )
+        .await?;
         let limit = bounded_limit(params.limit);
         let entries = view
             .overview()
@@ -644,10 +691,16 @@ impl Tool for SearchSessionEntriesTool {
     async fn execute(
         &self,
         input_json: &str,
-        _context: agen::tool::ToolExecutionContext,
+        context: ToolExecutionContext,
     ) -> Result<ToolOutput, ToolError> {
         let params: SearchSessionEntriesParams = parse_input("SearchSessionEntries", input_json)?;
-        let view = latest_view(&*self.provider, self.self_reader.as_ref(), &params.target).await?;
+        let view = latest_view(
+            &*self.provider,
+            self.self_reader.as_ref(),
+            &params.target,
+            context.logical_call_id,
+        )
+        .await?;
         let from = params.from.as_deref().map(parse_entry_ref).transpose()?;
         let through = params.through.as_deref().map(parse_entry_ref).transpose()?;
         let entries = view
@@ -699,7 +752,7 @@ impl Tool for ReadSessionEntryTool {
     async fn execute(
         &self,
         input_json: &str,
-        _context: agen::tool::ToolExecutionContext,
+        context: ToolExecutionContext,
     ) -> Result<ToolOutput, ToolError> {
         let params: ReadSessionEntryParams = parse_input("ReadSessionEntry", input_json)?;
         let entry_ref = parse_entry_ref(&params.entry_ref)?;
@@ -712,7 +765,13 @@ impl Tool for ReadSessionEntryTool {
                 )));
             }
         };
-        let view = latest_view(&*self.provider, self.self_reader.as_ref(), &params.target).await?;
+        let view = latest_view(
+            &*self.provider,
+            self.self_reader.as_ref(),
+            &params.target,
+            context.logical_call_id,
+        )
+        .await?;
         let read = view.read(
             ReadSelector::Id(entry_ref.as_str()),
             ReadOptions {
@@ -759,6 +818,7 @@ async fn latest_view(
     provider: &dyn WorkerObservationProvider,
     self_reader: Option<&SelfSessionReader>,
     target: &SessionReadTarget,
+    logical_call_id: Option<String>,
 ) -> Result<SessionCapture, ToolError> {
     let remote = match target {
         SessionReadTarget::CurrentSession {} => {
@@ -783,11 +843,20 @@ async fn latest_view(
             }
         }
     };
-    let reference = OperationRef::fresh();
-    let capture = OBSERVATION_REF
-        .scope(reference, provider.capture_worker_session(&remote))
-        .await
-        .map_err(|error| tool_error(error, reference))?;
+    let diagnostic = ObservationDiagnostic {
+        logical_call_id,
+        ..Default::default()
+    };
+    let capture = OBSERVATION_DIAGNOSTIC
+        .scope(diagnostic, async {
+            provider
+                .capture_worker_session(&remote)
+                .await
+                .map_err(|error| {
+                    OBSERVATION_DIAGNOSTIC.with(|diagnostic| tool_error(error, diagnostic))
+                })
+        })
+        .await?;
     // Observation providers expose a stable subject scope rather than a raw
     // Session handle. This scope is never used to select recording material.
     SessionCapture::from_session_snapshot(
@@ -827,11 +896,12 @@ fn bounded_limit(limit: Option<usize>) -> usize {
     limit.unwrap_or(DEFAULT_PAGE_LIMIT).clamp(1, MAX_PAGE_LIMIT)
 }
 
-fn tool_error(error: WorkerObservationError, reference: OperationRef) -> ToolError {
+fn tool_error(error: WorkerObservationError, diagnostic: &ObservationDiagnostic) -> ToolError {
     match error {
         WorkerObservationError::NotFound | WorkerObservationError::UnsupportedSubject => {
             ToolError::ExecutionFailed(format!(
-                "worker session was not found or is not accessible; this does not prove absence. Verify current authority and re-query the same target through the observation tool (reference: {reference})"
+                "worker session was not found or is not accessible; this does not prove absence. Verify current authority and re-query the same target through the observation tool (reference: {})",
+                diagnostic.failure_ref()
             ))
         }
         WorkerObservationError::Unavailable(message) => ToolError::ExecutionFailed(message),
