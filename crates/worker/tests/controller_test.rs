@@ -1255,7 +1255,15 @@ impl WorkspaceClient for JournalWorkspaceClient {
             if self.result_calls.fetch_add(1, Ordering::SeqCst) == 0 {
                 (503, serde_json::json!({"message":"acceptance unknown"}))
             } else {
-                (200, serde_json::json!({"accepted":true}))
+                let posted: serde_json::Value =
+                    serde_json::from_str(self.requests.lock().unwrap()[2].body.as_deref().unwrap())
+                        .unwrap();
+                return Ok(WorkspaceResponse {
+                    content_type: Some("application/json".into()),
+                    status: 200,
+                    body: serde_json::json!({"outcome":"accepted","identity":posted["expected"]})
+                        .to_string(),
+                });
             }
         } else {
             panic!("unexpected Journal request {}", request.path)
@@ -1272,8 +1280,7 @@ impl WorkspaceClient for JournalWorkspaceClient {
 // The authenticated Workspace client transport and LLM are replaced; server authorization/store
 // semantics are tested by the Backend owner, not by this request-contract fixture.
 #[tokio::test]
-async fn journal_backend_grant_installs_bound_tools_and_seals_saved_finish_before_uncertain_result_retry()
- {
+async fn journal_backend_grant_seals_saved_finish_before_uncertain_result_lookup() {
     for granted in [false, true] {
         let workspace = tempfile::tempdir().unwrap();
         let manifest = ProfileResolver::new()
@@ -1340,6 +1347,14 @@ async fn journal_backend_grant_installs_bound_tools_and_seals_saved_finish_befor
                 subjektiv_journal: granted,
             })
             .unwrap();
+        use worker::feature::builtin::backend_job_result::{
+            STORAGE_NAMESPACE, initialize_result_storage,
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let storage =
+            session_store::external_storage::FeatureExternalStorage::open(dir.path()).unwrap();
+        initialize_result_storage(&storage).unwrap();
+        worker.bind_feature_external_storage(STORAGE_NAMESPACE, storage);
         let handle = spawn_controller(worker).await;
         let mut events = handle.subscribe();
         let submission_request_id = protocol::new_submission_request_id();
@@ -1352,7 +1367,7 @@ async fn journal_backend_grant_installs_bound_tools_and_seals_saved_finish_befor
             .unwrap();
         // Initial Idle (or the first captured model request) does not prove the
         // submitted tool loop completed. The exact Submit teardown fence follows
-        // persist_turn, so coverage and the sealed result retry are committed.
+        // persist_turn, so coverage and the sealed result lookup are committed.
         // This is a deadlock watchdog, not a turn-latency performance assertion.
         tokio::time::timeout(std::time::Duration::from_secs(2), async {
             let mut saw_run_end = false;
@@ -1414,10 +1429,8 @@ async fn journal_backend_grant_installs_bound_tools_and_seals_saved_finish_befor
             assert!(requests[0].path.ends_with("/subjektiv/journal/job"));
             assert!(requests[1].path.ends_with("/subjektiv/journal/job/finish"));
             assert_eq!(requests[1].body.as_deref(), Some("{}"));
-            assert_eq!(
-                requests[2].body, requests[3].body,
-                "unknown acceptance retries identical sealed completion without rerunning finish"
-            );
+            assert_eq!(requests[3].method, worker::WorkspaceRequestMethod::Get);
+            assert!(requests[3].body.is_none());
             let result: serde_json::Value =
                 serde_json::from_str(requests[2].body.as_deref().unwrap()).unwrap();
             assert_eq!(result["result"]["state_token"], "saved-state");

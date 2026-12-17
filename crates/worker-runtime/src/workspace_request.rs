@@ -61,7 +61,7 @@ pub(crate) struct RuntimeWorkspaceRequest {
 
 pub(crate) enum TextPolicy {
     Ordinary,
-    SingleUseReview,
+    SingleAttempt,
 }
 
 #[derive(Debug)]
@@ -361,12 +361,12 @@ impl RuntimeWorkspaceRequestClient {
         let diagnostics = tracing::dispatcher::get_default(Clone::clone);
         std::thread::spawn(move || {
             let _diagnostics = tracing::dispatcher::set_default(&diagnostics);
-            // The review body is bound to one request and destination. Keep
-            // embedded routing but never forward or replay the HTTP POST.
+            // Review and Job requests are bound to one destination. Keep
+            // embedded routing but never forward or replay these HTTP requests.
             let builder = reqwest::blocking::Client::builder();
             let builder = match policy {
                 TextPolicy::Ordinary => builder,
-                TextPolicy::SingleUseReview => builder
+                TextPolicy::SingleAttempt => builder
                     .redirect(reqwest::redirect::Policy::none())
                     .retry(reqwest::retry::never()),
             };
