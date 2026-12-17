@@ -51,17 +51,19 @@ pub(crate) struct SharedConfiguration {
     pub definitions: Arc<Mutex<BTreeMap<String, Definition>>>,
 }
 impl SharedConfiguration {
-    pub fn restore(entries: &[LogEntry]) -> Result<Self, String> {
-        let payload = entries.iter().rev().find_map(|entry| match entry {
+    pub(crate) fn checkpoint(entries: &[LogEntry]) -> Option<&Value> {
+        entries.iter().rev().find_map(|entry| match entry {
             LogEntry::Extension {
                 domain, payload, ..
             } if domain == DOMAIN => Some(payload),
             LogEntry::Extension {
                 domain, payload, ..
-            } if domain == APPLIED_DOMAIN => payload.get("checkpoint"),
+            } if domain == APPLIED_DOMAIN => Some(&payload["checkpoint"]),
             _ => None,
-        });
-        let journal = payload
+        })
+    }
+    pub fn restore(entries: &[LogEntry]) -> Result<Self, String> {
+        let journal = Self::checkpoint(entries)
             .map(|value| serde_json::from_value(value.clone()))
             .transpose()
             .map_err(|_| "invalid saved Worker configuration checkpoint".to_string())?

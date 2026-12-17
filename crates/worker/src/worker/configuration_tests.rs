@@ -1231,3 +1231,129 @@ async fn opaque_history_allows_effort_edit_and_reopen_but_not_client_transfer() 
     assert_eq!(failed.effective, edit);
     assert_eq!(json!(worker.engine().request_config().reasoning), "medium");
 }
+
+// Drive actual metadata activation twice without any intervening config_set.
+// Old checkpoints could contain a bare reference with no recovery snapshot.
+#[tokio::test]
+async fn catalog_overrides_and_public_reference_survive_repeated_metadata_restore() {
+    use session_store::WorkerMetadataStore;
+    for legacy in [false, true] {
+        let root = tempfile::tempdir().unwrap();
+        let store = session_store::CombinedStore::new(
+            session_store::FsStore::new(root.path().join("sessions")).unwrap(),
+            session_store::FsWorkerStore::new(root.path().join("workers")).unwrap(),
+        );
+        let mut original = manifest();
+        original.profile = Some(manifest::ProfileManifestSnapshot {
+            source: manifest::ProfileSource::Path {
+                path: root.path().join("profile.toml"),
+            },
+            profile: None,
+        });
+        original.engine.instruction = manifest::defaults::DEFAULT_INSTRUCTION.into();
+        original.worker.name = format!("reopen-{}", session_store::new_session_id());
+        let reference = "ollama-local/llama3.3";
+        original.model = manifest::ModelManifest {
+            ref_: Some(reference.into()),
+            scheme: Some(manifest::SchemeKind::OpenaiChat),
+            capability: Some(manifest::ModelCapability {
+                reasoning: Some(agen::llm_client::capability::ReasoningSupport::Effort),
+                ..manifest::ModelCapability::minimal()
+            }),
+            reasoning: Some(manifest::ReasoningControl::Effort(
+                manifest::ReasoningEffort::High,
+            )),
+            ..Default::default()
+        };
+        let mut worker = Worker::<Box<dyn LlmClient>, _>::from_manifest_with_context(
+            original.clone(),
+            store.clone(),
+            crate::PromptCatalogSource::builtins_only(),
+            WorkerWorkspaceContext::no_workspace(),
+            WorkerFilesystemAuthority::None,
+        )
+        .await
+        .unwrap();
+        worker.materialize_durable_session_head().await.unwrap();
+        let (session, segment) = (worker.session_id(), worker.segment_id());
+        let mut expected = model_state(&worker);
+        assert_eq!(
+            expected.effective,
+            json!({"ref":reference,"reasoning":"high"})
+        );
+        drop(worker);
+        if legacy {
+            let mut journal = crate::configuration::Journal::default();
+            expected.state_sequence = 7;
+            expected.pending = Some(json!({"ref":"codex-oauth/gpt-6-astra","reasoning":"high"}));
+            journal.states.insert(
+                "core.model".into(),
+                protocol::ConfigState {
+                    effective: json!(reference),
+                    pending: Some(json!("codex-oauth/gpt-6-astra")),
+                    ..expected.clone()
+                },
+            );
+            let mut entries = store.read_all(session, segment).unwrap();
+            entries.retain(|entry| !matches!(entry,LogEntry::Extension{domain,..} if domain==crate::configuration::DOMAIN));
+            entries.push(LogEntry::Extension {
+                ts: 1,
+                domain: crate::configuration::DOMAIN.into(),
+                payload: json!(journal),
+            });
+            store.create_segment(session, segment, &entries).unwrap();
+            store
+                .update_by_name(&original.worker.name, |metadata| {
+                    metadata.resolved_manifest_snapshot =
+                        Some(manifest::write_persisted_worker_manifest_snapshot(&original).unwrap())
+                })
+                .unwrap();
+        }
+        for attempt in 1..=2 {
+            let mut worker =
+                Worker::<Box<dyn LlmClient>, _>::restore_from_worker_metadata_with_context(
+                    &original.worker.name,
+                    manifest(),
+                    store.clone(),
+                    crate::PromptCatalogSource::builtins_only(),
+                    WorkerWorkspaceContext::no_workspace(),
+                    WorkerFilesystemAuthority::None,
+                )
+                .await
+                .unwrap();
+            assert_eq!(model_state(&worker), expected);
+            let ConfigResponse::Listed { settings } = response(
+                &worker,
+                Method::ConfigList {
+                    request_id: "list".into(),
+                },
+            ) else {
+                panic!()
+            };
+            let choice = settings
+                .iter()
+                .find(|s| s.key == "core.model")
+                .unwrap()
+                .choices
+                .iter()
+                .find(|c| c.value == reference)
+                .unwrap();
+            assert_eq!(
+                choice.metadata.as_ref().unwrap()["efforts"],
+                json!(["low", "medium", "high"])
+            );
+            let entries = store.read_all(session, segment).unwrap();
+            assert_eq!(entries.iter().filter(|entry|matches!(entry,LogEntry::Extension{domain,..} if domain==crate::configuration::DOMAIN)).count(),if legacy {2} else {1});
+            if attempt == 2 {
+                let edit = json!({"ref":reference,"reasoning":"medium"});
+                response(
+                    &worker,
+                    select_model("edit", expected.state_sequence, edit.clone()),
+                );
+                worker.apply_pending_configuration().unwrap();
+                assert_eq!(model_state(&worker).effective, edit);
+                assert_eq!(json!(worker.engine().request_config().reasoning), "medium");
+            }
+        }
+    }
+}

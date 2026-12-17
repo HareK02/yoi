@@ -8225,6 +8225,11 @@ impl<C: LlmClient + 'static, St: Store> Worker<C, St> {
                     });
                 }
                 seed.push(self.protected_input_checkpoint());
+                // The public reference cannot be inferred from a pinned endpoint.
+                // Store the initial selection in the same commit as the Run config.
+                if let Some(checkpoint) = self.configuration_checkpoint() {
+                    seed.push(checkpoint);
+                }
                 for entry in &mut seed {
                     entry.ensure_session_entry_id();
                 }
@@ -8252,7 +8257,7 @@ impl<C: LlmClient + 'static, St: Store> Worker<C, St> {
                 .iter()
                 .skip(1)
                 .any(|entry| !matches!(entry, LogEntry::AnnotatedSystemItem { .. })
-                    && !matches!(entry, LogEntry::Extension { domain, .. } if domain == PROTECTED_INPUTS_DOMAIN))
+                    && !matches!(entry, LogEntry::Extension { domain, .. } if domain == PROTECTED_INPUTS_DOMAIN || domain == crate::configuration::DOMAIN))
         {
             return Err(WorkerError::InvalidState(
                 "unexpected records in initial segment seed".into(),
@@ -10415,6 +10420,16 @@ where
         if !entries.iter().any(|entry| matches!(entry,
             LogEntry::Extension { domain, payload, .. } if domain == PROTECTED_INPUTS_DOMAIN && payload == wanted
         )) {
+            self.log_writer_handle().append_entry(checkpoint)?;
+        }
+        // Activation owns the writer now. Before replacing legacy metadata
+        // (which may be the only copy of the catalog reference), commit the
+        // normalized selection and pinned endpoint together. A lost response
+        // is reconciled from the latest checkpoint on the next restore.
+        if !crate::configuration::SharedConfiguration::checkpoint(&entries)
+            .is_some_and(|saved| saved["states"]["core.model"]["effective"].is_object())
+            && let Some(checkpoint) = self.configuration_checkpoint()
+        {
             self.log_writer_handle().append_entry(checkpoint)?;
         }
         self.write_worker_metadata_active(SegmentLocation {
