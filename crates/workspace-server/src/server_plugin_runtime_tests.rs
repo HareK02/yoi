@@ -253,7 +253,11 @@ pub(super) mod plugin_runtime_tests {
         );
         assert!(!*is_error);
         assert!(attachments.is_empty());
-        assert_eq!(summary, "HTTP response observed");
+        assert!(
+            summary
+                .starts_with("Plugin stage=adapter_publish reason=Authorized tool_call_id=tool-")
+        );
+        assert!(summary.ends_with(" host=send:ResponseObserved\nHTTP response observed"));
         let output: Value = serde_json::from_str(content.as_deref().unwrap()).unwrap();
         assert_eq!(output["structured"], json!({"status":503,"body_bytes":9}));
     }
@@ -695,7 +699,10 @@ pub(super) mod plugin_runtime_tests {
             assert!(!*is_error);
             let output: Value = serde_json::from_str(content.as_deref().unwrap()).unwrap();
             if https {
-                assert_eq!(summary, "HTTP response observed");
+                assert!(summary.starts_with(
+                    "Plugin stage=adapter_publish reason=Authorized tool_call_id=tool-"
+                ));
+                assert!(summary.ends_with(" host=send:ResponseObserved\nHTTP response observed"));
                 assert_eq!(output["structured"], json!({"status":503,"body_bytes":9}));
             } else {
                 assert_eq!(
