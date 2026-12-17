@@ -248,7 +248,7 @@ pub enum WorkerRetentionError {
     #[error(transparent)]
     Store(#[from] StoreError),
     #[error("Managed Workdir operation prevents Worker removal")]
-    ManagedConflict(protocol::control_failure::RemovalConflict),
+    ManagedConflict(protocol::control_failure::RemovalAttempt),
     #[error("Worker retention policy is not configured for Workspace {workspace_id}")]
     PolicyMissing { workspace_id: String },
     #[error("Worker retention policy digest conflict: expected {expected}, current {actual}")]
@@ -1486,7 +1486,7 @@ fn bounded(k: &str, v: &str, n: usize) -> Result<(), WorkerRetentionError> {
     }
 }
 fn map_error(e: StoreError) -> WorkerRetentionError {
-    if let StoreError::RemovalConflict(conflict) = e {
+    if let StoreError::RemovalAttempt(conflict) = e {
         return WorkerRetentionError::ManagedConflict(conflict);
     }
     let StoreError::InvalidInput(m) = &e else {
@@ -3467,7 +3467,7 @@ mod tests {
             conn.execute(r#"INSERT INTO managed_worker_workdir_operations VALUES ('w','pending','owner',?1,?2,'{"state":"accepted"}')"#,params![request.to_string(),child.to_string()])?;
             Ok(())
         }).unwrap();
-        let Err(StoreError::RemovalConflict(detach)) = store.detach_removal_workdir(&plan, "now")
+        let Err(StoreError::RemovalAttempt(detach)) = store.detach_removal_workdir(&plan, "now")
         else {
             panic!("detach must be fenced")
         };

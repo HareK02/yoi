@@ -127,3 +127,14 @@ export function removalStoreProblem() {
   problem.yoi_failure.category = "dependency";
   return problem;
 }
+
+export function detachStoreProblem() {
+  const { context } = removalConflictProblem("detach").yoi_failure;
+  const operation = context.operations[0].operation_ref;
+  const problem = controlProblem(
+    "removal_store_unavailable",
+    `The removal plan was saved. The store failed during detach. Sessions may have closed. Attachment release and removal completion are unconfirmed. Check WorkerWorkdirStatus with target Worker ${removalWorkerId} and removal_operation_id ${operation}. Do not resend the removal. Support reference: ${context.correlation}.`,
+    503,
+  );
+  return { ...problem, yoi_failure: { ...problem.yoi_failure, category: "dependency", context } };
+}

@@ -325,7 +325,7 @@ export type RuntimeControlDetails = RuntimeControlCause | RuntimeControlFailure;
 
 const uuidV7 = /^[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/;
 
-function validRemovalConflict(context: FailureContext, raw: unknown): boolean {
+function validRemovalAttempt(context: FailureContext, raw: unknown): boolean {
   const { operations, correlation, causes, diagnostics, supplementary_omitted } = context;
   if (
     operations.length !== 2 || causes.length || diagnostics.length || supplementary_omitted ||
@@ -364,13 +364,16 @@ export const decodeRuntimeControl: DetailsDecoder<RuntimeControlDetails> = (
   if (failure.reason === "removal_managed_workdir_conflict") {
     if (
       failure.details !== failure.reason || (wire?.status !== undefined && wire.status !== 409) ||
-      !validRemovalConflict(failure.context, wire?.context ?? failure.context)
+      !validRemovalAttempt(failure.context, wire?.context ?? failure.context)
     ) return { kind: "invalid" };
   }
   if (failure.reason === "removal_store_unavailable") {
     if (
       failure.details !== failure.reason || (wire?.status !== undefined && wire.status !== 503) ||
-      failure.context.operations.length !== 0
+      (failure.context.operations.length !== 0 && (
+        !validRemovalAttempt(failure.context, wire?.context ?? failure.context) ||
+        failure.context.operations[0].stage !== "detach"
+      ))
     ) return { kind: "invalid" };
   }
   if (typeof failure.details === "string") {
@@ -417,7 +420,9 @@ export async function runtimeControlHttpError(
 ): Promise<RuntimeControlHttpError> {
   const receipt = await receiveProblem(response, decodeRuntimeControl);
   if (candidate && receipt.kind === "problem" &&
-    receipt.problem.yoi_failure.reason === "removal_managed_workdir_conflict") {
+    (receipt.problem.yoi_failure.reason === "removal_managed_workdir_conflict" ||
+      (receipt.problem.yoi_failure.reason === "removal_store_unavailable" &&
+        receipt.problem.yoi_failure.context.operations.length > 0))) {
     const [removal, target] = receipt.problem.yoi_failure.context.operations;
     if (
       target.operation_ref !== candidate.runtime_worker_id ||

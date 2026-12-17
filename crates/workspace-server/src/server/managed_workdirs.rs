@@ -1384,15 +1384,6 @@ pub(super) async fn read_evidence(
     request: server_api::worker_workdirs::WorkdirEvidenceRequest,
 ) -> ApiResult<server_api::worker_workdirs::WorkdirEvidence> {
     use server_api::worker_workdirs::WorkdirEvidenceRequest;
-    let target = request.target();
-    let identity = RuntimeWorkerRef::new(&target.runtime_id, &target.worker_id);
-    let worker = WorkspaceWorker::resolve_async(api, &target.runtime_id, &target.worker_id).await?;
-    let _guard = worker
-        .authorize_operation(context, "workdir_connections")
-        .await?;
-    if worker.identity() != &identity {
-        return Err(Error::UnknownWorker { worker: identity }.into());
-    }
     match &request {
         WorkdirEvidenceRequest::Change {
             change_operation_id,
@@ -1407,8 +1398,39 @@ pub(super) async fn read_evidence(
             if let Some(id) = correlation {
                 validate_text("correlation", id)?;
             }
-            recheck_control(api, context, &identity, "remove").await?;
         }
+    }
+    let target = request.target();
+    let identity = RuntimeWorkerRef::new(&target.runtime_id, &target.worker_id);
+    let worker = WorkspaceWorker::resolve_async(api, &target.runtime_id, &target.worker_id).await?;
+    if worker.identity() != &identity {
+        return Err(Error::UnknownWorker { worker: identity }.into());
+    }
+    // Only at control admission, InvalidInput means a missing grant permission
+    // and RepositoryConflict can mean the grant changed while waiting. Neither
+    // may distinguish this target from a miss. Keep storage/config errors intact.
+    let conceal_denial = |error: ApiError| match &error.error {
+        Error::RuntimeControlFailed {
+            cause: protocol::control_failure::RuntimeControlCause::AuthorizationFailed,
+            ..
+        }
+        | Error::WorkspacePermissionDenied(_)
+        | Error::InvalidInput(_)
+        | Error::RepositoryConflict(_)
+        | Error::UnknownWorker { .. } => Error::UnknownWorker {
+            worker: identity.clone(),
+        }
+        .into(),
+        _ => error,
+    };
+    let _guard = worker
+        .authorize_operation(context, "workdir_connections")
+        .await
+        .map_err(conceal_denial)?;
+    if matches!(&request, WorkdirEvidenceRequest::Removal { .. }) {
+        recheck_control(api, context, &identity, "remove")
+            .await
+            .map_err(conceal_denial)?;
     }
     let source = management_source_namespace(api, context).await?;
     let store = api.config_store.clone();

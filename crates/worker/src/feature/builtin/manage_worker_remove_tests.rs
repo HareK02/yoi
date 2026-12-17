@@ -4,7 +4,7 @@ use protocol::control_failure::RuntimeControlCause as C;
 
 fn report(response: WorkspaceResponse) -> serde_json::Value {
     let ToolError::ExecutionFailure(output) =
-        tool_output(WorkerOperation::Remove, response).unwrap_err()
+        targeted_tool_output(WorkerOperation::Remove, response, Some(("r", "w"))).unwrap_err()
     else {
         panic!("structured failure")
     };

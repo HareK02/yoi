@@ -261,7 +261,7 @@ fn pending_owner(
     Ok(None)
 }
 
-use protocol::control_failure::{RemovalConflict, RemovalConflictStage};
+use protocol::control_failure::{RemovalAttempt, RemovalConflictStage};
 use server_api::worker_workdirs::{
     ChangeCheckpoint, ChangeEvidence, ConflictEvidence, RemovalCheckpoint, RemovalEvidence,
     WorkdirEvidence, WorkdirEvidenceRequest,
@@ -291,7 +291,8 @@ pub(crate) fn admit_removal<'a>(
         .ok()
         .filter(|id| id.get_version_num() == 7 && id.to_string() == plan.worker.worker_id)
         .ok_or_else(|| Error::RegistryInconsistency("Invalid Worker removal target".into()))?;
-    let conflict = RemovalConflict {
+    let conflict = RemovalAttempt {
+        cause: protocol::control_failure::RuntimeControlCause::RemovalManagedWorkdirConflict,
         stage,
         operation_id: plan.operation_id.clone(),
         worker_id,
@@ -311,7 +312,7 @@ pub(crate) fn admit_removal<'a>(
     tracing::warn!(workspace = %plan.workspace_id, runtime = %plan.worker.runtime_id, %worker_id,
         operation = %plan.operation_id, correlation = %conflict.correlation, ?stage, recorded,
         "Worker removal blocked by managed Workdir operation");
-    Err(Error::RemovalConflict(conflict))
+    Err(Error::RemovalAttempt(conflict))
 }
 
 fn read_evidence(

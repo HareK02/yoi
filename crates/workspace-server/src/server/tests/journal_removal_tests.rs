@@ -2655,7 +2655,7 @@ async fn archived_removal_rejects_wrong_receipts_and_restarts_original_catalog_c
         "{}",
         response.body
     );
-    assert!(removal_conflict(&response).is_none());
+    assert!(removal_attempt(&response).is_none());
     assert!(response.body.contains("removal_store_unavailable"));
     let remote = worker_remove_tool_test::remote(response).await.unwrap();
     let agen::tool::ToolError::ExecutionFailure(report) =

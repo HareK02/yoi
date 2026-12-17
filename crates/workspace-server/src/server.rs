@@ -2480,19 +2480,67 @@ impl WorkerRemovalFailure {
         response: worker::WorkspaceResponse,
         error: Error,
     ) -> std::result::Result<worker::WorkspaceResponse, Self> {
-        match error {
-            Error::Io(_)
-            | Error::Sqlite(_)
-            | Error::SubjektivStorage(_)
-            | Error::DbCapacityExceeded
-            | Error::DbExecutorUnavailable
-            | Error::DbOperationOutcomeUnknown
-            | Error::Store(_) => Err(Self::Storage {
+        if Self::is_storage(&error) {
+            Err(Self::Storage {
                 error,
                 response: Some(response),
-            }),
-            _ => Ok(response),
+            })
+        } else {
+            Ok(response)
         }
+    }
+
+    fn is_storage(error: &Error) -> bool {
+        matches!(
+            error,
+            Error::Io(_)
+                | Error::Sqlite(_)
+                | Error::SubjektivStorage(_)
+                | Error::DbCapacityExceeded
+                | Error::DbExecutorUnavailable
+                | Error::DbOperationOutcomeUnknown
+                | Error::Store(_)
+        )
+    }
+
+    fn detach_failure(
+        plan: &crate::retention::WorkerRemovalPlan,
+        error: Error,
+    ) -> std::result::Result<worker::WorkspaceResponse, Self> {
+        use protocol::control_failure::{
+            RemovalAttempt, RemovalConflictStage, RuntimeControlCause,
+        };
+        if let Error::RemovalAttempt(conflict) = error {
+            return Ok(removal_attempt_response(conflict));
+        }
+        if !Self::is_storage(&error) {
+            return Ok(worker_remove_error_response(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "attachment_release_failed",
+                "Worker Workdir attachment release could not be confirmed",
+            ));
+        }
+        let cause = RuntimeControlCause::RemovalStoreUnavailable;
+        let response = match uuid::Uuid::parse_str(&plan.worker.worker_id) {
+            Ok(worker_id) => {
+                let correlation = uuid::Uuid::now_v7();
+                tracing::warn!(workspace = %plan.workspace_id, runtime = %plan.worker.runtime_id,
+                    %worker_id, operation = %plan.operation_id, %correlation,
+                    "Worker removal store failure during detach");
+                removal_attempt_response(RemovalAttempt {
+                    cause,
+                    stage: RemovalConflictStage::Detach,
+                    operation_id: plan.operation_id.clone(),
+                    worker_id,
+                    correlation,
+                })
+            }
+            Err(_) => worker_remove_control_response(cause),
+        };
+        Err(Self::Storage {
+            error,
+            response: Some(response),
+        })
     }
 
     fn into_error(self, runtime_id: &str) -> Error {
@@ -2596,8 +2644,8 @@ impl WorkerRemovalService {
                 )
             })?;
         if !(200..300).contains(&response.status) {
-            if let Some(conflict) = removal_conflict(&response) {
-                return Err(Error::RemovalConflict(conflict).into());
+            if let Some(conflict) = removal_attempt(&response) {
+                return Err(Error::RemovalAttempt(conflict).into());
             }
             if let error_contract::DecodeFailure::Known(failure) =
                 error_contract::problem::decode_problem_details::<
@@ -3247,17 +3295,7 @@ impl WorkerRemovalService {
                     &prepared.plan.input_fingerprint,
                     "workdir_attachment_release_failed",
                 );
-                if let Error::RemovalConflict(conflict) = error {
-                    return Ok(removal_conflict_response(conflict));
-                }
-                return WorkerRemovalFailure::storage_response(
-                    worker_remove_error_response(
-                        StatusCode::SERVICE_UNAVAILABLE,
-                        "attachment_release_failed",
-                        "Worker Workdir attachment could not be released; removal can be retried",
-                    ),
-                    error,
-                );
+                return WorkerRemovalFailure::detach_failure(&prepared.plan, error);
             }
             return self
                 .resume_worker_retention(
@@ -3443,17 +3481,7 @@ impl WorkerRemovalService {
                 &plan.input_fingerprint,
                 "workdir_attachment_release_failed",
             );
-            if let Error::RemovalConflict(conflict) = error {
-                return Ok(removal_conflict_response(conflict));
-            }
-            return WorkerRemovalFailure::storage_response(
-                worker_remove_error_response(
-                    StatusCode::SERVICE_UNAVAILABLE,
-                    "attachment_release_failed",
-                    "Worker Workdir attachment could not be released; removal can be retried",
-                ),
-                error,
-            );
+            return WorkerRemovalFailure::detach_failure(&plan, error);
         }
 
         if let Err(error) = subjektiv_journal::validate_removal_retention(self, target, &prepared) {
@@ -26245,10 +26273,10 @@ fn worker_remove_success_response(worker: &RuntimeWorkerRef) -> worker::Workspac
     }
 }
 
-fn removal_conflict_response(
-    conflict: protocol::control_failure::RemovalConflict,
+fn removal_attempt_response(
+    conflict: protocol::control_failure::RemovalAttempt,
 ) -> worker::WorkspaceResponse {
-    let problem = server_api::removal_lookup::conflict_problem(conflict);
+    let problem = server_api::removal_lookup::attempt_problem(conflict);
     worker::WorkspaceResponse {
         status: problem.status,
         content_type: Some(problem.content_type.into()),
@@ -26256,10 +26284,10 @@ fn removal_conflict_response(
     }
 }
 
-fn removal_conflict(
+fn removal_attempt(
     response: &worker::WorkspaceResponse,
-) -> Option<protocol::control_failure::RemovalConflict> {
-    server_api::removal_lookup::decode_conflict(
+) -> Option<protocol::control_failure::RemovalAttempt> {
+    server_api::removal_lookup::decode_attempt(
         response.body.as_bytes(),
         response.status,
         response.content_type.as_deref().unwrap_or(""),
@@ -26356,7 +26384,7 @@ fn worker_retention_error_response(
 ) -> worker::WorkspaceResponse {
     match error {
         crate::retention::WorkerRetentionError::ManagedConflict(conflict) => {
-            removal_conflict_response(conflict)
+            removal_attempt_response(conflict)
         }
         crate::retention::WorkerRetentionError::WorkerNotFound
         | crate::retention::WorkerRetentionError::CrossWorkspace => worker_remove_error_response(
@@ -26525,8 +26553,8 @@ fn removal_lookup_failure(
 fn worker_remove_api_error(
     response: &worker::WorkspaceResponse,
 ) -> server_api::WorkerRemoveApiError {
-    if let Some(conflict) = removal_conflict(response) {
-        return server_api::WorkerRemoveApiError::from_removal_conflict(conflict);
+    if let Some(conflict) = removal_attempt(response) {
+        return server_api::WorkerRemoveApiError::from_removal_attempt(conflict);
     }
     if let Some(lookup) = removal_lookup_failure(response) {
         return server_api::WorkerRemoveApiError::from_removal_lookup(lookup);
@@ -39414,8 +39442,8 @@ impl ApiError {
     }
 
     fn into_repository_api_error(self) -> server_api::RepositoryApiError {
-        if let Error::RemovalConflict(conflict) = &self.error {
-            return server_api::RepositoryApiError::from_removal_conflict(conflict.clone());
+        if let Error::RemovalAttempt(conflict) = &self.error {
+            return server_api::RepositoryApiError::from_removal_attempt(conflict.clone());
         }
         if let Error::RemovalLookup(lookup) = &self.error {
             return server_api::RepositoryApiError::from_removal_lookup(*lookup);
@@ -39650,11 +39678,11 @@ fn api_error_status(error: &Error) -> StatusCode {
         | Error::SubjektivSubjectNotFound(_)
         | Error::RuntimeBindingNotFound { .. }
         | Error::WorkspaceIdMismatch => StatusCode::NOT_FOUND,
-        Error::RemovalConflict(_) => StatusCode::CONFLICT,
         Error::RuntimeOperationFailed { code, .. } if code == "skill_not_found" => {
             StatusCode::NOT_FOUND
         }
         Error::RuntimeControlFailed { cause, .. }
+        | Error::RemovalAttempt(protocol::control_failure::RemovalAttempt { cause, .. })
         | Error::RemovalLookup(protocol::control_failure::RemovalLookup { cause, .. }) => {
             use api_macros::http::ApiBoundary;
             StatusCode::from_u16(

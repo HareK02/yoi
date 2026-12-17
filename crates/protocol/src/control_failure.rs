@@ -9,7 +9,7 @@ use serde::{Deserialize, Serialize};
 mod removal_conflict;
 #[path = "removal_lookup.rs"]
 mod removal_lookup;
-pub use removal_conflict::{RemovalConflict, RemovalConflictStage};
+pub use removal_conflict::{RemovalAttempt, RemovalConflictStage};
 pub use removal_lookup::RemovalLookup;
 
 // One table owns wire identity, category and explanation. Adding a reason does not require

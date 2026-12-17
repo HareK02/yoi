@@ -40,23 +40,21 @@ impl RemovalConflictStage {
 /// Evidence for one attempt, not the current state of the removal or attachment.
 /// Only project for a caller authorized to see this target and removal plan.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct RemovalConflict {
+pub struct RemovalAttempt {
+    pub cause: RuntimeControlCause,
     pub stage: RemovalConflictStage,
     pub operation_id: String,
     pub worker_id: Uuid,
     pub correlation: Uuid,
 }
 
-impl RemovalConflict {
-    pub const CAUSE: RuntimeControlCause = RuntimeControlCause::RemovalManagedWorkdirConflict;
-
+impl RemovalAttempt {
     pub fn from_received(facts: &FailureFacts<RuntimeControlCause>) -> Option<Self> {
         let context = facts.context();
         let [removal, target] = context.operations.as_slice() else {
             return None;
         };
-        if *facts.cause() != Self::CAUSE
-            || removal.operation != "worker_remove"
+        if removal.operation != "worker_remove"
             || target.operation != "worker_target"
             || target.stage != "identified"
             || !context.causes.is_empty()
@@ -69,7 +67,8 @@ impl RemovalConflict {
             let id = Uuid::parse_str(value).ok()?;
             (id.to_string() == value).then_some(id)
         };
-        let conflict = Self {
+        let attempt = Self {
+            cause: *facts.cause(),
             stage: RemovalConflictStage::deserialize(StrDeserializer::<ValueError>::new(
                 &removal.stage,
             ))
@@ -78,24 +77,27 @@ impl RemovalConflict {
             worker_id: canonical_uuid(target.operation_ref.as_deref()?)?,
             correlation: canonical_uuid(context.correlation.as_ref()?.as_str())?,
         };
-        conflict.validate().ok()?;
-        Some(conflict)
+        attempt.validate().ok()?;
+        Some(attempt)
     }
 
     pub fn explanation(&self) -> Result<String, ContractError> {
         self.validate()?;
+        let (cause, evidence) = match self.cause {
+            RuntimeControlCause::RemovalStoreUnavailable => (
+                "The removal plan was saved. The store failed during detach.",
+                "Sessions may have closed. Attachment release and removal completion are unconfirmed.",
+            ),
+            _ => (self.cause.explanation(), self.stage.evidence()),
+        };
         Ok(format!(
-            "{} {} Check WorkerWorkdirStatus with target Worker {} and removal_operation_id {}. Do not resend the removal. Support reference: {}.",
-            Self::CAUSE.explanation(),
-            self.stage.evidence(),
-            self.worker_id,
-            self.operation_id,
-            self.correlation,
+            "{cause} {evidence} Check WorkerWorkdirStatus with target Worker {} and removal_operation_id {}. Do not resend the removal. Support reference: {}.",
+            self.worker_id, self.operation_id, self.correlation,
         ))
     }
 
     fn disclosure(&self) -> Result<Disclosure<RuntimeControlCause>, ContractError> {
-        let mut disclosure = Disclosure::new(Self::CAUSE, self.explanation()?);
+        let mut disclosure = Disclosure::new(self.cause, self.explanation()?);
         let mut removal = OperationContext::new("worker_remove", self.stage.as_str())?;
         removal.operation_ref = Some(self.operation_id.clone());
         let mut target = OperationContext::new("worker_target", "identified")?;
@@ -106,12 +108,21 @@ impl RemovalConflict {
     }
 }
 
-impl FailureCause for RemovalConflict {
+impl FailureCause for RemovalAttempt {
     fn identity(&self) -> FailureIdentity {
-        Self::CAUSE.identity()
+        self.cause.identity()
     }
 
     fn validate(&self) -> Result<(), ContractError> {
+        match self.cause {
+            RuntimeControlCause::RemovalManagedWorkdirConflict => (),
+            RuntimeControlCause::RemovalStoreUnavailable
+                if self.stage == RemovalConflictStage::Detach =>
+            {
+                ()
+            }
+            _ => return Err(ContractError::InvalidDetails),
+        }
         let valid_id = self.operation_id.strip_prefix("wro_").is_some_and(|id| {
             id.len() == 32 && id.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
         });
@@ -124,9 +135,9 @@ impl FailureCause for RemovalConflict {
     }
 }
 
-macro_rules! project_conflict {
+macro_rules! project_attempt {
     ($($audience:ty),+ $(,)?) => {$(
-        impl error_contract::ProjectFor<$audience> for RemovalConflict {
+        impl error_contract::ProjectFor<$audience> for RemovalAttempt {
             type Authorization = ();
             type Details = RuntimeControlCause;
             fn disclose(
@@ -139,7 +150,7 @@ macro_rules! project_conflict {
         }
     )+};
 }
-project_conflict!(
+project_attempt!(
     error_contract::Browser,
     error_contract::Storage,
     error_contract::Tool

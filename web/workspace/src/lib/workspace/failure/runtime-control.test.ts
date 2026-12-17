@@ -14,6 +14,7 @@ import {
   controlProblem,
   removalConflictProblem,
   removalStoreProblem,
+  detachStoreProblem,
 } from "./runtime-control.test-fixtures.ts";
 
 function assert(value: unknown, message: string): asserts value {
@@ -269,7 +270,7 @@ Deno.test("invalid removal context never discloses the explanation or implies an
 });
 
 Deno.test("removal conflict and store failure require coherent HTTP status, category and cause-only details", () => {
-  const conflict = removalConflictProblem("detach");
+  const conflict = removalConflictProblem("prepare");
   const store = removalStoreProblem();
   for (const value of [conflict, store]) {
     const failure = value.yoi_failure;
@@ -285,4 +286,19 @@ Deno.test("removal conflict and store failure require coherent HTTP status, cate
       equal(decode({ ...value, yoi_failure: { ...failure, ...patch } }, value.status).kind, "invalid");
     }
   }
+});
+
+Deno.test("detach storage failure identifies a saved plan only for the selected target", async () => {
+  const value = detachStoreProblem();
+  const [plan, target] = value.yoi_failure.context.operations;
+  const receive = (runtime_worker_id: string, removal_operation_id: string) =>
+    runtimeControlHttpError(Response.json(value, {
+      status: 503,
+      headers: { "content-type": "application/problem+json" },
+    }), { runtime_worker_id, removal_operation_id });
+  const error = await receive(target.operation_ref, plan.operation_ref);
+  equal(error.receipt.kind, "problem");
+  equal(error.message, value.detail);
+  equal((await receive("other", plan.operation_ref)).receipt.kind, "invalid");
+  equal((await receive(target.operation_ref, "other")).receipt.kind, "invalid");
 });

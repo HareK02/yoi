@@ -1183,15 +1183,8 @@ impl Tool for WorkspaceWorkerTool {
                         .await
                         .map_err(control_tool_error)?,
                     WorkdirStatusInput::Evidence(request) => {
-                        let response = self
-                            .control
-                            .workdir_evidence(request.clone())
-                            .await
-                            .map_err(control_tool_error)?;
-                        if response.is_success() {
-                            return evidence_output(&request, response);
-                        }
-                        response
+                        let response = self.control.workdir_evidence(request.clone()).await;
+                        return evidence_output(&request, response);
                     }
                 }
             }
@@ -1440,19 +1433,11 @@ impl Tool for WorkspaceWorkerTool {
                     .control
                     .remove_runtime_worker(&runtime_id, &worker_id, &reason)
                     .map_err(control_tool_error)?;
-                // Resource keys are resolved by the authorized Backend. If the
-                // caller already supplied a canonical ID, reject mismatched evidence.
-                if let Ok(expected) = uuid::Uuid::parse_str(&worker_id)
-                    && let Some(conflict) = server_api::removal_lookup::decode_conflict(
-                        response.body.as_bytes(),
-                        response.status,
-                        response.content_type.as_deref().unwrap_or(""),
-                    )
-                    && conflict.worker_id != expected
-                {
-                    return Err(invalid_worker_target_response());
-                }
-                response
+                return targeted_tool_output(
+                    self.operation,
+                    response,
+                    Some((&runtime_id, &worker_id)),
+                );
             }
         };
         tool_output(self.operation, response)
@@ -1694,17 +1679,69 @@ fn project_worker_target(value: &mut serde_json::Value) -> Result<(), ToolError>
     Ok(())
 }
 
+fn evidence_failure(
+    request: &WorkdirEvidenceRequest,
+    cause: protocol::control_failure::RuntimeControlCause,
+) -> ToolError {
+    let unverified = match request {
+        WorkdirEvidenceRequest::Change { .. } => {
+            "Workdir change application and reservation release"
+        }
+        WorkdirEvidenceRequest::Removal { .. } => {
+            "removal plan, recorded conflict and deletion status"
+        }
+    };
+    let mut error = worker_tool_failure(
+        cause,
+        tools::failure::ToolFailureBoundary::Observation,
+        &serde_json::json!({"unverified_by_this_read": unverified}),
+    );
+    if let ToolError::ExecutionFailure(output) = &mut error {
+        output.summary = format!(
+            "WorkerWorkdirStatus could not verify {unverified} from saved evidence on this read. Keep previously confirmed results. Do not resend the original operation. Check current access and connectivity. {}",
+            output.summary
+        );
+    }
+    error
+}
+
 fn evidence_output(
     request: &WorkdirEvidenceRequest,
-    response: WorkspaceResponse,
+    response: Result<WorkspaceResponse, WorkspaceClientError>,
 ) -> Result<ToolOutput, ToolError> {
-    let invalid = || {
-        worker_tool_failure(
-            protocol::control_failure::RuntimeControlCause::InvalidResponse,
-            tools::failure::ToolFailureBoundary::Observation,
-            &(),
-        )
-    };
+    use protocol::control_failure::RuntimeControlCause as C;
+    use workdir::authorization::HostAuthorizationClassification as A;
+
+    let response = response.map_err(|error| {
+        let cause = match error {
+            WorkspaceClientError::AuthorizationFailed(diagnostic) => {
+                match diagnostic.classification {
+                    A::Denied => C::AuthorizationFailed,
+                    A::Transport => C::TransportFailed,
+                    A::InvalidResponse => C::InvalidResponse,
+                    _ => C::ResultUnavailable,
+                }
+            }
+            // A request error alone does not establish a transport failure or denial.
+            _ => C::ResultUnavailable,
+        };
+        evidence_failure(request, cause)
+    })?;
+    if !response.is_success() {
+        // Target concealment can look like WorkerMissing. Never infer existence,
+        // echo received details, or import a mutation outcome into a read failure.
+        let cause = match api_macros_control_decode(&response) {
+            Some(
+                cause @ (C::AuthorizationFailed
+                | C::TransportFailed
+                | C::InvalidResponse
+                | C::StoreUnavailable),
+            ) => cause,
+            _ => C::ResultUnavailable,
+        };
+        return Err(evidence_failure(request, cause));
+    }
+    let invalid = || evidence_failure(request, C::InvalidResponse);
     let evidence: WorkdirEvidence = serde_json::from_str(&response.body).map_err(|_| invalid())?;
     let bound = match request {
         WorkdirEvidenceRequest::Change {
@@ -1747,6 +1784,14 @@ fn evidence_output(
 fn tool_output(
     operation: WorkerOperation,
     response: WorkspaceResponse,
+) -> Result<ToolOutput, ToolError> {
+    targeted_tool_output(operation, response, None)
+}
+
+fn targeted_tool_output(
+    operation: WorkerOperation,
+    response: WorkspaceResponse,
+    removal_target: Option<(&str, &str)>,
 ) -> Result<ToolOutput, ToolError> {
     use protocol::control_failure::RuntimeControlCause as C;
     use tools::failure::ToolFailureBoundary as B;
@@ -1809,19 +1854,25 @@ fn tool_output(
             submission: Option<runtime_api::WorkerSubmissionAck>,
         }
         if operation == WorkerOperation::Remove
-            && let Some(conflict) = server_api::removal_lookup::decode_conflict(
+            && let Some(attempt) = server_api::removal_lookup::decode_attempt(
                 response.body.as_bytes(),
                 response.status,
                 response.content_type.as_deref().unwrap_or(""),
             )
         {
-            let boundary = match conflict.stage {
+            let (_, worker_id) = removal_target.ok_or_else(invalid_worker_target_response)?;
+            if let Ok(expected) = uuid::Uuid::parse_str(worker_id)
+                && attempt.worker_id != expected
+            {
+                return Err(invalid_worker_target_response());
+            }
+            let boundary = match attempt.stage {
                 protocol::control_failure::RemovalConflictStage::Prepare => B::Execution,
                 _ => B::Observation,
             };
-            let facts = error_contract::FailureFacts::new(conflict).expect("validated conflict");
+            let facts = error_contract::FailureFacts::new(attempt).expect("validated attempt");
             let failure = error_contract::project_failure::<error_contract::Tool, _>(&facts, &())
-                .expect("bounded conflict");
+                .expect("bounded attempt");
             return Err(tools::failure::execution_failure(
                 &failure,
                 boundary,
@@ -1991,11 +2042,24 @@ fn tool_output(
         let invalid = || worker_tool_failure(C::InvalidResponse, B::Observation, &());
         let removed: server_api::WorkerRemoveResponse =
             serde_json::from_str(&response.body).map_err(|_| invalid())?;
-        if !matches!(
-            (response.status, removed.removed),
-            (200, true) | (202, false)
-        ) || (removed.removed
-            && (removed.phase.is_some() || removed.state.is_some() || removed.cause.is_some()))
+        let (runtime_id, worker_id) = removal_target.ok_or_else(invalid_worker_target_response)?;
+        // Only the authorized Backend can resolve W-* keys to canonical IDs.
+        // A supplied UUID must match even when the receipt is for a pending plan.
+        let worker_matches = match uuid::Uuid::parse_str(worker_id) {
+            Ok(expected) => uuid::Uuid::parse_str(&removed.worker_id).ok() == Some(expected),
+            Err(_) => {
+                removed.worker_id == worker_id
+                    || protocol::WorkerId::parse(&removed.worker_id).is_some()
+            }
+        };
+        if removed.runtime_id != runtime_id
+            || !worker_matches
+            || !matches!(
+                (response.status, removed.removed),
+                (200, true) | (202, false)
+            )
+            || (removed.removed
+                && (removed.phase.is_some() || removed.state.is_some() || removed.cause.is_some()))
             || (!removed.removed
                 && removed
                     .observation()
@@ -2394,6 +2458,8 @@ mod tests {
             Mutex<Vec<server_api::authorization::BoundOperationAuthorizationRequest>>,
         denied: std::sync::atomic::AtomicBool,
         removals: Mutex<Vec<(String, String, String)>>,
+        removal_response: Mutex<Option<WorkspaceResponse>>,
+        evidence_response: Mutex<Option<Result<WorkspaceResponse, WorkspaceClientError>>>,
         cancel_response: Mutex<Option<WorkspaceResponse>>,
         input_response: Mutex<Option<WorkspaceResponse>>,
     }
@@ -2451,6 +2517,9 @@ mod tests {
             let is_workdir_mutation = request.path.ends_with("/workdir-connections/change")
                 || request.path.ends_with("/workdir-connections/status");
             let workdir_response = if request.path.ends_with("/workdir-connections/evidence") {
+                if let Some(response) = self.evidence_response.lock().unwrap().take() {
+                    return response;
+                }
                 let body: serde_json::Value =
                     serde_json::from_str(request.body.as_deref().unwrap()).unwrap();
                 Some(
@@ -2590,6 +2659,9 @@ mod tests {
                 target_worker_id.to_string(),
                 reason.to_string(),
             ));
+            if let Some(response) = self.removal_response.lock().unwrap().take() {
+                return Ok(response);
+            }
             Ok(WorkspaceResponse {
                 content_type: None,
                 status: 200,
@@ -3906,13 +3978,14 @@ mod tests {
                 "phase": "input_handoff", "cause": cause,
             })
             .to_string();
-            let output = tool_output(
+            let output = targeted_tool_output(
                 WorkerOperation::Remove,
                 WorkspaceResponse {
                     status: 202,
                     content_type: None,
                     body: body.clone(),
                 },
+                Some(("r", "w")),
             )
             .unwrap();
             assert!(output.summary.contains(state));
@@ -3920,18 +3993,19 @@ mod tests {
             assert!(!output.summary.contains("completed"));
             assert_eq!(output.content.as_deref(), Some(body.as_str()));
         }
-        let output = tool_output(
+        let output = targeted_tool_output(
             WorkerOperation::Remove,
             WorkspaceResponse {
                 status: 200,
                 content_type: None,
                 body: r#"{"removed":true,"runtime_id":"r","worker_id":"w"}"#.into(),
             },
+            Some(("r", "w")),
         )
         .unwrap();
         assert!(output.summary.contains("completed"));
         assert!(
-            tool_output(
+            targeted_tool_output(
                 WorkerOperation::Remove,
                 WorkspaceResponse {
                     status: 202,
@@ -3939,7 +4013,8 @@ mod tests {
                     body:
                         r#"{"removed":false,"runtime_id":"r","worker_id":"w","phase":"invented"}"#
                             .into(),
-                }
+                },
+                Some(("r", "w"))
             )
             .is_err()
         );
@@ -4987,6 +5062,117 @@ mod tests {
             .is_err()
         );
         assert_eq!(client.requests.lock().unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn worker_remove_binds_receipts_before_disclosing_them() {
+        let client = Arc::new(RecordingWorkspaceClient::default());
+        let tool = WorkspaceWorkerTool {
+            operation: WorkerOperation::Remove,
+            control: test_control(client.clone()),
+            runtime_worker_control: true,
+        };
+        let id = protocol::WorkerId::now_v7().to_string();
+        let other = protocol::WorkerId::now_v7().to_string();
+        for state in [None, Some("waiting"), Some("held")] {
+            for (requested, runtime, worker, valid) in [
+                (&id[..], "other", &id, false),
+                (&id[..], "r", &other, false),
+                ("W-7", "r", &id, true),
+                ("W-7", "other", &id, false),
+                (&id[..], "r", &id, true),
+            ] {
+                let mut body = serde_json::json!({"removed":state.is_none(),"runtime_id":runtime,"worker_id":worker,"operation_id":"private-canary"});
+                if let Some(state) = state {
+                    body["state"] = state.into();
+                    body["phase"] = "input_handoff".into();
+                }
+                *client.removal_response.lock().unwrap() = Some(WorkspaceResponse {
+                    status: if state.is_some() { 202 } else { 200 },
+                    content_type: None,
+                    body: body.to_string(),
+                });
+                let input = serde_json::json!({"target":{"kind":"runtime_worker","runtime_id":"r","worker_id":requested},"reason":"retire"});
+                let result = tool
+                    .execute(&input.to_string(), ToolExecutionContext::direct())
+                    .await;
+                if valid {
+                    result.unwrap();
+                    continue;
+                }
+                let ToolError::ExecutionFailure(out) = result.unwrap_err() else {
+                    panic!("structured failure")
+                };
+                assert!(!format!("{out:?}").contains("private-canary"));
+                let report: serde_json::Value =
+                    serde_json::from_str(out.content.as_deref().unwrap()).unwrap();
+                assert_eq!(report["failure"]["reason"], "invalid_response");
+                assert_eq!(report["boundary"], "observation");
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn workdir_evidence_failed_reads_preserve_prior_results_without_disclosing_targets() {
+        let client = Arc::new(RecordingWorkspaceClient::default());
+        let tool = WorkspaceWorkerTool {
+            operation: WorkerOperation::WorkdirStatus,
+            control: test_control(client.clone()),
+            runtime_worker_control: true,
+        };
+        for (field, expected) in [
+            ("change_operation_id", "application and reservation release"),
+            ("removal_operation_id", "removal plan, recorded conflict"),
+        ] {
+            let input = serde_json::json!({"target":{"runtime_id":"r","worker_id":"worker-a"},(field):"private-canary"});
+            let p = server_api::control_failure::control_problem(
+                protocol::control_failure::RuntimeControlCause::WorkerMissing,
+            )
+            .unwrap();
+            for (response, reason) in [
+                (
+                    Some(Ok(WorkspaceResponse {
+                        status: p.status,
+                        content_type: Some(p.content_type.into()),
+                        body: String::from_utf8(p.body.to_vec()).unwrap(),
+                    })),
+                    "result_unavailable",
+                ),
+                (
+                    Some(Err(WorkspaceClientError::Request("private-canary".into()))),
+                    "result_unavailable",
+                ),
+                (
+                    Some(Ok(WorkspaceResponse {
+                        status: 200,
+                        content_type: None,
+                        body: "private-canary".into(),
+                    })),
+                    "invalid_response",
+                ),
+                (None, "authorization_failed"),
+            ] {
+                client
+                    .denied
+                    .store(response.is_none(), std::sync::atomic::Ordering::SeqCst);
+                *client.evidence_response.lock().unwrap() = response;
+                let ToolError::ExecutionFailure(out) = tool
+                    .execute(&input.to_string(), ToolExecutionContext::direct())
+                    .await
+                    .unwrap_err()
+                else {
+                    panic!("structured failure")
+                };
+                assert!(out.summary.contains(expected));
+                assert!(out.summary.contains("previously confirmed"));
+                assert!(out.summary.contains("Do not resend"));
+                assert!(!format!("{out:?}").contains("private-canary"));
+                let report: serde_json::Value =
+                    serde_json::from_str(out.content.as_deref().unwrap()).unwrap();
+                assert_eq!(report["failure"]["reason"], reason);
+                assert_eq!(report["boundary"], "observation");
+            }
+        }
     }
 
     #[tokio::test]

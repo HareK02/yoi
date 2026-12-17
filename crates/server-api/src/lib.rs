@@ -119,7 +119,7 @@ pub struct RepositoryApiError {
     #[serde(skip)]
     pub removal_lookup: Option<removal_lookup::RemovalLookup>,
     #[serde(skip)]
-    pub removal_conflict: Option<removal_lookup::RemovalConflict>,
+    pub removal_attempt: Option<removal_lookup::RemovalAttempt>,
     /// Closed Host proof diagnostics; no proof, raw claims or store causes.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub authorization: Option<workdir::authorization::HostAuthorizationFailure>,
@@ -201,8 +201,8 @@ const fn default_repository_error_status() -> u16 {
 }
 
 impl RepositoryApiError {
-    pub fn from_removal_conflict(conflict: removal_lookup::RemovalConflict) -> Self {
-        let cause = removal_lookup::RemovalConflict::CAUSE;
+    pub fn from_removal_attempt(conflict: removal_lookup::RemovalAttempt) -> Self {
+        let cause = conflict.cause;
         let mut error = Self::new(
             removal_lookup::status(cause),
             cause.reason(),
@@ -212,7 +212,7 @@ impl RepositoryApiError {
             Vec::new(),
         )
         .with_control(cause);
-        error.removal_conflict = Some(conflict);
+        error.removal_attempt = Some(conflict);
         error
     }
 
@@ -254,7 +254,7 @@ impl RepositoryApiError {
         Self {
             error: error.into(),
             removal_lookup: None,
-            removal_conflict: None,
+            removal_attempt: None,
             message: message.into(),
             diagnostics,
             authorization: None,
@@ -282,8 +282,8 @@ impl api_macros::HttpError for RepositoryApiError {
         if let Some(lookup) = self.removal_lookup {
             return Some(removal_lookup::problem(lookup));
         }
-        if let Some(conflict) = &self.removal_conflict {
-            return Some(removal_lookup::conflict_problem(conflict.clone()));
+        if let Some(conflict) = &self.removal_attempt {
+            return Some(removal_lookup::attempt_problem(conflict.clone()));
         }
         if let Some(body) = &self.repository_problem {
             return Some(api_macros::HttpErrorResponse {
@@ -349,10 +349,15 @@ impl api_macros::reqwest::HttpClientError for RepositoryApiError {
                 .ok_or(ClientFailure::UnsupportedErrorResponse {
                     status: response.status().as_u16(),
                 })?;
-            if cause == removal_lookup::RemovalConflict::CAUSE {
+            if cause
+                == protocol::control_failure::RuntimeControlCause::RemovalManagedWorkdirConflict
+                || (cause
+                    == protocol::control_failure::RuntimeControlCause::RemovalStoreUnavailable
+                    && removal_lookup::has_attempt_context(response.body()))
+            {
                 let status = response.status().as_u16();
-                return removal_lookup::decode_conflict(response.body(), status, media)
-                    .map(Self::from_removal_conflict)
+                return removal_lookup::decode_attempt(response.body(), status, media)
+                    .map(Self::from_removal_attempt)
                     .ok_or(ClientFailure::ErrorResponseDecode { status });
             }
             return Ok(Self::new(
@@ -11145,7 +11150,7 @@ pub struct WorkerRemoveApiError {
     #[serde(skip)]
     pub removal_lookup: Option<removal_lookup::RemovalLookup>,
     #[serde(skip)]
-    pub removal_conflict: Option<removal_lookup::RemovalConflict>,
+    pub removal_attempt: Option<removal_lookup::RemovalAttempt>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -11164,8 +11169,8 @@ pub struct WorkerRemoveApiError {
 }
 
 impl WorkerRemoveApiError {
-    pub fn from_removal_conflict(conflict: removal_lookup::RemovalConflict) -> Self {
-        let cause = removal_lookup::RemovalConflict::CAUSE;
+    pub fn from_removal_attempt(conflict: removal_lookup::RemovalAttempt) -> Self {
+        let cause = conflict.cause;
         let mut error = Self::new(
             removal_lookup::status(cause),
             None,
@@ -11178,7 +11183,7 @@ impl WorkerRemoveApiError {
             None,
         )
         .with_control(cause);
-        error.removal_conflict = Some(conflict);
+        error.removal_attempt = Some(conflict);
         error
     }
 
@@ -11206,7 +11211,7 @@ impl WorkerRemoveApiError {
         Self {
             error,
             removal_lookup: None,
-            removal_conflict: None,
+            removal_attempt: None,
             code,
             message,
             diagnostics,
@@ -11243,8 +11248,8 @@ impl api_macros::HttpError for WorkerRemoveApiError {
         if let Some(lookup) = self.removal_lookup {
             return Some(removal_lookup::problem(lookup));
         }
-        if let Some(conflict) = &self.removal_conflict {
-            return Some(removal_lookup::conflict_problem(conflict.clone()));
+        if let Some(conflict) = &self.removal_attempt {
+            return Some(removal_lookup::attempt_problem(conflict.clone()));
         }
         self.control
             .and_then(|cause| control_failure::control_problem(cause).ok())
@@ -11276,10 +11281,15 @@ impl api_macros::reqwest::HttpClientError for WorkerRemoveApiError {
                 .ok_or(ClientFailure::UnsupportedErrorResponse {
                     status: response.status().as_u16(),
                 })?;
-            if cause == removal_lookup::RemovalConflict::CAUSE {
+            if cause
+                == protocol::control_failure::RuntimeControlCause::RemovalManagedWorkdirConflict
+                || (cause
+                    == protocol::control_failure::RuntimeControlCause::RemovalStoreUnavailable
+                    && removal_lookup::has_attempt_context(response.body()))
+            {
                 let status = response.status().as_u16();
-                return removal_lookup::decode_conflict(response.body(), status, media)
-                    .map(Self::from_removal_conflict)
+                return removal_lookup::decode_attempt(response.body(), status, media)
+                    .map(Self::from_removal_attempt)
                     .ok_or(ClientFailure::ErrorResponseDecode { status });
             }
             return Ok(Self::new(

@@ -5,7 +5,7 @@ use error_contract::{
     Browser, Budget, DecodeFailure, FailureFacts, ReceivedFailure, project_failure,
 };
 use protocol::control_failure::RuntimeControlCause;
-pub use protocol::control_failure::{RemovalConflict, RemovalConflictStage, RemovalLookup};
+pub use protocol::control_failure::{RemovalAttempt, RemovalConflictStage, RemovalLookup};
 use runtime_api::control_failure::ControlBoundary;
 
 pub(super) fn status(cause: RuntimeControlCause) -> u16 {
@@ -20,7 +20,7 @@ pub fn problem(lookup: RemovalLookup) -> api_macros::HttpErrorResponse {
         .into()
 }
 
-pub fn conflict_problem(conflict: RemovalConflict) -> api_macros::HttpErrorResponse {
+pub fn attempt_problem(conflict: RemovalAttempt) -> api_macros::HttpErrorResponse {
     let budget = Budget::new(16384, 16384);
     FailureFacts::new(conflict)
         .and_then(|facts| project_failure::<Browser, _>(&facts, &()))
@@ -63,14 +63,19 @@ pub fn decode(body: &[u8], status: u16, media: &str) -> Option<RemovalLookup> {
     RemovalLookup::from_received(received.facts())
 }
 
-pub fn decode_conflict(body: &[u8], status: u16, media: &str) -> Option<RemovalConflict> {
+pub(super) fn has_attempt_context(body: &[u8]) -> bool {
+    serde_json::from_slice::<serde_json::Value>(body)
+        .is_ok_and(|wire| wire["yoi_failure"]["context"]["operations"] != serde_json::json!([]))
+}
+
+pub fn decode_attempt(body: &[u8], status: u16, media: &str) -> Option<RemovalAttempt> {
     let received = decode_control(body, status, media)?;
-    let conflict = RemovalConflict::from_received(received.facts())?;
+    let conflict = RemovalAttempt::from_received(received.facts())?;
     // The common reader tolerates optional extensions. This evidence has a closed
     // shape: do not silently discard extra fields on an operation or its context.
     let problem: serde_json::Value = serde_json::from_slice(body).ok()?;
     let envelope = &problem["yoi_failure"];
-    if envelope["details"] != RemovalConflict::CAUSE.reason()
+    if envelope["details"] != conflict.cause.reason()
         || envelope["context"] != serde_json::to_value(received.facts().context()).ok()?
     {
         return None;
@@ -85,8 +90,9 @@ mod tests {
     use api_macros::HttpError;
     use serde_json::{Value, json};
 
-    fn conflict(stage: RemovalConflictStage) -> RemovalConflict {
-        RemovalConflict {
+    fn conflict(stage: RemovalConflictStage) -> RemovalAttempt {
+        RemovalAttempt {
+            cause: RuntimeControlCause::RemovalManagedWorkdirConflict,
             stage,
             operation_id: "wro_0123456789abcdef0123456789abcdef".into(),
             worker_id: "01968f08-2122-7000-8000-000000000001".parse().unwrap(),
@@ -107,7 +113,7 @@ mod tests {
             ),
         ] {
             let expected = conflict(stage);
-            let response = WorkerRemoveApiError::from_removal_conflict(expected.clone())
+            let response = WorkerRemoveApiError::from_removal_attempt(expected.clone())
                 .custom_response()
                 .unwrap();
             assert_eq!(response.status, 409);
@@ -139,15 +145,41 @@ mod tests {
             }
             assert!(decode(&response.body, response.status, response.content_type).is_none());
             let received =
-                decode_conflict(&response.body, response.status, response.content_type).unwrap();
-            let cleanup = RepositoryApiError::from_removal_conflict(received)
+                decode_attempt(&response.body, response.status, response.content_type).unwrap();
+            let cleanup = RepositoryApiError::from_removal_attempt(received)
                 .custom_response()
                 .unwrap();
             assert_eq!(
-                decode_conflict(&cleanup.body, cleanup.status, cleanup.content_type),
+                decode_attempt(&cleanup.body, cleanup.status, cleanup.content_type),
                 Some(expected)
             );
         }
+    }
+
+    #[test]
+    fn detach_storage_failure_retains_only_the_verified_stage() {
+        let mut attempt = conflict(RemovalConflictStage::Detach);
+        attempt.cause = RuntimeControlCause::RemovalStoreUnavailable;
+        let response = WorkerRemoveApiError::from_removal_attempt(attempt.clone())
+            .custom_response()
+            .unwrap();
+        assert_eq!(response.status, 503);
+        let received = decode_attempt(&response.body, 503, response.content_type).unwrap();
+        assert_eq!(received, attempt);
+        let cleanup = RepositoryApiError::from_removal_attempt(received)
+            .custom_response()
+            .unwrap();
+        assert_eq!(cleanup.body, response.body);
+        let mut wire: Value = serde_json::from_slice(&response.body).unwrap();
+        wire["yoi_failure"]["context"]["operations"][0]["stage"] = json!("prepare");
+        assert!(
+            decode_attempt(
+                &serde_json::to_vec(&wire).unwrap(),
+                503,
+                response.content_type
+            )
+            .is_none()
+        );
     }
 
     #[test]
@@ -159,7 +191,7 @@ mod tests {
             decode(&response.body, response.status, response.content_type),
             Some(lookup)
         );
-        assert!(decode_conflict(&response.body, response.status, response.content_type).is_none());
+        assert!(decode_attempt(&response.body, response.status, response.content_type).is_none());
 
         for (cause, status) in [
             (C::RemovalHeld, 409),
@@ -169,7 +201,7 @@ mod tests {
             let response = runtime_api::control_failure::control_problem(cause).unwrap();
             assert_eq!(response.status, status);
             assert!(decode(&response.body, status, response.content_type).is_none());
-            assert!(decode_conflict(&response.body, status, response.content_type).is_none());
+            assert!(decode_attempt(&response.body, status, response.content_type).is_none());
             if cause == C::RemovalStoreUnavailable {
                 let wire: Value = serde_json::from_slice(&response.body).unwrap();
                 assert_eq!(wire["yoi_failure"]["details"], "removal_store_unavailable");
@@ -181,20 +213,20 @@ mod tests {
 
     #[test]
     fn conflict_context_and_prose_cannot_replace_the_owner_cause() {
-        let response = conflict_problem(conflict(RemovalConflictStage::Prepare));
+        let response = attempt_problem(conflict(RemovalConflictStage::Prepare));
         let mut wire: Value = serde_json::from_slice(&response.body).unwrap();
         let failure = &mut wire["yoi_failure"];
         failure["reason"] = json!("removal_held");
         failure["details"] = json!("removal_held");
         let body = serde_json::to_vec(&wire).unwrap();
-        assert!(decode_conflict(&body, 409, response.content_type).is_none());
+        assert!(decode_attempt(&body, 409, response.content_type).is_none());
     }
 
     #[test]
     fn removal_conflict_rejects_inconsistent_or_noncanonical_evidence() {
-        let response = conflict_problem(conflict(RemovalConflictStage::Detach));
-        assert!(decode_conflict(&response.body, 503, response.content_type).is_none());
-        assert!(decode_conflict(&response.body, 409, "application/json").is_none());
+        let response = attempt_problem(conflict(RemovalConflictStage::Detach));
+        assert!(decode_attempt(&response.body, 503, response.content_type).is_none());
+        assert!(decode_attempt(&response.body, 409, "application/json").is_none());
         let wire: Value = serde_json::from_slice(&response.body).unwrap();
         for (path, invalid) in [
             ("operations/0/operation", json!("worker_target")),
@@ -226,7 +258,7 @@ mod tests {
                 .pointer_mut(&format!("/{path}"))
                 .unwrap() = invalid;
             assert!(
-                decode_conflict(
+                decode_attempt(
                     &serde_json::to_vec(&altered).unwrap(),
                     409,
                     response.content_type
@@ -238,7 +270,7 @@ mod tests {
         let mut altered = wire;
         altered["yoi_failure"]["context"]["operations"][1]["binding"] = json!("private");
         assert!(
-            decode_conflict(
+            decode_attempt(
                 &serde_json::to_vec(&altered).unwrap(),
                 409,
                 response.content_type
@@ -251,7 +283,7 @@ mod tests {
     fn invalid_local_removal_identifier_is_not_disclosed() {
         let mut invalid = conflict(RemovalConflictStage::Prepare);
         invalid.operation_id = "private/path".to_owned();
-        let response = conflict_problem(invalid);
+        let response = attempt_problem(invalid);
         assert_eq!(response.status, 500);
         assert!(
             !std::str::from_utf8(&response.body)

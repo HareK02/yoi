@@ -909,6 +909,89 @@ async fn production_subject_spawn_ticket_addition_public_upgrade_and_exact_repla
 }
 
 #[tokio::test]
+async fn signed_evidence_conceals_operation_scope_and_control_grant_denials_as_missing() {
+    use server_api::authorization::{PermissionResource, ScopedPermission};
+
+    let f = Fixture::new(true).await;
+    let missing = Target {
+        worker_id: Uuid::now_v7().to_string(),
+        ..f.target()
+    };
+    let change = |target: Target| json!({"target":target,"change_operation_id":"change-ref"});
+    let removal = |target: Target| json!({"target":target,"removal_operation_id":"removal-ref"});
+    let evidence = |input| f.public(&f.source, "evidence", input);
+    let restrict_connections_to = |allowed: &RuntimeWorkerRef| {
+        let policy = seed_test_subject_legacy_constraints(
+            &f.api,
+            &f.subject,
+            vec![ScopedPermission {
+                operation: "worker.workdir_connections".into(),
+                resource: PermissionResource::Worker {
+                    runtime_id: allowed.runtime_id.clone(),
+                    worker_id: allowed.worker_id.clone(),
+                },
+            }],
+            vec![],
+        );
+        set_test_subject_policy_as_owner(&f.api, &f.subject, policy.execution, policy.delegation);
+    };
+
+    // A real spawn grant alone cannot authorize a target outside the saved scope.
+    restrict_connections_to(&f.source);
+    let absent = evidence(change(missing.clone())).await;
+    assert_eq!(absent.0, StatusCode::NOT_FOUND, "{absent:?}");
+    assert_eq!(evidence(change(f.target())).await, absent);
+
+    let concealed = evidence(removal(f.target())).await;
+    assert_eq!(concealed.0, StatusCode::NOT_FOUND);
+    assert_eq!(concealed, evidence(removal(missing.clone())).await);
+    restrict_connections_to(&f.child);
+    assert_eq!(
+        evidence(change(f.target())).await,
+        (
+            StatusCode::OK,
+            json!({"target":f.target(),"change":null,"removal":null})
+        ),
+    );
+    // The second control check still requires worker.remove.
+    let absent_removal = evidence(removal(missing.clone())).await;
+    assert_eq!(
+        absent_removal.0,
+        StatusCode::NOT_FOUND,
+        "{absent_removal:?}"
+    );
+    assert_eq!(evidence(removal(f.target())).await, absent_removal);
+
+    let grant = f
+        .api
+        .store
+        .get_active_worker_control_grant(TEST_WORKSPACE_ID, &f.source, &f.child)
+        .unwrap()
+        .unwrap();
+    assert!(
+        f.api
+            .store
+            .revoke_worker_control_grant(
+                TEST_WORKSPACE_ID,
+                &grant.grant_id,
+                &now_registry_timestamp()
+            )
+            .unwrap()
+    );
+    f.api
+        .store
+        .create_worker_control_grant(&WorkerControlGrantRecord {
+            grant_id: Uuid::now_v7().to_string(),
+            operation_id: "observe-only".into(),
+            permissions: vec!["observe".into()],
+            ..grant
+        })
+        .unwrap();
+    assert_eq!(evidence(change(missing)).await, absent);
+    assert_eq!(evidence(change(f.target())).await, absent);
+}
+
+#[tokio::test]
 async fn lost_runtime_apply_ack_status_is_pure_and_exact_retry_observes_without_double_dispatch() {
     let f = Fixture::new(true).await;
     let before = f.ticket_snapshot();
