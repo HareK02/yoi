@@ -140,6 +140,8 @@ fn reconcile(api: &WorkspaceApi, runtime: &str, item: &mut Item) -> Result<()> {
         .config_store
         .get_workdir_removal_operation(api.workspace_id(), id)?
         && child.runtime_id == runtime
+        && child.source_actor == format!("runtime-cleanup:{runtime}")
+        && child.reason == format!("cleanup target {}", item.target_id)
         && item.target_id == format!("workdir:{}", child.working_directory_id)
         && child.disposition.is_some()
     {
@@ -416,6 +418,9 @@ async fn dispatch(
     Ok(batch)
 }
 
+pub(super) const WORKDIR_OBSERVATION_UNAVAILABLE: &str =
+    "workspace_cleanup_runtime_observation_unavailable";
+
 async fn finish_observation(
     key: &Receipt,
     batch: &mut Batch,
@@ -423,7 +428,11 @@ async fn finish_observation(
 ) {
     // A receipt must not replay an old inventory as if it were current.
     batch.plan_after_error = match &observation {
-        Ok(_) => None,
+        Ok(snapshot) => snapshot
+            .diagnostics
+            .iter()
+            .any(|d| d.code == WORKDIR_OBSERVATION_UNAVAILABLE)
+            .then(|| WORKDIR_OBSERVATION_UNAVAILABLE.into()),
         Err(err) => Some(
             match &err.error {
                 Error::Store(_) => "cleanup_plan_store_unavailable",
@@ -530,12 +539,12 @@ async fn remove_workdir(
                 .host_executors
                 .host()?
                 .run(move || {
-                    execute_workdir_removal(
+                    remove_bound_workdir(
                         &owner,
-                        &c.workdir_id,
+                        &c,
                         &requester,
-                        &format!("cleanup target {}", c.target_id),
                         &request_id,
+                        owner.runtime.as_ref(),
                     )
                 })
                 .await?;
@@ -543,6 +552,69 @@ async fn remove_workdir(
         }
     }
     Ok(())
+}
+
+const PROVIDER_CONFIRMED: &str = "workspace_cleanup_workdir_absent_metadata_unconfirmed";
+const RESERVATION_DENIED: &str = "workspace_cleanup_workdir_reservation_denied";
+
+/// A cleanup child must be reserved against the current materialization. The
+/// standalone DELETE route may answer from an older completion by Workdir ID;
+/// that is not evidence of success for this batch's distinct request.
+fn remove_bound_workdir(
+    api: &WorkspaceApi,
+    c: &CleanupWorkdirCandidate,
+    actor: &str,
+    request_id: &str,
+    provider: &dyn WorkdirRemovalRuntimeProvider,
+) -> Result<WorkingDirectoryRemovalResponse> {
+    let lock = workdir_removal_execution_lock(api, &c.workdir_id)?;
+    let _guard = lock
+        .lock()
+        .map_err(|_| Error::Store("Workdir removal lock was poisoned".into()))?;
+    let denied = || Error::RuntimeOperationFailed {
+        runtime_id: c.runtime_id.clone(),
+        code: RESERVATION_DENIED.into(),
+        message: "Cleanup target is absent, changed, or reserved by another request".into(),
+    };
+    let record = api
+        .config_store
+        .get_workdir_registry(api.workspace_id(), &c.workdir_id)?
+        .ok_or_else(denied)?;
+    let intent = workdir_removal_intent(
+        &record,
+        actor,
+        &format!("cleanup target {}", c.target_id),
+        request_id,
+    )?;
+    if intent.runtime_id != c.runtime_id
+        || intent.working_directory_id != c.workdir_id
+        || !api
+            .store
+            .get_repository(api.workspace_id(), &intent.repository_id)?
+            .is_some_and(|repo| repo.repository_key == c.repository_key)
+    {
+        return Err(denied());
+    }
+    // The store checks the materialization fingerprint, request and all
+    // authority guards in the reservation transaction, including on replay.
+    let child = api
+        .config_store
+        .reserve_workdir_removal_operation(&intent)
+        .map_err(|err| match err {
+            Error::WorkdirAttachmentConflict(_) | Error::InvalidInput(_) => denied(),
+            other => other,
+        })?;
+    if child.operation_id != intent.operation_id
+        || child.request_fingerprint != intent.request_fingerprint
+    {
+        return Err(denied());
+    }
+    run_workdir_removal(api,child,false,provider,|child| {
+        api.config_store.commit_workdir_removal_removed(child).map_err(|_|Error::RuntimeOperationFailed{
+            runtime_id:c.runtime_id.clone(), code:PROVIDER_CONFIRMED.into(),
+            message:"Provider confirmed absence; Backend metadata commit is unconfirmed. Check the original operation.".into(),
+        })
+    }).map(|child|workdir_removal_response(&child))
 }
 
 fn workdir_result(item: &mut Item, result: WorkingDirectoryRemovalResponse) {
@@ -616,11 +688,20 @@ fn describe_failure(item: &mut Item, error: &Error) {
                 reason.to_string(),
             )
         }
+        Error::RuntimeOperationFailed { code, message, .. } if code == PROVIDER_CONFIRMED => {
+            (false, format!("{code}: {message}"))
+        }
+        Error::RuntimeOperationFailed { code, .. }
+            if code == RESERVATION_DENIED || code == "workspace_cleanup_workdir_blocked" =>
+        {
+            item.operation_id = None;
+            (true, code.clone())
+        }
         Error::RuntimeOperationFailed { code, .. } if code.starts_with("workspace_cleanup_") => (
             code != "workspace_cleanup_worker_removal_failed",
             code.clone(),
         ),
-        Error::WorkdirAttachmentConflict(_) => (true, "workdir_attachment_conflict".into()),
+        Error::WorkdirAttachmentConflict(_) => (false, "workdir_attachment_conflict".into()),
         Error::WorkspacePermissionDenied(_) => (true, "permission_denied".into()),
         Error::UnknownWorker { .. } => (true, "worker_not_found".into()),
         Error::Store(_) => (false, "storage_unavailable".into()),

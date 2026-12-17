@@ -12,6 +12,8 @@ import type {
   SubscriptionFrame,
   SubscriptionWorker,
 } from "#lib/generated/protocol.ts";
+import { get } from "svelte/store";
+import { cleanupSession } from "#lib/workspace/workers/cleanup-session.ts";
 import WorkersNavSection from "./WorkersNavSection.svelte";
 import { disposeWorkspaceWorkersStore } from "./worker-subscription";
 import {
@@ -459,6 +461,17 @@ test("sidebar saves the request before dispatch and links to lookup after reload
   let body = "";
   const request = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
     if (String(input).endsWith("/cleanup-plan")) return Response.json(deletionPlan());
+    if (String(input).endsWith("/cleanup-executions/lookup")) {
+      return Response.json({
+        workspace_id: "stop-test",
+        runtime_id: "runtime-a",
+        batch_id: JSON.parse(body).batch_id,
+        executed_at: "2026-12-09T00:00:01Z",
+        batch_error: "execution_incomplete",
+        results: [{ target_id: "worker-target", status: "not_started", message: "" }],
+        diagnostics: [],
+      });
+    }
     if (String(input).endsWith("/cleanup-executions")) {
       body = String(init?.body);
       throw new Error("private transport details");
@@ -482,5 +495,14 @@ test("sidebar saves the request before dispatch and links to lookup after reload
   transport.listener!.onFrame(snapshot("stopped", "observed"));
   await fireEvent.click(await screen.findByRole("button", { name: "Actions for Test worker" }));
   expect((screen.getByRole("menuitem", { name: "Delete" }) as HTMLButtonElement).disabled).toBe(true);
-  expect(request.mock.calls.filter(([, init]) => init?.method === "POST")).toHaveLength(1);
+  const history = get(cleanupSession("stop-test"))!;
+  await history.lookup(get(history)[0]);
+  expect(get(history)[0].result?.status).toBe("not_started");
+  const remove = screen.getByRole("menuitem", { name: "Delete" }) as HTMLButtonElement;
+  expect(remove.disabled).toBe(true);
+  await fireEvent.click(remove);
+  expect(request.mock.calls.filter(([, init]) => init?.method === "POST").map(([url, init]) => [url, init?.body]))
+    .toEqual(["cleanup-executions", "cleanup-executions/lookup"].map((path) => [
+      `/api/w/stop-test/runtimes/runtime-a/${path}`, body,
+    ]));
 });

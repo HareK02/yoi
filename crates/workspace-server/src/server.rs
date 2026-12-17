@@ -30612,6 +30612,20 @@ fn execute_reserved_workdir_removal_with_provider(
     recovery: bool,
     provider: &dyn WorkdirRemovalRuntimeProvider,
 ) -> Result<WorkdirRemovalOperation> {
+    run_workdir_removal(api, operation, recovery, provider, |operation| {
+        api.config_store.commit_workdir_removal_removed(operation)
+    })
+}
+
+// The caller may distinguish a failed metadata commit from an earlier refusal.
+// Only the two paths with authoritative provider evidence reach this boundary.
+fn run_workdir_removal(
+    api: &WorkspaceApi,
+    operation: WorkdirRemovalOperation,
+    recovery: bool,
+    provider: &dyn WorkdirRemovalRuntimeProvider,
+    confirm_absence: impl FnOnce(&WorkdirRemovalOperation) -> Result<WorkdirRemovalOperation>,
+) -> Result<WorkdirRemovalOperation> {
     if operation.state != WorkdirRemovalOperationState::Pending {
         return Ok(operation);
     }
@@ -30691,7 +30705,7 @@ fn execute_reserved_workdir_removal_with_provider(
         }
     };
     if runtime_reports_workdir_not_found(&observed) {
-        return api.config_store.commit_workdir_removal_removed(&operation);
+        return confirm_absence(&operation);
     }
     let Some(status) = observed.working_directory.as_ref() else {
         let category = workdir_cleanup_failure_category(&observed);
@@ -30776,7 +30790,7 @@ fn execute_reserved_workdir_removal_with_provider(
             category != "unsupported_target",
         );
     }
-    api.config_store.commit_workdir_removal_removed(&operation)
+    confirm_absence(&operation)
 }
 
 fn workdir_removal_execution_lock(
@@ -30992,18 +31006,24 @@ fn build_runtime_cleanup_plan(
             Ok(result) => result,
             Err(error) => {
                 let mut diagnostics = error.diagnostics;
-                if diagnostics.is_empty() {
-                    diagnostics.push(RuntimeDiagnostic {
+                // Do not infer a complete inventory from a registry fallback, even
+                // when the provider supplied its own diagnostics. Keep the marker
+                // ahead of the bounded diagnostic list.
+                diagnostics.insert(
+                    0,
+                    RuntimeDiagnostic {
                         command: None,
                         session: None,
                         workdir: None,
                         control: None,
                         startup: None,
-                        code: "workspace_cleanup_runtime_observation_unavailable".to_string(),
+                        code: runtime_cleanup::WORKDIR_OBSERVATION_UNAVAILABLE.to_string(),
                         severity: HostDiagnosticSeverity::Warning,
-                        message: sanitize_backend_error(&error.error.to_string()),
-                    });
-                }
+                        message:
+                            "Runtime Workdir inventory unavailable; showing registry observations"
+                                .into(),
+                    },
+                );
                 (Vec::new(), diagnostics)
             }
         };
@@ -63838,7 +63858,7 @@ mod tests {
         }
     }
 
-    fn workdir_removal_result(
+    pub(super) fn workdir_removal_result(
         state: InternalWorkerOperationState,
         summary: Option<worker_runtime::catalog::WorkingDirectorySummary>,
         diagnostics: Vec<RuntimeDiagnostic>,
@@ -63851,7 +63871,8 @@ mod tests {
         }
     }
 
-    fn confirmed_workdir_cleanup_result() -> crate::hosts::RuntimeWorkingDirectoryResult {
+    pub(super) fn confirmed_workdir_cleanup_result() -> crate::hosts::RuntimeWorkingDirectoryResult
+    {
         workdir_removal_result(
             InternalWorkerOperationState::Rejected,
             None,

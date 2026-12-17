@@ -50,16 +50,34 @@ function isIntent(value: Intent): boolean {
     !request.confirm_dirty_discard_target_ids.length;
 }
 
+function provisional(entry: CleanupReceipt): boolean {
+  return entry.result?.status === "not_started" && entry.batchError === "execution_incomplete";
+}
+
 export function needsCleanupCheck(entries: CleanupReceipt[], worker: Target): boolean {
-  return entries.some(({ intent, result, busy }) =>
-    intent.runtime === worker.runtime_id && intent.worker === worker.worker_id &&
-    (busy || !result || !["rejected", "not_started"].includes(result.status))
-  );
+  return entries.some((entry) => {
+    const { intent, result, busy } = entry;
+    return intent.runtime === worker.runtime_id && intent.worker === worker.worker_id &&
+      (busy || !result || provisional(entry) || !["rejected", "not_started"].includes(result.status));
+  });
+}
+
+export function planNotice(error?: string) {
+  if (!error) return;
+  return error === "workspace_cleanup_runtime_observation_unavailable"
+    ? `Post-cleanup plan incomplete. Runtime observation unavailable (${error}).`
+    : `Post-cleanup plan unavailable: ${error}.`;
 }
 
 export function cleanupNotice(entry: CleanupReceipt) {
   const { result, planError, batchError } = entry;
-  const notice = deletionNotice(workerDeletionOutcome(result));
+  const notice = provisional(entry)
+    ? {
+      level: "warning" as const,
+      title: "Worker deletion pending",
+      message: "Worker deletion not started yet. The batch may still run. Check the original request in Workers.",
+    }
+    : deletionNotice(workerDeletionOutcome(result));
   const primary = notice.message.endsWith(".") ? notice.message : notice.message + ".";
   const detail = result?.message && result.message !== notice.message && result.message !== primary
     ? result.message
@@ -68,7 +86,7 @@ export function cleanupNotice(entry: CleanupReceipt) {
     primary,
     detail,
     batchError && `Batch: ${batchError}.`,
-    planError && `Post-cleanup plan unavailable: ${planError}.`,
+    planNotice(planError),
   ].filter(Boolean).join(" ");
   return { ...notice, message };
 }
@@ -207,17 +225,20 @@ function applyObservation(
   const matches = batch.results.filter((r) => r.target_id === request.worker_target_ids[0]);
   const result = matches.length === 1 ? matches[0] : undefined;
   const previous = entry.result;
-  const expectedRemoval = previous?.removal?.operation_id ?? removal;
-  if (
-    (result?.action != null && result.action !== "worker_delete") ||
-    (result?.removal && expectedRemoval && expectedRemoval !== result.removal.operation_id) ||
-    (previous?.operation_id && result?.operation_id && previous.operation_id !== result.operation_id)
-  ) {
+  const operationIds = new Set([
+    removal,
+    previous?.operation_id,
+    previous?.removal?.operation_id,
+    result?.operation_id,
+    result?.removal?.operation_id,
+  ].filter((id) => id != null));
+  if (operationIds.size > 1 || (result?.action != null && result.action !== "worker_delete")) {
     throw new Error("Cleanup operation mismatch");
   }
   const plan = batch.plan_after;
   const observed = plan && plan.workspace_id === workspaceId && plan.runtime_id === runtime;
-  entry.batchError = batch.batch_error ?? undefined;
+  const wasProvisional = provisional(entry);
+  if (result || !previous) entry.batchError = batch.batch_error ?? undefined;
   entry.planError = batch.plan_after_error ?? (observed || entry.busy === "checking" ? undefined : "not observed");
   entry.error = batch.results.length !== 1 || !result
     ? "Cleanup target count or identity mismatch."
@@ -226,8 +247,9 @@ function applyObservation(
 
   // 以前の応答は同一要求の証拠。今回の照会が不完全でも確定結果や受付済みの観測を降格しない。
   if (
-    previous && previous.status !== "unknown" && (
+    previous && !wasProvisional && previous.status !== "unknown" && (
       result.status === "unknown" ||
+      (previous.status === "accepted" && result.status === "not_started") ||
       (previous.status === "deleted" && (result.status !== "deleted" || result.removal)) ||
       (previous.removal && !result.removal && result.status === "accepted")
     )
@@ -235,7 +257,10 @@ function applyObservation(
     entry.error = `Latest lookup: ${result.status}. ${result.message} Showing the last confirmed result.`;
     return;
   }
-  entry.result = { ...result, operation_id: result.operation_id ?? previous?.operation_id };
+  entry.result = {
+    ...result,
+    operation_id: result.operation_id ?? previous?.operation_id ?? previous?.removal?.operation_id,
+  };
 }
 
 export class CleanupUnconfirmed extends Error {}

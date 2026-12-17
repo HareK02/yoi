@@ -1,5 +1,5 @@
 <script lang="ts">
-  import { cleanupNotice, type WorkerCleanups } from './cleanup.ts';
+  import { cleanupNotice, planNotice, type WorkerCleanups } from './cleanup.ts';
 
   let { cleanups }: { cleanups: WorkerCleanups } = $props();
 </script>
@@ -18,7 +18,7 @@
           {:else}
             Deletion unconfirmed.
             {#if entry.batchError}Batch: {entry.batchError}.{/if}
-            {#if entry.planError}Post-cleanup plan unavailable: {entry.planError}.{/if}
+            {#if entry.planError}{planNotice(entry.planError)}{/if}
           {/if}
           {#if entry.error}<p>{entry.error}</p>{/if}
         </div>

@@ -889,3 +889,122 @@ test.each([
   await waitFor(() => expect(receipt.textContent).toMatch(/Deletion unconfirmed/));
   expect(receipt.textContent).not.toMatch(/private|Worker deleted/);
 });
+
+test("partial post-cleanup plan shows the safe observation failure on execution and fresh lookup", async () => {
+  const store = catalog();
+  const code = "workspace_cleanup_runtime_observation_unavailable";
+  const partial = plan("after");
+  partial.diagnostics = [{ severity: "warning", code, message: "private diagnostic" }];
+  vi.stubGlobal("fetch", vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+    if (init?.method !== "POST") return Response.json(plan());
+    return execution(String(init.body), "deleted", {
+      plan_after: String(input).endsWith("/lookup") ? undefined : partial,
+      plan_after_error: code,
+    });
+  }));
+  const view = render(WorkersPage, { data: data() });
+  publish(store, [worker({ pinned: false })]);
+  await fireEvent.click(await screen.findByRole("button", { name: "Delete Catalog worker" }));
+  const checkNotice = async () => {
+    const status = await screen.findByRole("status");
+    await waitFor(() => expect(status.textContent).toContain("Worker deleted"));
+    expect(status.textContent).toContain("Post-cleanup plan incomplete");
+    expect(status.textContent).toContain(code);
+    expect(status.textContent).not.toContain("private");
+  };
+  await checkNotice();
+  view.unmount();
+  auth.generation++;
+  render(WorkersPage, { data: data() });
+  await fireEvent.click(await screen.findByRole("button", { name: "Check deletion result" }));
+  await checkNotice();
+});
+
+test("after response loss a reserved not_started row permits only lookup until terminal", async () => {
+  const store = catalog();
+  const posts: { url: string; body: string }[] = [];
+  vi.stubGlobal("fetch", vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+    if (init?.method !== "POST") return Response.json(plan());
+    const body = String(init.body);
+    posts.push({ url: String(input), body });
+    if (posts.length === 1) throw new Error("transport interrupted");
+    return execution(body, "not_started", {
+      batch_error: posts.length === 2 ? "execution_incomplete" : "partial",
+      plan_after_error: undefined,
+      results: [{ target_id: "target-plan-1", status: "not_started", message: "" }],
+    });
+  }));
+  const view = render(WorkersPage, { data: data() });
+  publish(store, [worker({ pinned: false })]);
+  const name = "Delete Catalog worker";
+  await fireEvent.click(await screen.findByRole("button", { name }));
+  await screen.findByText(/Deletion outcome unknown/);
+  view.unmount();
+  auth.generation++;
+  render(WorkersPage, { data: data() });
+  const check = await screen.findByRole("button", { name: "Check deletion result" });
+  const remove = await screen.findByRole("button", { name }) as HTMLButtonElement;
+  await fireEvent.click(check);
+  await screen.findByText(/batch may still run/);
+  expect(remove.disabled).toBe(true);
+  await fireEvent.click(remove);
+  await fireEvent.click(check);
+  await waitFor(() => expect(remove.disabled).toBe(false));
+  expect(screen.getByRole("status").textContent).toContain("Batch: partial");
+  const { url, body } = posts[0];
+  expect(posts).toEqual([{ url, body }, ...Array(2).fill({ url: `${url}/lookup`, body })]);
+});
+
+test("saved removal ID rejects a conflicting deleted lookup after reload, then accepts the matching result", async () => {
+  const store = catalog();
+  const before = plan();
+  before.workers[0].removal_operation_id = "saved-operation";
+  let operation = "other-operation";
+  vi.stubGlobal("fetch", vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+    if (init?.method !== "POST") return Response.json(before);
+    if (!String(input).endsWith("/lookup")) throw new Error("transport interrupted");
+    return execution(String(init.body), "deleted", {
+      results: [{ target_id: "target-plan-1", status: "deleted", operation_id: operation, message: "" }],
+    });
+  }));
+  const view = render(WorkersPage, { data: data() });
+  publish(store, [worker({ pinned: false })]);
+  await fireEvent.click(await screen.findByRole("button", { name: "Delete Catalog worker" }));
+  await screen.findByText(/Deletion outcome unknown/);
+  view.unmount();
+  auth.generation++;
+  render(WorkersPage, { data: data() });
+  const check = await screen.findByRole("button", { name: "Check deletion result" });
+  await fireEvent.click(check);
+  await screen.findByText(/Could not verify/);
+  expect(screen.getByRole("status").textContent).not.toContain("Worker deleted");
+  expect(screen.queryByText("other-operation")).toBeNull();
+  operation = "saved-operation";
+  await fireEvent.click(check);
+  await screen.findByText(/Worker deleted/);
+});
+
+const held = { operation_id: "op-1", state: "held", phase: "awaiting_effects_end", cause: "storage_unavailable" };
+test.each([
+  [{ removal: held }, { status: "deleted", operation_id: "op-2" }, "Removal held"],
+  [{ operation_id: "op-1" }, { status: "accepted", removal: { ...held, operation_id: "op-2" } }, "Worker removal accepted"],
+  [{}, { status: "accepted", operation_id: "op-2", removal: held }, "Worker removal accepted"],
+] as const)("conflicting lookup preserves the earlier receipt: %j → %j", async (first, next, label) => {
+  const store = catalog();
+  vi.stubGlobal("fetch", vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+    if (init?.method !== "POST") return Response.json(plan());
+    const row = String(input).endsWith("/lookup") ? next : { status: "accepted", ...first };
+    return execution(String(init.body), row.status, {
+      results: [{ target_id: "target-plan-1", message: "", ...row }],
+    });
+  }));
+  render(WorkersPage, { data: data() });
+  publish(store, [worker({ pinned: false })]);
+  await fireEvent.click(await screen.findByRole("button", { name: "Delete Catalog worker" }));
+  const status = await screen.findByRole("status");
+  await waitFor(() => expect(status.textContent).toContain(label));
+  await fireEvent.click(screen.getByRole("button", { name: "Check deletion result" }));
+  await screen.findByText(/Could not verify/);
+  expect(status.textContent).toContain(label);
+  expect(screen.queryByText("op-2")).toBeNull();
+});
