@@ -917,6 +917,7 @@ mod tests {
         pub(super) auth_denied: std::sync::atomic::AtomicBool,
         pub(super) authorizations:
             Mutex<Vec<server_api::authorization::OperationAuthorizationRequest>>,
+        deny_after_post: bool,
         responses: Mutex<VecDeque<WorkspaceResponse>>,
         pub(super) requests: Mutex<Vec<WorkspaceRequest>>,
     }
@@ -926,6 +927,7 @@ mod tests {
             Self {
                 auth_denied: std::sync::atomic::AtomicBool::new(false),
                 authorizations: Mutex::new(Vec::new()),
+                deny_after_post: false,
                 responses: Mutex::new(responses.into()),
                 requests: Mutex::new(Vec::new()),
             }
@@ -965,6 +967,10 @@ mod tests {
                     body: serde_json::json!({"scope": input.resource}).to_string(),
                 });
             }
+            if self.deny_after_post && request.method == WorkspaceRequestMethod::Post {
+                self.auth_denied
+                    .store(true, std::sync::atomic::Ordering::SeqCst);
+            }
             self.requests.lock().expect("request lock").push(request);
             self.responses
                 .lock()
@@ -982,7 +988,7 @@ mod tests {
         }
     }
 
-    fn pending_review_observation_fixture() -> WorkspaceResponse {
+    pub(super) fn pending_review_observation_fixture() -> WorkspaceResponse {
         response(json!({
             "workspace_id": "ws", "merge_request_id": "MR-1",
             "source":server_api::MergeRequestRefResponse {
@@ -1061,7 +1067,14 @@ mod tests {
             assert!(!text.contains("private-response-canary"));
             assert!(!text.contains("fixture-capability"));
             let requests = client.requests.lock().unwrap();
-            assert_eq!(requests.len(), 3);
+            assert!(text.contains("request_event_id=request-1"));
+            assert!(text.contains("merge_request_id=MR-1"));
+            assert_eq!(requests.len(), 4);
+            assert_eq!(requests[3].method, WorkspaceRequestMethod::Get);
+            assert_eq!(
+                requests[3].path,
+                "/api/w/ws/merge-requests/MR-1?view=summary"
+            );
             for request in &requests[..2] {
                 assert_eq!(request.method, WorkspaceRequestMethod::Get);
                 assert_eq!(request.path, "/api/w/ws/merge-requests/MR-1?view=summary");
@@ -1070,6 +1083,104 @@ mod tests {
             assert_eq!(requests[2].method, WorkspaceRequestMethod::Post);
             assert_eq!(requests[2].path, "/api/w/ws/merge-requests/MR-1/reviews");
         }
+    }
+
+    async fn submit_once(
+        reply: WorkspaceResponse,
+        observation: Value,
+        deny_read: bool,
+    ) -> (bool, String, usize) {
+        let mut host = RecordingWorkspaceClient::new(vec![
+            pending_review_observation_fixture(),
+            pending_review_observation_fixture(),
+            reply,
+            response(observation),
+        ]);
+        host.deny_after_post = deny_read;
+        let host = Arc::new(host);
+        let reviewer = Arc::new(crate::worker::ReviewerChildWorkspaceClient::new(
+            host.clone(),
+            crate::worker::ReviewerContext {
+                ticket_id: "T-1".into(),
+                merge_request_id: "MR-1".into(),
+            },
+            "fixture-capability".into(),
+        ));
+        reviewer
+            .bind_registered_request("reviewer-session", "request-1")
+            .unwrap();
+        let result = MergeRequestTool {
+            kind: Kind::Review,
+            client: reviewer,
+        }
+        .execute(r#"{"decision":"approve"}"#, ToolExecutionContext::direct())
+        .await;
+        let ok = result.is_ok();
+        let text = match result {
+            Ok(output) => output.content.unwrap(),
+            Err(error) => error.to_string(),
+        };
+        for secret in [
+            "fixture-capability",
+            "private-response-canary",
+            "foreign-request",
+        ] {
+            assert!(!text.contains(secret));
+        }
+        let requests = host.requests.lock().unwrap();
+        assert_eq!(
+            requests
+                .iter()
+                .filter(|r| r.method == WorkspaceRequestMethod::Post)
+                .count(),
+            1
+        );
+        (ok, text, requests.len())
+    }
+
+    #[tokio::test]
+    async fn uncertain_submit_requires_current_read_and_original_identity() {
+        let mut saved = json!({"workspace_id":"ws","merge_request_id":"MR-1","review_attempt":review_response_fixture()["review_attempt"],"body":"private-response-canary"});
+        let mut foreign = review_response_fixture();
+        foreign["request_event_id"] = json!("foreign-request");
+        foreign["review_attempt"]["request_event_id"] = json!("foreign-request");
+        let (ok, text, n) = submit_once(response(foreign.clone()), saved.clone(), true).await;
+        assert!(!ok && text.contains("inconsistent receipt") && text.contains("read denied"));
+        assert_eq!(n, 3);
+        let (ok, text, n) = submit_once(response(json!({})), saved.clone(), false).await;
+        assert!(ok && text.contains("review-1") && text.contains("invalid receipt"));
+        assert_eq!(n, 4);
+        for (field, value) in [
+            ("/review_attempt/request_event_id", "foreign-request"),
+            ("/review_attempt/subject_ref", "other"),
+            ("/workspace_id", "other"),
+            ("/merge_request_id", "other"),
+        ] {
+            let mut wrong = saved.clone();
+            *wrong.pointer_mut(field).unwrap() = json!(value);
+            let (ok, text, n) = submit_once(response(foreign.clone()), wrong, false).await;
+            assert!(
+                !ok && text.contains("original attempt not matched") && !text.contains("review-1")
+            );
+            assert_eq!(n, 4);
+        }
+        saved["review_attempt"]["verdict"] = json!({"state":"unknown"});
+        let (ok, text, _) = submit_once(response(json!({})), saved, false).await;
+        assert!(!ok && text.contains("verdict unverified"));
+    }
+
+    #[tokio::test]
+    async fn refusal_and_confirmed_receipt_do_not_depend_on_later_display_or_read() {
+        let mut refused = response(json!({"message":"private-response-canary"}));
+        refused.status = 422;
+        let (ok, text, n) = submit_once(refused, Value::Null, true).await;
+        assert!(!ok && text.contains("rejected: HTTP 422") && !text.contains("outcome is unknown"));
+        assert_eq!(n, 3);
+        let mut receipt = review_response_fixture();
+        receipt["publication"] = json!({"state":"private-response-canary"});
+        let (ok, text, n) = submit_once(response(receipt), Value::Null, true).await;
+        assert!(ok && text.contains("review-1") && text.contains("publication display failed"));
+        assert_eq!(n, 3);
     }
 
     #[tokio::test]

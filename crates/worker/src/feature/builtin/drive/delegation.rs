@@ -194,6 +194,19 @@ impl WorkspaceClient for InternalChildWorkspaceClient {
             .execute_worker_remove(target_runtime_id, target_worker_id, reason)
     }
 
+    fn review_target(&self) -> Option<crate::worker::ReviewTarget> {
+        self.inner.review_target()
+    }
+
+    fn execute_review(
+        &self,
+        request: WorkspaceRequest,
+    ) -> Result<WorkspaceResponse, crate::worker::ReviewDispatchError> {
+        Self::check_path(&request.path)
+            .map_err(|_| crate::worker::ReviewDispatchError::Preparation)?;
+        self.inner.execute_review(request)
+    }
+
     fn reviewer_context(&self) -> Option<&ReviewerContext> {
         self.inner.reviewer_context()
     }
