@@ -65,6 +65,17 @@
   let historyError = $state<string | null>(null);
   let sendError = $state<string | null>(null);
   let storageBlocked = $state(false);
+  const saveNotice = $derived.by(() => {
+    if (!attempt || attempt.conversationId !== conversation?.id) return null;
+    if (historyEvidence === 'conflict') {
+      return { text: 'Save conflict: this operation already saved a different message. Your input is retained. Do not resend it.', error: true };
+    }
+    if (sending || delivery?.state === 'accepted') return null;
+    if (historyEvidence === 'match' || delivery) {
+      return { text: 'Message saved. Delivery not confirmed.', error: false };
+    }
+    return { text: 'Save not confirmed. Do not resend to check.', error: true };
+  });
   let inaccessible = $state(false);
   let connectionState = $state<'connecting' | 'open' | 'closed'>('connecting');
   let active: { scope: ConversationScope; controller: AbortController; authGeneration: number; authStamp: string | null; client: ConversationMessagingClient | null } | null = null;
@@ -82,6 +93,7 @@
     context.client?.close();
     context.controller.abort();
     inaccessible = true;
+    sendError = null;
     connectionState = 'closed';
     conversation = null;
     messages = [];
@@ -157,7 +169,6 @@
         onAccessLost: () => {
           if (!current(context)) return;
           withdrawAccess(context);
-          sendError = null;
           historyError = 'Workspace access is unavailable. Confirm your session and permissions, then reopen this page.';
         },
         onError: error => {
@@ -172,7 +183,6 @@
         if (active !== context || context.controller.signal.aborted) return;
         if (!current(context)) {
           withdrawAccess(context);
-          sendError = null;
           historyError = 'The conversation account changed or could not be confirmed. Reopen this page after confirming your session.';
         }
       });
@@ -255,8 +265,8 @@
       if (!current(context)) return;
       updateOutgoing(request, 'retry');
       if (error instanceof ConversationApiError && [401, 403, 404].includes(error.status ?? 0)) {
-        sendError = error.message;
         withdrawAccess(context);
+        sendError = error.message;
       }
     } finally { if (current(context)) sending = false; }
   }
@@ -301,16 +311,9 @@
     {/key}
   {/if}
 
-  {#if attempt && attempt.conversationId === conversation?.id && !sending && !storageBlocked}
-    {#if historyEvidence === 'conflict'}
-      <p class="error" role="alert">Save conflict: this operation already saved a different message. Your input is retained. Do not resend it.</p>
-    {:else if historyEvidence === 'match' || delivery}
-      <p role="status">Message saved. Delivery not confirmed.</p>
-    {:else}
-      <p class="error" role="alert">Save not confirmed. Refresh history to check without resending.</p>
-    {/if}
-  {/if}
-  {#if sendError}<p class="error" role="alert">{sendError}</p>{/if}
+  {#each [saveNotice, sendError ? { text: sendError, error: true } : null] as notice}
+    {#if notice}<p class:error={notice.error} role={notice.error ? 'alert' : 'status'}>{notice.text}</p>{/if}
+  {/each}
   {#if storageBlocked}<button class="workspace-secondary-button" type="button" onclick={recheckStorage} disabled={sending}>Recheck local storage</button>{/if}
   {#if !inaccessible && conversation}
     <form onsubmit={(event) => { event.preventDefault(); void send(); }}>

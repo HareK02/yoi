@@ -22,7 +22,7 @@
     </div>
     {#if !message.own}{@render timestamp()}{/if}
   </div>
-  {#if message.own && message.delivery}
+  {#if message.own && message.delivery && message.delivery.state !== 'conflict'}
     <div class="chat-delivery" aria-live="polite">
       {#if message.delivery.state === 'retry'}
         <button class="retry-delivery" type="button" aria-label="Retry message" title="Retry message"
