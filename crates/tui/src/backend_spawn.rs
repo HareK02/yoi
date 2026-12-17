@@ -268,8 +268,12 @@ fn ask_console_reconnect(
     mut read: impl FnMut() -> io::Result<Event>,
     detail: &str,
 ) -> io::Result<bool> {
-    // A key typed while waiting for the connection is not a recovery decision.
-    // Fail closed if a continuously busy input queue cannot be drained.
+    // Follow the ordinary stderr error format without a second viewport.
+    // The enclosing TUI still owns raw mode.
+    writeln!(output, "yoi: {detail} [r] Reconnect only  [Esc] Cancel\r")?;
+    output.flush()?;
+    // The write may block. Discard input queued before or during it, not just
+    // keys already pending when the prompt started. Fail closed on a busy queue.
     let mut drained = 0;
     while input_pending()? {
         if drained == 256 {
@@ -281,10 +285,6 @@ fn ask_console_reconnect(
         }
         drained += 1;
     }
-    // Follow the ordinary stderr error format without a second viewport.
-    // The enclosing TUI still owns raw mode.
-    writeln!(output, "yoi: {detail} [r] Reconnect only  [Esc] Cancel\r")?;
-    output.flush()?;
     loop {
         if let Some(reconnect) = reconnect_decision(read()?) {
             return Ok(reconnect);
@@ -715,14 +715,35 @@ mod tests {
     }
 
     #[test]
-    fn inline_error_offers_only_explicit_reconnect_or_cancel() {
+    fn input_queued_before_or_during_prompt_output_cannot_authorize_reconnect() {
         use crossterm::event::KeyEvent;
+        use std::cell::Cell;
+
+        struct PromptOutput<'a> {
+            bytes: &'a mut Vec<u8>,
+            pending: &'a Cell<usize>,
+        }
+
+        impl Write for PromptOutput<'_> {
+            fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+                self.bytes.write(bytes)
+            }
+
+            fn flush(&mut self) -> io::Result<()> {
+                // Another key arrives while the prompt is still being written.
+                self.pending.set(self.pending.get() + 1);
+                Ok(())
+            }
+        }
 
         for (decision, accepted) in [(KeyCode::Esc, false), (KeyCode::Char('r'), true)] {
-            let mut output = Vec::new();
-            let reads = std::cell::Cell::new(0);
+            let mut bytes = Vec::new();
+            let pending = Cell::new(1); // One key was queued before the prompt.
+            let output = PromptOutput {
+                bytes: &mut bytes,
+                pending: &pending,
+            };
             let mut keys = [
-                KeyEvent::new(KeyCode::Char('r'), KeyModifiers::NONE), // queued before display
                 KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE),
                 KeyEvent::new(KeyCode::Char('r'), KeyModifiers::CONTROL),
                 KeyEvent::new_with_kind(
@@ -734,18 +755,24 @@ mod tests {
             ]
             .into_iter();
             let result = ask_console_reconnect(
-                &mut output,
-                || Ok(reads.get() == 0),
+                output,
+                || Ok(pending.get() > 0),
                 || {
-                    reads.set(reads.get() + 1);
-                    Ok(Event::Key(keys.next().expect("prompt consumed a decision")))
+                    let key = if let Some(count) = pending.get().checked_sub(1) {
+                        pending.set(count);
+                        KeyEvent::new(KeyCode::Char('r'), KeyModifiers::NONE)
+                    } else {
+                        keys.next().expect("prompt consumed a decision")
+                    };
+                    Ok(Event::Key(key))
                 },
                 "Worker created; console connection failed. Do not create again.",
             )
             .unwrap();
             assert_eq!(result, accepted);
+            assert_eq!(pending.get(), 0);
             assert!(keys.next().is_none());
-            assert_eq!(output, b"yoi: Worker created; console connection failed. Do not create again. [r] Reconnect only  [Esc] Cancel\r\n");
+            assert_eq!(bytes, b"yoi: Worker created; console connection failed. Do not create again. [r] Reconnect only  [Esc] Cancel\r\n");
         }
     }
 
