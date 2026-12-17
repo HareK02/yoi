@@ -987,13 +987,24 @@ mod tests {
         assert_eq!(problem.status, 403);
         for key in [
             None,
+            Some("omit_finalize"),
+            Some("nullable_persistence"),
             Some("principal"),
             Some("reason"),
             Some("required_operation"),
             Some("acceptance"),
         ] {
             let mut body: serde_json::Value = serde_json::from_slice(problem.body()).unwrap();
-            if let Some(key) = key {
+            let valid = matches!(key, None | Some("omit_finalize" | "nullable_persistence"));
+            if key == Some("omit_finalize") {
+                body["yoi_startup"]["operation"]
+                    .as_object_mut()
+                    .unwrap()
+                    .remove("finalize")
+                    .unwrap();
+            } else if key == Some("nullable_persistence") {
+                body["yoi_startup"]["backend_result_persistence"] = serde_json::Value::Null;
+            } else if let Some(key) = key {
                 let field = if key == "acceptance" {
                     &mut body["yoi_startup"]["operation"][key]
                 } else {
@@ -1034,7 +1045,7 @@ mod tests {
                 .unwrap_err();
             handle.join().unwrap();
             assert!(!error.to_string().contains("private"));
-            if key.is_none() {
+            if valid {
                 assert!(
                     error
                         .to_string()
@@ -1042,6 +1053,13 @@ mod tests {
                 );
                 assert!(
                     matches!(&error,BackendWorkspaceClientError::WorkerCreateApi(ClientError::Public{error,..}) if error.failure().unwrap().operation().acceptance == CreationAcceptance::Rejected)
+                );
+                let BackendWorkspaceClientError::WorkerCreateApi(response) = error else {
+                    unreachable!()
+                };
+                assert!(
+                    crate::backend_runtime::BackendRuntimeClientError::WorkerCreateApi(response)
+                        .is_worker_create_rejected()
                 );
             } else {
                 assert!(matches!(

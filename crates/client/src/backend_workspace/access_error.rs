@@ -52,10 +52,27 @@ fn problem_shape(bytes: &[u8]) -> bool {
     use protocol::control_failure::{RuntimeControlCause, RuntimeControlFailure};
     use runtime_api::startup::{StartupCause, StartupProblemFacts};
     use serde_json::Value;
+    // Check only after deserializing the original DTO: optional fields may be
+    // absent or null, and serializers differ in which form they emit. Do not
+    // remove null array elements or accept a different container/scalar kind.
+    fn same_shape(input: &Value, encoded: &Value) -> bool {
+        match (input, encoded) {
+            (Value::Object(a), Value::Object(b)) => {
+                a.iter().all(|(k, v)| {
+                    b.get(k)
+                        .map_or_else(|| v.is_null(), |other| same_shape(v, other))
+                }) && b.iter().all(|(k, v)| a.contains_key(k) || v.is_null())
+            }
+            (Value::Array(a), Value::Array(b)) => {
+                a.len() == b.len() && a.iter().zip(b).all(|(x, y)| same_shape(x, y))
+            }
+            _ => input == encoded,
+        }
+    }
     fn canonical<T: serde::de::DeserializeOwned + serde::Serialize>(wire: &Value) -> bool {
         serde_json::from_value::<T>(wire.clone())
             .and_then(serde_json::to_value)
-            .is_ok_and(|encoded| encoded == *wire)
+            .is_ok_and(|encoded| same_shape(wire, &encoded))
     }
     if error_contract::validate_json_input(bytes, Budget::new(MAX_FAILURE_BYTES, MAX_FAILURE_BYTES))
         .is_err()
