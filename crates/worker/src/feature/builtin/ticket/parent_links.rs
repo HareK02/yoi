@@ -140,12 +140,12 @@ fn resolve_identity(
     })
 }
 
-pub(super) struct SetTarget {
-    child_id: String,
-    parent: Option<LinkIdentity>,
+pub(super) struct SetTarget<'a> {
+    child: &'a TicketIdOrSlug,
+    compared_parent: Option<LinkIdentity>,
 }
 
-impl SetTarget {
+impl SetTarget<'_> {
     /// A replay is a historical receipt: compare identities, not mutable summary fields.
     pub(super) fn receipt(
         &self,
@@ -160,20 +160,51 @@ impl SetTarget {
             observation: ticket::TicketParentObservation,
             #[serde(deserialize_with = "Deserialize::deserialize")]
             parent: Option<ticket::TicketLinkSummary>,
+            binding: server_api::TicketParentBinding,
         }
         let link: Receipt = reply.parse()?;
-        let parent_id = self.parent.as_ref().map(|parent| parent.id.as_str());
+        let binding = &link.binding;
+        // Query selectors can be slugs even when they look like resource keys.
+        let child = match self.child {
+            TicketIdOrSlug::Id(id) if id != &binding.child_id => return Err(reply.invalid()),
+            TicketIdOrSlug::Id(value)
+            | TicketIdOrSlug::Slug(value)
+            | TicketIdOrSlug::Query(value) => value,
+        };
+        if &binding.child != child
+            || binding.parent != request.parent
+            || binding.operation_key != request.operation_key
+            || binding.child_id.trim().is_empty()
+            || link.ticket_id != binding.child_id
+        {
+            return Err(reply.invalid());
+        }
+        let parent_id = match (&request.parent, &link.parent) {
+            (None, None) if binding.parent_id.is_none() && binding.parent_key.is_none() => None,
+            (Some(selector), Some(parent)) => {
+                if selector == child
+                    || parent.id.trim().is_empty()
+                    || parent.id == link.ticket_id
+                    || !is_canonical_ticket_resource_key(&parent.resource_key)
+                    || binding.parent_id.as_ref() != Some(&parent.id)
+                    || binding.parent_key.as_ref() != Some(&parent.resource_key)
+                    || self.compared_parent.as_ref().is_some_and(|compared| {
+                        compared.id != parent.id || compared.resource_key != parent.resource_key
+                    })
+                {
+                    return Err(reply.invalid());
+                }
+                Some(parent.id.as_str())
+            }
+            _ => return Err(reply.invalid()),
+        };
         let last_key = if request.expected.parent_ticket_id.as_deref() == parent_id {
             request.expected.last_operation_key.as_deref()
         } else {
             Some(request.operation_key.as_str())
         };
-        if link.ticket_id != self.child_id
-            || parent_id == Some(self.child_id.as_str())
-            || link.observation.parent_ticket_id.as_deref() != parent_id
+        if link.observation.parent_ticket_id.as_deref() != parent_id
             || link.observation.last_operation_key.as_deref() != last_key
-            || link.parent.as_ref().map(|p| (&p.id, &p.resource_key))
-                != self.parent.as_ref().map(|p| (&p.id, &p.resource_key))
         {
             return Err(reply.invalid());
         }
@@ -185,12 +216,12 @@ impl SetTarget {
     }
 }
 
-pub(super) fn authorize_set(
+pub(super) fn authorize_set<'a>(
     client: Arc<dyn WorkspaceClient>,
     base: &str,
-    child: &TicketIdOrSlug,
+    child: &'a TicketIdOrSlug,
     request: &ticket::TicketParentSetRequest,
-) -> TicketResult<SetTarget> {
+) -> TicketResult<SetTarget<'a>> {
     let mut references = vec![("ticket.relation.read", child.clone())];
     authorize_ticket_item(client.as_ref(), "ticket.relation.read", child)?;
     let desired = if let Some(parent) = &request.parent {
@@ -201,14 +232,19 @@ pub(super) fn authorize_set(
         }
         // The receipt exposes desired-parent metadata. Mutation authority is not read
         // authority, so reject before PUT instead of denying after a successful write.
+        authorize_ticket_item(client.as_ref(), "ticket.relation.read", &parent)?;
         references.push(("ticket.relation.read", parent.clone()));
-        // Even a first attachment needs an identity binding: a key alone cannot
-        // attest the internal ID that the receipt will expose as the next CAS.
-        Some(resolve_identity(client.clone(), base, &parent)?)
+        if request.expected.parent_ticket_id.is_some() {
+            Some(resolve_identity(client.clone(), base, &parent)?)
+        } else {
+            // First attachment has no old edge to remove. No identity/body lookup is
+            // needed to decide its grants; Host authorization resolves the references.
+            None
+        }
     } else {
         None
     };
-    let remove = desired.is_none()
+    let remove = request.parent.is_none()
         || (request.expected.parent_ticket_id.is_some()
             && request.expected.parent_ticket_id.as_ref() != desired.as_ref().map(|p| &p.id));
     if remove {
@@ -220,28 +256,20 @@ pub(super) fn authorize_set(
             references.push(("ticket.relation.remove", old));
         }
     }
-    // The receipt has no child resource key. Query selectors can also be slugs,
-    // so never infer an internal ID from their spelling.
-    let child_id = match child {
-        TicketIdOrSlug::Id(id) => id.clone(),
-        _ => {
-            let id = resolve_identity(client.clone(), base, child)?.id;
-            references.push(("ticket.relation.read", TicketIdOrSlug::Id(id.clone())));
-            id
-        }
-    };
-    // Recheck explicit resources and the identities exposed in the receipt before PUT.
-    if let Some(parent) = &desired {
-        let parent = TicketIdOrSlug::Id(parent.id.clone());
-        references.push(("ticket.relation.record", parent.clone()));
-        references.push(("ticket.relation.read", parent));
-    }
+    // Recheck the explicit resources immediately before the write. The resolved desired
+    // ID is additionally guarded when comparison required a metadata lookup. Do not
+    // rewrite any wire selector, observation or replay key with resolved identity.
     for (operation, reference) in references {
         authorize_ticket_item(client.as_ref(), operation, &reference)?;
     }
+    if let Some(desired) = &desired {
+        let desired = TicketIdOrSlug::Id(desired.id.clone());
+        authorize_ticket_item(client.as_ref(), "ticket.relation.record", &desired)?;
+        authorize_ticket_item(client.as_ref(), "ticket.relation.read", &desired)?;
+    }
     Ok(SetTarget {
-        child_id,
-        parent: desired,
+        child,
+        compared_parent: desired,
     })
 }
 

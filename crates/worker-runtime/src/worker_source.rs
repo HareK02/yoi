@@ -878,8 +878,7 @@ impl WorkspaceClient for RuntimeOwnedWorkspaceClient {
                             | WorkspaceServerOperation::TicketRelatedWorkersQuery {..}
                             | WorkspaceServerOperation::NotificationDiagnostics {..}
                             | WorkspaceServerOperation::TicketImplementationResult {..}
-                            | WorkspaceServerOperation::TicketImplementationResultGet {..}
-                            | WorkspaceServerOperation::TicketImplementationResultLookup {..}) => transport.execute_with_optional_timeout(op.into_workspace_request(&workspace_id)?,timeout,true),
+                            | WorkspaceServerOperation::TicketImplementationResultGet {..}) => transport.execute_with_optional_timeout(op.into_workspace_request(&workspace_id)?,timeout,true),
                         WorkspaceServerOperation::WorkerControlList => {
                             generated_workspace_response(
                                 client.worker_control_list(workspace_id).await,
@@ -1400,14 +1399,12 @@ mod tests {
         let identity = RuntimeIdentityMaterial::generate("runtime-a").unwrap();
         let cases = vec![
             (
-                WorkspaceServerOperation::TicketImplementationResultLookup {
+                WorkspaceServerOperation::TicketImplementationResultGet {
                     ticket_id: "T-1".into(),
-                    query: server_api::TicketImplementationResultLookup {
-                        operation_key: "host:1/a+b".into(),
-                    },
+                    result_id: "result:1/a+b".into(),
                 },
                 "GET",
-                "/workspaces/workspace-a/tickets/T-1/implementation-results?operation_key=host%3A1%2Fa%2Bb",
+                "/workspaces/workspace-a/tickets/T-1/implementation-results/result%3A1%2Fa%2Bb",
                 serde_json::json!({}),
             ),
             (

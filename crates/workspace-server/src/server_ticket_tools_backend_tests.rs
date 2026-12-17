@@ -690,7 +690,7 @@ fn report_counts(api: &WorkspaceApi) -> (i64, i64) {
     )
 }
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn implementation_result_tool_and_wip_keep_host_owned_retry_identity() {
+async fn implementation_result_tool_and_wip_do_not_retry_or_guess_a_lost_id() {
     for wip in [false, true] {
         let dir = tempfile::tempdir().unwrap();
         let (api, subject, identity, source, ticket) = ticket_tools_fixture(
@@ -735,7 +735,15 @@ async fn implementation_result_tool_and_wip_keep_host_owned_retry_identity() {
         assert_eq!(writes().len(), 1);
         let host_key = format!("ticket-implementation-result:{ticket}:report-a");
         assert!(error.to_string().contains(&host_key), "{error}");
-        let query = serde_json::json!({"ticket":ticket,"operation_key":host_key});
+        // Neither a saved response nor its result_id reached the caller. A second
+        // independent report with identical text cannot reconcile the first one.
+        assert!(!error.to_string().contains("Repository-free findings"));
+        let other = surface
+            .call("TicketImplementationResult", input, context("report-b"))
+            .await
+            .unwrap();
+        assert_ne!(other["request"]["operation_key"], host_key);
+        let query = serde_json::json!({"ticket":ticket,"result_id":other["result_id"]});
         let denied = surface
             .call(
                 "TicketImplementationResultQuery",
@@ -746,52 +754,15 @@ async fn implementation_result_tool_and_wip_keep_host_owned_retry_identity() {
             .unwrap_err();
         assert!(denied.to_string().contains("host_authorization_denied"));
         extend_test_subject_operations(&api, &subject, &["ticket.implementation_result.read"]);
-        let unknown = surface
-            .call(
-                "TicketImplementationResultQuery",
-                serde_json::json!({"ticket":ticket,"operation_key":"not-saved"}),
-                context("missing"),
-            )
-            .await
-            .unwrap_err();
-        assert!(!unknown.to_string().contains("Repository-free findings"));
-        let receipt = surface
+        let lookup = surface
             .call(
                 "TicketImplementationResultQuery",
                 query.clone(),
-                context("lookup"),
-            )
-            .await
-            .unwrap();
-        assert_eq!(receipt["request"]["operation_key"], host_key);
-        assert_eq!(receipt["request"]["body"], input["body"]);
-        let by_id = surface
-            .call(
-                "TicketImplementationResultQuery",
-                serde_json::json!({"ticket":ticket,"result_id":receipt["result_id"]}),
                 context("by-id"),
             )
             .await
             .unwrap();
-        assert_eq!(by_id, receipt);
-        assert_eq!(writes().len(), 1);
-        assert_eq!(report_counts(&api), (1, 1));
-        let other = surface
-            .call("TicketImplementationResult", input, context("report-b"))
-            .await
-            .unwrap();
-        assert_ne!(other["request"]["operation_key"], host_key);
-        assert_eq!(
-            surface
-                .call(
-                    "TicketImplementationResultQuery",
-                    query.clone(),
-                    context("after-other")
-                )
-                .await
-                .unwrap(),
-            receipt
-        );
+        assert_eq!(lookup, other);
         let policy = api
             .config_store
             .current_subject_permission_policy(api.workspace_id(), &subject)
@@ -811,7 +782,7 @@ async fn implementation_result_tool_and_wip_keep_host_owned_retry_identity() {
                 .any(|(p, _, _)| p.contains("implementation-results"))
         );
         assert_eq!(writes().len(), 2);
-        assert_ne!(other["result_id"], receipt["result_id"]);
+
         assert_eq!(report_counts(&api), (2, 2));
         assert_eq!(
             browser_ticket_backend(&api)
@@ -1054,7 +1025,6 @@ async fn signed_case_references_never_require_relation_metadata() {
             .iter()
             .all(|(p, _, _)| p.ends_with("/case")
                 || p.ends_with("/record")
-                || p.ends_with("/identity")
                 || p.ends_with("/authorization/check"))
     );
 }
@@ -1115,7 +1085,11 @@ async fn signed_case_large_history_keeps_one_acceptance_on_tool_and_wip() {
         assert_eq!(receipt["accepted"], true);
         assert_eq!(receipt["operation_key"], key);
         assert_eq!(receipt["current_observation"]["status"], "unavailable");
-        assert_eq!(receipt["current_observation"]["cause"], "oversized");
+        assert_eq!(receipt["current_observation"]["stage"], "record");
+        assert_eq!(
+            receipt["current_observation"]["failure"]["cause"],
+            "oversized"
+        );
         assert!(!receipt.to_string().contains("private-thread"));
         let after = backend.show(id.into()).unwrap();
         assert_eq!(after.case_history.len(), 1);
@@ -1125,9 +1099,8 @@ async fn signed_case_large_history_keeps_one_acceptance_on_tool_and_wip() {
             .iter()
             .filter(|(path, _, _)| !path.ends_with("/authorization/check"))
             .collect();
-        assert_eq!(business.len(), 3);
-        assert!(business[0].0.ends_with("/identity") && business[0].2.len() < 1024);
-        assert!(business[1].0.ends_with("/case"));
-        assert!(business[2].0.ends_with("/record") && business[2].2.len() > 8 * 1024 * 1024);
+        assert_eq!(business.len(), 2);
+        assert!(business[0].0.ends_with("/case"));
+        assert!(business[1].0.ends_with("/record") && business[1].2.len() > 8 * 1024 * 1024);
     }
 }

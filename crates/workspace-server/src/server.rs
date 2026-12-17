@@ -2373,45 +2373,6 @@ enum ServerApiContractService {
 }
 
 impl ServerApiContractService {
-    async fn read_implementation_result(
-        &self,
-        context: server_api::ServerRequestContext,
-        workspace_id: String,
-        ticket_id: String,
-        selector: crate::store::implementation_result::ResultSelector,
-    ) -> std::result::Result<
-        server_api::TicketImplementationResultReceipt,
-        server_api::RepositoryApiError,
-    > {
-        let api = self.workspace_api()?.clone();
-        api.host_executors
-            .host()?
-            .run(move || {
-                let result = (|| -> ApiResult<_> {
-                    validate_workspace_scope(&api, &workspace_id)?;
-                    let ticket =
-                        resolve_workspace_ticket_reference(&api, &workspace_id, &ticket_id)?;
-                    authorize_ticket_resource_operation(
-                        &api,
-                        &contract_request_headers(&context)
-                            .map_err(|e| Error::InvalidInput(e.message))?,
-                        &context,
-                        &ticket,
-                        "ticket.implementation_result.read",
-                    )?;
-                    Ok(api.config_store.lookup_implementation_result(
-                        &workspace_id,
-                        &ticket,
-                        selector,
-                    )?)
-                })();
-                result
-                    .map_err(ApiError::from)
-                    .map_err(ApiError::into_repository_api_error)
-            })
-            .await
-    }
-
     fn auth_api(&self) -> ServerAuthApi {
         match self {
             Self::Server(api) => ServerAuthApi {
@@ -8844,9 +8805,6 @@ fn generated_workspace_contract_router(service: ServerApiContractService) -> Rou
         .merge(server_api::server_api_axum::ticket_relation_query(
             service.clone(),
         ))
-        .merge(server_api::server_api_axum::ticket_identity_get(
-            service.clone(),
-        ))
         .merge(server_api::server_api_axum::ticket_record_get(
             service.clone(),
         ))
@@ -8915,7 +8873,6 @@ fn generated_workspace_contract_router(service: ServerApiContractService) -> Rou
             service.clone(),
         ))
         .merge(server_api::server_api_axum::ticket_implementation_result_browser(service.clone()))
-        .merge(server_api::server_api_axum::ticket_implementation_result_lookup(service.clone()))
         .merge(server_api::server_api_axum::ticket_implementation_result_get(service.clone()))
         .merge(server_api::server_api_axum::workspace_ticket_tag_list(
             service.clone(),
@@ -13762,40 +13719,6 @@ impl server_api::ServerApi for ServerApiContractService {
         Ok(server_api::TicketRelationRecordList(response))
     }
 
-    async fn ticket_identity_get(
-        &self,
-        context: server_api::ServerRequestContext,
-        workspace_id: String,
-        id: String,
-    ) -> std::result::Result<server_api::TicketIdentityResponse, server_api::RepositoryApiError>
-    {
-        let api = self.workspace_api()?.clone();
-        let headers = contract_request_headers(&context)?;
-        api.host_executors
-            .host()
-            .map_err(ApiError::from)
-            .map_err(ApiError::into_repository_api_error)?
-            .run(move || {
-                validate_workspace_scope(&api, &workspace_id)?;
-                let reference = id;
-                let id = resolve_workspace_ticket_reference(&api, &workspace_id, &reference)?;
-                authorize_ticket_resource_operation(&api, &headers, &context, &id, "ticket.read")?;
-                let resource_key = api
-                    .store
-                    .resource_key(&workspace_id, WorkspaceResourceKind::Ticket, &id)?
-                    .ok_or_else(|| {
-                        Error::Ticket(ticket::TicketError::NotFound(reference.clone()))
-                    })?;
-                Ok::<_, ApiError>(server_api::TicketIdentityResponse {
-                    reference,
-                    id,
-                    resource_key,
-                })
-            })
-            .await
-            .map_err(ApiError::into_repository_api_error)
-    }
-
     async fn ticket_record_get(
         &self,
         context: server_api::ServerRequestContext,
@@ -14376,7 +14299,9 @@ impl server_api::ServerApi for ServerApiContractService {
         workspace_id: String,
         ticket_id: String,
         request: server_api::TicketCaseUpdateRequest,
-    ) -> std::result::Result<server_api::TicketSummary, server_api::RepositoryApiError> {
+    ) -> std::result::Result<server_api::TicketCaseResponse, server_api::RepositoryApiError> {
+        let ticket = ticket_id.clone();
+        let operation_key = request.operation_key.clone();
         let Json(updated) = scoped_ticket_case_update_with_context(
             State(self.workspace_api()?.clone()),
             contract_request_headers(&context)?,
@@ -14396,23 +14321,34 @@ impl server_api::ServerApi for ServerApiContractService {
         .await
         .map_err(ApiError::into_repository_api_error)?;
         let meta = updated.meta;
-        Ok(server_api::TicketSummary(ticket::TicketSummary {
-            id: meta.id,
-            resource_key: meta.resource_key,
-            slug: meta.slug,
-            title: meta.title,
-            status: meta.status,
-            kind: meta.kind,
-            priority: meta.priority,
-            labels: meta.labels,
-            tags: updated.tags,
-            readiness: meta.readiness,
-            workflow_state: meta.workflow_state,
-            workflow_state_explicit: meta.workflow_state_explicit,
-            queued_by: meta.queued_by,
-            queued_at: meta.queued_at,
-            updated_at: meta.updated_at,
-        }))
+        Ok(server_api::TicketCaseResponse {
+            binding: context
+                .runtime_source
+                .is_some()
+                .then(|| server_api::TicketCaseBinding {
+                    ticket,
+                    operation_key,
+                    id: meta.id.clone(),
+                    resource_key: meta.resource_key.clone(),
+                }),
+            summary: ticket::TicketSummary {
+                id: meta.id,
+                resource_key: meta.resource_key,
+                slug: meta.slug,
+                title: meta.title,
+                status: meta.status,
+                kind: meta.kind,
+                priority: meta.priority,
+                labels: meta.labels,
+                tags: updated.tags,
+                readiness: meta.readiness,
+                workflow_state: meta.workflow_state,
+                workflow_state_explicit: meta.workflow_state_explicit,
+                queued_by: meta.queued_by,
+                queued_at: meta.queued_at,
+                updated_at: meta.updated_at,
+            },
+        })
     }
 
     async fn workspace_ticket_tag_list(
@@ -14521,7 +14457,11 @@ impl server_api::ServerApi for ServerApiContractService {
         workspace_id: String,
         id: String,
         request: server_api::TicketParentRequest,
-    ) -> std::result::Result<server_api::TicketParentResponse, server_api::RepositoryApiError> {
+    ) -> std::result::Result<server_api::TicketParentSetResponse, server_api::RepositoryApiError>
+    {
+        let child = id.clone();
+        let parent = request.0.parent.clone();
+        let operation_key = request.0.operation_key.clone();
         let result = execute_ticket_rest_operation_with_context(
             self.workspace_api()?,
             &workspace_id,
@@ -14539,7 +14479,20 @@ impl server_api::ServerApi for ServerApiContractService {
             _ => None,
         })
         .map_err(ApiError::into_repository_api_error)?;
-        Ok(server_api::TicketParentResponse(value))
+        Ok(server_api::TicketParentSetResponse {
+            binding: context
+                .runtime_source
+                .is_some()
+                .then(|| server_api::TicketParentBinding {
+                    child,
+                    child_id: value.ticket_id.clone(),
+                    parent,
+                    parent_id: value.observation.parent_ticket_id.clone(),
+                    parent_key: value.parent.as_ref().map(|p| p.resource_key.clone()),
+                    operation_key,
+                }),
+            link: value,
+        })
     }
 
     async fn ticket_children_query(
@@ -14891,32 +14844,33 @@ impl server_api::ServerApi for ServerApiContractService {
         server_api::TicketImplementationResultReceipt,
         server_api::RepositoryApiError,
     > {
-        self.read_implementation_result(
-            context,
-            workspace_id,
-            ticket_id,
-            crate::store::implementation_result::ResultSelector::Id(result_id),
-        )
-        .await
-    }
-
-    async fn ticket_implementation_result_lookup(
-        &self,
-        context: server_api::ServerRequestContext,
-        workspace_id: String,
-        ticket_id: String,
-        query: server_api::TicketImplementationResultLookup,
-    ) -> std::result::Result<
-        server_api::TicketImplementationResultReceipt,
-        server_api::RepositoryApiError,
-    > {
-        self.read_implementation_result(
-            context,
-            workspace_id,
-            ticket_id,
-            crate::store::implementation_result::ResultSelector::OperationKey(query.operation_key),
-        )
-        .await
+        let api = self.workspace_api()?.clone();
+        api.host_executors
+            .host()?
+            .run(move || {
+                let result = (|| -> ApiResult<_> {
+                    validate_workspace_scope(&api, &workspace_id)?;
+                    let ticket =
+                        resolve_workspace_ticket_reference(&api, &workspace_id, &ticket_id)?;
+                    authorize_ticket_resource_operation(
+                        &api,
+                        &contract_request_headers(&context)
+                            .map_err(|e| Error::InvalidInput(e.message))?,
+                        &context,
+                        &ticket,
+                        "ticket.implementation_result.read",
+                    )?;
+                    Ok(api.config_store.implementation_result(
+                        &workspace_id,
+                        &ticket,
+                        &result_id,
+                    )?)
+                })();
+                result
+                    .map_err(ApiError::from)
+                    .map_err(ApiError::into_repository_api_error)
+            })
+            .await
     }
 
     async fn ticket_related_workers_query(
@@ -18364,9 +18318,11 @@ fn execute_ticket_rest_operation_on_host(
             _ => unreachable!(),
         }
     }
-    if let Some(source) = source.as_ref() {
-        authorize_ticket_parent_operation(api, workspace_id, source, &operation)?;
-    }
+    let parent_target = source
+        .as_ref()
+        .map(|source| authorize_ticket_parent_operation(api, workspace_id, source, &operation))
+        .transpose()?
+        .flatten();
     validate_ticket_repository_operation(api, &operation)?;
     let mut event_attributes = BTreeMap::new();
     if source.is_none()
@@ -18512,6 +18468,13 @@ fn execute_ticket_rest_operation_on_host(
             None,
         ),
     };
+    // Compare with the IDs already resolved for authorization. A historical
+    // receipt must not disclose another target if a selector changes meaning.
+    if let Some((child, parent)) = parent_target
+        && !matches!(&result, TicketBackendOperationResult::ParentLink(link) if link.ticket_id == child && link.observation.parent_ticket_id == parent && link.parent.as_ref().map(|p|&p.id)==parent.as_ref())
+    {
+        return Err(Error::Config("Ticket parent receipt target mismatch".into()).into());
+    }
     if !is_mutation && let Some(source) = source.as_ref() {
         match &result {
             TicketBackendOperationResult::ParentLink(link) => {
@@ -20534,6 +20497,9 @@ async fn apply_ticket_case_update(
             let ticket = backend
                 .update_case(&ticket_id, request)
                 .map_err(Error::from)?;
+            if ticket.meta.id != ticket_id {
+                return Err(Error::Config("Ticket case receipt target mismatch".into()).into());
+            }
             recover_ticket_notifications(&api);
             Ok(Json(ticket))
         })
@@ -20747,7 +20713,7 @@ fn authorize_ticket_parent_operation(
     workspace_id: &str,
     source: &RuntimeWorkerRef,
     operation: &TicketBackendOperation,
-) -> ApiResult<()> {
+) -> ApiResult<Option<(String, Option<String>)>> {
     fn reference(id: &TicketIdOrSlug) -> &str {
         match id {
             TicketIdOrSlug::Id(id) | TicketIdOrSlug::Slug(id) | TicketIdOrSlug::Query(id) => id,
@@ -20781,7 +20747,7 @@ fn authorize_ticket_parent_operation(
                 .transpose()?;
             // The receipt projects the desired parent's metadata. Check read access
             // before committing, never return a new denial after a successful write.
-            authorize("ticket.relation.read", reference(id))?;
+            let child = authorize("ticket.relation.read", reference(id))?;
             if let Some(parent) = desired.as_deref() {
                 authorize("ticket.relation.read", parent)?;
                 authorize("ticket.relation.record", reference(id))?;
@@ -20795,10 +20761,11 @@ fn authorize_ticket_parent_operation(
                     authorize("ticket.relation.remove", old)?;
                 }
             }
+            return Ok(Some((child, desired)));
         }
         _ => {}
     }
-    Ok(())
+    Ok(None)
 }
 
 fn ticket_mutation_target(operation: &TicketBackendOperation) -> Option<&TicketIdOrSlug> {

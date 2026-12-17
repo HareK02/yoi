@@ -123,23 +123,28 @@ async fn implementation_result_schema_exposes_only_report_facts_and_rejects_forg
         ));
     }
     assert!(client.requests.lock().unwrap().is_empty());
-    let query = ReportKind::ImplementationResultQuery.schema();
-    let schema = jsonschema::validator_for(&query).unwrap();
-    for (input, ok) in [
-        (json!({"ticket":"T-1","result_id":"one"}), true),
-        (json!({"ticket":"T-1","operation_key":"two"}), true),
-        (json!({"ticket":"T-1"}), false),
-        (
-            json!({"ticket":"T-1","result_id":"one","operation_key":"two"}),
-            false,
-        ),
+}
+
+#[tokio::test]
+async fn implementation_result_query_requires_result_id_and_rejects_operation_key_before_dispatch()
+{
+    let client = transport(200, json!({}));
+    let (meta, tool) = definition(client.clone(), ReportKind::ImplementationResultQuery)();
+    let schema = jsonschema::validator_for(&meta.input_schema).unwrap();
+    assert!(schema.is_valid(&json!({"ticket":"T-1","result_id":"one"})));
+    for input in [
+        json!({"ticket":"T-1"}),
+        json!({"ticket":"T-1","operation_key":"two"}),
+        json!({"ticket":"T-1","result_id":"one","operation_key":"two"}),
     ] {
-        assert_eq!(schema.is_valid(&input), ok);
-        assert_eq!(
-            serde_json::from_value::<ImplementationResultQuery>(input).is_ok(),
-            ok
-        );
+        assert!(!schema.is_valid(&input));
+        assert!(matches!(
+            tool.execute(&input.to_string(), ToolExecutionContext::direct())
+                .await,
+            Err(ToolError::InvalidArgument(_))
+        ));
     }
+    assert!(client.requests.lock().unwrap().is_empty());
 }
 
 #[tokio::test]
@@ -176,6 +181,38 @@ async fn implementation_result_transport_key_uses_only_trusted_invocation_identi
         assert!(body.get("assignment_id").is_none());
         assert!(body.get("orchestrator_assignment_id").is_none());
     }
+}
+
+#[tokio::test]
+async fn lost_report_response_retains_host_key_without_query_or_resubmission() {
+    let client = Arc::new(Transport {
+        requests: Mutex::new(vec![]),
+        available: true,
+        response: Err("response lost".into()),
+    });
+    let (_, tool) = definition(client.clone(), ReportKind::ImplementationResult)();
+    let input = json!({"ticket":"T-743","kind":"result","body":"Done"});
+    let Err(ToolError::ExecutionFailure(output)) = tool
+        .execute(
+            &input.to_string(),
+            ToolExecutionContext::new("call-a", "batch", 0),
+        )
+        .await
+    else {
+        panic!("expected unconfirmed report evidence")
+    };
+    let failure: ticket::TicketResponseFailure =
+        serde_json::from_str(output.content.as_deref().unwrap()).unwrap();
+    assert_eq!(failure.cause, ticket::TicketResponseCause::Unconfirmed);
+    assert_eq!(
+        failure.operation,
+        Some(Origin::OperationKey(
+            "ticket-implementation-result:T-743:call-a".into()
+        ))
+    );
+    let requests = client.requests.lock().unwrap();
+    assert_eq!(requests.len(), 1);
+    assert_eq!(requests[0].method, WorkspaceRequestMethod::Post);
 }
 
 #[tokio::test]

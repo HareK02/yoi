@@ -11,6 +11,8 @@ enum ReplyAt {
     TooLarge(u16),
     InvalidEncoding(u16),
     WrongTicket,
+    WrongSelector,
+    WrongOperation,
     InvalidSummary,
     WrongMedia,
     Pending,
@@ -60,17 +62,18 @@ impl WorkspaceClient for Transport {
             ));
         }
         let post = request.path.ends_with("/case");
-        paths.push(request.path);
+        paths.push(request.path.clone());
         let mut reply = WorkspaceResponse {
             status: 200,
             content_type: Some("application/json; charset=utf-8".into()),
             body: String::new(),
         };
-        if request.method == WorkspaceRequestMethod::Get && paths.len() == 1 {
-            reply.body = identity_body(&paths[0], &self.record);
-        } else if post {
+        if post {
             assert_eq!(request.method, WorkspaceRequestMethod::Post);
-            let mut summary = self.summary.clone();
+            let mut summary = case_response(&request, &self.record["meta"]);
+            summary["id"] = self.summary["id"].clone();
+            summary["resource_key"] = self.summary["resource_key"].clone();
+            summary["slug"] = self.summary["slug"].clone();
             match self.fault {
                 LostPost => return Err(lost()),
                 Redirect(code) => reply.status = code,
@@ -78,6 +81,8 @@ impl WorkspaceClient for Transport {
                 InvalidEncoding(status) => {
                     return Err(WorkspaceClientError::InvalidResponseEncoding { status });
                 }
+                WrongSelector => summary["binding"]["ticket"] = json!("PRIVATE"),
+                WrongOperation => summary["binding"]["operation_key"] = json!("PRIVATE"),
                 WrongTicket => summary["resource_key"] = json!("T-740"),
                 InvalidSummary => summary = json!({"accepted":true,"secret":"PRIVATE"}),
                 Pending => reply.status = 202,
@@ -162,10 +167,7 @@ async fn numeric_slug_and_real_key_accept_only_the_resolved_identity_even_after_
         }
         assert_eq!(
             *client.paths.lock().unwrap(),
-            [
-                format!("/api/w/workspace/tickets/{reference}/identity"),
-                format!("/workspaces/workspace/tickets/{reference}/case"),
-            ]
+            [format!("/workspaces/workspace/tickets/{reference}/case"),]
         );
     }
 }
@@ -178,6 +180,7 @@ async fn only_verified_post_acceptance_survives_independent_observation_failures
         serde_json::from_str(&decision_client(200, TicketState::Open).response.body).unwrap();
     record["closure_operation_key"] = json!("later-close");
     record["meta"]["title"] = json!("PRIVATE");
+    record["meta"]["slug"] = json!("decision");
     for (fault, cause, accesses) in [
         (LostPost, "unconfirmed", 1),
         (Redirect(303), "invalid_envelope", 1),
@@ -188,6 +191,8 @@ async fn only_verified_post_acceptance_survives_independent_observation_failures
         (InvalidEncoding(404), "invalid_envelope", 1),
         (InvalidEncoding(200), "invalid_success", 1),
         (WrongTicket, "invalid_success", 1),
+        (WrongOperation, "invalid_success", 1),
+        (WrongSelector, "invalid_success", 1),
         (InvalidSummary, "invalid_success", 1),
         (WrongMedia, "invalid_success", 1),
         (Pending, "invalid_success", 1),
@@ -261,11 +266,11 @@ async fn only_verified_post_acceptance_survives_independent_observation_failures
             "{fault:?}"
         );
         let paths = client.paths.lock().unwrap();
-        assert_eq!(paths.len(), accesses + 1);
+        assert_eq!(paths.len(), accesses);
         let reference = input["ticket"].as_str().unwrap();
         assert_eq!(
             paths[0],
-            format!("/api/w/workspace/tickets/{reference}/identity")
+            format!("/workspaces/workspace/tickets/{reference}/case")
         );
         assert_eq!(paths.iter().filter(|p| p.ends_with("/case")).count(), 1);
     }

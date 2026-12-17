@@ -536,7 +536,7 @@ impl TicketBackend for BackendWorkspaceProductClient {
             client
                 .ticket_parent_set(workspace_id, id, server_api::TicketParentRequest(request))
                 .await
-                .map(|response| response.0)
+                .map(|response| response.link)
         })
         .map_err(ticket_client_error)
     }

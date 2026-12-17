@@ -727,7 +727,6 @@ impl_openapi_schema!(
     TicketDependencyCheckResponse,
     TicketDetail,
     TicketMigrationOrigin,
-    TicketIdentityResponse,
     TicketMigrationTarget,
     TicketEventDetail,
     TicketPostEditRequest,
@@ -746,7 +745,6 @@ impl_openapi_schema!(
     TicketMentionsResponse,
     NotificationDiagnosticsQuery,
     NotificationDiagnosticsPage,
-    TicketImplementationResultLookup,
     TicketImplementationResultRequest,
     TicketImplementationResultReceipt,
     TicketQueryRequest,
@@ -776,6 +774,8 @@ impl_openapi_schema!(
     TicketLinkSummaryResponse,
     TicketParentRequest,
     TicketParentResponse,
+    TicketParentSetResponse,
+    TicketCaseResponse,
     TicketChildrenQuery,
     TicketChildrenResponse,
     TicketRelatedWorkerAddRequest,
@@ -4160,7 +4160,7 @@ pub trait ServerApi {
         #[path] workspace_id: String,
         #[path] id: String,
         #[body] request: TicketParentRequest,
-    ) -> Result<TicketParentResponse, RepositoryApiError>;
+    ) -> Result<TicketParentSetResponse, RepositoryApiError>;
 
     #[get("/api/w/{workspace_id}/tickets/{id}/children", status = 200, error_status = 400, additional_error_statuses = [401, 403, 404, 409, 500], bearer_auth = true, browser_auth = true)]
     async fn ticket_children_query(
@@ -4218,13 +4218,6 @@ pub trait ServerApi {
         #[path] workspace_id: String,
         #[body] request: TicketRelationSearchRequest,
     ) -> Result<TicketRelationRecordList, RepositoryApiError>;
-    #[get("/api/w/{workspace_id}/tickets/{id}/identity", status = 200, error_status = 404, additional_error_statuses = [400, 401, 403, 500], bearer_auth = true, browser_auth = true)]
-    async fn ticket_identity_get(
-        &self,
-        #[extension] context: ServerRequestContext,
-        #[path] workspace_id: String,
-        #[path] id: String,
-    ) -> Result<TicketIdentityResponse, RepositoryApiError>;
     #[get("/api/w/{workspace_id}/tickets/{id}/record", status = 200, error_status = 404, additional_error_statuses = [400, 401, 403, 500], bearer_auth = true, browser_auth = true)]
     async fn ticket_record_get(
         &self,
@@ -4401,7 +4394,7 @@ pub trait ServerApi {
         #[path] workspace_id: String,
         #[path] ticket_id: String,
         #[body] request: TicketCaseUpdateRequest,
-    ) -> Result<TicketSummary, RepositoryApiError>;
+    ) -> Result<TicketCaseResponse, RepositoryApiError>;
     #[get("/api/w/{workspace_id}/notification-diagnostics", status = 200, error_status = 400, additional_error_statuses = [401, 403, 404, 500], bearer_auth = true, browser_auth = true)]
     async fn notification_diagnostics(
         &self,
@@ -4426,15 +4419,6 @@ pub trait ServerApi {
         #[path] workspace_id: String,
         #[path] ticket_id: String,
         #[body] request: TicketImplementationResultRequest,
-    ) -> Result<TicketImplementationResultReceipt, RepositoryApiError>;
-
-    #[get("/workspaces/{workspace_id}/tickets/{ticket_id}/implementation-results", status = 200, error_status = 400, additional_error_statuses = [401, 403, 404, 500], bearer_auth = true, browser_auth = true)]
-    async fn ticket_implementation_result_lookup(
-        &self,
-        #[extension] context: ServerRequestContext,
-        #[path] workspace_id: String,
-        #[path] ticket_id: String,
-        #[query] query: TicketImplementationResultLookup,
     ) -> Result<TicketImplementationResultReceipt, RepositoryApiError>;
 
     #[get("/workspaces/{workspace_id}/tickets/{ticket_id}/implementation-results/{result_id}", status = 200, error_status = 400, additional_error_statuses = [401, 403, 404, 500], bearer_auth = true, browser_auth = true)]
@@ -9097,17 +9081,6 @@ pub struct TicketShowRequest {
     pub event_cursor: Option<String>,
 }
 
-// An identity read must not depend on the size or visibility of the thread
-// or its relations. Echo the selector so a consumer can bind the resolution.
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, JsonSchema)]
-#[cfg_attr(feature = "typescript", derive(ts_rs::TS))]
-#[serde(deny_unknown_fields)]
-pub struct TicketIdentityResponse {
-    pub reference: String,
-    pub id: String,
-    pub resource_key: String,
-}
-
 /// Body-free compatibility target, disclosed only after ordinary Ticket read
 /// authorization. The legacy kind belongs to its route, never a Ticket string.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, JsonSchema)]
@@ -9269,12 +9242,6 @@ pub struct TicketImplementationResultRequest {
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, JsonSchema)]
 #[serde(deny_unknown_fields)]
-pub struct TicketImplementationResultLookup {
-    pub operation_key: String,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, JsonSchema)]
-#[serde(deny_unknown_fields)]
 pub struct TicketImplementationResultReceipt {
     pub result_id: String,
     pub ticket_id: String,
@@ -9291,6 +9258,52 @@ transparent_ticket_dto!(TicketTagsSetRequest, ticket::TicketTagSetRequest);
 transparent_ticket_dto!(TicketLinkSummaryResponse, ticket::TicketLinkSummary);
 transparent_ticket_dto!(TicketParentRequest, ticket::TicketParentSetRequest);
 transparent_ticket_dto!(TicketParentResponse, ticket::TicketParentLink);
+
+// These are wire-only projections of the submitted selectors and the resolved
+// result. They do not change stored fingerprints, historical links or CAS.
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+pub struct TicketParentSetResponse {
+    #[serde(flatten)]
+    pub link: ticket::TicketParentLink,
+    // Browser responses keep their strict, original shape. Signed Worker
+    // consumers require this correspondence before accepting the mutation.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub binding: Option<TicketParentBinding>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+pub struct TicketParentBinding {
+    pub child: String,
+    pub child_id: String,
+    #[serde(deserialize_with = "deserialize_required_nullable")]
+    #[schemars(required, schema_with = "required_nullable_schema::<String>")]
+    pub parent: Option<String>,
+    #[serde(deserialize_with = "deserialize_required_nullable")]
+    #[schemars(required, schema_with = "required_nullable_schema::<String>")]
+    pub parent_id: Option<String>,
+    #[serde(deserialize_with = "deserialize_required_nullable")]
+    #[schemars(required, schema_with = "required_nullable_schema::<String>")]
+    pub parent_key: Option<String>,
+    pub operation_key: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+pub struct TicketCaseResponse {
+    #[serde(flatten)]
+    pub summary: ticket::TicketSummary,
+    // Browser responses keep their strict, original shape. Signed Worker
+    // consumers require this correspondence before accepting the mutation.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub binding: Option<TicketCaseBinding>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+pub struct TicketCaseBinding {
+    pub ticket: String,
+    pub id: String,
+    pub resource_key: Option<String>,
+    pub operation_key: String,
+}
 transparent_ticket_dto!(TicketChildrenQuery, ticket::TicketChildrenRequest);
 transparent_ticket_dto!(TicketChildrenResponse, ticket::TicketChildrenPage);
 transparent_ticket_dto!(

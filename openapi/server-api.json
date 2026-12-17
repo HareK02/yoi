@@ -18086,6 +18086,31 @@
           }
         ]
       },
+      "TicketCaseBinding": {
+        "properties": {
+          "id": {
+            "type": "string"
+          },
+          "operation_key": {
+            "type": "string"
+          },
+          "resource_key": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "ticket": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "ticket",
+          "id",
+          "operation_key"
+        ],
+        "type": "object"
+      },
       "TicketCaseHistoryEntry": {
         "description": "Immutable case decision, including reopening and corrections. A correction\nadds a new judgment; it never overwrites the old reason, actor or references.",
         "properties": {
@@ -18124,6 +18149,100 @@
           "references",
           "author",
           "at"
+        ],
+        "type": "object"
+      },
+      "TicketCaseResponse": {
+        "properties": {
+          "binding": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/TicketCaseBinding"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "id": {
+            "type": "string"
+          },
+          "kind": {
+            "type": "string"
+          },
+          "labels": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "priority": {
+            "type": "string"
+          },
+          "queued_at": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "queued_by": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "readiness": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "resource_key": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "slug": {
+            "type": "string"
+          },
+          "status": {
+            "$ref": "#/components/schemas/ExtensibleTicketStatus"
+          },
+          "tags": {
+            "default": [],
+            "items": {
+              "$ref": "#/components/schemas/WorkspaceTag"
+            },
+            "type": "array"
+          },
+          "title": {
+            "type": "string"
+          },
+          "updated_at": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "workflow_state": {
+            "$ref": "#/components/schemas/TicketState",
+            "description": "Case state only; field name retained temporarily, never execution progress."
+          },
+          "workflow_state_explicit": {
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "id",
+          "slug",
+          "title",
+          "status",
+          "kind",
+          "priority",
+          "labels",
+          "workflow_state",
+          "workflow_state_explicit"
         ],
         "type": "object"
       },
@@ -19367,26 +19486,6 @@
           }
         ]
       },
-      "TicketIdentityResponse": {
-        "additionalProperties": false,
-        "properties": {
-          "id": {
-            "type": "string"
-          },
-          "reference": {
-            "type": "string"
-          },
-          "resource_key": {
-            "type": "string"
-          }
-        },
-        "required": [
-          "reference",
-          "id",
-          "resource_key"
-        ],
-        "type": "object"
-      },
       "TicketImplementationResultKind": {
         "enum": [
           "handoff",
@@ -19394,18 +19493,6 @@
           "blocker"
         ],
         "type": "string"
-      },
-      "TicketImplementationResultLookup": {
-        "additionalProperties": false,
-        "properties": {
-          "operation_key": {
-            "type": "string"
-          }
-        },
-        "required": [
-          "operation_key"
-        ],
-        "type": "object"
       },
       "TicketImplementationResultReceipt": {
         "additionalProperties": false,
@@ -20065,6 +20152,46 @@
         ],
         "type": "object"
       },
+      "TicketParentBinding": {
+        "properties": {
+          "child": {
+            "type": "string"
+          },
+          "child_id": {
+            "type": "string"
+          },
+          "operation_key": {
+            "type": "string"
+          },
+          "parent": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "parent_id": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "parent_key": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "child",
+          "child_id",
+          "parent",
+          "parent_id",
+          "parent_key",
+          "operation_key"
+        ],
+        "type": "object"
+      },
       "TicketParentFilter": {
         "oneOf": [
           {
@@ -20169,6 +20296,42 @@
           "expected",
           "parent",
           "operation_key"
+        ],
+        "type": "object"
+      },
+      "TicketParentSetResponse": {
+        "properties": {
+          "binding": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/TicketParentBinding"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "observation": {
+            "$ref": "#/components/schemas/TicketParentObservation"
+          },
+          "parent": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/TicketLinkSummary"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "ticket_id": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "ticket_id",
+          "observation",
+          "parent"
         ],
         "type": "object"
       },
@@ -26480,7 +26643,7 @@
   "info": {
     "title": "Yoi Server API",
     "version": "0.1.0",
-    "x-yoi-source-digest": "sha256:66556d0f72398c5b5c88f8d86f4af578753eed62a82c08733275d3796b8e6301"
+    "x-yoi-source-digest": "sha256:41b6f9be666510421740f4a6508527dee4f8ed0406440f35ce1def264bae8f4b"
   },
   "openapi": "3.1.0",
   "paths": {
@@ -52732,103 +52895,6 @@
         ]
       }
     },
-    "/api/w/{workspace_id}/tickets/{id}/identity": {
-      "get": {
-        "operationId": "ticket_identity_get",
-        "parameters": [
-          {
-            "explode": false,
-            "in": "path",
-            "name": "workspace_id",
-            "required": true,
-            "schema": {
-              "$ref": "#/components/schemas/string"
-            },
-            "style": "simple"
-          },
-          {
-            "explode": false,
-            "in": "path",
-            "name": "id",
-            "required": true,
-            "schema": {
-              "$ref": "#/components/schemas/string"
-            },
-            "style": "simple"
-          }
-        ],
-        "responses": {
-          "200": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/TicketIdentityResponse"
-                }
-              }
-            },
-            "description": "Successful response"
-          },
-          "400": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/RepositoryApiError"
-                }
-              }
-            },
-            "description": "Error response"
-          },
-          "401": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/RepositoryApiError"
-                }
-              }
-            },
-            "description": "Error response"
-          },
-          "403": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/RepositoryApiError"
-                }
-              }
-            },
-            "description": "Error response"
-          },
-          "404": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/RepositoryApiError"
-                }
-              }
-            },
-            "description": "Error response"
-          },
-          "500": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/RepositoryApiError"
-                }
-              }
-            },
-            "description": "Error response"
-          }
-        },
-        "security": [
-          {
-            "bearerAuth": []
-          },
-          {
-            "browserSession": []
-          }
-        ]
-      }
-    },
     "/api/w/{workspace_id}/tickets/{id}/intake-summaries": {
       "post": {
         "operationId": "ticket_intake_summary_add",
@@ -53288,7 +53354,7 @@
             "content": {
               "application/json": {
                 "schema": {
-                  "$ref": "#/components/schemas/TicketParentLink"
+                  "$ref": "#/components/schemas/TicketParentSetResponse"
                 }
               }
             },
@@ -57906,7 +57972,7 @@
             "content": {
               "application/json": {
                 "schema": {
-                  "$ref": "#/components/schemas/TicketSummary"
+                  "$ref": "#/components/schemas/TicketCaseResponse"
                 }
               }
             },
@@ -57994,111 +58060,6 @@
       }
     },
     "/workspaces/{workspace_id}/tickets/{ticket_id}/implementation-results": {
-      "get": {
-        "operationId": "ticket_implementation_result_lookup",
-        "parameters": [
-          {
-            "explode": false,
-            "in": "path",
-            "name": "workspace_id",
-            "required": true,
-            "schema": {
-              "$ref": "#/components/schemas/string"
-            },
-            "style": "simple"
-          },
-          {
-            "explode": false,
-            "in": "path",
-            "name": "ticket_id",
-            "required": true,
-            "schema": {
-              "$ref": "#/components/schemas/string"
-            },
-            "style": "simple"
-          },
-          {
-            "explode": true,
-            "in": "query",
-            "name": "query",
-            "required": true,
-            "schema": {
-              "$ref": "#/components/schemas/TicketImplementationResultLookup"
-            },
-            "style": "form"
-          }
-        ],
-        "responses": {
-          "200": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/TicketImplementationResultReceipt"
-                }
-              }
-            },
-            "description": "Successful response"
-          },
-          "400": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/RepositoryApiError"
-                }
-              }
-            },
-            "description": "Error response"
-          },
-          "401": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/RepositoryApiError"
-                }
-              }
-            },
-            "description": "Error response"
-          },
-          "403": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/RepositoryApiError"
-                }
-              }
-            },
-            "description": "Error response"
-          },
-          "404": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/RepositoryApiError"
-                }
-              }
-            },
-            "description": "Error response"
-          },
-          "500": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/RepositoryApiError"
-                }
-              }
-            },
-            "description": "Error response"
-          }
-        },
-        "security": [
-          {
-            "bearerAuth": []
-          },
-          {
-            "browserSession": []
-          }
-        ]
-      },
       "post": {
         "operationId": "ticket_implementation_result",
         "parameters": [

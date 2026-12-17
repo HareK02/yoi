@@ -164,9 +164,8 @@ async fn case_write_then_typed_read_denial_keeps_receipt_without_disclosure() {
         json!({"ticket":"T-739","accepted":true,"operation_key":"case-1","current_observation":{"status":"unavailable","stage":"authorization","cause":"host_authorization_denied"}})
     );
     let requests = host.provider_requests.lock().unwrap();
-    assert_eq!(requests.len(), 2);
-    assert!(requests[0].path.ends_with("/T-739/identity"));
-    assert!(requests[1].path.ends_with("/T-739/case"));
+    assert_eq!(requests.len(), 1);
+    assert!(requests[0].path.ends_with("/T-739/case"));
 }
 
 #[tokio::test]
@@ -429,10 +428,8 @@ async fn implementation_receipts_must_attest_the_exact_request_or_selector() {
         )
         .await;
     }
-    for input in [
-        json!({"ticket":"T-1","result_id":"different"}),
-        json!({"ticket":"T-1","operation_key":"different"}),
-    ] {
+    {
+        let input = json!({"ticket":"T-1","result_id":"different"});
         let mut different = receipt.clone();
         different["request"]["body"] = json!("PRIVATE");
         compare_write_reply(

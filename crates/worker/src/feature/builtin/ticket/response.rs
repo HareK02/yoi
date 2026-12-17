@@ -175,12 +175,29 @@ impl Reply {
 pub(super) fn case_summary(
     result: Result<WorkspaceResponse, WorkspaceClientError>,
     operation_key: &str,
-    expected_id: &str,
-    expected_key: &str,
+    ticket: &str,
 ) -> TicketResult<ticket::TicketSummary> {
     let reply = Reply::json_ok(result, Some(Origin::OperationKey(operation_key.to_owned())))?;
-    let summary: ticket::TicketSummary = reply.parse()?;
-    if summary.id != expected_id || summary.resource_key.as_deref() != Some(expected_key) {
+    let server_api::TicketCaseResponse { summary, binding } = reply.parse()?;
+    let binding = binding.ok_or_else(|| reply.invalid())?;
+    // Compare the original selector, not its apparent kind: even T-<n> can
+    // be a slug. A migrated O-key may not be present on the current summary.
+    if binding.ticket != ticket
+        || binding.operation_key != operation_key
+        || binding.id.trim().is_empty()
+        || binding.id != summary.id
+        || binding.resource_key != summary.resource_key
+        || !summary
+            .resource_key
+            .as_deref()
+            .is_some_and(super::is_canonical_ticket_resource_key)
+        || !(ticket == summary.id
+            || Some(ticket) == summary.resource_key.as_deref()
+            || ticket == summary.slug
+            || ticket
+                .strip_prefix("O-")
+                .is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit())))
+    {
         return Err(reply.invalid());
     }
     Ok(summary)

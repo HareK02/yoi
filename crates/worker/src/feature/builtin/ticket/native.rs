@@ -415,7 +415,7 @@ pub(super) fn contract(op: &str) -> Contract {
         ),
         "implementation_result" => (
             "implementation_result",
-            "Publish a result, handoff or blocker with a Host-owned retry identity. This neither closes the case nor approves or integrates an MR; uncertain results are not automatically replayed.",
+            "Publish a result, handoff or blocker with a Host-owned retry identity. This neither closes the case nor approves or integrates an MR. If the outcome is unknown, retain the Host operation_key as evidence and do not resubmit.",
             vec![
                 p("kind", true, enumeration(&["handoff", "result", "blocker"])),
                 p("body", true, Shape::String),
@@ -436,11 +436,8 @@ pub(super) fn contract(op: &str) -> Contract {
         ),
         "implementation_result_query" => (
             "implementation_result_query",
-            "Read historical evidence by exactly one of result_id or the original Host operation_key. Failed lookup does not prove non-commit; do not resubmit to check.",
-            vec![
-                p("result_id", false, Shape::String),
-                p("operation_key", false, Shape::String),
-            ],
+            "Read historical evidence by result_id from a receipt or notification. A failed read does not prove the report was not saved. Do not resubmit to check.",
+            vec![p("result_id", true, Shape::String)],
         ),
         "identity_search" => (
             "identity_search",

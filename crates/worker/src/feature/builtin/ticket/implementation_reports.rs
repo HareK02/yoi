@@ -26,16 +26,10 @@ struct ImplementationResultInput {
     merge_request: Option<server_api::MergeRequestReviewSubject>,
 }
 #[derive(Deserialize, JsonSchema)]
-#[serde(untagged, deny_unknown_fields)]
-enum ImplementationResultQuery {
-    ById {
-        ticket: String,
-        result_id: String,
-    },
-    ByKey {
-        ticket: String,
-        operation_key: String,
-    },
+#[serde(deny_unknown_fields)]
+struct ImplementationResultQuery {
+    ticket: String,
+    result_id: String,
 }
 
 impl ReportKind {
@@ -57,10 +51,10 @@ impl ReportKind {
 pub(super) fn description(name: &str) -> &'static str {
     match name {
         "TicketImplementationResult" => {
-            "Report facts as the authenticated active Workspace Worker for this Ticket: an explicit handoff, result or blocker with kind, bounded body and optional retained MR/source evidence. Do not supply actor claims. The Host owns transport retry identity: retries of the same tool invocation and full input are idempotent; a new invocation is a new report. If the outcome is uncertain, reconcile saved evidence rather than blindly submitting a new invocation. Result and durable notification source commit together. No case closure, approval, Worker stop or integration occurs."
+            "Report facts as the authenticated active Workspace Worker for this Ticket: an explicit handoff, result or blocker with kind, bounded body and optional retained MR/source evidence. Do not supply actor claims. The Host owns transport retry identity: retries of the same tool invocation and full input are idempotent; a new invocation is a new report. If the outcome is unknown, retain the Host operation_key as evidence and do not resubmit. Result and durable notification source commit together. No case closure, approval, Worker stop or integration occurs."
         }
         "TicketImplementationResultQuery" => {
-            "Read one saved implementation result by Ticket and exactly one of result_id (notification/receipt) or the original Host operation_key (uncertain outcome). A failed lookup does not prove non-commit. Do not resubmit to check. Historical evidence is not a new request or approval; reread the current Ticket and MR before acting."
+            "Read one saved implementation result by Ticket and result_id from a receipt or notification. A failed read does not prove the report was not saved. Do not resubmit to check. Historical evidence is not a new request or approval; reread the current Ticket and MR before acting."
         }
         _ => unreachable!("unknown implementation report tool"),
     }
@@ -221,33 +215,18 @@ async fn execute_value(
                 },
             }
         }
-        Command::ImplementationResultQuery(input) => {
-            let ticket = match &input {
-                ImplementationResultQuery::ById { ticket, .. }
-                | ImplementationResultQuery::ByKey { ticket, .. } => ticket,
-            };
-            identity("ticket", ticket)?;
-            authorize_ticket_target(client.as_ref(), "ticket.implementation_result.read", ticket)?;
-            match input {
-                ImplementationResultQuery::ById { ticket, result_id } => {
-                    identity("result_id", &result_id)?;
-                    origin = Origin::ResultId(result_id.clone());
-                    WorkspaceServerOperation::TicketImplementationResultGet {
-                        ticket_id: ticket,
-                        result_id,
-                    }
-                }
-                ImplementationResultQuery::ByKey {
-                    ticket,
-                    operation_key,
-                } => {
-                    identity("operation_key", &operation_key)?;
-                    origin = Origin::OperationKey(operation_key.clone());
-                    WorkspaceServerOperation::TicketImplementationResultLookup {
-                        ticket_id: ticket,
-                        query: server_api::TicketImplementationResultLookup { operation_key },
-                    }
-                }
+        Command::ImplementationResultQuery(ImplementationResultQuery { ticket, result_id }) => {
+            identity("ticket", &ticket)?;
+            authorize_ticket_target(
+                client.as_ref(),
+                "ticket.implementation_result.read",
+                &ticket,
+            )?;
+            identity("result_id", &result_id)?;
+            origin = Origin::ResultId(result_id.clone());
+            WorkspaceServerOperation::TicketImplementationResultGet {
+                ticket_id: ticket,
+                result_id,
             }
         }
     };
@@ -265,9 +244,6 @@ async fn execute_value(
         }
         WorkspaceServerOperation::TicketImplementationResultGet { result_id, .. } => {
             receipt.result_id == result_id
-        }
-        WorkspaceServerOperation::TicketImplementationResultLookup { query, .. } => {
-            receipt.request.operation_key == query.operation_key
         }
         _ => unreachable!("only implementation reports"),
     };
