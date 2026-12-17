@@ -60,7 +60,7 @@ pub use router::{
 pub use scope::{
     ReadOnlyWorkdirSession, WorkdirScopeAuthorizationRequest, WorkdirScopeLease,
     WorkdirScopeLeaseSet, WorkdirScopeOverlapRequest, WorkdirToolBroker, WorkdirToolBrokerRouter,
-    WorkdirToolScope, WorkdirToolScopePermission, WorkdirToolScopeRule,
+    WorkdirToolScope, WorkdirToolScopePermission, WorkdirToolScopeRule, read_bytes_at_mapped_path,
 };
 
 /// Persistent, opaque identity of one materialized Workdir.

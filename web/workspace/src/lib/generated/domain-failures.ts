@@ -21,7 +21,7 @@ export type DriveClientFailureDetails = { operation: DriveClientFailureOperation
 
 export type DriveClientFailureOperation = "workspace" | "capabilities" | "root" | "metadata" | "list" | "search" | "read" | "bytes" | "create_folder" | "create_text" | "update_text" | "relocate" | "delete" | "upload" | "request_status";
 
-export type DriveClientFailureReason = "authorization_denied" | "authorization_failed" | "denied" | "not_found" | "conflict" | "invalid" | "limit" | "unavailable" | "outcome_unknown";
+export type DriveClientFailureReason = "authorization_denied" | "authorization_failed" | "denied" | "not_found" | "conflict" | "invalid" | "limit" | "unavailable" | "outcome_unknown" | "source_inaccessible" | "source_invalid_path" | "source_read_limit" | "source_changed" | "source_invalid_response" | "source_provider_failure";
 
 export type DriveFailureClassification = "not_committed" | "unknown";
 
@@ -1255,6 +1255,12 @@ export const DOMAIN_FAILURE_CONTRACTS = {
       "limit": "invalid_input",
       "not_found": "invalid_input",
       "outcome_unknown": "unknown",
+      "source_changed": "conflict",
+      "source_inaccessible": "unknown",
+      "source_invalid_path": "invalid_input",
+      "source_invalid_response": "dependency",
+      "source_provider_failure": "dependency",
+      "source_read_limit": "invalid_input",
       "unavailable": "dependency"
     },
     "category_field": "reason",
@@ -1285,7 +1291,13 @@ export const DOMAIN_FAILURE_CONTRACTS = {
         "invalid",
         "limit",
         "unavailable",
-        "outcome_unknown"
+        "outcome_unknown",
+        "source_inaccessible",
+        "source_invalid_path",
+        "source_read_limit",
+        "source_changed",
+        "source_invalid_response",
+        "source_provider_failure"
       ],
       "server": {
         "any_of": [
@@ -1392,6 +1404,12 @@ export const DOMAIN_FAILURE_CONTRACTS = {
       "limit",
       "not_found",
       "outcome_unknown",
+      "source_changed",
+      "source_inaccessible",
+      "source_invalid_path",
+      "source_invalid_response",
+      "source_provider_failure",
+      "source_read_limit",
       "unavailable"
     ],
     "required": [
