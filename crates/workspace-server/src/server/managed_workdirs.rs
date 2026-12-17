@@ -12,11 +12,12 @@ use runtime_api::{
     WorkerWorkdirAttachmentsOperationRequest as RuntimeRequest,
 };
 use server_api::worker_workdirs::{
-    ChangeFailure, ChangeObservation as Observation, ChangeStage as Stage,
+    ChangeCause, ChangeFailure, ChangeObservation as Observation, ChangeStage as Stage,
     ManagedWorkerWorkdirConnection as Connection, ManagedWorkerWorkdirInspectRequest as Inspect,
     ManagedWorkerWorkdirInspection as Inspection, ManagedWorkerWorkdirMutationRequest as Mutation,
     ManagedWorkerWorkdirOperation as Operation,
-    ManagedWorkerWorkdirOperationState as OperationState, RuntimeCheckpoint as Checkpoint,
+    ManagedWorkerWorkdirOperationState as OperationState, ParentFailure,
+    RuntimeCheckpoint as Checkpoint,
 };
 
 /// A resource-use fence, not an ACL or a promise inferred from Worker state.
@@ -732,7 +733,7 @@ fn validate_child(request: &Mutation, child_id: &str, child: &RuntimeRequest) ->
 fn interrupted(
     mut operation: Operation,
     stage: Stage,
-    cause: Cause,
+    cause: ChangeCause,
     confirmed: Option<Checkpoint>,
 ) -> ApiResult<Operation> {
     operation.failure = Some(ChangeFailure {
@@ -749,12 +750,23 @@ fn failure_cause(error: &Error) -> Cause {
         Error::WorkspacePermissionDenied(_)
         | Error::InvalidInput(_)
         | Error::RepositoryConflict(_) => Cause::AuthorizationFailed,
-        Error::UnknownRuntime(_) => Cause::StateUnavailable,
+        Error::UnknownRuntime(_) => Cause::RuntimeMissing,
         Error::Store(_) => Cause::StoreUnavailable,
         Error::WorkdirAttachmentConflict(_) => Cause::ExecutionRejected,
         Error::WorkdirSessionCloseFailed { .. } => Cause::WorkingDirectoryFailed,
         _ => Cause::ResultUnavailable,
     }
+}
+
+fn parent_failure(error: &Error, rejection: Option<Cause>) -> ChangeCause {
+    let parent = match error {
+        Error::Sqlite(_) | Error::Store(_) => ParentFailure::StoreError,
+        Error::WorkdirAttachmentConflict(_) | Error::WorkdirOccupied { .. } => {
+            ParentFailure::Conflict
+        }
+        _ => ParentFailure::CommitUnconfirmed,
+    };
+    ChangeCause::Parent { parent, rejection }
 }
 
 async fn rejected(
@@ -773,14 +785,14 @@ async fn rejected(
     };
     // This is the original pre-publication rejection transition. Its failure
     // cannot advance the parent but also cannot erase the observed refusal.
-    let operation = match api
+    let (operation, cause) = match api
         .store
         .db_executor()
         .run(move || journal.reject_managed_workdir_operation(&record, &response))
         .await
     {
-        Ok(saved) => saved.operation,
-        Err(_) => operation,
+        Ok(saved) => (saved.operation, ChangeCause::Control(cause)),
+        Err(error) => (operation, parent_failure(&error, Some(cause))),
     };
     interrupted(operation, stage, cause, Some(checkpoint))
 }
@@ -968,7 +980,7 @@ pub(crate) async fn mutate_managed_worker_workdir(
                     return interrupted(
                         record.operation,
                         Stage::DispatchIntent,
-                        failure_cause(&error),
+                        parent_failure(&error, None),
                         None,
                     );
                 }
@@ -993,7 +1005,7 @@ pub(crate) async fn mutate_managed_worker_workdir(
                     return interrupted(
                         record.operation,
                         Stage::Reservation,
-                        response.cause.unwrap_or(Cause::ResultUnavailable),
+                        ChangeCause::Control(response.cause.unwrap_or(Cause::ResultUnavailable)),
                         None,
                     );
                 }
@@ -1001,7 +1013,7 @@ pub(crate) async fn mutate_managed_worker_workdir(
                     return interrupted(
                         record.operation,
                         Stage::Reservation,
-                        failure_cause(&error.error),
+                        ChangeCause::Control(failure_cause(&error.error)),
                         None,
                     );
                 }
@@ -1024,7 +1036,7 @@ pub(crate) async fn mutate_managed_worker_workdir(
             return interrupted(
                 record.operation,
                 Stage::Application,
-                Cause::ClientSetupFailed,
+                ChangeCause::Control(Cause::ClientSetupFailed),
                 Some(Checkpoint::Reserved),
             );
         };
@@ -1107,7 +1119,7 @@ pub(crate) async fn mutate_managed_worker_workdir(
                 return interrupted(
                     record.operation,
                     Stage::Application,
-                    cause,
+                    ChangeCause::Control(cause),
                     Some(Checkpoint::Reserved),
                 );
             }
@@ -1140,7 +1152,7 @@ pub(crate) async fn mutate_managed_worker_workdir(
                     return interrupted(
                         record.operation,
                         Stage::DispatchIntent,
-                        failure_cause(&error),
+                        parent_failure(&error, None),
                         applied,
                     );
                 }
@@ -1159,7 +1171,7 @@ pub(crate) async fn mutate_managed_worker_workdir(
             return interrupted(
                 record.operation,
                 Stage::ResourceRecheck,
-                failure_cause(&error.error),
+                ChangeCause::Control(failure_cause(&error.error)),
                 applied,
             );
         }
@@ -1188,7 +1200,7 @@ pub(crate) async fn mutate_managed_worker_workdir(
                 return interrupted(
                     record.operation,
                     Stage::LinkCommit,
-                    failure_cause(&error),
+                    parent_failure(&error, None),
                     applied,
                 );
             }
@@ -1202,7 +1214,7 @@ pub(crate) async fn mutate_managed_worker_workdir(
                 return interrupted(
                     record.operation,
                     Stage::LinkCommit,
-                    Cause::InvalidResponse,
+                    ChangeCause::Control(Cause::InvalidResponse),
                     applied,
                 );
             }
@@ -1217,7 +1229,7 @@ pub(crate) async fn mutate_managed_worker_workdir(
             return interrupted(
                 committed.operation,
                 stage,
-                failure_cause(&error.error),
+                ChangeCause::Control(failure_cause(&error.error)),
                 applied,
             );
         }
@@ -1238,7 +1250,7 @@ pub(crate) async fn mutate_managed_worker_workdir(
             Err(error) => interrupted(
                 committed.operation,
                 Stage::ReleaseCommit,
-                failure_cause(&error),
+                parent_failure(&error, None),
                 Some(Checkpoint::AppliedReleaseConfirmed),
             ),
         }

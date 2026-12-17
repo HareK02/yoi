@@ -7,15 +7,18 @@
 //! Initial read-only connections are fixture input, not the result under test.
 use super::*;
 use crate::hosts::{self as host, WorkspaceWorkerRuntime};
+use protocol::control_failure::RuntimeControlCause as Cause;
 use runtime_api::{
     WorkerWorkdirAttachmentsOperationObservation, WorkerWorkdirAttachmentsOperationOutcome,
     WorkerWorkdirAttachmentsOperationReceipt, WorkerWorkdirAttachmentsOperationRequest,
 };
 use server_api::worker_workdirs::{
-    ManagedWorkerWorkdirConnection as Connection, ManagedWorkerWorkdirDesired as Desired,
-    ManagedWorkerWorkdirInspectRequest as Inspect, ManagedWorkerWorkdirInspection as Inspection,
-    ManagedWorkerWorkdirMutationRequest as Mutation, ManagedWorkerWorkdirOperation as Operation,
+    ChangeCause, ChangeObservation, ChangeStage, ManagedWorkerWorkdirConnection as Connection,
+    ManagedWorkerWorkdirDesired as Desired, ManagedWorkerWorkdirInspectRequest as Inspect,
+    ManagedWorkerWorkdirInspection as Inspection, ManagedWorkerWorkdirMutationRequest as Mutation,
+    ManagedWorkerWorkdirOperation as Operation,
     ManagedWorkerWorkdirOperationState as OperationState, ManagedWorkerWorkdirTarget as Target,
+    ParentFailure, RuntimeCheckpoint, WorkdirEvidenceRequest,
 };
 use std::sync::Mutex;
 use std::time::Duration;
@@ -1421,6 +1424,26 @@ async fn signed_change_evidence_distinguishes_lost_apply_from_current_read_failu
         Some(server_api::worker_workdirs::RuntimeCheckpoint::Reserved)
     );
     let query = json!({"target":mutation.target,"change_operation_id":mutation.operation_id});
+    let mut offline = f.api.clone();
+    offline.runtime = Arc::new(RuntimeRegistry::new(vec![]));
+    let evidence = managed_workdirs::read_evidence(
+        &offline,
+        &WorkerOperationContext::WorkerControl {
+            controller: f.source.clone(),
+        },
+        WorkdirEvidenceRequest::Change {
+            target: f.target(),
+            change_operation_id: mutation.operation_id.clone(),
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        evidence.change.unwrap().runtime_observation,
+        Some(ChangeObservation::Unavailable {
+            cause: Cause::RuntimeMissing
+        })
+    );
     for disconnect in [false, true] {
         f.runtime.state.lock().unwrap().disconnect = disconnect;
         let (status, body) = f.public(&f.source, "evidence", query.clone()).await;
@@ -1545,7 +1568,9 @@ async fn exact_retry_without_runtime_keeps_applied_checkpoint() {
     .unwrap();
     assert!(matches!(
         observed.runtime_observation.take(),
-        Some(server_api::worker_workdirs::ChangeObservation::Unavailable { .. })
+        Some(ChangeObservation::Unavailable {
+            cause: Cause::RuntimeMissing
+        })
     ));
     assert_eq!(observed, saved);
     assert_eq!(f.status(&mutation).await, Some(saved));
@@ -1576,16 +1601,126 @@ async fn failed_rejection_commit_keeps_typed_application_refusal_distinct_from_u
         f.runtime.state.lock().unwrap().application_failure = Some(outcome);
         f.api.config_store.with_conn(|conn|{conn.execute_batch("CREATE TRIGGER fail_attempt BEFORE UPDATE OF state_json ON managed_worker_workdir_operations WHEN json_extract(OLD.state_json,'$.state')='unknown' BEGIN SELECT RAISE(ABORT,'private-write-error'); END;")?;Ok(())}).unwrap();
         let response = f.change(&mutation).await;
+        assert!(!json!(response).to_string().contains("private-write-error"));
         let attempt = response.failure.unwrap();
         assert_eq!(attempt.confirmed, Some(checkpoint));
         assert_eq!(
             attempt.cause,
-            protocol::control_failure::RuntimeControlCause::AuthorizationFailed
+            if checkpoint == ApplicationRejected {
+                ChangeCause::Parent {
+                    parent: ParentFailure::StoreError,
+                    rejection: Some(Cause::AuthorizationFailed),
+                }
+            } else {
+                ChangeCause::Control(Cause::AuthorizationFailed)
+            }
         );
+        assert!(matches!(
+            restore_logical_workdir_attachments(&f.api, &f.child)
+                .unwrap_err()
+                .error,
+            Error::WorkdirAttachmentConflict(_)
+        ));
         let saved = f.status(&mutation).await.unwrap();
         assert!(matches!(saved.state, OperationState::Unknown { .. }));
         assert_eq!(saved.state, response.state);
         assert!(saved.failure.is_none());
         assert_eq!(f.runtime.count("settle"), 0);
     }
+}
+
+#[tokio::test]
+async fn parent_write_errors_keep_runtime_proof_and_last_link_checkpoint_fenced() {
+    for (state, stage, proof) in [
+        (
+            "settling",
+            ChangeStage::LinkCommit,
+            RuntimeCheckpoint::AppliedReleaseUnconfirmed,
+        ),
+        (
+            "applied",
+            ChangeStage::ReleaseCommit,
+            RuntimeCheckpoint::AppliedReleaseConfirmed,
+        ),
+    ] {
+        let f = Fixture::new(true).await;
+        let mutation = f.upgrade("commit-error").await;
+        f.api.config_store.with_conn(|conn| {
+            conn.execute_batch(&format!("CREATE TRIGGER fail_commit BEFORE UPDATE OF state_json
+                ON managed_worker_workdir_operations WHEN json_extract(NEW.state_json,'$.state')='{state}'
+                BEGIN SELECT RAISE(ABORT,'private-commit-error'); END;"))?;
+            Ok(())
+        }).unwrap();
+        let (status, body) = f.public(&f.source, "change", json!(mutation)).await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(!body.to_string().contains("private-commit-error"));
+        let mut response: Operation = serde_json::from_value(body).unwrap();
+        let failure = response.failure.take().unwrap();
+        assert_eq!(failure.stage, stage);
+        assert_eq!(failure.confirmed, Some(proof));
+        assert_eq!(
+            failure.cause,
+            ChangeCause::Parent {
+                parent: ParentFailure::StoreError,
+                rejection: None
+            }
+        );
+        assert_eq!(f.status(&mutation).await.as_ref(), Some(&response));
+        let link = f.current_link("checkout");
+        if stage == ChangeStage::LinkCommit {
+            assert!(matches!(response.state, OperationState::Unknown { .. }));
+            assert_eq!(Some(link), mutation.expected_connection);
+            assert_eq!(f.runtime.count("settle"), 0);
+        } else {
+            assert_eq!(
+                response.state,
+                OperationState::Settling {
+                    connection: Some(link)
+                }
+            );
+            assert_eq!(f.runtime.count("settle"), 1);
+        }
+        assert!(matches!(
+            restore_logical_workdir_attachments(&f.api, &f.child)
+                .unwrap_err()
+                .error,
+            Error::WorkdirAttachmentConflict(_)
+        ));
+    }
+}
+
+#[tokio::test]
+async fn stale_parent_during_rejection_is_a_commit_conflict_not_an_execution_failure() {
+    let f = Fixture::new(true).await;
+    let mutation = f.upgrade("stale-rejection").await;
+    f.runtime.state.lock().unwrap().application_failure =
+        Some(host::RuntimeOperationStatus::Rejected);
+    // Simulate a competing journal writer after the dispatch-intent CAS.
+    f.api.config_store.with_conn(|conn| {
+        conn.execute_batch("CREATE TRIGGER advance_parent AFTER UPDATE OF state_json
+            ON managed_worker_workdir_operations WHEN json_extract(OLD.state_json,'$.state')='accepted'
+            BEGIN UPDATE managed_worker_workdir_operations
+            SET state_json=json_set(NEW.state_json,'$.reason','competing_writer')
+            WHERE operation_id=NEW.operation_id; END;")?;
+        Ok(())
+    }).unwrap();
+    let failure = f.change(&mutation).await.failure.unwrap();
+    assert_eq!(
+        failure.confirmed,
+        Some(RuntimeCheckpoint::ApplicationRejected)
+    );
+    assert_eq!(
+        failure.cause,
+        ChangeCause::Parent {
+            parent: ParentFailure::Conflict,
+            rejection: Some(Cause::AuthorizationFailed)
+        }
+    );
+    assert_eq!(
+        f.status(&mutation).await.unwrap().state,
+        OperationState::Unknown {
+            reason: "competing_writer".into()
+        }
+    );
+    assert_eq!(f.runtime.count("settle"), 0);
 }

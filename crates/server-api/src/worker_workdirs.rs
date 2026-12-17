@@ -172,8 +172,30 @@ pub struct ManagedWorkerWorkdirOperation {
 #[serde(deny_unknown_fields)]
 pub struct ChangeFailure {
     pub stage: ChangeStage,
-    pub cause: protocol::control_failure::RuntimeControlCause,
+    pub cause: ChangeCause,
     pub confirmed: Option<RuntimeCheckpoint>,
+}
+
+/// A Server journal error is not a Runtime failure. When recording a
+/// refusal fails, both the refusal and the parent error are known.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(untagged, deny_unknown_fields)]
+pub enum ChangeCause {
+    Control(protocol::control_failure::RuntimeControlCause),
+    Parent {
+        parent: ParentFailure,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        rejection: Option<protocol::control_failure::RuntimeControlCause>,
+    },
+}
+
+/// Only the error category, not a claim about transaction outcome.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum ParentFailure {
+    StoreError,
+    Conflict,
+    CommitUnconfirmed,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
