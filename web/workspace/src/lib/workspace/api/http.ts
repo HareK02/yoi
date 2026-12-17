@@ -1,3 +1,21 @@
+import {
+  readBoundedJson,
+  ResponseByteLimitError,
+  ResponseTextDecodeError,
+} from "./response-body.ts";
+import {
+  describeHttpFailure,
+  type HttpFailure,
+  HttpResponseError,
+  receiveHttpFailure,
+} from "./http-failure.ts";
+export {
+  readBoundedJson,
+  readBoundedText,
+  ResponseByteLimitError,
+  ResponseTextDecodeError,
+} from "./response-body.ts";
+export { type HttpFailure, HttpResponseError } from "./http-failure.ts";
 import { SKILL_API_LIMITS } from "#lib/generated/skill-api.ts";
 import type {
   SkillCatalogResponse,
@@ -14,6 +32,7 @@ export type ApiResult<T> = {
   error: string | null;
   /** HTTP failure status, when a response was received; absent for local/transport failures. */
   status?: number;
+  failure?: HttpFailure;
   skillFailure?: { code: string; treeDigest: string };
 };
 
@@ -67,9 +86,6 @@ async function readSkillFailure(
     return { code, treeDigest: tree.message };
   }
 }
-
-export class ResponseByteLimitError extends Error {}
-export class ResponseTextDecodeError extends Error {}
 
 function normalizePath(path: string): string {
   if (!path || path === "/") return "";
@@ -143,23 +159,26 @@ export async function loadJson<T>(
   try {
     const response = await fetchFn(path, init);
     if (!response.ok) {
-      if (policy) {
-        const skillFailure = policy === SKILL_API_LOAD_POLICY
-          ? await readSkillFailure(response).catch(() => undefined)
-          : await response.body?.cancel();
+      if (policy === SKILL_API_LOAD_POLICY) {
+        const skillFailure = await readSkillFailure(response).catch(() =>
+          undefined
+        );
         return {
           ...(skillFailure ? { skillFailure } : {}),
           data: null,
           status: response.status,
-          error:
-            `${policy.diagnosticLabel} request failed with HTTP ${response.status}`,
+          error: `Skill API request failed with HTTP ${response.status}`,
         };
       }
-      const text = await response.text();
+      const failure = await receiveHttpFailure(
+        response,
+        policy?.maxResponseBytes,
+      );
       return {
         data: null,
-        status: response.status,
-        error: text || `${path} request failed (${response.status})`,
+        status: failure.status,
+        failure,
+        error: describeHttpFailure(failure, policy?.diagnosticLabel),
       };
     }
     stage = "decode";
@@ -173,98 +192,65 @@ export async function loadJson<T>(
       const validationDiagnostic = stage === "validate"
         ? policy.describeValidationError?.(error)
         : undefined;
-      const diagnostic = error instanceof SkillApiContractError
-        ? error.message
-        : validationDiagnostic !== undefined
-        ? `${policy.diagnosticLabel}: ${validationDiagnostic}`
-        : error instanceof ResponseByteLimitError
-        ? `${policy.diagnosticLabel} response exceeds its byte limit`
-        : stage === "request"
-        ? `${policy.diagnosticLabel} request could not be completed`
-        : stage === "decode"
-        ? `${policy.diagnosticLabel} response could not be decoded as JSON`
-        : `${policy.diagnosticLabel} response is invalid`;
+      const diagnostic =
+        stage === "validate" && error instanceof SkillApiContractError
+          ? error.message
+          : validationDiagnostic !== undefined
+          ? `${policy.diagnosticLabel}: ${validationDiagnostic}`
+          : error instanceof ResponseByteLimitError
+          ? `${policy.diagnosticLabel} response exceeds its byte limit`
+          : stage === "request"
+          ? `${policy.diagnosticLabel} request could not be completed`
+          : stage === "decode"
+          ? `${policy.diagnosticLabel} response could not be decoded as JSON`
+          : `${policy.diagnosticLabel} response is invalid`;
       return { data: null, error: diagnostic.slice(0, 256) };
     }
     return {
       data: null,
-      error: error instanceof Error ? error.message : `${path} request failed`,
+      error: stage === "request"
+        ? "Workspace API request could not be completed"
+        : stage === "decode"
+        ? "Workspace API response could not be decoded as JSON"
+        : "Workspace API response is invalid",
     };
   }
 }
 
-export async function readBoundedJson(
-  response: Response,
-  maxBytes: number,
-): Promise<unknown> {
-  return JSON.parse(await readBoundedText(response, maxBytes)) as unknown;
-}
-
-export async function readBoundedText(
-  response: Response,
-  maxBytes: number,
-): Promise<string> {
-  const contentLength = response.headers.get("content-length");
-  if (contentLength !== null) {
-    const parsedLength = Number(contentLength);
-    if (Number.isFinite(parsedLength) && parsedLength > maxBytes) {
-      await response.body?.cancel();
-      throw new ResponseByteLimitError();
-    }
-  }
-
-  const reader = response.body?.getReader();
-  if (!reader) {
-    throw new Error("response body is unavailable");
-  }
-  const chunks: Uint8Array[] = [];
-  let totalBytes = 0;
-  try {
-    while (true) {
-      const { done, value } = await reader.read();
-      if (done) break;
-      totalBytes += value.byteLength;
-      if (totalBytes > maxBytes) {
-        await reader.cancel();
-        throw new ResponseByteLimitError();
-      }
-      chunks.push(value);
-    }
-  } finally {
-    reader.releaseLock();
-  }
-
-  const bytes = new Uint8Array(totalBytes);
-  let offset = 0;
-  for (const chunk of chunks) {
-    bytes.set(chunk, offset);
-    offset += chunk.byteLength;
-  }
-  try {
-    return new TextDecoder("utf-8", { fatal: true }).decode(bytes);
-  } catch {
-    throw new ResponseTextDecodeError();
-  }
-}
-
 async function requireJson<T>(
-  response: Response,
   path: string,
+  init: RequestInit | undefined,
   parse: (value: unknown) => T,
   maxResponseBytes?: number,
 ): Promise<T> {
-  if (!response.ok) {
-    if (maxResponseBytes !== undefined) {
-      await response.body?.cancel();
-      throw new Error(`${path} request failed (${response.status})`);
-    }
-    const text = await response.text();
-    throw new Error(text || `${path} request failed (${response.status})`);
+  let response: Response;
+  try {
+    response = await fetch(path, init);
+  } catch {
+    throw new Error("Workspace API request could not be completed");
   }
-  const value: unknown = maxResponseBytes === undefined
-    ? await response.json()
-    : await readBoundedJson(response, maxResponseBytes);
-  return parse(value);
+  if (!response.ok) {
+    throw new HttpResponseError(
+      await receiveHttpFailure(response, maxResponseBytes),
+    );
+  }
+  let value: unknown;
+  try {
+    value = maxResponseBytes === undefined
+      ? await response.json()
+      : await readBoundedJson(response, maxResponseBytes);
+  } catch (error) {
+    if (
+      error instanceof ResponseByteLimitError ||
+      error instanceof ResponseTextDecodeError
+    ) throw error;
+    throw new Error("Workspace API response could not be decoded as JSON");
+  }
+  try {
+    return parse(value);
+  } catch {
+    throw new Error("Workspace API response is invalid");
+  }
 }
 
 export async function workspaceApiJson<T>(
@@ -272,7 +258,7 @@ export async function workspaceApiJson<T>(
   parse: (value: unknown) => T = (value) => value as T,
   maxResponseBytes?: number,
 ): Promise<T> {
-  return requireJson(await fetch(path), path, parse, maxResponseBytes);
+  return requireJson(path, undefined, parse, maxResponseBytes);
 }
 
 export async function workspaceApiJsonWithBody<T>(
@@ -282,14 +268,14 @@ export async function workspaceApiJsonWithBody<T>(
   maxResponseBytes?: number,
 ): Promise<T> {
   return requireJson(
-    await fetch(path, {
+    path,
+    {
       headers: {
         "content-type": "application/json",
         ...(init.headers ?? {}),
       },
       ...init,
-    }),
-    path,
+    },
     parse,
     maxResponseBytes,
   );

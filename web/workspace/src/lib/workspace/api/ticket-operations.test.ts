@@ -1,3 +1,4 @@
+import { HttpResponseError } from "#lib/workspace/api/http.ts";
 declare const Deno: {
   test(name: string, fn: () => void | Promise<void>): void;
 };
@@ -38,15 +39,15 @@ Deno.test("operation snapshots are serialized once rather than silently rebased 
 });
 Deno.test("conflict, permission, unavailable and unknown errors never claim successful mutation", () => {
   assertStringIncludes(
-    operationError(new Error("request failed (409)")),
+    operationError(new HttpResponseError({ status: 409, kind: "other_media" })),
     "Stale observation",
   );
   assertStringIncludes(
-    operationError(new Error("request failed (403)")),
+    operationError(new HttpResponseError({ status: 403, kind: "other_media" })),
     "Permission denied",
   );
   assertStringIncludes(
-    operationError(new Error("request failed (404)")),
+    operationError(new HttpResponseError({ status: 404, kind: "other_media" })),
     "unavailable",
   );
   assertStringIncludes(

@@ -11,6 +11,7 @@
   import RichMarkdown from "#lib/workspace/console/RichMarkdown.svelte";
   import BevelLine from "#lib/workspace/ui/BevelLine.svelte";
   import {
+    HttpResponseError,
     workspaceApiJson,
     workspaceApiJsonWithBody,
     workspaceApiPath,
@@ -35,6 +36,7 @@
   } from "#lib/workspace/tickets/ticket-panel.ts";
   import type {
     TicketCaseAction,
+    TicketCaseUpdateRequest,
     TicketEventDetail,
     TicketPostEditRequest,
     TicketClosureReason,
@@ -65,7 +67,8 @@
   let threadBody = $state("");
   let busy = $state<string | null>(null);
   let errorMessage = $state<string | null>(null);
-  let caseOperation = $state<ObservedOperation | null>(null);
+  type CaseAttempt = ObservedOperation & { rejected?: boolean; ticketId: string; request: TicketCaseUpdateRequest };
+  let caseOperation = $state<CaseAttempt | null>(null);
   let caseSaved = $state(false);
   let caseComment = $state<string | null>(null);
   let commentError = $state<string | null>(null);
@@ -149,9 +152,10 @@
 
   function ticketMutationError(error: unknown): string {
     const message = error instanceof Error ? error.message : String(error);
-    if (/\(409\)/.test(message)) return `Update conflict. Refresh the Ticket and resolve the current content or resource binding before retrying. ${message}`;
-    if (/\(401\)|\(403\)/.test(message)) return `Permission denied. This action did not grant access. ${message}`;
-    if (/\(404\)/.test(message)) return `Resource unavailable or not connected. Check the Ticket and authorized resource connection. ${message}`;
+    const status = error instanceof HttpResponseError ? error.status : undefined;
+    if (status === 409) return `Update conflict. Refresh the Ticket and resolve the current content or resource binding before retrying. ${message}`;
+    if (status === 401 || status === 403) return `Permission denied. This action did not grant access. ${message}`;
+    if (status === 404) return `Resource unavailable or not connected. Check the Ticket and authorized resource connection. ${message}`;
     return `Outcome unknown or request rejected. Refresh before retrying; no success is inferred. ${message}`;
   }
 
@@ -244,14 +248,15 @@
     const request = ticketCaseRequest(ticket, action, threadBody, crypto.randomUUID());
     caseComment = threadBody;
     const path = `/workspaces/${encodeURIComponent(data.workspaceId)}/tickets/${encodeURIComponent(data.ticketId)}/case`;
-    await runCaseDecision(observeOperation(path, "POST", request));
+    await runCaseDecision({ ...observeOperation(path, "POST", request), ticketId: ticket.id, request });
   }
 
-  async function runCaseDecision(operation: ObservedOperation): Promise<void> {
+  async function runCaseDecision(operation: CaseAttempt): Promise<void> {
     if (busy) return;
     const generation = routeGeneration;
     const path = ticketPath;
     busy = "case";
+    const firstAttempt = caseOperation === null;
     caseOperation = operation;
     commentError = null;
     caseSaved = false;
@@ -259,6 +264,9 @@
     try {
       const saved = await workspaceApiJsonWithBody(operation.path, { method: operation.method, body: operation.body }, parseTicketSummary, TICKET_BROWSER_API_MAX_RESPONSE_BYTES);
       if (generation !== routeGeneration) return;
+      if (saved.id !== operation.ticketId || saved.workflow_state !== (operation.request.action.action === "reopen" ? "open" : "closed")) {
+        throw new Error("The response did not confirm this case change.");
+      }
       caseOperation = null;
       caseSaved = true;
       ticket = { ...ticket, state: saved.workflow_state };
@@ -268,6 +276,13 @@
       if (generation !== routeGeneration) return;
       applyTicket(updated);
     } catch (error) {
+      // Only an initial, validated case conflict proves non-application.
+      // A later rejection cannot settle a prior ambiguous send.
+      if (generation === routeGeneration && firstAttempt && !caseSaved &&
+        error instanceof HttpResponseError && error.status === 409 &&
+        error.failure.kind === "diagnostic" && error.failure.code === "ticket_conflict") {
+        caseOperation = { ...operation, rejected: true };
+      }
       if (generation === routeGeneration) commentError = caseSaved
         ? "Comment and case change saved, but the timeline could not be refreshed. Refresh the thread."
         : ticketMutationError(error);
@@ -285,11 +300,39 @@
   }
 
   async function reconcileCase(): Promise<void> {
-    if (busy) return;
+    if (busy || !caseOperation) return;
+    const attempt = caseOperation;
     const generation = routeGeneration;
-    await refreshCommentThread();
-    if (generation !== routeGeneration) return;
-    if (!commentError) { caseOperation = null; caseComment = null; }
+    busy = "refresh";
+    try {
+      const updated = await workspaceApiJson(ticketPath, parseTicketDetail, TICKET_BROWSER_API_MAX_RESPONSE_BYTES);
+      if (generation !== routeGeneration) return;
+      if (updated.id !== attempt.ticketId) throw new Error("The response belongs to another Ticket.");
+      applyTicket(updated);
+      const request = attempt.request;
+      const records = updated.closure_history.filter(entry => entry.operation_key === request.operation_key);
+      if (attempt.rejected && records.length === 0) {
+        caseOperation = null;
+        caseComment = null;
+        commentError = "The case change was rejected. Review the refreshed Ticket and edit your draft before submitting a new decision.";
+        return;
+      }
+      const record = records[0];
+      if (records.length !== 1 || JSON.stringify(record.action) !== JSON.stringify(request.action) ||
+        record.explanation !== request.explanation || (record.previous_closure_operation_key ?? null) !== request.expected_closure_operation_key) {
+        commentError = "The latest Ticket history does not confirm this case change. The original request is retained.";
+        return;
+      }
+      if (threadBody === caseComment) threadBody = "";
+      caseOperation = null;
+      caseComment = null;
+      caseSaved = true;
+      commentError = null;
+    } catch (error) {
+      if (generation === routeGeneration) commentError = ticketMutationError(error);
+    } finally {
+      if (generation === routeGeneration) busy = null;
+    }
   }
 
   function closureReasonLabel(reason: TicketClosureReason): string {
@@ -491,7 +534,9 @@
             </div>
           {/if}
           {#if caseSaved}<p role="status">Comment and case change saved.</p>{/if}
-          {#if caseOperation}
+          {#if caseOperation?.rejected}
+            <button type="button" class="workspace-secondary-button" disabled={busy !== null} onclick={reconcileCase}>Refresh Ticket and edit draft</button>
+          {:else if caseOperation}
             <p role="status">The comment and case change may already be saved. Retry the same request or refresh before continuing.</p>
             <div class="ticket-comment-actions">
               <button type="button" class="workspace-secondary-button" disabled={busy !== null} onclick={() => caseOperation && void runCaseDecision(caseOperation)}>Retry exact case decision</button>

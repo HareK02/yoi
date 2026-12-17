@@ -736,6 +736,7 @@ version = "0.1.0"
 dependencies = [
  "async-trait",
  "chrono",
+ "error-contract",
  "futures",
  "protocol",
  "reqwest",
@@ -749,6 +750,7 @@ dependencies = [
  "tokio",
  "tokio-tungstenite 0.29.0",
  "uuid",
+ "workdir",
 ]
 
 [[package]]

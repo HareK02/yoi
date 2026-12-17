@@ -1,3 +1,4 @@
+import { HttpResponseError } from "./http.ts";
 import {
   conversationCommentOperation,
   conversationIdentityKey,
@@ -205,7 +206,7 @@ Deno.test("candidate denial is not treated as empty or retried against privilege
     try {
       await createTicketConversationClient().candidates("ws", "T-2", null);
     } catch (error) {
-      denied = error instanceof Error && error.message.includes("(403)");
+      denied = error instanceof HttpResponseError && error.status === 403;
     }
     assert(denied && paths.length === 1);
   } finally {

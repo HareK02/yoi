@@ -1,3 +1,4 @@
+import { HttpResponseError } from "./http.ts";
 import {
   parseTicketChildrenPage,
   parseTicketLinkSummary,
@@ -66,7 +67,7 @@ Deno.test("reference resolution denial never falls back to Ticket detail", async
     try {
       await createTicketParentClient().resolve("ws", "T-8");
     } catch (cause) {
-      denied = cause instanceof Error && cause.message.includes("(403)");
+      denied = cause instanceof HttpResponseError && cause.status === 403;
     }
     assert(denied);
     assert(

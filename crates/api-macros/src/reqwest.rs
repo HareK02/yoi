@@ -498,6 +498,10 @@ pub trait HttpClientError: Sized {
     fn decode_error(response: &ReceivedResponse) -> Result<Self, ClientFailure>;
 }
 
+/// Per-client validation before the route's error codec. The media list includes JSON
+/// and any additional error media types declared by this operation.
+pub type ErrorResponseCheck = fn(&ReceivedResponse, &[&str]) -> Result<(), ClientFailure>;
+
 /// Response received under the configured byte limit. Its content is always redacted in Debug.
 pub struct ReceivedResponse {
     status: StatusCode,

@@ -1,4 +1,5 @@
 // @vitest-environment happy-dom
+import { HttpResponseError } from "#lib/workspace/api/http.ts";
 import { cleanup, fireEvent, render, waitFor } from "@testing-library/svelte";
 import { afterEach, expect, test, vi } from "vitest";
 import type { TicketEventDetail } from "#lib/generated/ticket-api.ts";
@@ -112,7 +113,7 @@ test("a failed or still-truncated full-post read cannot open a partial editor", 
 test("conflicts retain the draft and stale digest until explicit discard and reload", async () => {
   const value = post();
   const current = post({ body: "Another editor's update", body_digest: "c".repeat(64) });
-  const save = vi.fn(async () => { throw new Error("HTTP (409)"); });
+  const save = vi.fn(async () => { throw new HttpResponseError({ status: 409, kind: "other_media" }); });
   const load = vi.fn(async () => current).mockResolvedValueOnce(value);
   const view = render(TicketPost, { post: value, busy: false, load, save });
   await fireEvent.click(view.container.querySelector("header details.ticket-post-actions > summary")!);
