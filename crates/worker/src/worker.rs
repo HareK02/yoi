@@ -776,6 +776,12 @@ pub enum WorkspaceClientError {
     InvalidPath(String),
     #[error("workspace request failed: {0}")]
     Request(String),
+    #[error("workspace response exceeded byte budget: HTTP status {status}")]
+    ResponseTooLarge { status: u16 },
+    #[error("workspace response encoding invalid: HTTP status {status}")]
+    InvalidResponseEncoding { status: u16 },
+    #[error("workspace response interrupted: HTTP status {status}")]
+    ResponseInterrupted { status: u16 },
     /// Actual status from the Host authorization response, never parsed from body text.
     #[error("workspace authorization response rejected: HTTP status {status}")]
     AuthorizationRejected { status: u16 },
@@ -1005,6 +1011,17 @@ fn workspace_server_query_request<T: serde::Serialize>(
         },
         body: None,
     })
+}
+
+impl WorkspaceServerOperation {
+    /// Render a typed operation for transports that must preserve the original
+    /// response status, media and byte count until domain validation.
+    pub fn into_workspace_request(
+        self,
+        workspace_id: &str,
+    ) -> Result<WorkspaceRequest, WorkspaceClientError> {
+        workspace_server_operation_request(workspace_id, self)
+    }
 }
 
 fn workspace_server_operation_request(

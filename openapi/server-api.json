@@ -6203,6 +6203,13 @@
               "null"
             ]
           },
+          "matched_ticket_id": {
+            "description": "Only echo an internal Ticket ID already supplied as a matching filter.\nBinds a projected public Ticket key without granting a Ticket body read.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
           "merge_request_id": {
             "type": [
               "string",
@@ -18091,6 +18098,31 @@
           }
         ]
       },
+      "TicketCaseBinding": {
+        "properties": {
+          "id": {
+            "type": "string"
+          },
+          "operation_key": {
+            "type": "string"
+          },
+          "resource_key": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "ticket": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "ticket",
+          "id",
+          "operation_key"
+        ],
+        "type": "object"
+      },
       "TicketCaseHistoryEntry": {
         "description": "Immutable case decision, including reopening and corrections. A correction\nadds a new judgment; it never overwrites the old reason, actor or references.",
         "properties": {
@@ -18129,6 +18161,100 @@
           "references",
           "author",
           "at"
+        ],
+        "type": "object"
+      },
+      "TicketCaseResponse": {
+        "properties": {
+          "binding": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/TicketCaseBinding"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "id": {
+            "type": "string"
+          },
+          "kind": {
+            "type": "string"
+          },
+          "labels": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "priority": {
+            "type": "string"
+          },
+          "queued_at": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "queued_by": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "readiness": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "resource_key": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "slug": {
+            "type": "string"
+          },
+          "status": {
+            "$ref": "#/components/schemas/ExtensibleTicketStatus"
+          },
+          "tags": {
+            "default": [],
+            "items": {
+              "$ref": "#/components/schemas/WorkspaceTag"
+            },
+            "type": "array"
+          },
+          "title": {
+            "type": "string"
+          },
+          "updated_at": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "workflow_state": {
+            "$ref": "#/components/schemas/TicketState",
+            "description": "Case state only; field name retained temporarily, never execution progress."
+          },
+          "workflow_state_explicit": {
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "id",
+          "slug",
+          "title",
+          "status",
+          "kind",
+          "priority",
+          "labels",
+          "workflow_state",
+          "workflow_state_explicit"
         ],
         "type": "object"
       },
@@ -20038,6 +20164,46 @@
         ],
         "type": "object"
       },
+      "TicketParentBinding": {
+        "properties": {
+          "child": {
+            "type": "string"
+          },
+          "child_id": {
+            "type": "string"
+          },
+          "operation_key": {
+            "type": "string"
+          },
+          "parent": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "parent_id": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "parent_key": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "child",
+          "child_id",
+          "parent",
+          "parent_id",
+          "parent_key",
+          "operation_key"
+        ],
+        "type": "object"
+      },
       "TicketParentFilter": {
         "oneOf": [
           {
@@ -20142,6 +20308,42 @@
           "expected",
           "parent",
           "operation_key"
+        ],
+        "type": "object"
+      },
+      "TicketParentSetResponse": {
+        "properties": {
+          "binding": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/TicketParentBinding"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "observation": {
+            "$ref": "#/components/schemas/TicketParentObservation"
+          },
+          "parent": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/TicketLinkSummary"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "ticket_id": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "ticket_id",
+          "observation",
+          "parent"
         ],
         "type": "object"
       },
@@ -26453,7 +26655,7 @@
   "info": {
     "title": "Yoi Server API",
     "version": "0.1.0",
-    "x-yoi-source-digest": "sha256:b875ad38b9a653f2f79866c2e066653b51eef8f4d7240029748b8970658f4b26"
+    "x-yoi-source-digest": "sha256:ec57d6f2bac7d683132ba1d507a046a755be2f4573d0bc9332c7098a700e021f"
   },
   "openapi": "3.1.0",
   "paths": {
@@ -53164,7 +53366,7 @@
             "content": {
               "application/json": {
                 "schema": {
-                  "$ref": "#/components/schemas/TicketParentLink"
+                  "$ref": "#/components/schemas/TicketParentSetResponse"
                 }
               }
             },
@@ -57782,7 +57984,7 @@
             "content": {
               "application/json": {
                 "schema": {
-                  "$ref": "#/components/schemas/TicketSummary"
+                  "$ref": "#/components/schemas/TicketCaseResponse"
                 }
               }
             },

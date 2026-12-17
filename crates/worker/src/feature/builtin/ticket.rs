@@ -73,6 +73,9 @@ fn authorize_ticket_target(
 }
 mod native;
 mod notification_diagnostics;
+mod response;
+use response::Reply;
+use ticket::TicketOperationRef as Origin;
 mod parent_links;
 mod related_workers_public;
 mod results;
@@ -143,7 +146,7 @@ impl WorkspaceTicketReadKind {
                 "Query authoritative Workspace Tickets with bounded typed filters (including direct parent or parentless roots), stable snippets, evidence summaries, and cursor metadata. Parent decomposition does not imply state, dependency or inherited authority."
             }
             Self::Show => {
-                "Read one authoritative Workspace Ticket. Use view=summary for current state/CAS, targets, and MR evidence without prose/history; detail (default) for canonical initial_post and bounded discussion; history with event_cursor for only thread/page metadata; post with an observed event_ref for the exact full post. Never use truncated text for edit CAS or guess event IDs. Read targets before choosing a repository; a null selector remains unspecified. Read parent_link in detail for its exact nullable CAS observation before TicketParentSet; direct children use TicketChildrenQuery. Parent links grant no inherited authority. Summary alone is not approval or completion authority."
+                "Read one authoritative Workspace Ticket. Use view=summary for current state/CAS, targets, and MR evidence without prose/history; detail (default) for canonical initial_post and bounded discussion; history with event_cursor for only thread/page metadata; post with an observed event_ref for the exact full post. Reconcile keyed comments by operation_key and event_ref across pages; absence is inconclusive. Use notification_source_event_ids with NotificationDiagnostics under current authority. A saved comment does not prove acceptance or processing. Never use truncated text for edit CAS or guess event IDs. Read targets before choosing a repository; a null selector remains unspecified. Read parent_link in detail for its exact nullable CAS observation before TicketParentSet; direct children use TicketChildrenQuery. Parent links grant no inherited authority. Summary alone is not approval or completion authority."
             }
         }
     }
@@ -390,7 +393,7 @@ impl WorkspaceTicketReadTool {
             None => authorize_ticket_operation(self.client.as_ref(), "ticket.query"),
         }
         .map_err(|error| ticket::tool::backend_error("Ticket read", error))?;
-        let response = self
+        let result = self
             .client
             .execute(if method == WorkspaceRequestMethod::Get {
                 WorkspaceRequest::get(path)
@@ -401,35 +404,30 @@ impl WorkspaceTicketReadTool {
                     serde_json::to_string(&body)
                         .map_err(|error| ToolError::Internal(error.to_string()))?,
                 )
-            })
-            .map_err(|error| ToolError::ExecutionFailed(error.to_string()))?;
-        if !response.is_success() {
-            return Err(ToolError::ExecutionFailed(ticket_api_error_message(
-                response.status,
-                &response.body,
-            )));
-        }
-        let response_value: Value = serde_json::from_str(&response.body).map_err(|error| {
-            ToolError::ExecutionFailed(format!(
-                "Workspace Ticket API returned invalid JSON: {error}"
-            ))
-        })?;
+            });
+        let reply = Reply::tool(result, None, self.kind.name(), 8 * 1024 * 1024)?;
+        let response_value: Value = reply.decode(self.kind.name())?;
+        let invalid = |_: String| ticket::tool::backend_error(self.kind.name(), reply.invalid());
         match self.kind {
-            WorkspaceTicketReadKind::Query => serde_json::to_value(
-                &project_ticket_query(response_value).map_err(ToolError::ExecutionFailed)?,
-            ),
+            WorkspaceTicketReadKind::Query => {
+                serde_json::to_value(&project_ticket_query(response_value).map_err(invalid)?)
+            }
             WorkspaceTicketReadKind::Show => match view {
                 ShowTicketView::Detail => {
-                    return parent_links::project_detail(self.client.as_ref(), response_value);
-                },
-                ShowTicketView::Summary => serde_json::to_value(
-                    &project_ticket_status(response_value).map_err(ToolError::ExecutionFailed)?,
-                ),
-                ShowTicketView::History => serde_json::to_value(
-                    &project_ticket_history(response_value).map_err(ToolError::ExecutionFailed)?,
-                ),
+                    return parent_links::project_detail(
+                        self.client.as_ref(),
+                        response_value,
+                        &reply,
+                    );
+                }
+                ShowTicketView::Summary => {
+                    serde_json::to_value(&project_ticket_status(response_value).map_err(invalid)?)
+                }
+                ShowTicketView::History => {
+                    serde_json::to_value(&project_ticket_history(response_value).map_err(invalid)?)
+                }
                 ShowTicketView::Post => serde_json::to_value(
-                    &json!({"post": project_ticket_post(response_value).map_err(ToolError::ExecutionFailed)?}),
+                    &json!({"post": project_ticket_post(response_value).map_err(invalid)?}),
                 ),
             },
         }
@@ -479,7 +477,7 @@ fn deserialize_observed_closure_key<'de, D: serde::Deserializer<'de>>(
     Option::<String>::deserialize(deserializer)
 }
 
-const TICKET_CASE_UPDATE_DESCRIPTION: &str = "Record an authorized Ticket close, reopen, or closure-correction judgment with an explicit observed closure key, item/state CAS, and replay key. Open means the case remains to be handled, not ready/queued/inprogress; Closed does not imply success. Repository, Merge Request and approval evidence are not prerequisites. Return without conclusion need not call this tool. Backend checks actor authority, not real judgment of natural-language satisfaction; actor identity is injected by the server. This does not start/stop Workers, restore execution rights, grant resources, approve or integrate Merge Requests.";
+const TICKET_CASE_UPDATE_DESCRIPTION: &str = "Record an authorized Ticket close, reopen, or closure-correction judgment with an explicit observed closure key, item/state CAS, and replay key. Open means the case remains to be handled, not ready/queued/inprogress; Closed does not imply success. Repository, Merge Request and approval evidence are not prerequisites. Return without conclusion need not call this tool. Backend checks actor authority, not real judgment of natural-language satisfaction; actor identity is injected by the server. This does not start/stop Workers, restore execution rights, grant resources, approve or integrate Merge Requests. Acceptance identifies the original operation_key, not the current state. Reconcile via ShowTicket closure_history under current authority; never resend to check an outcome.";
 
 #[derive(Clone, Copy)]
 enum WorkspaceTicketDecisionKind {
@@ -529,7 +527,7 @@ impl WorkspaceTicketDecisionTool {
         &self,
         value: WorkspaceTicketCaseUpdateInput,
     ) -> Result<ToolOutput, ToolError> {
-        let value = self.execute_value(value)?;
+        let value = self.execute_value(value, None)?;
         Ok(ToolOutput {
             summary: self.kind.name().into(),
             content: Some(
@@ -540,7 +538,11 @@ impl WorkspaceTicketDecisionTool {
         })
     }
 
-    fn execute_value(&self, value: WorkspaceTicketCaseUpdateInput) -> Result<Value, ToolError> {
+    fn execute_value(
+        &self,
+        value: WorkspaceTicketCaseUpdateInput,
+        observations: Option<TicketObservations>,
+    ) -> Result<Value, ToolError> {
         self.client.workspace_id().ok_or_else(|| {
             ToolError::InvalidArgument("Ticket decisions require Workspace identity".into())
         })?;
@@ -585,14 +587,34 @@ impl WorkspaceTicketDecisionTool {
             .expect("typed Ticket input is an object")
             .remove("ticket");
         // Actor identity is transport-bound, never a model-visible author/role input.
-        let ticket = WorkspaceHttpTicketBackend::new(self.client.clone())
-            .update_case(
-                &value.ticket,
-                serde_json::from_value(body)
-                    .map_err(|error| ToolError::InvalidArgument(error.to_string()))?,
-            )
-            .map_err(|error| ticket::tool::backend_error("TicketCaseUpdate", error))?;
-        serde_json::to_value(ticket).map_err(|error| ToolError::Internal(error.to_string()))
+        let request = serde_json::from_value(body)
+            .map_err(|error| ToolError::InvalidArgument(error.to_string()))?;
+        let result = WorkspaceHttpTicketBackend::new(self.client.clone()).submit_case(
+            &value.ticket,
+            request,
+            observations,
+        );
+        let observation = match result {
+            Ok(record) => {
+                json!({"status":"observed", "state":record.meta.workflow_state, "closure_operation_key":record.closure_operation_key})
+            }
+            Err(TicketError::CaseAccepted { observation, .. }) => match *observation {
+                TicketError::AuthorizationDenied(_) => {
+                    json!({"status":"unavailable","stage":"authorization","cause":"host_authorization_denied"})
+                }
+                TicketError::AuthorizationUnconfirmed(_) => {
+                    json!({"status":"unavailable","stage":"authorization","cause":"host_authorization_unconfirmed"})
+                }
+                TicketError::Response(failure) => {
+                    json!({"status":"unavailable","stage":"record","failure":failure})
+                }
+                _ => json!({"status":"unavailable","stage":"record","cause":"invalid_record"}),
+            },
+            Err(error) => return Err(ticket::tool::backend_error("TicketCaseUpdate", error)),
+        };
+        Ok(
+            json!({"ticket":value.ticket,"accepted":true,"operation_key":value.operation_key,"current_observation":observation}),
+        )
     }
 }
 
@@ -1032,18 +1054,26 @@ impl WorkspaceHttpTicketBackend {
         &self,
         operation: TicketBackendOperation,
     ) -> TicketResult<TicketBackendOperationResult> {
+        self.invoke_observed(operation, None)
+    }
+
+    fn invoke_observed(
+        &self,
+        operation: TicketBackendOperation,
+        observations: Option<TicketObservations>,
+    ) -> TicketResult<TicketBackendOperationResult> {
         let client = self.client.clone();
         let workspace_id = self.client.workspace_id().unwrap_or_default().to_string();
         if tokio::runtime::Handle::try_current().is_ok() {
             return std::thread::spawn(move || {
-                Self::invoke_client(client, workspace_id, operation)
+                Self::invoke_client(client, workspace_id, operation, observations)
             })
             .join()
             .map_err(|_| {
                 TicketError::Conflict("ticket REST request thread panicked".to_string())
             })?;
         }
-        Self::invoke_client(client, workspace_id, operation)
+        Self::invoke_client(client, workspace_id, operation, observations)
     }
 
     fn show_unprojected(&self, ticket_ref: &str) -> TicketResult<Ticket> {
@@ -1092,49 +1122,54 @@ impl WorkspaceHttpTicketBackend {
         endpoint: String,
         body: Option<serde_json::Value>,
     ) -> TicketResult<T> {
-        let mut value = Self::request_value(client, method, endpoint, body)?;
-        Self::canonicalize_ticket_references(&mut value);
-        serde_json::from_value(value)
-            .map_err(|error| TicketError::Conflict(format!("decode ticket REST response: {error}")))
+        let reply = Self::send(client, method, endpoint, body)?;
+        let decode = || {
+            let mut value = serde_json::from_str(&reply.body)?;
+            Self::canonicalize_ticket_references(&mut value);
+            serde_json::from_value(value)
+        };
+        decode().map_err(|_| reply.invalid())
     }
 
     fn request_unprojected<T: serde::de::DeserializeOwned>(
         client: Arc<dyn WorkspaceClient>,
         method: WorkspaceRequestMethod,
         endpoint: String,
-        body: Option<serde_json::Value>,
+        body: Option<Value>,
     ) -> TicketResult<T> {
-        let value = Self::request_value(client, method, endpoint, body)?;
-        serde_json::from_value(value)
-            .map_err(|error| TicketError::Conflict(format!("decode ticket REST response: {error}")))
+        let reply = Self::send(client, method, endpoint, body)?;
+        serde_json::from_str(&reply.body).map_err(|_| reply.invalid())
     }
 
-    fn request_value(
+    fn send(
         client: Arc<dyn WorkspaceClient>,
         method: WorkspaceRequestMethod,
         endpoint: String,
-        body: Option<serde_json::Value>,
-    ) -> TicketResult<Value> {
+        body: Option<Value>,
+    ) -> TicketResult<Reply> {
+        let (request, origin) = Self::prepare(method, endpoint, body);
+        Reply::json_ok(client.execute(request), origin)
+    }
+
+    fn prepare(
+        method: WorkspaceRequestMethod,
+        endpoint: String,
+        body: Option<Value>,
+    ) -> (WorkspaceRequest, Option<Origin>) {
+        let origin = body
+            .as_ref()
+            .and_then(|v| v.get("operation_key"))
+            .and_then(Value::as_str)
+            .map(|key| Origin::OperationKey(key.to_owned()));
         let request = match body {
             Some(body) => WorkspaceRequest::json(method, endpoint, body.to_string()),
-            None if method == WorkspaceRequestMethod::Get => WorkspaceRequest::get(endpoint),
             None => WorkspaceRequest {
                 method,
                 path: endpoint,
                 body: None,
             },
         };
-        let response = client.execute(request).map_err(|error| {
-            TicketError::Conflict(format!("ticket REST request failed: {error}"))
-        })?;
-        if !response.is_success() {
-            return Err(TicketError::Conflict(ticket_api_error_message(
-                response.status,
-                &response.body,
-            )));
-        }
-        serde_json::from_str(&response.body)
-            .map_err(|error| TicketError::Conflict(format!("decode ticket REST response: {error}")))
+        (request, origin)
     }
 
     fn canonicalize_ticket_references(value: &mut Value) {
@@ -1193,23 +1228,8 @@ impl WorkspaceHttpTicketBackend {
         endpoint: String,
         body: Option<serde_json::Value>,
     ) -> TicketResult<TicketBackendOperationResult> {
-        let request = match body {
-            Some(body) => WorkspaceRequest::json(method, endpoint, body.to_string()),
-            None => WorkspaceRequest {
-                method,
-                path: endpoint,
-                body: None,
-            },
-        };
-        let response = client.execute(request).map_err(|error| {
-            TicketError::Conflict(format!("ticket REST request failed: {error}"))
-        })?;
-        if !response.is_success() {
-            return Err(TicketError::Conflict(ticket_api_error_message(
-                response.status,
-                &response.body,
-            )));
-        }
+        let (request, origin) = Self::prepare(method, endpoint, body);
+        Reply::no_content(client.execute(request), origin)?;
         Ok(TicketBackendOperationResult::Unit)
     }
 
@@ -1217,6 +1237,7 @@ impl WorkspaceHttpTicketBackend {
         client: Arc<dyn WorkspaceClient>,
         workspace_id: String,
         operation: TicketBackendOperation,
+        observations: Option<TicketObservations>,
     ) -> TicketResult<TicketBackendOperationResult> {
         let base = format!("/api/w/{workspace_id}/tickets");
         match operation {
@@ -1233,30 +1254,23 @@ impl WorkspaceHttpTicketBackend {
             }
             TicketBackendOperation::SetParentLink { id, request } => {
                 parent_links::validate_set(&request)?;
-                parent_links::authorize_set(client.clone(), &base, &id, &request)?;
-                let link: ticket::TicketParentLink = Self::request_unprojected(
+                let target = parent_links::authorize_set(client.clone(), &base, &id, &request)?;
+                let reply = Self::send(
                     client,
                     WorkspaceRequestMethod::Put,
                     format!("{base}/{}/parent", Self::ticket_path(&id)),
                     Some(json!(request)),
                 )?;
-                // Return the exact typed receipt, not a follow-up observation; CAS IDs stay intact.
+                let link = target.receipt(&reply, &request)?;
                 Ok(TicketBackendOperationResult::ParentLink(link))
             }
             TicketBackendOperation::ChildrenPage { id, request } => {
                 let endpoint = parent_links::children_endpoint(&base, &id, &request)?;
                 authorize_ticket_item(client.as_ref(), "ticket.relation.read", &id)?;
-                let page: ticket::TicketChildrenPage = Self::request_unprojected(
-                    client.clone(),
-                    WorkspaceRequestMethod::Get,
-                    endpoint,
-                    None,
-                )?;
-                if page.items.len() > request.limit.unwrap_or(50) {
-                    return Err(TicketError::Conflict(
-                        "Ticket children response exceeds requested bound".into(),
-                    ));
-                }
+                let reply =
+                    Self::send(client.clone(), WorkspaceRequestMethod::Get, endpoint, None)?;
+                let page: ticket::TicketChildrenPage = reply.parse()?;
+                reply.check_count(page.items.len(), request.limit.unwrap_or(50))?;
                 authorize_ticket_item(
                     client.as_ref(),
                     "ticket.relation.read",
@@ -1281,8 +1295,10 @@ impl WorkspaceHttpTicketBackend {
                     endpoint.push_str("&after=");
                     endpoint.push_str(&Self::ticket_path(&TicketIdOrSlug::Id(after)));
                 }
-                Self::request(client, WorkspaceRequestMethod::Get, endpoint, None)
-                    .map(TicketBackendOperationResult::WorkspaceTags)
+                let reply = Self::send(client, WorkspaceRequestMethod::Get, endpoint, None)?;
+                let tags: Vec<ticket::WorkspaceTag> = reply.parse()?;
+                reply.check_count(tags.len(), request.limit.unwrap_or(200).min(200))?;
+                Ok(TicketBackendOperationResult::WorkspaceTags(tags))
             }
             TicketBackendOperation::MutateWorkspaceTag { request } => {
                 let operation = match &request.action {
@@ -1291,23 +1307,53 @@ impl WorkspaceHttpTicketBackend {
                     ticket::WorkspaceTagAction::Delete { .. } => "ticket.tag.delete",
                 };
                 authorize_ticket_operation(client.as_ref(), operation)?;
-                Self::request(
+                let reply = Self::send(
                     client,
                     WorkspaceRequestMethod::Post,
                     format!("/api/w/{workspace_id}/ticket-tags"),
                     Some(json!(request)),
-                )
-                .map(TicketBackendOperationResult::WorkspaceTag)
+                )?;
+                let tag: ticket::WorkspaceTag = reply.parse()?;
+                let matches = match request.action {
+                    ticket::WorkspaceTagAction::Create { name } => {
+                        !tag.deleted && tag.name == name.trim()
+                    }
+                    ticket::WorkspaceTagAction::Rename { tag_id, name, .. } => {
+                        !tag.deleted && tag.id == tag_id && tag.name == name.trim()
+                    }
+                    ticket::WorkspaceTagAction::Delete { tag_id, .. } => {
+                        tag.deleted && tag.id == tag_id
+                    }
+                };
+                if !matches
+                    || tag.id.is_empty()
+                    || tag.workspace_id != workspace_id
+                    || tag.last_operation_key != request.operation_key
+                {
+                    return Err(reply.invalid());
+                }
+                Ok(TicketBackendOperationResult::WorkspaceTag(tag))
             }
             TicketBackendOperation::SetTicketTags { id, request } => {
                 authorize_ticket_item(client.as_ref(), "ticket.tags.set", &id)?;
-                Self::request(
+                let reply = Self::send(
                     client,
                     WorkspaceRequestMethod::Put,
                     format!("{base}/{}/tags", Self::ticket_path(&id)),
                     Some(json!(request)),
-                )
-                .map(TicketBackendOperationResult::WorkspaceTags)
+                )?;
+                let tags: Vec<ticket::WorkspaceTag> = reply.parse()?;
+                reply.check_count(tags.len(), 100)?;
+                let mut desired = request.tag_ids;
+                desired.sort();
+                if tags
+                    .iter()
+                    .any(|tag| tag.workspace_id != workspace_id || tag.deleted)
+                    || tags.iter().map(|tag| &tag.id).ne(desired.iter())
+                {
+                    return Err(reply.invalid());
+                }
+                Ok(TicketBackendOperationResult::WorkspaceTags(tags))
             }
             TicketBackendOperation::DefaultIntakeReadyStateChangeBody { from } => {
                 authorize_ticket_operation(client.as_ref(), "ticket.intake.default_body")?;
@@ -1411,14 +1457,25 @@ impl WorkspaceHttpTicketBackend {
             }
             TicketBackendOperation::ConversationComment { id, comment } => {
                 authorize_ticket_item(client.as_ref(), "ticket.event.add", &id)?;
-                let receipt = Self::request(
-                    client,
-                    WorkspaceRequestMethod::Post,
-                    format!("{base}/{}/conversation-comments", Self::ticket_path(&id)),
-                    Some(
-                        serde_json::json!({"operation_key":comment.operation_key,"body":comment.body,"mentions":comment.mentions,"reply_to":comment.reply_to}),
-                    ),
+                let body = json!({"operation_key":comment.operation_key,"body":comment.body,"mentions":comment.mentions,"reply_to":comment.reply_to});
+                let reply = Reply::json_ok(
+                    client.execute(WorkspaceRequest::json(
+                        WorkspaceRequestMethod::Post,
+                        format!("{base}/{}/conversation-comments", Self::ticket_path(&id)),
+                        body.to_string(),
+                    )),
+                    Some(Origin::OperationKey(comment.operation_key.clone())),
                 )?;
+                let receipt: ticket::TicketConversationCommentReceipt = reply.parse()?;
+                if receipt.operation_key != comment.operation_key
+                    || receipt.body != comment.body
+                    || receipt.mentions != comment.mentions
+                    || receipt.reply_to != comment.reply_to
+                    || receipt.event_ref.trim().is_empty()
+                    || receipt.ticket_id.trim().is_empty()
+                {
+                    return Err(reply.invalid());
+                }
                 Ok(TicketBackendOperationResult::ConversationComment(receipt))
             }
             TicketBackendOperation::AddEvent { id, event } => {
@@ -1449,34 +1506,62 @@ impl WorkspaceHttpTicketBackend {
             TicketBackendOperation::UpdateCase { ticket, request } => {
                 let id = TicketIdOrSlug::from(ticket.as_str());
                 authorize_ticket_item(client.as_ref(), "ticket.case.update", &id)?;
-                let mut body = serde_json::to_value(request).map_err(|error| {
+                let mut body = serde_json::to_value(&request).map_err(|error| {
                     TicketError::Conflict(format!("serialize Ticket case judgment: {error}"))
                 })?;
-                authorize_ticket_item(client.as_ref(), "ticket.read", &id)?;
                 // Domain callers cannot supply HTTP actor authority either.
                 body.as_object_mut()
                     .expect("typed case update is an object")
                     .remove("author");
-                let encoded_ticket = Self::ticket_path(&TicketIdOrSlug::from(ticket.as_str()));
+                // Retain the pre-write read grant check, but do not fetch the
+                // thread (or perform a separate diagnostic identity lookup).
+                authorize_ticket_item(client.as_ref(), "ticket.read", &id)?;
+                let encoded_ticket = Self::ticket_path(&id);
                 authorize_ticket_item(client.as_ref(), "ticket.case.update", &id)?;
-                let _: ticket::TicketSummary = Self::request(
-                    client.clone(),
-                    WorkspaceRequestMethod::Post,
-                    format!("/workspaces/{workspace_id}/tickets/{encoded_ticket}/case"),
-                    Some(body),
+                let summary = response::case_summary(
+                    client.execute(WorkspaceRequest::json(
+                        WorkspaceRequestMethod::Post,
+                        format!("/workspaces/{workspace_id}/tickets/{encoded_ticket}/case"),
+                        body.to_string(),
+                    )),
+                    &request.operation_key,
+                    &ticket,
                 )?;
-                // The mutation receipt returns a bounded summary. Read the full
-                // current authority; never fabricate history from that summary.
-                authorize_ticket_item(client.as_ref(), "ticket.read", &id).map_err(|error| {
-                    TicketError::Conflict(format!("Ticket case judgment may already have succeeded; follow-up read authorization failed: {error}"))
-                })?;
-                Self::request(
-                    client,
-                    WorkspaceRequestMethod::Get,
-                    format!("{base}/{encoded_ticket}/record"),
-                    None,
-                )
-                .map(TicketBackendOperationResult::Ticket)
+                // Invalidate the actual WIP target at acceptance, even when the
+                // first use of an alias is a write and the later read is denied.
+                // The public receipt must keep only the caller's selector.
+                if let Some(observations) = observations {
+                    update_ticket_observation(
+                        &observations,
+                        Some(&ticket),
+                        summary.resource_key.as_deref(),
+                        None,
+                    );
+                }
+                // A fresh read is independent evidence, never the mutation receipt.
+                let observe = || {
+                    authorize_ticket_item(client.as_ref(), "ticket.read", &id)?;
+                    let reply = Reply::json_ok(
+                        client.execute(WorkspaceRequest::get(format!(
+                            "{base}/{encoded_ticket}/record"
+                        ))),
+                        None,
+                    )?;
+                    let mut record: Ticket = reply.parse()?;
+                    if record.meta.id != summary.id
+                        || record.meta.resource_key != summary.resource_key
+                    {
+                        return Err(reply.invalid());
+                    }
+                    if let Some(key) = &record.meta.resource_key {
+                        record.meta.id = key.clone();
+                    }
+                    Ok(TicketBackendOperationResult::Ticket(record))
+                };
+                observe().map_err(|observation| TicketError::CaseAccepted {
+                    operation_key: request.operation_key,
+                    observation: Box::new(observation),
+                })
             }
             TicketBackendOperation::MarkReady { .. }
             | TicketBackendOperation::QueueReady { .. } => Err(TicketError::Conflict(
@@ -1580,6 +1665,26 @@ macro_rules! expect_ticket_result {
             ))),
         }
     };
+}
+
+impl WorkspaceHttpTicketBackend {
+    fn submit_case(
+        &self,
+        ticket: &str,
+        request: ticket::TicketCaseUpdate,
+        observations: Option<TicketObservations>,
+    ) -> TicketResult<Ticket> {
+        expect_ticket_result!(
+            self.invoke_observed(
+                TicketBackendOperation::UpdateCase {
+                    ticket: ticket.to_owned(),
+                    request
+                },
+                observations
+            ),
+            TicketBackendOperationResult::Ticket
+        )
+    }
 }
 
 impl TicketBackend for WorkspaceHttpTicketBackend {
@@ -1744,13 +1849,7 @@ impl TicketBackend for WorkspaceHttpTicketBackend {
     }
 
     fn update_case(&self, ticket: &str, request: ticket::TicketCaseUpdate) -> TicketResult<Ticket> {
-        expect_ticket_result!(
-            self.invoke(TicketBackendOperation::UpdateCase {
-                ticket: ticket.to_string(),
-                request
-            }),
-            TicketBackendOperationResult::Ticket
-        )
+        self.submit_case(ticket, request, None)
     }
 
     // Local TicketBackend requires these methods. Neither operation is exposed by the Workspace API.
@@ -2305,7 +2404,13 @@ impl WipOperationHandler for TicketItemWipHandler {
             &self.merge_request_route,
         )?;
         let result_namespaces = context.result_namespaces.clone();
-        let response = execute_native_ticket_tool(tool, input, context).await?;
+        let response = execute_native_ticket_tool_observed(
+            tool,
+            input,
+            context,
+            Some(self.observations.clone()),
+        )
+        .await?;
         if operation == "parent_set" {
             // Old-parent CAS IDs may not have a locally observed canonical alias. A receipt
             // is not a fresh representation; conservatively invalidate rather than leave a
@@ -2317,7 +2422,9 @@ impl WipOperationHandler for TicketItemWipHandler {
                 .clear();
         }
         // Partial pages and classification receipts are not full item observations.
-        if !matches!(operation, "tags_set" | "children_query") {
+        // Case already invalidated the canonical key, which is intentionally
+        // absent from the public output for alias-based writes.
+        if !matches!(operation, "tags_set" | "children_query" | "case_update") {
             record_ticket_observation(
                 &self.observations,
                 Some(&self.ticket_reference),
@@ -2343,19 +2450,29 @@ async fn execute_native_ticket_tool(
     input: Value,
     context: WipCallContext,
 ) -> Result<Value, WipOperationError> {
+    execute_native_ticket_tool_observed(tool, input, context, None).await
+}
+
+async fn execute_native_ticket_tool_observed(
+    tool: &NativeTicketTool,
+    input: Value,
+    context: WipCallContext,
+    observations: Option<TicketObservations>,
+) -> Result<Value, WipOperationError> {
     let attempt = authorization_attempt::Attempt::new(tool.client.clone());
     let scoped = NativeTicketTool {
         name: tool.name.clone(),
         client: attempt.clone(),
         projection: tool.projection,
     };
-    attempt.finish(execute_native_ticket_tool_inner(&scoped, input, context).await)
+    attempt.finish(execute_native_ticket_tool_inner(&scoped, input, context, observations).await)
 }
 
 async fn execute_native_ticket_tool_inner(
     tool: &NativeTicketTool,
     input: Value,
     context: WipCallContext,
+    observations: Option<TicketObservations>,
 ) -> Result<Value, WipOperationError> {
     if let Some(value) = parent_links::execute_value(tool.client.clone(), &tool.name, input.clone())
     {
@@ -2442,9 +2559,12 @@ async fn execute_native_ticket_tool_inner(
             client: tool.client.clone(),
             kind: WorkspaceTicketDecisionKind::CaseUpdate,
         }
-        .execute_value(serde_json::from_value(input).map_err(|error| {
-            map_ticket_tool_error(ToolError::InvalidArgument(error.to_string()))
-        })?)
+        .execute_value(
+            serde_json::from_value(input).map_err(|error| {
+                map_ticket_tool_error(ToolError::InvalidArgument(error.to_string()))
+            })?,
+            observations,
+        )
         .map_err(map_ticket_tool_error)?,
         _ => ticket::tool::execute_ticket_command_value(
             TicketToolBackend::new(WorkspaceHttpTicketBackend::new(tool.client.clone())),
@@ -2534,56 +2654,6 @@ async fn execute_ticket_domain(
     .await
 }
 
-// Only render the public API error envelope, never an arbitrary proxy body or
-// unknown fields. Backend owns redaction of its public message; bound it here
-// and keep diagnostics to stable codes rather than raw provider details.
-fn ticket_api_error_message(status: u16, body: &str) -> String {
-    let mut message = format!("ticket REST API request failed with HTTP status {status}");
-    if body.len() > 64 * 1024 {
-        return message;
-    }
-    let Ok(error) = serde_json::from_str::<server_api::RepositoryApiError>(body) else {
-        return message;
-    };
-    let detail = if error.message.trim().is_empty() {
-        &error.error
-    } else {
-        &error.message
-    };
-    let mut chars = detail.trim().chars();
-    let bounded: String = chars
-        .by_ref()
-        .take(1024)
-        .map(|c| if c.is_control() { ' ' } else { c })
-        .collect();
-    if !bounded.is_empty() {
-        message.push_str(": ");
-        message.push_str(&bounded);
-        if chars.next().is_some() {
-            message.push('…');
-        }
-    }
-    let codes: Vec<_> = error
-        .diagnostics
-        .iter()
-        .take(4)
-        .map(|diagnostic| diagnostic.code.as_str())
-        .filter(|code| {
-            !code.is_empty()
-                && code.len() <= 64
-                && code
-                    .bytes()
-                    .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'_' | b'-' | b'.'))
-        })
-        .collect();
-    if !codes.is_empty() {
-        message.push_str(" [");
-        message.push_str(&codes.join(", "));
-        message.push(']');
-    }
-    message
-}
-
 // Preserve a typed Host denial across the Tool adapter; never infer it from error prose.
 fn map_ticket_authorization_error(error: crate::worker::WorkspaceClientError) -> ToolError {
     if error.is_authorization_denial() {
@@ -2643,7 +2713,38 @@ fn map_ticket_tool_error(error: ToolError) -> WipOperationError {
             ProtocolErrorCode::InvalidArguments,
             format!("Ticket domain rejection: {message}"),
         ),
-        ToolError::ExecutionFailure(output) => WipOperationError::ExecutionFailure(output),
+        ToolError::ExecutionFailure(output) => {
+            use ticket::TicketResponseCause as Cause;
+            // Decode only our closed ToolOutput content schema. The summary is presentation,
+            // never the source of a protocol disposition.
+            let Some(evidence) = output
+                .content
+                .as_deref()
+                .and_then(|s| serde_json::from_str::<ticket::TicketResponseFailure>(s).ok())
+            else {
+                return WipOperationError::outcome_unknown_with_failure(
+                    "Unclassified Ticket failure",
+                    output,
+                );
+            };
+            let code = match evidence.cause {
+                Cause::Conflict | Cause::InvalidRequest => ProtocolErrorCode::InvalidArguments,
+                Cause::NotFound => ProtocolErrorCode::NotFound,
+                _ => {
+                    return WipOperationError::outcome_unknown_with_failure(
+                        output.summary.clone(),
+                        output,
+                    );
+                }
+            };
+            WipOperationError::protocol_with_failure(
+                ProtocolError {
+                    code,
+                    message: output.summary.clone(),
+                },
+                output,
+            )
+        }
         ToolError::Cancelled(output) => WipOperationError::Cancelled(output),
         ToolError::Interrupted(output) => WipOperationError::Interrupted(output),
         ToolError::StructuredConflict { code, message } if code == "host_authorization_denied" => {
@@ -2658,29 +2759,7 @@ fn map_ticket_tool_error(error: ToolError) -> WipOperationError {
             ProtocolErrorCode::InvalidArguments,
             format!("{code}: {message}"),
         ),
-        ToolError::ExecutionFailed(message)
-            if message.contains("Ticket case judgment may already have succeeded") =>
-        {
-            WipOperationError::OutcomeUnknown(message)
-        }
-        ToolError::ExecutionFailed(message) => {
-            // Parse the transport status before the public detail. A message
-            // mentioning a different HTTP status must not change classification.
-            let status = message
-                .split_once("HTTP status ")
-                .and_then(|(_, tail)| tail.split(|c: char| c == ':' || c.is_whitespace()).next())
-                .and_then(|status| status.parse::<u16>().ok());
-            match status {
-                // Only the call-local typed Host receipt can attest an authorization denial.
-                Some(401 | 403) => WipOperationError::OutcomeUnknown(message),
-                Some(404) => protocol_failure(ProtocolErrorCode::NotFound, message),
-                Some(400 | 409 | 422) => protocol_failure(
-                    ProtocolErrorCode::InvalidArguments,
-                    format!("Ticket domain rejection: {message}"),
-                ),
-                _ => WipOperationError::OutcomeUnknown(message),
-            }
-        }
+        ToolError::ExecutionFailed(message) => WipOperationError::OutcomeUnknown(message),
         ToolError::Internal(message) => WipOperationError::OutcomeUnknown(message),
     }
 }
@@ -2709,7 +2788,21 @@ fn record_ticket_observation(
     response: &Value,
     mutation: bool,
 ) {
-    let observed_canonical = ticket_reference(response).map(ToOwned::to_owned);
+    update_ticket_observation(
+        observations,
+        bound_reference,
+        ticket_reference(response),
+        (!mutation).then_some(response),
+    );
+}
+
+fn update_ticket_observation(
+    observations: &TicketObservations,
+    bound_reference: Option<&str>,
+    canonical: Option<&str>,
+    representation: Option<&Value>,
+) {
+    let observed_canonical = canonical.map(ToOwned::to_owned);
     let mut state = observations
         .lock()
         .unwrap_or_else(|error| error.into_inner());
@@ -2757,12 +2850,12 @@ fn record_ticket_observation(
     // Mutation receipts are not full representations. Forget the observed
     // content rather than manufacturing a local change counter.
     for alias in &aliases {
-        if mutation {
-            state.content_digests.remove(alias);
-        } else {
+        if let Some(response) = representation {
             let bytes = Sha256::digest(response.to_string().as_bytes());
             let digest = bytes.iter().map(|byte| format!("{byte:02x}")).collect();
             state.content_digests.insert(alias.clone(), digest);
+        } else {
+            state.content_digests.remove(alias);
         }
     }
     state.aliases_by_canonical.insert(group_key, aliases);
@@ -2872,6 +2965,9 @@ pub fn ticket_tools_feature(
 
 #[cfg(test)]
 mod tests {
+    mod case_response_tests {
+        include!("ticket/case_response_tests.rs");
+    }
     mod authorization_attempt_tests {
         include!("ticket/authorization_attempt_tests.rs");
     }
@@ -2882,10 +2978,11 @@ mod tests {
         code: ProtocolErrorCode,
     ) -> bool {
         match error {
-            WipOperationError::OutcomeUnknown(_) => matches!(status, 401 | 403),
-            WipOperationError::Protocol(ProtocolError { code: actual, .. }) => {
-                !matches!(status, 401 | 403) && actual == code
-            }
+            WipOperationError::OutcomeUnknownWithFailure { .. } => matches!(status, 401 | 403),
+            WipOperationError::ProtocolWithFailure {
+                error: ProtocolError { code: actual, .. },
+                ..
+            } => !matches!(status, 401 | 403) && actual == code,
             _ => false,
         }
     }
@@ -2919,23 +3016,37 @@ mod tests {
         ) -> Result<crate::worker::WorkspaceResponse, crate::worker::WorkspaceClientError> {
             if request.path.ends_with("/authorization/check") {
                 return Ok(crate::worker::WorkspaceResponse {
-                    content_type: None,
+                    content_type: Some("application/json".into()),
                     status: 200,
                     body: "{}".into(),
                 });
             }
             let mut response = self.response.clone();
-            // Legacy adapters read a snapshot before the mutation. Let tests
-            // inject mutation rejection independently of that successful read.
+            // Reject the mutation independently of the successful record read.
             if request.method == WorkspaceRequestMethod::Get {
                 response.status = 200;
-            } else if response.status == 200 && request.path.ends_with("/case") {
-                let record: Value = serde_json::from_str(&response.body).unwrap();
-                response.body = record["meta"].to_string();
+            } else if request.path.ends_with("/case") {
+                response.body = if response.status == 200 {
+                    let record: Value = serde_json::from_str(&response.body).unwrap();
+                    case_response(&request, &record["meta"]).to_string()
+                } else {
+                    public_error(response.status)
+                };
             }
             self.requests.lock().unwrap().push(request);
             Ok(response)
         }
+    }
+
+    fn case_response(request: &WorkspaceRequest, meta: &Value) -> Value {
+        let body: Value = serde_json::from_str(request.body.as_deref().unwrap()).unwrap();
+        let mut summary = meta.clone();
+        summary["binding"] = json!({
+            "ticket":request.path.rsplit('/').nth(1).unwrap(),
+            "operation_key":body["operation_key"],
+            "id":meta["id"], "resource_key":meta["resource_key"]
+        });
+        summary
     }
 
     fn decision_client(status: u16, state: TicketState) -> Arc<DecisionClient> {
@@ -2944,16 +3055,25 @@ mod tests {
             ticket::SqliteTicketBackend::open(temp.path().join("tickets.db"), "workspace").unwrap();
         let created = db.create(NewTicket::new("Decision")).unwrap();
         let mut record = db.show(TicketIdOrSlug::Id(created.id)).unwrap();
-        record.meta.resource_key = Some("T-718".into());
+        record.meta.resource_key = Some("T-739".into());
         record.meta.workflow_state = state;
         Arc::new(DecisionClient {
             requests: Mutex::new(Vec::new()),
             response: crate::worker::WorkspaceResponse {
-                content_type: None,
+                content_type: Some("application/json".into()),
                 status,
                 body: serde_json::to_string(&record).unwrap(),
             },
         })
+    }
+
+    fn public_error(status: u16) -> String {
+        let (title, code) = match status {
+            409 => ("Conflict", "ticket_conflict"),
+            404 => ("Not Found", "ticket_not_found"),
+            _ => ("Forbidden", "ticket_actor_required"),
+        };
+        json!({"error":title,"message":"private; unrelated HTTP status 401","diagnostics":[{"code":code,"severity":"error","message":"provider-private-detail"}]}).to_string()
     }
 
     fn decision_input() -> Value {
@@ -2967,24 +3087,13 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn ticket_api_errors_keep_public_details_in_tools_and_wip() {
+    async fn public_cause_not_backend_prose_determines_tool_and_wip_outcomes() {
         for (status, code) in [
             (403, ProtocolErrorCode::PermissionDenied),
             (404, ProtocolErrorCode::NotFound),
             (409, ProtocolErrorCode::InvalidArguments),
         ] {
-            let client = Arc::new(DecisionClient {
-                requests: Mutex::new(Vec::new()),
-                response: crate::worker::WorkspaceResponse {
-                    content_type: None,
-                    status,
-                    body: json!({
-                        "error": "Rejected",
-                        "message": "Verified actor is required; unrelated HTTP status 401",
-                        "diagnostics": [{"code":"ticket_actor_required", "severity":"error", "message":"provider-private-detail"}]
-                    }).to_string(),
-                },
-            });
+            let client = decision_client(status, TicketState::Open);
             let (_, tool) = workspace_ticket_decision_definition(
                 client.clone(),
                 WorkspaceTicketDecisionKind::CaseUpdate,
@@ -2996,11 +3105,19 @@ mod tests {
                 )
                 .await
                 .unwrap_err();
+            let ToolError::ExecutionFailure(output) = &error else {
+                panic!("missing structured evidence")
+            };
+            let evidence: ticket::TicketResponseFailure =
+                serde_json::from_str(output.content.as_deref().unwrap()).unwrap();
+            assert_eq!(
+                evidence.operation,
+                Some(Origin::OperationKey("case-1".into()))
+            );
+            assert_eq!(evidence.stage, ticket::TicketResponseStage::ErrorResponse);
+            assert_eq!(evidence.status, Some(status));
             let text = error.to_string();
-            assert!(text.contains(&format!("HTTP status {status}")), "{text}");
-            assert!(text.contains("Verified actor is required"), "{text}");
-            assert!(text.contains("ticket_actor_required"), "{text}");
-            assert!(!text.contains("provider-private-detail"));
+            assert!(text.contains("case-1") && !text.contains("private"));
             assert!(native_status_matches(
                 map_ticket_tool_error(error),
                 status,
@@ -3008,21 +3125,29 @@ mod tests {
             ));
 
             // Unit-returning mutations and read tools share the same formatter.
+            let rejection = Arc::new(DecisionClient {
+                requests: Mutex::new(Vec::new()),
+                response: crate::worker::WorkspaceResponse {
+                    content_type: Some("application/json".into()),
+                    status,
+                    body: public_error(status),
+                },
+            });
             let error = WorkspaceHttpTicketBackend::request_unit(
-                client.clone(),
+                rejection.clone(),
                 WorkspaceRequestMethod::Post,
                 "/test".into(),
                 None,
             )
             .unwrap_err();
-            assert!(error.to_string().contains("Verified actor is required"));
+            assert!(error.to_string().contains(&format!("HTTP status {status}")));
             let (_, read) =
-                workspace_ticket_read_definition(client.clone(), WorkspaceTicketReadKind::Show)();
+                workspace_ticket_read_definition(rejection, WorkspaceTicketReadKind::Show)();
             let error = read
                 .execute(r#"{"id":"T-739"}"#, ToolExecutionContext::direct())
                 .await
                 .unwrap_err();
-            assert!(error.to_string().contains("ticket_actor_required"));
+            assert!(!error.to_string().contains("private"));
 
             let tools =
                 native_ticket_tools(client.clone(), TicketFeatureAccess::workspace_authoring())
@@ -3041,46 +3166,57 @@ mod tests {
             )
             .await
             .unwrap_err();
-            assert!(match &error {
-                WipOperationError::Protocol(ProtocolError { message, .. })
-                | WipOperationError::OutcomeUnknown(message) =>
-                    message.contains("Verified actor is required"),
-                _ => false,
-            });
+            let output = match &error {
+                WipOperationError::ProtocolWithFailure { failure, .. }
+                | WipOperationError::OutcomeUnknownWithFailure { failure, .. } => failure,
+                _ => panic!("missing native evidence"),
+            };
+            assert_eq!(
+                serde_json::from_str::<ticket::TicketResponseFailure>(
+                    output.content.as_deref().unwrap()
+                )
+                .unwrap(),
+                evidence
+            );
             assert!(native_status_matches(error, status, code));
         }
     }
 
     #[test]
-    fn ticket_api_errors_bound_public_fields_and_ignore_unstructured_bodies() {
-        let prefix = "ticket REST API request failed with HTTP status 502";
-        for body in [
-            "<html>proxy-private-detail</html>".into(),
-            "not JSON".into(),
-            json!({"message":"not the public envelope", "token":"private"}).to_string(),
-            json!({"error":"Rejected", "message":"detail", "token":"private"}).to_string(),
-            "x".repeat(64 * 1024 + 1),
+    fn invalid_business_responses_do_not_attest_non_execution() {
+        use crate::worker::WorkspaceResponse;
+        for (status, media, body, cause) in [
+            (
+                404,
+                "application/json",
+                "private".into(),
+                "invalid_envelope",
+            ),
+            (409, "text/html", public_error(409), "invalid_envelope"),
+            (409, "application/json", "x".repeat(65537), "oversized"),
+            (
+                404,
+                "application/json",
+                json!({"error":"Not Found","message":"private"}).to_string(),
+                "not_disclosed",
+            ),
+            (409, "application/json", public_error(404), "other_public"),
         ] {
-            assert_eq!(ticket_api_error_message(502, &body), prefix);
+            let result = Reply::receive(
+                Ok(WorkspaceResponse {
+                    status,
+                    content_type: Some(media.into()),
+                    body,
+                }),
+                None,
+            );
+            let error = ticket::tool::backend_error("test", result.err().unwrap());
+            assert!(error.to_string().contains(cause) && !error.to_string().contains("private"));
+            assert!(matches!(
+                map_ticket_tool_error(error),
+                WipOperationError::OutcomeUnknownWithFailure { .. }
+            ));
         }
-        let body =
-            json!({"error":"Rejected", "message":format!("line\n\u{1b}{}", "あ".repeat(2000)),
-            "diagnostics":[{"code":"/private/path", "severity":"error", "message":"secret"}] })
-            .to_string();
-        let message = ticket_api_error_message(502, &body);
-        assert!(message.ends_with('…'));
-        assert!(message.len() < 4096);
-        assert!(!message.chars().any(char::is_control));
-        assert!(!message.contains("secret") && !message.contains("/private/path"));
-        let message = ticket_api_error_message(
-            502,
-            &json!({"error":"Bad Gateway", "message":"upstream reported HTTP status 403"})
-                .to_string(),
-        );
-        assert!(matches!(
-            map_ticket_tool_error(ToolError::ExecutionFailed(message)),
-            WipOperationError::OutcomeUnknown(_)
-        ));
     }
 
     #[test]
@@ -3102,6 +3238,17 @@ mod tests {
         }
     }
 
+    fn case_request_body(requests: &[WorkspaceRequest]) -> Value {
+        let [post, after] = requests else {
+            panic!("expected only case update then observation")
+        };
+        assert_eq!(after.method, WorkspaceRequestMethod::Get);
+        assert_eq!(after.path, "/api/w/workspace/tickets/T-739/record");
+        assert_eq!(post.method, WorkspaceRequestMethod::Post);
+        assert_eq!(post.path, "/workspaces/workspace/tickets/T-739/case");
+        serde_json::from_str(post.body.as_deref().unwrap()).unwrap()
+    }
+
     #[test]
     fn case_backend_sends_explicit_judgment_without_domain_author_claim() {
         let client = decision_client(200, TicketState::Closed);
@@ -3112,11 +3259,7 @@ mod tests {
         backend
             .update_case("T-739", serde_json::from_value(input.clone()).unwrap())
             .unwrap();
-        let requests = client.requests.lock().unwrap();
-        assert_eq!(requests.len(), 2);
-        assert_eq!(requests[1].path, "/api/w/workspace/tickets/T-739/record");
-        assert_eq!(requests[0].path, "/workspaces/workspace/tickets/T-739/case");
-        let body: Value = serde_json::from_str(requests[0].body.as_deref().unwrap()).unwrap();
+        let body = case_request_body(&client.requests.lock().unwrap());
         input.as_object_mut().unwrap().remove("author");
         input["references"] = json!([]);
         assert_eq!(body, input);
@@ -3158,7 +3301,7 @@ mod tests {
             let client = Arc::new(DecisionClient {
                 requests: Mutex::new(Vec::new()),
                 response: crate::worker::WorkspaceResponse {
-                    content_type: None,
+                    content_type: Some("application/json".into()),
                     status,
                     body: serde_json::to_string(&(record.clone(), record.clone())).unwrap(),
                 },
@@ -3170,8 +3313,8 @@ mod tests {
             );
             if status == 200 {
                 let (previous, current) = result.unwrap();
-                assert_eq!(previous.meta.id, "T-718");
-                assert_eq!(current.meta.id, "T-718");
+                assert_eq!(previous.meta.id, "T-739");
+                assert_eq!(current.meta.id, "T-739");
             } else {
                 assert!(result.unwrap_err().to_string().contains("409"));
             }
@@ -3216,7 +3359,7 @@ mod tests {
             let client = Arc::new(DecisionClient {
                 requests: Mutex::new(Vec::new()),
                 response: crate::worker::WorkspaceResponse {
-                    content_type: None,
+                    content_type: Some("application/json".into()),
                     status: 200,
                     body: target_detail_fixture(targets.clone()).to_string(),
                 },
@@ -3286,7 +3429,7 @@ mod tests {
                 requests: Mutex::new(Vec::new()),
                 response: crate::worker::WorkspaceResponse {
                     status: 200,
-                    content_type: None,
+                    content_type: Some("application/json".into()),
                     body: response.to_string(),
                 },
             });
@@ -3426,7 +3569,7 @@ mod tests {
             let client = Arc::new(DecisionClient {
                 requests: Mutex::new(Vec::new()),
                 response: crate::worker::WorkspaceResponse {
-                    content_type: None,
+                    content_type: Some("application/json".into()),
                     status: 200,
                     body: detail.to_string(),
                 },
@@ -3437,7 +3580,17 @@ mod tests {
                 .execute(r#"{"id":"T-739"}"#, ToolExecutionContext::direct())
                 .await
                 .unwrap_err();
-            assert!(error.to_string().contains("targets"), "{error}");
+            let ToolError::ExecutionFailure(output) = error else {
+                panic!("missing structured failure")
+            };
+            assert_eq!(
+                serde_json::from_str::<ticket::TicketResponseFailure>(
+                    output.content.as_deref().unwrap()
+                )
+                .unwrap()
+                .cause,
+                ticket::TicketResponseCause::InvalidSuccess
+            );
         }
     }
 
@@ -3516,27 +3669,16 @@ mod tests {
                     .unwrap();
                 let projected: Value =
                     serde_json::from_str(output.content.as_deref().unwrap()).unwrap();
-                assert_eq!(projected["meta"]["workflow_state"], "closed");
+                assert_eq!(projected["accepted"], true);
+                assert_eq!(projected["operation_key"], "case-1");
+                assert_eq!(projected["current_observation"]["state"], "closed");
             }
             let mut expected = input.as_object().unwrap().clone();
             expected.remove("ticket");
             let requests = client.requests.lock().unwrap();
             assert_eq!(requests.len(), 4);
-            assert_eq!(
-                requests
-                    .iter()
-                    .filter(|r| r.method == WorkspaceRequestMethod::Get)
-                    .count(),
-                2
-            );
-            for request in requests
-                .iter()
-                .filter(|r| r.method == WorkspaceRequestMethod::Post)
-            {
-                assert_eq!(request.path, "/workspaces/workspace/tickets/T-739/case");
-                assert_eq!(request.method, WorkspaceRequestMethod::Post);
-                let body: Value = serde_json::from_str(request.body.as_deref().unwrap()).unwrap();
-                assert_eq!(body, Value::Object(expected.clone()));
+            for attempt in requests.chunks_exact(2) {
+                assert_eq!(case_request_body(attempt), Value::Object(expected.clone()));
             }
         }
     }
@@ -3646,8 +3788,25 @@ mod tests {
             .await
             .expect_err("Backend rejection must be preserved");
             assert!(native_status_matches(error, status, code));
-            assert_eq!(client.requests.lock().unwrap().len(), 1);
+            let requests = client.requests.lock().unwrap();
+            assert_eq!(requests.len(), 1);
+            assert!(requests[0].path.ends_with("/T-739/case"));
         }
+    }
+
+    fn case_arguments(expected: &Value) -> BTreeMap<String, WipValue> {
+        let input = json!({
+            "operation_key":expected["operation_key"],
+            "observed":{"content_digest":expected["expected_content_digest"],"state":expected["expected_state"],"closure_key":{"$case":"null"}},
+            "action":{"$case":"close","value":{"reason":{"$case":"not_planned"}}},
+            "explanation":expected["explanation"]
+        });
+        input
+            .as_object()
+            .unwrap()
+            .iter()
+            .map(|(key, value)| (key.clone(), json_to_wip(value).unwrap()))
+            .collect()
     }
 
     #[tokio::test]
@@ -3704,18 +3863,7 @@ mod tests {
         let before = bound.object.validator;
         let other = resolver.resolve("T-740").unwrap().object.validator;
         let expected = decision_input();
-        let input = json!({
-            "operation_key":expected["operation_key"],
-            "observed":{"content_digest":expected["expected_content_digest"],"state":expected["expected_state"],"closure_key":{"$case":"null"}},
-            "action":{"$case":"close","value":{"reason":{"$case":"not_planned"}}},
-            "explanation":expected["explanation"]
-        });
-        let arguments = input
-            .as_object()
-            .unwrap()
-            .iter()
-            .map(|(key, value)| (key.clone(), json_to_wip(value).unwrap()))
-            .collect();
+        let arguments = case_arguments(&expected);
         bound
             .handler
             .call(
@@ -3731,11 +3879,7 @@ mod tests {
             .unwrap_or_else(|_| panic!("WIP case update rejected"));
         assert_ne!(before, resolver.resolve("T-739").unwrap().object.validator);
         assert_eq!(other, resolver.resolve("T-740").unwrap().object.validator);
-        let requests = client.requests.lock().unwrap();
-        assert_eq!(requests.len(), 2);
-        assert_eq!(requests[0].path, "/workspaces/workspace/tickets/T-739/case");
-        assert_eq!(requests[1].path, "/api/w/workspace/tickets/T-739/record");
-        let body: Value = serde_json::from_str(requests[0].body.as_deref().unwrap()).unwrap();
+        let body = case_request_body(&client.requests.lock().unwrap());
         let mut expected = expected;
         expected.as_object_mut().unwrap().remove("ticket");
         expected["references"] = json!([]);
@@ -4024,21 +4168,7 @@ mod tests {
     }
 
     #[test]
-    fn native_ticket_errors_keep_deterministic_protocol_outcomes() {
-        for (status, code) in [
-            (401, ProtocolErrorCode::PermissionDenied),
-            (403, ProtocolErrorCode::PermissionDenied),
-            (404, ProtocolErrorCode::NotFound),
-            (409, ProtocolErrorCode::InvalidArguments),
-        ] {
-            assert!(native_status_matches(
-                map_ticket_tool_error(ToolError::ExecutionFailed(format!(
-                    "ticket REST API request failed with HTTP status {status}"
-                ))),
-                status,
-                code
-            ));
-        }
+    fn untyped_errors_are_never_domain_verdicts() {
         // Unrelated statuses in Backend detail do not override the primary status.
         assert!(matches!(
             map_ticket_tool_error(ToolError::ExecutionFailed(
@@ -4052,10 +4182,7 @@ mod tests {
                 "Backend request failed with HTTP status 409: stale; HTTP status 403 is unrelated"
                     .into()
             )),
-            WipOperationError::Protocol(ProtocolError {
-                code: ProtocolErrorCode::InvalidArguments,
-                ..
-            })
+            WipOperationError::OutcomeUnknown(_)
         ));
         assert!(matches!(
             map_ticket_tool_error(ToolError::ExecutionFailed("transport disconnected".into())),
@@ -4869,11 +4996,9 @@ mod tests {
                                     message,
                                     ..
                                 }) => message,
-                                WipOperationError::OutcomeUnknown(message)
-                                    if allowed && backend_status == 403 =>
-                                {
-                                    message
-                                }
+                                WipOperationError::OutcomeUnknownWithFailure {
+                                    message, ..
+                                } if allowed && backend_status == 403 => message,
                                 _ => panic!("a pre-dispatch typed denial is not outcome-unknown"),
                             })
                     }
@@ -4887,7 +5012,7 @@ mod tests {
                     let error = result.unwrap_err();
                     assert!(error.contains("HTTP status 403"), "{surface}: {error}");
                     assert!(
-                        error.contains("backend create denied"),
+                        !error.contains("backend create denied"),
                         "{surface}: {error}"
                     );
                 }
@@ -5180,7 +5305,7 @@ mod tests {
                 .create(serde_json::from_str(request.body.as_deref().unwrap()).unwrap())
                 .unwrap();
             Ok(crate::worker::WorkspaceResponse {
-                content_type: None,
+                content_type: Some("application/json".into()),
                 status: 200,
                 body: serde_json::to_string(&created).unwrap(),
             })
@@ -5663,31 +5788,29 @@ mod tests {
                 let check: Value = serde_json::from_str(request.body.as_deref().unwrap()).unwrap();
                 assert_eq!(check["resource"]["kind"], "ticket");
                 let operation = check["operation"].as_str().unwrap();
-                let calls = self.provider_requests.lock().unwrap().len();
+                let requests = self.provider_requests.lock().unwrap();
                 let revoked = if self.case {
-                    calls > 0 && operation == "ticket.read"
+                    requests.iter().any(|r| r.path.ends_with("/case")) && operation == "ticket.read"
                 } else {
-                    calls >= 2 && operation == "ticket.relation.record"
+                    requests.len() >= 2 && operation == "ticket.relation.record"
                 };
                 return Ok(crate::worker::test_host_authorization_response(
                     if revoked { 403 } else { 200 },
                     "{}".into(),
                 ));
             }
-            assert!(if self.case {
-                request.path.ends_with("/case")
+            let body = if self.case && request.path.ends_with("/case") {
+                assert_eq!(request.method, WorkspaceRequestMethod::Post);
+                case_response(&request, &self.record["meta"]).to_string()
             } else {
-                request.method == WorkspaceRequestMethod::Get
-            });
+                assert_eq!(request.method, WorkspaceRequestMethod::Get);
+                json!({"resource_key":"T-739"}).to_string()
+            };
             self.provider_requests.lock().unwrap().push(request);
             Ok(crate::worker::WorkspaceResponse {
-                content_type: None,
+                content_type: Some("application/json".into()),
                 status: 200,
-                body: if self.case {
-                    self.record["meta"].to_string()
-                } else {
-                    json!({"resource_key":"T-739"}).to_string()
-                },
+                body,
             })
         }
     }
@@ -5732,12 +5855,10 @@ mod tests {
                 assert_eq!(
                     requests.len(),
                     1,
-                    "judgment dispatched, but no post-write record read"
+                    "no prefetch or post-write record read after denial"
                 );
-                assert!(matches!(
-                    map_ticket_tool_error(ToolError::ExecutionFailed(error.to_string())),
-                    WipOperationError::OutcomeUnknown(_)
-                ));
+                assert!(requests[0].path.ends_with("/T-739/case"));
+                assert!(matches!(error, TicketError::CaseAccepted { .. }));
             } else {
                 assert_eq!(
                     requests.len(),

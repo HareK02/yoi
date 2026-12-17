@@ -91,6 +91,10 @@ struct ModelTicketTagChange {
 #[derive(Debug, Serialize)]
 struct ModelTicketEvent {
     #[serde(skip_serializing_if = "Option::is_none")]
+    operation_key: Option<String>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    notification_source_event_ids: Vec<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     tag_changes: Option<ModelTicketTagChange>,
     #[serde(skip_serializing_if = "Option::is_none")]
     objective_origin: Option<ModelObjectiveEventOrigin>,
@@ -493,7 +497,39 @@ fn project_ticket_event(value: &Value) -> Result<ModelTicketEvent, String> {
             }
         })
         .transpose()?;
+    let comment = event.get("attributes").filter(|attrs| {
+        event.get("kind").and_then(Value::as_str) == Some("comment")
+            && attrs.get("conversation_author").is_some()
+    });
+    let operation_key = comment
+        .and_then(|a| a.get("operation_key"))
+        .map(|key| {
+            key.as_str()
+                .filter(|s| !s.is_empty() && s.len() <= 256 && !s.chars().any(char::is_control))
+                .map(str::to_owned)
+                .ok_or("invalid comment key")
+        })
+        .transpose()?;
+    let notification_source_event_ids = comment
+        .and_then(|a| a.get("notification_source_event_ids"))
+        .map(|v| {
+            serde_json::from_str::<Vec<String>>(v.as_str().unwrap_or_default())
+                .map_err(|_| "invalid source coordinates")
+        })
+        .transpose()?
+        .unwrap_or_default();
+    if notification_source_event_ids.len() > 100
+        || notification_source_event_ids.iter().any(|id| {
+            !id.strip_prefix("conversation-post:")
+                .or_else(|| id.strip_prefix("conversation-user-post:"))
+                .is_some_and(|hash| hash.len() == 64 && hash.bytes().all(|b| b.is_ascii_hexdigit()))
+        })
+    {
+        return Err("invalid source coordinates".into());
+    }
     Ok(ModelTicketEvent {
+        operation_key,
+        notification_source_event_ids,
         tag_changes,
         objective_origin,
         migration_source,
@@ -1406,6 +1442,31 @@ mod tests {
                 "{state}"
             );
         }
+    }
+
+    #[test]
+    fn comment_operation_key_selects_exact_post_and_diagnostics_not_processing() {
+        let events=["first","second"].map(|key|{
+            let mut post=post_fixture(false,"same");
+            post["event_ref"]=json!(format!("event-{key}"));
+            let id=format!("conversation-post:{}",if key=="second"{"a"}else{"b"}.repeat(64));
+            post["attributes"]=json!({"conversation_author":"private","operation_key":key,"notification_source_event_ids":json!([id]).to_string(),"conversation_comment_input":"private"});
+            post
+        });
+        let history=project_ticket_history(json!({"resource_key":"T-1","events":events,"event_page":{"has_more":false,"next_cursor":null}})).unwrap();
+        let post = history["thread"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|e| e["operation_key"] == "second")
+            .unwrap();
+        assert_eq!(post["event_ref"], "event-second");
+        assert_eq!(
+            post["notification_source_event_ids"],
+            json!([format!("conversation-post:{}", "a".repeat(64))])
+        );
+        assert!(!history.to_string().contains("private"));
+        assert!(post.get("accepted").is_none() && post.get("model_processing_confirmed").is_none());
     }
 
     #[test]
