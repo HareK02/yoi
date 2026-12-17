@@ -87,3 +87,54 @@ export function removalLookupProblem() {
     },
   };
 }
+
+export const removalWorkerId = "01900000-0000-7000-8000-000000000abc";
+
+export function removalConflictProblem(stage: "prepare" | "detach" | "metadata_commit") {
+  const correlation = "01900000-0000-7000-8000-000000000def";
+  const operation = "wro_0123456789abcdef0123456789abcdef";
+  const evidence = {
+    prepare: "The removal plan was saved. This attempt stopped before retention execution.",
+    detach: "This attempt reached detach. Sessions may already have closed.",
+    metadata_commit: "The Runtime result was received. The Backend metadata commit is not confirmed.",
+  }[stage];
+  const problem = controlProblem(
+    "removal_managed_workdir_conflict",
+    `Worker removal conflicts with a managed Workdir attachment change. ${evidence} Check WorkerWorkdirStatus with target Worker ${removalWorkerId} and removal_operation_id ${operation}. Do not resend the removal. Support reference: ${correlation}.`,
+  );
+  return {
+    ...problem,
+    yoi_failure: {
+      ...problem.yoi_failure,
+      context: {
+        ...problem.yoi_failure.context,
+        operations: [
+          { operation: "worker_remove", stage, operation_ref: operation },
+          { operation: "worker_target", stage: "identified", operation_ref: removalWorkerId },
+        ],
+        correlation,
+      },
+    },
+  };
+}
+
+export function removalStoreProblem() {
+  const problem = controlProblem(
+    "removal_store_unavailable",
+    "The Worker removal store is unavailable. This does not establish which removal steps ran or whether removal completed.",
+    503,
+  );
+  problem.yoi_failure.category = "dependency";
+  return problem;
+}
+
+export function detachStoreProblem() {
+  const { context } = removalConflictProblem("detach").yoi_failure;
+  const operation = context.operations[0].operation_ref;
+  const problem = controlProblem(
+    "removal_store_unavailable",
+    `The removal plan was saved. The store failed during detach. Sessions may have closed. Attachment release and removal completion are unconfirmed. Check WorkerWorkdirStatus with target Worker ${removalWorkerId} and removal_operation_id ${operation}. Do not resend the removal. Support reference: ${context.correlation}.`,
+    503,
+  );
+  return { ...problem, yoi_failure: { ...problem.yoi_failure, category: "dependency", context } };
+}

@@ -100,6 +100,14 @@ pub trait WorkerControlService: Send + Sync {
             "Runtime Worker Workdir changes are unavailable".into(),
         ))
     }
+    async fn workdir_evidence(
+        &self,
+        _request: server_api::worker_workdirs::WorkdirEvidenceRequest,
+    ) -> Result<WorkspaceResponse, WorkspaceClientError> {
+        Err(WorkspaceClientError::Unavailable(
+            "Saved removal and Workdir evidence cannot be read; no new outcome confirmed".into(),
+        ))
+    }
     async fn workdir_status(
         &self,
         request: server_api::worker_workdirs::ManagedWorkerWorkdirStatusRequest,

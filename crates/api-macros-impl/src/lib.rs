@@ -1787,13 +1787,13 @@ fn reqwest_adapter_tokens(
         .filter(|operation| matches!(operation.transport, Transport::Http))
         .map(|operation| {
         let method_ident = &operation.method_ident;
-        let arguments = operation.parameters.iter().filter_map(|parameter| {
-            if matches!(parameter.location, Location::Extension) {
-                return None;
-            }
+        let parameters = operation.parameters.iter().filter(|parameter| {
+            !matches!(parameter.location, Location::Extension)
+        });
+        let arguments = parameters.clone().map(|parameter| {
             let ident = &parameter.rust_ident;
             let ty = &parameter.ty;
-            Some(quote!(#ident: #ty))
+            quote!(#ident: #ty)
         });
         let path_segments = operation
             .path
@@ -1860,6 +1860,26 @@ fn reqwest_adapter_tokens(
             .as_ref()
             .map(|ty| quote!(#ty))
             .unwrap_or_else(|| quote!(#api_crate::NoBody));
+        // A shared body type cannot preserve which success status was received.
+        // Keep the body-only API, but let forwarding clients retain both facts.
+        let (wrapper, method_ident, response_type) = if operation.alternate_status.is_some() {
+            let with_status = format_ident!("{}_with_status", ident_text(method_ident));
+            let wrapper_arguments = arguments.clone();
+            let names = parameters.map(|parameter| &parameter.rust_ident);
+            let wrapper = quote! {
+                pub async fn #method_ident(
+                    &self,
+                    #(#wrapper_arguments),*
+                ) -> ::core::result::Result<#response_type, #api_crate::reqwest::ClientError<#error_type>> {
+                    self.#with_status(#(#names),*).await.map(|(_, body)| body)
+                }
+
+                /// Returns the received HTTP success status alongside the decoded body.
+            };
+            (wrapper, with_status, quote!((u16, #response_type)))
+        } else {
+            (quote!(), method_ident.clone(), response_type)
+        };
         let success_dispatch = if operation.declared_responses {
             let response_ident = &operation.marker_ident;
             let arms = operation.success_responses.iter().map(|response| {
@@ -1917,25 +1937,26 @@ fn reqwest_adapter_tokens(
                 .map(|alternate| quote!(__actual == #response_status || __actual == #alternate))
                 .unwrap_or_else(|| quote!(__actual == #response_status));
             let success = if operation.response_body.as_ref().is_some_and(is_binary_body_type) {
-                quote! {
-                    return ::core::result::Result::Ok(__response.decode_binary());
-                }
+                quote!(::core::result::Result::Ok(__response.decode_binary()))
             } else if let Some(response) = operation.response_body.as_ref() {
                 quote! {
-                    return __response
+                    __response
                         .decode_json::<#response>(#api_crate::reqwest::DecodeKind::Success)
-                        .map_err(#api_crate::reqwest::ClientError::from);
+                        .map_err(#api_crate::reqwest::ClientError::from)
                 }
             } else {
                 quote! {
-                    return __response
+                    __response
                         .require_empty()
-                        .map_err(#api_crate::reqwest::ClientError::from);
+                        .map_err(#api_crate::reqwest::ClientError::from)
                 }
             };
+            let retain_status = operation.alternate_status.map(|_| {
+                quote!(.map(|body| (__actual, body)))
+            });
             quote! {
                 if #accepted_status {
-                    #success
+                    return #success #retain_status;
                 }
             }
         };
@@ -1972,6 +1993,7 @@ fn reqwest_adapter_tokens(
             None => quote!(),
         };
         quote! {
+            #wrapper
             pub async fn #method_ident(
                 &self,
                 #(#arguments),*

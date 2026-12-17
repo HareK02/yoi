@@ -162,6 +162,84 @@ pub struct ManagedWorkerWorkdirOperation {
     pub state: ManagedWorkerWorkdirOperationState,
 }
 
+/// A reference read, not a partial mutation or an exact-retry key. A correlation
+/// pins one conflict; without it a removal query returns the last recorded one.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(untagged, deny_unknown_fields)]
+pub enum WorkdirEvidenceRequest {
+    Removal {
+        target: ManagedWorkerWorkdirTarget,
+        removal_operation_id: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        correlation: Option<String>,
+    },
+    Change {
+        target: ManagedWorkerWorkdirTarget,
+        change_operation_id: String,
+    },
+}
+
+impl WorkdirEvidenceRequest {
+    pub fn target(&self) -> &ManagedWorkerWorkdirTarget {
+        match self {
+            Self::Removal { target, .. } | Self::Change { target, .. } => target,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ChangeCheckpoint {
+    AcceptedApplicationUnconfirmed,
+    ApplicationUnknown,
+    NotApplied,
+    AppliedReleaseUnconfirmed,
+    AppliedReleaseConfirmed,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ChangeEvidence {
+    pub change_operation_id: String,
+    pub checkpoint: ChangeCheckpoint,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ConflictEvidence {
+    pub correlation: String,
+    pub stage: protocol::control_failure::RemovalConflictStage,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RemovalCheckpoint {
+    Planned,
+    Blocked,
+    Executing,
+    Failed,
+    Stale,
+    Succeeded,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RemovalEvidence {
+    pub removal_operation_id: String,
+    pub plan: RemovalCheckpoint,
+    pub recorded_conflict: Option<ConflictEvidence>,
+}
+
+/// Missing evidence is deliberately indistinguishable from a different owner
+/// or target. Never expose connection, child request or raw failure text here.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct WorkdirEvidence {
+    pub target: ManagedWorkerWorkdirTarget,
+    pub removal: Option<RemovalEvidence>,
+    pub change: Option<ChangeEvidence>,
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

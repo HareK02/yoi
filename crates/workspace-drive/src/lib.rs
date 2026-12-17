@@ -39,6 +39,8 @@ pub enum Error {
     Storage(#[from] FeatureStorageError),
     #[error("Drive metadata failure: {0}")]
     Sqlite(#[from] rusqlite::Error),
+    #[error("stored Drive content length disagrees with the selected file")]
+    BlobLengthMismatch,
     #[error("Drive blob failure: {0}")]
     Blob(#[from] blob::BlobError),
     #[error("Drive result encoding failure: {0}")]
@@ -521,6 +523,30 @@ impl Drive {
         })
     }
 
+    // The range is already bounded by authorized metadata in this transaction.
+    // A second size check inside BlobStore can also observe a truncated file.
+    fn read_selected(
+        &self,
+        tx: &Transaction<'_>,
+        selected: &Node,
+        range: std::ops::Range<usize>,
+    ) -> Result<Vec<u8>> {
+        let key: String = tx.query_row(
+            "SELECT blob_key FROM drive_nodes WHERE id=?1",
+            [selected.id.0],
+            |r| r.get(0),
+        )?;
+        if self.blobs.size(&key)? != selected.size {
+            return Err(Error::BlobLengthMismatch);
+        }
+        let expected = range.len();
+        match self.blobs.read(&key, range) {
+            Ok(bytes) if bytes.len() == expected => Ok(bytes),
+            Ok(_) | Err(blob::BlobError::InvalidRange { .. }) => Err(Error::BlobLengthMismatch),
+            Err(error) => Err(error.into()),
+        }
+    }
+
     /// Pins each chunk to the observed commit request, serializing with uploads/GC via SQL locks.
     /// Old blobs are not retained as history; updates/deletions return conflict/not-found rather than switch to latest content.
     /// Checks referenced blob existence and total length even for empty files; missing blobs are not normal empty content.
@@ -546,18 +572,7 @@ impl Drive {
                 return Err(Error::Invalid("offset beyond end of file".into()));
             }
             let end = offset.saturating_add(length as u64).min(selected.size);
-            let key: String = tx.query_row(
-                "SELECT blob_key FROM drive_nodes WHERE id=?1",
-                [id.0],
-                |r| r.get(0),
-            )?;
-            if self.blobs.size(&key)? != selected.size {
-                return Err(Error::Invalid("referenced blob length mismatch".into()));
-            }
-            let bytes = self.blobs.read(&key, offset as usize..end as usize)?;
-            if bytes.len() != (end - offset) as usize {
-                return Err(Error::Invalid("referenced blob length mismatch".into()));
-            }
+            let bytes = self.read_selected(tx, &selected, offset as usize..end as usize)?;
             Ok(ReadChunk {
                 id,
                 last_mutation_id: selected.last_mutation_id,
@@ -616,10 +631,7 @@ impl Drive {
                 last = Some(n.id); examined += 1;
                 let mut matched = n.name.contains(query);
                 if !matched && text && n.kind==Kind::File && n.size<=MAX_SEARCH_TEXT_BYTES as u64 && n.content_type.as_deref().is_some_and(|t|t.starts_with("text/")) {
-                    let key: String = tx.query_row("SELECT blob_key FROM drive_nodes WHERE id=?1",[id],|r|r.get(0))?;
-                    if self.blobs.size(&key)? != n.size { return Err(Error::Invalid("referenced blob length mismatch".into())); }
-                    let bytes = self.blobs.read(&key,0..n.size as usize)?;
-                    if bytes.len()!=n.size as usize { return Err(Error::Invalid("referenced blob length mismatch".into())); }
+                    let bytes = self.read_selected(tx, &n, 0..n.size as usize)?;
                     matched = std::str::from_utf8(&bytes).is_ok_and(|s|s.contains(query));
                 }
                 if matched { nodes.push(n); }

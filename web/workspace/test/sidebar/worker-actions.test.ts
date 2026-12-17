@@ -1,7 +1,10 @@
 import {
   controlProblem,
   controlProblemResponse,
+  removalConflictProblem,
   removalLookupProblem,
+  removalStoreProblem,
+  removalWorkerId,
   startupObservations,
 } from "../../src/lib/workspace/failure/runtime-control.test-fixtures.ts";
 import { RuntimeControlHttpError } from "../../src/lib/workspace/failure/runtime-control.ts";
@@ -958,8 +961,7 @@ Deno.test("Stop acceptance and primary explanation are independent of diagnostic
   }
 });
 
-Deno.test("sidebar Delete keeps target lookup observation distinct from an opaque 404", async () => {
-  const problem = removalLookupProblem();
+async function sidebarDeleteFailure(response: Response, savedOperation: string | null = null) {
   const plan = {
     workspace_id: "team",
     runtime_id: worker.runtime_id,
@@ -968,45 +970,64 @@ Deno.test("sidebar Delete keeps target lookup observation distinct from an opaqu
     workers: [{
       target_id: "target",
       action: "worker_delete",
-      worker_id: worker.worker_id,
+      worker_id: removalWorkerId,
       runtime_id: worker.runtime_id,
-      runtime_worker_id: worker.worker_id,
+      runtime_worker_id: removalWorkerId,
       reason: "stopped",
       blocking_reason: null,
       pinned: false,
       retention_state: "normal",
       linked_workdir_ids: [],
       running_linked: false,
-      removal_operation_id: null,
+      removal_operation_id: savedOperation,
     }],
     workdirs: [],
     diagnostics: [],
   };
-  for (const typed of [true, false]) {
-    let posts = 0;
-    const request = (async (_input: RequestInfo | URL, init?: RequestInit) => {
-      if (init?.method !== "POST") return jsonResponse(plan);
-      posts++;
-      return typed
-        ? Response.json(problem, {
-          status: 404,
-          headers: { "content-type": "application/problem+json" },
-        })
-        : jsonResponse({ message: "private-canary" }, 404);
-    }) as typeof fetch;
-    const error = await deleteSidebarWorker("team", { ...worker, state: "stopped" }, request)
-      .catch((cause: unknown) => cause);
-    assert(error instanceof RuntimeControlHttpError, "expected a control error");
-    const notice = deletionErrorNotice(error, "W-1");
-    assertEquals(posts, 1);
-    if (typed) {
-      assertEquals(notice.title, "W-1: deletion unconfirmed");
-      assertEquals(notice.message, problem.detail);
-      assert(error.receipt.kind === "problem", "expected lookup evidence");
-      assertEquals(error.receipt.problem.yoi_failure.context.correlation, problem.yoi_failure.context.correlation);
-    } else {
-      assertEquals(notice.title, "Worker deletion failed");
-      assert(!notice.message.includes("private-canary"), "opaque 404 leaked text");
-    }
+  let posts = 0;
+  const request = (async (_input: RequestInfo | URL, init?: RequestInit) => {
+    if (init?.method !== "POST") return jsonResponse(plan);
+    posts++;
+    return response;
+  }) as typeof fetch;
+  const target = { ...worker, worker_id: removalWorkerId, state: "stopped" };
+  const error = await deleteSidebarWorker("team", target, request).catch((cause: unknown) => cause);
+  assert(error instanceof RuntimeControlHttpError, "expected a control error");
+  assertEquals(posts, 1);
+  return { error, notice: deletionErrorNotice(error, "W-1") };
+}
+
+Deno.test("sidebar Delete preserves lookup, managed conflict and store explanations, not opaque responses", async () => {
+  for (const problem of [removalLookupProblem(), removalConflictProblem("detach"), removalStoreProblem()]) {
+    const { error, notice } = await sidebarDeleteFailure(Response.json(problem, {
+      status: problem.status,
+      headers: { "content-type": "application/problem+json" },
+    }));
+    assertEquals(notice.title, "W-1: deletion unconfirmed");
+    assertEquals(notice.message, problem.detail);
+    assert(error.receipt.kind === "problem", "expected removal evidence");
+    assertEquals(error.receipt.problem.yoi_failure.context, problem.yoi_failure.context);
+  }
+  const { notice } = await sidebarDeleteFailure(jsonResponse({ message: "private-canary" }, 404));
+  assertEquals(notice.title, "Worker deletion failed");
+  assert(!notice.message.includes("private-canary"), "opaque 404 leaked text");
+});
+
+Deno.test("sidebar Delete cannot attribute another target or saved operation to this removal", async () => {
+  const problem = removalConflictProblem("metadata_commit");
+  const [removal, target] = problem.yoi_failure.context.operations;
+  const response = () => Response.json(problem, {
+    status: problem.status,
+    headers: { "content-type": "application/problem+json" },
+  });
+  const matching = await sidebarDeleteFailure(response(), removal.operation_ref);
+  assertEquals(matching.notice.message, problem.detail);
+  const stale = await sidebarDeleteFailure(response(), "wro_" + "a".repeat(32));
+  target.operation_ref = "01900000-0000-7000-8000-000000000001";
+  const unrelated = await sidebarDeleteFailure(response());
+  for (const { error, notice } of [stale, unrelated]) {
+    assertEquals(error.receipt.kind, "invalid");
+    assert(notice.message.includes("not been confirmed"));
+    assert(!notice.message.includes(removal.operation_ref));
   }
 });
