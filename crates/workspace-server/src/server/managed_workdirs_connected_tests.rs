@@ -31,6 +31,9 @@ struct RuntimeState {
     lose_apply_ack: bool,
     lose_reserve_ack: bool,
     disconnect: bool,
+    on_apply: Option<Box<dyn FnOnce() + Send>>,
+    application_failure: Option<host::RuntimeOperationStatus>,
+    fail_settlement: bool,
 }
 
 /// The ordinary deterministic Runtime supplies Worker creation/lookup/Restore;
@@ -303,6 +306,16 @@ impl WorkspaceWorkerRuntime for ConnectionRuntime {
         );
         let mut state = self.state.lock().unwrap();
         state.calls.push("apply");
+        if let Some(status) = state.application_failure.take() {
+            drop(state);
+            let mut response = self.response(worker, status);
+            response.cause =
+                Some(protocol::control_failure::RuntimeControlCause::AuthorizationFailed);
+            return host::RuntimeAttachmentOperationResponse {
+                response,
+                receipt: None,
+            };
+        }
         assert!(
             state
                 .reservations
@@ -325,6 +338,7 @@ impl WorkspaceWorkerRuntime for ConnectionRuntime {
             resulting_generation: next_generation,
         };
         state.receipts.push((worker.into(), receipt.clone()));
+        let on_apply = state.on_apply.take();
         let lost = std::mem::take(&mut state.lose_apply_ack);
         drop(state);
         // This is the execution-owner effect, not a canonical Backend link write.
@@ -340,6 +354,9 @@ impl WorkspaceWorkerRuntime for ConnectionRuntime {
                 })
                 .collect(),
         );
+        if let Some(callback) = on_apply {
+            callback();
+        }
         host::RuntimeAttachmentOperationResponse {
             response: self.response(
                 worker,
@@ -401,6 +418,10 @@ impl WorkspaceWorkerRuntime for ConnectionRuntime {
         );
         let mut state = self.state.lock().unwrap();
         state.calls.push("settle");
+        if state.fail_settlement {
+            drop(state);
+            return self.response(worker, host::RuntimeOperationStatus::Unknown);
+        }
         assert!(
             state
                 .receipts
@@ -922,8 +943,6 @@ async fn production_subject_spawn_ticket_addition_public_upgrade_and_exact_repla
 
 #[tokio::test]
 async fn signed_evidence_conceals_operation_scope_and_control_grant_denials_as_missing() {
-    use server_api::authorization::{PermissionResource, ScopedPermission};
-
     let f = Fixture::new(true).await;
     let missing = Target {
         worker_id: Uuid::now_v7().to_string(),
@@ -932,21 +951,8 @@ async fn signed_evidence_conceals_operation_scope_and_control_grant_denials_as_m
     let change = |target: Target| json!({"target":target,"change_operation_id":"change-ref"});
     let removal = |target: Target| json!({"target":target,"removal_operation_id":"removal-ref"});
     let evidence = |input| f.public(&f.source, "evidence", input);
-    let restrict_connections_to = |allowed: &RuntimeWorkerRef| {
-        let policy = seed_test_subject_legacy_constraints(
-            &f.api,
-            &f.subject,
-            vec![ScopedPermission {
-                operation: "worker.workdir_connections".into(),
-                resource: PermissionResource::Worker {
-                    runtime_id: allowed.runtime_id.clone(),
-                    worker_id: allowed.worker_id.clone(),
-                },
-            }],
-            vec![],
-        );
-        set_test_subject_policy_as_owner(&f.api, &f.subject, policy.execution, policy.delegation);
-    };
+    let restrict_connections_to =
+        |allowed: &RuntimeWorkerRef| restrict_to(&f.api, &f.subject, allowed);
 
     // A real spawn grant alone cannot authorize a target outside the saved scope.
     restrict_connections_to(&f.source);
@@ -1414,4 +1420,115 @@ async fn signed_change_evidence_distinguishes_lost_apply_from_current_read_failu
     assert_eq!(f.runtime.count("reserve"), 1);
     assert_eq!(f.runtime.count("apply"), 1);
     assert_eq!(f.runtime.count("settle"), 0);
+}
+
+fn restrict_to(api: &WorkspaceApi, subject: &str, allowed: &RuntimeWorkerRef) {
+    use server_api::authorization::{PermissionResource, ScopedPermission};
+    let policy = seed_test_subject_legacy_constraints(
+        api,
+        subject,
+        vec![ScopedPermission {
+            operation: "worker.workdir_connections".into(),
+            resource: PermissionResource::Worker {
+                runtime_id: allowed.runtime_id.clone(),
+                worker_id: allowed.worker_id.clone(),
+            },
+        }],
+        vec![],
+    );
+    set_test_subject_policy_as_owner(api, subject, policy.execution, policy.delegation);
+}
+
+#[tokio::test]
+async fn signed_loss_of_control_during_apply_conceals_receipt_until_reauthorized() {
+    let f = Fixture::new(true).await;
+    let mutation = f.upgrade("revoke-before-ack").await;
+    let (api, subject, source) = (f.api.clone(), f.subject.clone(), f.source.clone());
+    f.runtime.state.lock().unwrap().on_apply =
+        Some(Box::new(move || restrict_to(&api, &subject, &source)));
+    let (status, body) = f
+        .public(
+            &f.source,
+            "change",
+            serde_json::to_value(&mutation).unwrap(),
+        )
+        .await;
+    assert!(!status.is_success(), "{body}");
+    assert!(
+        !body.to_string().contains("revoke-before-ack")
+            && body.get("last_attempt").is_none()
+            && body.get("state").is_none()
+    );
+    restrict_to(&f.api, &f.subject, &f.child);
+    let saved = f.status(&mutation).await.unwrap();
+    let attempt = saved.last_attempt.unwrap();
+    assert_eq!(
+        attempt.stage,
+        server_api::worker_workdirs::ChangeStage::ControlRecheck
+    );
+    assert_eq!(
+        attempt.confirmed,
+        Some(server_api::worker_workdirs::RuntimeCheckpoint::AppliedReleaseUnconfirmed)
+    );
+    assert_eq!(f.runtime.count("apply"), 1);
+    assert_eq!(f.runtime.count("settle"), 0);
+}
+
+#[tokio::test]
+async fn exact_retry_without_runtime_keeps_settlement_diagnosis() {
+    let f = Fixture::new(true).await;
+    let mutation = f.upgrade("failed-settle").await;
+    f.runtime.state.lock().unwrap().fail_settlement = true;
+    let saved = f.change(&mutation).await;
+    assert_eq!(
+        saved.last_attempt.unwrap().stage,
+        server_api::worker_workdirs::ChangeStage::Settlement
+    );
+    let calls = f.runtime.calls();
+    let mut offline = f.api.clone();
+    offline.runtime = Arc::new(RuntimeRegistry::new(vec![]));
+    let mut observed = managed_workdirs::mutate_managed_worker_workdir(
+        offline,
+        WorkerOperationContext::WorkerControl {
+            controller: f.source.clone(),
+        },
+        f.api.config_store.clone(),
+        mutation.clone(),
+    )
+    .await
+    .unwrap();
+    assert!(matches!(
+        observed.runtime_observation.take(),
+        Some(server_api::worker_workdirs::ChangeObservation::Unavailable { .. })
+    ));
+    assert_eq!(observed, saved);
+    assert_eq!(f.status(&mutation).await, Some(saved));
+    assert_eq!(calls, f.runtime.calls());
+}
+
+#[tokio::test]
+async fn failed_diagnostic_write_keeps_typed_application_refusal_distinct_from_uncertainty() {
+    use server_api::worker_workdirs::RuntimeCheckpoint::*;
+    for (outcome, checkpoint) in [
+        (host::RuntimeOperationStatus::Rejected, ApplicationRejected),
+        (host::RuntimeOperationStatus::Unknown, Reserved),
+    ] {
+        let f = Fixture::new(true).await;
+        let mutation = f.upgrade("reject-commit").await;
+        f.runtime.state.lock().unwrap().application_failure = Some(outcome);
+        f.api.config_store.with_conn(|conn|{conn.execute_batch("CREATE TRIGGER fail_attempt BEFORE UPDATE OF state_json ON managed_worker_workdir_operations WHEN json_extract(OLD.state_json,'$.state')='unknown' BEGIN SELECT RAISE(ABORT,'private-write-error'); END;")?;Ok(())}).unwrap();
+        let response = f.change(&mutation).await;
+        let attempt = response.last_attempt.unwrap();
+        assert!(attempt.save_unconfirmed);
+        assert_eq!(attempt.confirmed, Some(checkpoint));
+        assert_eq!(
+            attempt.cause,
+            protocol::control_failure::RuntimeControlCause::AuthorizationFailed
+        );
+        let saved = f.status(&mutation).await.unwrap();
+        assert!(matches!(saved.state, OperationState::Unknown { .. }));
+        assert_eq!(saved.state, response.state);
+        assert!(saved.last_attempt.is_none());
+        assert_eq!(f.runtime.count("settle"), 0);
+    }
 }

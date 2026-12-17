@@ -185,7 +185,6 @@ pub enum ChangeStage {
     Reservation,
     ControlRecheck,
     Application,
-    Observation,
     ResourceRecheck,
     LinkCommit,
     SessionClose,
@@ -198,6 +197,8 @@ pub enum ChangeStage {
 pub enum RuntimeCheckpoint {
     ReservationRejected,
     Reserved,
+    /// Explicit pre-publication refusal after reservation. Not release proof.
+    ApplicationRejected,
     AppliedReleaseUnconfirmed,
     AppliedReleaseConfirmed,
 }

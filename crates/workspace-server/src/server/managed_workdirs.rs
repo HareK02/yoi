@@ -763,6 +763,7 @@ fn failure_cause(error: &Error) -> Cause {
         Error::WorkspacePermissionDenied(_)
         | Error::InvalidInput(_)
         | Error::RepositoryConflict(_) => Cause::AuthorizationFailed,
+        Error::UnknownRuntime(_) => Cause::StateUnavailable,
         Error::Store(_) => Cause::StoreUnavailable,
         Error::WorkdirAttachmentConflict(_) => Cause::ExecutionRejected,
         Error::WorkdirSessionCloseFailed { .. } => Cause::WorkingDirectoryFailed,
@@ -784,7 +785,7 @@ async fn rejected(
         confirmed: Some(if stage == Stage::Reservation {
             Checkpoint::ReservationRejected
         } else {
-            Checkpoint::Reserved
+            Checkpoint::ApplicationRejected
         }),
         save_unconfirmed: false,
     };
@@ -866,7 +867,12 @@ pub(crate) async fn mutate_managed_worker_workdir(
     validate_request(&request)?;
     // An accepted execution retains admission/session/use guards even if the HTTP
     // waiter disconnects. Task cancellation is not an abort or compensation API.
-    tokio::spawn(async move {
+    // Internal checkpointing remains independent of the waiter. Never disclose
+    // its result under the earlier admission alone, including terminal replays
+    // and observation-only responses after an asynchronous boundary.
+    let responder = api.clone();
+    let caller = context.clone();
+    let operation = tokio::spawn(async move {
         let worker = target(&api, &request).await?;
         let authorization = Arc::new(
             worker
@@ -1031,7 +1037,7 @@ pub(crate) async fn mutate_managed_worker_workdir(
             if let Err(error) =
                 recheck_control(&api, &context, worker.identity(), "workdir_connections").await
             {
-                return interrupted(
+                let _ = interrupted(
                     &api,
                     journal,
                     record,
@@ -1040,6 +1046,7 @@ pub(crate) async fn mutate_managed_worker_workdir(
                     Some(Checkpoint::Reserved),
                 )
                 .await;
+                return Err(error);
             }
         }
         let stage = api.clone();
@@ -1049,17 +1056,19 @@ pub(crate) async fn mutate_managed_worker_workdir(
         let admitted = authorization.clone();
         let held = session_guard.clone();
         let Ok(host) = api.host_executors.host() else {
+            if !fresh {
+                record.operation.runtime_observation = Some(Observation::Unavailable {
+                    cause: Cause::ClientSetupFailed,
+                });
+                return Ok(record.operation);
+            }
             return interrupted(
                 &api,
                 journal,
                 record,
-                if fresh {
-                    Stage::Application
-                } else {
-                    Stage::Observation
-                },
+                Stage::Application,
                 Cause::ClientSetupFailed,
-                fresh.then_some(Checkpoint::Reserved),
+                Some(Checkpoint::Reserved),
             )
             .await;
         };
@@ -1135,17 +1144,17 @@ pub(crate) async fn mutate_managed_worker_workdir(
                     Err(error) => failure_cause(&error),
                     _ => Cause::InvalidResponse,
                 };
+                if !fresh {
+                    record.operation.runtime_observation = Some(Observation::Unavailable { cause });
+                    return Ok(record.operation);
+                }
                 return interrupted(
                     &api,
                     journal,
                     record,
-                    if fresh {
-                        Stage::Application
-                    } else {
-                        Stage::Observation
-                    },
+                    Stage::Application,
                     cause,
-                    fresh.then_some(Checkpoint::Reserved),
+                    Some(Checkpoint::Reserved),
                 )
                 .await;
             }
@@ -1190,7 +1199,7 @@ pub(crate) async fn mutate_managed_worker_workdir(
         if let Err(error) =
             recheck_control(&api, &context, worker.identity(), "workdir_connections").await
         {
-            return interrupted(
+            let _ = interrupted(
                 &api,
                 journal,
                 record,
@@ -1199,6 +1208,7 @@ pub(crate) async fn mutate_managed_worker_workdir(
                 applied,
             )
             .await;
+            return Err(error);
         }
         let stage = api.clone();
         let current_request = request.clone();
@@ -1272,7 +1282,7 @@ pub(crate) async fn mutate_managed_worker_workdir(
         if let Err(error) =
             recheck_control(&api, &context, worker.identity(), "workdir_connections").await
         {
-            return interrupted(
+            let _ = interrupted(
                 &api,
                 journal,
                 committed,
@@ -1281,6 +1291,7 @@ pub(crate) async fn mutate_managed_worker_workdir(
                 applied,
             )
             .await;
+            return Err(error);
         }
         if let Err(error) = reservation.settle(&receipt, connection.as_ref()).await {
             let stage = if matches!(error.error, Error::WorkdirSessionCloseFailed { .. }) {
@@ -1326,7 +1337,11 @@ pub(crate) async fn mutate_managed_worker_workdir(
         }
     })
     .await
-    .map_err(|error| Error::Store(format!("managed Workdir task outcome unknown: {error}")))?
+    .map_err(|error| Error::Store(format!("managed Workdir task outcome unknown: {error}")))??;
+    let target = &operation.request.target;
+    let worker = RuntimeWorkerRef::new(&target.runtime_id, &target.worker_id);
+    recheck_control(&responder, &caller, &worker, "workdir_connections").await?;
+    Ok(operation)
 }
 
 /// Prepare a complete policy-bearing provider source under the exact durable
