@@ -924,6 +924,134 @@ mod tests {
         }
     }
 
+    #[test]
+    fn control_details_accept_only_the_two_public_representations() {
+        use serde_json::json;
+        use server_api::control_failure::{RuntimeControlCause as Cause, control_problem};
+        let problem = control_problem(Cause::AuthorizationFailed).unwrap();
+        let mut body: serde_json::Value = serde_json::from_slice(&problem.body).unwrap();
+        for (details, valid) in [
+            (json!({"cause":"authorization_failed"}), true),
+            (json!({"authorization_failed":null}), false),
+            (json!({"cause":{"authorization_failed":null}}), false),
+            (json!(["authorization_failed", null, null]), false),
+        ] {
+            body["yoi_failure"]["details"] = details;
+            let (base_url, _requests, handle) =
+                response_with_media("403 Forbidden", problem.content_type, &body.to_string());
+            let client = BackendWorkspaceProductClient::new_with_access_token(
+                base_url,
+                "workspace-a",
+                "private",
+            )
+            .unwrap();
+            let error = client.launch_ticket_intake("T-1").unwrap_err();
+            handle.join().unwrap();
+            assert_eq!(
+                error
+                    .to_string()
+                    .contains("Runtime control: authorization_failed"),
+                valid
+            );
+            if !valid {
+                assert!(error.to_string().contains("malformed"));
+            }
+        }
+    }
+
+    #[test]
+    fn browser_operator_denial_requires_named_string_fields_before_acceptance_is_used() {
+        use protocol::session_failure::{SessionPrincipal, SessionRegistrationCause};
+        use runtime_api::startup::*;
+        use server_api::client_support::ClientError;
+        let failure = WorkerCreateFailure::from_cause(
+            StartupCause::Session(SessionRegistrationCause::denied(SessionPrincipal::Operator)),
+            StartupOperationFacts {
+                acceptance: CreationAcceptance::Rejected,
+                execution: ExecutionOutcome::Unknown,
+                finalize: None,
+                backend_compensation: None,
+                correlation: Some(StartupCorrelation::new("private").unwrap()),
+            },
+        )
+        .unwrap();
+        let problem = failure
+            .problem(
+                StartupBoundary::Browser,
+                &SessionFailureVisibility {
+                    can_view_cause: true,
+                },
+                "",
+            )
+            .unwrap();
+        assert_eq!(problem.status, 403);
+        for key in [
+            None,
+            Some("principal"),
+            Some("reason"),
+            Some("required_operation"),
+            Some("acceptance"),
+        ] {
+            let mut body: serde_json::Value = serde_json::from_slice(problem.body()).unwrap();
+            if let Some(key) = key {
+                let field = if key == "acceptance" {
+                    &mut body["yoi_startup"]["operation"][key]
+                } else {
+                    &mut body["yoi_failure"]["details"][key]
+                };
+                let label = field.as_str().unwrap().to_owned();
+                *field = serde_json::json!({(label):null});
+            }
+            let (base_url, _requests, handle) =
+                response_with_media("403 Forbidden", problem.content_type, &body.to_string());
+            let client = BackendWorkspaceProductClient::new_with_access_token(
+                base_url,
+                "workspace-a",
+                "private",
+            )
+            .unwrap();
+            let request = CreateWorkspaceWorkerRequest {
+                runtime_id: "embedded".into(),
+                display_name: "fixture".into(),
+                singleton_key: None,
+                profile: None,
+                initial_submit: vec![],
+                workdir_attachments: vec![],
+                feature_connections: Default::default(),
+                control_operation_id: Some(uuid::Uuid::now_v7().to_string()),
+                authorization: server_api::launch_policy::WorkerCreationAuthorization::Assignment {
+                    assignment: None,
+                },
+            };
+            let error = client
+                .generated_normalized(
+                    move |api| async move {
+                        api.workspace_worker_create("workspace-a".into(), request)
+                            .await
+                    },
+                    BackendWorkspaceClientError::WorkerCreateApi,
+                )
+                .unwrap_err();
+            handle.join().unwrap();
+            assert!(!error.to_string().contains("private"));
+            if key.is_none() {
+                assert!(
+                    error
+                        .to_string()
+                        .contains("session.record denied for operator")
+                );
+                assert!(
+                    matches!(&error,BackendWorkspaceClientError::WorkerCreateApi(ClientError::Public{error,..}) if error.failure().unwrap().operation().acceptance == CreationAcceptance::Rejected)
+                );
+            } else {
+                assert!(matches!(
+                    error,
+                    BackendWorkspaceClientError::WorkerCreateApi(ClientError::Failure(_))
+                ));
+                assert!(error.to_string().contains("malformed"));
+            }
+        }
+    }
     // Connect the CLI TicketBackend adapter (including the shared dashboard
     // list method) to the generated HTTP codec. Only the remote response is substituted.
     #[test]

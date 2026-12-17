@@ -40,10 +40,41 @@ struct ErrorShape {
     _authorization: Option<BTreeMap<String, String>>,
     #[serde(rename = "diagnostics", default)]
     _diagnostics: Vec<BTreeMap<String, String>>,
-    #[serde(rename = "yoi_failure")]
-    _failure: Option<BTreeMap<String, serde::de::IgnoredAny>>,
-    #[serde(rename = "yoi_startup")]
-    _startup: Option<BTreeMap<String, serde::de::IgnoredAny>>,
+}
+
+// Check the entire bounded problem extension, not a growing list of nested enum
+// fields. The published DTO must reproduce its JSON representation (including
+// all operation facts). Ignore unrelated RFC extensions. This only rejects
+// noncanonical shapes; the original bytes still go through the owner codec for
+// duplicate keys, domain/status, identity, version and semantic validation.
+fn problem_shape(bytes: &[u8]) -> bool {
+    use error_contract::{Budget, MAX_FAILURE_BYTES, codec::FailureEnvelope};
+    use protocol::control_failure::{RuntimeControlCause, RuntimeControlFailure};
+    use runtime_api::startup::{StartupCause, StartupProblemFacts};
+    use serde_json::Value;
+    fn canonical<T: serde::de::DeserializeOwned + serde::Serialize>(wire: &Value) -> bool {
+        serde_json::from_value::<T>(wire.clone())
+            .and_then(serde_json::to_value)
+            .is_ok_and(|encoded| encoded == *wire)
+    }
+    if error_contract::validate_json_input(bytes, Budget::new(MAX_FAILURE_BYTES, MAX_FAILURE_BYTES))
+        .is_err()
+    {
+        return false;
+    }
+    let Ok(Value::Object(problem)) = serde_json::from_slice::<Value>(bytes) else {
+        return false;
+    };
+    let Some(envelope) = problem.get("yoi_failure") else {
+        return false;
+    };
+    if let Some(startup) = problem.get("yoi_startup") {
+        canonical::<FailureEnvelope<StartupCause>>(envelope)
+            && canonical::<StartupProblemFacts>(startup)
+    } else {
+        canonical::<FailureEnvelope<RuntimeControlCause>>(envelope)
+            || canonical::<FailureEnvelope<RuntimeControlFailure>>(envelope)
+    }
 }
 
 pub(crate) fn check_access_error(
@@ -55,13 +86,24 @@ pub(crate) fn check_access_error(
     if !matches!(status, 401 | 403) {
         return Ok(());
     }
-    if !declared_media(response.content_type()?, declared) {
+    let content_type = response.content_type()?;
+    if !declared_media(content_type, declared) {
         return Err(ClientFailure::UnsupportedErrorResponse { status });
     }
     let bytes = response.body();
-    if !bytes.trim_ascii_start().starts_with(b"{")
-        || serde_json::from_slice::<ErrorShape>(bytes).is_err()
+    let valid = if content_type
+        .split(';')
+        .next()
+        .unwrap_or_default()
+        .trim_ascii()
+        .eq_ignore_ascii_case("application/problem+json")
     {
+        problem_shape(bytes)
+    } else {
+        bytes.trim_ascii_start().starts_with(b"{")
+            && serde_json::from_slice::<ErrorShape>(bytes).is_ok()
+    };
+    if !valid {
         return Err(ClientFailure::ErrorResponseDecode { status });
     }
     Ok(())
