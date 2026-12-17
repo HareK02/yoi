@@ -670,7 +670,10 @@ async fn run_attempts(reject_publication: bool, move_target: bool, duplicate_con
     let (finished, mut completion) = tokio::sync::mpsc::channel(1);
     let h = ConnectedWorkerHarness::start(AttemptModel {
         duplicate_control,
-        problem: reject_publication.then_some(("Not published", true)),
+        problem: reject_publication.then_some((
+            "Not published: Git rejected the exact publication ref",
+            true,
+        )),
         finished,
         emitted: Default::default(),
     })
@@ -888,7 +891,7 @@ async fn confirmed_target_survives_merge_and_diagnostic_write_failures() {
         let h = ConnectedWorkerHarness::start(AttemptModel {
             duplicate_control: false,
             problem: fail_merge.then_some((
-                "Target update confirmed; merge recording failed",
+                "Target confirmed at approved source; merge recording failed",
                 !fail_comment,
             )),
             finished,
@@ -970,7 +973,14 @@ async fn publication_fences_attachment_changes_through_the_runtime_reply() {
     crate::restore_test_environment::require_restore_test_environment();
     for (reject, lose_reply, expected) in [
         (false, false, None),
-        (true, false, Some(("Not published", true))),
+        (
+            true,
+            false,
+            Some((
+                "Not published: Git rejected the exact publication ref",
+                true,
+            )),
+        ),
         (
             false,
             true,

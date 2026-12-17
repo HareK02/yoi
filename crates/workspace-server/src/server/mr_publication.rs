@@ -287,9 +287,9 @@ fn publish(
         .record_confirmed_publication(&binding, &digest, Utc::now())
         .map_err(|error| match error {
             MergeRequestError::Conflict(_) | MergeRequestError::NotReady(_) => {
-                "Target update confirmed; merge recording conflict"
+                "Target confirmed at approved source; merge recording conflict"
             }
-            _ => "Target update confirmed; merge recording failed",
+            _ => "Target confirmed at approved source; merge recording failed",
         })?;
     Ok(ReviewPublicationState::Completed {
         merge_event_id: event.event_id,
@@ -321,14 +321,25 @@ fn confirm(
         RepositoryPublicationOutcome::Published { .. } => {
             Err("Publication unknown: target mismatch")
         }
-        RepositoryPublicationOutcome::NotPublished { reason }
-            if reason == "Git rejected the exact publication ref" =>
-        {
-            Err("Not published: Git rejected the exact publication ref")
-        }
-        RepositoryPublicationOutcome::NotPublished { .. } => {
-            Err("Not published: Runtime declined publication")
-        }
+        // Runtime reasons are free text, not safe to relay verbatim.
+        RepositoryPublicationOutcome::NotPublished { reason } => Err(match reason.as_str() {
+            "Git rejected the exact publication ref" => {
+                "Not published: Git rejected the exact publication ref"
+            }
+            "publication is not a fast-forward from expected target" => {
+                "Not published: fast-forward from expected target not established"
+            }
+            "publication target changed from expected before" => {
+                "Not published: target changed before push"
+            }
+            "publication source HEAD changed from approved fixed commit" => {
+                "Not published: source HEAD changed"
+            }
+            "publication source Workdir is not clean" => {
+                "Not published: source Workdir is not clean"
+            }
+            _ => "Not published: Runtime declined publication",
+        }),
         RepositoryPublicationOutcome::Unknown {} => {
             Err("Publication unknown: provider could not confirm the outcome")
         }
@@ -463,9 +474,6 @@ pub(super) fn complete(
     // every path rechecks current policy and ownership, including exact replay.
     let result = with_completion_authority(api, worker, |authority| {
         let admit = |conn: &rusqlite::Connection, current: &merge_request::MergeRequest| {
-            // A manual completion must not masquerade as the outcome of a saved
-            // automatic attempt, even when the approved source is identical.
-            if conn.query_row("SELECT EXISTS(SELECT 1 FROM merge_request_automatic_publications WHERE workspace_id=?1 AND merge_request_id=?2 AND operation_id=?3)", rusqlite::params![api.workspace_id(),mr_id,request.operation_id], |row|row.get::<_,bool>(0))? {return Err(merge_request::MergeRequestError::Conflict("automatic publication operation cannot be reused for manual completion".into()));}
             require_mr_operation(authority, worker, mr_id, "merge_request.complete")
                 .and_then(|_| require_mr_operation(authority, worker, mr_id, "merge_request.read"))
                 .map_err(|e| merge_request::MergeRequestError::Unauthorized(e.error.to_string()))?;
@@ -592,6 +600,28 @@ mod tests {
                 observed_at_epoch_seconds: 42,
             },
         };
+        for (reason, expected) in [
+            (
+                "publication is not a fast-forward from expected target",
+                "Not published: fast-forward from expected target not established",
+            ),
+            (
+                "publication target changed from expected before",
+                "Not published: target changed before push",
+            ),
+            (
+                "publication target changed from expected before: private-canary",
+                "Not published: Runtime declined publication",
+            ),
+        ] {
+            let rejected = RepositoryPublicationResult {
+                binding: binding.clone(),
+                outcome: RepositoryPublicationOutcome::NotPublished {
+                    reason: reason.into(),
+                },
+            };
+            assert_eq!(confirm(&binding, Ok(rejected)), Err(expected));
+        }
         let mut foreign = reply("approved");
         foreign.binding.target = "refs/heads/other".into();
         assert_eq!(
