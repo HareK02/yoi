@@ -55051,6 +55051,7 @@ mod tests {
         input_hook: std::sync::Mutex<
             Option<Box<dyn FnOnce(&worker_runtime::identity::WorkerRef) + Send + 'static>>,
         >,
+        before_snapshot: Mutex<Option<Box<dyn FnOnce() + Send>>>,
         input_request_ids: std::sync::Mutex<Vec<Option<String>>>,
         accept_restores: std::sync::atomic::AtomicBool,
         restore_failure:
@@ -55103,6 +55104,7 @@ mod tests {
                 input_failure: std::sync::Mutex::new(None),
                 cancel_failure: std::sync::Mutex::new(None),
                 input_hook: std::sync::Mutex::new(None),
+                before_snapshot: Mutex::new(None),
                 input_request_ids: std::sync::Mutex::new(Vec::new()),
                 accept_restores: std::sync::atomic::AtomicBool::new(false),
                 restore_failure: std::sync::Mutex::new(None),
@@ -55602,6 +55604,10 @@ mod tests {
             &self,
             worker_ref: &worker_runtime::identity::WorkerRef,
         ) -> Option<protocol::Event> {
+            let before_snapshot = self.before_snapshot.lock().unwrap().take();
+            if let Some(before_snapshot) = before_snapshot {
+                before_snapshot();
+            }
             self.contexts
                 .lock()
                 .unwrap()

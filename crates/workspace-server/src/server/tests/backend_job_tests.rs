@@ -1623,6 +1623,10 @@ async fn backend_job_result_http_response_precedes_cleanup_until_tracked_run_fin
                 )))
     );
 
+    // Let the HTTP result return independently of the cleanup owner's first
+    // state read. The read is then held at its real Runtime observation boundary.
+    let claim = Arc::new(tokio::sync::Semaphore::new(0));
+    *api.backend_job_recovery.cleanup_after_claim.lock().unwrap() = Some(claim.clone());
     let Json(acceptance) = scoped_submit_backend_job_result(
         State(api.clone()),
         AxumPath(ScopedWorkspacePath {
@@ -1636,16 +1640,53 @@ async fn backend_job_result_http_response_precedes_cleanup_until_tracked_run_fin
     .await
     .unwrap();
     assert_eq!(acceptance.job.state, BackendJobState::Finalizing);
-    let still_running = api.runtime.worker(&worker).unwrap();
-    assert!(still_running.worker_state.is_some_and(|snapshot| {
-        snapshot.state
-            == protocol::WorkerState::Busy(protocol::WorkerBusyState::Run(
-                protocol::WorkerRunState::Running,
-            ))
-    }));
-    // Cleanup admission precedes its durable claim. The accepted job may
-    // still be queued, but neither queued nor executing ownership may stop
-    // this Run before the exact tracked finish marker below is published.
+    let bound = std::time::Duration::from_secs(5);
+    let hold_next_read = || {
+        let (entered, observing) = tokio::sync::oneshot::channel();
+        let (release, held) = std::sync::mpsc::channel();
+        *execution.before_snapshot.lock().unwrap() = Some(Box::new(move || {
+            let _ = entered.send(());
+            // Dropping the sender on failure releases this dedicated cleanup lane.
+            let _ = held.recv_timeout(bound);
+        }));
+        (release, observing)
+    };
+    let (release_first, observing) = hold_next_read();
+    claim.add_permits(1);
+    tokio::time::timeout(bound, observing)
+        .await
+        .expect("claimed cleanup must observe the tracked run before stopping it")
+        .unwrap();
+
+    // WorkerDetails is a nonblocking projection: under another state read it
+    // can omit worker_state even though the owner is running. Reproduce that
+    // read here, then witness a second cleanup read without having sent finish.
+    assert!(api.runtime.worker(&worker).unwrap().worker_state.is_none());
+    let (release, observing_again) = hold_next_read();
+    release_first.send(()).unwrap();
+    tokio::time::timeout(bound, observing_again)
+        .await
+        .expect("cleanup must keep waiting while this run has not finished")
+        .unwrap();
+    let worker_ref = worker_runtime::identity::WorkerRef::try_from(&worker).unwrap();
+    let snapshot = execution
+        .contexts
+        .lock()
+        .unwrap()
+        .get(&worker_ref)
+        .unwrap()
+        .snapshot();
+    let protocol::Event::Snapshot { state, .. } = snapshot else {
+        panic!("expected the execution owner snapshot");
+    };
+    assert_eq!(
+        state.state,
+        protocol::WorkerState::Busy(protocol::WorkerBusyState::Run(
+            protocol::WorkerRunState::Running
+        ))
+    );
+    assert!(state.last_finished_submission_request_id.is_none());
+    assert!(execution.stops.lock().unwrap().is_empty());
     assert!(matches!(
         api.store
             .get_backend_job_attempt(
@@ -1656,7 +1697,7 @@ async fn backend_job_result_http_response_precedes_cleanup_until_tracked_run_fin
             .unwrap()
             .unwrap()
             .worker_cleanup_state,
-        Some(BackendJobWorkerCleanupState::Pending | BackendJobWorkerCleanupState::Executing)
+        Some(BackendJobWorkerCleanupState::Executing)
     ));
 
     execution.publish_worker_state(
@@ -1669,6 +1710,7 @@ async fn backend_job_result_http_response_precedes_cleanup_until_tracked_run_fin
             state: protocol::WorkerState::Idle,
         },
     );
+    release.send(()).unwrap();
     wait_for_backend_job_worker_cleanup(
         &api,
         &request.job_id,
