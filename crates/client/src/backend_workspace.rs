@@ -3,8 +3,8 @@
 //! Workspace creation passes an operation key and optional initial Repository to the Server,
 //! without local Git discovery or repository initialization. Empty Repository lists are valid.
 //! The Server determines creation idempotency, ownership, and current-state replay; this client
-//! keeps no separate creation ledger. It classifies 401/403 as shared Backend authentication
-//! errors, distinct from other domain errors.
+//! keeps no separate creation ledger. Generated errors retain their typed evidence;
+//! display projects only closed public facts, not received text.
 
 use crate::{BackendApiClient, BackendApiClientError};
 use server_api::{
@@ -12,6 +12,9 @@ use server_api::{
     WorkspaceListQuery, WorkspaceSummary,
 };
 use std::fmt;
+
+mod access_error;
+pub(crate) use access_error::{display_repository, display_worker_create};
 
 const DEFAULT_WORKSPACE_LIMIT: usize = 200;
 
@@ -51,9 +54,9 @@ impl fmt::Display for BackendWorkspaceClientError {
             Self::InvalidTarget(message) => f.write_str(message),
             Self::Api(error) => write!(f, "{error}"),
             Self::Http(error) => write!(f, "{error}"),
-            Self::ServerApi(error) => write!(f, "{error}"),
-            Self::WorkerCreateApi(error) => write!(f, "{error}"),
-            Self::RuntimeManagementApi(error) => write!(f, "{error}"),
+            Self::ServerApi(error) => display_repository(error, f),
+            Self::WorkerCreateApi(error) => display_worker_create(error, f),
+            Self::RuntimeManagementApi(error) => access_error::display_management(error, f),
         }
     }
 }
@@ -79,52 +82,6 @@ impl From<server_api::client_support::ClientError<server_api::RepositoryApiError
         error: server_api::client_support::ClientError<server_api::RepositoryApiError>,
     ) -> Self {
         Self::ServerApi(error)
-    }
-}
-
-pub(crate) fn server_client_error(
-    backend: &BackendApiClient,
-    error: server_api::client_support::ClientError<server_api::RepositoryApiError>,
-) -> BackendWorkspaceClientError {
-    let status = match &error {
-        server_api::client_support::ClientError::Public { status, .. } => Some(*status),
-        server_api::client_support::ClientError::Failure(_) => None,
-    };
-    match status {
-        Some(reqwest::StatusCode::UNAUTHORIZED) => {
-            BackendWorkspaceClientError::Api(BackendApiClientError::Unauthorized {
-                origin: backend.origin().clone(),
-            })
-        }
-        Some(reqwest::StatusCode::FORBIDDEN) => {
-            BackendWorkspaceClientError::Api(BackendApiClientError::Forbidden {
-                origin: backend.origin().clone(),
-            })
-        }
-        _ => BackendWorkspaceClientError::ServerApi(error),
-    }
-}
-
-pub(crate) fn runtime_management_client_error(
-    backend: &BackendApiClient,
-    error: server_api::client_support::ClientError<server_api::RuntimeManagementApiError>,
-) -> BackendWorkspaceClientError {
-    let status = match &error {
-        server_api::client_support::ClientError::Public { status, .. } => Some(*status),
-        server_api::client_support::ClientError::Failure(_) => None,
-    };
-    match status {
-        Some(reqwest::StatusCode::UNAUTHORIZED) => {
-            BackendWorkspaceClientError::Api(BackendApiClientError::Unauthorized {
-                origin: backend.origin().clone(),
-            })
-        }
-        Some(reqwest::StatusCode::FORBIDDEN) => {
-            BackendWorkspaceClientError::Api(BackendApiClientError::Forbidden {
-                origin: backend.origin().clone(),
-            })
-        }
-        _ => BackendWorkspaceClientError::RuntimeManagementApi(error),
     }
 }
 
@@ -174,6 +131,7 @@ pub(crate) fn server_api_client(
         .authorizer(ServerBearerAuthorizer::new(backend))
         .response_body_limit(SERVER_RESPONSE_LIMIT)
         .build()
+        .map(|client| client.check_error_media_for(&[401, 403]))
         .map_err(|error| BackendWorkspaceClientError::InvalidTarget(error.to_string()))
 }
 
@@ -219,8 +177,7 @@ async fn list_backend_workspace_repositories_with_client(
     }
     let response = server_api_client(backend)?
         .repository_list(workspace_id.to_owned())
-        .await
-        .map_err(|error| server_client_error(backend, error))?;
+        .await?;
     if response.workspace_id != workspace_id {
         return Err(BackendWorkspaceClientError::InvalidTarget(
             "Repository catalog response does not match the requested Workspace".to_string(),
@@ -243,8 +200,7 @@ async fn list_backend_workspaces_with_client(
         .workspace_catalog_list(WorkspaceListQuery {
             limit: Some(DEFAULT_WORKSPACE_LIMIT as u32),
         })
-        .await
-        .map_err(|error| server_client_error(client, error))?;
+        .await?;
     Ok(response.0)
 }
 
@@ -256,7 +212,7 @@ pub async fn create_backend_workspace(
     server_api_client(&client)?
         .workspace_catalog_create(request.clone())
         .await
-        .map_err(|error| server_client_error(&client, error))
+        .map_err(Into::into)
 }
 
 #[cfg(test)]
@@ -375,45 +331,6 @@ mod tests {
     }
 
     #[test]
-    fn server_client_preserves_authentication_error_taxonomy() {
-        let client =
-            BackendApiClient::from_access_token_for_test("https://backend.example.test", "token")
-                .unwrap();
-        let unauthorized = server_client_error(
-            &client,
-            server_api::client_support::ClientError::public(
-                reqwest::StatusCode::UNAUTHORIZED,
-                server_api::RepositoryApiError::new(
-                    401,
-                    "Unauthorized",
-                    "authentication required",
-                    Vec::new(),
-                ),
-            ),
-        );
-        assert!(matches!(
-            unauthorized,
-            BackendWorkspaceClientError::Api(BackendApiClientError::Unauthorized { .. })
-        ));
-        let forbidden = server_client_error(
-            &client,
-            server_api::client_support::ClientError::public(
-                reqwest::StatusCode::FORBIDDEN,
-                server_api::RepositoryApiError::new(
-                    403,
-                    "Forbidden",
-                    "repository access denied",
-                    Vec::new(),
-                ),
-            ),
-        );
-        assert!(matches!(
-            forbidden,
-            BackendWorkspaceClientError::Api(BackendApiClientError::Forbidden { .. })
-        ));
-    }
-
-    #[test]
     fn create_request_keeps_operation_key_for_exact_retry() {
         let request = CreateBackendWorkspaceRequest {
             operation_key: "workspace-create-1".to_string(),
@@ -428,33 +345,5 @@ mod tests {
         let retry = request.clone();
         assert_eq!(retry.operation_key, "workspace-create-1");
         assert_eq!(retry, request);
-    }
-}
-
-pub(crate) fn worker_create_client_error(
-    backend: &BackendApiClient,
-    error: server_api::client_support::ClientError<server_api::WorkerCreateApiError>,
-) -> BackendWorkspaceClientError {
-    use server_api::client_support::ClientError;
-    // Retain typed startup facts even for an operator denial. A Subject execution
-    // condition is not a refusal of this client's credential or a login prompt.
-    match &error {
-        ClientError::Public {
-            status,
-            error: response,
-        } if response.failure().is_none() && *status == reqwest::StatusCode::UNAUTHORIZED => {
-            BackendWorkspaceClientError::Api(BackendApiClientError::Unauthorized {
-                origin: backend.origin().clone(),
-            })
-        }
-        ClientError::Public {
-            status,
-            error: response,
-        } if response.failure().is_none() && *status == reqwest::StatusCode::FORBIDDEN => {
-            BackendWorkspaceClientError::Api(BackendApiClientError::Forbidden {
-                origin: backend.origin().clone(),
-            })
-        }
-        _ => BackendWorkspaceClientError::WorkerCreateApi(error),
     }
 }

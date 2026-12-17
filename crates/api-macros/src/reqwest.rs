@@ -537,6 +537,25 @@ impl ReceivedResponse {
             })
     }
 
+    pub fn require_error_media(&self, declared: &[&str]) -> Result<(), ClientFailure> {
+        let media = self
+            .content_type()?
+            .split(';')
+            .next()
+            .unwrap_or_default()
+            .trim();
+        if declared
+            .iter()
+            .any(|value| media.eq_ignore_ascii_case(value))
+        {
+            Ok(())
+        } else {
+            Err(ClientFailure::UnsupportedErrorResponse {
+                status: self.status.as_u16(),
+            })
+        }
+    }
+
     /// Decode without promoting received data to a public projection or execution result.
     /// Transport collection and contract budgets are enforced independently.
     #[cfg(feature = "error-contract")]

@@ -79,14 +79,13 @@ impl BackendWorkspaceProductClient {
                 >,
             >,
     {
-        self.generated_normalized(operation, crate::backend_workspace::server_client_error)
+        self.generated_normalized(operation, BackendWorkspaceClientError::ServerApi)
     }
 
     fn generated_normalized<T, E, F, Fut>(
         &self,
         operation: F,
         normalize: impl FnOnce(
-            &BackendApiClient,
             server_api::client_support::ClientError<E>,
         ) -> BackendWorkspaceClientError,
     ) -> Result<T, BackendWorkspaceClientError>
@@ -101,9 +100,7 @@ impl BackendWorkspaceProductClient {
             .enable_all()
             .build()
             .map_err(|error| BackendWorkspaceClientError::InvalidTarget(error.to_string()))?;
-        runtime
-            .block_on(operation(client))
-            .map_err(|error| normalize(&self.api, error))
+        runtime.block_on(operation(client)).map_err(normalize)
     }
 
     pub fn read_ticket_link_summary(
@@ -357,9 +354,7 @@ impl BackendWorkspaceProductClient {
                 runtime_id.to_string(),
                 request.clone(),
             ))
-            .map_err(|error| {
-                crate::backend_workspace::runtime_management_client_error(&self.api, error)
-            })
+            .map_err(BackendWorkspaceClientError::RuntimeManagementApi)
     }
 
     pub fn list_subjektiv_subjects(
@@ -489,7 +484,7 @@ impl BackendWorkspaceProductClient {
         let workspace_id = self.workspace_id.clone();
         let response: BrowserCreateWorkerResponse = self.generated_normalized(move |client| async move {
             client.workspace_worker_create(workspace_id, request).await
-        }, crate::backend_workspace::worker_create_client_error)?;
+        }, BackendWorkspaceClientError::WorkerCreateApi)?;
         Ok(format!(
             "Started Intake Worker {}/{} for Ticket {ticket_id}",
             response.runtime_id, response.worker_id
@@ -824,7 +819,7 @@ impl TicketBackend for BackendWorkspaceProductClient {
     }
 }
 fn ticket_client_error(error: BackendWorkspaceClientError) -> TicketError {
-    TicketError::Sqlite(format!("Backend request failed: {error}"))
+    TicketError::BackendRequest(error.to_string())
 }
 
 fn ticket_reference(id: &TicketIdOrSlug) -> String {
@@ -901,6 +896,112 @@ mod tests {
         status: &str,
         body: &str,
     ) -> (String, mpsc::Receiver<String>, thread::JoinHandle<()>) {
+        response_with_media(status, "application/json", body)
+    }
+
+    #[test]
+    fn intake_preflight_preserves_distinct_control_problems_on_the_same_status() {
+        use server_api::control_failure::{RuntimeControlCause as Cause, control_problem};
+        for cause in [Cause::AuthorizationFailed, Cause::WorkspaceBindingMismatch] {
+            let problem = control_problem(cause).unwrap();
+            let (base_url, _requests, handle) = response_with_media(
+                "403 Forbidden",
+                problem.content_type,
+                std::str::from_utf8(&problem.body).unwrap(),
+            );
+            let client = BackendWorkspaceProductClient::new_with_access_token(
+                base_url,
+                "workspace-a",
+                "private",
+            )
+            .unwrap();
+            let error = client.launch_ticket_intake("T-1").unwrap_err();
+            handle.join().unwrap();
+            assert_eq!(
+                error.to_string(),
+                format!("HTTP 403: Runtime control: {}", cause.reason())
+            );
+        }
+    }
+
+    // Connect the CLI TicketBackend adapter (including the shared dashboard
+    // list method) to the generated HTTP codec. Only the remote response is substituted.
+    #[test]
+    fn ticket_list_distinguishes_closed_rejections_without_echoing_received_text() {
+        let auth = r#"{"error":"Unauthorized","message":"authentication required"}"#;
+        let host = r#"{"error":"Unauthorized","message":"private","authorization":{"classification":"denied","reason":"replay","verification":"request_verified","request_ref":"01968f08-2122-7000-8000-000000000001"}}"#;
+        let inconsistent = host.replace("request_verified", "unverified");
+        let json = "application/json; charset=utf-8";
+        for (status, media, body, expected) in [
+            ("401 Unauthorized", json, auth, "yoi login"),
+            (
+                "401 Unauthorized",
+                json,
+                host,
+                "replay (request_verified), request 01968f08-2122-7000-8000-000000000001",
+            ),
+            (
+                "401 Unauthorized",
+                json,
+                inconsistent.as_str(),
+                "cause unverified",
+            ),
+            ("401 Unauthorized", "text/html", auth, "unsupported"),
+            (
+                "401 Unauthorized",
+                "application/problem+json",
+                auth,
+                "unsupported",
+            ),
+            (
+                "401 Unauthorized",
+                "application/json\r\nContent-Type: text/html",
+                auth,
+                "more than once",
+            ),
+            ("403 Forbidden", json, auth, "cause unverified"),
+            (
+                "403 Forbidden",
+                json,
+                r#"{"error":"Forbidden","message":"Workspace membership required"}"#,
+                "membership required",
+            ),
+            (
+                "403 Forbidden",
+                json,
+                r#"{"error":"Forbidden","message":"Workspace settings require the owner account"}"#,
+                "owner required",
+            ),
+            (
+                "403 Forbidden",
+                json,
+                r#"{"error":"Forbidden","message":"private"}"#,
+                "cause unverified",
+            ),
+        ] {
+            let (base_url, _requests, handle) = response_with_media(status, media, body);
+            let client = BackendWorkspaceProductClient::new_with_access_token(
+                base_url,
+                "workspace-a",
+                "private",
+            )
+            .unwrap();
+            let text = TicketBackend::list(&client, TicketListQuery::active())
+                .unwrap_err()
+                .to_string();
+            handle.join().unwrap();
+            assert!(text.contains(&status[..3]) && text.contains(expected));
+            assert_eq!(text.contains("login"), expected == "yoi login");
+            assert!(!text.contains("private") && !text.contains("SQLite"));
+        }
+    }
+
+    fn response_with_media(
+        status: &str,
+        media: &str,
+        body: &str,
+    ) -> (String, mpsc::Receiver<String>, thread::JoinHandle<()>) {
+        let media = media.to_owned();
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let address = listener.local_addr().unwrap();
         let status = status.to_string();
@@ -911,7 +1012,7 @@ mod tests {
             sender.send(read_http_request(&mut stream)).unwrap();
             write!(
                 stream,
-                "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                "HTTP/1.1 {status}\r\nContent-Type: {media}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
                 body.len()
             )
             .unwrap();

@@ -146,6 +146,8 @@ pub enum TicketError {
         "ticket operation key `{operation_key}` was reused with a different request fingerprint"
     )]
     OperationFingerprintMismatch { operation_key: String },
+    #[error("Backend request failed: {0}")]
+    BackendRequest(String),
     #[error("SQLite ticket backend error: {0}")]
     Sqlite(String),
     #[error("ticket parse error in {path}: {message}")]

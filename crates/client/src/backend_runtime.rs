@@ -264,8 +264,10 @@ impl fmt::Display for BackendRuntimeClientError {
             Self::InvalidTarget(message) => f.write_str(message),
             Self::Api(error) => write!(f, "{error}"),
             Self::SessionApi(error) => write!(f, "{error}"),
-            Self::ContractApi(error) => write!(f, "{error}"),
-            Self::WorkerCreateApi(error) => write!(f, "{error}"),
+            Self::ContractApi(error) => crate::backend_workspace::display_repository(error, f),
+            Self::WorkerCreateApi(error) => {
+                crate::backend_workspace::display_worker_create(error, f)
+            }
             Self::Http(error) => write!(f, "{error}"),
             Self::Protocol(message) => f.write_str(message),
         }
@@ -345,6 +347,7 @@ fn runtime_server_api_client(
         })
         .response_body_limit(WORKER_SESSION_RESPONSE_LIMIT)
         .build()
+        .map(|client| client.check_error_media_for(&[401, 403]))
         .map_err(|error| BackendRuntimeClientError::Protocol(error.to_string()))
 }
 

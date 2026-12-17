@@ -221,7 +221,14 @@ fn draw(frame: &mut Frame<'_>, app: &BackendDashboard) {
         .constraints([
             Constraint::Length(3),
             Constraint::Min(5),
-            Constraint::Length(4),
+            // Leave room for a wrapped cause and request reference on reload.
+            Constraint::Length(
+                if app.status.len() > frame.area().width.saturating_sub(2) as usize {
+                    6
+                } else {
+                    4
+                },
+            ),
         ])
         .split(frame.area());
     frame.render_widget(
@@ -284,6 +291,28 @@ fn focus_style(focused: bool) -> Style {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn reload_shows_the_wrapped_host_request_reference() {
+        let reference = "01968f08-2122-7000-8000-000000000001";
+        let app = BackendDashboard {
+            workspace_id: "fixture".into(),
+            tickets: vec![],
+            selected_ticket: 0,
+            status: format!(
+                "Backend reload failed: HTTP 401: Host: replay (request_verified), request {reference}"
+            ),
+        };
+        let mut terminal = Terminal::new(ratatui::backend::TestBackend::new(80, 24)).unwrap();
+        terminal.draw(|frame| draw(frame, &app)).unwrap();
+        let screen: String = terminal
+            .backend()
+            .buffer()
+            .content()
+            .iter()
+            .map(|cell| cell.symbol())
+            .collect();
+        assert!(screen.contains(reference));
+    }
     use super::*;
 
     #[test]

@@ -39134,6 +39134,7 @@ impl From<Error> for ApiError {
                     | ticket::TicketError::PathEscapesRoot { .. } => "invalid_ticket_request",
                     ticket::TicketError::Io { .. }
                     | ticket::TicketError::Parse { .. }
+                    | ticket::TicketError::BackendRequest(_)
                     | ticket::TicketError::Sqlite(_) => "ticket_backend_error",
                 }
                 .to_string(),

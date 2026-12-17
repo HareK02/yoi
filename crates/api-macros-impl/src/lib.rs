@@ -1955,10 +1955,14 @@ fn reqwest_adapter_tokens(
                     ))?
             }
         };
+        let additional_error_media = &operation.additional_error_content_types;
         let public_error = match operation.error_body.as_ref() {
             Some(_) => quote! {
                 if (400..=599).contains(&__actual) {
                     let __status = __response.status();
+                    if self.checked_error_statuses.contains(&__actual) {
+                        __response.require_error_media(&["application/json", #(#additional_error_media),*])?;
+                    }
                     let __error = #public_error_decode;
                     return ::core::result::Result::Err(
                         #api_crate::reqwest::ClientError::public(__status, __error),
@@ -1999,6 +2003,7 @@ fn reqwest_adapter_tokens(
         #[doc = concat!("Typed Reqwest client for [`", stringify!(#trait_ident), "`].")]
         #visibility struct #client_ident<A = #api_crate::reqwest::NoAuthorizer> {
             core: #api_crate::reqwest::ClientCore<A>,
+            checked_error_statuses: &'static [u16],
         }
 
         impl #client_ident<#api_crate::reqwest::NoAuthorizer> {
@@ -2030,7 +2035,13 @@ fn reqwest_adapter_tokens(
 
         impl<A> #client_ident<A> {
             pub fn from_core(core: #api_crate::reqwest::ClientCore<A>) -> Self {
-                Self { core }
+                Self { core, checked_error_statuses: &[] }
+            }
+
+            /// Require a single declared error media type before interpreting selected responses.
+            pub fn check_error_media_for(mut self, statuses: &'static [u16]) -> Self {
+                self.checked_error_statuses = statuses;
+                self
             }
         }
 
