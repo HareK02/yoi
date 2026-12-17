@@ -6868,13 +6868,31 @@ where
                 return WorkerExecutionResult::errored(WorkerExecutionOperation::Stop, message);
             }
         }
+        // Capture the same operation's joined scope before committing
+        // deactivation. If proof cannot be read, keep the execution owner;
+        // removing it would turn a transient proof failure into lost evidence.
+        let termination = match operation_id {
+            Some(operation_id) => match execution.tasks.termination(worker_ref, operation_id) {
+                Some(proof) => Some(proof),
+                None => {
+                    return WorkerExecutionResult::errored(
+                        WorkerExecutionOperation::Stop,
+                        "actual scope termination is unproven; execution owner retained",
+                    );
+                }
+            },
+            None => None,
+        };
         // External consumers may retain a closed handle indefinitely. Weak
         // shared-state liveness is not evidence of a published execution.
         if let Err(message) = self
             .factory
             .deactivate_stopped_controller(worker_ref, &execution.handle)
         {
-            return WorkerExecutionResult::errored(WorkerExecutionOperation::Stop, message);
+            let mut result =
+                WorkerExecutionResult::errored(WorkerExecutionOperation::Stop, message);
+            result.termination = termination;
+            return result;
         }
 
         match self.workers.lock() {
@@ -6882,17 +6900,18 @@ where
                 workers.remove(worker_ref);
             }
             Err(_) => {
-                return WorkerExecutionResult::errored(
+                let mut result = WorkerExecutionResult::errored(
                     WorkerExecutionOperation::Stop,
                     "worker adapter registry lock is poisoned; cleanup commit remains retryable",
                 );
+                result.termination = termination;
+                return result;
             }
         }
         let mut result = startup_stop_result
             .unwrap_or_else(|| WorkerExecutionResult::accepted(WorkerExecutionOperation::Stop));
         result.outcome = crate::execution::WorkerExecutionOutcome::Accepted;
-        result.termination = operation_id
-            .and_then(|operation_id| execution.tasks.termination(worker_ref, operation_id));
+        result.termination = termination;
         result
     }
 }
@@ -15117,6 +15136,95 @@ mod tests {
             runtime.execution_termination(&worker.worker_ref).unwrap(),
             Some(termination.clone())
         );
+    }
+
+    struct HoldAdmissionAfterDeactivation {
+        inner: MockFactory,
+        admission: Mutex<Option<Arc<tokio::sync::Mutex<Option<RuntimeShutdownAdmission>>>>>,
+        held: Mutex<Option<tokio::sync::OwnedMutexGuard<Option<RuntimeShutdownAdmission>>>>,
+    }
+
+    #[async_trait]
+    impl RuntimeWorkerFactory for HoldAdmissionAfterDeactivation {
+        async fn spawn_controller(
+            &self,
+            request: WorkerExecutionSpawnRequest,
+        ) -> Result<RuntimeWorkerController, RuntimeRestoreFailure> {
+            self.inner.spawn_controller(request).await
+        }
+
+        async fn prepare_restore(
+            &self,
+            request: WorkerExecutionRestoreRequest,
+        ) -> Result<Box<dyn RuntimeRestoreCandidate>, RuntimeRestoreFailure> {
+            self.inner.prepare_restore(request).await
+        }
+
+        fn deactivate_stopped_controller(
+            &self,
+            _worker_ref: &WorkerRef,
+            _handle: &WorkerHandle,
+        ) -> Result<(), String> {
+            // Model a concurrent read of the already-settled admission record
+            // at the last possible point, after real Controller exit and join.
+            let admission = self.admission.lock().unwrap().take().unwrap();
+            *self.held.lock().unwrap() = Some(admission.try_lock_owned().unwrap());
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn stop_retains_exact_joined_proof_before_deactivating_controller() {
+        require_restore_test_environment();
+        let root = tempfile::tempdir_in(".").unwrap();
+        let factory = HoldAdmissionAfterDeactivation {
+            inner: MockFactory {
+                client: MockClient::new(vec![]),
+                runtime_base: PathBuf::from(root.path().file_name().unwrap()).join("controllers"),
+                cwd: fs::canonicalize(root.path()).unwrap(),
+                store_dir: root.path().join("sessions"),
+                worker_metadata_dir: root.path().join("metadata"),
+                observed_cwds: Arc::default(),
+                observed_workspace_clients: Arc::default(),
+            },
+            admission: Mutex::new(None),
+            held: Mutex::new(None),
+        };
+        let backend = Arc::new(WorkerRuntimeExecutionBackend::new(factory).unwrap());
+        let runtime = EmbeddedRuntime::with_execution_backend(
+            crate::RuntimeOptions::default(),
+            backend.clone(),
+        )
+        .unwrap();
+        runtime.store_config_bundle(test_bundle()).unwrap();
+        let worker = runtime
+            .create_worker(create_request("joined proof"))
+            .unwrap();
+        let execution = backend.workers.lock().unwrap()[&worker.worker_ref].clone();
+        *backend.factory.admission.lock().unwrap() =
+            Some(execution.tasks.shutdown_admission.clone());
+        let stopped = runtime.stop_worker(&worker.worker_ref, None);
+        let held = backend.factory.held.lock().unwrap().take();
+        assert!(
+            held.is_some(),
+            "deactivation must run with the observation held"
+        );
+        let stopped = stopped.expect("clean joined Stop must not lose proof in deactivation");
+        let proof = runtime
+            .execution_termination(&worker.worker_ref)
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            stopped.lifecycle,
+            crate::catalog::WorkerLifecycleState::Stopped
+        );
+        let receipts = backend.completed_stops.lock().unwrap();
+        let receipt = &receipts[&worker.worker_ref];
+        assert_eq!(receipt, &proof);
+        assert!(proof.confirms_scope_shutdown(&worker.worker_ref, receipt.stop_operation_id));
+        assert_eq!(proof.execution_id, execution.tasks.execution_id);
+        assert!(proof.shutdown_command_id.is_some());
+        assert!(backend.workers.lock().unwrap().is_empty());
     }
 
     fn core_filesystem_tool_names() -> BTreeSet<&'static str> {
