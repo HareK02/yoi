@@ -1,3 +1,4 @@
+import { browserSession } from "#lib/workspace/auth/session-state.ts";
 import { loadJson, workspaceApiPath } from "#lib/workspace/api/http.ts";
 import {
   loadWorkspaceRepositoryDetail,
@@ -9,6 +10,8 @@ import { deferPage } from "#lib/workspace/navigation/deferred.ts";
 
 export const load = deferPage(
   async ({ fetch, params }: Parameters<PageLoad>[0]) => {
+    const session = browserSession.snapshot;
+    const generation = browserSession.verifiedGeneration;
     const workspaceId = params.workspaceId;
     const repositoryKey = params.repositoryKey;
     const [repositoryResult, logResult, runtimesResult] = await Promise.all([
@@ -39,6 +42,11 @@ export const load = deferPage(
     }
 
     return {
+      workspaceId,
+      generation,
+      authentication: session.kind === "ready"
+        ? session.value.authentication_reference
+        : null,
       repositoryKey,
       repository,
       repositoryError,

@@ -152,7 +152,6 @@ Deno.test("no-op choices during an unknown save preserve the full request and le
     observed = link("1", "9", "intervening-operation");
     await h.controller.readParent();
     await h.controller.change(summary("9"), "unused-same-parent-key");
-    h.controller.useRefreshedObservation();
     assert(sent.length === 1 && writes === retainedWrites);
     assert(JSON.stringify([...entries]) === retained);
     assert(JSON.stringify(h.state.pending) === pending);
@@ -191,7 +190,6 @@ Deno.test("unknown parent save retains exact key body and expected observation a
   await h.controller.select("ws", "2", link("2"), true);
   await h.controller.select("ws", "1", link("1"), true);
   assert(h.state.pending && h.state.reconciled);
-  h.controller.useRefreshedObservation();
   assert(h.state.pending);
   await h.controller.change(null, "must-not-send");
   assert(sent.length === 1);
@@ -222,10 +220,8 @@ Deno.test("permission and CAS rejections never report success or automatically r
         ? h.state.parent === null
         : h.state.parent?.observation.parent_ticket_id === null,
     );
-    h.controller.useRefreshedObservation();
     assert(h.state.pending);
     await h.controller.readParent();
-    h.controller.useRefreshedObservation();
     assert(!h.state.pending && !h.state.saved);
   }
 });
@@ -245,7 +241,6 @@ Deno.test("rejection after an ambiguous send cannot discard that earlier unknown
   await h.controller.change(summary("8"), "same-key");
   await h.controller.retry();
   await h.controller.readParent();
-  h.controller.useRefreshedObservation();
   assert(h.state.pending && !h.state.pending.rejected && !h.state.saved);
 });
 Deno.test("parent children and search responses from an old A epoch cannot overwrite A after ABA navigation", async () => {
@@ -346,21 +341,35 @@ Deno.test("tab-session retained request survives component remount without rebas
   await next.controller.retry();
   assert(sent[0] === sent[1] && !next.state.pending && entries.size === 0);
 });
-Deno.test("unreadable request retention fails closed before any parent mutation", async () => {
-  let sends = 0;
-  const h = harness({
-    set: async () => {
-      ++sends;
-      return link("1");
-    },
-  }, {
-    getItem: () => "corrupt",
-    setItem: () => {},
-    removeItem: () => {},
-  });
-  await h.controller.select("ws", "1", link("1"), true);
-  await h.controller.change(summary("8"), "do-not-send");
-  assert(h.state.retentionError && sends === 0);
+Deno.test("unavailable tab storage neither gates a parent change nor loses its duplicate guard", async () => {
+  for (const read of [() => "corrupt", () => { throw new Error("denied"); }]) {
+    const sent: string[] = [];
+    let reads = 0;
+    const h = harness({
+      parent: async () => {
+        reads++;
+        return reads > 1 ? link("1", "8", "first") : link("1");
+      },
+      set: async (operation) => {
+        sent.push(operation.body!);
+        if (sent.length === 1) throw new TypeError("lost");
+        return link("1", "9", "second");
+      },
+    }, {
+      getItem: read,
+      setItem: () => { throw new Error("quota"); },
+      removeItem: () => { throw new Error("denied"); },
+    });
+    await h.controller.select("ws", "1", link("1"), true);
+    await h.controller.change(summary("8"), "first");
+    await h.controller.change(summary("8"), "duplicate");
+    assert(h.state.retentionError && sent.length === 1 && reads === 1 && h.state.pending);
+    await h.controller.readParent();
+    assert(!h.state.pending && h.state.saved);
+    await h.controller.change(summary("9"), "second");
+    assert(sent.length === 2 && reads === 3 && h.state.saved);
+    assert(JSON.parse(sent[1]).expected.last_operation_key === "first");
+  }
 });
 Deno.test("ineligible parent actions cannot search or mutate even with visible links", async () => {
   let calls = 0;

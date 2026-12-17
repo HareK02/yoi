@@ -5,10 +5,9 @@
     RepositorySshConnectionProbeResponse
   } from '#lib/generated/repository-api.ts';
   import { parseRepositorySshHostTrust } from '#lib/workspace/api/repository-access.ts';
-  import { formatDate, workspaceApiPath, workspaceRoute } from '#lib/workspace/api/http.ts';
-  import { goto } from '$app/navigation';
+  import { formatDate, workspaceApiPath } from '#lib/workspace/api/http.ts';
+  import { browserSession } from '#lib/workspace/auth/session-state.ts';
   import RepositoryUnregister from '#lib/workspace/repositories/RepositoryUnregister.svelte';
-  import { recordUnregisteredNotice } from '#lib/workspace/repositories/unregister.ts';
   import { parseRepositorySshConnectionProbeResponse } from '#lib/workspace/api/workspace-model.ts';
   import {
     changeRepositorySshProbeRuntime,
@@ -20,22 +19,11 @@
   type PageData = ResolvedPageData<GeneratedPageData>;
 
   let { data }: { data: PageData } = $props();
-  let selectedUnregisterKey = $state<string | null>(null);
-  let unregisterLocked = $state(true);
-  let registrationRemoved = $state(false);
-  let navigationError = $state<string | null>(null);
-  const canUnregister = $derived(data.workspace.permissions.manage_repositories);
-  async function unregistered(key: string): Promise<void> {
-    registrationRemoved = true;
-    recordUnregisteredNotice(data.workspace.workspace_id, key);
-    try {
-      await goto(workspaceRoute(data.workspace.workspace_id, '/settings/repositories'), { invalidateAll: true });
-    } catch {
-      navigationError = 'The saved registration was unregistered, but navigation failed. Open Repository registrations to see current registrations; a later registration under the same key is not affected.';
-    }
-  }
-  function closeUnregister() {
-    document.getElementById('unregister-repository')?.focus();
+  function canUnregister() {
+    return data.workspace.permissions.manage_repositories && data.workspace.workspace_id === data.workspaceId &&
+      data.repository?.workspace_id === data.workspaceId && data.repository.item.repository_key === data.repositoryKey &&
+      data.generation !== null && data.generation === browserSession.verifiedGeneration &&
+      $browserSession.kind === 'ready' && $browserSession.value.authentication_reference === data.authentication;
   }
 
   let selectedRuntimeId = $state('');
@@ -143,23 +131,13 @@
   <title>{data.repository?.item.repository_key ?? data.repositoryKey} · Repository</title>
 </svelte:head>
 
-<nav class="repository-registration-navigation" aria-label="Repository registration">
-  <a href={workspaceRoute(data.workspace.workspace_id, '/settings/repositories')}>Repository registrations</a>
-  {#if data.repository && canUnregister && !registrationRemoved}
-    <button id="unregister-repository" class="workspace-secondary-button" type="button" disabled={unregisterLocked} aria-expanded={selectedUnregisterKey !== null} onclick={() => selectedUnregisterKey = data.repository!.item.repository_key}>Unregister Repository…</button>
-  {/if}
-</nav>
-{#if navigationError}<p role="alert">{navigationError}</p>{/if}
-{#key data.workspace.workspace_id}
+{#key JSON.stringify([data.workspaceId, data.repositoryKey, data.repository?.registration_id, data.generation, data.authentication])}
   <RepositoryUnregister
-    workspaceId={data.workspace.workspace_id}
-    displayedKey={data.repositoryKey}
-    displayedRegistration={data.repository?.registration_id ?? null}
+    workspaceId={data.workspaceId}
+    repositoryKey={data.repositoryKey}
+    registration={data.repository?.registration_id ?? null}
+    authentication={data.authentication}
     canManage={canUnregister}
-    bind:selectedKey={selectedUnregisterKey}
-    bind:locked={unregisterLocked}
-    onUnregistered={unregistered}
-    onClose={closeUnregister}
   />
 {/key}
 
@@ -309,22 +287,3 @@
     <p>Loading repository commits…</p>
   {/if}
 </section>
-
-<style>
-  .repository-registration-navigation {
-    display: flex;
-    align-items: center;
-    justify-content: space-between;
-    flex-wrap: wrap;
-    gap: var(--space-3);
-    margin-block-end: var(--space-4);
-  }
-  .repository-registration-navigation a {
-    color: var(--text-strong);
-    text-underline-offset: 0.15em;
-  }
-  .repository-registration-navigation a:focus-visible {
-    outline: 2px solid var(--accent);
-    outline-offset: 2px;
-  }
-</style>
