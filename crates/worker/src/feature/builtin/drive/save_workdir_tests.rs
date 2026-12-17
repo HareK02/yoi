@@ -7,6 +7,13 @@ use tempfile::TempDir;
 use workdir::*;
 
 const PRIVATE: &str = "private-source";
+const CWD: &str = "private-subdir";
+
+fn source_dir() -> TempDir {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::create_dir(dir.path().join(CWD)).unwrap();
+    dir
+}
 
 #[derive(Debug, Clone, Copy)]
 enum Fault {
@@ -95,7 +102,7 @@ impl WorkdirSession for Source {
 async fn save(client: Arc<Client>, dir: &TempDir, path: &str, fault: Fault) -> ToolResult {
     let scope = manifest::Scope::from_config(
         &serde_json::from_value(json!({
-            "allow": [{"target": dir.path().join(PRIVATE), "permission": "read"}]
+            "allow": [{"target": dir.path().join(CWD).join(PRIVATE), "permission": "read"}]
         }))
         .unwrap(),
     )
@@ -108,9 +115,10 @@ async fn save(client: Arc<Client>, dir: &TempDir, path: &str, fault: Fault) -> T
     );
     let router = Arc::new(WorkdirSessionRouter::new());
     router
-        .attach(
+        .attach_at_cwd(
             WorkdirAttachmentAlias::new("source").unwrap(),
             Arc::new(Source { local, fault }),
+            WorkdirPath::new(CWD).unwrap(),
         )
         .unwrap();
     let _lease = if matches!(fault, Fault::Exclusive) {
@@ -139,9 +147,9 @@ async fn save(client: Arc<Client>, dir: &TempDir, path: &str, fault: Fault) -> T
 
 #[tokio::test]
 async fn interrupted_source_reads_disclose_only_safe_causes_and_never_dispatch() {
-    let dir = tempfile::tempdir().unwrap();
-    std::fs::write(dir.path().join(PRIVATE), b"private-body").unwrap();
-    std::fs::File::create(dir.path().join("private-denied"))
+    let dir = source_dir();
+    std::fs::write(dir.path().join(CWD).join(PRIVATE), b"private-body").unwrap();
+    std::fs::File::create(dir.path().join(CWD).join("private-denied"))
         .unwrap()
         .set_len(DRIVE_FILE_MAX_BYTES as u64 + 1)
         .unwrap();
@@ -158,7 +166,7 @@ async fn interrupted_source_reads_disclose_only_safe_causes_and_never_dispatch()
         (PRIVATE, Fault::None, "source_read_limit"),
     ] {
         if reason == "source_read_limit" {
-            std::fs::File::create(dir.path().join(PRIVATE))
+            std::fs::File::create(dir.path().join(CWD).join(PRIVATE))
                 .unwrap()
                 .set_len(DRIVE_FILE_MAX_BYTES as u64 + 1)
                 .unwrap();
@@ -188,8 +196,8 @@ async fn interrupted_source_reads_disclose_only_safe_causes_and_never_dispatch()
 
 #[tokio::test]
 async fn upload_response_loss_checks_only_the_original_receipt_without_repeating() {
-    let dir = tempfile::tempdir().unwrap();
-    std::fs::write(dir.path().join(PRIVATE), b"abcde").unwrap();
+    let dir = source_dir();
+    std::fs::write(dir.path().join(CWD).join(PRIVATE), b"abcde").unwrap();
     for (lose, hide) in [(false, false), (true, false), (true, true)] {
         let client = Client::new();
         {
@@ -225,8 +233,8 @@ async fn upload_response_loss_checks_only_the_original_receipt_without_repeating
 
 #[tokio::test]
 async fn destination_denial_is_not_a_source_failure_and_never_uploads() {
-    let dir = tempfile::tempdir().unwrap();
-    std::fs::write(dir.path().join(PRIVATE), b"private-body").unwrap();
+    let dir = source_dir();
+    std::fs::write(dir.path().join(CWD).join(PRIVATE), b"private-body").unwrap();
     let client = Client::new();
     client.0.lock().unwrap().write = false;
     let result = save(client.clone(), &dir, PRIVATE, Fault::None).await;
