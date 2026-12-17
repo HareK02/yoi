@@ -59,7 +59,7 @@ function fixture(timeoutMs = 10000) {
   return { sent, client, model, reply, read, reconcile };
 }
 
-Deno.test("correlated list/get and a successful write gate run without optimistic effective state", async () => {
+Deno.test("correlated list/get and a successful write do not optimistically change the effective model", async () => {
   const f = fixture();
   const refreshing = f.model.refresh();
   await Promise.resolve();
@@ -76,14 +76,10 @@ Deno.test("correlated list/get and a successful write gate run without optimisti
   equal(f.model.snapshot().ready, false);
   f.reply(f.sent[0], { kind: "listed", settings: [descriptor] });
   await refreshing;
-  equal(await f.model.beforeRun(), true);
+  equal(f.model.snapshot().ready, true);
   const setting = f.model.select("catalog/second");
-  let continued = false;
-  const run = f.model.beforeRun().then((ready) => {
-    continued = ready;
-  });
   await Promise.resolve();
-  equal(continued, false);
+  equal(f.model.snapshot().busy, true);
   equal(f.model.snapshot().current?.effective, "catalog/first");
   const method = f.sent.at(-1)!;
   ok(method.method === "config_set");
@@ -99,13 +95,11 @@ Deno.test("correlated list/get and a successful write gate run without optimisti
   });
   await f.reconcile({ ...initial, state_sequence: 1, pending: "catalog/second" });
   await setting;
-  await run;
-  equal(continued, true);
   equal(f.model.snapshot().current?.effective, "catalog/first");
   equal(f.model.snapshot().current?.pending, "catalog/second");
 });
 
-Deno.test("rejected config writes cannot release a waiting run; refresh explicitly reconciles", async () => {
+Deno.test("rejected config writes keep the previous model until refresh", async () => {
   for (
     const code of [
       "unknown_key",
@@ -120,7 +114,6 @@ Deno.test("rejected config writes cannot release a waiting run; refresh explicit
     const f = fixture();
     await f.read();
     const setting = f.model.select("catalog/second");
-    const run = f.model.beforeRun();
     await Promise.resolve();
     f.reply(f.sent.at(-1)!, {
       kind: "rejected",
@@ -128,24 +121,21 @@ Deno.test("rejected config writes cannot release a waiting run; refresh explicit
       message: "Not accepted",
     });
     await setting;
-    equal(await run, false);
     equal(f.model.snapshot().current, initial);
     match(f.model.snapshot().error!, new RegExp(code));
-    equal(await f.model.beforeRun(), false);
+    equal(f.model.snapshot().ready, false);
     await f.read();
-    equal(await f.model.beforeRun(), true);
+    equal(f.model.snapshot().ready, true);
   }
 });
 
-Deno.test("lost config replies block runs and late/old-connection replies cannot overwrite refreshed state", async () => {
+Deno.test("lost replies and late/old-connection replies cannot overwrite refreshed state", async () => {
   const f = fixture(5);
   await f.read();
   const setting = f.model.select("catalog/second");
   await Promise.resolve();
   const lost = f.sent.at(-1)!;
-  const run = f.model.beforeRun();
   await setting;
-  equal(await run, false);
   match(f.model.snapshot().error!, /unknown/);
   f.reply(lost, {
     kind: "value",
@@ -155,11 +145,10 @@ Deno.test("lost config replies block runs and late/old-connection replies cannot
   const reconnected = { ...initial, state_sequence: 2, effective: "catalog/second" };
   await f.read(reconnected);
   equal(f.model.snapshot().current, reconnected);
-  equal(await f.model.beforeRun(), true);
+  equal(f.model.snapshot().ready, true);
   const next = f.model.select("catalog/first");
   await Promise.resolve();
   const old = f.sent.at(-1)!;
-  const waiting = f.model.beforeRun();
   f.model.disconnect(true);
   const newRead = f.read(initial);
   f.reply(old, {
@@ -167,7 +156,6 @@ Deno.test("lost config replies block runs and late/old-connection replies cannot
     state: { ...initial, state_sequence: 3, pending: "catalog/first" },
   });
   await next;
-  equal(await waiting, false);
   await newRead;
   equal(f.model.snapshot().current, initial);
 });
@@ -199,61 +187,59 @@ Deno.test("reselection uses accepted state_sequence and choosing effective reque
   }
 });
 
-Deno.test("read-only/catalog restrictions prevent local writes; owner failures and unsafe state sequences block runs", async () => {
+Deno.test("read-only/catalog restrictions prevent local writes; owner failures and unsafe state sequences are reported", async () => {
   const f = fixture();
   await f.read(initial, false);
   const length = f.sent.length;
   await f.model.select("catalog/second");
   equal(f.sent.length, length);
-  equal(await f.model.beforeRun(), true);
+  equal(f.model.snapshot().ready, true);
   await f.read();
   const afterRead = f.sent.length;
   await f.model.select("invented-model");
   equal(f.sent.length, afterRead);
   await f.read({ ...initial, failure: "Client preparation failed" });
-  equal(await f.model.beforeRun(), false);
+  equal(f.model.snapshot().current?.failure, "Client preparation failed");
   equal(f.model.snapshot().current?.effective, "catalog/first");
   await f.read({ ...initial, failure: "" });
-  equal(await f.model.beforeRun(), false);
+  equal(f.model.snapshot().current?.failure, "");
   await f.read({ ...initial, state_sequence: Number.MAX_SAFE_INTEGER + 1 });
-  equal(await f.model.beforeRun(), false);
+  equal(f.model.snapshot().ready, false);
   match(f.model.snapshot().error!, /state sequence/);
 });
 
-Deno.test("a committed change during a write triggers a fresh read before continuing", async () => {
+Deno.test("a committed change during a write triggers a fresh read", async () => {
   const f = fixture();
   await f.read();
   const setting = f.model.select("catalog/second");
   await Promise.resolve();
   const writing = f.sent.at(-1)!;
   void f.model.refresh();
-  const run = f.model.beforeRun();
   f.reply(writing, {
     kind: "value",
     state: { ...initial, state_sequence: 1, pending: "catalog/second" },
   });
   await f.reconcile({ ...initial, state_sequence: 1, pending: "catalog/second" });
   await setting;
-  // The event-triggered read follows the write and must settle before a run.
+  // The event-triggered read follows the write.
   await Promise.resolve();
   f.reply(f.sent.at(-1)!, {
     kind: "value",
     state: { ...initial, state_sequence: 2, effective: "catalog/second" },
   });
   f.reply(f.sent.at(-2)!, { kind: "listed", settings: [descriptor] });
-  equal(await run, true);
+  // Let both responses and the queued refresh settle.
+  await new Promise((resolve) => setTimeout(resolve, 0));
+  equal(f.model.snapshot().ready, true);
   equal(f.model.snapshot().current?.effective, "catalog/second");
   equal(f.model.snapshot().current?.pending, null);
 });
 
-Deno.test("an old acceptance receipt cannot replace newer state or release a run before a fresh get", async () => {
+Deno.test("an old acceptance receipt cannot replace newer state before a fresh get", async () => {
   const f = fixture();
   await f.read({ ...initial, state_sequence: 4 });
   const setting = f.model.select("catalog/second");
-  let ready: boolean | undefined;
-  const run = f.model.beforeRun().then((value) => {
-    ready = value;
-  });
+
   await Promise.resolve();
   f.reply(f.sent.at(-1)!, {
     kind: "value",
@@ -261,11 +247,10 @@ Deno.test("an old acceptance receipt cannot replace newer state or release a run
   });
   await Promise.resolve();
   equal(f.model.snapshot().current?.state_sequence, 4);
-  equal(ready, undefined);
+  equal(f.model.snapshot().busy, true);
   await f.reconcile({ ...initial, state_sequence: 5, effective: "catalog/second" });
   await setting;
-  await run;
-  equal(ready, true);
+  equal(f.model.snapshot().ready, true);
   equal(f.model.snapshot().current?.state_sequence, 5);
   equal(f.model.snapshot().current?.effective, "catalog/second");
 });

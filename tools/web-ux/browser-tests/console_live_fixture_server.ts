@@ -249,6 +249,9 @@ Deno.serve({ hostname: "127.0.0.1", port }, async (request) => {
   if (url.pathname.startsWith("/api/")) {
     requests.push({ method: request.method, path: url.pathname });
   }
+  if (url.pathname === `/api/w/${workspaceId}/user-notifications`) {
+    return json({ workspace_id: workspaceId, items: [], removed_ids: [], next_cursor: null, sync_cursor: "0" });
+  }
   if (url.pathname === "/api/workspaces") {
     return json([{
       workspace_id: workspaceId,
@@ -400,6 +403,8 @@ Deno.serve({ hostname: "127.0.0.1", port }, async (request) => {
                 ? { topic: "worker_protocol", data: { worker_id: workerId, events: [snapshot] } }
                 : selector.topic === "workspace_workdirs"
                 ? { topic: "workspace_workdirs", data: { workdirs: [] } }
+                : selector.topic === "user_notifications"
+                ? { topic: "user_notifications" }
                 : { topic: "workers", data: { workers: [] } },
             },
           },

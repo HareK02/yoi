@@ -876,7 +876,9 @@ Deno.test("Worker Console removes redundant chrome and uses shared alerts", asyn
         "padding: var(--space-3) var(--space-6) var(--space-4)",
       ) &&
       !page.includes("margin-inline: calc(-1 * var(--space-6))") &&
-      page.includes("import { pushWorkspaceAlert }") &&
+      page.includes('from "#lib/workspace/alerts/store.ts"') &&
+      page.includes('title: "Model settings"') &&
+      !page.includes("composer-model-status") &&
       page.includes('title: "Worker control"') &&
       !page.includes('aria-label="Rewind targets"') &&
       page.includes('pushWorkspaceAlert("error"') &&

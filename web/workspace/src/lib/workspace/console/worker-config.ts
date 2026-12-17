@@ -36,7 +36,7 @@ export class WorkerConfigClient {
         this.#pending.delete(id);
         reject(
           new Error(
-            "Configuration result unknown. Refresh model settings before sending or continuing.",
+            "Configuration result unknown. Refresh model settings.",
           ),
         );
       }, this.timeoutMs);
@@ -48,7 +48,7 @@ export class WorkerConfigClient {
         this.#pending.delete(id);
         reject(
           new Error(
-            "Configuration result unknown: connection unavailable. Refresh model settings before sending or continuing.",
+            "Configuration result unknown: connection unavailable. Refresh model settings.",
           ),
         );
       }
@@ -68,7 +68,7 @@ export class WorkerConfigClient {
       clearTimeout(pending.timer);
       pending.reject(
         new Error(
-          "Configuration result unknown: connection closed. Refresh model settings before sending or continuing.",
+          "Configuration result unknown: connection closed. Refresh model settings.",
         ),
       );
     }
@@ -201,7 +201,7 @@ export class WorkerModelSettings {
         );
       }
       // A ConfigSet retry receipt is the ORIGINAL acceptance, not a fresh read.
-      // Reconcile even a successful receipt before releasing Submit/continue.
+      // Refresh the picker from the current state, not the write receipt.
       const fresh = await this.client.request({
         method: "config_get",
         params: { request_id: crypto.randomUUID(), key: MODEL_CONFIG_KEY },
@@ -219,15 +219,6 @@ export class WorkerModelSettings {
     });
   }
 
-  async beforeRun(): Promise<boolean> {
-    const generation = this.#generation;
-    while (generation === this.#generation && this.#operation) {
-      await this.#operation;
-    }
-    return generation === this.#generation && this.#snapshot.ready &&
-      !this.#snapshot.error && this.#snapshot.current?.failure === null;
-  }
-
   #acceptState(state: ConfigState, descriptor: ConfigDescriptor): void {
     if (
       state.key !== MODEL_CONFIG_KEY || !Number.isSafeInteger(state.state_sequence) ||
@@ -235,7 +226,7 @@ export class WorkerModelSettings {
       (state.pending !== null && typeof state.pending !== "string")
     ) {
       throw new Error(
-        "Unsupported model state or state sequence. Refresh model settings before sending or continuing.",
+        "Unsupported model state or state sequence. Refresh model settings.",
       );
     }
     // A delayed older reply must not move a known state sequence backwards.
@@ -243,7 +234,7 @@ export class WorkerModelSettings {
       this.#snapshot.current && state.state_sequence < this.#snapshot.current.state_sequence
     ) {
       throw new Error(
-        "Stale model state. Refresh model settings before sending or continuing.",
+        "Stale model state. Refresh model settings.",
       );
     }
     this.#update({ descriptor, current: state, ready: true, error: null });

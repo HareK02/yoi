@@ -71,7 +71,8 @@ Deno.test("Worker model settings in the actual isolated Console", async () => {
               failure: null,
             };
             let writable = true;
-            let mode: "accept" | "hold" | "reject" | "failure" = "accept";
+            let mode: "accept" | "hold" | "reject" | "failure" | "timeout" =
+              "accept";
             let release: (() => void) | null = null;
             let emit: (event: unknown) => void = () => {
               throw new Error("Fixture socket not ready");
@@ -191,7 +192,9 @@ Deno.test("Worker model settings in the actual isolated Console", async () => {
                 socket.send(JSON.stringify(incoming));
               });
               const apply = () => {
-                if (typeof config.pending !== "string") return;
+                if (
+                  typeof config.pending !== "string" || config.failure !== null
+                ) return;
                 const entry = {
                   ...applied[0],
                   entry_id: `config-live-${config.state_sequence}`,
@@ -247,28 +250,31 @@ Deno.test("Worker model settings in the actual isolated Console", async () => {
                     config.state_sequence,
                   );
                   assert([first, second].includes(method.params.value));
+                  if (mode === "timeout") return;
+                  if (mode === "reject") {
+                    result({
+                      kind: "rejected",
+                      code: "conflict",
+                      message:
+                        "Another UI updated the model. Refresh before selecting again.",
+                    });
+                    return;
+                  }
+                  // Hold only the receipt: the Worker can apply the setting before the reply arrives.
+                  config = {
+                    ...config,
+                    state_sequence: config.state_sequence + 1,
+                    pending: method.params.value === config.effective
+                      ? null
+                      : method.params.value,
+                    failure: mode === "failure"
+                      ? "Model client preparation failed; no new-model request was made."
+                      : null,
+                  };
+                  const accepted = config;
                   const respond = () => {
                     trace.push("config_set_result");
-                    if (mode === "reject") {
-                      result({
-                        kind: "rejected",
-                        code: "conflict",
-                        message:
-                          "Another UI updated the model. Refresh before selecting again.",
-                      });
-                    } else {
-                      config = {
-                        ...config,
-                        state_sequence: config.state_sequence + 1,
-                        pending: method.params.value === config.effective
-                          ? null
-                          : method.params.value,
-                        failure: mode === "failure"
-                          ? "Model client preparation failed; no new-model request was made."
-                          : null,
-                      };
-                      result({ kind: "value", state: config });
-                    }
+                    result({ kind: "value", state: accepted });
                   };
                   if (mode === "hold") release = respond;
                   else respond();
@@ -308,11 +314,32 @@ Deno.test("Worker model settings in the actual isolated Console", async () => {
             await page.locator(".cm-content[contenteditable=true]").waitFor();
             await page.getByText("Ready. Choose a Feature", { exact: false })
               .waitFor();
-            const status = page.locator("#worker-model-status");
+            const modelAlert = page.locator(".workspace-alert.error").filter({
+              hasText: "Model settings",
+            });
+            const refresh = page.getByRole("button", {
+              name: "Refresh model settings",
+              exact: true,
+            });
+            async function waitForModel(value: string) {
+              await page.waitForFunction((value) => {
+                const select = document.querySelector<HTMLSelectElement>(
+                  ".composer-model-select",
+                );
+                return select?.value === value && !select.disabled &&
+                  !select.title.includes("Pending:");
+              }, value);
+            }
             const picker = page.getByRole("combobox", {
               name: "Model for this Worker",
             });
             async function capture(state: string) {
+              if (!before) {
+                assertEquals(
+                  await page.locator("#worker-model-status").count(),
+                  0,
+                );
+              }
               const filename = `${theme}-${width}-${state}.png`;
               await page.screenshot({
                 path: `${output}/${filename}`,
@@ -347,8 +374,8 @@ Deno.test("Worker model settings in the actual isolated Console", async () => {
             }
             if (!before) {
               await picker.waitFor();
-              await status.getByText(`Effective: ${first}`, { exact: true })
-                .waitFor();
+              await waitForModel(first);
+              assertEquals(await refresh.count(), 0);
               assert(
                 trace.includes("config_list") && trace.includes("config_get"),
               );
@@ -358,37 +385,40 @@ Deno.test("Worker model settings in the actual isolated Console", async () => {
             if (!before) {
               mode = "hold";
               await picker.selectOption(second);
-              await status.getByText(`Requesting ${second}…`, { exact: true })
-                .waitFor();
-              await page.locator(".cm-content").click();
-              await page.keyboard.type(
-                "Send only after the model setting is accepted.",
+              await page.waitForFunction(
+                (text) =>
+                  document.querySelector(".composer-model-select")
+                    ?.getAttribute("title") === text,
+                `Requesting ${second}…`,
               );
-              await page.keyboard.press("Control+Enter");
-              await page.getByRole("button", {
-                name: "Send message",
-                exact: true,
-              }).waitFor();
-              await page.waitForFunction(() =>
-                (document.querySelector(
-                  ".composer-send-button",
-                ) as HTMLButtonElement).disabled
-              );
-              assertEquals(
-                trace.filter((method) => method === "submit").length,
-                0,
-              );
-              await capture("requesting-before-submit");
+              async function submit(text: string) {
+                const count = trace.filter((method) =>
+                  method === "submit"
+                ).length;
+                await page.locator(".cm-content").click();
+                await page.keyboard.type(text);
+                await page.keyboard.press("Control+Enter");
+                await page.waitForFunction(() =>
+                  document.querySelector(".cm-content")?.textContent === ""
+                );
+                assertEquals(
+                  trace.filter((method) => method === "submit").length,
+                  count + 1,
+                );
+              }
+              await submit("Send while the setting reply is pending.");
+              assert(!trace.includes("config_set_result"));
+              await capture("submitted-before-setting-reply");
               assert(release);
               (release as () => void)();
-              await status.getByText(`Effective: ${second}`, { exact: true })
-                .waitFor();
+              await waitForModel(second);
               assertEquals(
                 trace.filter((method) => method === "submit").length,
                 1,
               );
               assert(
-                trace.indexOf("config_set_result") < trace.indexOf("submit"),
+                trace.indexOf("config_set") < trace.indexOf("submit") &&
+                  trace.indexOf("submit") < trace.indexOf("config_set_result"),
               );
               await page.getByText(`${first} → ${second}`, { exact: true })
                 .waitFor();
@@ -433,10 +463,12 @@ Deno.test("Worker model settings in the actual isolated Console", async () => {
               }).waitFor();
               assert(await picker.isEnabled());
               await picker.selectOption(first);
-              await status.getByText(`Pending: ${first}`, { exact: false })
-                .waitFor();
-              await status.getByText(`Effective: ${second}`, { exact: true })
-                .waitFor();
+              await page.waitForFunction(
+                (text) =>
+                  document.querySelector(".composer-model-select")
+                    ?.getAttribute("title") === text,
+                `Current: ${second} · Pending: ${first}`,
+              );
               await capture("running-pending");
               // Apply/preparation publications are unsolicited (no request receipt).
               // A failed boundary may have no ConfigApplied event or snapshot.
@@ -452,7 +484,7 @@ Deno.test("Worker model settings in the actual isolated Console", async () => {
                   result: { kind: "value", state: config },
                 },
               });
-              await status.getByText("Unsolicited preparation failure", {
+              await modelAlert.getByText("Unsolicited preparation failure", {
                 exact: false,
               }).waitFor();
               await capture("unsolicited-failure");
@@ -468,7 +500,7 @@ Deno.test("Worker model settings in the actual isolated Console", async () => {
                   result: { kind: "value", state: config },
                 },
               });
-              await status.getByText("Unsolicited preparation failure", {
+              await modelAlert.getByText("Unsolicited preparation failure", {
                 exact: false,
               }).waitFor({ state: "hidden" });
               await page.waitForFunction(() =>
@@ -487,31 +519,28 @@ Deno.test("Worker model settings in the actual isolated Console", async () => {
               assert(trace.includes("pause"));
               // Reselect effective to cancel pending, then choose again before Continue.
               await picker.selectOption(second);
-              await page.waitForFunction(() =>
-                !document.querySelector("#worker-model-status")?.textContent
-                  ?.includes("Pending:")
-              );
+              await waitForModel(second);
               mode = "hold";
               release = null;
               await picker.selectOption(first);
-              await status.getByText(`Requesting ${first}…`, { exact: true })
-                .waitFor();
+              await page.waitForFunction(
+                (text) =>
+                  document.querySelector(".composer-model-select")
+                    ?.getAttribute("title") === text,
+                `Requesting ${first}…`,
+              );
               await page.locator(".cm-content").click();
               await page.keyboard.press("Enter");
-              await page.waitForFunction(() =>
-                (document.querySelector(
-                  ".composer-model-select",
-                ) as HTMLSelectElement).disabled
-              );
+              await page.getByText("Model applied", { exact: true }).nth(2)
+                .waitFor();
               assertEquals(
                 trace.filter((method) => method === "resume").length,
-                0,
+                1,
               );
-              await capture("paused-before-continue");
+              await capture("continued-before-setting-reply");
               assert(release);
               (release as () => void)();
-              await status.getByText(`Effective: ${first}`, { exact: true })
-                .waitFor();
+              await waitForModel(first);
               assertEquals(
                 trace.filter((method) => method === "resume").length,
                 1,
@@ -540,30 +569,14 @@ Deno.test("Worker model settings in the actual isolated Console", async () => {
               }).waitFor({ state: "hidden" });
               mode = "reject";
               await picker.selectOption(second);
-              await status.getByText("conflict:", { exact: false }).waitFor();
-              await page.locator(".cm-content").click();
-              await page.keyboard.type(
-                "Keep this draft when configuration is rejected.",
-              );
-              await page.keyboard.press("Control+Enter");
-              await page.getByText("Model configuration is not confirmed.", {
-                exact: false,
-              }).waitFor();
-              assertEquals(
-                trace.filter((method) => method === "submit").length,
-                1,
-              );
-              assert(
-                (await page.locator(".cm-content").innerText()).includes(
-                  "Keep this draft",
-                ),
-              );
+              await modelAlert.getByText("conflict:", { exact: false })
+                .waitFor();
+              await submit("Send after the model change was rejected.");
+              await refresh.waitFor();
+              assertEquals(await modelAlert.count(), 1);
               await capture("rejected");
               mode = "accept";
-              await page.getByRole("button", {
-                name: "Refresh model settings",
-                exact: true,
-              }).click();
+              await refresh.click();
               await page.waitForFunction(() =>
                 !(document.querySelector(
                   ".composer-model-select",
@@ -571,14 +584,10 @@ Deno.test("Worker model settings in the actual isolated Console", async () => {
               );
               mode = "failure";
               await picker.selectOption(second);
-              await status.getByText("Model application failed:", {
+              await modelAlert.getByText("Model application failed:", {
                 exact: false,
               }).waitFor();
-              await page.keyboard.press("Control+Enter");
-              assertEquals(
-                trace.filter((method) => method === "submit").length,
-                1,
-              );
+              await submit("Send despite a model application failure.");
               await capture("application-failure");
 
               // One full timeout case, not a repeated ten-second matrix.
@@ -590,34 +599,27 @@ Deno.test("Worker model settings in the actual isolated Console", async () => {
                     ".composer-model-select",
                   ) as HTMLSelectElement).disabled
                 );
-                mode = "hold";
+                mode = "timeout";
                 await picker.selectOption(second);
-                await status.getByText("Configuration result unknown.", {
+                await modelAlert.getByText("Configuration result unknown.", {
                   exact: false,
                 }).waitFor({ timeout: 15000 });
-                await page.locator(".cm-content").click();
-                await page.keyboard.press("Control+Enter");
-                assertEquals(
-                  trace.filter((method) => method === "submit").length,
-                  1,
-                );
+                await submit("Send after a configuration timeout.");
                 await capture("unknown");
                 mode = "accept";
               }
               config = { ...config, pending: null, failure: null };
               writable = false;
-              await page.getByRole("button", {
-                name: "Refresh model settings",
-                exact: true,
-              }).click();
+              await refresh.click();
               await picker.waitFor({ state: "hidden" });
-              await status.getByText("Read-only", { exact: false }).waitFor();
+              await refresh.waitFor({ state: "hidden" });
+              await modelAlert.waitFor({ state: "hidden" });
               await capture("read-only");
               writable = true;
               await page.reload();
               await picker.waitFor();
-              await status.getByText(`Effective: ${first}`, { exact: true })
-                .waitFor();
+              await waitForModel(first);
+              assertEquals(await refresh.count(), 0);
               await page.getByText("Model applied", { exact: true }).nth(2)
                 .waitFor();
               assertEquals(
