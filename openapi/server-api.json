@@ -4959,7 +4959,7 @@
         "additionalProperties": false,
         "properties": {
           "automatic_publications": {
-            "description": "Latest approval in summary, or approvals on this detail page. Absence does not settle publication.",
+            "description": "Match approval_event_id. Summary selects the integration approval after completion, otherwise the latest approval. Detail selects approvals on this page. Absence does not settle publication.",
             "items": {
               "$ref": "#/components/schemas/AutomaticPublication"
             },
@@ -26647,7 +26647,7 @@
   "info": {
     "title": "Yoi Server API",
     "version": "0.1.0",
-    "x-yoi-source-digest": "sha256:8684c07e13ec14736e966904b2d66cbfb35c6a9bf61724851ebe411ff502c897"
+    "x-yoi-source-digest": "sha256:1874d6df4ad1014bbcb597342b1ee95976153e7e3868433abf4afda935461ef2"
   },
   "openapi": "3.1.0",
   "paths": {

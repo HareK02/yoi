@@ -9923,7 +9923,7 @@ pub struct MergeRequestEventPage {
 #[cfg_attr(feature = "typescript", derive(ts_rs::TS))]
 #[serde(deny_unknown_fields)]
 pub struct MergeRequestDetailResponse {
-    /// Latest approval in summary, or approvals on this detail page. Absence does not settle publication.
+    /// Match approval_event_id. Summary selects the integration approval after completion, otherwise the latest approval. Detail selects approvals on this page. Absence does not settle publication.
     pub automatic_publications: Vec<merge_request::AutomaticPublication>,
     #[serde(flatten)]
     pub merge_request: PublicMergeRequest,

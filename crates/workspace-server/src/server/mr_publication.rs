@@ -174,6 +174,9 @@ struct Dispatch {
     digest: String,
     request: RepositoryPublicationRequest,
     _target: TargetUse,
+    // Keep attachment changes excluded across target observation, validation
+    // and the entire Runtime call, including unknown or rejected replies.
+    _source: mr_source::SourceWorkdir,
 }
 
 fn prepare(
@@ -217,15 +220,15 @@ fn prepare(
     if observed.resolved_ref != approval.subject_ref {
         return Err(Refusal::SourceChanged);
     }
-    let link = mr_source::resolve(
+    let source_workdir = mr_source::resolve(
         api,
         &worker,
         &mr.repository_id,
         selector,
         &approval.subject_ref,
     )
-    .map_err(|_| Refusal::WorkdirUnavailable)?
-    .link;
+    .map_err(|_| Refusal::WorkdirUnavailable)?;
+    let link = source_workdir.link.clone();
     let target = observe_published_merge_ref(
         api,
         api.workspace_id(),
@@ -282,6 +285,7 @@ fn prepare(
         digest,
         request: runtime_request,
         _target: guard,
+        _source: source_workdir,
     })
 }
 

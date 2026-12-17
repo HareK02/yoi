@@ -959,3 +959,97 @@ async fn automatic_publication_reconciles_success_and_rejection_without_resubmis
     run_attempts(false, false, false).await;
     run_attempts(true, true, false).await;
 }
+
+// Observe the actual attachment locks on the Runtime side of the HTTP calls.
+// Discard one successful response only after Git has returned to the router.
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+async fn publication_fences_attachment_changes_through_the_runtime_reply() {
+    use axum::response::IntoResponse;
+    use runtime_api::{
+        RUNTIME_ROUTE_REPOSITORY_PUBLICATIONS_PUBLISH as PUBLISH,
+        RUNTIME_ROUTE_REPOSITORY_REFS_OBSERVE as OBSERVE,
+    };
+    use std::{collections::HashMap, sync::OnceLock};
+    type Locks = Arc<Mutex<HashMap<RuntimeWorkerRef, Arc<tokio::sync::Mutex<()>>>>>;
+    crate::restore_test_environment::require_restore_test_environment();
+    for (reject, lose_reply, expected) in [
+        (false, false, "published"),
+        (true, false, "not_published"),
+        (false, true, "response_unavailable"),
+    ] {
+        let (finished, mut completion) = tokio::sync::mpsc::channel(1);
+        let registry = Arc::new(OnceLock::<Locks>::new());
+        let probes = Arc::new(Mutex::new(Vec::new()));
+        let model = AttemptModel {
+            duplicate_control: false,
+            reject_publication: reject || lose_reply,
+            finished,
+            emitted: Default::default(),
+        };
+        let h = ConnectedWorkerHarness::start_prepared_layers(model, None, |r| r, |_| {}, {
+            let registry = registry.clone();
+            let probes = probes.clone();
+            move |router| {
+                router.layer(axum::middleware::from_fn(
+                    move |req: axum::extract::Request, next: axum::middleware::Next| {
+                        let registry = registry.clone();
+                        let probes = probes.clone();
+                        async move {
+                            let path = req.uri().path().to_owned();
+                            let reply = next.run(req).await;
+                            if matches!(path.as_str(), OBSERVE | PUBLISH)
+                                && let Some(locks) = registry.get()
+                            {
+                                let held = locks
+                                    .lock()
+                                    .unwrap()
+                                    .iter()
+                                    .filter_map(|(worker, lock)| {
+                                        lock.try_lock().is_err().then_some(worker.clone())
+                                    })
+                                    .collect::<Vec<_>>();
+                                probes.lock().unwrap().push((path.clone(), held));
+                            }
+                            if lose_reply && path == PUBLISH {
+                                return StatusCode::BAD_GATEWAY.into_response();
+                            }
+                            reply
+                        }
+                    },
+                ))
+            }
+        })
+        .await;
+        assert!(registry.set(h.api.workdir_session_locks.clone()).is_ok());
+        let fixture = launch_fixture(&h, reject, None).await;
+        let shown = tokio::time::timeout(LIMIT, completion.recv())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        let owner = &shown["worker_assignment"]["worker"];
+        let worker = RuntimeWorkerRef::new(
+            owner["runtime_id"].as_str().unwrap(),
+            owner["worker_id"].as_str().unwrap(),
+        );
+        let probes = probes.lock().unwrap();
+        assert_eq!(probes.iter().filter(|(path, _)| path == PUBLISH).count(), 1);
+        let index = probes.iter().position(|(path, _)| path == PUBLISH).unwrap();
+        // The last provider read before publication is the target observation
+        // after source resolution. No connection change can start at either point.
+        assert_eq!(probes[index - 1].0, OBSERVE);
+        assert!(probes[index - 1].1.contains(&worker));
+        assert!(probes[index].1.contains(&worker));
+        assert!(
+            current_worker_session_lock(&h.api, &worker)
+                .try_lock_owned()
+                .is_ok()
+        );
+        let evidence = &shown["automatic_publications"][0];
+        assert_eq!(evidence["effect"]["kind"], expected);
+        if lose_reply {
+            assert_eq!(evidence["reobserved_target"], fixture.source);
+            assert!(evidence["merge_event_id"].is_null());
+        }
+    }
+}
