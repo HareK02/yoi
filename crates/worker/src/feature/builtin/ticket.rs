@@ -1242,17 +1242,10 @@ impl WorkspaceHttpTicketBackend {
             TicketBackendOperation::ChildrenPage { id, request } => {
                 let endpoint = parent_links::children_endpoint(&base, &id, &request)?;
                 authorize_ticket_item(client.as_ref(), "ticket.relation.read", &id)?;
-                let page: ticket::TicketChildrenPage = Self::request_unprojected(
-                    client.clone(),
-                    WorkspaceRequestMethod::Get,
-                    endpoint,
-                    None,
-                )?;
-                if page.items.len() > request.limit.unwrap_or(50) {
-                    return Err(TicketError::Conflict(
-                        "Ticket children response exceeds requested bound".into(),
-                    ));
-                }
+                let reply =
+                    Self::send(client.clone(), WorkspaceRequestMethod::Get, endpoint, None)?;
+                let page: ticket::TicketChildrenPage = reply.parse()?;
+                reply.check_count(page.items.len(), request.limit.unwrap_or(50))?;
                 authorize_ticket_item(
                     client.as_ref(),
                     "ticket.relation.read",
@@ -1277,8 +1270,10 @@ impl WorkspaceHttpTicketBackend {
                     endpoint.push_str("&after=");
                     endpoint.push_str(&Self::ticket_path(&TicketIdOrSlug::Id(after)));
                 }
-                Self::request(client, WorkspaceRequestMethod::Get, endpoint, None)
-                    .map(TicketBackendOperationResult::WorkspaceTags)
+                let reply = Self::send(client, WorkspaceRequestMethod::Get, endpoint, None)?;
+                let tags: Vec<ticket::WorkspaceTag> = reply.parse()?;
+                reply.check_count(tags.len(), request.limit.unwrap_or(200).min(200))?;
+                Ok(TicketBackendOperationResult::WorkspaceTags(tags))
             }
             TicketBackendOperation::MutateWorkspaceTag { request } => {
                 let operation = match &request.action {
@@ -1297,13 +1292,15 @@ impl WorkspaceHttpTicketBackend {
             }
             TicketBackendOperation::SetTicketTags { id, request } => {
                 authorize_ticket_item(client.as_ref(), "ticket.tags.set", &id)?;
-                Self::request(
+                let reply = Self::send(
                     client,
                     WorkspaceRequestMethod::Put,
                     format!("{base}/{}/tags", Self::ticket_path(&id)),
                     Some(json!(request)),
-                )
-                .map(TicketBackendOperationResult::WorkspaceTags)
+                )?;
+                let tags: Vec<ticket::WorkspaceTag> = reply.parse()?;
+                reply.check_count(tags.len(), 100)?;
+                Ok(TicketBackendOperationResult::WorkspaceTags(tags))
             }
             TicketBackendOperation::DefaultIntakeReadyStateChangeBody { from } => {
                 authorize_ticket_operation(client.as_ref(), "ticket.intake.default_body")?;
@@ -1407,14 +1404,25 @@ impl WorkspaceHttpTicketBackend {
             }
             TicketBackendOperation::ConversationComment { id, comment } => {
                 authorize_ticket_item(client.as_ref(), "ticket.event.add", &id)?;
-                let receipt = Self::request(
-                    client,
-                    WorkspaceRequestMethod::Post,
-                    format!("{base}/{}/conversation-comments", Self::ticket_path(&id)),
-                    Some(
-                        serde_json::json!({"operation_key":comment.operation_key,"body":comment.body,"mentions":comment.mentions,"reply_to":comment.reply_to}),
-                    ),
+                let body = json!({"operation_key":comment.operation_key,"body":comment.body,"mentions":comment.mentions,"reply_to":comment.reply_to});
+                let reply = Reply::json_ok(
+                    client.execute(WorkspaceRequest::json(
+                        WorkspaceRequestMethod::Post,
+                        format!("{base}/{}/conversation-comments", Self::ticket_path(&id)),
+                        body.to_string(),
+                    )),
+                    Some(Origin::OperationKey(comment.operation_key.clone())),
                 )?;
+                let receipt: ticket::TicketConversationCommentReceipt = reply.parse()?;
+                if receipt.operation_key != comment.operation_key
+                    || receipt.body != comment.body
+                    || receipt.mentions != comment.mentions
+                    || receipt.reply_to != comment.reply_to
+                    || receipt.event_ref.trim().is_empty()
+                    || receipt.ticket_id.trim().is_empty()
+                {
+                    return Err(reply.invalid());
+                }
                 Ok(TicketBackendOperationResult::ConversationComment(receipt))
             }
             TicketBackendOperation::AddEvent { id, event } => {
@@ -1453,9 +1461,23 @@ impl WorkspaceHttpTicketBackend {
                 body.as_object_mut()
                     .expect("typed case update is an object")
                     .remove("author");
-                // Migration aliases do not share sequence numbers with Ticket keys.
+                // Resolve internal IDs, slugs and migration aliases with ticket.read only.
+                // Detail also includes protected relation metadata; never require that
+                // separate grant to submit a Case judgment.
                 let expected = if !is_canonical_ticket_resource_key(&ticket) {
-                    Self::resolve_ticket_resource_key(client.clone(), &base, &id)?
+                    let reply = Reply::json_ok(
+                        client.execute(WorkspaceRequest::get(format!(
+                            "{base}/{}/record",
+                            Self::ticket_path(&id)
+                        ))),
+                        None,
+                    )?;
+                    let record: Ticket = reply.parse()?;
+                    record
+                        .meta
+                        .resource_key
+                        .filter(|k| is_canonical_ticket_resource_key(k))
+                        .ok_or_else(|| reply.invalid())?
                 } else {
                     ticket
                 };

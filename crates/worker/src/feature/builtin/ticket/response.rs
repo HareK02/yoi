@@ -128,12 +128,21 @@ impl Reply {
     pub(super) fn invalid(&self) -> TicketError {
         self.failure(Cause::InvalidSuccess)
     }
+    pub(super) fn check_count(&self, count: usize, limit: usize) -> TicketResult<()> {
+        if count > limit {
+            return Err(self.failure(Cause::Oversized));
+        }
+        Ok(())
+    }
+    pub(super) fn parse<T: serde::de::DeserializeOwned>(&self) -> TicketResult<T> {
+        serde_json::from_str(&self.body).map_err(|_| self.invalid())
+    }
     pub(super) fn decode<T: serde::de::DeserializeOwned>(
         &self,
         name: &str,
     ) -> Result<T, ToolError> {
-        serde_json::from_str(&self.body)
-            .map_err(|_| ticket::tool::backend_error(name, self.invalid()))
+        self.parse()
+            .map_err(|error| ticket::tool::backend_error(name, error))
     }
 }
 

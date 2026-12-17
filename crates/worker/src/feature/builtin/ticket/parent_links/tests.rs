@@ -637,7 +637,13 @@ fn children_adapter_rejects_oversized_server_page_without_silent_truncation() {
             },
         )
         .unwrap_err();
-    assert!(error.to_string().contains("bound"));
+    assert!(matches!(
+        error,
+        TicketError::Response(ticket::TicketResponseFailure {
+            cause: ticket::TicketResponseCause::Oversized,
+            ..
+        })
+    ));
 }
 
 #[test]

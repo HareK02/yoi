@@ -107,6 +107,7 @@ fn identity(name: &str, value: &str) -> Result<(), ToolError> {
 }
 fn execute(client: Arc<dyn WorkspaceClient>, kind: Kind, input: Value) -> Result<Value, ToolError> {
     let parse = |error: serde_json::Error| ToolError::InvalidArgument(error.to_string());
+    let mut limit = 100;
     let mut origin = None;
     let (ticket_id, operation) = match kind {
         Kind::Add => {
@@ -138,6 +139,7 @@ fn execute(client: Arc<dyn WorkspaceClient>, kind: Kind, input: Value) -> Result
         Kind::Query => {
             let input: QueryInput = serde_json::from_value(input).map_err(parse)?;
             identity("ticket", &input.ticket)?;
+            limit = input.limit.unwrap_or(100);
             if input.limit.is_some_and(|limit| !(1..=100).contains(&limit)) {
                 return Err(ToolError::InvalidArgument("limit must be 1..100".into()));
             }
@@ -176,11 +178,9 @@ fn execute(client: Arc<dyn WorkspaceClient>, kind: Kind, input: Value) -> Result
         ),
         Kind::Query => {
             let page: server_api::TicketRelatedWorkersResponse = reply.decode(kind.name())?;
-            if page.items.len() > 100 {
-                return Err(ToolError::ExecutionFailed(
-                    "Related Worker page exceeds 100 records".into(),
-                ));
-            }
+            reply
+                .check_count(page.items.len(), limit)
+                .map_err(|e| ticket::tool::backend_error(kind.name(), e))?;
             serde_json::to_value(page)
         }
     }

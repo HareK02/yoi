@@ -63,7 +63,8 @@ impl WorkspaceClient for Transport {
             body: String::new(),
         };
         if request.method == WorkspaceRequestMethod::Get && paths.len() == 1 {
-            reply.body = json!({"resource_key":"T-739"}).to_string();
+            assert!(paths[0].ends_with("/decision/record"));
+            reply.body = self.record.to_string();
         } else if post {
             let mut summary = self.record["meta"].clone();
             match self.fault {

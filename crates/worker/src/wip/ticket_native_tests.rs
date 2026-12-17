@@ -28,7 +28,7 @@ async fn ticket_inspect_contract_drives_query_read_and_comment_without_tool_sche
                 body: detail.to_string(),
             },
             crate::worker::WorkspaceResponse {
-                content_type: None,
+                content_type: Some("application/json".into()),
                 status: 200,
                 body: json!({"ticket_id":"T-42","event_ref":"new-comment","operation_key":"comment-1","author":{"kind":"user","account_id":"author"},"body":"Confirmed requirement","mentions":[{"kind":"subject","subject_id":"subject-a"},{"kind":"user","account_id":"user-b"}],"reply_to":"observed-post","at":"now"}).to_string(),
             },

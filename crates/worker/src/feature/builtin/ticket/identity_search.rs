@@ -75,13 +75,16 @@ pub(super) async fn search(
     .await
     .map_err(|_| unavailable())??;
     let page: WorkspaceIdentityPage = response.decode(NAME)?;
-    if page.items.len() > limit
-        || page
-            .next_cursor
-            .as_ref()
-            .is_some_and(|c| c.is_empty() || c.len() > 4096 || page.items.is_empty())
-    {
-        return Err(unavailable());
+    response
+        .check_count(page.items.len(), limit)
+        .map_err(|e| ticket::tool::backend_error(NAME, e))?;
+    if let Some(cursor) = &page.next_cursor {
+        response
+            .check_count(cursor.len(), 4096)
+            .map_err(|e| ticket::tool::backend_error(NAME, e))?;
+        if cursor.is_empty() || page.items.is_empty() {
+            return Err(ticket::tool::backend_error(NAME, response.invalid()));
+        }
     }
     serde_json::to_value(page).map_err(|_| unavailable())
 }

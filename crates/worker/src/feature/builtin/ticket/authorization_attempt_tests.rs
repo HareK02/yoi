@@ -252,3 +252,99 @@ async fn malformed_success_never_echoes_field_values_in_tool_or_wip_failures() {
         }
     }
 }
+
+// Same synthetic reply through each production entry, never a remote retry.
+async fn compare_write_reply(
+    name: &str,
+    input: Value,
+    status: u16,
+    media: Option<&str>,
+    body: Value,
+    expected: Option<ticket::TicketResponseCause>,
+) {
+    let client = Arc::new(DecisionClient {
+        requests: Default::default(),
+        response: WorkspaceResponse {
+            status,
+            content_type: media.map(str::to_owned),
+            body: body.to_string(),
+        },
+    });
+    let (_, regular) =
+        enabled_ticket_definitions(client.clone(), TicketFeatureAccess::workspace_authoring())
+            .into_iter()
+            .map(|f| f())
+            .find(|(m, _)| m.name == name)
+            .unwrap();
+    let direct = regular
+        .execute(&input.to_string(), ToolExecutionContext::direct())
+        .await;
+    let native = execute_native_ticket_tool(&tool(client.clone(), name), input, context()).await;
+    if let Some(cause) = expected {
+        let Err(ToolError::ExecutionFailure(output)) = direct else {
+            panic!("missing Tool failure for {name}")
+        };
+        let Err(WipOperationError::OutcomeUnknownWithFailure { failure, .. }) = native else {
+            panic!("missing WIP failure for {name}")
+        };
+        for evidence in [output, failure] {
+            assert_eq!(
+                serde_json::from_str::<ticket::TicketResponseFailure>(
+                    evidence.content.as_deref().unwrap()
+                )
+                .unwrap(),
+                ticket::TicketResponseFailure {
+                    stage: ticket::TicketResponseStage::SuccessResponse,
+                    status: Some(status),
+                    cause,
+                    operation: Some(Origin::OperationKey("original".into()))
+                }
+            );
+            assert!(!evidence.summary.contains("PRIVATE"));
+        }
+    } else {
+        assert!(
+            direct.is_ok() && native.is_ok(),
+            "valid {name} response rejected"
+        );
+    }
+    assert_eq!(client.requests.lock().unwrap().len(), 2);
+}
+
+#[tokio::test]
+async fn keyed_comment_requires_matching_receipt_and_contract_status_and_media() {
+    let json = Some("application/json");
+    for (status, media, key, ok) in [
+        (200, json, "original", true),
+        (200, json, "different", false),
+        (202, json, "original", false),
+        (200, None, "original", false),
+    ] {
+        let body = json!({"operation_key":key,"ticket_id":"internal001","event_ref":"PRIVATE","body":"post","author":{"kind":"subject","subject_id":"author"},"mentions":[],"reply_to":null,"at":"now"});
+        compare_write_reply(
+            "TicketComment",
+            json!({"ticket":"T-1","operation_key":"original","body":"post"}),
+            status,
+            media,
+            body,
+            (!ok).then_some(ticket::TicketResponseCause::InvalidSuccess),
+        )
+        .await;
+    }
+}
+
+#[tokio::test]
+async fn tag_set_count_overflow_retains_write_key_and_success_stage() {
+    for count in [100, 101] {
+        let tags=(0..count).map(|i|json!({"workspace_id":"workspace","id":format!("tag-{i}"),"name":"Name","last_operation_key":"observed","deleted":false})).collect::<Vec<_>>();
+        compare_write_reply(
+            "TicketTagsSet",
+            json!({"ticket":"T-1","operation_key":"original","expected_tag_ids":[],"tag_ids":[]}),
+            200,
+            Some("application/json"),
+            Value::Array(tags),
+            (count > 100).then_some(ticket::TicketResponseCause::Oversized),
+        )
+        .await;
+    }
+}

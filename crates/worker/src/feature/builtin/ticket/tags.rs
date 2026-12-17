@@ -250,13 +250,12 @@ async fn execute_domain(
                 required("after", after)?;
             }
             let limit = input.limit.unwrap_or(200);
-            let mut tags = backend
+            let tags = backend
                 .list_workspace_tags(ticket::TagListRequest {
                     after: input.after,
                     limit: Some(limit),
                 })
                 .map_err(|error| ticket::tool::backend_error(kind.name(), error))?;
-            tags.truncate(limit);
             json!(tags)
         }
         Command::Set(input) => {
@@ -274,11 +273,6 @@ async fn execute_domain(
                     },
                 )
                 .map_err(|error| ticket::tool::backend_error(kind.name(), error))?;
-            if tags.len() > 100 {
-                return Err(ToolError::ExecutionFailed(
-                    "Backend returned more than 100 Ticket tags".into(),
-                ));
-            }
             json!(tags)
         }
         mutation @ (Command::Create(_) | Command::Rename(_) | Command::Delete(_)) => {

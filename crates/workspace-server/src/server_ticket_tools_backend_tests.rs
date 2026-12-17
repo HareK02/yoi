@@ -884,3 +884,69 @@ async fn conversation_tool_signed_roundtrip_preserves_reply_and_exact_unknown_re
 mod identity_search {
     include!("server_identity_search_tests.rs");
 }
+
+#[tokio::test]
+async fn signed_case_references_never_require_relation_metadata() {
+    let dir = tempfile::tempdir().unwrap();
+    let operations = ["ticket.case.update", "ticket.read"];
+    let (api, subject, identity, source, id) = ticket_tools_fixture(dir.path(), &operations).await;
+    let policy = api
+        .config_store
+        .current_subject_permission_policy(api.workspace_id(), &subject)
+        .unwrap()
+        .unwrap();
+    set_test_subject_policy_as_owner(
+        &api,
+        &subject,
+        test_operation_assignment(&api, &operations),
+        policy.delegation.clone(),
+    );
+    let client = ticket_client(&api, identity, &source);
+    let surface = TicketSurface::new(dir.path(), client.clone(), false).await;
+    let backend = browser_ticket_backend(&api).unwrap();
+    let initial = backend.show(id.clone().into()).unwrap();
+    for (reference, key, action) in [
+        (
+            initial.meta.resource_key.unwrap(),
+            "close",
+            ticket::TicketCaseAction::Close {
+                reason: ticket::TicketClosureReason::Completed,
+            },
+        ),
+        (
+            id.clone(),
+            "correct",
+            ticket::TicketCaseAction::CorrectClosure {
+                reason: ticket::TicketClosureReason::NotPlanned,
+            },
+        ),
+        (
+            initial.meta.slug,
+            "reopen",
+            ticket::TicketCaseAction::Reopen,
+        ),
+    ] {
+        let before = backend.show(id.clone().into()).unwrap();
+        let mut input = serde_json::to_value(case_test_request(&before, key, action)).unwrap();
+        input.as_object_mut().unwrap().remove("author");
+        input["ticket"] = serde_json::json!(reference);
+        let receipt = surface
+            .call("TicketCaseUpdate", input, context(key))
+            .await
+            .unwrap();
+        assert_eq!(receipt["accepted"], true);
+        assert_eq!(receipt["operation_key"], key);
+        assert_eq!(receipt["current_observation"]["status"], "observed");
+    }
+    assert_eq!(backend.show(id.into()).unwrap().case_history.len(), 3);
+    assert!(
+        client
+            .requests
+            .lock()
+            .unwrap()
+            .iter()
+            .all(|(p, _, _)| p.ends_with("/case")
+                || p.ends_with("/record")
+                || p.ends_with("/authorization/check"))
+    );
+}
