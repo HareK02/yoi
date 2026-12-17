@@ -1113,3 +1113,85 @@ async fn publication_fences_attachment_changes_through_the_runtime_reply() {
         }
     }
 }
+
+// Change only the local checkout after the second grant, before the approval
+// POST. A clean remote source alone must not cause a Runtime publication.
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+async fn changed_checkout_preserves_the_preflight_reason_without_dispatch() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    crate::restore_test_environment::require_restore_test_environment();
+    for (dirty, reason) in [
+        (true, "Not dispatched: source Workdir not confirmed clean"),
+        (
+            false,
+            "Not dispatched: source Workdir selector or HEAD mismatch",
+        ),
+    ] {
+        let (finished, mut completion) = tokio::sync::mpsc::channel(1);
+        let model = AttemptModel {
+            duplicate_control: false,
+            problem: Some((reason, true)),
+            finished,
+            emitted: Default::default(),
+        };
+        let posts = Arc::new(AtomicUsize::new(0));
+        let publishes = Arc::new(AtomicUsize::new(0));
+        let (arrived, mut approval) = tokio::sync::mpsc::channel(1);
+        let h = ConnectedWorkerHarness::start_prepared_layers(
+            model,
+            None,
+            move |router| {
+                router.layer(axum::middleware::from_fn(
+                    move |req: axum::extract::Request, next: axum::middleware::Next| {
+                        let posts = posts.clone();
+                        let arrived = arrived.clone();
+                        async move {
+                            if req.method() == axum::http::Method::POST
+                                && req.uri().path().ends_with("/reviews")
+                                && posts.fetch_add(1, Ordering::SeqCst) == 1
+                            {
+                                let (release, ready) = tokio::sync::oneshot::channel();
+                                arrived.send(release).await.unwrap();
+                                tokio::time::timeout(LIMIT, ready).await.unwrap().unwrap();
+                            }
+                            next.run(req).await
+                        }
+                    },
+                ))
+            },
+            |_| {},
+            |router| {
+                let count = publishes.clone();
+                router.layer(axum::middleware::from_fn(
+                    move |req: axum::extract::Request, next: axum::middleware::Next| {
+                        if req.uri().path()
+                            == runtime_api::RUNTIME_ROUTE_REPOSITORY_PUBLICATIONS_PUBLISH
+                        {
+                            count.fetch_add(1, Ordering::SeqCst);
+                        }
+                        next.run(req)
+                    },
+                ))
+            },
+        )
+        .await;
+        let fixture = launch_fixture(&h, false, None).await;
+        let release = tokio::time::timeout(LIMIT, approval.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        if dirty {
+            fs::write(fixture.root.join("untracked.txt"), "dirty").unwrap();
+        } else {
+            git(&fixture.root, &["switch", "-c", "wrong-selector"]);
+        }
+        release.send(()).unwrap();
+        let shown = tokio::time::timeout(LIMIT, completion.recv())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        assert_eq!(shown["target"]["ref"], fixture.baseline);
+        assert_eq!(publishes.load(Ordering::SeqCst), 0);
+    }
+}

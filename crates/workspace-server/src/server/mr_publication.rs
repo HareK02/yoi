@@ -167,6 +167,72 @@ pub(super) fn with_completion_authority<T>(
 
 // Keep reasons local and closed: raw Runtime and storage errors can contain
 // credentials, internal paths or details about inaccessible resources.
+fn workdir_problem(error: ApiError) -> &'static str {
+    match error.error {
+        Error::RuntimeOperationFailed { code, .. } => match code.as_str() {
+            "source_workdir_dirty" => "Not dispatched: source Workdir not confirmed clean",
+            "source_workdir_ref_mismatch" => {
+                "Not dispatched: source Workdir selector or HEAD mismatch"
+            }
+            "source_workdir_repository_mismatch" => {
+                "Not dispatched: source Workdir repository mismatch"
+            }
+            _ => "Not dispatched: Workdir observation unavailable",
+        },
+        Error::MergeRequest(MergeRequestError::Conflict(reason)) => {
+            match reason.split(':').next() {
+                Some("merge_request_source_connection_busy") => {
+                    "Not dispatched: Workdir connection busy"
+                }
+                Some("merge_request_source_connection_changed") => {
+                    "Not dispatched: Workdir connection changed"
+                }
+                Some("merge_request_source_connection_unconfirmed") => {
+                    "Not dispatched: Workdir connection unconfirmed"
+                }
+                Some("merge_request_source_workdir_ambiguous") => {
+                    "Not dispatched: ambiguous source Workdir"
+                }
+                Some("merge_request_source_workdir_identity_mismatch") => {
+                    "Not dispatched: Workdir identity mismatch"
+                }
+                Some("merge_request_source_workdir_unavailable") => {
+                    "Not dispatched: Workdir observation unavailable"
+                }
+                _ => "Not dispatched: Workdir unavailable",
+            }
+        }
+        _ => "Not dispatched: Workdir unavailable",
+    }
+}
+
+fn observation_problem(error: ApiError, fallback: &'static str) -> &'static str {
+    let Error::RuntimeOperationFailed { code, .. } = error.error else {
+        return fallback;
+    };
+    match code.as_str() {
+        "source_ref_provider_timeout" => "Not dispatched: source observation timed out",
+        "repository_ref_provider_timeout" => "Not dispatched: target observation timed out",
+        "source_ref_provider_auth_failed" => "Not dispatched: source authentication failed",
+        "repository_ref_provider_auth_failed" => "Not dispatched: target authentication failed",
+        "source_ref_response_invalid" => "Not dispatched: invalid source observation",
+        "repository_ref_response_invalid" => "Not dispatched: invalid target observation",
+        "source_ref_credential_expired" | "repository_access_credential_expired" => {
+            "Not dispatched: repository credential expired"
+        }
+        "source_ref_credential_unavailable" | "repository_access_credential_unavailable" => {
+            "Not dispatched: repository credential unavailable"
+        }
+        "source_ref_credential_invalid" | "repository_access_credential_invalid" => {
+            "Not dispatched: invalid repository credential"
+        }
+        "source_ref_credential_unauthorized" | "repository_access_credential_unauthorized" => {
+            "Not dispatched: repository credential not authorized"
+        }
+        _ => fallback,
+    }
+}
+
 fn publish(
     api: &WorkspaceApi,
     store: &MergeRequestStore,
@@ -210,7 +276,9 @@ fn publish(
         &mr.repository_id,
         selector,
     )
-    .map_err(|_| "Not dispatched: source observation unavailable")?;
+    .map_err(|error| {
+        observation_problem(error, "Not dispatched: source observation unavailable")
+    })?;
     if observed.resolved_ref != approval.subject_ref {
         return Err("Not dispatched: source changed");
     }
@@ -221,7 +289,7 @@ fn publish(
         selector,
         &approval.subject_ref,
     )
-    .map_err(|_| "Not dispatched: Workdir unavailable")?;
+    .map_err(workdir_problem)?;
     let link = source_workdir.link.clone();
     let target = observe_published_merge_ref(
         api,
@@ -230,7 +298,9 @@ fn publish(
         &mr.repository_id,
         &mr.selector_to,
     )
-    .map_err(|_| "Not dispatched: target observation unavailable")?;
+    .map_err(|error| {
+        observation_problem(error, "Not dispatched: target observation unavailable")
+    })?;
     if target.source_fingerprint != observed.source_fingerprint {
         return Err("Not dispatched: repository mismatch");
     }
@@ -338,6 +408,26 @@ fn confirm(
             "publication source Workdir is not clean" => {
                 "Not published: source Workdir is not clean"
             }
+            "Current Repository credentials could not be resolved" => {
+                "Not published: repository credential resolution failed"
+            }
+            "Publication preflight or required Worker/Workdir resource unavailable" => {
+                "Not published: preflight or required Worker/Workdir resource unavailable"
+            }
+            "publication requires current Repository write access" => {
+                "Not published: current repository write access required"
+            }
+            "publication Workdir materialization does not match Repository" => {
+                "Not published: Workdir materialization mismatch"
+            }
+            "publication Git directory unavailable" => "Not published: Git directory unavailable",
+            "publication Git directory differs from materialized checkout" => {
+                "Not published: Git directory mismatch"
+            }
+            "publication Git root differs from materialized checkout" => {
+                "Not published: Git root mismatch"
+            }
+            "publication target observation invalid" => "Not published: invalid target observation",
             _ => "Not published: Runtime declined publication",
         }),
         RepositoryPublicationOutcome::Unknown {} => {
@@ -576,6 +666,23 @@ impl Drop for TargetUse {
 mod tests {
     use super::*;
     #[test]
+    fn unavailable_workdir_does_not_disclose_unrecognized_codes_or_messages() {
+        let error = Error::RuntimeOperationFailed {
+            runtime_id: "private".into(),
+            code: "source_workdir_dirty-private".into(),
+            message: "private".into(),
+        };
+        assert_eq!(
+            workdir_problem(error.into()),
+            "Not dispatched: Workdir observation unavailable"
+        );
+        assert_eq!(
+            workdir_problem(Error::WorkspacePermissionDenied("private".into()).into()),
+            "Not dispatched: Workdir unavailable"
+        );
+    }
+
+    #[test]
     fn lost_reply_wrong_binding_and_wrong_target_never_confirm_the_publication() {
         let binding = RepositoryPublicationBinding {
             workspace_id: "W".into(),
@@ -601,6 +708,18 @@ mod tests {
             },
         };
         for (reason, expected) in [
+            (
+                "Current Repository credentials could not be resolved",
+                "Not published: repository credential resolution failed",
+            ),
+            (
+                "Publication preflight or required Worker/Workdir resource unavailable",
+                "Not published: preflight or required Worker/Workdir resource unavailable",
+            ),
+            (
+                "publication requires current Repository write access",
+                "Not published: current repository write access required",
+            ),
             (
                 "publication is not a fast-forward from expected target",
                 "Not published: fast-forward from expected target not established",
