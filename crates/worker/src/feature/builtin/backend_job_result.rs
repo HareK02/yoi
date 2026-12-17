@@ -21,7 +21,9 @@ use crate::feature::{
     FeatureDescriptor, FeatureInstallContext, FeatureInstallError, FeatureModule, ToolContribution,
     ToolDeclaration, ToolDefinition,
 };
-use crate::worker::{WorkspaceClient, WorkspaceRequest, WorkspaceRequestMethod};
+use crate::worker::{
+    WorkspaceClient, WorkspaceClientError, WorkspaceRequest, WorkspaceRequestMethod,
+};
 
 const TOOL_NAME: &str = "SubmitBackendJobResult";
 const TOOL_DESCRIPTION: &str = "Submit the bounded structured result for this Backend-owned Job attempt. Workspace, Job, attempt, input digest, and source Worker identity are resolved and fenced by Backend authority; only a confirmed receipt establishes acceptance, not Job completion or notification delivery. Once sealed, calling with the identical result only checks saved acceptance and never resubmits. Change fields only after an explicit correctable rejection.";
@@ -61,10 +63,24 @@ pub fn initialize_result_storage(storage: &FeatureExternalStorage) -> std::io::R
 #[serde(deny_unknown_fields)]
 enum Seal {
     Open,
+    // Pre-digest registries are read in place, never reopened on upgrade.
     Fixed {
         original_json: String,
         completed: Value,
         identity: ResultIdentity,
+    },
+    // May have reached the Backend. Only the two exact encodings' digests
+    // matter: the caller must match the input, the receipt the Host output.
+    Sealed {
+        original_digest: String,
+        identity: ResultIdentity,
+    },
+    // Only a locally observed cancellation before transport can establish
+    // this. Retain Host work that cannot be reconstructed from caller input.
+    Unsent {
+        original_digest: String,
+        identity: ResultIdentity,
+        completed: Value,
     },
 }
 
@@ -75,8 +91,21 @@ struct Submission {
     reusable_surface: Arc<tokio::sync::Mutex<Option<Value>>>,
 }
 
-fn unknown() -> ToolError {
-    ToolError::ExecutionFailed("Backend Job result acceptance unconfirmed; keep the exact result. An identical call only checks the saved receipt; do not change or resubmit.".into())
+fn unknown(reason: &str) -> ToolError {
+    ToolError::ExecutionFailed(format!(
+        "Backend Job result acceptance unconfirmed ({reason}); keep the exact result. An identical call only checks the saved receipt; do not change or resubmit."
+    ))
+}
+
+fn request_error(error: WorkspaceClientError) -> ToolError {
+    use WorkspaceClientError::*;
+    unknown(match error {
+        ResponseInterrupted { .. } => "response interrupted",
+        ResponseTooLarge { .. } => "response too large",
+        InvalidResponseEncoding { .. } => "invalid response encoding",
+        AuthorizationFailed(_) | AuthorizationRejected { .. } => "authorization failed",
+        _ => "request failed",
+    })
 }
 
 // A failed registry read or publish does not prove which seal is durable.
@@ -129,17 +158,24 @@ impl Submission {
             .map_err(|_| seal_unavailable())
     }
 
-    fn identity(&self, workspace_id: &str, result: &Value) -> Result<ResultIdentity, ToolError> {
+    fn identity(
+        &self,
+        workspace_id: &str,
+        submission_digest: String,
+    ) -> Result<ResultIdentity, ToolError> {
         let binding = &self.binding;
         Ok(ResultIdentity {
             workspace_id: workspace_id.into(),
             job_id: binding.job_id.clone(),
             attempt_id: binding.attempt_id.clone(),
             input_digest: binding.input_digest.clone().ok_or_else(seal_unavailable)?,
-            submission_digest: encoded_result(result)?.0,
+            submission_digest,
         })
     }
 }
+
+const INVALID_RECEIPT: &str = "invalid receipt response";
+const MISMATCH: &str = "receipt identity or dispatch mismatch";
 
 fn receipt(response: &crate::worker::WorkspaceResponse) -> Result<ResultReceipt, ToolError> {
     if response.body.len() > 4096
@@ -148,15 +184,17 @@ fn receipt(response: &crate::worker::WorkspaceResponse) -> Result<ResultReceipt,
             .as_deref()
             .is_some_and(|value| value.eq_ignore_ascii_case("application/json"))
     {
-        return Err(unknown());
+        return Err(unknown(INVALID_RECEIPT));
     }
     // Decode directly first: converting through Value would discard duplicate
     // keys. Serde also accepts positional structs, so require the named JSON
     // shape emitted by the Backend (independent of whitespace and key order).
-    let receipt: ResultReceipt = serde_json::from_str(&response.body).map_err(|_| unknown())?;
-    let received: Value = serde_json::from_str(&response.body).map_err(|_| unknown())?;
-    if serde_json::to_value(&receipt).map_err(|_| unknown())? != received {
-        return Err(unknown());
+    let receipt: ResultReceipt =
+        serde_json::from_str(&response.body).map_err(|_| unknown(INVALID_RECEIPT))?;
+    let received: Value =
+        serde_json::from_str(&response.body).map_err(|_| unknown(INVALID_RECEIPT))?;
+    if serde_json::to_value(&receipt).map_err(|_| unknown(INVALID_RECEIPT))? != received {
+        return Err(unknown(INVALID_RECEIPT));
     }
     Ok(receipt)
 }
@@ -200,6 +238,88 @@ fn cancelled_output() -> ToolError {
     })
 }
 
+impl SubmitResultTool {
+    async fn complete(
+        &self,
+        input_json: &str,
+        mut result: Value,
+        cancellation: &BackgroundTaskCancellation,
+        reusable_surface: &mut Option<Value>,
+    ) -> Result<Value, ToolError> {
+        if let Some(surface) = &self.surface {
+            let checked = serde_json::from_str::<SubmitConsolidationResultInput>(input_json)
+                .map_err(|_| {
+                    ToolError::InvalidArgument(
+                        "invalid consolidation result (surface is Host-generated)".into(),
+                    )
+                })?
+                .result;
+            if checked.subject_id.trim().is_empty()
+                || checked.candidate_ids.iter().any(|id| id.trim().is_empty())
+            {
+                return Err(ToolError::InvalidArgument(
+                    "subject_id and candidate ids must not be empty".into(),
+                ));
+            }
+            let object = result
+                .as_object_mut()
+                .expect("typed consolidation result is an object");
+            let outcome = surface
+                .complete_for_job(cancellation.clone(), reusable_surface.as_ref())
+                .await
+                .map_err(|error| {
+                    if cancellation.is_cancelled() {
+                        cancelled_output()
+                    } else {
+                        ToolError::ExecutionFailed(error.to_string())
+                    }
+                })?;
+            *reusable_surface = Some(outcome.clone());
+            object.insert("surface".into(), outcome);
+        }
+        if let Some(finalizer) = &self.finalizer {
+            result = finalizer
+                .finalizer
+                .finalize(
+                    result,
+                    finalizer.manifest.clone(),
+                    finalizer.client.clone_boxed(),
+                    cancellation.clone(),
+                )
+                .await?;
+        }
+        Ok(result)
+    }
+
+    // The writer is still held and execute has not been entered. Once it is,
+    // neither cancellation nor a transport error proves non-delivery.
+    fn seal_before_send(
+        &self,
+        original_digest: String,
+        request: SubmitResult,
+        cancellation: &BackgroundTaskCancellation,
+    ) -> Result<(), ToolError> {
+        self.submission.publish(&Seal::Sealed {
+            original_digest: original_digest.clone(),
+            identity: request.expected.clone(),
+        })?;
+        if cancellation.is_cancelled() {
+            let unsent = if self.surface.is_some() || self.finalizer.is_some() {
+                Seal::Unsent {
+                    original_digest,
+                    identity: request.expected,
+                    completed: request.result,
+                }
+            } else {
+                Seal::Open
+            };
+            self.submission.publish(&unsent)?;
+            return Err(cancelled_output());
+        }
+        Ok(())
+    }
+}
+
 #[async_trait]
 impl Tool for SubmitResultTool {
     async fn execute(
@@ -230,99 +350,96 @@ impl Tool for SubmitResultTool {
         };
         let workspace_id = self.client.workspace_id().ok_or_else(seal_unavailable)?;
         let path = format!("/api/w/{workspace_id}/workers/self/backend-job-result");
-        let (request, expected, dispatch) = match self.submission.read()? {
+        if cancellation.is_cancelled() {
+            return Err(cancelled_output());
+        }
+        let seal = self.submission.read()?;
+        let (original_digest, encoded) = encoded_result(&input.result)?;
+        let host_completed = self.surface.is_some() || self.finalizer.is_some();
+        let (expected, post) = match seal {
             Seal::Fixed {
                 original_json,
                 completed,
                 identity,
             } => {
-                // Value equality collapses signed zero. Compare exactly the
-                // encoding hashed by the Backend, without rerunning Host work.
-                if original_json != encoded_result(&input.result)?.1 {
-                    return Err(unknown());
+                if original_json != encoded {
+                    return Err(unknown("input differs from seal"));
                 }
-                if identity != self.submission.identity(workspace_id, &completed)?
-                    || (self.surface.is_none()
-                        && self.finalizer.is_none()
-                        && identity != self.submission.identity(workspace_id, &input.result)?)
-                {
+                if identity.submission_digest != encoded_result(&completed)?.0 {
                     return Err(seal_unavailable());
                 }
-                (WorkspaceRequest::get(path), identity, None)
+                (identity, None)
+            }
+            Seal::Sealed {
+                original_digest: saved,
+                identity,
+            } => {
+                if saved != original_digest {
+                    return Err(unknown("input differs from seal"));
+                }
+                (identity, None)
+            }
+            Seal::Unsent {
+                original_digest: saved,
+                identity,
+                completed,
+            } => {
+                if !host_completed || identity.submission_digest != encoded_result(&completed)?.0 {
+                    return Err(seal_unavailable());
+                }
+                if saved != original_digest {
+                    return Err(ToolError::InvalidArgument("Cancelled before dispatch; only the original input can submit the prepared result".into()));
+                }
+                (identity, Some(completed))
             }
             Seal::Open => {
-                let original_json = encoded_result(&input.result)?.1;
-                let mut result = input.result;
-                if let Some(surface) = &self.surface {
-                    let checked =
-                        serde_json::from_str::<SubmitConsolidationResultInput>(input_json)
-                            .map_err(|_| {
-                                ToolError::InvalidArgument(
-                                    "invalid consolidation result (surface is Host-generated)"
-                                        .into(),
-                                )
-                            })?
-                            .result;
-                    if checked.subject_id.trim().is_empty()
-                        || checked.candidate_ids.iter().any(|id| id.trim().is_empty())
-                    {
-                        return Err(ToolError::InvalidArgument(
-                            "subject_id and candidate ids must not be empty".into(),
-                        ));
-                    }
-                    let object = result
-                        .as_object_mut()
-                        .expect("typed consolidation result is an object");
-                    let outcome = surface
-                        .complete_for_job(cancellation.clone(), reusable_surface.as_ref())
-                        .await
-                        .map_err(|error| {
-                            if cancellation.is_cancelled() {
-                                cancelled_output()
-                            } else {
-                                ToolError::ExecutionFailed(error.to_string())
-                            }
-                        })?;
-                    *reusable_surface = Some(outcome.clone());
-                    object.insert("surface".into(), outcome);
-                }
-                if let Some(finalizer) = &self.finalizer {
-                    result = finalizer
-                        .finalizer
-                        .finalize(
-                            result,
-                            finalizer.manifest.clone(),
-                            finalizer.client.clone_boxed(),
-                            cancellation.clone(),
-                        )
-                        .await?;
-                }
-                let expected = self.submission.identity(workspace_id, &result)?;
-                let dispatch_id = uuid::Uuid::now_v7().to_string();
-                let body = stable_json(&SubmitResult {
-                    expected: expected.clone(),
-                    dispatch_id: dispatch_id.clone(),
-                    result: result.clone(),
-                })?;
-                if cancellation.is_cancelled() {
-                    return Err(cancelled_output());
-                }
-                self.submission.publish(&Seal::Fixed {
-                    original_json,
-                    completed: result,
-                    identity: expected.clone(),
-                })?;
+                let result = self
+                    .complete(
+                        input_json,
+                        input.result,
+                        &cancellation,
+                        &mut reusable_surface,
+                    )
+                    .await?;
+                let digest = if host_completed {
+                    encoded_result(&result)?.0
+                } else {
+                    original_digest.clone()
+                };
                 (
-                    WorkspaceRequest::json(WorkspaceRequestMethod::Post, path, body),
-                    expected,
-                    Some(dispatch_id),
+                    self.submission.identity(workspace_id, digest)?,
+                    Some(result),
                 )
             }
         };
-        if cancellation.is_cancelled() {
-            return Err(cancelled_output());
+        if expected
+            != self
+                .submission
+                .identity(workspace_id, expected.submission_digest.clone())?
+            || (!host_completed && expected.submission_digest != original_digest)
+        {
+            return Err(seal_unavailable());
         }
-        let response = self.client.execute(request).map_err(|_| unknown())?;
+        let (request, dispatch) = if let Some(result) = post {
+            // Even identical attempts can be rejected, corrected and sent again.
+            // This correlation lives only for one POST, not in the registry.
+            let dispatch_id = uuid::Uuid::now_v7().to_string();
+            let submission = SubmitResult {
+                expected: expected.clone(),
+                dispatch_id: dispatch_id.clone(),
+                result,
+            };
+            let body = stable_json(&submission)?;
+            let request = WorkspaceRequest::json(WorkspaceRequestMethod::Post, path, body);
+            self.seal_before_send(original_digest, submission, &cancellation)?;
+            (request, Some(dispatch_id))
+        } else {
+            if cancellation.is_cancelled() {
+                return Err(cancelled_output());
+            }
+            (WorkspaceRequest::get(path), None)
+        };
+        let response = self.client.execute(request).map_err(request_error)?;
         match (response.status, receipt(&response)?) {
             (200, ResultReceipt::Accepted {identity}) if identity == expected => Ok(ToolOutput {
                 summary: "Backend Job result accepted; Job completion and notification delivery are separate".into(),
@@ -335,7 +452,8 @@ impl Tool for SubmitResultTool {
                 }
                 Err(ToolError::ExecutionFailed("Backend Job result rejected before acceptance; correct the result fields or rebuild the surface".into()))
             }
-            _ => Err(unknown()),
+            (200, ResultReceipt::Accepted { .. }) | (422, ResultReceipt::Correctable { .. }) => Err(unknown(MISMATCH)),
+            _ => Err(unknown("unexpected receipt status")),
         }
     }
 
@@ -474,7 +592,7 @@ mod tests {
     use super::*;
     use crate::feature::FeatureRegistryBuilder;
     use crate::hook::HookRegistryBuilder;
-    use crate::worker::{WorkspaceClientError, WorkspaceResponse};
+    use crate::worker::WorkspaceResponse;
     use std::sync::Mutex;
 
     #[derive(Debug, Default)]
@@ -506,6 +624,9 @@ mod tests {
             let mut status = 200;
             let mut content_type = "application/json";
             match fault {
+                Some("interrupted") => {
+                    return Err(WorkspaceClientError::ResponseInterrupted { status: 200 });
+                }
                 Some("lost") => return Err(WorkspaceClientError::Request("private".into())),
                 Some("attempt") => identity.attempt_id.push('x'),
                 Some("job") => identity.job_id.push('x'),
@@ -671,6 +792,7 @@ mod tests {
         let input = r#"{"result":{"valid":true}}"#;
         for fault in [
             "lost",
+            "interrupted",
             "broken",
             "array success",
             "array rejection",
@@ -698,6 +820,15 @@ mod tests {
                 err.to_string().contains("acceptance unconfirmed"),
                 "{fault}"
             );
+            let reason = match fault {
+                "lost" => "request failed",
+                "interrupted" => "response interrupted",
+                "job" | "workspace" | "attempt" | "input" | "content" | "stale rejection" => {
+                    MISMATCH
+                }
+                _ => INVALID_RECEIPT,
+            };
+            assert!(err.to_string().contains(reason));
             assert!(!err.to_string().contains("private"));
             drop(tool);
             let restored = tool_for(client.clone(), dir.path());
@@ -770,5 +901,192 @@ mod tests {
         let outcome = tool.execute(r#"{"result":{"valid":true}}"#, context).await;
         assert!(matches!(outcome, Err(ToolError::Cancelled(_))));
         assert!(client.requests.lock().unwrap().is_empty());
+    }
+    #[tokio::test]
+    async fn identical_dispatches_need_distinct_rejections_even_across_restore() {
+        let dir = tempfile::tempdir().unwrap();
+        let client = Arc::new(RecordingClient::default());
+        let input = r#"{"result":true}"#;
+        for reason in ["rejected before acceptance", MISMATCH] {
+            // Replay the first POST's actual rejection against the second POST.
+            *client.fault.lock().unwrap() = Some("late rejection");
+            let err = tool_for(client.clone(), dir.path())
+                .execute(input, ToolExecutionContext::direct())
+                .await
+                .unwrap_err();
+            assert!(err.to_string().contains(reason));
+        }
+        tool_for(client.clone(), dir.path())
+            .execute(input, ToolExecutionContext::direct())
+            .await
+            .unwrap();
+        let calls = client.requests.lock().unwrap();
+        assert_eq!(calls.len(), 3);
+        assert_eq!(calls[0].method, WorkspaceRequestMethod::Post);
+        assert_eq!(calls[1].method, WorkspaceRequestMethod::Post);
+        assert_eq!(calls[2].method, WorkspaceRequestMethod::Get);
+    }
+
+    #[tokio::test]
+    async fn compact_seal_and_legacy_registry_both_require_exact_input_and_binding() {
+        let dir = tempfile::tempdir().unwrap();
+        let client = Arc::new(RecordingClient::default());
+        let value = Value::String("private".repeat(8000));
+        let input = serde_json::json!({"result":value}).to_string();
+        tool_for(client.clone(), dir.path())
+            .execute(&input, ToolExecutionContext::direct())
+            .await
+            .unwrap();
+        let storage = FeatureExternalStorage::open(dir.path()).unwrap();
+        let compact = storage.read_registry().unwrap().unwrap();
+        drop(storage);
+        let sent: SubmitResult =
+            serde_json::from_str(client.requests.lock().unwrap()[0].body.as_ref().unwrap())
+                .unwrap();
+        let legacy = serde_json::to_vec(&serde_json::json!({"Fixed":{
+            "original_json":value.to_string(), "completed":value, "identity":sent.expected
+        }}))
+        .unwrap();
+        assert!(compact.len() < 512 && legacy.len() > 112000);
+        assert!(!std::str::from_utf8(&compact).unwrap().contains("private"));
+        for bytes in [compact, legacy] {
+            FeatureExternalStorage::open(dir.path())
+                .unwrap()
+                .publish_registry(&bytes)
+                .unwrap();
+            let mut wrong = fixture(client.clone(), dir.path());
+            wrong.submission.binding.attempt_id.push('x');
+            let other = definition(wrong.submission, client.clone(), None, None)().1;
+            assert!(
+                other
+                    .execute(&input, ToolExecutionContext::direct())
+                    .await
+                    .is_err()
+            );
+            drop(other);
+            let restored = tool_for(client.clone(), dir.path());
+            assert!(
+                restored
+                    .execute(r#"{"result":false}"#, ToolExecutionContext::direct())
+                    .await
+                    .is_err()
+            );
+            restored
+                .execute(&input, ToolExecutionContext::direct())
+                .await
+                .unwrap();
+            drop(restored);
+            assert!(
+                FeatureExternalStorage::open(dir.path())
+                    .unwrap()
+                    .read_registry()
+                    .unwrap()
+                    .unwrap()
+                    == bytes
+            );
+        }
+        let calls = client.requests.lock().unwrap();
+        assert_eq!(calls.len(), 3);
+        assert!(
+            calls[1..]
+                .iter()
+                .all(|r| r.method == WorkspaceRequestMethod::Get && r.body.is_none())
+        );
+    }
+
+    #[derive(Clone)]
+    struct CancelAfterFinish;
+    use agen::llm_client::{ClientError, LlmClient, Request, ResponseStream};
+    #[async_trait]
+    impl LlmClient for CancelAfterFinish {
+        fn clone_boxed(&self) -> Box<dyn LlmClient> {
+            Box::new(self.clone())
+        }
+        async fn stream(&self, _: Request) -> Result<ResponseStream, ClientError> {
+            panic!("no provider during result submission")
+        }
+    }
+    #[async_trait]
+    impl crate::job::JobResultFinalizer for CancelAfterFinish {
+        fn validate_profile(&self, _: &manifest::WorkerManifest) -> Result<(), String> {
+            Ok(())
+        }
+        async fn finalize(
+            &self,
+            _: Value,
+            _: manifest::WorkerManifest,
+            _: Box<dyn LlmClient>,
+            cancellation: BackgroundTaskCancellation,
+        ) -> Result<Value, ToolError> {
+            cancellation.cancel();
+            Ok(serde_json::json!({"host":"private"}))
+        }
+    }
+
+    #[tokio::test]
+    async fn cancellation_before_transport_preserves_one_first_send_without_refinalizing() {
+        let dir = tempfile::tempdir().unwrap();
+        let client = Arc::new(RecordingClient::default());
+        let open = || {
+            let feature = fixture(client.clone(), dir.path());
+            let manifest = manifest::WorkerManifest::from_toml(
+                r#"
+[worker]
+name = "result-test"
+scope = "main"
+[model]
+scheme = "anthropic"
+model_id = "test-model"
+[engine]
+[[scope.allow]]
+target = "/result-test"
+permission = "write"
+"#,
+            )
+            .unwrap();
+            let feature = feature
+                .with_finalizer(
+                    Arc::new(CancelAfterFinish),
+                    manifest,
+                    Box::new(CancelAfterFinish),
+                )
+                .unwrap();
+            definition(feature.submission, client.clone(), None, feature.finalizer)().1
+        };
+        let input = r#"{"result":"original"}"#;
+        assert!(matches!(
+            open().execute(input, ToolExecutionContext::direct()).await,
+            Err(ToolError::Cancelled(_))
+        ));
+        assert!(
+            open()
+                .execute(r#"{"result":false}"#, ToolExecutionContext::direct())
+                .await
+                .is_err()
+        );
+        assert!(client.requests.lock().unwrap().is_empty());
+        *client.fault.lock().unwrap() = Some("lost");
+        let err = open()
+            .execute(input, ToolExecutionContext::direct())
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("request failed"));
+        let bytes = FeatureExternalStorage::open(dir.path())
+            .unwrap()
+            .read_registry()
+            .unwrap()
+            .unwrap();
+        let json = std::str::from_utf8(&bytes).unwrap();
+        assert!(!json.contains("private") && !json.contains("\"original\""));
+        open()
+            .execute(input, ToolExecutionContext::direct())
+            .await
+            .unwrap();
+        let calls = client.requests.lock().unwrap();
+        assert_eq!(calls.len(), 2);
+        assert_eq!(calls[0].method, WorkspaceRequestMethod::Post);
+        let sent: SubmitResult = serde_json::from_str(calls[0].body.as_ref().unwrap()).unwrap();
+        assert_eq!(sent.result["host"], "private");
+        assert_eq!(calls[1].method, WorkspaceRequestMethod::Get);
     }
 }
