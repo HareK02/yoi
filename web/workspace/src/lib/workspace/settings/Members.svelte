@@ -83,11 +83,13 @@
     const current = generation;
     const id = workspaceId;
     const operation_key = crypto.randomUUID();
+    // Match normalize_handle without accepting Unicode case folding aliases.
+    const accountHandle = handle.trim().replace(/[A-Z]/g, c => c.toLowerCase());
     busy = true; error = ''; status = '';
-    pending = { workspace: id, key: operation_key, ...(member ? { remove: member.account_id } : { add: handle.trim() }) };
+    pending = { workspace: id, key: operation_key, ...(member ? { remove: member.account_id } : { add: accountHandle }) };
     const result = member
       ? await removeMember(fetch, id, member.account_id, { operation_key, expected_membership_key: member.membership_key! }, controller?.signal)
-      : await addMember(fetch, id, { operation_key, account_handle: handle.trim(), expected_membership_change_key: snapshot.membership_change_key }, controller?.signal);
+      : await addMember(fetch, id, { operation_key, account_handle: accountHandle, expected_membership_change_key: snapshot.membership_change_key }, controller?.signal);
     if (current !== generation) return;
     busy = false;
     const receipt = result.data;

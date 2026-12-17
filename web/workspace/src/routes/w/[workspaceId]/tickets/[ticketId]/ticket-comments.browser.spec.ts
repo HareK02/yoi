@@ -326,3 +326,40 @@ test("unverified Close keeps the draft until this Ticket history confirms its ke
   await waitFor(() => expect(view.composer.getByText("Comment and case change saved.")).toBeTruthy());
   expect(writes).toBe(1);
 });
+
+test.each([false, true])("only a first validated case conflict allows editing after a permitted read (prior unknown: %s)", async priorUnknown => {
+  const ticket = initial();
+  const bodies: string[] = [];
+  let reads = 0;
+  installFetch((path, init) => {
+    if (path === casePath) {
+      bodies.push(String(init?.body));
+      if (priorUnknown && bodies.length === 1) return new Response("PRIVATE", { status: 409 });
+      return Response.json({ error: "Conflict", message: "PRIVATE", diagnostics: [
+        { code: "ticket_conflict", severity: "error", message: "PRIVATE" },
+      ] }, { status: 409 });
+    }
+    expect(path).toBe(detailPath);
+    if (++reads === 1) return new Response(null, { status: 403 });
+    return Response.json({ ...ticket, content_digest: "a".repeat(64) });
+  });
+  const view = mount(ticket);
+  await typeComment(view, "Still editing");
+  const button = (name: string) => view.composer.getByRole("button", { name });
+  await fireEvent.click(button("Comment and close"));
+  if (priorUnknown) {
+    await waitFor(() => expect(button("Retry exact case decision")).toHaveProperty("disabled", false));
+    await fireEvent.click(button("Retry exact case decision"));
+  }
+  const action = priorUnknown ? "Refresh and reconcile case" : "Refresh Ticket and edit draft";
+  await waitFor(() => expect(button(action)).toHaveProperty("disabled", false));
+  await fireEvent.click(button(action));
+  await waitFor(() => expect(view.composer.getByRole("alert").textContent).toContain("403"));
+  expect(button("Comment and close")).toHaveProperty("disabled", true);
+  await fireEvent.click(button(action));
+  await waitFor(() => expect(view.composer.getByRole("alert").textContent).toContain(priorUnknown ? "does not confirm" : "edit your draft"));
+  expect(button("Comment and close")).toHaveProperty("disabled", priorUnknown);
+  expect(view.composer.getByRole("textbox", { name: "Comment" })).toHaveProperty("value", "Still editing");
+  expect(bodies).toHaveLength(priorUnknown ? 2 : 1);
+  expect(new Set(bodies).size).toBe(1);
+});

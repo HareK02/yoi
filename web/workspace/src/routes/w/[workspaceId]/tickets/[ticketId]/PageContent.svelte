@@ -67,7 +67,7 @@
   let threadBody = $state("");
   let busy = $state<string | null>(null);
   let errorMessage = $state<string | null>(null);
-  type CaseAttempt = ObservedOperation & { ticketId: string; request: TicketCaseUpdateRequest };
+  type CaseAttempt = ObservedOperation & { rejected?: boolean; ticketId: string; request: TicketCaseUpdateRequest };
   let caseOperation = $state<CaseAttempt | null>(null);
   let caseSaved = $state(false);
   let caseComment = $state<string | null>(null);
@@ -256,6 +256,7 @@
     const generation = routeGeneration;
     const path = ticketPath;
     busy = "case";
+    const firstAttempt = caseOperation === null;
     caseOperation = operation;
     commentError = null;
     caseSaved = false;
@@ -275,6 +276,13 @@
       if (generation !== routeGeneration) return;
       applyTicket(updated);
     } catch (error) {
+      // Only an initial, validated case conflict proves non-application.
+      // A later rejection cannot settle a prior ambiguous send.
+      if (generation === routeGeneration && firstAttempt && !caseSaved &&
+        error instanceof HttpResponseError && error.status === 409 &&
+        error.failure.kind === "diagnostic" && error.failure.code === "ticket_conflict") {
+        caseOperation = { ...operation, rejected: true };
+      }
       if (generation === routeGeneration) commentError = caseSaved
         ? "Comment and case change saved, but the timeline could not be refreshed. Refresh the thread."
         : ticketMutationError(error);
@@ -303,6 +311,12 @@
       applyTicket(updated);
       const request = attempt.request;
       const records = updated.closure_history.filter(entry => entry.operation_key === request.operation_key);
+      if (attempt.rejected && records.length === 0) {
+        caseOperation = null;
+        caseComment = null;
+        commentError = "The case change was rejected. Review the refreshed Ticket and edit your draft before submitting a new decision.";
+        return;
+      }
       const record = records[0];
       if (records.length !== 1 || JSON.stringify(record.action) !== JSON.stringify(request.action) ||
         record.explanation !== request.explanation || (record.previous_closure_operation_key ?? null) !== request.expected_closure_operation_key) {
@@ -520,7 +534,9 @@
             </div>
           {/if}
           {#if caseSaved}<p role="status">Comment and case change saved.</p>{/if}
-          {#if caseOperation}
+          {#if caseOperation?.rejected}
+            <button type="button" class="workspace-secondary-button" disabled={busy !== null} onclick={reconcileCase}>Refresh Ticket and edit draft</button>
+          {:else if caseOperation}
             <p role="status">The comment and case change may already be saved. Retry the same request or refresh before continuing.</p>
             <div class="ticket-comment-actions">
               <button type="button" class="workspace-secondary-button" disabled={busy !== null} onclick={() => caseOperation && void runCaseDecision(caseOperation)}>Retry exact case decision</button>

@@ -115,7 +115,9 @@ for (const adding of [true, false]) test(`ambiguous membership change confirms o
   vi.stubGlobal('fetch', vi.fn<typeof fetch>().mockImplementation(async (_input, init) => {
     if (init?.method === 'POST' || init?.method === 'DELETE') {
       writes++;
-      key = JSON.parse(String(init.body)).operation_key;
+      const request = JSON.parse(String(init.body));
+      if (adding && request.account_handle !== 'bob') return new Response(null, { status: 400 });
+      key = request.operation_key;
       return new Response('PRIVATE', { status: 409 });
     }
     reads++;
@@ -127,7 +129,7 @@ for (const adding of [true, false]) test(`ambiguous membership change confirms o
   await screen.findByText('Alice Example');
   if (adding) {
     await fireEvent.click(screen.getByRole('button', { name: 'Add member' }));
-    await fireEvent.input(screen.getByLabelText('Account ID (handle)'), { target: { value: 'bob' } });
+    await fireEvent.input(screen.getByLabelText('Account ID (handle)'), { target: { value: ' BoB ' } });
   }
   await fireEvent.click(screen.getByRole('button', { name: adding ? 'Add member' : 'Remove @alice' }));
   await screen.findByRole('alert');
