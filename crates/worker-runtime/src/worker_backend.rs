@@ -4793,12 +4793,18 @@ struct WorkerAdmission {
     deletion_stop_operation_id: Option<crate::execution::WorkerLifecycleOperationId>,
 }
 
+#[cfg(test)]
+type BeforeStopProof =
+    Box<dyn FnOnce(&RuntimeWorkerExecution, crate::execution::WorkerLifecycleOperationId) + Send>;
+
 /// Worker execution backend backed by real worker crate Workers.
 pub struct WorkerRuntimeExecutionBackend<F = ProfileRuntimeWorkerFactory> {
     #[cfg(test)]
     bridge_fault: Mutex<Option<crate::execution::RestoreTestGate<WorkerHandle>>>,
     #[cfg(test)]
     lost_submission_ack: Mutex<Option<submission_acceptance::LostSubmissionAck>>,
+    #[cfg(test)]
+    before_stop_proof: Mutex<Option<BeforeStopProof>>,
     backend_id: String,
     factory: Arc<F>,
     working_directory_materializer: Option<Arc<dyn WorkingDirectoryMaterializer>>,
@@ -4841,6 +4847,8 @@ where
             bridge_fault: Mutex::default(),
             #[cfg(test)]
             lost_submission_ack: Mutex::default(),
+            #[cfg(test)]
+            before_stop_proof: Mutex::default(),
             backend_id: DEFAULT_BACKEND_ID.to_string(),
             factory: Arc::new(factory),
             working_directory_materializer: None,
@@ -6871,6 +6879,13 @@ where
         // Capture the same operation's joined scope before committing
         // deactivation. If proof cannot be read, keep the execution owner;
         // removing it would turn a transient proof failure into lost evidence.
+        #[cfg(test)]
+        if let Some(operation_id) = operation_id {
+            let hook = self.before_stop_proof.lock().unwrap().take();
+            if let Some(hook) = hook {
+                hook(&execution, operation_id);
+            }
+        }
         let termination = match operation_id {
             Some(operation_id) => match execution.tasks.termination(worker_ref, operation_id) {
                 Some(proof) => Some(proof),
@@ -15138,14 +15153,17 @@ mod tests {
         );
     }
 
-    struct HoldAdmissionAfterDeactivation {
+    struct StopDeactivationProbe {
         inner: MockFactory,
         admission: Mutex<Option<Arc<tokio::sync::Mutex<Option<RuntimeShutdownAdmission>>>>>,
         held: Mutex<Option<tokio::sync::OwnedMutexGuard<Option<RuntimeShutdownAdmission>>>>,
+        fail_while_holding_admission: bool,
+        deactivation_calls: AtomicUsize,
+        reconciliation_calls: AtomicUsize,
     }
 
     #[async_trait]
-    impl RuntimeWorkerFactory for HoldAdmissionAfterDeactivation {
+    impl RuntimeWorkerFactory for StopDeactivationProbe {
         async fn spawn_controller(
             &self,
             request: WorkerExecutionSpawnRequest,
@@ -15165,65 +15183,242 @@ mod tests {
             _worker_ref: &WorkerRef,
             _handle: &WorkerHandle,
         ) -> Result<(), String> {
-            // Model a concurrent read of the already-settled admission record
-            // at the last possible point, after real Controller exit and join.
-            let admission = self.admission.lock().unwrap().take().unwrap();
-            *self.held.lock().unwrap() = Some(admission.try_lock_owned().unwrap());
+            self.deactivation_calls.fetch_add(1, Ordering::SeqCst);
+            if let Some(admission) = self.admission.lock().unwrap().take() {
+                // The real scope is joined, but the outer read cannot reacquire admission.
+                *self.held.lock().unwrap() = Some(admission.try_lock_owned().unwrap());
+                if self.fail_while_holding_admission {
+                    return Err("injected Controller deactivation failure".into());
+                }
+            }
             Ok(())
         }
+
+        async fn reconcile_stopped_worker(&self, _: &WorkerRef) -> Result<(), String> {
+            self.reconciliation_calls.fetch_add(1, Ordering::SeqCst);
+            Ok(())
+        }
+    }
+
+    fn joined_stop_fixture(
+        root: &Path,
+        fail_while_holding_admission: bool,
+    ) -> (
+        Arc<WorkerRuntimeExecutionBackend<StopDeactivationProbe>>,
+        EmbeddedRuntime,
+        WorkerRef,
+    ) {
+        let factory = StopDeactivationProbe {
+            inner: MockFactory {
+                client: MockClient::new(vec![]),
+                runtime_base: PathBuf::from(root.file_name().unwrap()).join("controllers"),
+                cwd: fs::canonicalize(root).unwrap(),
+                store_dir: root.join("sessions"),
+                worker_metadata_dir: root.join("metadata"),
+                observed_cwds: Arc::default(),
+                observed_workspace_clients: Arc::default(),
+            },
+            admission: Mutex::new(None),
+            held: Mutex::new(None),
+            fail_while_holding_admission,
+            deactivation_calls: AtomicUsize::new(0),
+            reconciliation_calls: AtomicUsize::new(0),
+        };
+        let backend = Arc::new(WorkerRuntimeExecutionBackend::new(factory).unwrap());
+        let runtime =
+            EmbeddedRuntime::with_execution_backend(RuntimeOptions::default(), backend.clone())
+                .unwrap();
+        runtime.store_config_bundle(test_bundle()).unwrap();
+        let worker = runtime
+            .create_worker(create_request("joined proof"))
+            .unwrap();
+        (backend, runtime, worker.worker_ref)
     }
 
     #[test]
     fn stop_retains_exact_joined_proof_before_deactivating_controller() {
         require_restore_test_environment();
         let root = tempfile::tempdir_in(".").unwrap();
-        let factory = HoldAdmissionAfterDeactivation {
-            inner: MockFactory {
-                client: MockClient::new(vec![]),
-                runtime_base: PathBuf::from(root.path().file_name().unwrap()).join("controllers"),
-                cwd: fs::canonicalize(root.path()).unwrap(),
-                store_dir: root.path().join("sessions"),
-                worker_metadata_dir: root.path().join("metadata"),
-                observed_cwds: Arc::default(),
-                observed_workspace_clients: Arc::default(),
-            },
-            admission: Mutex::new(None),
-            held: Mutex::new(None),
-        };
-        let backend = Arc::new(WorkerRuntimeExecutionBackend::new(factory).unwrap());
-        let runtime = EmbeddedRuntime::with_execution_backend(
-            crate::RuntimeOptions::default(),
-            backend.clone(),
-        )
-        .unwrap();
-        runtime.store_config_bundle(test_bundle()).unwrap();
-        let worker = runtime
-            .create_worker(create_request("joined proof"))
-            .unwrap();
-        let execution = backend.workers.lock().unwrap()[&worker.worker_ref].clone();
+        let (backend, runtime, worker_ref) = joined_stop_fixture(root.path(), false);
+        let execution = backend.workers.lock().unwrap()[&worker_ref].clone();
         *backend.factory.admission.lock().unwrap() =
             Some(execution.tasks.shutdown_admission.clone());
-        let stopped = runtime.stop_worker(&worker.worker_ref, None);
+        let stopped = runtime.stop_worker(&worker_ref, None);
         let held = backend.factory.held.lock().unwrap().take();
         assert!(
             held.is_some(),
             "deactivation must run with the observation held"
         );
         let stopped = stopped.expect("clean joined Stop must not lose proof in deactivation");
-        let proof = runtime
-            .execution_termination(&worker.worker_ref)
-            .unwrap()
-            .unwrap();
+        let proof = runtime.execution_termination(&worker_ref).unwrap().unwrap();
         assert_eq!(
             stopped.lifecycle,
             crate::catalog::WorkerLifecycleState::Stopped
         );
         let receipts = backend.completed_stops.lock().unwrap();
-        let receipt = &receipts[&worker.worker_ref];
+        let receipt = &receipts[&worker_ref];
         assert_eq!(receipt, &proof);
-        assert!(proof.confirms_scope_shutdown(&worker.worker_ref, receipt.stop_operation_id));
+        assert!(proof.confirms_scope_shutdown(&worker_ref, receipt.stop_operation_id));
         assert_eq!(proof.execution_id, execution.tasks.execution_id);
         assert!(proof.shutdown_command_id.is_some());
+        assert!(backend.workers.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn stop_without_readable_joined_proof_retains_controller_for_fresh_stop() {
+        use crate::catalog::WorkerLifecycleState;
+        use crate::execution::WorkerExecutionTerminationScope;
+        use protocol::control_failure::RuntimeControlCause;
+
+        require_restore_test_environment();
+        let root = tempfile::tempdir_in(".").unwrap();
+        let (backend, runtime, worker_ref) = joined_stop_fixture(root.path(), false);
+        let execution = backend.workers.lock().unwrap()[&worker_ref].clone();
+        // The queued guard outlives the inner proof read and the outer fallback.
+        let (send, guard) = mpsc::channel();
+        *backend.before_stop_proof.lock().unwrap() = Some(Box::new(move |joined, operation_id| {
+            assert!(joined.handle.protocol_is_closed());
+            assert!(joined.tasks.tasks.lock().unwrap().is_empty());
+            let held = joined
+                .tasks
+                .shutdown_admission
+                .clone()
+                .try_lock_owned()
+                .unwrap();
+            send.send((operation_id, held)).unwrap();
+        }));
+
+        let error = runtime.stop_worker(&worker_ref, None).unwrap_err();
+        let (failed_operation, held) = guard.try_recv().expect("guard acquired after join");
+        assert_eq!(
+            error.control_cause(),
+            RuntimeControlCause::ExecutionRejected
+        );
+        let result = error.execution_result().unwrap();
+        assert!(result.termination.is_none());
+        assert!(result.execution_id.is_none());
+        assert!(
+            result
+                .message_or_default()
+                .contains("scope termination is unproven")
+        );
+        assert!(
+            runtime
+                .execution_termination(&worker_ref)
+                .unwrap()
+                .is_none()
+        );
+        assert!(backend.termination_receipt(&worker_ref).unwrap().is_none());
+        assert_ne!(
+            runtime.worker_detail(&worker_ref).unwrap().lifecycle,
+            WorkerLifecycleState::Stopped
+        );
+        assert_eq!(backend.factory.deactivation_calls.load(Ordering::SeqCst), 0);
+        let retained = backend.workers.lock().unwrap()[&worker_ref].clone();
+        assert_eq!(retained.tasks.execution_id, execution.tasks.execution_id);
+        assert!(Arc::ptr_eq(
+            &retained.handle.shared_state,
+            &execution.handle.shared_state
+        ));
+
+        let shutdown_command = held.as_ref().unwrap().command_id;
+        drop(held);
+        let stopped = runtime.stop_worker(&worker_ref, None).unwrap();
+        let proof = runtime.execution_termination(&worker_ref).unwrap().unwrap();
+        assert_eq!(stopped.lifecycle, WorkerLifecycleState::Stopped);
+        assert_ne!(proof.stop_operation_id, failed_operation);
+        assert_eq!(proof.scope, WorkerExecutionTerminationScope::Controller);
+        assert_eq!(proof.execution_id, execution.tasks.execution_id);
+        assert_eq!(proof.shutdown_command_id, Some(shutdown_command));
+        assert_eq!(
+            backend.termination_receipt(&worker_ref).unwrap(),
+            Some(proof)
+        );
+        assert_eq!(backend.factory.deactivation_calls.load(Ordering::SeqCst), 1);
+        assert!(backend.workers.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn stop_deactivation_failure_keeps_joined_proof_for_cleanup_only_retry() {
+        use crate::catalog::WorkerLifecycleState;
+        use crate::execution::WorkerExecutionTerminationScope;
+        use protocol::control_failure::RuntimeControlCause;
+
+        require_restore_test_environment();
+        let root = tempfile::tempdir_in(".").unwrap();
+        let (backend, runtime, worker_ref) = joined_stop_fixture(root.path(), true);
+        let execution = backend.workers.lock().unwrap()[&worker_ref].clone();
+        *backend.factory.admission.lock().unwrap() =
+            Some(execution.tasks.shutdown_admission.clone());
+
+        let error = runtime.stop_worker(&worker_ref, None).unwrap_err();
+        let held = backend
+            .factory
+            .held
+            .lock()
+            .unwrap()
+            .take()
+            .expect("deactivation held admission");
+        assert_eq!(
+            error.control_cause(),
+            RuntimeControlCause::StopTerminatedCleanupFailed
+        );
+        let result = error.execution_result().unwrap();
+        let proof = result
+            .termination
+            .as_ref()
+            .expect("proof captured before deactivation");
+        assert_eq!(proof.scope, WorkerExecutionTerminationScope::Controller);
+        assert_eq!(proof.execution_id, execution.tasks.execution_id);
+        assert_eq!(
+            proof.shutdown_command_id,
+            Some(held.as_ref().unwrap().command_id)
+        );
+        assert!(
+            execution
+                .tasks
+                .termination(&worker_ref, proof.stop_operation_id)
+                .is_none()
+        );
+        assert_eq!(
+            runtime.execution_termination(&worker_ref).unwrap().as_ref(),
+            Some(proof)
+        );
+        assert_eq!(
+            runtime.worker_detail(&worker_ref).unwrap().lifecycle,
+            WorkerLifecycleState::Stopped
+        );
+        assert_eq!(backend.factory.deactivation_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(
+            backend.factory.reconciliation_calls.load(Ordering::SeqCst),
+            0
+        );
+        let retained = backend.workers.lock().unwrap()[&worker_ref].clone();
+        assert_eq!(retained.tasks.execution_id, execution.tasks.execution_id);
+        assert!(Arc::ptr_eq(
+            &retained.handle.shared_state,
+            &execution.handle.shared_state
+        ));
+
+        drop(held);
+        let last_command_id = execution.handle.shared_state.snapshot().last_command_id;
+        let stopped = runtime.stop_worker(&worker_ref, None).unwrap();
+        assert_eq!(stopped.lifecycle, WorkerLifecycleState::Stopped);
+        assert_eq!(
+            runtime.execution_termination(&worker_ref).unwrap().as_ref(),
+            Some(proof)
+        );
+        assert_eq!(
+            execution.handle.shared_state.snapshot().last_command_id,
+            last_command_id
+        );
+        // A new adapter Stop would create its own completed receipt.
+        assert!(backend.completed_stops.lock().unwrap().is_empty());
+        assert_eq!(backend.factory.deactivation_calls.load(Ordering::SeqCst), 2);
+        assert_eq!(
+            backend.factory.reconciliation_calls.load(Ordering::SeqCst),
+            1
+        );
         assert!(backend.workers.lock().unwrap().is_empty());
     }
 
