@@ -37,6 +37,12 @@ pub(crate) struct ManagedWorkdirOperationRecord {
 /// Shared canonical DB lane, not a second connection or independent service store.
 /// Implementations must perform accept and compare/replace atomically.
 pub(crate) trait ManagedWorkdirOperationStore: Send + Sync {
+    fn workdir_evidence(
+        &self,
+        workspace: &str,
+        source: &str,
+        request: &WorkdirEvidenceRequest,
+    ) -> Result<WorkdirEvidence>;
     fn managed_workdir_operation(
         &self,
         workspace: &str,
@@ -183,6 +189,21 @@ pub(crate) fn require_managed_workdir_admission_on(
     workdir_ids: &[&str],
     owner: Option<&ManagedWorkdirOperationRecord>,
 ) -> Result<()> {
+    if pending_owner(conn, workspace, worker, workdir_ids, owner)?.is_some() {
+        return Err(Error::WorkdirAttachmentConflict(
+            "Worker or Workdir has a pending durable managed attachment operation".into(),
+        ));
+    }
+    Ok(())
+}
+
+fn pending_owner(
+    conn: &Connection,
+    workspace: &str,
+    worker: Option<&RuntimeWorkerRef>,
+    workdir_ids: &[&str],
+    owner: Option<&ManagedWorkdirOperationRecord>,
+) -> Result<Option<String>> {
     if let Some(owner) = owner {
         let target = RuntimeWorkerRef::new(
             owner.operation.request.target.runtime_id.clone(),
@@ -234,12 +255,155 @@ pub(crate) fn require_managed_workdir_admission_on(
             .collect::<Vec<_>>();
         protected.extend(operation_workdir_ids(&saved).into_iter().map(str::to_owned));
         if same_worker || protected.iter().any(|id| touched.contains(id)) {
-            return Err(Error::WorkdirAttachmentConflict(
-                "Worker or Workdir has a pending durable managed attachment operation".into(),
-            ));
+            return Ok(Some(id));
         }
     }
-    Ok(())
+    Ok(None)
+}
+
+use protocol::control_failure::{RemovalAttempt, RemovalConflictStage};
+use server_api::worker_workdirs::{
+    ChangeCheckpoint, ChangeEvidence, ConflictEvidence, RemovalCheckpoint, RemovalEvidence,
+    WorkdirEvidence, WorkdirEvidenceRequest,
+};
+
+// Private reference only. The change can concern a *different* Worker via a
+// shared Workdir. Never put its ID in a public conflict or an operator log.
+#[derive(serde::Serialize, serde::Deserialize)]
+struct ConflictLink {
+    stage: RemovalConflictStage,
+    change_operation_id: String,
+}
+
+/// Called before any writes, inside the same IMMEDIATE transaction as the
+/// protected step. On refusal commit only an audit link, not a plan transition.
+pub(crate) fn admit_removal<'a>(
+    tx: rusqlite::Transaction<'a>,
+    plan: &crate::retention::WorkerRemovalPlan,
+    stage: RemovalConflictStage,
+) -> Result<rusqlite::Transaction<'a>> {
+    let Some(change_operation_id) =
+        pending_owner(&tx, &plan.workspace_id, Some(&plan.worker), &[], None)?
+    else {
+        return Ok(tx);
+    };
+    let worker_id = uuid::Uuid::parse_str(&plan.worker.worker_id)
+        .ok()
+        .filter(|id| id.get_version_num() == 7 && id.to_string() == plan.worker.worker_id)
+        .ok_or_else(|| Error::RegistryInconsistency("Invalid Worker removal target".into()))?;
+    let conflict = RemovalAttempt {
+        cause: protocol::control_failure::RuntimeControlCause::RemovalManagedWorkdirConflict,
+        stage,
+        operation_id: plan.operation_id.clone(),
+        worker_id,
+        correlation: uuid::Uuid::now_v7(),
+    };
+    let link = ConflictLink {
+        stage,
+        change_operation_id,
+    };
+    let recorded = tx.execute(
+        "INSERT INTO worker_retention_audit_events(event_id,operation_id,workspace_id,event_kind,detail,created_at)
+         VALUES(?1,?2,?3,'managed_workdir_conflict',?4,?5)",
+        params![conflict.correlation.to_string(),plan.operation_id,plan.workspace_id,json(&link)?,chrono::Utc::now().to_rfc3339()],
+    ).and_then(|_| tx.commit()).is_ok();
+    // Losing the diagnostic write cannot turn a confirmed fence into an
+    // uncertain execution. Callers can check for the exact correlation later.
+    tracing::warn!(workspace = %plan.workspace_id, runtime = %plan.worker.runtime_id, %worker_id,
+        operation = %plan.operation_id, correlation = %conflict.correlation, ?stage, recorded,
+        "Worker removal blocked by managed Workdir operation");
+    Err(Error::RemovalAttempt(conflict))
+}
+
+fn read_evidence(
+    conn: &Connection,
+    workspace: &str,
+    source: &str,
+    request: &WorkdirEvidenceRequest,
+) -> Result<WorkdirEvidence> {
+    let target = request.target();
+    let mut evidence = WorkdirEvidence {
+        target: target.clone(),
+        removal: None,
+        change: None,
+    };
+    let change_id = match request {
+        WorkdirEvidenceRequest::Change {
+            change_operation_id,
+            ..
+        } => change_operation_id.clone(),
+        WorkdirEvidenceRequest::Removal {
+            removal_operation_id,
+            correlation,
+            ..
+        } => {
+            let state: Option<String> = conn.query_row(
+                "SELECT state FROM worker_removal_operations WHERE workspace_id=?1 AND runtime_id=?2 AND worker_id=?3 AND operation_id=?4",
+                params![workspace,target.runtime_id,target.worker_id,removal_operation_id], |row| row.get(0),
+            ).optional()?;
+            let plan = match state.as_deref() {
+                None => return Ok(evidence),
+                Some("planned") => RemovalCheckpoint::Planned,
+                Some("blocked") => RemovalCheckpoint::Blocked,
+                Some("executing") => RemovalCheckpoint::Executing,
+                Some("failed") => RemovalCheckpoint::Failed,
+                Some("stale") => RemovalCheckpoint::Stale,
+                Some("succeeded") => RemovalCheckpoint::Succeeded,
+                _ => return Err(Error::Store("Invalid removal checkpoint".into())),
+            };
+            let mut removal = RemovalEvidence {
+                removal_operation_id: removal_operation_id.clone(),
+                plan,
+                recorded_conflict: None,
+            };
+            let event: Option<(String,String)> = conn.query_row(
+                "SELECT event_id,detail FROM worker_retention_audit_events WHERE workspace_id=?1 AND operation_id=?2
+                 AND event_kind='managed_workdir_conflict' AND (?3 IS NULL OR event_id=?3) ORDER BY rowid DESC LIMIT 1",
+                params![workspace,removal_operation_id,correlation], |row| Ok((row.get(0)?,row.get(1)?)),
+            ).optional()?;
+            let Some((correlation, detail)) = event else {
+                evidence.removal = Some(removal);
+                return Ok(evidence);
+            };
+            let link: ConflictLink = serde_json::from_str(&detail)
+                .map_err(|_| Error::Store("Invalid conflict link".into()))?;
+            removal.recorded_conflict = Some(ConflictEvidence {
+                correlation,
+                stage: link.stage,
+            });
+            evidence.removal = Some(removal);
+            link.change_operation_id
+        }
+    };
+    // Restrict the row before decoding. Even a corrupt private child payload
+    // must not turn an out-of-scope ID into an existence oracle. This read only
+    // needs the parent checkpoint, not a live route or an internal binding.
+    let row: Option<(String, String)> = conn
+        .query_row(
+            "SELECT request_json, state_json FROM managed_worker_workdir_operations
+         WHERE workspace_id=?1 AND operation_id=?2 AND source_namespace=?3",
+            params![workspace, change_id, source],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .optional()?;
+    if let Some((request, state)) = row
+        && let Ok(owner) = serde_json::from_str::<Request>(&request)
+        && &owner.target == target
+        && owner.operation_id == change_id
+        && let Ok(state) = serde_json::from_str::<State>(&state)
+    {
+        evidence.change = Some(ChangeEvidence {
+            change_operation_id: change_id,
+            checkpoint: match state {
+                State::Accepted => ChangeCheckpoint::AcceptedApplicationUnconfirmed,
+                State::Unknown { .. } => ChangeCheckpoint::ApplicationUnknown,
+                State::Failed { .. } => ChangeCheckpoint::NotApplied,
+                State::Settling { .. } => ChangeCheckpoint::AppliedReleaseUnconfirmed,
+                State::Applied { .. } => ChangeCheckpoint::AppliedReleaseConfirmed,
+            },
+        });
+    }
+    Ok(evidence)
 }
 
 /// Before-effects Restore/restart admission, including planned bindings which
@@ -744,6 +908,18 @@ impl SqliteWorkspaceStore {
 }
 
 impl ManagedWorkdirOperationStore for SqliteWorkspaceStore {
+    fn workdir_evidence(
+        &self,
+        workspace: &str,
+        source: &str,
+        request: &WorkdirEvidenceRequest,
+    ) -> Result<WorkdirEvidence> {
+        self.with_conn(|conn| {
+            let tx = conn.unchecked_transaction()?;
+            read_evidence(&tx, workspace, source, request)
+        })
+    }
+
     fn managed_workdir_operation(
         &self,
         workspace: &str,

@@ -149,6 +149,8 @@ pub enum Error {
     ReservedWorkerName(String),
     #[error("Worker removal target lookup: {}", .0.cause.explanation())]
     RemovalLookup(protocol::control_failure::RemovalLookup),
+    #[error("Worker removal: {}", .0.cause.explanation())]
+    RemovalAttempt(protocol::control_failure::RemovalAttempt),
     #[error("{}", cause.explanation())]
     RuntimeControlFailed {
         runtime_id: String,

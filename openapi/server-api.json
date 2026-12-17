@@ -12625,6 +12625,8 @@
               "removal_held",
               "removal_ticket_claim_pending",
               "removal_blocked",
+              "removal_managed_workdir_conflict",
+              "removal_store_unavailable",
               "worker_not_stopped",
               "invalid_request",
               "workspace_binding_mismatch",
@@ -13738,6 +13740,8 @@
           "removal_held",
           "removal_ticket_claim_pending",
           "removal_blocked",
+          "removal_managed_workdir_conflict",
+          "removal_store_unavailable",
           "worker_not_stopped",
           "invalid_request",
           "workspace_binding_mismatch",
@@ -22196,6 +22200,8 @@
               "removal_held",
               "removal_ticket_claim_pending",
               "removal_blocked",
+              "removal_managed_workdir_conflict",
+              "removal_store_unavailable",
               "worker_not_stopped",
               "invalid_request",
               "workspace_binding_mismatch",
@@ -26641,7 +26647,7 @@
   "info": {
     "title": "Yoi Server API",
     "version": "0.1.0",
-    "x-yoi-source-digest": "sha256:200770da6d5719bdbaedec72d37de8cd2a2a4578618638683ed88d702fafd3ed"
+    "x-yoi-source-digest": "sha256:8684c07e13ec14736e966904b2d66cbfb35c6a9bf61724851ebe411ff502c897"
   },
   "openapi": "3.1.0",
   "paths": {

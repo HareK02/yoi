@@ -1,5 +1,6 @@
-import type { Category } from "#lib/generated/error-contract.ts";
+import type { Category, FailureContext } from "#lib/generated/error-contract.ts";
 import type {
+  CleanupWorkerCandidate,
   RuntimeControlCause,
   RuntimeWorkerLifecycleResult,
 } from "#lib/generated/runtime-api.ts";
@@ -55,6 +56,8 @@ const CAUSES = {
   removal_held: "conflict",
   removal_ticket_claim_pending: "conflict",
   removal_blocked: "conflict",
+  removal_managed_workdir_conflict: "conflict",
+  removal_store_unavailable: "dependency",
   worker_not_stopped: "conflict",
   invalid_request: "invalid_input",
   workspace_binding_mismatch: "authorization",
@@ -320,8 +323,34 @@ function submissionAck(value: unknown): WorkerSubmissionAck {
 
 export type RuntimeControlDetails = RuntimeControlCause | RuntimeControlFailure;
 
+const uuidV7 = /^[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/;
+
+function validRemovalAttempt(context: FailureContext, raw: unknown): boolean {
+  const { operations, correlation, causes, diagnostics, supplementary_omitted } = context;
+  if (
+    operations.length !== 2 || causes.length || diagnostics.length || supplementary_omitted ||
+    !correlation || !uuidV7.test(correlation)
+  ) return false;
+  const [removal, target] = operations;
+  try {
+    const wire = commandRecord(raw, [
+      "operations", "correlation", "causes", "diagnostics", "supplementary_omitted",
+    ]);
+    if (!Array.isArray(wire.operations)) return false;
+    for (const op of wire.operations) commandRecord(op, ["operation", "stage", "operation_ref"]);
+  } catch {
+    return false;
+  }
+  return removal.operation === "worker_remove" &&
+    ["prepare", "detach", "metadata_commit"].includes(removal.stage) &&
+    /^wro_[0-9a-f]{32}$/.test(removal.operation_ref ?? "") &&
+    target.operation === "worker_target" && target.stage === "identified" &&
+    uuidV7.test(target.operation_ref ?? "");
+}
+
 export const decodeRuntimeControl: DetailsDecoder<RuntimeControlDetails> = (
   failure,
+  wire,
 ) => {
   if (
     failure.domain !== "runtime_control" || failure.details_version !== 1 ||
@@ -331,6 +360,21 @@ export const decodeRuntimeControl: DetailsDecoder<RuntimeControlDetails> = (
   }
   if (failure.category !== CAUSES[failure.reason as RuntimeControlCause]) {
     return { kind: "invalid" };
+  }
+  if (failure.reason === "removal_managed_workdir_conflict") {
+    if (
+      failure.details !== failure.reason || (wire?.status !== undefined && wire.status !== 409) ||
+      !validRemovalAttempt(failure.context, wire?.context ?? failure.context)
+    ) return { kind: "invalid" };
+  }
+  if (failure.reason === "removal_store_unavailable") {
+    if (
+      failure.details !== failure.reason || (wire?.status !== undefined && wire.status !== 503) ||
+      (failure.context.operations.length !== 0 && (
+        !validRemovalAttempt(failure.context, wire?.context ?? failure.context) ||
+        failure.context.operations[0].stage !== "detach"
+      ))
+    ) return { kind: "invalid" };
   }
   if (typeof failure.details === "string") {
     return failure.details === failure.reason
@@ -372,11 +416,20 @@ export class RuntimeControlHttpError extends Error {
 
 export async function runtimeControlHttpError(
   response: Response,
+  candidate?: Pick<CleanupWorkerCandidate, "runtime_worker_id" | "removal_operation_id">,
 ): Promise<RuntimeControlHttpError> {
-  return new RuntimeControlHttpError(
-    response.status,
-    await receiveProblem(response, decodeRuntimeControl),
-  );
+  const receipt = await receiveProblem(response, decodeRuntimeControl);
+  if (candidate && receipt.kind === "problem" &&
+    (receipt.problem.yoi_failure.reason === "removal_managed_workdir_conflict" ||
+      (receipt.problem.yoi_failure.reason === "removal_store_unavailable" &&
+        receipt.problem.yoi_failure.context.operations.length > 0))) {
+    const [removal, target] = receipt.problem.yoi_failure.context.operations;
+    if (
+      target.operation_ref !== candidate.runtime_worker_id ||
+      (candidate.removal_operation_id != null && removal.operation_ref !== candidate.removal_operation_id)
+    ) return new RuntimeControlHttpError(response.status, { kind: "invalid" });
+  }
+  return new RuntimeControlHttpError(response.status, receipt);
 }
 
 export async function runtimeControlJson<T>(

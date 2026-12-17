@@ -2696,6 +2696,11 @@ pub trait ControlPlaneStore: Send + Sync + WorkspaceDeletionStore {
         worker: &RuntimeWorkerRef,
         active_links: &[WorkerWorkdirLinkRecord],
     ) -> Result<()>;
+    fn detach_removal_workdir(
+        &self,
+        plan: &crate::retention::WorkerRemovalPlan,
+        unlinked_at: &str,
+    ) -> Result<Option<WorkerWorkdirLinkRecord>>;
     fn detach_worker_workdir(
         &self,
         workspace_id: &str,
@@ -2934,6 +2939,68 @@ impl SqliteWorkspaceStore {
             conn: StoreConnection::AuthorityReader(Arc::new(Mutex::new(fence))),
             plugin_manifest_cache: self.plugin_manifest_cache.clone(),
             db_executor: self.db_executor.clone(),
+        })
+    }
+
+    fn detach_worker_workdir_inner(
+        &self,
+        removal: Option<&crate::retention::WorkerRemovalPlan>,
+        workspace_id: &str,
+        worker: &RuntimeWorkerRef,
+        expected_workdir_id: Option<&str>,
+        unlinked_at: &str,
+    ) -> Result<Option<WorkerWorkdirLinkRecord>> {
+        self.with_conn(|conn| {
+            let tx = rusqlite::Transaction::new_unchecked(
+                conn,
+                rusqlite::TransactionBehavior::Immediate,
+            )?;
+            let tx = if let Some(plan) = removal {
+                managed_workdirs::admit_removal(tx, plan, protocol::control_failure::RemovalConflictStage::Detach)?
+            } else {
+                managed_workdirs::require_managed_workdir_admission_on(
+                    &tx, workspace_id, Some(worker), &[], None,
+                )?;
+                tx
+            };
+            let active = tx
+                .query_row(
+                    r#"SELECT workspace_id, runtime_id, worker_id, workdir_id, alias, capabilities, linked_at, unlinked_at, connection_id
+                       FROM worker_workdir_links
+                       WHERE workspace_id = ?1 AND runtime_id = ?2 AND worker_id = ?3
+                         AND (?4 IS NULL OR workdir_id = ?4) AND unlinked_at IS NULL"#,
+                    params![workspace_id, worker.runtime_id, worker.worker_id, expected_workdir_id],
+                    read_worker_workdir_link_record,
+                )
+                .optional()?;
+            let Some(active) = active else {
+                if let Some(expected_workdir_id) = expected_workdir_id {
+                    return Err(Error::WorkdirAttachmentConflict(format!(
+                        "Worker {}:{} is not attached to Workdir {expected_workdir_id}",
+                        worker.runtime_id, worker.worker_id
+                    )));
+                }
+                tx.commit()?;
+                return Ok(None);
+            };
+            let changed = tx.execute(
+                r#"UPDATE worker_workdir_links
+                   SET unlinked_at = ?4
+                   WHERE workspace_id = ?1 AND runtime_id = ?2 AND worker_id = ?3
+                     AND (?5 IS NULL OR workdir_id = ?5) AND unlinked_at IS NULL"#,
+                params![workspace_id, worker.runtime_id, worker.worker_id, unlinked_at, expected_workdir_id],
+            )?;
+            if changed == 0 || (expected_workdir_id.is_some() && changed != 1) {
+                return Err(Error::WorkdirAttachmentConflict(format!(
+                    "Worker {}:{} attachment changed during detach",
+                    worker.runtime_id, worker.worker_id
+                )));
+            }
+            tx.commit()?;
+            Ok(Some(WorkerWorkdirLinkRecord {
+                unlinked_at: Some(unlinked_at.to_string()),
+                ..active
+            }))
         })
     }
 
@@ -10959,6 +11026,20 @@ impl ControlPlaneStore for SqliteWorkspaceStore {
         })
     }
 
+    fn detach_removal_workdir(
+        &self,
+        plan: &crate::retention::WorkerRemovalPlan,
+        unlinked_at: &str,
+    ) -> Result<Option<WorkerWorkdirLinkRecord>> {
+        self.detach_worker_workdir_inner(
+            Some(plan),
+            &plan.workspace_id,
+            &plan.worker,
+            None,
+            unlinked_at,
+        )
+    }
+
     fn detach_worker_workdir(
         &self,
         workspace_id: &str,
@@ -10966,53 +11047,13 @@ impl ControlPlaneStore for SqliteWorkspaceStore {
         expected_workdir_id: Option<&str>,
         unlinked_at: &str,
     ) -> Result<Option<WorkerWorkdirLinkRecord>> {
-        self.with_conn(|conn| {
-            let tx = rusqlite::Transaction::new_unchecked(
-                conn,
-                rusqlite::TransactionBehavior::Immediate,
-            )?;
-            managed_workdirs::require_managed_workdir_admission_on(
-                &tx, workspace_id, Some(worker), &[], None,
-            )?;
-            let active = tx
-                .query_row(
-                    r#"SELECT workspace_id, runtime_id, worker_id, workdir_id, alias, capabilities, linked_at, unlinked_at, connection_id
-                       FROM worker_workdir_links
-                       WHERE workspace_id = ?1 AND runtime_id = ?2 AND worker_id = ?3
-                         AND (?4 IS NULL OR workdir_id = ?4) AND unlinked_at IS NULL"#,
-                    params![workspace_id, worker.runtime_id, worker.worker_id, expected_workdir_id],
-                    read_worker_workdir_link_record,
-                )
-                .optional()?;
-            let Some(active) = active else {
-                if let Some(expected_workdir_id) = expected_workdir_id {
-                    return Err(Error::WorkdirAttachmentConflict(format!(
-                        "Worker {}:{} is not attached to Workdir {expected_workdir_id}",
-                        worker.runtime_id, worker.worker_id
-                    )));
-                }
-                tx.commit()?;
-                return Ok(None);
-            };
-            let changed = tx.execute(
-                r#"UPDATE worker_workdir_links
-                   SET unlinked_at = ?4
-                   WHERE workspace_id = ?1 AND runtime_id = ?2 AND worker_id = ?3
-                     AND (?5 IS NULL OR workdir_id = ?5) AND unlinked_at IS NULL"#,
-                params![workspace_id, worker.runtime_id, worker.worker_id, unlinked_at, expected_workdir_id],
-            )?;
-            if changed == 0 || (expected_workdir_id.is_some() && changed != 1) {
-                return Err(Error::WorkdirAttachmentConflict(format!(
-                    "Worker {}:{} attachment changed during detach",
-                    worker.runtime_id, worker.worker_id
-                )));
-            }
-            tx.commit()?;
-            Ok(Some(WorkerWorkdirLinkRecord {
-                unlinked_at: Some(unlinked_at.to_string()),
-                ..active
-            }))
-        })
+        self.detach_worker_workdir_inner(
+            None,
+            workspace_id,
+            worker,
+            expected_workdir_id,
+            unlinked_at,
+        )
     }
 
     fn detach_worker_workdir_connection(

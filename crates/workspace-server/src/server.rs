@@ -2468,10 +2468,8 @@ impl WorkerRemovalFailure {
         match error {
             crate::retention::WorkerRetentionError::Store(error) => Err(Self::Storage {
                 error,
-                response: Some(worker_remove_error_response(
-                    StatusCode::SERVICE_UNAVAILABLE,
-                    "worker_removal_authority_unavailable",
-                    "Worker removal authority is unavailable; removal can be retried",
+                response: Some(worker_remove_control_response(
+                    protocol::control_failure::RuntimeControlCause::RemovalStoreUnavailable,
                 )),
             }),
             error => Ok(worker_retention_error_response(error)),
@@ -2482,19 +2480,67 @@ impl WorkerRemovalFailure {
         response: worker::WorkspaceResponse,
         error: Error,
     ) -> std::result::Result<worker::WorkspaceResponse, Self> {
-        match error {
-            Error::Io(_)
-            | Error::Sqlite(_)
-            | Error::SubjektivStorage(_)
-            | Error::DbCapacityExceeded
-            | Error::DbExecutorUnavailable
-            | Error::DbOperationOutcomeUnknown
-            | Error::Store(_) => Err(Self::Storage {
+        if Self::is_storage(&error) {
+            Err(Self::Storage {
                 error,
                 response: Some(response),
-            }),
-            _ => Ok(response),
+            })
+        } else {
+            Ok(response)
         }
+    }
+
+    fn is_storage(error: &Error) -> bool {
+        matches!(
+            error,
+            Error::Io(_)
+                | Error::Sqlite(_)
+                | Error::SubjektivStorage(_)
+                | Error::DbCapacityExceeded
+                | Error::DbExecutorUnavailable
+                | Error::DbOperationOutcomeUnknown
+                | Error::Store(_)
+        )
+    }
+
+    fn detach_failure(
+        plan: &crate::retention::WorkerRemovalPlan,
+        error: Error,
+    ) -> std::result::Result<worker::WorkspaceResponse, Self> {
+        use protocol::control_failure::{
+            RemovalAttempt, RemovalConflictStage, RuntimeControlCause,
+        };
+        if let Error::RemovalAttempt(conflict) = error {
+            return Ok(removal_attempt_response(conflict));
+        }
+        if !Self::is_storage(&error) {
+            return Ok(worker_remove_error_response(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "attachment_release_failed",
+                "Worker Workdir attachment release could not be confirmed",
+            ));
+        }
+        let cause = RuntimeControlCause::RemovalStoreUnavailable;
+        let response = match uuid::Uuid::parse_str(&plan.worker.worker_id) {
+            Ok(worker_id) => {
+                let correlation = uuid::Uuid::now_v7();
+                tracing::warn!(workspace = %plan.workspace_id, runtime = %plan.worker.runtime_id,
+                    %worker_id, operation = %plan.operation_id, %correlation,
+                    "Worker removal store failure during detach");
+                removal_attempt_response(RemovalAttempt {
+                    cause,
+                    stage: RemovalConflictStage::Detach,
+                    operation_id: plan.operation_id.clone(),
+                    worker_id,
+                    correlation,
+                })
+            }
+            Err(_) => worker_remove_control_response(cause),
+        };
+        Err(Self::Storage {
+            error,
+            response: Some(response),
+        })
     }
 
     fn into_error(self, runtime_id: &str) -> Error {
@@ -2598,6 +2644,28 @@ impl WorkerRemovalService {
                 )
             })?;
         if !(200..300).contains(&response.status) {
+            if let Some(conflict) = removal_attempt(&response) {
+                return Err(Error::RemovalAttempt(conflict).into());
+            }
+            if let error_contract::DecodeFailure::Known(failure) =
+                error_contract::problem::decode_problem_details::<
+                    protocol::control_failure::RuntimeControlCause,
+                >(
+                    response.body.as_bytes(),
+                    response.status,
+                    response.content_type.as_deref().unwrap_or(""),
+                    &server_api::control_failure::ControlBoundary,
+                    error_contract::Budget::new(16384, 16384),
+                )
+                && *failure.facts().cause()
+                    == protocol::control_failure::RuntimeControlCause::RemovalStoreUnavailable
+            {
+                return Err(Error::RuntimeControlFailed {
+                    runtime_id: candidate.runtime_id.clone(),
+                    cause: *failure.facts().cause(),
+                }
+                .into());
+            }
             if let Some(lookup) = removal_lookup_failure(&response) {
                 return Err(Error::RemovalLookup(lookup).into());
             }
@@ -2854,6 +2922,9 @@ impl WorkerRemovalService {
                     &prepared.plan.operation_id,
                     &prepared.plan.input_fingerprint,
                     "metadata_commit_failed",
+                ) && !matches!(
+                    error,
+                    crate::retention::WorkerRetentionError::ManagedConflict(_)
                 ) {
                     return WorkerRemovalFailure::retention_response(save_error);
                 }
@@ -3214,10 +3285,8 @@ impl WorkerRemovalService {
                     "Worker Workdir sessions could not be closed; removal can be retried",
                 ));
             }
-            if let Err(error) = self.store.detach_worker_workdir(
-                &self.workspace_id,
-                &target,
-                None,
+            if let Err(error) = self.store.detach_removal_workdir(
+                &prepared.plan,
                 &Utc::now().to_rfc3339_opts(SecondsFormat::Millis, true),
             ) {
                 let _ = self.store.fail_worker_removal(
@@ -3226,14 +3295,7 @@ impl WorkerRemovalService {
                     &prepared.plan.input_fingerprint,
                     "workdir_attachment_release_failed",
                 );
-                return WorkerRemovalFailure::storage_response(
-                    worker_remove_error_response(
-                        StatusCode::SERVICE_UNAVAILABLE,
-                        "attachment_release_failed",
-                        "Worker Workdir attachment could not be released; removal can be retried",
-                    ),
-                    error,
-                );
+                return WorkerRemovalFailure::detach_failure(&prepared.plan, error);
             }
             return self
                 .resume_worker_retention(
@@ -3409,10 +3471,8 @@ impl WorkerRemovalService {
             ));
         }
 
-        if let Err(error) = self.store.detach_worker_workdir(
-            &self.workspace_id,
-            &target,
-            None,
+        if let Err(error) = self.store.detach_removal_workdir(
+            &plan,
             &Utc::now().to_rfc3339_opts(SecondsFormat::Millis, true),
         ) {
             let _ = self.store.fail_worker_removal(
@@ -3421,14 +3481,7 @@ impl WorkerRemovalService {
                 &plan.input_fingerprint,
                 "workdir_attachment_release_failed",
             );
-            return WorkerRemovalFailure::storage_response(
-                worker_remove_error_response(
-                    StatusCode::SERVICE_UNAVAILABLE,
-                    "attachment_release_failed",
-                    "Worker Workdir attachment could not be released; removal can be retried",
-                ),
-                error,
-            );
+            return WorkerRemovalFailure::detach_failure(&plan, error);
         }
 
         if let Err(error) = subjektiv_journal::validate_removal_retention(self, target, &prepared) {
@@ -9021,6 +9074,9 @@ fn generated_workspace_contract_router(service: ServerApiContractService) -> Rou
         .merge(server_api::server_api_axum::worker_workdir_change(
             service.clone(),
         ))
+        .merge(server_api::server_api_axum::worker_workdir_evidence(
+            service.clone(),
+        ))
         .merge(server_api::server_api_axum::worker_workdir_status(
             service.clone(),
         ))
@@ -11939,6 +11995,25 @@ impl server_api::ServerApi for ServerApiContractService {
         server_api::RepositoryApiError,
     > {
         managed_workdirs::change_public(
+            self.workspace_api()?.clone(),
+            workspace_id,
+            context,
+            request,
+        )
+        .await
+        .map_err(ApiError::into_repository_api_error)
+    }
+
+    async fn worker_workdir_evidence(
+        &self,
+        context: server_api::ServerRequestContext,
+        workspace_id: String,
+        request: server_api::worker_workdirs::WorkdirEvidenceRequest,
+    ) -> std::result::Result<
+        server_api::worker_workdirs::WorkdirEvidence,
+        server_api::RepositoryApiError,
+    > {
+        managed_workdirs::evidence_public(
             self.workspace_api()?.clone(),
             workspace_id,
             context,
@@ -26228,6 +26303,27 @@ fn worker_remove_success_response(worker: &RuntimeWorkerRef) -> worker::Workspac
     }
 }
 
+fn removal_attempt_response(
+    conflict: protocol::control_failure::RemovalAttempt,
+) -> worker::WorkspaceResponse {
+    let problem = server_api::removal_lookup::attempt_problem(conflict);
+    worker::WorkspaceResponse {
+        status: problem.status,
+        content_type: Some(problem.content_type.into()),
+        body: String::from_utf8(problem.body.to_vec()).expect("problem JSON is UTF-8"),
+    }
+}
+
+fn removal_attempt(
+    response: &worker::WorkspaceResponse,
+) -> Option<protocol::control_failure::RemovalAttempt> {
+    server_api::removal_lookup::decode_attempt(
+        response.body.as_bytes(),
+        response.status,
+        response.content_type.as_deref().unwrap_or(""),
+    )
+}
+
 fn worker_remove_control_response(
     cause: protocol::control_failure::RuntimeControlCause,
 ) -> worker::WorkspaceResponse {
@@ -26317,6 +26413,9 @@ fn worker_retention_error_response(
     error: crate::retention::WorkerRetentionError,
 ) -> worker::WorkspaceResponse {
     match error {
+        crate::retention::WorkerRetentionError::ManagedConflict(conflict) => {
+            removal_attempt_response(conflict)
+        }
         crate::retention::WorkerRetentionError::WorkerNotFound
         | crate::retention::WorkerRetentionError::CrossWorkspace => worker_remove_error_response(
             StatusCode::NOT_FOUND,
@@ -26484,6 +26583,9 @@ fn removal_lookup_failure(
 fn worker_remove_api_error(
     response: &worker::WorkspaceResponse,
 ) -> server_api::WorkerRemoveApiError {
+    if let Some(conflict) = removal_attempt(response) {
+        return server_api::WorkerRemoveApiError::from_removal_attempt(conflict);
+    }
     if let Some(lookup) = removal_lookup_failure(response) {
         return server_api::WorkerRemoveApiError::from_removal_lookup(lookup);
     }
@@ -39370,6 +39472,9 @@ impl ApiError {
     }
 
     fn into_repository_api_error(self) -> server_api::RepositoryApiError {
+        if let Error::RemovalAttempt(conflict) = &self.error {
+            return server_api::RepositoryApiError::from_removal_attempt(conflict.clone());
+        }
         if let Error::RemovalLookup(lookup) = &self.error {
             return server_api::RepositoryApiError::from_removal_lookup(*lookup);
         }
@@ -39607,6 +39712,7 @@ fn api_error_status(error: &Error) -> StatusCode {
             StatusCode::NOT_FOUND
         }
         Error::RuntimeControlFailed { cause, .. }
+        | Error::RemovalAttempt(protocol::control_failure::RemovalAttempt { cause, .. })
         | Error::RemovalLookup(protocol::control_failure::RemovalLookup { cause, .. }) => {
             use api_macros::http::ApiBoundary;
             StatusCode::from_u16(
