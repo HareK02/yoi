@@ -39,8 +39,13 @@
   type PageData = ResolvedPageData<GeneratedPageData>;
   type TrustAction = 'create' | 'replace' | 'reactivate';
 
-  let { data: routeData }: { data: PageData } = $props();
-  // 競合時だけ同じrouteの詳細を差し替える。通常の再読込では親のデータに戻る。
+  let { data: incoming }: { data: PageData } = $props();
+  // 同じpathnameの更新中も旧画面を操作できる。409より前に始まった読取では
+  // 拒否された登録を復活させない。同じ刻みは先行扱い。時刻で本人や登録を判定しない。
+  let conflictRead = $state.raw<{ route: PageData; started: number } | null>(null);
+  const routeData = $derived(conflictRead && incoming.readStarted <= conflictRead.started &&
+    incoming.workspaceId === conflictRead.route.workspaceId && incoming.runtimeId === conflictRead.route.runtimeId &&
+    sameSession(conflictRead.route) ? conflictRead.route : incoming);
   let data = $derived(routeData);
   type Registration = { workspaceId: string; runtimeId: string; binding: string };
   function matchesRegistration(registration: Registration, detail: PageData['runtimeDetail']): boolean {
@@ -207,8 +212,15 @@
     return true;
   }
 
-  async function reloadTrust(source: PageData, reason: RuntimeTrustConflictKind): Promise<void> {
-    const { workspaceId, runtimeId } = source;
+  async function reloadTrust(sent: PageData, reason: RuntimeTrustConflictKind): Promise<void> {
+    // 409より先に通常読取が完了しても、拒否された登録がまだ表示中なら退役させる。
+    const { workspaceId, runtimeId } = sent;
+    const binding = sent.runtimeDetail?.runtime.management.binding?.binding_id;
+    const source = data;
+    if (source !== sent && (!sameSession(sent) || !binding ||
+        !matchesRegistration({ workspaceId, runtimeId, binding }, source.runtimeDetail))) return;
+    if (!currentResult(source)) return;
+    conflictRead = { route: routeData, started: performance.now() };
     hiddenDetail = source;
     publicKey = '';
     deleteRuntimeConfirmation = '';
@@ -352,10 +364,9 @@
         : 'Workspace trust was reactivated.';
       await reloadAuthority();
     } catch (error) {
+      if (error instanceof RuntimeTrustConflictError) return await reloadTrust(source, error.conflict.error);
       if (!currentResult(source)) return;
-      if (error instanceof RuntimeTrustConflictError) {
-        await reloadTrust(source, error.conflict.error);
-      } else if (error instanceof RuntimeTrustRequestError && error.field === 'public_key') {
+      if (error instanceof RuntimeTrustRequestError && error.field === 'public_key') {
         fieldError = error.message;
       } else {
         requestError = error instanceof Error ? error.message : 'Runtime trust update failed.';
@@ -402,12 +413,9 @@
       successMessage = 'Workspace trust was revoked.';
       await reloadAuthority();
     } catch (error) {
+      if (error instanceof RuntimeTrustConflictError) return await reloadTrust(source, error.conflict.error);
       if (!currentResult(source)) return;
-      if (error instanceof RuntimeTrustConflictError) {
-        await reloadTrust(source, error.conflict.error);
-      } else {
-        requestError = error instanceof Error ? error.message : 'Runtime trust revoke failed.';
-      }
+      requestError = error instanceof Error ? error.message : 'Runtime trust revoke failed.';
     } finally {
       if (isCurrentRoute(operation)) busyAction = null;
     }

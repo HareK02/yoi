@@ -28,7 +28,7 @@ export function _loadRuntimeDetail(
   );
 }
 
-export const load = deferPage(
+const loadDetail = deferPage(
   async ({ fetch, params }: Parameters<PageLoad>[0]) => {
     const { workspaceId, runtimeId } = params;
     // 詳細の取得中に認証が変わっても、旧登録を新しい主体の削除対象にしない。
@@ -48,3 +48,9 @@ export const load = deferPage(
     };
   },
 );
+
+// 親の権限取得も含む読取の開始順だけを比較する（SSRなしの同一ページ内）。
+export const load = (event: Parameters<PageLoad>[0]) => ({
+  readStarted: performance.now(),
+  ...loadDetail(event),
+});
