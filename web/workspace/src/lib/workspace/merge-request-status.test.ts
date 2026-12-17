@@ -202,6 +202,8 @@ Deno.test("merged detail uses backend validated immutable evidence even with a p
       thread_event_count: 3,
       readiness: { ready: false, blockers: ["already_merged"] },
     },
+    automatic_publications: [],
+    review_attempt: null,
     event_page: { omitted: false, has_more: false, next_after: null, limit: 100 as MergeRequestDetail["event_page"]["limit"] },
     merge_request_id: "mr-1",
     workspace_id: "workspace-a",

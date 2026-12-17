@@ -1,4 +1,5 @@
 import type {
+  AutomaticPublication,
   BrowserTicketState,
   InvalidProjectRecord,
   MergeRequestState,
@@ -13,8 +14,11 @@ import type {
   MergeRequestReviewSubject,
   MergeRequestThreadEvent,
   MergeRequestWorkerIdentity,
+  PublicationEffect,
   QueryPage,
+  ReviewAttemptStatus,
   ReviewFinding,
+  ReviewVerdictState,
   TicketActionEligibility,
   TicketRelatedWorkerResponse,
   TicketRelatedWorkersResponse,
@@ -87,6 +91,12 @@ function string(value: unknown, label: string): string {
     throw new TicketBrowserContractError(`${label} exceeds its length limit`);
   }
   return value;
+}
+
+function oneOf<T extends string>(value: unknown, label: string, allowed: readonly T[]): T {
+  const match = allowed.find((candidate) => candidate === value);
+  if (match === undefined) throw new TicketBrowserContractError(`${label} is invalid`);
+  return match;
 }
 
 function boolean(value: unknown, label: string): boolean {
@@ -1535,12 +1545,104 @@ function parseMergeRequestAssignment(
   };
 }
 
+function parsePublicationEffect(value: unknown, label: string): PublicationEffect {
+  const item = object(value, label);
+  const kind = string(item.kind, `${label}.kind`);
+  switch (kind) {
+    case "not_dispatched":
+      exact(item, ["kind", "reason"], label);
+      return {
+        kind,
+        reason: oneOf(item.reason, `${label}.reason`, [
+          "approval_read_failed", "authority_denied", "source_unavailable", "source_changed",
+          "workdir_unavailable", "target_unavailable", "repository_mismatch", "target_busy",
+          "approval_conflict", "admission_unavailable",
+        ]),
+      };
+    case "published": {
+      exact(item, ["kind", "observed_at_epoch_seconds"], label);
+      const observed = item.observed_at_epoch_seconds;
+      return {
+        kind,
+        observed_at_epoch_seconds: observed == null
+          ? observed
+          : integer(observed, `${label}.observed_at_epoch_seconds`),
+      };
+    }
+    case "response_unavailable":
+    case "binding_mismatch":
+    case "target_mismatch":
+    case "provider_unknown":
+    case "not_published":
+      exact(item, ["kind"], label);
+      return { kind };
+    default:
+      throw new TicketBrowserContractError(`${label}.kind is invalid`);
+  }
+}
+
+function parseAutomaticPublication(value: unknown, label: string): AutomaticPublication {
+  const item = object(value, label);
+  exact(item, [
+    "operation_id", "approval_event_id", "source", "target", "target_before", "effect",
+    "merge_event_id", "record_error", "comment_event_id", "comment_error", "reobserved_target",
+  ], label);
+  return {
+    operation_id: string(item.operation_id, `${label}.operation_id`),
+    approval_event_id: string(item.approval_event_id, `${label}.approval_event_id`),
+    source: string(item.source, `${label}.source`),
+    target: string(item.target, `${label}.target`),
+    target_before: optionalNullableString(item.target_before, `${label}.target_before`),
+    effect: item.effect == null ? item.effect : parsePublicationEffect(item.effect, `${label}.effect`),
+    merge_event_id: optionalNullableString(item.merge_event_id, `${label}.merge_event_id`),
+    record_error: item.record_error == null
+      ? item.record_error
+      : oneOf(item.record_error, `${label}.record_error`, ["conflict", "storage"] as const),
+    comment_event_id: optionalNullableString(item.comment_event_id, `${label}.comment_event_id`),
+    comment_error: boolean(item.comment_error, `${label}.comment_error`),
+    reobserved_target: optionalNullableString(item.reobserved_target, `${label}.reobserved_target`),
+  };
+}
+
+function parseReviewVerdict(value: unknown, label: string): ReviewVerdictState {
+  const item = object(value, label);
+  const state = oneOf(item.state, `${label}.state`, ["saved", "not_saved", "unknown"]);
+  if (state !== "saved") {
+    exact(item, ["state"], label);
+    return { state };
+  }
+  exact(item, ["state", "event_id", "decision"], label);
+  return {
+    state,
+    event_id: string(item.event_id, `${label}.event_id`),
+    decision: oneOf(item.decision, `${label}.decision`, ["approve", "request_changes"]),
+  };
+}
+
+function parseReviewAttempt(value: unknown, label: string): ReviewAttemptStatus | null | undefined {
+  if (value == null) return value;
+  const item = object(value, label);
+  exact(item, ["request_event_id", "subject_ref", "grant", "snapshot", "verdict", "next_action"], label);
+  return {
+    request_event_id: string(item.request_event_id, `${label}.request_event_id`),
+    subject_ref: string(item.subject_ref, `${label}.subject_ref`),
+    grant: oneOf(item.grant, `${label}.grant`, ["issued", "consumed", "revoked", "unknown"]),
+    snapshot: oneOf(item.snapshot, `${label}.snapshot`, ["current", "changed", "unknown"]),
+    verdict: parseReviewVerdict(item.verdict, `${label}.verdict`),
+    next_action: oneOf(item.next_action, `${label}.next_action`, [
+      "correct_input_or_continue_review", "request_fresh_review", "do_not_resubmit", "stop_and_diagnose",
+    ]),
+  };
+}
+
 export function parseMergeRequestDetailResponse(
   value: unknown,
 ): MergeRequestDetailResponse {
   const label = "Merge Request detail";
   const item = object(value, label);
   exact(item, [
+    "automatic_publications",
+    "review_attempt",
     "created_at",
     "linked_tickets",
     "merge_request_id",
@@ -1567,6 +1669,12 @@ export function parseMergeRequestDetailResponse(
   }
   return {
     view,
+    automatic_publications: array(
+      item.automatic_publications,
+      `${label}.automatic_publications`,
+      parseAutomaticPublication,
+    ),
+    review_attempt: parseReviewAttempt(item.review_attempt, `${label}.review_attempt`),
     summary: parseMergeRequestStatusSummary(item.summary, `${label}.summary`),
     event_page: parseMergeRequestEventPage(item.event_page, `${label}.event_page`),
     worker_resource_key: nullableString(item.worker_resource_key, `${label}.worker_resource_key`),
