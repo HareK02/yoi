@@ -125,6 +125,31 @@ pub async fn read_workdir_bytes(
     path: WorkdirPath,
     max_total_bytes: usize,
 ) -> Result<Vec<u8>, workdir::WorkdirError> {
+    read_workdir_bytes_checked(session, path, max_total_bytes)
+        .await
+        .map_err(|error| match error {
+            BoundedReadError::Workdir(error) => error,
+            BoundedReadError::SourceChanged => workdir::WorkdirError::Conflict(error.to_string()),
+        })
+}
+
+/// A provider conflict may precede even the first read. Only the reader can
+/// attest to observing different hashes or sizes across returned chunks.
+#[derive(Debug, thiserror::Error)]
+pub enum BoundedReadError {
+    #[error(transparent)]
+    Workdir(#[from] workdir::WorkdirError),
+    #[error("file changed while it was being read; retry the read")]
+    SourceChanged,
+}
+
+/// Like [`read_workdir_bytes`], preserving evidence of a changed source for callers
+/// that must distinguish it from a session or routing conflict.
+pub async fn read_workdir_bytes_checked(
+    session: &dyn workdir::WorkdirSession,
+    path: WorkdirPath,
+    max_total_bytes: usize,
+) -> Result<Vec<u8>, BoundedReadError> {
     let mut bytes = Vec::new();
     let mut offset = 0_u64;
     let mut expected_hash = None;
@@ -148,13 +173,15 @@ pub async fn read_workdir_bytes(
             return Err(workdir::WorkdirError::Transport(
                 "bounded binary read returned a mismatched path or offset".to_string(),
             )
-            .with_failure_reason(workdir::WorkdirFailureReason::OperationResultMismatch));
+            .with_failure_reason(workdir::WorkdirFailureReason::OperationResultMismatch)
+            .into());
         }
         if result.bytes.len() > request_bytes {
             return Err(workdir::WorkdirError::Transport(
                 "bounded binary read exceeded the requested response size".to_string(),
             )
-            .with_failure_reason(workdir::WorkdirFailureReason::OperationResultMismatch));
+            .with_failure_reason(workdir::WorkdirFailureReason::OperationResultMismatch)
+            .into());
         }
         let end = result
             .offset
@@ -169,20 +196,20 @@ pub async fn read_workdir_bytes(
             return Err(workdir::WorkdirError::Transport(
                 "bounded binary read returned a truncated or invalid byte range".to_string(),
             )
-            .with_failure_reason(workdir::WorkdirFailureReason::OperationResultMismatch));
+            .with_failure_reason(workdir::WorkdirFailureReason::OperationResultMismatch)
+            .into());
         }
         if result.total_bytes > max_total_bytes as u64 {
             return Err(workdir::WorkdirError::InvalidArgument(format!(
                 "file exceeds the {max_total_bytes}-byte limit"
             ))
-            .with_failure_reason(workdir::WorkdirFailureReason::ReadLimitExceeded));
+            .with_failure_reason(workdir::WorkdirFailureReason::ReadLimitExceeded)
+            .into());
         }
         if expected_total.is_some_and(|total| total != result.total_bytes)
             || expected_hash.is_some_and(|hash| hash != result.content_hash)
         {
-            return Err(workdir::WorkdirError::Conflict(
-                "file changed while it was being read; retry the read".to_string(),
-            ));
+            return Err(BoundedReadError::SourceChanged);
         }
         if expected_total.is_none() {
             bytes
@@ -196,7 +223,8 @@ pub async fn read_workdir_bytes(
             return Err(workdir::WorkdirError::Transport(
                 "bounded binary read made no progress".to_string(),
             )
-            .with_failure_reason(workdir::WorkdirFailureReason::OperationResultMismatch));
+            .with_failure_reason(workdir::WorkdirFailureReason::OperationResultMismatch)
+            .into());
         }
         bytes.extend_from_slice(&result.bytes);
         offset = end;
@@ -205,14 +233,16 @@ pub async fn read_workdir_bytes(
                 return Err(workdir::WorkdirError::Transport(
                     "bounded binary read returned partial file bytes".to_string(),
                 )
-                .with_failure_reason(workdir::WorkdirFailureReason::OperationResultMismatch));
+                .with_failure_reason(workdir::WorkdirFailureReason::OperationResultMismatch)
+                .into());
             }
             let assembled_hash: ContentHash = Sha256::digest(&bytes).into();
             if assembled_hash != result.content_hash {
                 return Err(workdir::WorkdirError::Transport(
                     "bounded binary read assembled bytes do not match the content hash".to_string(),
                 )
-                .with_failure_reason(workdir::WorkdirFailureReason::OperationResultMismatch));
+                .with_failure_reason(workdir::WorkdirFailureReason::OperationResultMismatch)
+                .into());
             }
             return Ok(bytes);
         }
