@@ -244,6 +244,45 @@ fn observation_problem(error: ApiError, fallback: &'static str) -> &'static str 
         "source_ref_credential_unauthorized" | "repository_access_credential_unauthorized" => {
             "Not dispatched: repository credential not authorized"
         }
+        "working_directory_repository_agent_failed" => {
+            "Not dispatched: SSH agent preparation failed"
+        }
+        "working_directory_repository_agent_unavailable" => "Not dispatched: SSH agent unavailable",
+        "working_directory_repository_access_setup_failed" => {
+            "Not dispatched: repository access preparation failed"
+        }
+        "working_directory_repository_access_expired" => "Not dispatched: SSH access expired",
+        "working_directory_repository_access_binding_mismatch" => {
+            "Not dispatched: repository access binding mismatch"
+        }
+        "working_directory_repository_access_unavailable" => {
+            "Not dispatched: repository access unavailable"
+        }
+        "working_directory_repository_access_denied" => "Not dispatched: repository access denied",
+        "working_directory_repository_host_trust_failed" => {
+            "Not dispatched: repository host trust check failed"
+        }
+        "working_directory_repository_authentication_failed" => {
+            "Not dispatched: repository authentication failed"
+        }
+        "working_directory_repository_connection_failed" => {
+            "Not dispatched: repository connection failed"
+        }
+        "working_directory_repository_limit_exceeded" => {
+            "Not dispatched: Runtime object or storage limit exceeded"
+        }
+        "working_directory_remote_repository_access_required" => {
+            "Not dispatched: repository access required"
+        }
+        "working_directory_remote_repository_host_trust_mismatch" => {
+            "Not dispatched: repository host trust mismatch"
+        }
+        "working_directory_repository_materialization_authority_invalid" => {
+            "Not dispatched: invalid repository materialization authority"
+        }
+        "working_directory_repository_materialization_authority_required" => {
+            "Not dispatched: repository materialization authority required"
+        }
         _ => fallback,
     }
 }
@@ -491,6 +530,25 @@ fn confirm(
             | "working directory working_directory record is invalid; backend-private path details were omitted" => {
                 "Not published: Workdir binding unavailable"
             }
+            "Runtime-managed Repository SSH agent could not be created" => {
+                "Not published: SSH agent creation failed"
+            }
+            "Runtime-managed Repository SSH agent could not be started" => {
+                "Not published: SSH agent startup failed"
+            }
+            "Runtime-managed Repository SSH agent is unavailable" => {
+                "Not published: SSH agent unavailable"
+            }
+            "Runtime-managed Repository SSH agent rejected credential material" => {
+                "Not published: SSH agent rejected credentials"
+            }
+            "Repository SSH access URI is invalid" => "Not published: invalid SSH access URI",
+            "Repository SSH broker could not be prepared" => {
+                "Not published: SSH broker preparation failed"
+            }
+            "Repository SSH broker client could not be resolved" => {
+                "Not published: SSH broker client unavailable"
+            }
             _ => "Not published: Runtime declined publication",
         }),
         RepositoryPublicationOutcome::Unknown {} => {
@@ -732,6 +790,26 @@ mod tests {
     fn missing_ref_reply_is_distinct_from_unavailability_without_disclosing_unknown_details() {
         for (code, expected) in [
             (
+                "working_directory_repository_agent_failed",
+                "Not dispatched: SSH agent preparation failed",
+            ),
+            (
+                "working_directory_repository_agent_unavailable",
+                "Not dispatched: SSH agent unavailable",
+            ),
+            (
+                "working_directory_repository_access_setup_failed",
+                "Not dispatched: repository access preparation failed",
+            ),
+            (
+                "working_directory_repository_access_expired",
+                "Not dispatched: SSH access expired",
+            ),
+            (
+                "working_directory_repository_agent_failed:private",
+                "unconfirmed",
+            ),
+            (
                 "source_ref_not_found",
                 "Not dispatched: provider did not return the requested source ref",
             ),
@@ -816,6 +894,26 @@ mod tests {
             },
         };
         for (reason, expected) in [
+            (
+                "Runtime-managed Repository SSH agent could not be created",
+                "Not published: SSH agent creation failed",
+            ),
+            (
+                "Runtime-managed Repository SSH agent could not be started",
+                "Not published: SSH agent startup failed",
+            ),
+            (
+                "Runtime-managed Repository SSH agent is unavailable",
+                "Not published: SSH agent unavailable",
+            ),
+            (
+                "Runtime-managed Repository SSH agent rejected credential material",
+                "Not published: SSH agent rejected credentials",
+            ),
+            (
+                "Runtime-managed Repository SSH agent could not be started: private",
+                "Not published: Runtime declined publication",
+            ),
             (
                 "Git Repository exceeds Runtime object or storage limits",
                 "Not published: Runtime object or storage limit exceeded",
