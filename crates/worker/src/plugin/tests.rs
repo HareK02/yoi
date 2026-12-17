@@ -191,6 +191,7 @@ enum Behavior {
     Expired,
     UnavailableBegin,
     DenyAdmit,
+    DenySend,
     LostSend,
     DenyPublish,
     UnavailableLatePublish,
@@ -334,6 +335,7 @@ impl PluginHostOwner for Owner {
                 Ok(PluginHostResponse::Authorized)
             }
             PluginHostRequest::Open { .. } => Ok(PluginHostResponse::Opened),
+            PluginHostRequest::Send { .. } if self.behavior == Behavior::DenySend => Err(denied()),
             PluginHostRequest::Send { .. } if self.behavior == Behavior::LostSend => {
                 Err(PluginHostError {
                     code: PluginHostErrorCode::Indeterminate,
@@ -462,7 +464,7 @@ async fn pure_component_returns_normal_tool_output_and_structured_json() {
         .call_tool(TOOL_A, INPUT, context("call-echo", "batch-a"))
         .await
         .unwrap();
-    assert!(output.summary.ends_with("\nexample_echo echoed text"));
+    assert_eq!(output.summary, "example_echo echoed text");
     assert!(output.attachments.is_empty());
     let output: Value = serde_json::from_str(output.content.as_deref().unwrap()).unwrap();
     assert_eq!(
@@ -557,7 +559,7 @@ async fn https_preserves_send_observations_independently_of_guest_and_both_publi
         include_bytes!("../../../plugin-pdk/tests/fixtures/https-tool-v2.component.wasm"),
     );
     for (behavior, stage, reason, publications) in [
-        (Behavior::Allow, "adapter_publish", "Authorized", 2),
+        (Behavior::Allow, "", "", 2),
         (Behavior::LostSend, "guest_result", "guest_error", 1),
         (Behavior::DenyPublish, "executor_publish", "Denied", 1),
         (Behavior::DenyLatePublish, "adapter_publish", "Denied", 2),
@@ -585,14 +587,23 @@ async fn https_preserves_send_observations_independently_of_guest_and_both_publi
                 context("https", "batch"),
             )
             .await;
-        let summary = if behavior == Behavior::Allow {
+        let consumers = owner.consumers();
+        let [PluginConsumer::ToolCall { tool_call_id, .. }] = consumers.as_slice() else {
+            panic!("expected one Begin")
+        };
+        if behavior == Behavior::Allow {
             let output = result.unwrap();
-            assert!(output.summary.ends_with("\nHTTP response observed"));
+            // A 503 response is an observed HTTP response, not a Host execution error.
+            assert_eq!(output.summary, "HTTP response observed");
             assert!(output.content.unwrap().contains("503"));
-            output.summary
+            assert!(output.attachments.is_empty());
         } else {
             let error = result.unwrap_err();
-            let details = format!("{error:?}");
+            let agen::tool_server::ToolServerError::ExecutionResult(output) = &error else {
+                panic!("expected an execution failure");
+            };
+            assert!(output.content.is_none());
+            assert!(output.attachments.is_empty());
             for withheld in [
                 "HTTP response observed",
                 "body_bytes",
@@ -600,29 +611,23 @@ async fn https_preserves_send_observations_independently_of_guest_and_both_publi
                 "private-diagnostic",
                 "component-fixture-denial",
             ] {
-                assert!(!details.contains(withheld));
+                assert!(!output.summary.contains(withheld));
             }
-            error.to_string()
-        };
-        assert!(
-            summary.contains(&format!("stage={stage} reason={reason}")),
-            "{summary}"
-        );
-        if behavior == Behavior::LostSend {
-            assert!(summary.contains("host=send:Indeterminate:Indeterminate"));
-        } else {
-            assert!(summary.contains("host=send:ResponseObserved"));
-            if behavior != Behavior::Allow {
+            let summary = &output.summary;
+            assert!(
+                summary.contains(&format!("stage={stage} reason={reason}")),
+                "{summary}"
+            );
+            if behavior == Behavior::LostSend {
+                assert!(summary.contains("host=send:Indeterminate:Indeterminate"));
+            } else {
+                assert!(summary.contains("host=send:ResponseObserved"));
                 assert!(summary.contains("operation_effect=NotDispatched"));
             }
+            assert!(summary.contains(&format!(
+                "tool_call_id={tool_call_id} invocation_id=owner-installation_a-{tool_call_id}"
+            )));
         }
-        let consumers = owner.consumers();
-        let [PluginConsumer::ToolCall { tool_call_id, .. }] = consumers.as_slice() else {
-            panic!("expected one Begin")
-        };
-        assert!(summary.contains(&format!(
-            "tool_call_id={tool_call_id} invocation_id=owner-installation_a-{tool_call_id}"
-        )));
         assert_eq!(owner.publications(), publications);
         assert_eq!(
             owner
@@ -864,5 +869,41 @@ async fn active_cancel_and_stopping_send_owner_cancel_and_refuse_reentry() {
                 "stopped Tool must not ask Begin"
             );
         }
+    }
+}
+
+#[tokio::test]
+async fn successful_guest_summary_keeps_observed_host_errors_but_not_private_diagnostics() {
+    for (behavior, issue) in [
+        (Behavior::DenySend, "send:Denied:NotDispatched"),
+        (Behavior::LostSend, "send:Indeterminate:Indeterminate"),
+    ] {
+        let owner = Owner::new(behavior);
+        let observed = outcome::ObservedOwner::new(owner.clone(), "call-id".into());
+        let response = observed
+            .call(PluginHostRequest::Send {
+                invocation_id: "invocation-id".into(),
+                slot: "api".into(),
+                request: server_api::PluginHttpRequest {
+                    method: server_api::PluginHttpMethod::Get,
+                    path: "/status".into(),
+                    query: vec![],
+                    headers: vec![],
+                    body: vec![],
+                    timeout_ms: 1,
+                    effect_key: "status-v1".into(),
+                },
+            })
+            .await;
+        assert!(response.is_err());
+        // Model a guest that handled the import error and returned a fallback.
+        let summary = observed.success_summary("guest fallback".into());
+        assert_eq!(
+            summary,
+            format!(
+                "Plugin guest returned success with Host issues: host={issue}; do not replay to check effects\nguest fallback"
+            )
+        );
+        assert_eq!(owner.requests().len(), 1);
     }
 }

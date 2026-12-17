@@ -456,11 +456,7 @@ impl Tool for PluginTool {
             None => output.content,
         };
         Ok(ToolOutput {
-            summary: format!(
-                "{}\n{}",
-                observed.summary("adapter_publish", "Authorized"),
-                output.summary
-            ),
+            summary: observed.success_summary(output.summary),
             content,
             attachments: Vec::new(),
         })
