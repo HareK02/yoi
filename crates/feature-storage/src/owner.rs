@@ -50,14 +50,14 @@ pub(super) struct Lifecycle {
 // Catalog provisioning must still establish it immediately before creation.
 pub(super) struct ReservationPath<'a> {
     path: &'a Path,
-    parent_synced: bool,
+    sync_owner_root: Option<&'a mut dyn FnMut(&Path) -> std::io::Result<()>>,
 }
 
 impl<'a> ReservationPath<'a> {
     pub(super) fn new(path: &'a Path) -> Self {
         Self {
             path,
-            parent_synced: false,
+            sync_owner_root: None,
         }
     }
 
@@ -71,11 +71,11 @@ impl<'a> ReservationPath<'a> {
 
     pub(super) fn prepare_feature(
         path: &'a Path,
-        sync: &mut impl FnMut(&Path) -> std::io::Result<()>,
+        sync: &'a mut impl FnMut(&Path) -> std::io::Result<()>,
     ) -> Result<Self> {
         let mut target = Self::new(path);
         target.sync_parent(sync)?;
-        target.parent_synced = true;
+        target.sync_owner_root = Some(sync);
         Ok(target)
     }
 }
@@ -324,7 +324,12 @@ CREATE TABLE IF NOT EXISTS storage_restores (scope TEXT PRIMARY KEY, evidence TE
             ));
         }
         if kind == "provision" {
-            if !target.parent_synced {
+            if let Some(sync) = target.sync_owner_root {
+                // Opening the owner catalog above can add entries to the root
+                // after Feature directory preparation. Flush it before create_new,
+                // even on retry: existence does not prove a successful flush.
+                sync(&self.root.join("."))?;
+            } else {
                 target.sync_parent(&mut sync_directory)?;
             }
             let file = OpenOptions::new().write(true).create_new(true).open(path)?;

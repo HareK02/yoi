@@ -2506,11 +2506,12 @@ mod tests {
 
     #[test]
     fn metadata_directory_sync_failure_rejects_admission_and_retry_resyncs_existing_links() {
-        for fail_component in [
-            "server",
-            "server/feature-storage",
-            "server/feature-storage/workspace",
-            "server/feature-storage/workspace/features",
+        for (fail_component, after_catalog) in [
+            ("server", false),
+            ("server/feature-storage", false),
+            ("server/feature-storage/workspace", false),
+            ("server/feature-storage/workspace/features", false),
+            ("server/feature-storage", true),
         ] {
             let temp = tempfile::tempdir().unwrap();
             let root = temp.path().join("server/feature-storage");
@@ -2519,8 +2520,9 @@ mod tests {
             let directory = root.join("workspace/features");
             let database_path = directory.join("test-feature.sqlite");
             let fail_at = temp.path().join(fail_component);
+            let catalog = root.join(".owner.sqlite");
             let result = manager.open_with_directory_sync("workspace", &registration, |path| {
-                if path == fail_at {
+                if path == fail_at && catalog.exists() == after_catalog {
                     return Err(std::io::Error::other("injected directory flush failure"));
                 }
                 sync_directory(path)
@@ -2535,6 +2537,16 @@ mod tests {
                 "failure must precede SQLite initialization"
             );
             assert!(manager.lock_state().unwrap().connections.is_empty());
+            if after_catalog {
+                let owner = Connection::open_with_flags(&catalog, OpenFlags::SQLITE_OPEN_READ_ONLY)
+                    .unwrap();
+                let requests: i64 = owner
+                    .query_row("SELECT COUNT(*) FROM storage_requests", [], |row| {
+                        row.get(0)
+                    })
+                    .unwrap();
+                assert_eq!(requests, 0, "failed flush must not bind the Feature");
+            }
             let mut resynced = HashSet::new();
             let database = manager
                 .open_with_directory_sync("workspace", &registration, |path| {
