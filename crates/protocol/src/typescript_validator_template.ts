@@ -3,6 +3,7 @@ import { validMessagingResponse, validMessagingEvent } from './chat-api.ts';
 
 import type {
   EventSubscriptionSelector,
+  SessionSnapshotEntry,
   SubscriptionEventPayload,
   SubscriptionFrame,
   SubscriptionSnapshot,
@@ -439,4 +440,9 @@ function validateRepositoryKey(value: string): boolean {
 function validateBoundedMessage(value: string): boolean {
   const bytes = utf8.encode(value).byteLength;
   return bytes > 0 && bytes <= MAX_REJECTION_MESSAGE_BYTES;
+}
+
+/** Validate retained entries with the same wire schema as live observations. */
+export function validSessionSnapshotEntry(value: unknown): value is SessionSnapshotEntry {
+  return withinAggregateLimits(value) && validateSchema(value, { $ref: '#/$defs/SessionSnapshotEntry' });
 }

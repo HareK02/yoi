@@ -1955,10 +1955,14 @@ fn reqwest_adapter_tokens(
                     ))?
             }
         };
+        let additional_error_media = &operation.additional_error_content_types;
         let public_error = match operation.error_body.as_ref() {
             Some(_) => quote! {
                 if (400..=599).contains(&__actual) {
                     let __status = __response.status();
+                    if let ::core::option::Option::Some(__check) = self.error_check {
+                        __check(&__response, &["application/json", #(#additional_error_media),*])?;
+                    }
                     let __error = #public_error_decode;
                     return ::core::result::Result::Err(
                         #api_crate::reqwest::ClientError::public(__status, __error),
@@ -1999,6 +2003,7 @@ fn reqwest_adapter_tokens(
         #[doc = concat!("Typed Reqwest client for [`", stringify!(#trait_ident), "`].")]
         #visibility struct #client_ident<A = #api_crate::reqwest::NoAuthorizer> {
             core: #api_crate::reqwest::ClientCore<A>,
+            error_check: ::core::option::Option<#api_crate::reqwest::ErrorResponseCheck>,
         }
 
         impl #client_ident<#api_crate::reqwest::NoAuthorizer> {
@@ -2030,7 +2035,13 @@ fn reqwest_adapter_tokens(
 
         impl<A> #client_ident<A> {
             pub fn from_core(core: #api_crate::reqwest::ClientCore<A>) -> Self {
-                Self { core }
+                Self { core, error_check: ::core::option::Option::None }
+            }
+
+            /// Optionally check the bounded response against route metadata before decoding.
+            pub fn with_error_response_check(mut self, check: #api_crate::reqwest::ErrorResponseCheck) -> Self {
+                self.error_check = ::core::option::Option::Some(check);
+                self
             }
         }
 

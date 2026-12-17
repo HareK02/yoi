@@ -19,6 +19,8 @@ export type ConsoleHistoryState = {
   error: string | null;
   /** Cursor currently in flight; prevents duplicate sentinel requests. */
   requestedCursor: string | null;
+  /** Retry the failed read, including a newest-page refresh with older pages retained. */
+  retryCursor: string | null;
   /** Rearmed only after leaving the top edge or an explicit user action. */
   topEdgeArmed: boolean;
 };
@@ -40,6 +42,7 @@ export function emptyConsoleHistoryState(): ConsoleHistoryState {
     status: "idle",
     error: null,
     requestedCursor: null,
+    retryCursor: null,
     topEdgeArmed: true,
   };
 }
@@ -56,7 +59,8 @@ export function beginConsoleHistoryRequest(
     ...state,
     status: "loading",
     error: null,
-    requestedCursor: cursor ?? "__initial__",
+    requestedCursor: cursor,
+    retryCursor: cursor,
     topEdgeArmed: cursor === null ? state.topEdgeArmed : false,
   };
 }
@@ -66,8 +70,9 @@ export function applyConsoleHistoryPage(
   page: SessionHistoryPage,
   requestedCursor: string | null,
 ): ConsoleHistoryState {
-  const requestKey = requestedCursor ?? "__initial__";
-  if (state.requestedCursor !== requestKey) return state;
+  if (state.status !== "loading" || state.requestedCursor !== requestedCursor) {
+    return state;
+  }
 
   const initial = requestedCursor === null;
   if (
@@ -120,6 +125,7 @@ export function applyConsoleHistoryPage(
     status: "ready",
     error: null,
     requestedCursor: null,
+    retryCursor: null,
   };
 }
 
@@ -148,7 +154,7 @@ export function shouldLoadHistoryAtTop(
   atTop: boolean,
 ): boolean {
   return atTop && state.topEdgeArmed && state.hasMore &&
-    state.status !== "loading" && state.requestedCursor === null;
+    state.status === "ready" && state.requestedCursor === null;
 }
 
 export function historyEntries(
