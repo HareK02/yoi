@@ -6584,7 +6584,7 @@ mod tests {
     #[tokio::test]
     async fn ticket_native_runtime_covers_authoring_and_workflow_role_surfaces() {
         let query_response = crate::worker::WorkspaceResponse {
-            content_type: None,
+            content_type: Some("application/json".into()),
             status: 200,
             body: json!({
                 "items": [],
@@ -6593,7 +6593,7 @@ mod tests {
             .to_string(),
         };
         let create_response = crate::worker::WorkspaceResponse {
-            content_type: None,
+            content_type: Some("application/json".into()),
             status: 200,
             body: json!({
                 "id": "00001TICKET",
@@ -6709,17 +6709,17 @@ mod tests {
         let workflow_client = Arc::new(
             ScriptedWorkspaceClient::new([
                 crate::worker::WorkspaceResponse {
-                    content_type: None,
+                    content_type: Some("application/json".into()),
                     status: 200,
                     body: json!({"id": "00001SOURCE", "resource_key": "T-9"}).to_string(),
                 },
                 crate::worker::WorkspaceResponse {
-                    content_type: None,
+                    content_type: Some("application/json".into()),
                     status: 200,
                     body: json!({"id": "00001TARGET", "resource_key": "T-10"}).to_string(),
                 },
                 crate::worker::WorkspaceResponse {
-                    content_type: None,
+                    content_type: Some("application/json".into()),
                     status: 200,
                     body: json!({
                         "ticket_id": "00001SOURCE",

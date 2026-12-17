@@ -1133,6 +1133,15 @@ impl WorkspaceHttpTicketBackend {
         endpoint: String,
         body: Option<Value>,
     ) -> TicketResult<Reply> {
+        let (request, origin) = Self::prepare(method, endpoint, body);
+        Reply::json_ok(client.execute(request), origin)
+    }
+
+    fn prepare(
+        method: WorkspaceRequestMethod,
+        endpoint: String,
+        body: Option<Value>,
+    ) -> (WorkspaceRequest, Option<Origin>) {
         let origin = body
             .as_ref()
             .and_then(|v| v.get("operation_key"))
@@ -1146,7 +1155,7 @@ impl WorkspaceHttpTicketBackend {
                 body: None,
             },
         };
-        Reply::receive(client.execute(request), origin)
+        (request, origin)
     }
 
     fn canonicalize_ticket_references(value: &mut Value) {
@@ -1205,7 +1214,8 @@ impl WorkspaceHttpTicketBackend {
         endpoint: String,
         body: Option<serde_json::Value>,
     ) -> TicketResult<TicketBackendOperationResult> {
-        Self::send(client, method, endpoint, body)?;
+        let (request, origin) = Self::prepare(method, endpoint, body);
+        Reply::no_content(client.execute(request), origin)?;
         Ok(TicketBackendOperationResult::Unit)
     }
 
@@ -1282,13 +1292,32 @@ impl WorkspaceHttpTicketBackend {
                     ticket::WorkspaceTagAction::Delete { .. } => "ticket.tag.delete",
                 };
                 authorize_ticket_operation(client.as_ref(), operation)?;
-                Self::request(
+                let reply = Self::send(
                     client,
                     WorkspaceRequestMethod::Post,
                     format!("/api/w/{workspace_id}/ticket-tags"),
                     Some(json!(request)),
-                )
-                .map(TicketBackendOperationResult::WorkspaceTag)
+                )?;
+                let tag: ticket::WorkspaceTag = reply.parse()?;
+                let matches = match request.action {
+                    ticket::WorkspaceTagAction::Create { name } => {
+                        !tag.deleted && tag.name == name.trim()
+                    }
+                    ticket::WorkspaceTagAction::Rename { tag_id, name, .. } => {
+                        !tag.deleted && tag.id == tag_id && tag.name == name.trim()
+                    }
+                    ticket::WorkspaceTagAction::Delete { tag_id, .. } => {
+                        tag.deleted && tag.id == tag_id
+                    }
+                };
+                if !matches
+                    || tag.id.is_empty()
+                    || tag.workspace_id != workspace_id
+                    || tag.last_operation_key != request.operation_key
+                {
+                    return Err(reply.invalid());
+                }
+                Ok(TicketBackendOperationResult::WorkspaceTag(tag))
             }
             TicketBackendOperation::SetTicketTags { id, request } => {
                 authorize_ticket_item(client.as_ref(), "ticket.tags.set", &id)?;
@@ -1300,6 +1329,15 @@ impl WorkspaceHttpTicketBackend {
                 )?;
                 let tags: Vec<ticket::WorkspaceTag> = reply.parse()?;
                 reply.check_count(tags.len(), 100)?;
+                let mut desired = request.tag_ids;
+                desired.sort();
+                if tags
+                    .iter()
+                    .any(|tag| tag.workspace_id != workspace_id || tag.deleted)
+                    || tags.iter().map(|tag| &tag.id).ne(desired.iter())
+                {
+                    return Err(reply.invalid());
+                }
                 Ok(TicketBackendOperationResult::WorkspaceTags(tags))
             }
             TicketBackendOperation::DefaultIntakeReadyStateChangeBody { from } => {
@@ -2922,7 +2960,7 @@ mod tests {
         ) -> Result<crate::worker::WorkspaceResponse, crate::worker::WorkspaceClientError> {
             if request.path.ends_with("/authorization/check") {
                 return Ok(crate::worker::WorkspaceResponse {
-                    content_type: None,
+                    content_type: Some("application/json".into()),
                     status: 200,
                     body: "{}".into(),
                 });
@@ -3189,7 +3227,7 @@ mod tests {
             let client = Arc::new(DecisionClient {
                 requests: Mutex::new(Vec::new()),
                 response: crate::worker::WorkspaceResponse {
-                    content_type: None,
+                    content_type: Some("application/json".into()),
                     status,
                     body: serde_json::to_string(&(record.clone(), record.clone())).unwrap(),
                 },
@@ -3247,7 +3285,7 @@ mod tests {
             let client = Arc::new(DecisionClient {
                 requests: Mutex::new(Vec::new()),
                 response: crate::worker::WorkspaceResponse {
-                    content_type: None,
+                    content_type: Some("application/json".into()),
                     status: 200,
                     body: target_detail_fixture(targets.clone()).to_string(),
                 },
@@ -3317,7 +3355,7 @@ mod tests {
                 requests: Mutex::new(Vec::new()),
                 response: crate::worker::WorkspaceResponse {
                     status: 200,
-                    content_type: None,
+                    content_type: Some("application/json".into()),
                     body: response.to_string(),
                 },
             });
@@ -3457,7 +3495,7 @@ mod tests {
             let client = Arc::new(DecisionClient {
                 requests: Mutex::new(Vec::new()),
                 response: crate::worker::WorkspaceResponse {
-                    content_type: None,
+                    content_type: Some("application/json".into()),
                     status: 200,
                     body: detail.to_string(),
                 },
@@ -5204,7 +5242,7 @@ mod tests {
                 .create(serde_json::from_str(request.body.as_deref().unwrap()).unwrap())
                 .unwrap();
             Ok(crate::worker::WorkspaceResponse {
-                content_type: None,
+                content_type: Some("application/json".into()),
                 status: 200,
                 body: serde_json::to_string(&created).unwrap(),
             })

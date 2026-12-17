@@ -713,6 +713,7 @@ impl_openapi_schema!(
     TicketMentionsResponse,
     NotificationDiagnosticsQuery,
     NotificationDiagnosticsPage,
+    TicketImplementationResultLookup,
     TicketImplementationResultRequest,
     TicketImplementationResultReceipt,
     TicketQueryRequest,
@@ -4349,6 +4350,15 @@ pub trait ServerApi {
         #[path] workspace_id: String,
         #[path] ticket_id: String,
         #[body] request: TicketImplementationResultRequest,
+    ) -> Result<TicketImplementationResultReceipt, RepositoryApiError>;
+
+    #[get("/workspaces/{workspace_id}/tickets/{ticket_id}/implementation-results", status = 200, error_status = 400, additional_error_statuses = [401, 403, 404, 500], bearer_auth = true, browser_auth = true)]
+    async fn ticket_implementation_result_lookup(
+        &self,
+        #[extension] context: ServerRequestContext,
+        #[path] workspace_id: String,
+        #[path] ticket_id: String,
+        #[query] query: TicketImplementationResultLookup,
     ) -> Result<TicketImplementationResultReceipt, RepositoryApiError>;
 
     #[get("/workspaces/{workspace_id}/tickets/{ticket_id}/implementation-results/{result_id}", status = 200, error_status = 400, additional_error_statuses = [401, 403, 404, 500], bearer_auth = true, browser_auth = true)]
@@ -9168,6 +9178,12 @@ pub struct TicketImplementationResultRequest {
     pub kind: TicketImplementationResultKind,
     pub body: String,
     pub merge_request: Option<MergeRequestReviewSubject>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct TicketImplementationResultLookup {
+    pub operation_key: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, JsonSchema)]

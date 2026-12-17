@@ -624,6 +624,14 @@ fn validate_ticket_browser_operations(
         },
         OperationContract {
             error: "RepositoryApiError",
+            path: "/workspaces/{workspace_id}/tickets/{ticket_id}/implementation-results",
+            method: "get",
+            operation_id: "ticket_implementation_result_lookup",
+            request: None,
+            successes: &[("200", "TicketImplementationResultReceipt")],
+        },
+        OperationContract {
+            error: "RepositoryApiError",
             path: "/workspaces/{workspace_id}/tickets/{ticket_id}/implementation-results/{result_id}",
             method: "get",
             operation_id: "ticket_implementation_result_get",

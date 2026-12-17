@@ -6,19 +6,61 @@ fn decode_result_request(raw: &str) -> Result<server_api::TicketImplementationRe
     serde_json::from_str(raw).map_err(|e| Error::Store(e.to_string()))
 }
 
+pub(crate) enum ResultSelector {
+    Id(String),
+    OperationKey(String),
+}
+
 impl SqliteWorkspaceStore {
+    #[cfg(test)]
     pub(crate) fn implementation_result(
         &self,
         workspace: &str,
         ticket: &str,
         result: &str,
     ) -> Result<server_api::TicketImplementationResultReceipt> {
+        self.lookup_implementation_result(workspace, ticket, ResultSelector::Id(result.into()))
+    }
+
+    pub(crate) fn lookup_implementation_result(
+        &self,
+        workspace: &str,
+        ticket: &str,
+        selector: ResultSelector,
+    ) -> Result<server_api::TicketImplementationResultReceipt> {
+        let (sql, value) = match selector {
+            ResultSelector::Id(id) => (
+                "SELECT result_id,request_json,created_at FROM ticket_implementation_results WHERE workspace_id=?1 AND ticket_id=?2 AND result_id=?3",
+                id,
+            ),
+            ResultSelector::OperationKey(key) => (
+                "SELECT result_id,request_json,created_at FROM ticket_implementation_results WHERE workspace_id=?1 AND ticket_id=?2 AND operation_key=?3",
+                key,
+            ),
+        };
+        if value.trim().is_empty() || value.len() > 1024 || value.chars().any(char::is_control) {
+            return Err(Error::InvalidInput(
+                "Invalid implementation result selector".into(),
+            ));
+        }
         self.with_conn(|conn| {
-            let saved: Option<(String,String)> = conn.query_row("SELECT request_json,created_at FROM ticket_implementation_results WHERE workspace_id=?1 AND ticket_id=?2 AND result_id=?3",params![workspace,ticket,result],|r| Ok((r.get(0)?,r.get(1)?))).optional()?;
-            let (request,created_at) = saved.ok_or_else(|| Error::InvalidInput("Implementation result not found in this Ticket".into()))?;
-            Ok(server_api::TicketImplementationResultReceipt { result_id: result.into(), ticket_id: ticket.into(), request: decode_result_request(&request)?, created_at })
+            let (result_id, request, created_at): (String, String, String) = conn
+                .query_row(sql, params![workspace, ticket, value], |r| {
+                    Ok((r.get(0)?, r.get(1)?, r.get(2)?))
+                })
+                .optional()?
+                .ok_or_else(|| {
+                    Error::InvalidInput("Implementation result not found in this Ticket".into())
+                })?;
+            Ok(server_api::TicketImplementationResultReceipt {
+                result_id,
+                ticket_id: ticket.into(),
+                request: decode_result_request(&request)?,
+                created_at,
+            })
         })
     }
+
     pub(crate) fn record_implementation_result(
         &self,
         workspace: &str,

@@ -79,7 +79,7 @@ impl WorkspaceClient for Client {
             self.response.clone()
         };
         Ok(WorkspaceResponse {
-            content_type: None,
+            content_type: Some("application/json".into()),
             status: if resolving { 200 } else { self.status },
             body: response.to_string(),
         })

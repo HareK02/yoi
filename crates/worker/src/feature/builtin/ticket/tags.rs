@@ -353,7 +353,7 @@ mod native_command_tests {
 
     #[tokio::test]
     async fn internal_tag_commands_preserve_resource_authorization_cas_and_replay_requests() {
-        let tag = json!({"workspace_id":"workspace", "id":"tag-1", "name":"Name", "last_operation_key":"observed", "deleted":false});
+        let tag = json!({"workspace_id":"workspace", "id":"tag-1", "name":"Name", "last_operation_key":"stable", "deleted":false});
         for (kind, operation, input, response, resource) in [
             (
                 TagToolKind::List,
@@ -386,7 +386,11 @@ mod native_command_tests {
                 TagToolKind::Delete,
                 "ticket.tag.delete",
                 json!({"tag_id":"tag-1","expected_last_operation_key":"observed","operation_key":"stable"}),
-                tag.clone(),
+                {
+                    let mut deleted = tag.clone();
+                    deleted["deleted"] = json!(true);
+                    deleted
+                },
                 PermissionResource::Workspace {
                     workspace_id: "workspace".into(),
                 },

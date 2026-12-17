@@ -436,8 +436,11 @@ pub(super) fn contract(op: &str) -> Contract {
         ),
         "implementation_result_query" => (
             "implementation_result_query",
-            "Read one retained result; it is historical evidence, not new execution authority.",
-            vec![p("result_id", true, Shape::String)],
+            "Read historical evidence by exactly one of result_id or the original Host operation_key. Failed lookup does not prove non-commit; do not resubmit to check.",
+            vec![
+                p("result_id", false, Shape::String),
+                p("operation_key", false, Shape::String),
+            ],
         ),
         "identity_search" => (
             "identity_search",

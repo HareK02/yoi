@@ -28,7 +28,19 @@ impl WorkspaceClient for Transport {
         &self,
         request: WorkspaceRequest,
     ) -> Result<WorkspaceResponse, WorkspaceClientError> {
-        self.requests.lock().unwrap().push(request);
+        let write = request.path.ends_with("/implementation-results") && request.body.is_some();
+        self.requests.lock().unwrap().push(request.clone());
+        if write
+            && let Ok(response) = &self.response
+            && response.status == 200
+        {
+            let mut receipt: Value = serde_json::from_str(&response.body).unwrap();
+            receipt["request"] = serde_json::from_str(request.body.as_deref().unwrap()).unwrap();
+            return Ok(WorkspaceResponse {
+                body: receipt.to_string(),
+                ..response.clone()
+            });
+        }
         self.response.clone().map_err(WorkspaceClientError::Request)
     }
 }
@@ -37,7 +49,7 @@ fn transport(status: u16, body: Value) -> Arc<Transport> {
         requests: Mutex::new(vec![]),
         available: true,
         response: Ok(WorkspaceResponse {
-            content_type: None,
+            content_type: Some("application/json".into()),
             status,
             body: body.to_string(),
         }),
@@ -48,7 +60,7 @@ pub(super) fn cases() -> Vec<(ReportKind, Value, Value)> {
         (
             ReportKind::ImplementationResult,
             json!({"ticket":"T-743","kind":"result","body":"Research without an MR","merge_request":null}),
-            json!({"result_id":"result-id","ticket_id":"T-743","created_at":"now","request":{"operation_key":"result-1","kind":"result","body":"Research without an MR","merge_request":null}}),
+            json!({"result_id":"result-id","ticket_id":"T-743","created_at":"now","request":{"operation_key":"ticket-implementation-result:T-743:direct","kind":"result","body":"Research without an MR","merge_request":null}}),
         ),
         (
             ReportKind::ImplementationResultQuery,
@@ -112,13 +124,22 @@ async fn implementation_result_schema_exposes_only_report_facts_and_rejects_forg
     }
     assert!(client.requests.lock().unwrap().is_empty());
     let query = ReportKind::ImplementationResultQuery.schema();
-    assert!(query["properties"].get("result_id").is_some());
-    assert!(
-        query["required"]
-            .as_array()
-            .unwrap()
-            .contains(&json!("result_id"))
-    );
+    let schema = jsonschema::validator_for(&query).unwrap();
+    for (input, ok) in [
+        (json!({"ticket":"T-1","result_id":"one"}), true),
+        (json!({"ticket":"T-1","operation_key":"two"}), true),
+        (json!({"ticket":"T-1"}), false),
+        (
+            json!({"ticket":"T-1","result_id":"one","operation_key":"two"}),
+            false,
+        ),
+    ] {
+        assert_eq!(schema.is_valid(&input), ok);
+        assert_eq!(
+            serde_json::from_value::<ImplementationResultQuery>(input).is_ok(),
+            ok
+        );
+    }
 }
 
 #[tokio::test]

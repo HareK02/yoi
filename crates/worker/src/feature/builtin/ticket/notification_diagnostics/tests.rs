@@ -1,5 +1,27 @@
 use super::*;
 
+fn handler(client: Arc<dyn WorkspaceClient>) -> TicketCollectionWipHandler {
+    let tools = native_ticket_tools(
+        client,
+        TicketFeatureAccess {
+            coordination_read: true,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    TicketCollectionWipHandler {
+        tools: operation_map(
+            tools
+                .into_iter()
+                .filter(|t| t.projection.surface == NativeTicketSurface::Collection)
+                .collect(),
+        ),
+        collection_route: "/tickets".into(),
+        merge_request_route: "/merge-requests".into(),
+        observations: Default::default(),
+    }
+}
+
 #[tokio::test]
 async fn notification_wip_executes_same_read_and_honors_host_denial() {
     use authorization_support::{AuthorizedClient, ticket};
@@ -10,25 +32,7 @@ async fn notification_wip_executes_same_read_and_honors_host_denial() {
         if !denied {
             client.grant("notification.diagnostics.read", ticket("T-755"));
         }
-        let tools = native_ticket_tools(
-            client.clone(),
-            TicketFeatureAccess {
-                coordination_read: true,
-                ..Default::default()
-            },
-        )
-        .unwrap();
-        let handler = TicketCollectionWipHandler {
-            tools: operation_map(
-                tools
-                    .into_iter()
-                    .filter(|t| t.projection.surface == NativeTicketSurface::Collection)
-                    .collect(),
-            ),
-            collection_route: "/tickets".into(),
-            merge_request_route: "/merge-requests".into(),
-            observations: Arc::new(Mutex::new(TicketObservationState::default())),
-        };
+        let handler = handler(client.clone());
         let args = BTreeMap::from([(
             "filter".into(),
             json_to_wip(&json!({"ticket":"/tickets/T-755"})).unwrap(),
@@ -94,14 +98,14 @@ impl WorkspaceClient for Client {
             let _: server_api::authorization::OperationAuthorizationRequest =
                 serde_json::from_str(request.body.as_deref().unwrap()).unwrap();
             return Ok(WorkspaceResponse {
-                content_type: None,
+                content_type: Some("application/json".into()),
                 status: 200,
                 body: json!({"scope":null}).to_string(),
             });
         }
         self.requests.lock().unwrap().push(request);
         Ok(WorkspaceResponse {
-            content_type: None,
+            content_type: Some("application/json".into()),
             status: self.status,
             body: self.body.clone(),
         })
@@ -202,11 +206,11 @@ pub(super) struct BoundClient {
     pub bound: Mutex<Vec<String>>,
 }
 impl BoundClient {
-    pub fn new() -> Arc<Self> {
+    pub fn new(event: &str) -> Arc<Self> {
         Arc::new(Self {
             inner: authorization_support::AuthorizedClient::new(json!({
                 "items":[],"next_cursor":null,"source_checks":[{
-                    "resource_kind":"source_event","reference":"saved","origin_present":true,"captured":true
+                    "resource_kind":"source_event","reference":event,"origin_present":true,"captured":true
                 }]
             })),
             bound: Mutex::new(vec![]),
@@ -262,6 +266,102 @@ impl WorkspaceClient for BoundClient {
             );
         }
         self.inner.execute(request)
+    }
+}
+
+#[tokio::test]
+async fn notification_tool_and_wip_allow_only_the_requested_event_across_recipients() {
+    use crate::wip::wip_to_json;
+    use authorization_support::{AuthorizedClient, ticket};
+
+    let event = "ticket-event:7";
+    let input = json!({"ticket":"T-1", "source_event_id":event});
+    let args = BTreeMap::from([(
+        "filter".into(),
+        json_to_wip(&json!({"ticket":"/tickets/T-1", "source_event_id":event})).unwrap(),
+    )]);
+    let item = |id: &str, role: &str, source: &str| {
+        json!({
+            "source_id":id, "source_event_id":source, "event_kind":"comment", "ticket":"T-1",
+            "recipient_role":role, "stage":"awaiting_routing", "acceptance_outcome_unknown":false,
+            "target_resolution":"unresolved", "retry_candidate":false, "model_processing_confirmed":false
+        })
+    };
+    let first = item("notification-source:1", "orchestrator", event);
+    let second = item("notification-source:2", "conversation_subject", event);
+    let other = item("notification-source:2", "conversation_subject", "PRIVATE");
+    let check = |source: &str| json!({"resource_kind":"source_event", "reference":source, "origin_present":true, "captured":true});
+    for (items, checks, valid) in [
+        (json!([]), json!([]), true),
+        (json!([first, second]), json!([check(event)]), true),
+        (json!([first, other]), json!([check(event)]), false),
+        (json!([]), json!([check("PRIVATE")]), false),
+    ] {
+        let client = AuthorizedClient::new(json!({
+            "items":items, "next_cursor":null, "source_checks":checks
+        }));
+        client.grant("notification.diagnostics.read", ticket("T-1"));
+        let (_, tool) = definition(client.clone())();
+        let direct = tool
+            .execute(&input.to_string(), ToolExecutionContext::direct())
+            .await;
+        let native = handler(client.clone())
+            .call(
+                "notification_diagnostics",
+                &args,
+                WipCallContext {
+                    result_namespaces: Default::default(),
+                    execution: ToolExecutionContext::direct(),
+                    security_context: "worker".into(),
+                },
+            )
+            .await;
+        let requests = client.requests.lock().unwrap();
+        assert_eq!(requests.len(), 2);
+        assert_eq!(requests[0], requests[1]);
+        assert!(
+            requests[0]
+                .path
+                .contains("source_event_id=ticket-event%3A7")
+        );
+        if valid {
+            let (Ok(output), Ok(result)) = (direct, native) else {
+                panic!("valid notification page rejected")
+            };
+            let page: Value = serde_json::from_str(output.content.as_deref().unwrap()).unwrap();
+            assert_eq!(wip_to_json(&result.value).unwrap()["data"], page);
+            assert_eq!(page["source_checks"], checks);
+            let returned = page["items"].as_array().unwrap();
+            let expected = items.as_array().unwrap();
+            assert_eq!(returned.len(), expected.len());
+            for (row, original) in returned.iter().zip(expected) {
+                assert_eq!(row["source_event_id"], event);
+                assert_eq!(row["source_id"], original["source_id"]);
+                assert_eq!(row["recipient_role"], original["recipient_role"]);
+            }
+            continue;
+        }
+        let (
+            Err(ToolError::ExecutionFailure(output)),
+            Err(WipOperationError::OutcomeUnknownWithFailure { message, failure }),
+        ) = (direct, native)
+        else {
+            panic!("foreign notification source not rejected with evidence")
+        };
+        assert!(!message.contains("PRIVATE"));
+        for result in [output, failure] {
+            let evidence: ticket::TicketResponseFailure =
+                serde_json::from_str(result.content.as_deref().unwrap()).unwrap();
+            assert_eq!(evidence.cause, ticket::TicketResponseCause::InvalidSuccess);
+            assert_eq!(evidence.stage, ticket::TicketResponseStage::SuccessResponse);
+            assert_eq!(evidence.status, Some(200));
+            assert_eq!(
+                evidence.operation,
+                Some(Origin::SourceEventId(event.into()))
+            );
+            assert!(!result.summary.contains("PRIVATE"));
+            assert!(result.attachments.is_empty());
+        }
     }
 }
 

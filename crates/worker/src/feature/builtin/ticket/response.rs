@@ -82,6 +82,17 @@ impl Reply {
         }))
     }
 
+    pub(super) fn no_content(
+        result: Result<WorkspaceResponse, WorkspaceClientError>,
+        origin: Option<Origin>,
+    ) -> TicketResult<()> {
+        let reply = Self::receive(result, origin)?;
+        if reply.status != 204 || !reply.body.is_empty() {
+            return Err(reply.invalid());
+        }
+        Ok(())
+    }
+
     pub(super) fn json_ok(
         result: Result<WorkspaceResponse, WorkspaceClientError>,
         origin: Option<Origin>,
@@ -103,11 +114,8 @@ impl Reply {
         name: &str,
         limit: usize,
     ) -> Result<Self, ToolError> {
-        let reply = Self::receive(result, origin)
+        let reply = Self::json_ok(result, origin)
             .map_err(|error| ticket::tool::backend_error(name, error))?;
-        if reply.status != 200 {
-            return Err(ticket::tool::backend_error(name, reply.invalid()));
-        }
         if reply.body.len() > limit {
             return Err(ticket::tool::backend_error(
                 name,

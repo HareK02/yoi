@@ -493,6 +493,7 @@ impl RuntimeOwnedWorkspaceClient {
         &self,
         request: WorkspaceRequest,
         timeout: Option<Duration>,
+        exact_target: bool,
     ) -> Result<WorkspaceResponse, WorkspaceClientError> {
         let method = match request.method {
             WorkspaceRequestMethod::Get => reqwest::Method::GET,
@@ -515,39 +516,42 @@ impl RuntimeOwnedWorkspaceClient {
         let request_label = format!("{method} {}", request.path);
         let started = std::time::Instant::now();
         tracing::debug!(target: "yoi::workspace_request_timing", stage = "text_request_started", timeout_ms = ?timeout.map(|value| value.as_millis()));
-        let response = self
-            .request_client
-            .execute_blocking(RuntimeWorkspaceRequest {
-                method,
-                path_and_query: request.path,
-                body,
-                headers,
-                permission: WORKSPACE_REQUEST_PERMISSION.to_string(),
-                worker_id: Some(self.worker_id.clone()),
-                timeout,
-                max_response_bytes: 8 * 1024 * 1024,
-            })
-            .map_err(|error| {
-                // Keep transport classification before the legacy text conversion.
-                // No URL, proof, response body, or source error enters this event.
-                let kind = match &error {
-                    RuntimeWorkspaceRequestError::InvalidRequest(_) => "invalid_request",
-                    RuntimeWorkspaceRequestError::Sign(_) => "signing",
-                    RuntimeWorkspaceRequestError::ResponseTooLarge { .. } => "response_budget",
-                    RuntimeWorkspaceRequestError::Transport { timeout: true, .. } => "timeout",
-                    RuntimeWorkspaceRequestError::Transport { .. } => "transport",
-                };
-                tracing::warn!(
-                    stage = "text_request",
-                    kind,
-                    elapsed_ms = started.elapsed().as_millis(),
-                    "Runtime Workspace request failed"
-                );
-                if authorization_request {
-                    return host_authorization_transport_error(error);
-                }
-                WorkspaceClientError::Request(format!("{request_label} failed: {error}"))
-            })?;
+        let wire = RuntimeWorkspaceRequest {
+            method,
+            path_and_query: request.path,
+            body,
+            headers,
+            permission: WORKSPACE_REQUEST_PERMISSION.to_string(),
+            worker_id: Some(self.worker_id.clone()),
+            timeout,
+            max_response_bytes: 8 * 1024 * 1024,
+        };
+        let response = if exact_target {
+            self.request_client.execute_binary_blocking(wire)
+        } else {
+            self.request_client.execute_blocking(wire)
+        }
+        .map_err(|error| {
+            // Keep transport classification before the legacy text conversion.
+            // No URL, proof, response body, or source error enters this event.
+            let kind = match &error {
+                RuntimeWorkspaceRequestError::InvalidRequest(_) => "invalid_request",
+                RuntimeWorkspaceRequestError::Sign(_) => "signing",
+                RuntimeWorkspaceRequestError::ResponseTooLarge { .. } => "response_budget",
+                RuntimeWorkspaceRequestError::Transport { timeout: true, .. } => "timeout",
+                RuntimeWorkspaceRequestError::Transport { .. } => "transport",
+            };
+            tracing::warn!(
+                stage = "text_request",
+                kind,
+                elapsed_ms = started.elapsed().as_millis(),
+                "Runtime Workspace request failed"
+            );
+            if authorization_request {
+                return host_authorization_transport_error(error);
+            }
+            WorkspaceClientError::Request(format!("{request_label} failed: {error}"))
+        })?;
         tracing::debug!(target: "yoi::workspace_request_timing", stage = "text_request_finished", elapsed_ms = started.elapsed().as_millis(), status = response.status.as_u16());
         let content_type = response_content_type(&response.headers);
         let body = String::from_utf8(response.body).map_err(|error| {
@@ -712,7 +716,7 @@ impl WorkspaceClient for RuntimeOwnedWorkspaceClient {
         &self,
         request: WorkspaceRequest,
     ) -> Result<WorkspaceResponse, WorkspaceClientError> {
-        self.execute_with_optional_timeout(request, self.request_timeout)
+        self.execute_with_optional_timeout(request, self.request_timeout, false)
     }
 
     fn execute_binary(
@@ -735,7 +739,7 @@ impl WorkspaceClient for RuntimeOwnedWorkspaceClient {
         request: WorkspaceRequest,
         timeout: Duration,
     ) -> Result<WorkspaceResponse, WorkspaceClientError> {
-        self.execute_with_optional_timeout(request, Some(timeout))
+        self.execute_with_optional_timeout(request, Some(timeout), false)
     }
 
     fn execute_server_operation(
@@ -746,6 +750,7 @@ impl WorkspaceClient for RuntimeOwnedWorkspaceClient {
         let workspace_id = self.workspace_id.clone();
         let worker_id = self.worker_id.clone();
         let timeout = self.request_timeout;
+        let transport = self.clone();
         std::thread::Builder::new()
             .name("yoi-workspace-server-api".to_string())
             .spawn(move || {
@@ -773,48 +778,16 @@ impl WorkspaceClient for RuntimeOwnedWorkspaceClient {
                         WorkspaceServerOperation::WorkerControlWorkdirStatus(request) => generated_workspace_response(
                             client.worker_workdir_status(workspace_id, request).await,
                         ),
-                        WorkspaceServerOperation::IdentitySearch(request) => generated_workspace_response(
-                            client.workspace_identity_search(workspace_id, request).await,
-                        ),
-                        WorkspaceServerOperation::TicketRelatedWorkerAdd { ticket_id, request } => {
-                            generated_workspace_response(
-                                client
-                                    .ticket_related_worker_add(workspace_id, ticket_id, request)
-                                    .await,
-                            )
-                        }
-                        WorkspaceServerOperation::TicketRelatedWorkersQuery { ticket_id, request } => {
-                            generated_workspace_response(
-                                client
-                                    .ticket_related_workers_query(workspace_id, ticket_id, request)
-                                    .await,
-                            )
-                        }
-                        WorkspaceServerOperation::NotificationDiagnostics { query } => {
-                            generated_workspace_response(
-                                client.notification_diagnostics(workspace_id, query).await,
-                            )
-                        }
-                        WorkspaceServerOperation::TicketImplementationResult {
-                            ticket_id,
-                            request,
-                        } => generated_workspace_response(
-                            client
-                                .ticket_implementation_result(workspace_id, ticket_id, request)
-                                .await,
-                        ),
-                        WorkspaceServerOperation::TicketImplementationResultGet {
-                            ticket_id,
-                            result_id,
-                        } => generated_workspace_response(
-                            client
-                                .ticket_implementation_result_get(
-                                    workspace_id,
-                                    ticket_id,
-                                    result_id,
-                                )
-                                .await,
-                        ),
+                        // Ticket consumers distinguish malformed success, public errors and
+                        // transport loss. A decoded/re-serialized DTO would erase the media,
+                        // status and original byte budget. Use the same signed transport as Case.
+                        op @ (WorkspaceServerOperation::IdentitySearch(_)
+                            | WorkspaceServerOperation::TicketRelatedWorkerAdd {..}
+                            | WorkspaceServerOperation::TicketRelatedWorkersQuery {..}
+                            | WorkspaceServerOperation::NotificationDiagnostics {..}
+                            | WorkspaceServerOperation::TicketImplementationResult {..}
+                            | WorkspaceServerOperation::TicketImplementationResultGet {..}
+                            | WorkspaceServerOperation::TicketImplementationResultLookup {..}) => transport.execute_with_optional_timeout(op.into_workspace_request(&workspace_id)?,timeout,true),
                         WorkspaceServerOperation::WorkerControlList => {
                             generated_workspace_response(
                                 client.worker_control_list(workspace_id).await,
@@ -1247,22 +1220,35 @@ mod tests {
 
     #[cfg(feature = "http-server")]
     #[test]
-    fn generated_notification_diagnostics_transport_signs_exact_read_subject() {
+    fn ticket_transport_signs_exact_read_subject_and_retains_media() {
         use crate::auth::{RuntimeRequestSourceExpectation, verify_runtime_request_source};
         let identity = RuntimeIdentityMaterial::generate("runtime-a").unwrap();
-        let cases = vec![(
-            WorkspaceServerOperation::NotificationDiagnostics {
-                query: server_api::NotificationDiagnosticsQuery {
-                    ticket: Some("T-1".into()),
-                    source_event_id: Some("ticket-event:1".into()),
-                    limit: Some(1),
-                    ..Default::default()
+        let cases = vec![
+            (
+                WorkspaceServerOperation::TicketImplementationResultLookup {
+                    ticket_id: "T-1".into(),
+                    query: server_api::TicketImplementationResultLookup {
+                        operation_key: "host:1/a+b".into(),
+                    },
                 },
-            },
-            "GET",
-            "/api/w/workspace-a/notification-diagnostics?ticket=T-1&source_event_id=ticket-event%3A1&limit=1",
-            serde_json::json!({"items":[],"next_cursor":null,"source_checks":[]}),
-        )];
+                "GET",
+                "/workspaces/workspace-a/tickets/T-1/implementation-results?operation_key=host%3A1%2Fa%2Bb",
+                serde_json::json!({}),
+            ),
+            (
+                WorkspaceServerOperation::NotificationDiagnostics {
+                    query: server_api::NotificationDiagnosticsQuery {
+                        ticket: Some("T-1".into()),
+                        source_event_id: Some("ticket-event:1".into()),
+                        limit: Some(1),
+                        ..Default::default()
+                    },
+                },
+                "GET",
+                "/api/w/workspace-a/notification-diagnostics?limit=1&source_event_id=ticket-event%3A1&ticket=T-1",
+                serde_json::json!({"items":[],"next_cursor":null,"source_checks":[]}),
+            ),
+        ];
         for (operation, method, path, reply) in cases {
             let reply = reply.to_string();
             let response = format!("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}", reply.len(), reply).into_bytes();
@@ -1298,12 +1284,22 @@ mod tests {
                 now_unix: unix_now_seconds() as i64,
             };
             verify_runtime_request_source(token, &identity.public_key, &expected).unwrap();
-            if method == "POST" {
-                assert_eq!(
-                    serde_json::from_slice::<serde_json::Value>(&body).unwrap(),
-                    serde_json::to_value(&answer).unwrap()
-                );
-            }
+            assert!(body.is_empty());
+            assert_eq!(result.content_type.as_deref(), Some("application/json"));
+        }
+        for (status, media) in [(200, "text/html"), (202, "application/json")] {
+            let (url,server)=binary_loopback(format!("HTTP/1.1 {status} OK\r\nContent-Type: {media}\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{{}}").into_bytes());
+            let client =
+                RuntimeOwnedWorkspaceClient::new("workspace-a", url, "runtime-a", "worker-a")
+                    .with_runtime_request_source(&identity, "server-a");
+            let reply = client
+                .execute_server_operation(WorkspaceServerOperation::NotificationDiagnostics {
+                    query: Default::default(),
+                })
+                .unwrap();
+            server.join().unwrap();
+            assert_eq!(reply.status, status);
+            assert_eq!(reply.content_type.as_deref(), Some(media));
         }
     }
 

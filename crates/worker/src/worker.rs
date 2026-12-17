@@ -890,6 +890,10 @@ pub enum WorkspaceServerOperation {
         ticket_id: String,
         request: server_api::TicketImplementationResultRequest,
     },
+    TicketImplementationResultLookup {
+        ticket_id: String,
+        query: server_api::TicketImplementationResultLookup,
+    },
     TicketImplementationResultGet {
         ticket_id: String,
         result_id: String,
@@ -1006,6 +1010,17 @@ fn workspace_server_query_request<T: serde::Serialize>(
     })
 }
 
+impl WorkspaceServerOperation {
+    /// Render a typed operation for transports that must preserve the original
+    /// response status, media and byte count until domain validation.
+    pub fn into_workspace_request(
+        self,
+        workspace_id: &str,
+    ) -> Result<WorkspaceRequest, WorkspaceClientError> {
+        workspace_server_operation_request(workspace_id, self)
+    }
+}
+
 fn workspace_server_operation_request(
     workspace_id: &str,
     operation: WorkspaceServerOperation,
@@ -1048,6 +1063,16 @@ fn workspace_server_operation_request(
                     encode_workspace_path_segment(&ticket_id)
                 ),
                 &request,
+            )
+        }
+        WorkspaceServerOperation::TicketImplementationResultLookup { ticket_id, query } => {
+            workspace_server_query_request(
+                WorkspaceRequestMethod::Get,
+                format!(
+                    "/workspaces/{workspace_id}/tickets/{}/implementation-results",
+                    encode_workspace_path_segment(&ticket_id)
+                ),
+                &query,
             )
         }
         WorkspaceServerOperation::TicketImplementationResultGet {

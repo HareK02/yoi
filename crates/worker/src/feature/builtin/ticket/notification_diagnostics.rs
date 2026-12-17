@@ -152,11 +152,25 @@ async fn execute_value(
             )
             .map_err(map_ticket_authorization_error)?;
     }
-    let origin = query.source_event_id.clone().map(Origin::SourceEventId);
+    let source_event_id = query.source_event_id.clone();
     let result = client
         .execute_server_operation(WorkspaceServerOperation::NotificationDiagnostics { query });
-    let reply = Reply::tool(result, origin, NAME, 1024 * 1024)?;
+    let reply = Reply::tool(
+        result,
+        source_event_id.clone().map(Origin::SourceEventId),
+        NAME,
+        1024 * 1024,
+    )?;
     let page: server_api::NotificationDiagnosticsPage = reply.decode(NAME)?;
+    if let Some(event) = source_event_id
+        && (page.items.iter().any(|item| item.source_event_id != event)
+            || page
+                .source_checks
+                .iter()
+                .any(|check| check.resource_kind == "source_event" && check.reference != event))
+    {
+        return Err(ticket::tool::backend_error(NAME, reply.invalid()));
+    }
     if page.items.len() > 100 {
         return Err(ticket::tool::backend_error(
             NAME,
@@ -427,7 +441,7 @@ mod authorization_tests {
 
     #[tokio::test]
     async fn notification_source_uses_host_target_not_asserted_job_or_workspace_fallback() {
-        let client = tests::BoundClient::new();
+        let client = tests::BoundClient::new("legacy-B");
         let (_, tool) = definition(client.clone())();
         client
             .inner
@@ -448,25 +462,28 @@ mod authorization_tests {
         }
         assert!(client.inner.requests.lock().unwrap().is_empty());
         for event in ["backend-job-notification:hash-A", "legacy-A"] {
-            let input = json!({"source_event_id":event});
-            let output = tool
-                .execute(&input.to_string(), ToolExecutionContext::direct())
+            let allowed = tests::BoundClient::new(event);
+            allowed
+                .inner
+                .grant("notification.diagnostics.read", job("Job-A"));
+            let (_, reader) = definition(allowed.clone())();
+            let input = json!({"source_event_id":event}).to_string();
+            let output = reader
+                .execute(&input, ToolExecutionContext::direct())
                 .await
                 .unwrap();
             let page: Value = serde_json::from_str(output.content.as_deref().unwrap()).unwrap();
             assert_eq!(page["source_checks"][0]["captured"], true);
+            allowed.inner.grants.lock().unwrap().clear();
+            assert!(
+                reader
+                    .execute(&input, ToolExecutionContext::direct())
+                    .await
+                    .is_err()
+            );
+            assert_eq!(allowed.inner.requests.lock().unwrap().len(), 1);
         }
-        assert_eq!(client.inner.requests.lock().unwrap().len(), 2);
         client.inner.grants.lock().unwrap().clear();
-        assert!(
-            tool.execute(
-                r#"{"source_event_id":"legacy-A"}"#,
-                ToolExecutionContext::direct()
-            )
-            .await
-            .is_err()
-        );
-        assert_eq!(client.inner.requests.lock().unwrap().len(), 2);
         // A Workspace grant cannot authorize an individual Job source.
         client
             .inner
@@ -479,7 +496,7 @@ mod authorization_tests {
             .await
             .is_err()
         );
-        assert_eq!(client.inner.requests.lock().unwrap().len(), 2);
+        assert!(client.inner.requests.lock().unwrap().is_empty());
         client
             .inner
             .grant("notification.diagnostics.read", job("Job-B"));

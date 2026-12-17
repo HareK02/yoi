@@ -262,17 +262,36 @@ async fn compare_write_reply(
     body: Value,
     expected: Option<ticket::TicketResponseCause>,
 ) {
+    let origin = if name == "TicketImplementationResult" {
+        Some(Origin::OperationKey(
+            "ticket-implementation-result:T-1:direct".into(),
+        ))
+    } else if let Some(id) = input["result_id"].as_str() {
+        Some(Origin::ResultId(id.into()))
+    } else {
+        input["operation_key"]
+            .as_str()
+            .map(|key| Origin::OperationKey(key.into()))
+    };
     let client = Arc::new(DecisionClient {
         requests: Default::default(),
         response: WorkspaceResponse {
             status,
             content_type: media.map(str::to_owned),
-            body: body.to_string(),
+            body: if body.is_null() {
+                String::new()
+            } else {
+                body.to_string()
+            },
         },
     });
     let (_, regular) =
         enabled_ticket_definitions(client.clone(), TicketFeatureAccess::workspace_authoring())
             .into_iter()
+            .chain(enabled_ticket_definitions(
+                client.clone(),
+                TicketFeatureAccess::workflow(),
+            ))
             .map(|f| f())
             .find(|(m, _)| m.name == name)
             .unwrap();
@@ -297,7 +316,7 @@ async fn compare_write_reply(
                     stage: ticket::TicketResponseStage::SuccessResponse,
                     status: Some(status),
                     cause,
-                    operation: Some(Origin::OperationKey("original".into()))
+                    operation: origin.clone()
                 }
             );
             assert!(!evidence.summary.contains("PRIVATE"));
@@ -339,11 +358,89 @@ async fn tag_set_count_overflow_retains_write_key_and_success_stage() {
         let tags=(0..count).map(|i|json!({"workspace_id":"workspace","id":format!("tag-{i}"),"name":"Name","last_operation_key":"observed","deleted":false})).collect::<Vec<_>>();
         compare_write_reply(
             "TicketTagsSet",
-            json!({"ticket":"T-1","operation_key":"original","expected_tag_ids":[],"tag_ids":[]}),
+            json!({"ticket":"T-1","operation_key":"original","expected_tag_ids":[],"tag_ids":(0..100).map(|i|format!("tag-{i}")).collect::<Vec<_>>()}),
             200,
             Some("application/json"),
-            Value::Array(tags),
+            {let mut tags=tags;tags.sort_by_key(|tag|tag["id"].as_str().unwrap().to_string());Value::Array(tags)},
             (count > 100).then_some(ticket::TicketResponseCause::Oversized),
+        )
+        .await;
+    }
+}
+
+#[tokio::test]
+async fn unkeyed_comment_requires_empty_204_and_tag_set_requires_json_200() {
+    let json = Some("application/json");
+    let html = Some("text/html");
+    let invalid = Some(ticket::TicketResponseCause::InvalidSuccess);
+    for (status, media, body, expected) in [
+        (204, None, Value::Null, None),
+        (204, json, json!({}), invalid),
+        (202, json, json!({}), invalid),
+        (200, html, json!("PRIVATE"), invalid),
+    ] {
+        compare_write_reply(
+            "TicketComment",
+            json!({"ticket":"T-1","body":"post"}),
+            status,
+            media,
+            body,
+            expected,
+        )
+        .await;
+    }
+    for (status, media, expected) in [
+        (200, json, None),
+        (202, json, invalid),
+        (200, html, invalid),
+    ] {
+        compare_write_reply(
+            "TicketTagsSet",
+            json!({"ticket":"T-1","operation_key":"original","expected_tag_ids":[],"tag_ids":[]}),
+            status,
+            media,
+            json!([]),
+            expected,
+        )
+        .await;
+    }
+}
+
+#[tokio::test]
+async fn implementation_receipts_must_attest_the_exact_request_or_selector() {
+    let receipt = json!({"ticket_id":"internal","result_id":"saved","created_at":"now","request":{"kind":"result","operation_key":"ticket-implementation-result:T-1:direct","body":"post"}});
+    let invalid = Some(ticket::TicketResponseCause::InvalidSuccess);
+    let media = Some("application/json");
+    for (field, value) in [
+        ("operation_key", "PRIVATE"),
+        ("body", "PRIVATE"),
+        ("kind", "blocker"),
+    ] {
+        let mut different = receipt.clone();
+        different["request"][field] = json!(value);
+        compare_write_reply(
+            "TicketImplementationResult",
+            json!({"ticket":"T-1","kind":"result","body":"post"}),
+            200,
+            media,
+            different,
+            invalid,
+        )
+        .await;
+    }
+    for input in [
+        json!({"ticket":"T-1","result_id":"different"}),
+        json!({"ticket":"T-1","operation_key":"different"}),
+    ] {
+        let mut different = receipt.clone();
+        different["request"]["body"] = json!("PRIVATE");
+        compare_write_reply(
+            "TicketImplementationResultQuery",
+            input,
+            200,
+            media,
+            different,
+            invalid,
         )
         .await;
     }

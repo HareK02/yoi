@@ -710,61 +710,84 @@ async fn implementation_result_tool_and_wip_keep_host_owned_retry_identity() {
                 .collect::<Vec<_>>()
         };
         assert_eq!(writes().len(), 1);
-        let committed: serde_json::Value = serde_json::from_str(&writes()[0].2).unwrap();
-        let receipt = surface
-            .call(
-                "TicketImplementationResult",
-                input.clone(),
-                context("report-a"),
-            )
-            .await
-            .unwrap();
-        assert_eq!(receipt, committed);
-        assert_eq!(
-            surface
-                .call(
-                    "TicketImplementationResult",
-                    input.clone(),
-                    context("report-a")
-                )
-                .await
-                .unwrap(),
-            receipt
-        );
-        assert_eq!(receipt["request"]["body"], input["body"]);
-        assert_eq!(report_counts(&api), (1, 1));
-        let query = serde_json::json!({"ticket":ticket,"result_id":receipt["result_id"]});
+        let host_key = format!("ticket-implementation-result:{ticket}:report-a");
+        assert!(error.to_string().contains(&host_key), "{error}");
+        let query = serde_json::json!({"ticket":ticket,"operation_key":host_key});
         let denied = surface
             .call(
                 "TicketImplementationResultQuery",
                 query.clone(),
-                context("query-denied"),
+                context("denied"),
             )
             .await
             .unwrap_err();
-        assert!(
-            denied.to_string().contains("host_authorization_denied"),
-            "{denied}"
-        );
-        // Writing a result does not implicitly authorize reading it.
+        assert!(denied.to_string().contains("host_authorization_denied"));
         extend_test_subject_operations(&api, &subject, &["ticket.implementation_result.read"]);
-        let queried = surface
-            .call("TicketImplementationResultQuery", query, context("query"))
-            .await
-            .unwrap();
-        assert_eq!(queried, receipt);
-        let mut changed = input.clone();
-        changed["body"] = "Different body".into();
-        let error = surface
-            .call("TicketImplementationResult", changed, context("report-a"))
+        let unknown = surface
+            .call(
+                "TicketImplementationResultQuery",
+                serde_json::json!({"ticket":ticket,"operation_key":"not-saved"}),
+                context("missing"),
+            )
             .await
             .unwrap_err();
-        assert!(error.to_string().contains("409"), "{error}");
+        assert!(!unknown.to_string().contains("Repository-free findings"));
+        let receipt = surface
+            .call(
+                "TicketImplementationResultQuery",
+                query.clone(),
+                context("lookup"),
+            )
+            .await
+            .unwrap();
+        assert_eq!(receipt["request"]["operation_key"], host_key);
+        assert_eq!(receipt["request"]["body"], input["body"]);
+        let by_id = surface
+            .call(
+                "TicketImplementationResultQuery",
+                serde_json::json!({"ticket":ticket,"result_id":receipt["result_id"]}),
+                context("by-id"),
+            )
+            .await
+            .unwrap();
+        assert_eq!(by_id, receipt);
+        assert_eq!(writes().len(), 1);
         assert_eq!(report_counts(&api), (1, 1));
         let other = surface
             .call("TicketImplementationResult", input, context("report-b"))
             .await
             .unwrap();
+        assert_ne!(other["request"]["operation_key"], host_key);
+        assert_eq!(
+            surface
+                .call(
+                    "TicketImplementationResultQuery",
+                    query.clone(),
+                    context("after-other")
+                )
+                .await
+                .unwrap(),
+            receipt
+        );
+        let policy = api
+            .config_store
+            .current_subject_permission_policy(api.workspace_id(), &subject)
+            .unwrap()
+            .unwrap();
+        set_test_subject_policy_as_owner(&api, &subject, Default::default(), policy.delegation);
+        let before_denied = client.requests.lock().unwrap().len();
+        let revoked = surface
+            .call("TicketImplementationResultQuery", query, context("revoked"))
+            .await
+            .unwrap_err();
+        assert!(revoked.to_string().contains("host_authorization_denied"));
+        assert!(!revoked.to_string().contains("Repository-free findings"));
+        assert!(
+            !client.requests.lock().unwrap()[before_denied..]
+                .iter()
+                .any(|(p, _, _)| p.contains("implementation-results"))
+        );
+        assert_eq!(writes().len(), 2);
         assert_ne!(other["result_id"], receipt["result_id"]);
         assert_eq!(report_counts(&api), (2, 2));
         assert_eq!(

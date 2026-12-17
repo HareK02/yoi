@@ -120,7 +120,7 @@ pub use worker_lifecycle_notifications::{
     WorkerLifecycleEvent, WorkerLifecycleNotification, WorkerLifecycleOutcome, WorkerLifecycleScan,
 };
 #[path = "implementation_result.rs"]
-mod implementation_result;
+pub(crate) mod implementation_result;
 
 const OLDEST_SCHEMA_VERSION: i64 = 146;
 #[path = "backend_job_recording_input.rs"]

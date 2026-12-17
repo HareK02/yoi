@@ -2372,6 +2372,45 @@ enum ServerApiContractService {
 }
 
 impl ServerApiContractService {
+    async fn read_implementation_result(
+        &self,
+        context: server_api::ServerRequestContext,
+        workspace_id: String,
+        ticket_id: String,
+        selector: crate::store::implementation_result::ResultSelector,
+    ) -> std::result::Result<
+        server_api::TicketImplementationResultReceipt,
+        server_api::RepositoryApiError,
+    > {
+        let api = self.workspace_api()?.clone();
+        api.host_executors
+            .host()?
+            .run(move || {
+                let result = (|| -> ApiResult<_> {
+                    validate_workspace_scope(&api, &workspace_id)?;
+                    let ticket =
+                        resolve_workspace_ticket_reference(&api, &workspace_id, &ticket_id)?;
+                    authorize_ticket_resource_operation(
+                        &api,
+                        &contract_request_headers(&context)
+                            .map_err(|e| Error::InvalidInput(e.message))?,
+                        &context,
+                        &ticket,
+                        "ticket.implementation_result.read",
+                    )?;
+                    Ok(api.config_store.lookup_implementation_result(
+                        &workspace_id,
+                        &ticket,
+                        selector,
+                    )?)
+                })();
+                result
+                    .map_err(ApiError::from)
+                    .map_err(ApiError::into_repository_api_error)
+            })
+            .await
+    }
+
     fn auth_api(&self) -> ServerAuthApi {
         match self {
             Self::Server(api) => ServerAuthApi {
@@ -8819,6 +8858,7 @@ fn generated_workspace_contract_router(service: ServerApiContractService) -> Rou
             service.clone(),
         ))
         .merge(server_api::server_api_axum::ticket_implementation_result_browser(service.clone()))
+        .merge(server_api::server_api_axum::ticket_implementation_result_lookup(service.clone()))
         .merge(server_api::server_api_axum::ticket_implementation_result_get(service.clone()))
         .merge(server_api::server_api_axum::workspace_ticket_tag_list(
             service.clone(),
@@ -14750,33 +14790,32 @@ impl server_api::ServerApi for ServerApiContractService {
         server_api::TicketImplementationResultReceipt,
         server_api::RepositoryApiError,
     > {
-        let api = self.workspace_api()?.clone();
-        api.host_executors
-            .host()?
-            .run(move || {
-                let result = (|| -> ApiResult<_> {
-                    validate_workspace_scope(&api, &workspace_id)?;
-                    let ticket =
-                        resolve_workspace_ticket_reference(&api, &workspace_id, &ticket_id)?;
-                    authorize_ticket_resource_operation(
-                        &api,
-                        &contract_request_headers(&context)
-                            .map_err(|e| Error::InvalidInput(e.message))?,
-                        &context,
-                        &ticket,
-                        "ticket.implementation_result.read",
-                    )?;
-                    Ok(api.config_store.implementation_result(
-                        &workspace_id,
-                        &ticket,
-                        &result_id,
-                    )?)
-                })();
-                result
-                    .map_err(ApiError::from)
-                    .map_err(ApiError::into_repository_api_error)
-            })
-            .await
+        self.read_implementation_result(
+            context,
+            workspace_id,
+            ticket_id,
+            crate::store::implementation_result::ResultSelector::Id(result_id),
+        )
+        .await
+    }
+
+    async fn ticket_implementation_result_lookup(
+        &self,
+        context: server_api::ServerRequestContext,
+        workspace_id: String,
+        ticket_id: String,
+        query: server_api::TicketImplementationResultLookup,
+    ) -> std::result::Result<
+        server_api::TicketImplementationResultReceipt,
+        server_api::RepositoryApiError,
+    > {
+        self.read_implementation_result(
+            context,
+            workspace_id,
+            ticket_id,
+            crate::store::implementation_result::ResultSelector::OperationKey(query.operation_key),
+        )
+        .await
     }
 
     async fn ticket_related_workers_query(
