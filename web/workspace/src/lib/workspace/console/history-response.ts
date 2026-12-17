@@ -97,21 +97,29 @@ function publicFailure(payload: unknown, status: number): string | null {
     !record(payload) || Object.keys(payload).length !== 1 ||
     !record(payload.error)
   ) return null;
-  const { code, message, stage, correlation_id } = payload.error;
+  const detail = payload.error;
+  const { code, message, stage, correlation_id } = detail;
+  const hasLegacyReference = Object.hasOwn(detail, "correlation_id");
   if (
     !id(code) || !Object.hasOwn(failures, code) || !id(message) ||
-    Object.keys(payload.error).length !== 4 ||
-    !id(correlation_id) ||
-    !/^[\da-f]{8}-[\da-f]{4}-4[\da-f]{3}-[89ab][\da-f]{3}-[\da-f]{12}$/.test(
-      correlation_id,
-    )
+    Object.keys(detail).length !== (hasLegacyReference ? 4 : 3) ||
+    (hasLegacyReference &&
+      (!id(correlation_id) ||
+        !/^[\da-f]{8}-[\da-f]{4}-4[\da-f]{3}-[89ab][\da-f]{3}-[\da-f]{12}$/
+          .test(
+            correlation_id,
+          )))
   ) return null;
   const [expected, boundary, text] = failures[code as keyof typeof failures];
   if (status !== expected) return null;
-  if (code === "history_timeout" && stage === "response") {
-    return `History response timed out. Reference: ${correlation_id}`;
-  }
-  return stage === boundary ? `${text} Reference: ${correlation_id}` : null;
+  const reason = code === "history_timeout" && stage === "response"
+    ? "History response timed out."
+    : stage === boundary
+    ? text
+    : null;
+  if (reason === null) return null;
+  // Older Servers supplied a reference for their own log; newer ones need none.
+  return hasLegacyReference ? `${reason} Reference: ${correlation_id}` : reason;
 }
 
 // Only a complete, target-bound success can assert availability. Neither
