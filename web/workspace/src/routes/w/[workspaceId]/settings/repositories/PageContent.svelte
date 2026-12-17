@@ -14,7 +14,6 @@
   import { workspaceRoute } from '#lib/workspace/api/http.ts';
   import { createWorkspaceRepository } from '#lib/workspace/api/repositories.ts';
   import { onMount } from 'svelte';
-  import { takeUnregisteredNotice } from '#lib/workspace/repositories/unregister.ts';
   import type {
     CreateWorkspaceRepositoryRequest,
     RepositorySourceKind,
@@ -56,7 +55,6 @@
   let source = $state('');
   let defaultRef = $state('');
   let active = false;
-  let completionMessage = $state<string | null>(null);
   let refreshError = $state(false);
   let refreshingList = $state(false);
 
@@ -73,8 +71,6 @@
   onMount(() => {
     active = true;
     const unsubscribe = browserSession.subscribe(checkSession);
-    const key = takeUnregisteredNotice(data.workspaceId);
-    if (key) completionMessage = `${key}: the saved registration was unregistered. A later registration under the same key is not affected. No Git, source directory, Workdir or SSH resources were deleted.`;
     return () => { active = false; unsubscribe(); };
   });
 
@@ -178,7 +174,6 @@
       {:else}Registering…{/if}
     </p>
   {/if}
-  {#if completionMessage}<p role="status">{completionMessage}</p>{/if}
   {#if creation && !pending && !refreshError && !listUnavailable}
     <div>
       <button class="workspace-secondary-button" type="button" disabled={refreshingList} onclick={retryList}>Refresh list</button>
