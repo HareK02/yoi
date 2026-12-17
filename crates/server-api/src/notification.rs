@@ -47,6 +47,10 @@ pub enum NotificationTargetResolution {
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct NotificationDiagnostic {
+    /// Only echo an internal Ticket ID already supplied as a matching filter.
+    /// Binds a projected public Ticket key without granting a Ticket body read.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub matched_ticket_id: Option<String>,
     pub source_id: String,
     pub source_event_id: String,
     pub event_kind: String,

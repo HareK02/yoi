@@ -406,7 +406,10 @@ fn verify_backend_connection(
                 WorkspaceClientError::InvalidPath(_) => "invalid_path",
                 WorkspaceClientError::AuthorizationRejected { .. }
                 | WorkspaceClientError::AuthorizationFailed(_) => "authorization_rejected",
-                WorkspaceClientError::Request(_) => "request",
+                WorkspaceClientError::ResponseTooLarge { .. }
+                | WorkspaceClientError::InvalidResponseEncoding { .. }
+                | WorkspaceClientError::ResponseInterrupted { .. }
+                | WorkspaceClientError::Request(_) => "request",
                 WorkspaceClientError::WorkerInput(_) => "unexpected_worker_input_result",
             };
             tracing::warn!(

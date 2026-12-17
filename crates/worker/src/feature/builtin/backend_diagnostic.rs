@@ -114,7 +114,10 @@ impl Diagnostic {
             match error {
                 WorkspaceClientError::Unavailable(_) => Reason::TransportUnavailable,
                 WorkspaceClientError::InvalidPath(_) => Reason::InvalidPath,
-                WorkspaceClientError::Request(_) => Reason::Communication,
+                WorkspaceClientError::ResponseTooLarge { .. }
+                | WorkspaceClientError::InvalidResponseEncoding { .. }
+                | WorkspaceClientError::ResponseInterrupted { .. }
+                | WorkspaceClientError::Request(_) => Reason::Communication,
                 WorkspaceClientError::WorkerInput(_) => Reason::BackendRejected,
                 WorkspaceClientError::AuthorizationRejected { .. }
                 | WorkspaceClientError::AuthorizationFailed(_) => Reason::BackendRejected,

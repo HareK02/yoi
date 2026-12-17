@@ -107,7 +107,15 @@ fn identity(name: &str, value: &str) -> Result<(), ToolError> {
 }
 fn execute(client: Arc<dyn WorkspaceClient>, kind: Kind, input: Value) -> Result<Value, ToolError> {
     let parse = |error: serde_json::Error| ToolError::InvalidArgument(error.to_string());
-    let (ticket_id, operation) = match kind {
+    let send = |operation, origin| {
+        Reply::tool(
+            client.execute_server_operation(operation),
+            origin,
+            kind.name(),
+            1024 * 1024,
+        )
+    };
+    match kind {
         Kind::Add => {
             let input: AddInput = serde_json::from_value(input).map_err(parse)?;
             for (name, value) in [
@@ -118,30 +126,43 @@ fn execute(client: Arc<dyn WorkspaceClient>, kind: Kind, input: Value) -> Result
             ] {
                 identity(name, value)?;
             }
-            let ticket_id = input.ticket.clone();
-            (
-                ticket_id,
+            let request = ticket::TicketRelatedWorkerAddRequest {
+                runtime_id: input.runtime_id,
+                worker_id: input.worker_id,
+                operation_key: input.operation_key,
+            };
+            authorize_ticket_target(client.as_ref(), "ticket.related_worker.add", &input.ticket)?;
+            let reply = send(
                 WorkspaceServerOperation::TicketRelatedWorkerAdd {
                     ticket_id: input.ticket,
-                    request: server_api::TicketRelatedWorkerAddRequest(
-                        ticket::TicketRelatedWorkerAddRequest {
-                            runtime_id: input.runtime_id,
-                            worker_id: input.worker_id,
-                            operation_key: input.operation_key,
-                        },
-                    ),
+                    request: server_api::TicketRelatedWorkerAddRequest(request.clone()),
                 },
-            )
+                Some(Origin::OperationKey(request.operation_key.clone())),
+            )?;
+            let response: server_api::TicketRelatedWorkerResponse = reply.decode(kind.name())?;
+            let record = &response.record;
+            if Some(record.workspace_id.as_str()) != client.workspace_id()
+                || record.runtime_id != request.runtime_id
+                || record.worker_id != request.worker_id
+                || !matches!(
+                    &record.provenance,
+                    ticket::TicketRelatedWorkerProvenance::Added { operation_key }
+                        if operation_key == &request.operation_key
+                )
+            {
+                return Err(ticket::tool::backend_error(kind.name(), reply.invalid()));
+            }
+            serde_json::to_value(response)
         }
         Kind::Query => {
             let input: QueryInput = serde_json::from_value(input).map_err(parse)?;
             identity("ticket", &input.ticket)?;
-            if input.limit.is_some_and(|limit| !(1..=100).contains(&limit)) {
+            let limit = input.limit.unwrap_or(100);
+            if !(1..=100).contains(&limit) {
                 return Err(ToolError::InvalidArgument("limit must be 1..100".into()));
             }
-            let ticket_id = input.ticket.clone();
-            (
-                ticket_id,
+            authorize_ticket_target(client.as_ref(), "ticket.related_worker.read", &input.ticket)?;
+            let reply = send(
                 WorkspaceServerOperation::TicketRelatedWorkersQuery {
                     ticket_id: input.ticket,
                     request: server_api::TicketRelatedWorkersQuery(
@@ -151,54 +172,116 @@ fn execute(client: Arc<dyn WorkspaceClient>, kind: Kind, input: Value) -> Result
                         },
                     ),
                 },
-            )
-        }
-    };
-    authorize_ticket_target(
-        client.as_ref(),
-        match kind {
-            Kind::Add => "ticket.related_worker.add",
-            Kind::Query => "ticket.related_worker.read",
-        },
-        &ticket_id,
-    )?;
-    let response = client
-        .execute_server_operation(operation)
-        .map_err(|error| {
-            ToolError::ExecutionFailed(format!("Related Worker request outcome unknown: {error}"))
-        })?;
-    if !response.is_success() {
-        return Err(ToolError::ExecutionFailed(format!(
-            "Related Worker request HTTP {}: {}",
-            response.status,
-            response.body.chars().take(1024).collect::<String>()
-        )));
-    }
-    if response.body.len() > 1024 * 1024 {
-        return Err(ToolError::ExecutionFailed(
-            "Related Worker response exceeds 1 MiB".into(),
-        ));
-    }
-    let decode = |error: serde_json::Error| {
-        ToolError::ExecutionFailed(format!(
-            "Invalid related Worker response; reconcile outcome before mutation: {error}"
-        ))
-    };
-    match kind {
-        Kind::Add => serde_json::to_value(
-            serde_json::from_str::<server_api::TicketRelatedWorkerResponse>(&response.body)
-                .map_err(decode)?,
-        ),
-        Kind::Query => {
-            let page: server_api::TicketRelatedWorkersResponse =
-                serde_json::from_str(&response.body).map_err(decode)?;
-            if page.items.len() > 100 {
-                return Err(ToolError::ExecutionFailed(
-                    "Related Worker page exceeds 100 records".into(),
-                ));
-            }
+                None,
+            )?;
+            let page: server_api::TicketRelatedWorkersResponse = reply.decode(kind.name())?;
+            reply
+                .check_count(page.items.len(), limit)
+                .map_err(|e| ticket::tool::backend_error(kind.name(), e))?;
             serde_json::to_value(page)
         }
     }
     .map_err(|error| ToolError::Internal(error.to_string()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::wip::wip_to_json;
+    use authorization_support::{AuthorizedClient, ticket};
+
+    #[tokio::test]
+    async fn add_tool_and_wip_require_the_requested_worker_and_added_key() {
+        let input = json!({
+            "ticket":"T-1", "runtime_id":"runtime", "worker_id":"worker", "operation_key":"original"
+        });
+        let args = ["runtime_id", "worker_id", "operation_key"]
+            .map(|field| (field.into(), json_to_wip(&input[field]).unwrap()))
+            .into_iter()
+            .collect();
+        let receipt = json!({
+            "workspace_id":"workspace", "ticket_id":"internal1", "record_id":"related:1",
+            "runtime_id":"runtime", "worker_id":"worker", "worker_resource_key":"W-1",
+            "actor":"host", "at":"now", "provenance":{"kind":"added", "operation_key":"original"}
+        });
+        for (field, replacement) in [
+            ("provenance", receipt["provenance"].clone()),
+            ("provenance", json!({"kind":"historical"})),
+            (
+                "provenance",
+                json!({"kind":"added", "operation_key":"PRIVATE"}),
+            ),
+            ("worker_id", json!("PRIVATE")),
+            ("runtime_id", json!("PRIVATE")),
+            ("workspace_id", json!("PRIVATE")),
+        ] {
+            let mut body = receipt.clone();
+            body[field] = replacement;
+            let matches = body == receipt;
+            let client = AuthorizedClient::new(body);
+            client.grant("ticket.related_worker.add", ticket("T-1"));
+            let (_, tool) = definition(client.clone(), Kind::Add)();
+            let handler = TicketItemWipHandler {
+                tools: operation_map(
+                    native_ticket_tools(client.clone(), TicketFeatureAccess::workflow())
+                        .unwrap()
+                        .into_iter()
+                        .filter(|tool| tool.projection.surface == NativeTicketSurface::Item)
+                        .collect(),
+                ),
+                ticket_reference: "T-1".into(),
+                collection_route: "/tickets".into(),
+                merge_request_route: "/merge-requests".into(),
+                observations: Default::default(),
+            };
+            let direct = tool
+                .execute(&input.to_string(), ToolExecutionContext::direct())
+                .await;
+            let native = handler
+                .call(
+                    "related_worker_add",
+                    &args,
+                    WipCallContext {
+                        result_namespaces: Default::default(),
+                        execution: ToolExecutionContext::direct(),
+                        security_context: "worker".into(),
+                    },
+                )
+                .await;
+            let requests = client.requests.lock().unwrap();
+            assert_eq!(requests.len(), 2);
+            assert_eq!(requests[0], requests[1]);
+            if matches {
+                let (Ok(output), Ok(result)) = (direct, native) else {
+                    panic!("matching Added receipt rejected")
+                };
+                let value: Value =
+                    serde_json::from_str(output.content.as_deref().unwrap()).unwrap();
+                assert_eq!(value, receipt);
+                assert_eq!(wip_to_json(&result.value).unwrap()["data"], value);
+                continue;
+            }
+            let (
+                Err(ToolError::ExecutionFailure(output)),
+                Err(WipOperationError::OutcomeUnknownWithFailure { message, failure }),
+            ) = (direct, native)
+            else {
+                panic!("missing rejection for {field}")
+            };
+            assert!(!message.contains("PRIVATE"));
+            for result in [output, failure] {
+                let evidence: ticket::TicketResponseFailure =
+                    serde_json::from_str(result.content.as_deref().unwrap()).unwrap();
+                assert_eq!(evidence.cause, ticket::TicketResponseCause::InvalidSuccess);
+                assert_eq!(evidence.stage, ticket::TicketResponseStage::SuccessResponse);
+                assert_eq!(evidence.status, Some(200));
+                assert_eq!(
+                    evidence.operation,
+                    Some(Origin::OperationKey("original".into()))
+                );
+                assert!(!result.summary.contains("PRIVATE"));
+                assert!(result.attachments.is_empty());
+            }
+        }
+    }
 }

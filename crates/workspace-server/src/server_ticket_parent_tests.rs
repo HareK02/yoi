@@ -117,7 +117,7 @@ async fn signed_parent_routes_replay_reparent_query_and_preserve_independent_aut
             .parent_ticket_id,
         None
     );
-    let moved = runtime_tag_json(
+    let mut moved = runtime_tag_json(
         app.clone(),
         &identity,
         &source.worker_id,
@@ -160,6 +160,13 @@ async fn signed_parent_routes_replay_reparent_query_and_preserve_independent_aut
         StatusCode::OK,
     )
     .await;
+    // Only the signed PUT carries the request binding; it is not stored on the link.
+    let binding = moved.as_object_mut().unwrap().remove("binding").unwrap();
+    assert_eq!(
+        binding,
+        json!({"child":b,"child_id":b,"parent":d,"parent_id":d,
+        "parent_key":reread["parent"]["resource_key"],"operation_key":"b-d"})
+    );
     assert_eq!(reread, moved);
     let query_path = format!("/api/w/{TEST_WORKSPACE_ID}/tickets/query");
     let query = runtime_tag_json(

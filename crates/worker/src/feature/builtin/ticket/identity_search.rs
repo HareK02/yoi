@@ -65,31 +65,26 @@ pub(super) async fn search(
                     unavailable()
                 }
             })?;
-        client
-            .execute_server_operation(WorkspaceServerOperation::IdentitySearch(query))
-            .map_err(|_| unavailable())
+        Reply::tool(
+            client.execute_server_operation(WorkspaceServerOperation::IdentitySearch(query)),
+            None,
+            NAME,
+            64 * 1024,
+        )
     })
     .await
     .map_err(|_| unavailable())??;
-    match response.status {
-        200 if response.body.len() <= 64 * 1024 => (),
-        400 => {
-            return Err(ToolError::InvalidArgument(
-                "Invalid directory request or cursor".into(),
-            ));
+    let page: WorkspaceIdentityPage = response.decode(NAME)?;
+    response
+        .check_count(page.items.len(), limit)
+        .map_err(|e| ticket::tool::backend_error(NAME, e))?;
+    if let Some(cursor) = &page.next_cursor {
+        response
+            .check_count(cursor.len(), 4096)
+            .map_err(|e| ticket::tool::backend_error(NAME, e))?;
+        if cursor.is_empty() || page.items.is_empty() {
+            return Err(ticket::tool::backend_error(NAME, response.invalid()));
         }
-        401 | 403 => return Err(denied()),
-        _ => return Err(unavailable()),
-    }
-    let page: WorkspaceIdentityPage =
-        serde_json::from_str(&response.body).map_err(|_| unavailable())?;
-    if page.items.len() > limit
-        || page
-            .next_cursor
-            .as_ref()
-            .is_some_and(|c| c.is_empty() || c.len() > 4096 || page.items.is_empty())
-    {
-        return Err(unavailable());
     }
     serde_json::to_value(page).map_err(|_| unavailable())
 }
@@ -195,10 +190,7 @@ mod tests {
                 .await
                 .unwrap_err();
             assert!(!error.to_string().contains("private"));
-            assert_eq!(
-                matches!(error, ToolError::StructuredConflict { .. }),
-                status == 403
-            );
+            assert!(matches!(error, ToolError::ExecutionFailure(_)));
         }
     }
 }

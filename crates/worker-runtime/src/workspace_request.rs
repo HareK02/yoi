@@ -62,6 +62,7 @@ pub(crate) struct RuntimeWorkspaceRequest {
 pub(crate) enum TextPolicy {
     Ordinary,
     SingleAttempt,
+    Ticket,
 }
 
 #[derive(Debug)]
@@ -84,7 +85,10 @@ pub(crate) enum RuntimeWorkspaceRequestError {
         response_status: Option<u16>,
     },
     #[error("Workspace response exceeded {max_response_bytes} bytes")]
-    ResponseTooLarge { max_response_bytes: usize },
+    ResponseTooLarge {
+        status: u16,
+        max_response_bytes: usize,
+    },
 }
 
 impl RuntimeWorkspaceRequestError {
@@ -323,6 +327,7 @@ impl RuntimeWorkspaceRequestClient {
             .is_some_and(|size| size > request.max_response_bytes as u64)
         {
             return Err(RuntimeWorkspaceRequestError::ResponseTooLarge {
+                status: status.as_u16(),
                 max_response_bytes: request.max_response_bytes,
             });
         }
@@ -332,6 +337,7 @@ impl RuntimeWorkspaceRequestClient {
             let chunk = chunk.map_err(RuntimeWorkspaceRequestError::transport)?;
             if body.len().saturating_add(chunk.len()) > request.max_response_bytes {
                 return Err(RuntimeWorkspaceRequestError::ResponseTooLarge {
+                    status: status.as_u16(),
                     max_response_bytes: request.max_response_bytes,
                 });
             }
@@ -361,16 +367,16 @@ impl RuntimeWorkspaceRequestClient {
         let diagnostics = tracing::dispatcher::get_default(Clone::clone);
         std::thread::spawn(move || {
             let _diagnostics = tracing::dispatcher::set_default(&diagnostics);
-            // Review and Job requests are bound to one destination. Keep
-            // embedded routing but never forward or replay these HTTP requests.
+            // Ticket, Job and review requests are bound to one destination. Do not
+            // follow redirects or replay a write on transport failure.
             let builder = reqwest::blocking::Client::builder();
             let builder = match policy {
                 TextPolicy::Ordinary => builder,
-                TextPolicy::SingleAttempt => builder
+                TextPolicy::SingleAttempt | TextPolicy::Ticket => builder
                     .redirect(reqwest::redirect::Policy::none())
                     .retry(reqwest::retry::never()),
             };
-            client.execute_blocking_inner(request, true, builder)
+            client.execute_blocking_inner(request, !matches!(policy, TextPolicy::Ticket), builder)
         })
         .join()
         .map_err(|_| RuntimeWorkspaceRequestError::Transport {
@@ -476,6 +482,7 @@ impl RuntimeWorkspaceRequestClient {
                 .is_some_and(|size| size > request.max_response_bytes as u64)
             {
                 return Err(RuntimeWorkspaceRequestError::ResponseTooLarge {
+                    status: status.as_u16(),
                     max_response_bytes: request.max_response_bytes,
                 });
             }
@@ -493,6 +500,7 @@ impl RuntimeWorkspaceRequestClient {
                 })?;
             if body.len() > request.max_response_bytes {
                 return Err(RuntimeWorkspaceRequestError::ResponseTooLarge {
+                    status: status.as_u16(),
                     max_response_bytes: request.max_response_bytes,
                 });
             }
@@ -567,6 +575,7 @@ impl RuntimeWorkspaceRequestClient {
         })?;
         if response.body.len() > request.max_response_bytes {
             return Err(RuntimeWorkspaceRequestError::ResponseTooLarge {
+                status: response.status,
                 max_response_bytes: request.max_response_bytes,
             });
         }

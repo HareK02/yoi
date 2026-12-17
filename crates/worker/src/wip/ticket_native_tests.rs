@@ -17,18 +17,18 @@ async fn ticket_inspect_contract_drives_query_read_and_comment_without_tool_sche
     let client = Arc::new(
         ScriptedWorkspaceClient::new([
             crate::worker::WorkspaceResponse {
-                content_type: None,
+                content_type: Some("application/json".into()),
                 status: 200,
                 body: json!({"items":[query_item],"page":{"next_cursor":null,"has_more":false}})
                     .to_string(),
             },
             crate::worker::WorkspaceResponse {
-                content_type: None,
+                content_type: Some("application/json".into()),
                 status: 200,
                 body: detail.to_string(),
             },
             crate::worker::WorkspaceResponse {
-                content_type: None,
+                content_type: Some("application/json".into()),
                 status: 200,
                 body: json!({"ticket_id":"T-42","event_ref":"new-comment","operation_key":"comment-1","author":{"kind":"user","account_id":"author"},"body":"Confirmed requirement","mentions":[{"kind":"subject","subject_id":"subject-a"},{"kind":"user","account_id":"user-b"}],"reply_to":"observed-post","at":"now"}).to_string(),
             },
@@ -298,12 +298,12 @@ async fn ticket_inspect_explains_unpublished_mr_input_root() {
     let client = Arc::new(
         ScriptedWorkspaceClient::new([
             crate::worker::WorkspaceResponse {
-                content_type: None,
+                content_type: Some("application/json".into()),
                 status: 200,
                 body: json!({"items":[],"page":{"next_cursor":null,"has_more":false}}).to_string(),
             },
             crate::worker::WorkspaceResponse {
-                content_type: None,
+                content_type: Some("application/json".into()),
                 status: 200,
                 body: json!({"items":[],"next_cursor":null,"source_checks":[]}).to_string(),
             },
@@ -491,7 +491,7 @@ async fn ticket_typed_results_drive_model_query_create_read_and_all_related_doma
         let mut second_item = query_item.clone();
         second_item["resource_key"] = json!("T-43");
         let response = |value: Json| crate::worker::WorkspaceResponse {
-            content_type: None,
+            content_type: Some("application/json".into()),
             status: 200,
             body: value.to_string(),
         };
@@ -641,15 +641,15 @@ async fn ticket_successful_create_is_never_replayed_after_selected_deleted_or_de
     let client = Arc::new(
         ScriptedWorkspaceClient::new([
             crate::worker::WorkspaceResponse {
-                content_type: None,
+                content_type: Some("application/json".into()),
                 status: 200,
                 body: json!({"id":"internal123","resource_key":"T-9","slug":"new","status":"Open"})
                     .to_string(),
             },
             crate::worker::WorkspaceResponse {
-                content_type: None,
+                content_type: Some("application/json".into()),
                 status: 404,
-                body: json!({"error":"not_found","message":"deleted"}).to_string(),
+                body: json!({"error":"Not Found","message":"deleted","diagnostics":[{"code":"ticket_not_found","severity":"error","message":"deleted"}]}).to_string(),
             },
             crate::worker::WorkspaceResponse {
                 content_type: None,
@@ -867,7 +867,7 @@ async fn host_overwrites_forged_result_context_and_omits_unpublished_cross_domai
     detail["merge_requests"] = json!([{"merge_request_id":"MR-1","repository_key":"main","state":{"kind":"implementation"},"selector_from":"work/source","selector_to":"develop","review_status":"pending","subject_ref":null,"source_ref_observation":{"status":"not_required"}}]);
     let client = Arc::new(
         ScriptedWorkspaceClient::new([crate::worker::WorkspaceResponse {
-            content_type: None,
+            content_type: Some("application/json".into()),
             status: 200,
             body: detail.to_string(),
         }])
@@ -1039,12 +1039,12 @@ async fn retained_ticket_result_mr_reference_is_model_navigation_not_body_or_sna
     let client = Arc::new(
         ScriptedWorkspaceClient::new([
             crate::worker::WorkspaceResponse {
-                content_type: None,
+                content_type: Some("application/json".into()),
                 status: 200,
                 body: receipt.to_string(),
             },
             crate::worker::WorkspaceResponse {
-                content_type: None,
+                content_type: Some("application/json".into()),
                 status: 200,
                 body: json!({"merge_request_id":"MR-1","ticket_ids":[],"thread":[]}).to_string(),
             },
@@ -1137,7 +1137,7 @@ async fn diagnostics_uncaptured_mr_origin_is_typed_lazy_model_navigation_even_on
         let page = json!({"items":[],"next_cursor":"opaque-next",
             "source_checks":[{"resource_kind":"merge_request_events","reference":"MR-1","origin_present":true,"captured":false}]});
         let mut responses = vec![crate::worker::WorkspaceResponse {
-            content_type: None,
+            content_type: Some("application/json".into()),
             status: 200,
             body: page.to_string(),
         }];
@@ -1148,7 +1148,7 @@ async fn diagnostics_uncaptured_mr_origin_is_typed_lazy_model_navigation_even_on
         )];
         if published {
             responses.push(crate::worker::WorkspaceResponse {
-                content_type: None,
+                content_type: Some("application/json".into()),
                 status: 200,
                 body: json!({"merge_request_id":"MR-1","ticket_ids":[],"thread":[]}).to_string(),
             });
@@ -1168,7 +1168,7 @@ async fn diagnostics_uncaptured_mr_origin_is_typed_lazy_model_navigation_even_on
         crate::feature::builtin::ticket::mount_workspace_http_ticket_wip(
             &mut registry,
             client.clone(),
-            crate::feature::builtin::ticket::TicketFeatureAccess::read_only(),
+            crate::feature::builtin::ticket::TicketFeatureAccess::workflow(),
             &tickets,
         )
         .unwrap();

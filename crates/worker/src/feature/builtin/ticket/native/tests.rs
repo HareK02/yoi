@@ -21,6 +21,27 @@ fn converted(op: &str, value: Value, bound: Option<&str>) -> Value {
 }
 
 #[test]
+fn implementation_result_query_requires_result_id_and_rejects_operation_key() {
+    for args in [
+        json!({}),
+        json!({"operation_key":"key"}),
+        json!({"result_id":"one","operation_key":"key"}),
+    ] {
+        assert!(
+            input(
+                "implementation_result_query",
+                &arguments(args),
+                Some("T-42"),
+                Some("ticket"),
+                "/cases",
+                "/changes",
+            )
+            .is_err()
+        );
+    }
+}
+
+#[test]
 fn query_rejects_retired_filters() {
     for filter in [
         json!({"objective":"/goals/O-9"}),

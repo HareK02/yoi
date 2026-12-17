@@ -105,17 +105,20 @@ pub(super) fn validate_set(request: &ticket::TicketParentSetRequest) -> TicketRe
     Ok(())
 }
 
-/// Resolve immutable identity using only this Ticket's metadata-read authority. Detail
-/// would project parent metadata and require unrelated ancestor reads; the plain record
-/// would additionally require body-read authority. Neither is needed for ID comparison.
-/// The original CAS/replay input stays untouched.
-fn resolve_id(
+/// Resolve only immutable identity, never body, ancestors or a fresh CAS observation.
+/// The original selectors stay on the wire for exact replay.
+struct LinkIdentity {
+    id: String,
+    resource_key: String,
+}
+
+fn resolve_identity(
     client: Arc<dyn WorkspaceClient>,
     base: &str,
     reference: &TicketIdOrSlug,
-) -> TicketResult<String> {
+) -> TicketResult<LinkIdentity> {
     authorize_ticket_item(client.as_ref(), "ticket.relation.read", reference)?;
-    let summary: ticket::TicketLinkSummary = WorkspaceHttpTicketBackend::request_unprojected(
+    let reply = WorkspaceHttpTicketBackend::send(
         client,
         WorkspaceRequestMethod::Get,
         format!(
@@ -124,20 +127,101 @@ fn resolve_id(
         ),
         None,
     )?;
-    if summary.id.is_empty() {
-        return Err(TicketError::Conflict(
-            "resolved Ticket identity is unavailable".into(),
-        ));
+    let summary: ticket::TicketLinkSummary = reply.parse()?;
+    if summary.id.trim().is_empty()
+        || !is_canonical_ticket_resource_key(&summary.resource_key)
+        || matches!(reference, TicketIdOrSlug::Id(id) if id != &summary.id)
+    {
+        return Err(reply.invalid());
     }
-    Ok(summary.id)
+    Ok(LinkIdentity {
+        id: summary.id,
+        resource_key: summary.resource_key,
+    })
 }
 
-pub(super) fn authorize_set(
+pub(super) struct SetTarget<'a> {
+    child: &'a TicketIdOrSlug,
+    compared_parent: Option<LinkIdentity>,
+}
+
+impl SetTarget<'_> {
+    /// A replay is a historical receipt: compare identities, not mutable summary fields.
+    pub(super) fn receipt(
+        &self,
+        reply: &Reply,
+        request: &ticket::TicketParentSetRequest,
+    ) -> TicketResult<ticket::TicketParentLink> {
+        // A missing parent is not an explicit unlink receipt. The shared read
+        // DTO alone would deserialize both as None.
+        #[derive(Deserialize)]
+        struct Receipt {
+            ticket_id: String,
+            observation: ticket::TicketParentObservation,
+            #[serde(deserialize_with = "Deserialize::deserialize")]
+            parent: Option<ticket::TicketLinkSummary>,
+            binding: server_api::TicketParentBinding,
+        }
+        let link: Receipt = reply.parse()?;
+        let binding = &link.binding;
+        // Query selectors can be slugs even when they look like resource keys.
+        let child = match self.child {
+            TicketIdOrSlug::Id(id) if id != &binding.child_id => return Err(reply.invalid()),
+            TicketIdOrSlug::Id(value)
+            | TicketIdOrSlug::Slug(value)
+            | TicketIdOrSlug::Query(value) => value,
+        };
+        if &binding.child != child
+            || binding.parent != request.parent
+            || binding.operation_key != request.operation_key
+            || binding.child_id.trim().is_empty()
+            || link.ticket_id != binding.child_id
+        {
+            return Err(reply.invalid());
+        }
+        let parent_id = match (&request.parent, &link.parent) {
+            (None, None) if binding.parent_id.is_none() && binding.parent_key.is_none() => None,
+            (Some(selector), Some(parent)) => {
+                if selector == child
+                    || parent.id.trim().is_empty()
+                    || parent.id == link.ticket_id
+                    || !is_canonical_ticket_resource_key(&parent.resource_key)
+                    || binding.parent_id.as_ref() != Some(&parent.id)
+                    || binding.parent_key.as_ref() != Some(&parent.resource_key)
+                    || self.compared_parent.as_ref().is_some_and(|compared| {
+                        compared.id != parent.id || compared.resource_key != parent.resource_key
+                    })
+                {
+                    return Err(reply.invalid());
+                }
+                Some(parent.id.as_str())
+            }
+            _ => return Err(reply.invalid()),
+        };
+        let last_key = if request.expected.parent_ticket_id.as_deref() == parent_id {
+            request.expected.last_operation_key.as_deref()
+        } else {
+            Some(request.operation_key.as_str())
+        };
+        if link.observation.parent_ticket_id.as_deref() != parent_id
+            || link.observation.last_operation_key.as_deref() != last_key
+        {
+            return Err(reply.invalid());
+        }
+        Ok(ticket::TicketParentLink {
+            ticket_id: link.ticket_id,
+            observation: link.observation,
+            parent: link.parent,
+        })
+    }
+}
+
+pub(super) fn authorize_set<'a>(
     client: Arc<dyn WorkspaceClient>,
     base: &str,
-    child: &TicketIdOrSlug,
+    child: &'a TicketIdOrSlug,
     request: &ticket::TicketParentSetRequest,
-) -> TicketResult<()> {
+) -> TicketResult<SetTarget<'a>> {
     let mut references = vec![("ticket.relation.read", child.clone())];
     authorize_ticket_item(client.as_ref(), "ticket.relation.read", child)?;
     let desired = if let Some(parent) = &request.parent {
@@ -151,7 +235,7 @@ pub(super) fn authorize_set(
         authorize_ticket_item(client.as_ref(), "ticket.relation.read", &parent)?;
         references.push(("ticket.relation.read", parent.clone()));
         if request.expected.parent_ticket_id.is_some() {
-            Some(resolve_id(client.clone(), base, &parent)?)
+            Some(resolve_identity(client.clone(), base, &parent)?)
         } else {
             // First attachment has no old edge to remove. No identity/body lookup is
             // needed to decide its grants; Host authorization resolves the references.
@@ -162,7 +246,7 @@ pub(super) fn authorize_set(
     };
     let remove = request.parent.is_none()
         || (request.expected.parent_ticket_id.is_some()
-            && request.expected.parent_ticket_id != desired);
+            && request.expected.parent_ticket_id.as_ref() != desired.as_ref().map(|p| &p.id));
     if remove {
         authorize_ticket_item(client.as_ref(), "ticket.relation.remove", child)?;
         references.push(("ticket.relation.remove", child.clone()));
@@ -178,12 +262,15 @@ pub(super) fn authorize_set(
     for (operation, reference) in references {
         authorize_ticket_item(client.as_ref(), operation, &reference)?;
     }
-    if let Some(desired) = desired {
-        let desired = TicketIdOrSlug::Id(desired);
+    if let Some(desired) = &desired {
+        let desired = TicketIdOrSlug::Id(desired.id.clone());
         authorize_ticket_item(client.as_ref(), "ticket.relation.record", &desired)?;
         authorize_ticket_item(client.as_ref(), "ticket.relation.read", &desired)?;
     }
-    Ok(())
+    Ok(SetTarget {
+        child,
+        compared_parent: desired,
+    })
 }
 
 pub(super) fn children_endpoint(
@@ -231,17 +318,15 @@ pub(super) fn authorize_link(
 pub(super) fn project_detail(
     client: &dyn WorkspaceClient,
     value: Value,
+    reply: &Reply,
 ) -> Result<Value, ToolError> {
+    let invalid = || ticket::tool::backend_error("ShowTicket", reply.invalid());
     let parent_link: ticket::TicketParentLink =
-        serde_json::from_value(value.get("parent_link").cloned().ok_or_else(|| {
-            ToolError::ExecutionFailed("Ticket detail is missing parent_link".into())
-        })?)
-        .map_err(|error| {
-            ToolError::ExecutionFailed(format!("decode Ticket parent_link: {error}"))
-        })?;
+        serde_json::from_value(value.get("parent_link").cloned().ok_or_else(invalid)?)
+            .map_err(|_| invalid())?;
     authorize_link(client, &parent_link)
         .map_err(|error| ticket::tool::backend_error("Ticket parent link", error))?;
-    let detail = project_ticket_detail(value).map_err(ToolError::ExecutionFailed)?;
+    let detail = project_ticket_detail(value).map_err(|_| invalid())?;
     serde_json::to_value(detail).map_err(|error| ToolError::Internal(error.to_string()))
 }
 

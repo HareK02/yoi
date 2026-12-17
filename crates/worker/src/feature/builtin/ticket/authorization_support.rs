@@ -81,7 +81,7 @@ impl WorkspaceClient for AuthorizedClient {
         }
         self.requests.lock().unwrap().push(request);
         Ok(WorkspaceResponse {
-            content_type: None,
+            content_type: Some("application/json".into()),
             status: 200,
             body: self.response.to_string(),
         })
