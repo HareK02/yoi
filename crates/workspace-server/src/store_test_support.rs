@@ -111,7 +111,13 @@ fn prepared_fixture_connections_observe_only_committed_writes_and_keep_foreign_k
     let catalog = FixtureCatalog::new(&path).unwrap();
     let config = catalog.connect(&path).unwrap();
     let reader = catalog.clone().connect(&path).unwrap();
-    assert!(catalog.connect(&temp.path().join("other.db")).is_err());
+    let other = temp.path().join("other.db");
+    let _other = SqliteWorkspaceStore::open_api_fixture(&other).unwrap();
+    assert!(FixtureCatalog::new(&other).unwrap().connect(&other).is_ok());
+    assert!(matches!(
+        catalog.connect(&other),
+        Err(Error::Store(message)) if message == "fixture catalog path changed"
+    ));
     for (writer, handle) in [(&writer, "owner"), (&config, "config")] {
         writer.with_conn(|conn| {
             let tx = conn.unchecked_transaction()?;

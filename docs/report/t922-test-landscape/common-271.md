@@ -10,7 +10,7 @@
 |---|---:|---:|---|
 |`explicit_release_hands_off_unadmitted_multisession_history_without_waiting_for_jobs`|43.985 / 34.556|30.222|Idle到達込み3.121、履歴準備1.625、解放1.612、確認0.012、次の作成2.434、入力待ち0.000004、表示観測0.402、チャンク確認0.007、Recordへ切替～記録確認20.782、検証0.048、2者停止0.159|
 |`embedded_pure_and_https_revoked_restore_refuses_warm_and_cold_saved_plan_without_controller`|24.388 / 22.003|24.026|純粋/HTTPS×温/冷の4周計。試験環境7.049、導入2.083、Worker作成12.979、接続等0.173、停止0.531、失効0.177、復元0.865、確認0.154、終了0.013|
-|`signed_journal_same_key_reactivation_denies_waiting_mutation_and_protected_read`|17.919 / 15.733|16.868|子の3経路計。RemoteJournal準備14.370、署名等0.088、保留到達0.402、信頼置換～応答0.601、拒否確認0.069、新しい署名の応答1.220、確認0.067（丸め）。親は子の終了を監視|
+|`signed_journal_same_key_reactivation_denies_waiting_mutation_and_protected_read`|17.919 / 15.733|16.868|子の3経路計。RemoteJournal準備14.370、署名等0.088、保留到達0.402、信頼置換～応答0.601、拒否確認0.069、新しい署名の応答1.220、確認0.066（65,847µsの丸め）。親は子の終了を監視|
 
 通常は直列stdoutの名前出現差（補助監視、A低競合回は監視ファイルが空で個別値なし）、診断は25ms読取と単調時計の区間記録。区間外には破棄、子起動・回収、観測誤差等が残る。`diag1` は外部rustc 44/44標本、第122本体84.57、user 47.64、sys 6.73。区間は実処理とスケジューリングを含み差をsleepとはみなさない。後述のD1/D2でも記録確認20.398/18.882、Worker作成11.096/10.938、RemoteJournal準備12.273/12.157。記録確認は複数Jobの実作業と進捗読取を含む。次は同じ2履歴でJobごとの開始・確定・読取の時刻を突合し、チャンクを跨ぐ再開、重複なし、原文と位置の一致を維持。Pluginは失効判定自体より作成内の保存と実行開始を分ける。復元の4条件、署名後の変更と403・副作用なし・新署名で成功、子の60秒上限と回収は削らない。
 

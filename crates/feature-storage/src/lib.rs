@@ -1286,6 +1286,13 @@ struct FeatureDatabaseInner {
 }
 
 impl FeatureDatabase {
+    /// Observes the shutdown fence without waiting for a held connection.
+    /// This snapshot proves neither close completion nor permission to use the DB.
+    #[cfg(feature = "test-support")]
+    pub fn is_accepting_operations(&self) -> bool {
+        self.inner.accepting_operations.load(Ordering::Acquire)
+    }
+
     /// Independent, identity-checked read connection for nested authority checks.
     /// The caller must retain the original native authority transaction across its
     /// use: this reader grants neither a writer reservation nor a stable policy.

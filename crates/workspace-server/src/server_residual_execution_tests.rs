@@ -1005,17 +1005,11 @@ async fn cancelled_feature_shutdown_keeps_sql_close_owned_without_blocking_contr
         Err(Error::DbCapacityExceeded)
     ));
     start_close.send(()).unwrap();
+    // A concurrent open can take the held connection mutex before shutdown
+    // has fenced it, blocking this current-thread Runtime in the test itself.
     let fenced = observed(async {
-        loop {
-            match fixture
-                .api
-                .feature_storage
-                .open(&fixture.api.subjektiv_registration)
-            {
-                Err(crate::FeatureStorageError::ShuttingDown) => break,
-                Ok(_) => tokio::task::yield_now().await,
-                Err(error) => panic!("unexpected Feature admission failure: {error}"),
-            }
+        while database.is_accepting_operations() {
+            tokio::task::yield_now().await;
         }
     });
     tokio::select! {
@@ -1047,6 +1041,13 @@ async fn cancelled_feature_shutdown_keeps_sql_close_owned_without_blocking_contr
         database.with_connection(|_| Ok(())).is_err(),
         "accepted shutdown must fence later use"
     );
+    assert!(matches!(
+        fixture
+            .api
+            .feature_storage
+            .open(&fixture.api.subjektiv_registration),
+        Err(crate::FeatureStorageError::ShuttingDown)
+    ));
 }
 
 #[tokio::test(flavor = "current_thread")]
