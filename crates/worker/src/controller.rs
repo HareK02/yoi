@@ -4104,7 +4104,7 @@ where
         provider: provider_name,
         model: model_id,
         reasoning: manifest
-            .engine
+            .model
             .reasoning
             .as_ref()
             .map(public_reasoning_config),

@@ -21,7 +21,7 @@ pub struct PreparedImmediateConfig {
     pub recovery: Value,
     pub apply: Box<dyn FnOnce() + Send>,
 }
-type Validator = Arc<dyn Fn(&Value) -> Result<(), String> + Send + Sync>;
+type Validator = Arc<dyn Fn(&Value, &ConfigState) -> Result<Value, String> + Send + Sync>;
 #[derive(Clone)]
 pub(crate) struct Definition {
     pub descriptor: ConfigDescriptor,
@@ -189,9 +189,6 @@ impl<St: Store + Clone> ConfigHandle<St> {
         if !definition.descriptor.writable {
             return rejected(ConfigErrorCode::ReadOnly, "setting is read-only");
         }
-        if let Err(message) = (definition.validate)(value) {
-            return rejected(ConfigErrorCode::InvalidValue, message);
-        }
         let Some(current) = journal.states.get(key) else {
             return rejected(ConfigErrorCode::Unavailable, "setting owner unavailable");
         };
@@ -201,6 +198,11 @@ impl<St: Store + Clone> ConfigHandle<St> {
                 "setting state sequence changed; reread before changing selection",
             );
         }
+        // Normalize under CAS, retaining the exact caller input for replay.
+        let selection = match (definition.validate)(value, current) {
+            Ok(selection) => selection,
+            Err(message) => return rejected(ConfigErrorCode::InvalidValue, message),
+        };
         if journal.receipts.len() >= MAX_RECEIPTS {
             return rejected(
                 ConfigErrorCode::Unavailable,
@@ -216,17 +218,17 @@ impl<St: Store + Clone> ConfigHandle<St> {
             );
         };
         state.state_sequence = state_sequence;
-        state.pending = (state.effective != *value).then(|| value.clone());
+        state.pending = (state.effective != selection).then(|| selection.clone());
         state.failure = None;
         let mut immediate = None;
         let mut previous = None;
         if let Some(prepare) = definition.prepare_immediate.as_ref() {
             if state.pending.is_some() {
-                let prepared = match prepare(value.clone()) {
+                let prepared = match prepare(selection.clone()) {
                     Ok(prepared) => prepared,
                     Err(message) => return rejected(ConfigErrorCode::InvalidValue, message),
                 };
-                previous = Some(std::mem::replace(&mut state.effective, value.clone()));
+                previous = Some(std::mem::replace(&mut state.effective, selection.clone()));
                 state.pending = None;
                 candidate
                     .recovery
@@ -249,7 +251,7 @@ impl<St: Store + Clone> ConfigHandle<St> {
         let (domain, payload) = if let Some(previous) = previous {
             (
                 APPLIED_DOMAIN,
-                serde_json::json!({"entry_id":session_store::LoggedSessionHistoryEntryId::new(),"key":key,"previous":previous,"value":value,"checkpoint":candidate}),
+                serde_json::json!({"entry_id":session_store::LoggedSessionHistoryEntryId::new(),"key":key,"previous":previous,"value":selection,"checkpoint":candidate}),
             )
         } else {
             (DOMAIN, serde_json::to_value(&candidate).unwrap())

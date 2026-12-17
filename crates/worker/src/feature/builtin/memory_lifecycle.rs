@@ -277,7 +277,7 @@ impl SubjektivLifecycleTask {
             .clone()
             .unwrap_or_else(|| following_model.clone());
         if let Some(reasoning) = self.config.reasoning.clone() {
-            manifest.engine.reasoning = Some(reasoning);
+            manifest.model.reasoning = Some(reasoning);
         }
         manifest
     }
@@ -1347,7 +1347,7 @@ permission = "write"
             Some("codex-oauth/gpt-5.6-luna")
         );
         assert_eq!(
-            manifest.engine.reasoning,
+            manifest.model.reasoning,
             Some(ReasoningControl::Effort(ReasoningEffort::Medium))
         );
     }

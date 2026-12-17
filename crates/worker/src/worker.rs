@@ -6105,7 +6105,9 @@ impl<C: LlmClient + 'static, St: Store> Worker<C, St> {
 
         self.task_feature.install_recovery(tasks);
         self.session.replace_history(history_entries);
-        self.engine_mut().set_request_config(state.config);
+        let mut config = state.config;
+        config.reasoning = self.manifest.model.reasoning.clone();
+        self.engine_mut().set_request_config(config);
         self.engine_mut().set_turn_count(state.turn_count);
         self.last_run_interrupted = state.last_run_interrupted;
         self.engine_mut()
@@ -9612,7 +9614,7 @@ where
             Engine::<Box<dyn LlmClient>, Mutable, SessionHistoryMetadata>::new_annotated(
                 common.client,
             );
-        apply_worker_manifest(&mut worker, &manifest.engine);
+        apply_worker_manifest(&mut worker, &manifest.engine, &manifest.model);
         worker.set_cache_key(Some(segment_id.to_string()));
         let worker_metadata_writer = Some(worker_metadata_writer_for_store(&store));
         let worker_metadata_segment_cas = Some(worker_metadata_segment_cas_for_store(&store));
@@ -9695,12 +9697,8 @@ where
         mut self,
         model_snapshot: Option<manifest::ModelManifest>,
     ) -> Result<Self, WorkerError> {
-        self.install_model_configuration()?;
+        self.install_model_configuration(model_snapshot.as_ref())?;
         if let Some(model_snapshot) = model_snapshot {
-            self.configuration.journal.lock().unwrap().recovery.insert(
-                "core.model".into(),
-                serde_json::to_value(&model_snapshot).unwrap(),
-            );
             self.manifest.model = model_snapshot;
         }
         self.apply_prune_from_manifest();
@@ -9735,7 +9733,7 @@ where
             Engine::<Box<dyn LlmClient>, Mutable, SessionHistoryMetadata>::new_annotated(
                 common.client,
             );
-        apply_worker_manifest(&mut engine, &manifest.engine);
+        apply_worker_manifest(&mut engine, &manifest.engine, &manifest.model);
         engine.set_cache_key(Some(segment_id.to_string()));
         let scope = SharedScope::new(common.scope);
         let workdir_sessions =
@@ -10144,18 +10142,10 @@ where
         let configuration = crate::configuration::SharedConfiguration::restore(&raw_entries)
             .map_err(WorkerError::InvalidState)?;
         let mut manifest = manifest;
-        if let Some(pinned) = configuration
-            .journal
-            .lock()
-            .unwrap()
-            .recovery
-            .get("core.model")
-        {
-            manifest.model = serde_json::from_value(pinned.clone())
-                .map_err(|_| WorkerError::InvalidState("invalid saved effective model".into()))?;
-        }
-        let manifest_snapshot = restore_snapshot_value(&manifest)?;
         let mut state = session_store::collect_state(&raw_entries);
+        configuration.restore_model(&mut manifest.model, &mut state.config)
+            .map_err(WorkerError::InvalidState)?;
+        let manifest_snapshot = restore_snapshot_value(&manifest)?;
         if let Some(index) = raw_entries.iter().rposition(|entry| matches!(entry, LogEntry::Extension { domain, payload, .. } if domain == crate::configuration::APPLIED_DOMAIN && payload.get("key").and_then(serde_json::Value::as_str) == Some("core.model"))) {
             state.usage_history = session_store::collect_state(&raw_entries[index + 1..]).usage_history;
         }
@@ -10194,7 +10184,7 @@ where
             Engine::<Box<dyn LlmClient>, Mutable, SessionHistoryMetadata>::new_annotated(
                 common.client,
             );
-        apply_worker_manifest(&mut worker, &manifest.engine);
+        apply_worker_manifest(&mut worker, &manifest.engine, &manifest.model);
         worker.set_cache_key(Some(segment_id.to_string()));
         if let Some(ref prompt) = state.system_prompt {
             worker.set_system_prompt(prompt);
@@ -10308,7 +10298,7 @@ where
             notification_committer: None,
         };
         worker.configuration = configuration;
-        worker.install_model_configuration()?;
+        worker.install_model_configuration(Some(&common.model_snapshot))?;
         worker
             .session
             .restore_pending_activations(&state.extensions);
@@ -10447,8 +10437,11 @@ where
 pub fn apply_worker_manifest<C: LlmClient + 'static, A: Send + Sync>(
     worker: &mut Engine<C, Mutable, A>,
     wm: &manifest::EngineManifest,
+    model: &manifest::ModelManifest,
 ) {
-    worker.set_request_config(request_config_from_engine_manifest(wm));
+    let mut config = request_config_from_engine_manifest(wm);
+    config.reasoning = model.reasoning.clone();
+    worker.set_request_config(config);
     worker.set_max_turns(wm.max_turns.map(|n| n.get()));
     worker.set_tool_call_dispatch_mode(match wm.tool_call_dispatch {
         manifest::ToolCallDispatchMode::AfterResponse => agen::ToolCallDispatchMode::AfterResponse,
@@ -10486,7 +10479,6 @@ fn request_config_from_engine_manifest(wm: &manifest::EngineManifest) -> Request
         config.top_k = Some(top_k);
     }
     config.stop_sequences = wm.stop_sequences.clone();
-    config.reasoning = wm.reasoning.clone();
     config
 }
 
@@ -11906,7 +11898,6 @@ status: 200,
             top_p: Some(0.9),
             top_k: Some(40),
             stop_sequences: vec!["\n\n".into(), "</stop>".into()],
-            reasoning: None,
             tool_call_dispatch: manifest::ToolCallDispatchMode::OnToolCallComplete,
             tool_output: manifest::ToolOutputLimits::default(),
             file_upload: manifest::FileUploadLimits::default(),
@@ -11921,7 +11912,7 @@ status: 200,
         assert_eq!(config.stop_sequences, vec!["\n\n", "</stop>"]);
 
         let mut engine = Engine::new(NoopClient);
-        apply_worker_manifest(&mut engine, &manifest);
+        apply_worker_manifest(&mut engine, &manifest, &Default::default());
         assert_eq!(
             engine.tool_call_dispatch_mode(),
             agen::ToolCallDispatchMode::OnToolCallComplete
@@ -11929,7 +11920,7 @@ status: 200,
 
         let mut explicit_after_response = manifest;
         explicit_after_response.tool_call_dispatch = manifest::ToolCallDispatchMode::AfterResponse;
-        apply_worker_manifest(&mut engine, &explicit_after_response);
+        apply_worker_manifest(&mut engine, &explicit_after_response, &Default::default());
         assert_eq!(
             engine.tool_call_dispatch_mode(),
             agen::ToolCallDispatchMode::AfterResponse

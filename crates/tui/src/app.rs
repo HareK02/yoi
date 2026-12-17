@@ -7181,8 +7181,18 @@ mod model_config_ui_tests {
                 value: json!("catalog/new"),
             },
         };
+        let reasoning_change = SessionSnapshotEntry {
+            entry_id: "reasoning-applied".into(),
+            timestamp: 2,
+            data: SessionSnapshotEntryData::ConfigApplied {
+                key: "core.model".into(),
+                previous: json!({"ref": "catalog/new", "reasoning": "low"}),
+                value: json!({"ref": "catalog/new", "reasoning": "high"}),
+            },
+            ..entry.clone()
+        };
         let mut app = App::new("test".into());
-        for _ in 0..2 {
+        for entry in [&entry, &reasoning_change, &reasoning_change] {
             app.handle_worker_event(Event::SessionEntryCommitted {
                 entry: entry.clone(),
             });
@@ -7197,13 +7207,14 @@ mod model_config_ui_tests {
                 .collect::<Vec<_>>()
         };
         let live = messages(&app);
-        assert_eq!(
-            live,
-            ["Configuration applied: core.model: catalog/old → catalog/new"]
-        );
+        assert_eq!(live.len(), 2);
+        assert_eq!(live[0], "Configuration applied: core.model: catalog/old → catalog/new");
+        let (previous, value) = live[1].split_once(" → ").unwrap();
+        assert!(previous.contains("low"));
+        assert!(value.contains("high"));
         app.restore_session(
             &protocol::SessionSnapshot {
-                entries: vec![entry.clone()],
+                entries: vec![entry.clone(), reasoning_change],
                 pending_submissions: Default::default(),
             },
             None,

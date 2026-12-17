@@ -191,6 +191,7 @@ pub(crate) fn resolve_execution_model(
 pub(crate) fn resolved_model_snapshot(config: &ModelConfig) -> ModelManifest {
     fn snapshot<S: Scheme>(scheme: S, config: &ModelConfig) -> ModelManifest {
         ModelManifest {
+            reasoning: config.reasoning.clone(),
             ref_: None,
             scheme: Some(config.scheme),
             model_id: Some(config.model_id.clone()),
@@ -346,7 +347,7 @@ mod tests {
             ));
         let request = Request {
             config: RequestConfig {
-                reasoning: manifest.engine.reasoning,
+                reasoning: manifest.model.reasoning,
                 max_tokens: Some(128_000),
                 temperature: Some(0.5),
                 top_p: Some(0.9),
@@ -431,6 +432,7 @@ mod tests {
             base_url: None,
             model_id: "claude-sonnet-4-20250514".into(),
             auth: AuthRef::ApiKey { file: None },
+            reasoning: None,
             capability: None,
             context_window: 200_000,
             max_context_window: None,
@@ -592,6 +594,7 @@ mod tests {
             base_url: Some("http://localhost:11434".into()),
             model_id: "llama3".into(),
             auth: AuthRef::None,
+            reasoning: None,
             capability: None,
             context_window: 200_000,
             max_context_window: None,

@@ -101,19 +101,20 @@
   {
     "name": "numeric_extraction_reasoning",
     "profile": {
-      "engine": { "reasoning": -1 },
+      "model": { "reasoning": -1 },
       "feature": {
         "subjektiv": { "extraction": { "enabled": true, "reasoning": 4096 } }
       }
     },
     "manifest_expect": {
-      "/engine/reasoning": -1,
+      "/model/reasoning": -1,
       "/feature/subjektiv/profile/extraction/reasoning": 4096
     }
   },
   {
     "name": "string_extraction_reasoning",
     "profile": {
+      "model": { "ref": "codex-oauth/gpt-6.3-astra", "reasoning": "high" },
       "feature": {
         "subjektiv": {
           "extraction": { "enabled": true, "reasoning": "medium" }
@@ -121,6 +122,7 @@
       }
     },
     "manifest_expect": {
+      "/model/reasoning": "high",
       "/feature/subjektiv/profile/extraction/reasoning": "medium"
     }
   },

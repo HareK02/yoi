@@ -357,7 +357,6 @@ impl LlmClient for OnRequestClient {
 #[tokio::test]
 async fn main_model_switch_waits_for_explicit_run_and_commits_before_http_and_restore() {
     use axum::{Json, Router, extract::State, routing::post};
-    use protocol::ConfigChoice;
     let root = tempfile::tempdir().unwrap();
     let store = session_store::CombinedStore::new(
         session_store::FsStore::new(root.path().join("sessions")).unwrap(),
@@ -389,8 +388,9 @@ async fn main_model_switch_waits_for_explicit_run_and_commits_before_http_and_re
     let server_state = (store.clone(), session, segment, requests.clone());
     let app=Router::new().route("/v1/chat/completions",post(|State((store,session,segment,calls)):State<(session_store::CombinedStore<session_store::FsStore,session_store::FsWorkerStore>,SessionId,SegmentId,Arc<AtomicU64>)>,Json(body):Json<serde_json::Value>|async move {
         let entries=store.read_all(session,segment).unwrap();
-        assert!(entries.iter().any(|entry|matches!(entry,LogEntry::Extension {domain,payload,..} if domain==crate::configuration::APPLIED_DOMAIN && payload["key"]=="core.model" && payload["value"]=="fixture/new")));
+        assert!(entries.iter().any(|entry|matches!(entry,LogEntry::Extension {domain,payload,..} if domain==crate::configuration::APPLIED_DOMAIN && payload["key"]=="core.model" && payload["value"]==json!({"ref":"fixture/new","reasoning":"high"}))));
         assert_eq!(body["model"],"fixture-new");
+        assert_eq!(body["reasoning_effort"],"high");
         calls.fetch_add(1,AtomicOrdering::SeqCst);
         ([ ("content-type","text/event-stream") ],concat!(
             "data: {\"id\":\"response-1\",\"object\":\"chat.completion.chunk\",\"created\":0,\"model\":\"fixture-new\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"done\"}}]}\n\n",
@@ -403,26 +403,25 @@ async fn main_model_switch_waits_for_explicit_run_and_commits_before_http_and_re
     let new_model = manifest::ModelManifest {
         scheme: Some(manifest::SchemeKind::OpenaiChat),
         model_id: Some("fixture-new".into()),
+        capability: Some(manifest::ModelCapability {
+            reasoning: Some(agen::llm_client::capability::ReasoningSupport::Effort),
+            ..manifest::ModelCapability::minimal()
+        }),
         base_url: Some(format!("http://{address}")),
         auth: Some(manifest::AuthRef::None),
         context_window: Some(20000),
         ..Default::default()
     };
     worker
-        .register_config_owner(MainModelOwner {
-            initial: "initial".into(),
-            initial_model: worker.manifest.model.clone(),
-            models: std::collections::BTreeMap::from([("fixture/new".into(), new_model)]),
-            choices: vec![ConfigChoice {
-                label: "fixture/new".into(),
-                value: json!("fixture/new"),
-            }],
-        })
+        .register_config_owner(MainModelOwner::new(
+            "initial".into(), worker.manifest.model.clone(),
+            BTreeMap::from([("fixture/new".into(), new_model)]),
+        ))
         .unwrap();
     let config = worker.config_handle();
     hook.set(Box::new(move ||{
-        let event=config.handle(&Method::ConfigSet {request_id:"while-running".into(),key:"core.model".into(),expected_state_sequence:0,value:json!("fixture/new")}).unwrap();
-        assert!(matches!(event,Event::ConfigResult {result:ConfigResponse::Value {state},..} if state.effective=="initial" && state.pending==Some(json!("fixture/new"))));
+        let event=config.handle(&Method::ConfigSet {request_id:"while-running".into(),key:"core.model".into(),expected_state_sequence:0,value:json!({"ref":"fixture/new","reasoning":"high"})}).unwrap();
+        assert!(matches!(event,Event::ConfigResult {result:ConfigResponse::Value {state},..} if state.effective==json!({"ref":"initial","reasoning":null}) && state.pending==Some(json!({"ref":"fixture/new","reasoning":"high"}))));
     }) as Box<dyn Fn()+Send+Sync>).ok().unwrap();
     worker.run_text("first old-client run").await.unwrap();
     assert_eq!(requests.load(AtomicOrdering::SeqCst), 0);
@@ -460,8 +459,9 @@ async fn main_model_switch_waits_for_explicit_run_and_commits_before_http_and_re
     );
     assert_eq!(
         restored.configuration.journal.lock().unwrap().states["core.model"].effective,
-        json!("fixture/new")
+        json!({"ref":"fixture/new","reasoning":"high"})
     );
+    assert_eq!(crate::controller::build_greeting(&restored).reasoning, Some(protocol::ReasoningConfig::Effort { effort: "high".into() }));
     restored.run_text("restored pinned client").await.unwrap();
     assert_eq!(requests.load(AtomicOrdering::SeqCst), 2);
     let entries = store.read_all(session, segment).unwrap();

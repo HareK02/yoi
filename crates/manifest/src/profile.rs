@@ -620,13 +620,18 @@ fn resolve_profile_value(
         format: Some(PROFILE_FORMAT_V1.to_string()),
     });
     let compaction = profile_compaction_to_partial(profile.compaction, &profile.model)?;
+    let (model, engine) = profile
+        .engine
+        .unwrap_or_default()
+        .into_parts(profile.model.unwrap_or_default())
+        .map_err(|message| ProfileError::InvalidProfile(message.into()))?;
     let config = WorkerManifestConfig {
         worker: WorkerMetaConfig {
             name: Some(worker_name),
             mode: profile.worker.and_then(|worker| worker.mode),
         },
-        model: profile.model.unwrap_or_default(),
-        engine: profile.engine.unwrap_or_default(),
+        model,
+        engine,
         scope: profile_scope_to_config(profile.scope, workspace_base)?,
         delegation_scope: profile_delegation_scope_to_config(
             profile.delegation_scope,
@@ -671,7 +676,8 @@ struct ProfileConfig {
     #[serde(default)]
     model: Option<ModelManifest>,
     #[serde(default)]
-    engine: Option<EngineManifestConfig>,
+    #[config_schema(as_type = "EngineManifestConfig")]
+    engine: Option<crate::EngineInput<EngineManifestConfig>>,
     #[serde(default)]
     scope: Option<ProfileScopeConfig>,
     #[serde(default)]
@@ -1335,6 +1341,10 @@ mod tests {
                 entry.name.as_str(),
                 "job" | "standalone-subjektiv-consolidation"
             ) {
+                assert_eq!(
+                    resolved.manifest.model.reasoning,
+                    Some(ReasoningControl::Effort(ReasoningEffort::Medium))
+                );
                 assert!(resolved.manifest.compaction.is_none());
                 assert!(resolved.manifest.scope.allow.is_empty());
                 assert!(resolved.manifest.delegation_scope.allow.is_empty());
@@ -1389,7 +1399,7 @@ mod tests {
             assert_eq!(config.scheme, SchemeKind::OpenaiResponses);
             assert_eq!(config.context_window, 272_000);
             assert_eq!(
-                resolved.manifest.engine.reasoning,
+                config.reasoning,
                 Some(ReasoningControl::Effort(ReasoningEffort::High))
             );
             let compaction = resolved.manifest.compaction.unwrap();
@@ -1430,6 +1440,7 @@ mod tests {
         )
         .unwrap();
         assert_eq!(config.model_id, "gpt-6.1-sol");
+        assert_eq!(config.reasoning, None);
         assert_eq!(config.auth, AuthRef::CodexOAuth);
         assert_eq!(std::fs::read(&path).unwrap(), before);
     }
@@ -2093,6 +2104,38 @@ mod tests {
     }
 
     #[test]
+    fn profile_preserves_raw_legacy_input_but_snapshots_only_model_reasoning() {
+        let raw = serde_json::json!({
+            "model": {"ref": "provider/model"},
+            "engine": {"reasoning": -1, "max_tokens": 2048}
+        });
+        let source = ProfileSource::Path {
+            path: "/profiles/example.json".into(),
+        };
+        let resolved =
+            resolve_profile_artifact(source, Path::new("/workspace"), raw.clone()).unwrap();
+        assert_eq!(resolved.raw_artifact, raw);
+        assert_eq!(resolved.manifest.engine.max_tokens, Some(2048));
+        assert_eq!(resolved.manifest_snapshot["model"]["reasoning"], -1);
+        let engine = &resolved.manifest_snapshot["engine"];
+        assert!(engine.get("reasoning").is_none());
+    }
+
+    #[test]
+    fn profile_rejects_mixed_reasoning_after_composition() {
+        let raw = serde_json::json!({
+            "model": {"reasoning": "high"},
+            "engine": {"reasoning": 4096}
+        });
+        let source = ProfileSource::Path {
+            path: "/profiles/example.json".into(),
+        };
+        let error = resolve_profile_artifact(source, Path::new("/workspace"), raw).unwrap_err();
+        assert!(error.to_string().contains("model.reasoning"));
+        assert!(error.to_string().contains("engine.reasoning"));
+    }
+
+    #[test]
     fn resolves_toml_profile_with_runtime_worker_name_and_scope_intent() {
         let tmp = TempDir::new().unwrap();
         let profile = write_profile(
@@ -2106,8 +2149,6 @@ worker = { mode = "wip" }
 [model]
 scheme = "anthropic"
 model_id = "claude-sonnet-4-20250514"
-
-[engine]
 reasoning = "high"
 "#,
         );
@@ -2124,7 +2165,7 @@ reasoning = "high"
         assert_eq!(resolved.manifest.worker.mode, crate::WorkerMode::Wip);
         assert_eq!(resolved.manifest.model.scheme, Some(SchemeKind::Anthropic));
         assert_eq!(
-            resolved.manifest.engine.reasoning,
+            resolved.manifest.model.reasoning,
             Some(ReasoningControl::Effort(ReasoningEffort::High))
         );
         assert_eq!(resolved.manifest.scope.allow[0].target, workspace);

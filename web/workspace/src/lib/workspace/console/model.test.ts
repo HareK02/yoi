@@ -46,6 +46,31 @@ Deno.test("config application has a stable live/history boundary in both Console
   assertEquals(replayed.workerMetadata, null);
 });
 
+Deno.test("same-ref reasoning history preserves both values; only Greeting updates current reasoning", () => {
+  const snapshot = snapshotEvent("/repo", []) as SnapshotEvent;
+  const ref = "catalog/model";
+  const low = { kind: "effort" as const, effort: "low" };
+  const high = { kind: "effort" as const, effort: "high" };
+  snapshot.data.greeting = { ...snapshot.data.greeting, model: ref, reasoning: low };
+  const entry: SessionSnapshotEntry = {
+    kind: "config_applied", entry_id: "reasoning-change", timestamp: 1,
+    provenance: "legacy_unknown", key: "core.model",
+    previous: { ref, reasoning: low.effort }, value: { ref, reasoning: high.effort },
+  };
+  const projector = createConsoleProjector();
+  const committed = projector.append([
+    { eventId: "snapshot", event: snapshot },
+    { eventId: "change", event: { event: "session_entry_committed", data: { entry } } },
+  ]);
+  const [history] = projectSessionHistoryEntries([entry], null);
+  assertEquals(history.body, `${JSON.stringify(entry.previous)} → ${JSON.stringify(entry.value)}`);
+  assertEquals(committed.lines.find(line => line.entryId === entry.entry_id)?.body, history.body);
+  assertEquals(committed.workerMetadata?.reasoning, low);
+  const greeting = { ...snapshot.data.greeting, reasoning: high };
+  const updated = projector.append([{ eventId: "greeting", event: { event: "greeting", data: { greeting } } }]);
+  assertEquals(updated.workerMetadata?.reasoning, high);
+});
+
 Deno.test("generic config application renders JSON values as text without treating them as messages", () => {
   const entries: SessionSnapshotEntry[] = [
     { kind: "config_applied", key: "feature.fixture", previous: false, value: { count: 2, enabled: true }, entry_id: "feature-applied", timestamp: 1, provenance: "legacy_unknown" },
