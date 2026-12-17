@@ -1,12 +1,38 @@
-# T-921 #257｜Subject削除の復旧で毎回何をしているか
+# T-921 #257・#258｜Subject削除の復旧で毎回何をしているか
 
-**初案Bは不採用。修正版Cの採否は保留。** Bの局所比較でも別のCargo・rustcが稼働していた。以下のBの数値は競合下の観測で、採用根拠にもCの検証結果にも使わない。
+**新規DBを開いて保留照会する局所経路に限り修正版Cを採用。再openと通常全体の短縮は未確認。** Bの局所比較でも別のCargo・rustcが稼働していた。以下のBの数値は競合下の観測で、採用根拠にもCの検証結果にも使わない。
 
-## レビュー後の修正と未検証範囲
+## レビュー後の修正（RUST-X2）
 
 - Bの初回同期の後で所有台帳を作ると、rootに新しいリンクが増える。Featureの親だけを作成後に同期しても、この変更をカバーしない。C `85452508d` は、事前準備済みでも新規作成直前に所有台帳のあるrootを改めて同期し、失敗を返す。再試行も同じ。作成後のファイル・直親同期と事前の両経路の祖先同期は残した。
 - 既存の4階層の失敗注入に、空rootから台帳作成後のroot同期を失敗させる場合を追加。B＋検査で期待するI/Oエラーが返らず1失敗。CでFeatureファイル未作成、所有要求0行、再試行と別managerからの読取りを確認。`cargo test -p feature-storage` は58成功・失敗/ignoredなし（実行2.24秒、doc 0）。
-- 非競合16枠の実ストア順逆比較は外部build検出で未開始。Cの通常準備は `cargo test --workspace --exclude yoi-e2e -j 1 --lib --no-run --message-format=json` で監視込み1487.95秒、18,691,260,416 bytes観測で容量停止（exit 143、`target/r257lib.meta`）。Cでの通常全体は未実行。容量と非競合条件を確保後に再検証が必要。
+- 初回は外部build検出で比較を見送り、通常準備も `cargo test --workspace --exclude yoi-e2e -j 1 --lib --no-run --message-format=json` で監視込み1487.95秒、18,691,260,416 bytes観測で容量停止（exit 143、`target/r257lib.meta`）。この中断時点の成否を次の再検証とは分ける。
+
+## 修正版の実ストア比較（#258、n1、RUST-X4・RUNNER-X2）
+
+実行版Cは `85452508d`、再検証時のHEADは文書差のみの `06810a024`。下記の測定用mainとAの実行ファイルをそのまま使い、相手はBではなく同じ条件で作ったC。16プロセス×各16回で毎回別のDBを初回と再openの順に測り、各系列ともA→C→C→A→C→A→A→C。通常の16枠全体とは別の局所負荷である。
+
+|系列・組（順番）|初回延べ秒 A / C|再open延べ秒 A / C|起動・破棄込み経過秒 A / C|
+|---|---:|---:|---:|
+|1-1 AC|151.699 / 47.733|32.280 / 15.108|11.918 / 4.301|
+|1-2 CA|168.985 / 126.307|37.510 / 33.928|13.766 / 10.825|
+|1-3 CA|159.330 / 125.778|36.802 / 19.500|12.860 / 9.561|
+|1-4 AC|164.325 / 142.761|36.960 / 36.309|13.280 / 11.977|
+|2-1 AC|136.131 / 108.256|30.009 / 29.185|10.975 / 9.258|
+|2-2 CA|170.120 / 123.421|35.070 / 35.864|13.611 / 10.841|
+|2-3 CA|167.422 / 142.340|27.396 / 35.498|12.776 / 12.021|
+|2-4 AC|167.251 / 122.217|36.505 / 33.393|13.374 / 10.551|
+
+- 全プロセス成功、空照会確認。系列1の初回計644.340→442.579秒。1-1のCは再openまで特に短く、理由は未確定。同じ手順でもう一度測った系列2でも初回計640.925→496.235秒（−22.6%、うちopenのみ640.345→495.639秒）、経過平均12.684→10.668秒。初回と経過は全8組で短縮、再openは系列2で128.979→133.940秒と逆転。後者は改善に数えない。Dの重複同期68.900秒はrootを残す前の測定で、Cの削減量ではない。
+- 両系列とも開始前の競合検査を通過。監視33・35標本に別のCargo・rustc・rustdoc・主要テストの並走なし、既存Deno 2件の累積CPU表示は不変。短時間の重なりや他のI/Oまで排除できない。一次記録は `target/p257/{store.rs,rebuild,repaired,uq*,ur*}`、`target/p258{pair,repeat}.{meta,load,out,sizes}`。スクリプト内と生ログのB列は `85452508d`（本文のC）。
+
+## 修正版の通常検証（#258、RUST-X1/X2、RUNNER-X1/X2、BUILD-X1）
+
+- 中断したworker-runtimeの中間ファイル13件だけを許可範囲で一度取り除き、使用量18,691,325,952→18,076,020,736 bytes。前回の生成途中615 MBに残りの生成を加えると約736 MB、停止線までの約714 MBを超え得る。同じ順序の再試行はしなかった。準備時だけ `target/p258order` でCargoのrustc起動を直列化し、更新対象のServerライブラリのコンパイルをRuntimeテストの後に回した。Cargoが通常の更新を始めた後の使用量17,834,123,264 bytesを確認してからRuntimeテストをコンパイル。コンパイラ引数はそのまま。`cargo test --workspace --exclude yoi-e2e -j 2 --no-run --message-format=json` は監視込み939.690秒、最大18,555,777,024 bytes。準備の差引き短縮は不明。
+- `r257lib` 中断前に構築完了したCのServer libで削除14、権限1、Journal復旧2の計17件成功（隔離した15分割、上限16枠、監視込み29.653秒）。単体58件は修正時の記録を再利用。通常全体のfeature-storageは62成功。root check（警告あり）、fmt、状態命名検査も成功。
+- 12/17 03:19:21 UTC、下記と同じ通常16枠、準備用ラッパーなし。**434/434成功、wall 817.331秒**。metadata 0.049、build 1.099、列挙0.870、doc準備208.258、実行607.000、残差0.054秒。Server延べ8293.357秒。A相当保存値と140実行ファイルのパス・target・features・profileが一致し通常buildは全件fresh。429分割8926名同順、Rust 8868成功・58 ignored、旧55等の78名個別成功。doc 13成功・21 ignored、Web 990/975、UX 29、tools 35成功。通常の失敗・取消・timeout・未到達なし。明示E2E等は対象外。
+- 通常全体は別buildと重なり、doc準備もwarmではない。実行だけでもA相当568.952秒より長く、差の因果は未確定。監視最大18,716,360,704 bytes。終了後18,133,032,960 bytesに過去のwarm増加約620 MBを加えると17.5 GiBまで約37 MBしかなく、追加反復は見送った。全体への効果判定には、余裕のある環境で競合のない同条件の準備済みA/C比較が必要。
+- 一次記録：`target/p258{prep,recover,C,check,fmt,names}.*`、`target/measure/p258recover/`、`target/normal-tests/2026-12-17T03-19-21.160Z-*/` のbuild・inventory・summaryと各分割の標準出力。
 
 ## 起動からの内訳（#18、n1、RUST-X2/X4）
 
@@ -33,7 +59,7 @@ B `f06dc93ab`。`FeatureStorage::open_locked` で未登録なら `ReservationPat
 - `cargo test -p feature-storage` 58成功（doc 0）、通常features統合時のバイナリ4スレッド62成功。`metadata_ancestor_links_are_synced_before_sqlite_initialization`、`metadata_host_symlink_paths_sync_configured_and_resolved_parent_links`、`metadata_directory_sync_failure_rejects_admission_and_retry_resyncs_existing_links` が初回、リンク、4階層への同期失敗注入・DB未作成・再試行を担当。`identity_tests` の再open・物理置換拒否・所有完了失敗後の復旧も維持。電源断の実証ではない。
 - 通常2回ともServerの `domain_purge_failure_keeps_fence_and_backend_reopen_resumes_exact_operation`、`confirmed_subject_fence_recovers_pending_job_receipt_with_absent_originals`、`subject_deletion_rejects_stale_screen_save_and_exact_receipt_replay_without_revival` など個別成功。空照会の測定はこの検証を代替しない。root `cargo check`（警告あり）、`cargo fmt --all -- --check`、状態命名検査も成功。
 
-## 同じストアでの比較（RUST-X4、RUNNER-X2）
+## 初案Bの参考測定：同じストアでの比較（RUST-X4、RUNNER-X2）
 
 通常buildの依存を使い、A/Bのfeature-storage（test-support有効）と同一のsubjektiv、同一の小さい測定用mainを `rustc --edition=2024` で別々にリンク。各プロセス16回、毎回新しい一時領域の `server/feature-storage`、scope `workspace`。登録後 `SubjektivStore::open` から `pending_subject_deletions` の空確認までを測り、全ハンドルとmanagerを落とし同じ場所に新managerで再実行。実schema・実SQLite。Server API全体、権限更新、実際の削除再開はこの測定には含まない。
 
@@ -50,7 +76,7 @@ B `f06dc93ab`。`FeatureStorage::open_locked` で未登録なら `ReservationPat
 
 初回計722.791→522.503秒、経過平均14.437→11.359秒。別buildの負荷変動を受けるため、**同じ時間帯に8対8で交互に起動し先頭を毎回交替**した8回も照合。各版1024組、初回計725.720→588.531秒（−18.9%、open部分725.084→587.877秒）。8回すべて初回・初回＋再openとも短縮したが、再open単独は計145.565→157.833秒。先に初回を抜ける側の再openは競合相手や終了時刻も変わり、既存DBの改善とはしない。順番別の率を一般化せず、初回を含め採用判断から除外した。先行の小さなrecords表でも同時8組は初回短縮、別時刻の順逆では逆転あり。これだけでは選ばなかった。
 
-## 通常全体（RUST-X1、RUNNER-X1/X2、BUILD-X1）
+## 初案Bの参考測定：通常全体（RUST-X1、RUNNER-X1/X2、BUILD-X1）
 
 [#251の環境・cache](warm-251.md)、`env -u LD_LIBRARY_PATH deno task test --jobs 16`。外側監視2150秒、通常build 1800秒、suite 180秒。UTC開始、秒。Aの実行コードは[#255の保存値](service-255.md)から文書差のみ、同じ既定16枠。Bは新規。初回レビュー版までの差は本報告と索引のみ。Cには適用しない。
 
@@ -62,6 +88,6 @@ B `f06dc93ab`。`FeatureStorage::open_locked` で未登録なら `ReservationPat
 
 - B各434/434成功。Rust 140 binary・429分割・8926名を順序込みで照合し、8868成功・58 ignored、[旧55等の現担当78名](accept-251.md)個別成功。doc 13成功・21 ignored、Web unit/component 990/975、UX 29、tools 35成功。通常の失敗・timeout・未到達なし、明示E2E等は対象外。旧原因の未確定部分、145対象の意味判定は更新しない。
 - Bの準備は別途 `cargo test --workspace --exclude yoi-e2e -j 2 --no-run --message-format=json` をlib限定→全対象で804.283＋352.996秒（監視込み）。Dの初回は時計の変数スコープ誤りでcompile失敗、診断を修正後589.088秒。準備のやり直しは実行短縮に算入しない。Aの同じ再構築費は未測定、差引きの利益は不明。
-- Bの通常2回とも外部のCargo・rustc等を観測。warmでも前回よりwallは63.152秒長い。Server以外も例としてRuntime延べ416.533→476.213秒。競合だけが原因とも変更による退行とも確定できない。監視最大18,601,050,112 bytes。次は容量余裕と競合のない時間帯を確保して通常16枠で同じinventoryのA/Bを順逆比較。局所の次点は新規時の所有完了・接続設定で、永続化を省かず同じ取引の重複があるか先に調べる。
+- Bの通常2回とも外部のCargo・rustc等を観測。warmでも前回よりwallは63.152秒長い。Server以外も例としてRuntime延べ416.533→476.213秒。競合だけが原因とも変更による退行とも確定できない。監視最大18,601,050,112 bytes。局所の次点は新規時の所有完了・接続設定で、永続化を省かず同じ取引の重複があるか先に調べる。
 
 一次記録（作業時の `target/` 配下）：`p257/diag.patch`、`measure/diag257/s*.stderr` の区間差と `p257/sum.cjs`、`p257/{store.rs,storebuild,storepaired,storemicro}` と `p257store{pair,16}.out`、`normal-tests/2026-12-17T00-{22-08,54-45}*/{inventory.json,summary.json,*.stdout}`、`p257{Bfirst,warm}.{meta,load,sizes}`。作業用ファイルはGit非同梱。
