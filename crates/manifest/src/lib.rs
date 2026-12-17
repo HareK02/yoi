@@ -54,7 +54,7 @@ use serde::{Deserialize, Serialize};
 /// authority belong to a separate execution boundary; this value does not pin the
 /// process cwd.
 #[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
+#[serde(try_from = "WorkerManifestInput")]
 pub struct WorkerManifest {
     pub worker: WorkerMeta,
     pub model: ModelManifest,
@@ -63,33 +63,27 @@ pub struct WorkerManifest {
     pub scope: ScopeConfig,
     /// Filesystem authority this Worker may pass to spawned children. Missing
     /// metadata/config defaults to no delegation authority.
-    #[serde(default)]
     pub delegation_scope: ScopeConfig,
     /// Session/debug persistence settings. Defaults keep extra traces off.
-    #[serde(default)]
     pub session: SessionConfig,
     /// Built-in feature/tool-surface enablement. Omitted tool features resolve
     /// disabled except filesystem/Bash; the read-only WIP workdir catalog defaults
     /// enabled without granting authority or registering normal Tools.
-    #[serde(default)]
     pub feature: FeatureConfig,
     /// Explicit external Model Context Protocol provider configuration. This
     /// is config data only: declaring a server never starts a subprocess or
     /// grants OS sandboxing. Runtime MCP lifecycle/registration is a separate
     /// consumer boundary.
-    #[serde(default)]
     pub mcp: McpConfig,
     /// Narrowing-only Workspace Plugin selections, not enablement or execution pins.
     /// Empty selections are omitted to preserve existing no-Plugin snapshots and
     /// their serialized fingerprint inputs.
-    #[serde(default, skip_serializing_if = "PluginProfileConfig::is_empty")]
+    #[serde(skip_serializing_if = "PluginProfileConfig::is_empty")]
     pub plugins: PluginProfileConfig,
-    #[serde(default)]
     pub compaction: Option<CompactionConfig>,
     /// First-class web tools configuration. Network access remains fail-closed
     /// under this config; WebSearch/WebFetch schemas are surfaced only when
     /// `[feature.web].enabled = true`.
-    #[serde(default)]
     pub web: Option<WebConfig>,
     /// External Agent Skills (`SKILL.md`) candidate directories. Each entry
     /// is a path to a skills *root* (i.e. a
@@ -97,13 +91,60 @@ pub struct WorkerManifest {
     /// bundles). Paths are resolved against the manifest's base
     /// directory like other path fields. Absent ⇒ no skills loaded;
     /// there is no implicit `$config_dir/skills/` or builtin probe.
-    #[serde(default)]
     pub skills: Option<SkillsConfig>,
     /// Optional profile provenance for manifests produced by profile resolution.
     /// Stored only after profile resolution so Worker restore can prefer the
     /// validated snapshot over current profile files or one-file Manifest input.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub profile: Option<profile::ProfileManifestSnapshot>,
+}
+
+// Only the input boundary understands the old engine field. Both unwrapped
+// Worker JSON and versioned snapshots must restore the same execution settings.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct WorkerManifestInput {
+    worker: WorkerMeta,
+    model: ModelManifest,
+    engine: EngineInput<EngineManifest>,
+    scope: ScopeConfig,
+    #[serde(default)]
+    delegation_scope: ScopeConfig,
+    #[serde(default)]
+    session: SessionConfig,
+    #[serde(default)]
+    feature: FeatureConfig,
+    #[serde(default)]
+    mcp: McpConfig,
+    #[serde(default)]
+    plugins: PluginProfileConfig,
+    compaction: Option<CompactionConfig>,
+    web: Option<WebConfig>,
+    skills: Option<SkillsConfig>,
+    profile: Option<profile::ProfileManifestSnapshot>,
+}
+
+impl TryFrom<WorkerManifestInput> for WorkerManifest {
+    type Error = &'static str;
+
+    fn try_from(input: WorkerManifestInput) -> Result<Self, Self::Error> {
+        let (model, engine) = input.engine.into_parts(input.model)?;
+        Ok(Self {
+            worker: input.worker,
+            model,
+            engine,
+            scope: input.scope,
+            delegation_scope: input.delegation_scope,
+            session: input.session,
+            feature: input.feature,
+            mcp: input.mcp,
+            plugins: input.plugins,
+            compaction: input.compaction,
+            web: input.web,
+            skills: input.skills,
+            profile: input.profile,
+        })
+    }
 }
 
 /// Explicit built-in feature/tool-surface enablement. These flags are
@@ -710,6 +751,29 @@ pub enum ToolCallDispatchMode {
     OnToolCallComplete,
 }
 
+/// Normalize each source before merging layers. Old serializers emitted null
+/// for an unset engine selection; only two actual selections are ambiguous.
+#[derive(Debug, Default, Deserialize)]
+struct EngineInput<T> {
+    reasoning: Option<ReasoningControl>,
+    #[serde(flatten)]
+    engine: T,
+}
+
+impl<T> EngineInput<T> {
+    fn into_parts(self, mut model: ModelManifest) -> Result<(ModelManifest, T), &'static str> {
+        if let Some(legacy) = self.reasoning {
+            if model.reasoning.is_some() {
+                return Err(
+                    "both model.reasoning and engine.reasoning set; use only model.reasoning",
+                );
+            }
+            model.reasoning = Some(legacy);
+        }
+        Ok((model, self.engine))
+    }
+}
+
 /// Worker-level configuration embedded in the manifest.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct EngineManifest {
@@ -735,8 +799,6 @@ pub struct EngineManifest {
     pub top_k: Option<u32>,
     #[serde(default)]
     pub stop_sequences: Vec<String>,
-    #[serde(default)]
-    pub reasoning: Option<ReasoningControl>,
     /// Tool-call start timing. Omitted manifests use `on_tool_call_complete`.
     #[serde(default)]
     pub tool_call_dispatch: ToolCallDispatchMode,
@@ -1467,6 +1529,7 @@ name = "code-reviewer"
 scheme = "anthropic"
 model_id = "claude-sonnet-4-20250514"
 auth = { kind = "api_key", file = "/abs/keys/anthropic" }
+reasoning = "medium"
 
 [engine]
 instruction = "role.reviewer"
@@ -1475,7 +1538,6 @@ temperature = 0.3
 top_p = 0.9
 top_k = 40
 stop_sequences = ["\n\n", "</stop>"]
-reasoning = "medium"
 
 [[scope.allow]]
 target = "/abs/project"
@@ -1512,7 +1574,7 @@ permission = "write"
         assert_eq!(manifest.engine.top_k, Some(40));
         assert_eq!(manifest.engine.stop_sequences, vec!["\n\n", "</stop>"]);
         assert_eq!(
-            manifest.engine.reasoning,
+            manifest.model.reasoning,
             Some(ReasoningControl::Effort(ReasoningEffort::Medium))
         );
         let allow = &manifest.scope.allow;
@@ -1611,13 +1673,56 @@ model_id = "claude-sonnet-4-20250514"
     }
 
     #[test]
-    fn parse_reasoning_budget() {
+    fn legacy_engine_budget_is_read_as_model_reasoning() {
         let toml = MINIMAL_REQUIRED.replace("[engine]\n", "[engine]\nreasoning = -1\n");
         let manifest = WorkerManifest::from_toml(&toml).unwrap();
         assert_eq!(
-            manifest.engine.reasoning,
+            manifest.model.reasoning,
             Some(ReasoningControl::BudgetTokens(-1))
         );
+    }
+
+    #[test]
+    fn saved_worker_reasoning_round_trips_only_on_the_model() {
+        let manifest = WorkerManifest::from_toml(MINIMAL_REQUIRED).unwrap();
+        let base = write_persisted_worker_manifest_snapshot(&manifest).unwrap();
+        for selection in [
+            serde_json::json!("high"),
+            serde_json::json!(-1),
+            serde_json::Value::Null,
+        ] {
+            let mut saved = base.clone();
+            saved["manifest"]["engine"]["reasoning"] = selection.clone();
+            let restored = read_persisted_worker_manifest_snapshot(saved).unwrap();
+            let rewritten = write_persisted_worker_manifest_snapshot(&restored).unwrap();
+            let current = &rewritten["manifest"];
+            assert!(current["engine"].get("reasoning").is_none());
+            assert_eq!(
+                current["model"].get("reasoning"),
+                (!selection.is_null()).then_some(&selection)
+            );
+            let reread = read_persisted_worker_manifest_snapshot(rewritten).unwrap();
+            assert_eq!(reread.model, restored.model);
+        }
+    }
+
+    #[test]
+    fn saved_worker_rejects_conflicting_or_invalid_legacy_selection() {
+        let manifest = WorkerManifest::from_toml(MINIMAL_REQUIRED).unwrap();
+        let mut saved = serde_json::to_value(manifest).unwrap();
+        saved["model"]["reasoning"] = "low".into();
+        saved["engine"]["reasoning"] = serde_json::Value::Null;
+        let current: WorkerManifest = serde_json::from_value(saved.clone()).unwrap();
+        assert_eq!(
+            current.model.reasoning,
+            Some(ReasoningControl::Effort(ReasoningEffort::Low))
+        );
+        saved["engine"]["reasoning"] = 42.into();
+        let error = serde_json::from_value::<WorkerManifest>(saved.clone()).unwrap_err();
+        assert!(error.to_string().contains("model.reasoning"));
+        assert!(error.to_string().contains("engine.reasoning"));
+        saved["engine"]["reasoning"] = true.into();
+        assert!(serde_json::from_value::<WorkerManifest>(saved).is_err());
     }
 
     #[test]

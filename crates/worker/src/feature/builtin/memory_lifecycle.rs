@@ -277,7 +277,7 @@ impl SubjektivLifecycleTask {
             .clone()
             .unwrap_or_else(|| following_model.clone());
         if let Some(reasoning) = self.config.reasoning.clone() {
-            manifest.engine.reasoning = Some(reasoning);
+            manifest.model.reasoning = Some(reasoning);
         }
         manifest
     }
@@ -902,6 +902,7 @@ mod tests {
     #[derive(Clone)]
     struct ScriptClient {
         revoke_after_request: Option<Arc<RecordingSubjektivClient>>,
+        selections: Arc<Mutex<Vec<Option<manifest::ReasoningControl>>>>,
         responses: Arc<Vec<Vec<LlmEvent>>>,
         calls: Arc<AtomicUsize>,
     }
@@ -910,6 +911,7 @@ mod tests {
         fn new(responses: Vec<Vec<LlmEvent>>) -> Self {
             Self {
                 revoke_after_request: None,
+                selections: Default::default(),
                 responses: Arc::new(responses),
                 calls: Arc::new(AtomicUsize::new(0)),
             }
@@ -924,9 +926,13 @@ mod tests {
 
         async fn stream(
             &self,
-            _request: Request,
+            request: Request,
         ) -> Result<Pin<Box<dyn Stream<Item = Result<LlmEvent, ClientError>> + Send>>, ClientError>
         {
+            self.selections
+                .lock()
+                .unwrap()
+                .push(request.config.reasoning);
             let index = self.calls.fetch_add(1, Ordering::SeqCst);
             if let Some(host) = &self.revoke_after_request {
                 host.denied.store(true, Ordering::SeqCst);
@@ -1230,6 +1236,7 @@ permission = "write"
         let old_calls = old.calls.clone();
         let new = ScriptClient::new(vec![finish_empty_events("finish-new"), completed_events()]);
         let new_calls = new.calls.clone();
+        let selections = new.selections.clone();
         let writes = Arc::new(Mutex::new(Vec::new()));
         let (event_tx, _) = broadcast::channel(64);
         let task = test_task(
@@ -1255,6 +1262,7 @@ permission = "write"
             .unwrap();
         let mut model = test_manifest().model;
         model.model_id = Some("new-memory-following-model".into());
+        model.reasoning = Some(manifest::ReasoningControl::BudgetTokens(2048));
         service.refresh_following_model(model.clone(), Box::new(new));
         assert_eq!(
             task.extraction_manifest(&service.following.load().model)
@@ -1278,6 +1286,7 @@ permission = "write"
         wait_for_background_task(&report.background_tasks).await;
         assert_eq!(old_calls.load(Ordering::SeqCst), 0);
         assert_eq!(new_calls.load(Ordering::SeqCst), 2);
+        assert_eq!(*selections.lock().unwrap(), vec![model.reasoning; 2]);
         assert_eq!(
             writes.lock().unwrap().len(),
             1,
@@ -1347,7 +1356,7 @@ permission = "write"
             Some("codex-oauth/gpt-5.6-luna")
         );
         assert_eq!(
-            manifest.engine.reasoning,
+            manifest.model.reasoning,
             Some(ReasoningControl::Effort(ReasoningEffort::Medium))
         );
     }

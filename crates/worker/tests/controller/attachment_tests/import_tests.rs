@@ -222,7 +222,7 @@ async fn model_pending_cancel_and_restore_preserve_attachment_import_composition
     let alternative = descriptor
         .choices
         .into_iter()
-        .find(|choice| choice.value != state.effective)
+        .find(|choice| choice.value != state.effective["ref"])
         .expect("Runtime catalog alternative");
     let protocol::ConfigResponse::Value { state: pending } = config(
         running.handle(),
@@ -238,7 +238,7 @@ async fn model_pending_cancel_and_restore_preserve_attachment_import_composition
         panic!("pending selection");
     };
     assert_eq!(pending.effective, state.effective);
-    assert_eq!(pending.pending, Some(alternative.value));
+    assert_eq!(pending.pending.unwrap()["ref"], alternative.value);
     let protocol::ConfigResponse::Value { state: cancelled } = config(
         running.handle(),
         Method::ConfigSet {

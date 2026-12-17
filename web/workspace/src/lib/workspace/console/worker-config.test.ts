@@ -4,22 +4,25 @@ import {
   type ConfigMethod,
   type ConfigResponse,
   type ConfigState,
+  selectedModelRef,
   WorkerConfigClient,
   WorkerModelSettings,
 } from "./worker-config.ts";
 
 declare const Deno: { test(name: string, fn: () => Promise<void>): void };
 
+const second = {
+  label: "Second",
+  value: "catalog/second",
+  metadata: { efforts: ["low", "high"], budget_tokens: false },
+};
 const descriptor: ConfigDescriptor = {
   key: "core.model",
   owner: "core",
-  value_schema: { type: "string" },
+  value_schema: { oneOf: [{ type: "string" }, { type: "object" }] },
   writable: true,
   apply_at: "run_boundary",
-  choices: [{ label: "First", value: "catalog/first" }, {
-    label: "Second",
-    value: "catalog/second",
-  }],
+  choices: [{ label: "First", value: "catalog/first" }, second],
 };
 const initial: ConfigState = {
   key: "core.model",
@@ -103,6 +106,74 @@ Deno.test("correlated list/get and a successful write gate run without optimisti
   equal(continued, true);
   equal(f.model.snapshot().current?.effective, "catalog/first");
   equal(f.model.snapshot().current?.pending, "catalog/second");
+});
+
+Deno.test("selection projects refs without losing pairs or sending choice metadata", async () => {
+  const f = fixture();
+  const effective = { ref: "catalog/first", reasoning: -1 };
+  const pending = { ref: second.value, reasoning: null };
+  const current = { ...initial, effective, pending, state_sequence: 7 };
+  await f.read(current);
+  equal(f.model.snapshot().current, current);
+  equal(selectedModelRef(f.model.snapshot()), second.value);
+  const setting = f.model.select(effective.ref);
+  await Promise.resolve();
+  equal(selectedModelRef(f.model.snapshot()), effective.ref);
+  const method = f.sent.at(-1)!;
+  ok(method.method === "config_set");
+  equal(method.params.value, effective.ref);
+  equal(method.params.expected_state_sequence, 7);
+  const updated = { ...current, state_sequence: 8, pending: null };
+  f.reply(method, { kind: "value", state: updated });
+  await f.reconcile(updated);
+  await setting;
+  equal(selectedModelRef(f.model.snapshot()), effective.ref);
+  equal(f.model.snapshot().current, updated);
+});
+
+Deno.test("same-ref reasoning changes survive stale reads and reconcile against the receipt sequence", async () => {
+  const f = fixture();
+  const effective = { ref: second.value, reasoning: "low" };
+  const pending = { ref: second.value, reasoning: "high" };
+  const current = { ...initial, state_sequence: 5, effective, pending };
+  await f.read(current);
+  equal(f.model.snapshot().current, current);
+  const setting = f.model.select(second.value);
+  await Promise.resolve();
+  const method = f.sent.at(-1)!;
+  ok(method.method === "config_set");
+  equal(method.params.value, second.value);
+  const accepted = { ...current, state_sequence: 6 };
+  f.reply(method, { kind: "value", state: accepted });
+  await f.reconcile(current);
+  await setting;
+  equal(await f.model.beforeRun(), false);
+  match(f.model.snapshot().error!, /Stale/);
+  const applied = { ...initial, state_sequence: 7, effective: pending };
+  await f.read(applied);
+  equal(await f.model.beforeRun(), true);
+  equal(selectedModelRef(f.model.snapshot()), second.value);
+  await f.read(accepted);
+  equal(f.model.snapshot().current, applied);
+  equal(await f.model.beforeRun(), false);
+});
+
+Deno.test("malformed model pairs do not replace a confirmed state", async () => {
+  const f = fixture();
+  await f.read();
+  for (const invalid of [
+    { ref: second.value },
+    { ref: false, reasoning: null },
+    { ref: second.value, reasoning: {} },
+    { ref: second.value, reasoning: 1.5 },
+  ]) {
+    for (const field of ["effective", "pending"]) {
+      await f.read({ ...initial, [field]: invalid, state_sequence: 1 });
+      equal(await f.model.beforeRun(), false);
+      equal(f.model.snapshot().current, initial);
+      match(f.model.snapshot().error!, /Unsupported model state/);
+    }
+  }
 });
 
 Deno.test("rejected config writes cannot release a waiting run; refresh explicitly reconciles", async () => {

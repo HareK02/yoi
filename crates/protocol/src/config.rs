@@ -51,6 +51,10 @@ pub struct ConfigChoice {
     pub label: String,
     #[cfg_attr(feature = "typescript", ts(type = "unknown"))]
     pub value: serde_json::Value,
+    /// Owner-defined public constraints on this choice (not part of its value).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "typescript", ts(optional, type = "unknown"))]
+    pub metadata: Option<serde_json::Value>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
