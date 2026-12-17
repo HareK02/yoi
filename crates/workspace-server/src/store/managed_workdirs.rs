@@ -34,6 +34,8 @@ pub(crate) struct ManagedWorkdirOperationRecord {
     pub runtime_request: runtime_api::WorkerWorkdirAttachmentsOperationRequest,
 }
 
+pub(crate) type EvidenceRead = (WorkdirEvidence, Option<ManagedWorkdirOperationRecord>);
+
 /// Shared canonical DB lane, not a second connection or independent service store.
 /// Implementations must perform accept and compare/replace atomically.
 pub(crate) trait ManagedWorkdirOperationStore: Send + Sync {
@@ -42,7 +44,7 @@ pub(crate) trait ManagedWorkdirOperationStore: Send + Sync {
         workspace: &str,
         source: &str,
         request: &WorkdirEvidenceRequest,
-    ) -> Result<WorkdirEvidence>;
+    ) -> Result<EvidenceRead>;
     fn managed_workdir_operation(
         &self,
         workspace: &str,
@@ -118,6 +120,8 @@ fn load(
     row.map(|(source_namespace, request, runtime_request, state)| {
         let record = ManagedWorkdirOperationRecord {
             operation: Operation {
+                failure: None,
+                runtime_observation: None,
                 workspace_id: workspace.to_owned(),
                 request: serde_json::from_str(&request)
                     .map_err(|error| Error::Store(error.to_string()))?,
@@ -320,7 +324,7 @@ fn read_evidence(
     workspace: &str,
     source: &str,
     request: &WorkdirEvidenceRequest,
-) -> Result<WorkdirEvidence> {
+) -> Result<EvidenceRead> {
     let target = request.target();
     let mut evidence = WorkdirEvidence {
         target: target.clone(),
@@ -342,7 +346,7 @@ fn read_evidence(
                 params![workspace,target.runtime_id,target.worker_id,removal_operation_id], |row| row.get(0),
             ).optional()?;
             let plan = match state.as_deref() {
-                None => return Ok(evidence),
+                None => return Ok((evidence, None)),
                 Some("planned") => RemovalCheckpoint::Planned,
                 Some("blocked") => RemovalCheckpoint::Blocked,
                 Some("executing") => RemovalCheckpoint::Executing,
@@ -363,7 +367,7 @@ fn read_evidence(
             ).optional()?;
             let Some((correlation, detail)) = event else {
                 evidence.removal = Some(removal);
-                return Ok(evidence);
+                return Ok((evidence, None));
             };
             let link: ConflictLink = serde_json::from_str(&detail)
                 .map_err(|_| Error::Store("Invalid conflict link".into()))?;
@@ -376,24 +380,22 @@ fn read_evidence(
         }
     };
     // Restrict the row before decoding. Even a corrupt private child payload
-    // must not turn an out-of-scope ID into an existence oracle. This read only
-    // needs the parent checkpoint, not a live route or an internal binding.
-    let row: Option<(String, String)> = conn
-        .query_row(
-            "SELECT request_json, state_json FROM managed_worker_workdir_operations
+    // must not turn an out-of-scope ID into an existence oracle.
+    let mut query = conn.prepare(
+        "SELECT request_json,state_json,runtime_request_json FROM managed_worker_workdir_operations
          WHERE workspace_id=?1 AND operation_id=?2 AND source_namespace=?3",
-            params![workspace, change_id, source],
-            |row| Ok((row.get(0)?, row.get(1)?)),
-        )
-        .optional()?;
-    if let Some((request, state)) = row
-        && let Ok(owner) = serde_json::from_str::<Request>(&request)
+    )?;
+    let mut rows = query.query(params![workspace, change_id, source])?;
+    let mut unresolved = None;
+    if let Some(row) = rows.next()?
+        && let Ok(owner) = serde_json::from_str::<Request>(&row.get::<_, String>(0)?)
         && &owner.target == target
         && owner.operation_id == change_id
-        && let Ok(state) = serde_json::from_str::<State>(&state)
+        && let Ok(state) = serde_json::from_str::<State>(&row.get::<_, String>(1)?)
     {
         evidence.change = Some(ChangeEvidence {
             change_operation_id: change_id,
+            runtime_observation: None,
             checkpoint: match state {
                 State::Accepted => ChangeCheckpoint::AcceptedApplicationUnconfirmed,
                 State::Unknown { .. } => ChangeCheckpoint::ApplicationUnknown,
@@ -402,8 +404,27 @@ fn read_evidence(
                 State::Applied { .. } => ChangeCheckpoint::AppliedReleaseConfirmed,
             },
         });
+        // Only an explicit reference to an unresolved change can need a child.
+        // A damaged child never takes away the visible parent or removal facts.
+        if matches!(request, WorkdirEvidenceRequest::Change { .. })
+            && matches!(state, State::Unknown { .. })
+            && let Ok(child) = row.get_ref(2)?.as_str()
+            && let Ok(runtime_request) = serde_json::from_str(child)
+        {
+            unresolved = Some(ManagedWorkdirOperationRecord {
+                operation: Operation {
+                    workspace_id: workspace.to_owned(),
+                    request: owner,
+                    state,
+                    failure: None,
+                    runtime_observation: None,
+                },
+                source_namespace: source.to_owned(),
+                runtime_request,
+            });
+        }
     }
-    Ok(evidence)
+    Ok((evidence, unresolved))
 }
 
 /// Before-effects Restore/restart admission, including planned bindings which
@@ -913,7 +934,7 @@ impl ManagedWorkdirOperationStore for SqliteWorkspaceStore {
         workspace: &str,
         source: &str,
         request: &WorkdirEvidenceRequest,
-    ) -> Result<WorkdirEvidence> {
+    ) -> Result<EvidenceRead> {
         self.with_conn(|conn| {
             let tx = conn.unchecked_transaction()?;
             read_evidence(&tx, workspace, source, request)
@@ -1005,6 +1026,8 @@ mod tests {
             conn,
             ManagedWorkdirOperationRecord {
                 operation: Operation {
+                    failure: None,
+                    runtime_observation: None,
                     workspace_id: "w".into(),
                     request,
                     state: State::Accepted,

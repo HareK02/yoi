@@ -52290,6 +52290,8 @@ mod tests {
     }
 
     struct DeterministicExecutionBackend {
+        route_result: Mutex<Option<runtime_api::WorkerWorkdirRouteReservationOutcome>>,
+        fail_settlement: std::sync::atomic::AtomicBool,
         admissions:
             Arc<Mutex<HashMap<worker_runtime::identity::WorkerRef, DeterministicAdmission>>>,
         subject_delete_checks: Mutex<Vec<runtime_api::SubjectDeleteWorkerRequest>>,
@@ -52365,6 +52367,8 @@ mod tests {
                     .as_nanos()
             );
             Self {
+                route_result: Default::default(),
+                fail_settlement: Default::default(),
                 admissions: Arc::default(),
                 subject_delete_checks: Mutex::new(Vec::new()),
                 receipts: Mutex::new(HashMap::new()),
@@ -52561,6 +52565,74 @@ mod tests {
     }
 
     impl worker_runtime::execution::WorkerExecutionBackend for DeterministicExecutionBackend {
+        fn workdir_attachments_conform_to(
+            &self,
+            _: &worker_runtime::identity::WorkerRef,
+            desired: &[(workdir::WorkdirAttachmentAlias, String)],
+        ) -> std::result::Result<bool, String> {
+            if self.route_result.lock().unwrap().is_none() {
+                return Err("execution backend cannot observe live Workdir attachments".into());
+            }
+            Ok(desired.is_empty())
+        }
+        fn observe_workdir_route(
+            &self,
+            worker: &worker_runtime::identity::WorkerRef,
+            alias: &workdir::WorkdirAttachmentAlias,
+        ) -> std::result::Result<runtime_api::WorkerWorkdirRouteObservation, String> {
+            if self.route_result.lock().unwrap().is_none() {
+                return Err("source-bound live Workdir observation is unsupported".into());
+            }
+            Ok(runtime_api::WorkerWorkdirRouteObservation {
+                worker_ref: runtime_api::WorkerRef {
+                    worker_id: worker.worker_id,
+                },
+                alias: alias.clone(),
+                route_generation: None,
+                runtime_owner: "private-controller".into(),
+            })
+        }
+        fn reserve_source_bound_workdir_change(
+            &self,
+            _: &worker_runtime::identity::WorkerRef,
+            _: &runtime_api::WorkerWorkdirRouteReservationRequest,
+        ) -> std::result::Result<runtime_api::WorkerWorkdirRouteReservationOutcome, String>
+        {
+            self.route_result
+                .lock()
+                .unwrap()
+                .clone()
+                .ok_or_else(|| "unsupported".into())
+        }
+        fn apply_reserved_workdir_change(
+            &self,
+            _: &worker_runtime::identity::WorkerRef,
+            _: &runtime_api::WorkerWorkdirAttachmentsOperationRequest,
+        ) -> std::result::Result<(), String> {
+            if self.route_result.lock().unwrap().is_some() {
+                Ok(())
+            } else {
+                Err("unsupported".into())
+            }
+        }
+        fn settle_reserved_workdir_change(
+            &self,
+            _: &worker_runtime::identity::WorkerRef,
+            _: &runtime_api::WorkerWorkdirAttachmentsOperationRequest,
+            applied: bool,
+        ) -> std::result::Result<(), String> {
+            if self.route_result.lock().unwrap().is_none()
+                || !applied
+                || self
+                    .fail_settlement
+                    .load(std::sync::atomic::Ordering::SeqCst)
+            {
+                Err("private-settle".into())
+            } else {
+                Ok(())
+            }
+        }
+
         fn backend_id(&self) -> &str {
             "deterministic-workspace-server-test"
         }

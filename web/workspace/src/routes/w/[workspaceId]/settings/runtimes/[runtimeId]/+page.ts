@@ -1,3 +1,4 @@
+import { browserSession } from "#lib/workspace/auth/session-state.ts";
 import { deferPage } from "#lib/workspace/navigation/deferred.ts";
 import { workspaceApiPath } from "#lib/workspace/api/http.ts";
 import { loadRuntimeJson } from "#lib/workspace/failure/runtime-control.ts";
@@ -30,10 +31,18 @@ export function _loadRuntimeDetail(
 export const load = deferPage(
   async ({ fetch, params }: Parameters<PageLoad>[0]) => {
     const { workspaceId, runtimeId } = params;
+    // 詳細の取得中に認証が変わっても、旧登録を新しい主体の削除対象にしない。
+    const session = browserSession.snapshot;
+    const generation = browserSession.verifiedGeneration;
     const detail = await _loadRuntimeDetail(fetch, workspaceId, runtimeId);
     return {
       workspaceId,
       runtimeId,
+      generation,
+      authentication: session.kind === "ready"
+        ? session.value.authentication_reference
+        : null,
+      actor: session.kind === "ready" ? session.value.actor : null,
       runtimeDetail: detail.data,
       runtimeDetailError: detail.error,
     };

@@ -771,14 +771,11 @@ async fn managed_conflict(
         ),
     ] {
         set_state(state);
-        assert_eq!(
-            check(query.clone())
-                .await
-                .unwrap()
-                .change
-                .unwrap()
-                .checkpoint,
-            expected
+        let linked = check(query.clone()).await.unwrap().change.unwrap();
+        assert_eq!(linked.checkpoint, expected);
+        assert!(
+            linked.runtime_observation.is_none(),
+            "removal references never probe a Runtime child"
         );
     }
     api.config_store.with_conn(|conn| {
