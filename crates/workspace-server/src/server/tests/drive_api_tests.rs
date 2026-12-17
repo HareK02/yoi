@@ -1503,3 +1503,62 @@ async fn drive_membership_revocation_stops_buffered_and_subsequent_download_chun
     );
     assert_eq!(download().await.unwrap().status(), StatusCode::FORBIDDEN);
 }
+
+#[tokio::test]
+async fn pinned_read_distinguishes_offset_and_stale_observation_from_stored_length() {
+    let temp = tempfile::tempdir().unwrap();
+    let api = test_api(temp.path()).await;
+    let token = seed_test_owner_api_token(&api, TEST_WORKSPACE_ID);
+    let root = root_id(&api, &token).await;
+    let saved = mutate(&api,&token,"first",json!({"operation":"create_text","parent":reference(&root),"name":"note","text":"original","content_type":"text/plain"}),StatusCode::OK).await;
+    let id = saved["entry"]["entry"]["node_id"].as_str().unwrap();
+    let rev = saved["entry"]["last_mutation_id"].as_str().unwrap();
+    let chunk = |offset: u32| {
+        format!(
+            "{}/read-chunk?entry_workspace_id={TEST_WORKSPACE_ID}&id={id}&expected_mutation_id={rev}&offset={offset}&length=3",
+            base()
+        )
+    };
+    let path = fs::read_dir(api.config.drive_blob_root().unwrap())
+        .unwrap()
+        .next()
+        .unwrap()
+        .unwrap()
+        .path();
+    fs::write(&path, b"short").unwrap();
+    for (url, status, code, reason) in [
+        (chunk(9), StatusCode::BAD_REQUEST, "invalid", "invalid"),
+        (
+            chunk(0),
+            StatusCode::SERVICE_UNAVAILABLE,
+            "storage_unavailable",
+            "blob_length_mismatch",
+        ),
+        (
+            format!("{}/search?query=original&include_text=true", base()),
+            StatusCode::SERVICE_UNAVAILABLE,
+            "storage_unavailable",
+            "blob_length_mismatch",
+        ),
+    ] {
+        let error = user_call(&api, &token, "GET", &url, None, status).await;
+        let details = &error["yoi_failure"]["details"];
+        assert_eq!(details["code"], code);
+        assert_eq!(details["storage"]["reason"], reason);
+        for hidden in ["short", path.file_name().unwrap().to_str().unwrap()] {
+            assert!(!error.to_string().contains(hidden));
+        }
+    }
+    // Repair only the isolated fixture. The original observation is still usable.
+    fs::write(&path, b"original").unwrap();
+    assert_eq!(
+        user_call(&api, &token, "GET", &chunk(0), None, StatusCode::OK).await,
+        "ori"
+    );
+    mutate(&api,&token,"second",json!({"operation":"update_text","id":reference(id),"expected_mutation_id":rev,"text":"new","content_type":"text/plain"}),StatusCode::OK).await;
+    let stale = user_call(&api, &token, "GET", &chunk(0), None, StatusCode::CONFLICT).await;
+    assert_eq!(
+        stale["yoi_failure"]["details"]["storage"]["reason"],
+        "conflict"
+    );
+}

@@ -54,6 +54,7 @@ pub struct BlobStore {
 #[cfg(test)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum TestFault {
+    ShortRead,
     PartialStagingWrite,
     UploadNoSpace,
     UploadPermissionDenied,
@@ -174,11 +175,15 @@ impl BlobStore {
         if range.is_empty() {
             return Ok(Vec::new());
         }
-        Ok(block_on(
+        let bytes = block_on(
             self.store
                 .get_range(&location, range.start as u64..range.end as u64),
-        )?
-        .to_vec())
+        )?;
+        #[cfg(test)]
+        if self.fault == Some(TestFault::ShortRead) {
+            return Ok(bytes[..bytes.len().saturating_sub(1)].to_vec());
+        }
+        Ok(bytes.to_vec())
     }
 
     /// Durably remove a blob. Missing blobs are also synced before success,
