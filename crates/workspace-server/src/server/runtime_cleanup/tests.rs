@@ -4,11 +4,10 @@
 use super::*;
 use crate::server::tests::{
     init_clean_git_workspace, seed_cleanup_workdir_for_runtime, stopped_cleanup_target, test_api,
-    worker_operations_tests::browser_operation_context,
 };
 
 #[tokio::test]
-async fn cleanup_batch_keeps_committed_child_across_later_failures_and_lost_replies() {
+async fn cleanup_batch_keeps_committed_child_across_later_failures() {
     for case in ["worker", "workdir", "missing", "inventory", "other_removal"] {
         let root = tempfile::tempdir().unwrap();
         init_clean_git_workspace(root.path());
@@ -24,7 +23,6 @@ async fn cleanup_batch_keeps_committed_child_across_later_failures_and_lost_repl
             .unwrap()
             .clone();
         let mut request = ExecuteRuntimeCleanupRequest {
-            batch_id: uuid::Uuid::new_v4().to_string(),
             expected_plan_digest: snapshot.digest.clone(),
             worker_target_ids: vec![first.target_id.clone()],
             workdir_target_ids: vec![],
@@ -88,20 +86,14 @@ async fn cleanup_batch_keeps_committed_child_across_later_failures_and_lost_repl
             "missing" => request.workdir_target_ids.push("workdir:absent".into()),
             _ => {}
         }
-        let (context, token) = browser_operation_context(&api).await;
-        let key = Receipt::authorize(&api, runtime, &request, &context)
-            .await
-            .unwrap();
         let response = dispatch(
             &api,
-            runtime,
-            request.clone(),
-            &context,
-            key.clone(),
+            &WorkerOperationContext::Backend,
             &snapshot,
+            &request,
             remove_worker,
             async {
-                if case == "inventory" {
+                if matches!(case, "inventory" | "worker") {
                     Err(Error::Store("private/host/path".into()).into())
                 } else {
                     plan(&api, runtime).await
@@ -119,10 +111,18 @@ async fn cleanup_batch_keeps_committed_child_across_later_failures_and_lost_repl
             op.state,
             crate::retention::WorkerRemovalPlanState::Succeeded
         );
-        assert_eq!(
-            response.results[0].operation_id.as_ref(),
-            Some(&op.operation_id)
-        );
+        let wire = serde_json::to_string(&response).unwrap();
+        assert!(!wire.contains("private/host/path"));
+        let response: Batch = serde_json::from_str(&wire).unwrap();
+        if matches!(case, "inventory" | "worker") {
+            assert!(response.plan_after.is_none());
+            assert_eq!(response.diagnostics[0].code, PLAN_UNAVAILABLE);
+            assert!(
+                response.diagnostics[0]
+                    .message
+                    .contains("storage unavailable")
+            );
+        }
         let statuses = response
             .results
             .iter()
@@ -134,19 +134,6 @@ async fn cleanup_batch_keeps_committed_child_across_later_failures_and_lost_repl
             "other_removal" => {
                 assert_eq!(statuses, ["deleted", "rejected"]);
                 assert_eq!(response.results[1].message, RESERVATION_DENIED);
-                assert!(response.results[1].operation_id.is_none());
-                let expected = crate::workdir_removal::workdir_removal_request_id(
-                    api.workspace_id(),
-                    &format!("runtime-cleanup:{runtime}"),
-                    &format!("{}:1", key.id),
-                )
-                .unwrap();
-                assert!(
-                    api.config_store
-                        .get_workdir_removal_operation(api.workspace_id(), &expected)
-                        .unwrap()
-                        .is_none()
-                );
                 let prior = api
                     .config_store
                     .completed_workdir_removal(api.workspace_id(), "fixture-dir")
@@ -154,80 +141,18 @@ async fn cleanup_batch_keeps_committed_child_across_later_failures_and_lost_repl
                     .unwrap();
                 assert_eq!(prior.source_actor, "other");
             }
-            "missing" => assert_eq!(statuses, ["deleted", "not_started"]),
-            _ => {
-                assert_eq!(statuses, ["deleted"]);
-                assert_eq!(response.batch_error, None);
-                assert!(response.plan_after.is_none());
-                assert_eq!(
-                    response.plan_after_error.as_deref(),
-                    Some("cleanup_plan_store_unavailable")
+            "missing" => {
+                assert_eq!(statuses, ["deleted", "not_started"]);
+                assert!(response.results[1].action.is_none());
+                assert!(
+                    response
+                        .diagnostics
+                        .iter()
+                        .any(|d| d.code == "workspace_cleanup_target_not_executed")
                 );
             }
+            _ => assert_eq!(statuses, ["deleted"]),
         }
-        for saved in [
-            lookup(&api, runtime, request.clone(), &context)
-                .await
-                .unwrap(),
-            execute(&api, runtime, request.clone(), &context)
-                .await
-                .unwrap(),
-        ] {
-            assert_eq!(saved.results, response.results);
-            assert_eq!(saved.batch_error, response.batch_error);
-            assert_eq!(saved.plan_after_error, response.plan_after_error);
-            assert!(saved.plan_after.is_none());
-        }
-        // Interrupted after the child commit, before the parent received its reply.
-        let mut interrupted = response.clone();
-        interrupted.plan_after = None;
-        interrupted.results[0].status = "unknown".into();
-        assert!(key.save(&interrupted, false).await.unwrap());
-        assert_eq!(
-            lookup(&api, runtime, request.clone(), &context)
-                .await
-                .unwrap()
-                .results[0],
-            response.results[0]
-        );
-        let mut changed = request.clone();
-        changed
-            .confirm_dirty_discard_target_ids
-            .push("changed".into());
-        assert!(lookup(&api, runtime, changed, &context).await.is_err());
-        assert!(
-            lookup(&api, "other-runtime", request.clone(), &context)
-                .await
-                .is_err()
-        );
-        assert!(
-            lookup(
-                &api,
-                runtime,
-                request.clone(),
-                &WorkerOperationContext::Backend
-            )
-            .await
-            .is_err()
-        );
-        assert!(
-            lookup(
-                &api,
-                runtime,
-                request.clone(),
-                &WorkerOperationContext::WorkerControl {
-                    controller: worker.clone()
-                }
-            )
-            .await
-            .is_err()
-        );
-        assert!(
-            api.store
-                .revoke_browser_session(&token, &now_registry_timestamp())
-                .unwrap()
-        );
-        assert!(lookup(&api, runtime, request, &context).await.is_err());
     }
 }
 
@@ -239,7 +164,6 @@ async fn cleanup_batch_waiting_then_transport_loss_does_not_dispatch_suffix() {
     let runtime = "fixture";
     let context = WorkerOperationContext::Backend;
     let request = ExecuteRuntimeCleanupRequest {
-        batch_id: uuid::Uuid::new_v4().to_string(),
         expected_plan_digest: "original".into(),
         worker_target_ids: (0..3)
             .map(|_| format!("worker:fixture:{}", uuid::Uuid::now_v7()))
@@ -247,9 +171,6 @@ async fn cleanup_batch_waiting_then_transport_loss_does_not_dispatch_suffix() {
         workdir_target_ids: vec![],
         confirm_dirty_discard_target_ids: vec![],
     };
-    let key = Receipt::authorize(&api, runtime, &request, &context)
-        .await
-        .unwrap();
     let mut snapshot = plan(&api, runtime).await.unwrap();
     snapshot.digest = request.expected_plan_digest.clone();
     for target_id in &request.worker_target_ids {
@@ -275,50 +196,28 @@ async fn cleanup_batch_waiting_then_transport_loss_does_not_dispatch_suffix() {
     }
     let observed = dispatch(
         &api,
-        runtime,
-        request.clone(),
         &context,
-        key.clone(),
         &snapshot,
-        async |_, _, _, child: ChildBinding, row: &mut Item| {
-            match child.index {
-                0 => {
-                    child
-                        .operation
-                        .set("waiting-operation".to_string())
-                        .unwrap();
-                    worker_result(
-                        row,
-                        Some(server_api::WorkerRemovalObservation {
-                            operation_id: "waiting-operation".into(),
-                            state: server_api::WorkerRemovalState::Waiting,
-                            phase: server_api::WorkerRemovalPhase::InputHandoff,
-                            cause: Some(server_api::WorkerRemovalCause::JobPending),
-                        }),
-                    );
-                    Ok(())
-                }
-                1 => {
-                    // Read an interrupted batch while B has no observable outcome.
-                    let mid = lookup(&api, runtime, request.clone(), &context)
-                        .await
-                        .unwrap();
-                    assert_eq!(
-                        mid.results
-                            .iter()
-                            .map(|r| r.status.as_str())
-                            .collect::<Vec<_>>(),
-                        ["waiting", "unknown", "not_started"]
-                    );
-                    assert_eq!(mid.batch_error.as_deref(), Some("execution_incomplete"));
-                    Err(Error::RuntimeControlFailed {
-                        runtime_id: runtime.into(),
-                        cause: protocol::control_failure::RuntimeControlCause::ResultUnavailable,
-                    }
-                    .into())
-                }
-                _ => panic!("dispatched untouched suffix"),
+        &request,
+        async |_, _, _, row: &mut Item| match row.target_id.as_str() {
+            id if id == request.worker_target_ids[0] => {
+                worker_result(
+                    row,
+                    Some(server_api::WorkerRemovalObservation {
+                        operation_id: "waiting-operation".into(),
+                        state: server_api::WorkerRemovalState::Waiting,
+                        phase: server_api::WorkerRemovalPhase::InputHandoff,
+                        cause: Some(server_api::WorkerRemovalCause::JobPending),
+                    }),
+                );
+                Ok(())
             }
+            id if id == request.worker_target_ids[1] => Err(Error::RuntimeControlFailed {
+                runtime_id: runtime.into(),
+                cause: protocol::control_failure::RuntimeControlCause::ResultUnavailable,
+            }
+            .into()),
+            _ => panic!("dispatched untouched suffix"),
         },
         plan(&api, runtime),
     )
@@ -336,19 +235,11 @@ async fn cleanup_batch_waiting_then_transport_loss_does_not_dispatch_suffix() {
         observed.results[0].removal.as_ref().unwrap().operation_id,
         "waiting-operation"
     );
-    assert!(!key.save(&observed, true).await.unwrap());
-    let saved = lookup(&api, runtime, request.clone(), &context)
-        .await
-        .unwrap();
-    assert_eq!(saved.results, observed.results);
-    assert_eq!(
-        execute(&api, runtime, request, &context).await.unwrap(),
-        saved
-    );
+    assert!(observed.results[1].message.contains("result_unavailable"));
 }
 
 #[tokio::test]
-async fn cleanup_batch_registry_fallback_keeps_partial_observation_on_lookup() {
+async fn cleanup_batch_registry_fallback_reports_partial_observation() {
     let root = tempfile::tempdir().unwrap();
     init_clean_git_workspace(root.path());
     let api = test_api(root.path()).await;
@@ -356,7 +247,6 @@ async fn cleanup_batch_registry_fallback_keeps_partial_observation_on_lookup() {
     seed_cleanup_workdir_for_runtime(&api, "dirty", runtime, "present", "dirty");
     let snapshot = plan(&api, runtime).await.unwrap();
     let request = ExecuteRuntimeCleanupRequest {
-        batch_id: uuid::Uuid::new_v4().to_string(),
         expected_plan_digest: snapshot.digest,
         worker_target_ids: vec![],
         workdir_target_ids: vec!["workdir:dirty".into()],
@@ -375,16 +265,13 @@ async fn cleanup_batch_registry_fallback_keeps_partial_observation_on_lookup() {
             .iter()
             .any(|d| d.code == WORKDIR_OBSERVATION_UNAVAILABLE)
     );
-    let saved = lookup(&api, runtime, request, &context).await.unwrap();
-    assert!(saved.plan_after.is_none() && saved.diagnostics.is_empty());
-    for observation in [batch, saved] {
-        assert_eq!(
-            observation.plan_after_error.as_deref(),
-            Some(WORKDIR_OBSERVATION_UNAVAILABLE)
-        );
-        assert_eq!(observation.batch_error, None);
-        assert_eq!(observation.results[0].status, "retained");
-    }
+    assert!(
+        batch
+            .diagnostics
+            .iter()
+            .any(|d| d.code == WORKDIR_OBSERVATION_UNAVAILABLE)
+    );
+    assert_eq!(batch.results[0].status, "retained");
 }
 
 struct CommitRace<'a>(&'a WorkspaceApi);
@@ -436,19 +323,8 @@ async fn cleanup_batch_provider_absence_before_commit_conflict_remains_reconcila
     seed_cleanup_workdir_for_runtime(&api, "fixture-dir", runtime, "present", "clean");
     let snapshot = plan(&api, runtime).await.unwrap();
     let candidate = &snapshot.workdirs[0];
-    let request = ExecuteRuntimeCleanupRequest {
-        batch_id: uuid::Uuid::new_v4().to_string(),
-        expected_plan_digest: snapshot.digest.clone(),
-        worker_target_ids: vec![],
-        workdir_target_ids: vec![candidate.target_id.clone()],
-        confirm_dirty_discard_target_ids: vec![],
-    };
-    let context = WorkerOperationContext::Backend;
-    let key = Receipt::authorize(&api, runtime, &request, &context)
-        .await
-        .unwrap();
     let actor = format!("runtime-cleanup:{runtime}");
-    let request_id = format!("{}:0", key.id);
+    let request_id = "fixture-request";
     let id =
         crate::workdir_removal::workdir_removal_request_id(api.workspace_id(), &actor, &request_id)
             .unwrap();
@@ -458,7 +334,6 @@ async fn cleanup_batch_provider_absence_before_commit_conflict_remains_reconcila
         .unwrap()
         .unwrap();
     let mut item = Target::Workdir(candidate).pending();
-    item.operation_id = Some(id.clone());
     let error =
         remove_bound_workdir(&api, candidate, &actor, &request_id, &CommitRace(&api)).unwrap_err();
     describe_failure(&mut item, &error);
@@ -470,29 +345,11 @@ async fn cleanup_batch_provider_absence_before_commit_conflict_remains_reconcila
         .unwrap()
         .unwrap();
     assert_eq!(child.state, WorkdirRemovalOperationState::Pending);
-    let receipt = Batch {
-        workspace_id: api.workspace_id().into(),
-        runtime_id: runtime.into(),
-        batch_id: key.id.clone(),
-        executed_at: now_registry_timestamp(),
-        results: vec![item],
-        batch_error: Some("target_failed".into()),
-        plan_after: None,
-        plan_after_error: Some("not_observed".into()),
-        diagnostics: vec![],
-    };
-    assert!(key.save(&receipt, true).await.unwrap());
-    assert_eq!(
-        lookup(&api, runtime, request.clone(), &context)
-            .await
-            .unwrap(),
-        receipt
-    );
-    api.store.upsert_workdir_registry(&original).unwrap();
-    api.config_store
-        .commit_workdir_removal_removed(&child)
+    assert!(item.message.contains(&id));
+    let retained = api
+        .store
+        .get_workdir_registry(api.workspace_id(), "fixture-dir")
+        .unwrap()
         .unwrap();
-    let saved = lookup(&api, runtime, request, &context).await.unwrap();
-    assert_eq!(saved.results[0].operation_id.as_ref(), Some(&id));
-    assert_eq!(saved.results[0].status, "deleted");
+    assert_ne!(retained.creation_selector, original.creation_selector);
 }

@@ -245,10 +245,6 @@ VALUES('w','delivery-1','{"worker_id":"old-body"}');
                     version: 157,
                     name: retire_ticket_assignments::MIGRATION_NAME.into()
                 },
-                WorkspaceSchemaMigrationStep {
-                    version: 158,
-                    name: runtime_cleanup_schema::MIGRATION_NAME.into(),
-                },
             ]
         );
         assert_eq!(snapshot(&conn), before, "preflight must be read-only");
@@ -324,10 +320,6 @@ VALUES('w','delivery-1','{"worker_id":"old-body"}');
                         WorkspaceSchemaMigrationStep {
                             version: 157,
                             name: retire_ticket_assignments::MIGRATION_NAME.into()
-                        },
-                        WorkspaceSchemaMigrationStep {
-                            version: 158,
-                            name: runtime_cleanup_schema::MIGRATION_NAME.into(),
                         },
                     ]
                 );
@@ -499,10 +491,6 @@ VALUES('w','delivery-1','{"worker_id":"old-body"}');
                         WorkspaceSchemaMigrationStep {
                             version: 157,
                             name: retire_ticket_assignments::MIGRATION_NAME.into()
-                        },
-                        WorkspaceSchemaMigrationStep {
-                            version: 158,
-                            name: runtime_cleanup_schema::MIGRATION_NAME.into(),
                         },
                     ]
                 );

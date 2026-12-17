@@ -12,8 +12,6 @@ import type {
   SubscriptionFrame,
   SubscriptionWorker,
 } from "#lib/generated/protocol.ts";
-import { get } from "svelte/store";
-import { cleanupSession } from "#lib/workspace/workers/cleanup-session.ts";
 import WorkersNavSection from "./WorkersNavSection.svelte";
 import { disposeWorkspaceWorkersStore } from "./worker-subscription";
 import {
@@ -37,24 +35,7 @@ vi.mock("#lib/workspace/multiplexer.ts", () => ({
   }),
 }));
 
-const auth = vi.hoisted(() => ({ generation: 1, account: "account-a" }));
-vi.mock("#lib/workspace/auth/session-state.ts", () => ({
-  browserSession: {
-    get verifiedGeneration() { return auth.generation; },
-    get snapshot() {
-      return { kind: "ready", value: { session: { kind: "authenticated" }, actor: { account_id: auth.account } } };
-    },
-    subscribe(listener: (snapshot: unknown) => void) {
-      listener(this.snapshot);
-      return () => {};
-    },
-  },
-}));
-
 afterEach(() => {
-  auth.generation++;
-  auth.account = "account-a";
-  sessionStorage.clear();
   cleanup();
   disposeWorkspaceWorkersStore("stop-test");
   disposeWorkspaceWorkersStore("next-test");
@@ -398,6 +379,31 @@ test.each(["switch", "dispose"] as const)(
   },
 );
 
+function deletionPlan() {
+  return {
+    workspace_id: "stop-test",
+    runtime_id: "runtime-a",
+    generated_at: "2026-10-06T00:00:00Z",
+
+    digest: "old-digest",
+    workdirs: [],
+    diagnostics: [],
+    workers: [{
+      target_id: "worker-target",
+      action: "worker_delete",
+      worker_id: "W-1",
+      runtime_worker_id: "worker-a",
+      runtime_id: "runtime-a",
+      reason: "stopped",
+      pinned: false,
+      retention_state: "normal",
+      linked_workdir_ids: [],
+      running_linked: false,
+      removal_operation_id: null,
+    }],
+  };
+}
+
 test("sidebar Delete cannot proceed to execution when its cleanup plan arrives after workspace switch", async () => {
   let resolve!: (response: Response) => void;
   const pending = new Promise<Response>((done) => {
@@ -424,7 +430,6 @@ test("sidebar Delete cannot proceed to execution when its cleanup plan arrives a
   resolve(Response.json(deletionPlan()));
   await pending;
   await new Promise((done) => setTimeout(done, 0));
-  expect(sessionStorage.length).toBe(0);
   expect(
     request.mock.calls.some(([url]) =>
       String(url).endsWith("/cleanup-executions")
@@ -432,77 +437,56 @@ test("sidebar Delete cannot proceed to execution when its cleanup plan arrives a
   ).toBe(false);
 });
 
-function deletionPlan() {
-  return {
-    workspace_id: "stop-test",
-    runtime_id: "runtime-a",
-    generated_at: "2026-10-06T00:00:00Z",
-
-    digest: "old-digest",
-    workdirs: [],
-    diagnostics: [],
-    workers: [{
-      target_id: "worker-target",
-      action: "worker_delete",
-      worker_id: "W-1",
-      runtime_worker_id: "worker-a",
-      runtime_id: "runtime-a",
-      reason: "stopped",
-      pinned: false,
-      retention_state: "normal",
-      linked_workdir_ids: [],
-      running_linked: false,
-      removal_operation_id: null,
-    }],
-  };
-}
-
-test("sidebar saves the request before dispatch and links to lookup after reload, without another Delete", async () => {
-  let body = "";
-  const request = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
-    if (String(input).endsWith("/cleanup-plan")) return Response.json(deletionPlan());
-    if (String(input).endsWith("/cleanup-executions/lookup")) {
+test.each(["waiting", "lost"])("sidebar Delete without storage: %s response never triggers another execution", async (scenario) => {
+  const denied = new Proxy({}, { get() { throw new Error("Storage denied"); } });
+  vi.stubGlobal("sessionStorage", denied);
+  vi.stubGlobal("localStorage", denied);
+  const plan = deletionPlan();
+  const diagnostics = [{ code: "workspace_cleanup_runtime_observation_unavailable", severity: "warning", message: "private-canary" }];
+  let executed = false;
+  const request = vi.fn(async (url: RequestInfo | URL, _init?: RequestInit) => {
+    if (String(url).endsWith("/cleanup-plan")) return Response.json(plan);
+    if (String(url).endsWith("/cleanup-executions")) {
+      executed = true;
+      if (scenario === "lost") throw new Error("private-canary");
       return Response.json({
-        workspace_id: "stop-test",
-        runtime_id: "runtime-a",
-        batch_id: JSON.parse(body).batch_id,
-        executed_at: "2026-12-09T00:00:01Z",
-        batch_error: "execution_incomplete",
-        results: [{ target_id: "worker-target", status: "not_started", message: "" }],
+        workspace_id: plan.workspace_id,
+        runtime_id: plan.runtime_id,
+        executed_at: plan.generated_at,
+        results: [{
+          target_id: "worker-target", action: "worker_delete", status: "accepted", message: "",
+          removal: { operation_id: "saved", state: "waiting", phase: "input_handoff", cause: "job_pending" },
+        }],
+        plan_after: { ...plan, diagnostics },
         diagnostics: [],
-      });
+      }, { status: 202 });
     }
-    if (String(input).endsWith("/cleanup-executions")) {
-      body = String(init?.body);
-      throw new Error("private transport details");
-    }
-    return new Response(null, { status: 404 });
+    if (executed) return new Response(null, { status: 503 });
+    return Response.json({ workspace_id: plan.workspace_id, items: [], limit: 10, source: "test" });
   });
   vi.stubGlobal("fetch", request);
-  const view = render(WorkersNavSection, { workspaceId: "stop-test" });
+  render(WorkersNavSection, { workspaceId: "stop-test" });
   await waitFor(() => expect(transport.listener).not.toBeNull());
   transport.listener!.onFrame(snapshot("stopped", "observed"));
   await fireEvent.click(await screen.findByRole("button", { name: "Actions for Test worker" }));
-  await fireEvent.click(screen.getByRole("menuitem", { name: "Delete" }));
-  await screen.findByRole("link", { name: "Check deletion results" });
-  expect(JSON.parse(body).expected_plan_digest).toBe("old-digest");
-  expect(JSON.parse(body).batch_id).toBeTruthy();
-  view.unmount();
-  auth.generation++;
-  render(WorkersNavSection, { workspaceId: "stop-test" });
-  const link = await screen.findByRole("link", { name: "Check deletion results" });
-  expect(link.getAttribute("href")).toBe("/w/stop-test/workers");
-  transport.listener!.onFrame(snapshot("stopped", "observed"));
-  await fireEvent.click(await screen.findByRole("button", { name: "Actions for Test worker" }));
-  expect((screen.getByRole("menuitem", { name: "Delete" }) as HTMLButtonElement).disabled).toBe(true);
-  const history = get(cleanupSession("stop-test"))!;
-  await history.lookup(get(history)[0]);
-  expect(get(history)[0].result?.status).toBe("not_started");
-  const remove = screen.getByRole("menuitem", { name: "Delete" }) as HTMLButtonElement;
-  expect(remove.disabled).toBe(true);
-  await fireEvent.click(remove);
-  expect(request.mock.calls.filter(([, init]) => init?.method === "POST").map(([url, init]) => [url, init?.body]))
-    .toEqual(["cleanup-executions", "cleanup-executions/lookup"].map((path) => [
-      `/api/w/stop-test/runtimes/runtime-a/${path}`, body,
-    ]));
+  clearWorkspaceAlerts();
+  let alerts: unknown[] = [];
+  const unsubscribe = workspaceAlerts.subscribe((value) => { alerts = value; });
+  try {
+    await fireEvent.click(screen.getByRole("menuitem", { name: "Delete" }));
+    await waitFor(() => expect(alerts).toEqual(scenario === "waiting" ? [
+      expect.objectContaining({ title: "Worker removal accepted", message: expect.stringContaining("Removal waiting") }),
+      expect.objectContaining({ level: "warning", message: expect.stringContaining("Runtime state") }),
+      expect.objectContaining({ level: "warning", title: "Worker catalog unavailable" }),
+    ] : [expect.objectContaining({ title: "Worker deletion unconfirmed", message: expect.stringContaining("No deletion response") })]));
+    expect(JSON.stringify(alerts)).not.toContain("private-canary");
+    const posts = request.mock.calls.filter(([, init]) => init?.method === "POST");
+    expect(posts).toHaveLength(1);
+    expect(JSON.parse(String(posts[0][1]?.body))).toEqual({
+      expected_plan_digest: plan.digest, worker_target_ids: ["worker-target"],
+      workdir_target_ids: [], confirm_dirty_discard_target_ids: [],
+    });
+  } finally {
+    unsubscribe();
+  }
 });

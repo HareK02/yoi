@@ -174,7 +174,7 @@ mod passkey_addition_code;
 mod workspace_members;
 use protocol::feature_initialization::FeatureInitializations;
 pub(crate) use workspace_members::require_member;
-pub(crate) const LATEST_SCHEMA_VERSION: i64 = 158;
+pub(crate) const LATEST_SCHEMA_VERSION: i64 = 157;
 #[path = "store/branch_convergence.rs"]
 mod branch_convergence;
 #[path = "store/external_workdir_owner.rs"]
@@ -196,7 +196,6 @@ mod repository_unregistration;
 #[path = "retire_assignment_routing.rs"]
 mod retire_assignment_routing;
 mod retire_ticket_assignments;
-mod runtime_cleanup_schema;
 #[path = "runtime_enrollment_store.rs"]
 mod runtime_enrollment_store;
 #[path = "store/schema_convergence.rs"]
@@ -465,11 +464,6 @@ const MIGRATIONS: &[Migration] = &[
         version: 157,
         name: retire_ticket_assignments::MIGRATION_NAME,
         apply: retire_ticket_assignments::migrate,
-    },
-    Migration {
-        version: 158,
-        name: runtime_cleanup_schema::MIGRATION_NAME,
-        apply: runtime_cleanup_schema::migrate,
     },
 ];
 
@@ -13059,7 +13053,6 @@ fn external_workdir_reconnect_deadline(now: &str) -> Result<String> {
 
 fn create_latest_workspace_schema(conn: &Connection) -> Result<()> {
     create_workspace_schema_for_ticket(conn, true)?;
-    conn.execute_batch(runtime_cleanup_schema::SCHEMA)?;
     conn.execute_batch(backend_job_result_handling::SCHEMA)?;
     backend_job_result_handling::install_notification_guard(conn)?;
     Ok(())
@@ -15768,7 +15761,6 @@ mod tests {
                 (155, job_repository_convergence::MIGRATION_NAME),
                 (156, crate::user_notifications::MIGRATION_NAME),
                 (157, retire_ticket_assignments::MIGRATION_NAME),
-                (158, runtime_cleanup_schema::MIGRATION_NAME),
             ]);
             names.sort_by_key(|(v, _)| *v);
             for (version, name) in names.into_iter().filter(|(v, _)| *v > baseline_version) {
@@ -16198,9 +16190,6 @@ mod tests {
         }
         if version >= 156 {
             crate::user_notifications::migrate(&conn).unwrap();
-        }
-        if version >= 157 {
-            retire_ticket_assignments::migrate(&conn).unwrap();
         }
         storage_formats::verify_history(&conn, version).unwrap();
     }

@@ -1,172 +1,14 @@
-//! Browser cleanup owns dispatch receipts, not a second removal state machine.
-//! Only the insert winner can dispatch. An interrupted batch is never resumed:
-//! each admitted target may have run; the untouched suffix has not. Bind the
-//! exact child under the removal lock before effects, so a lost reply can be
-//! reconciled without inferring success from absence or a newer operation.
+//! Cleanup is a single pass, not a resumable operation. Report the evidence
+//! available in this response. Only the individual removals own durable state.
 use super::*;
-use rusqlite::{OptionalExtension, params};
 use server_api::{
     CleanupWorkdirCandidate, RuntimeCleanupExecutionResponse as Batch,
     RuntimeCleanupExecutionResult as Item,
 };
 
-#[derive(Clone)]
-struct Receipt {
-    store: Arc<crate::SqliteWorkspaceStore>,
-    workspace: String,
-    id: String,
-    fingerprint: String,
-}
-
-impl Receipt {
-    async fn authorize(
-        api: &WorkspaceApi,
-        runtime: &str,
-        request: &ExecuteRuntimeCleanupRequest,
-        context: &WorkerOperationContext,
-    ) -> ApiResult<Self> {
-        let source = match context {
-            WorkerOperationContext::WorkerControl { .. } => return Err(Error::WorkspacePermissionDenied(
-                "Worker control uses target-bound WorkerRemove authority, not aggregate cleanup".into(),
-            ).into()),
-            WorkerOperationContext::Browser { source, .. } => Some(source.namespace()),
-            #[cfg(test)]
-            WorkerOperationContext::Backend => None,
-        };
-        context.authorize_workspace(api).await?;
-        if !uuid::Uuid::parse_str(&request.batch_id)
-            .is_ok_and(|id| id.to_string() == request.batch_id)
-        {
-            return Err(Error::InvalidInput("Canonical cleanup batch UUID required".into()).into());
-        }
-        let bytes = serde_json::to_vec(&(api.workspace_id(), runtime, source, request))
-            .expect("cleanup identity contains only strings");
-        Ok(Self {
-            store: api.config_store.clone(),
-            workspace: api.workspace_id().to_owned(),
-            id: request.batch_id.clone(),
-            fingerprint: Sha256::digest(bytes)
-                .iter()
-                .map(|byte| format!("{byte:02x}"))
-                .collect(),
-        })
-    }
-
-    async fn load(&self, api: &WorkspaceApi) -> ApiResult<Option<Batch>> {
-        let key = self.clone();
-        let api = api.clone();
-        self.store.db_executor().run(move || -> Result<_> {
-            let json: Option<String> = key.store.with_conn(|db| Ok(db.query_row(
-                "SELECT receipt_json FROM runtime_cleanup_receipts WHERE workspace_id=? AND batch_id=? AND fingerprint=?",
-                params![key.workspace,key.id,key.fingerprint], |row|row.get(0)).optional()?))?;
-            let Some(json) = json else { return Ok(None) };
-            let mut batch:Batch=serde_json::from_str(&json).map_err(|_| Error::Store("Invalid cleanup receipt".into()))?;
-            for item in &mut batch.results {
-                if matches!(item.status.as_str(), "unknown"|"waiting"|"held") && reconcile(&api,&batch.runtime_id,item).is_err() {
-                    item.message.push_str(" Child observation unavailable.");
-                }
-            }
-            Ok(Some(batch))
-        }).await.map_err(Into::into)
-    }
-
-    async fn save(&self, batch: &Batch, reserve: bool) -> Result<bool> {
-        let json = serde_json::to_string(batch)
-            .map_err(|_| Error::Store("Invalid cleanup receipt".into()))?;
-        let key = self.clone();
-        self.store.db_executor().run(move || key.store.with_conn(|db| {
-            let sql=if reserve {
-                "INSERT INTO runtime_cleanup_receipts(workspace_id,batch_id,fingerprint,receipt_json) VALUES(?1,?2,?3,?4) ON CONFLICT(workspace_id,batch_id) DO NOTHING"
-            } else {
-                "UPDATE runtime_cleanup_receipts SET receipt_json=?4 WHERE workspace_id=?1 AND batch_id=?2 AND fingerprint=?3"
-            };
-            Ok(db.execute(sql,params![key.workspace,key.id,key.fingerprint,json])?==1)
-        })).await
-    }
-}
-
-#[derive(Clone)]
-pub(super) struct ChildBinding {
-    key: Receipt,
-    index: usize,
-    worker: RuntimeWorkerRef,
-    operation: Arc<std::sync::OnceLock<String>>,
-}
-
-impl ChildBinding {
-    pub(super) fn bind(&self, plan: &crate::retention::WorkerRemovalPlan) -> Result<()> {
-        let key = &self.key;
-        let path = format!("$.results[{}]", self.index);
-        if key.workspace!=plan.workspace_id || self.worker!=plan.worker || !key.store.with_conn(|db| Ok(db.execute(
-            "UPDATE runtime_cleanup_receipts SET receipt_json=json_set(receipt_json,?4||'.operation_id',?5)
-             WHERE workspace_id=?1 AND batch_id=?2 AND fingerprint=?3
-               AND json_extract(receipt_json,?4||'.status')='unknown'
-               AND json_extract(receipt_json,?4||'.operation_id') IS NULL",
-            params![key.workspace,key.id,key.fingerprint,path,plan.operation_id])?==1))? {
-            return Err(Error::Store("Cleanup child binding changed".into()));
-        }
-        self.operation
-            .set(plan.operation_id.clone())
-            .map_err(|_| Error::Store("Cleanup child already bound".into()))
-    }
-}
-
-fn reconcile(api: &WorkspaceApi, runtime: &str, item: &mut Item) -> Result<()> {
-    let Some(id) = &item.operation_id else {
-        return Ok(());
-    };
-    if item.action == Some(CleanupTargetKind::WorkerDelete) {
-        let worker_id = item
-            .target_id
-            .strip_prefix(&format!("worker:{}:", encode_path_segment(runtime)))
-            .ok_or_else(|| Error::Store("Invalid cleanup worker".into()))?;
-        parse_runtime_worker_id_for_registry(worker_id).map_err(|e| e.error)?;
-        let worker = RuntimeWorkerRef::new(runtime, worker_id);
-        if let Some(plan) = api
-            .config_store
-            .recover_worker_removal_plan(api.workspace_id(), &worker)
-            .map_err(|_| Error::Store("Cleanup child unavailable".into()))?
-            && plan.operation_id == *id
-        {
-            if plan.state == crate::retention::WorkerRemovalPlanState::Succeeded {
-                worker_result(item, None);
-            } else if let Some(obs) = subjektiv_journal::removal_observation(api, &worker)?
-                && obs.operation_id == *id
-            {
-                worker_result(item, Some(obs));
-            }
-        }
-    } else if let Some(child) = api
-        .config_store
-        .get_workdir_removal_operation(api.workspace_id(), id)?
-        && child.runtime_id == runtime
-        && child.source_actor == format!("runtime-cleanup:{runtime}")
-        && child.reason == format!("cleanup target {}", item.target_id)
-        && item.target_id == format!("workdir:{}", child.working_directory_id)
-        && child.disposition.is_some()
-    {
-        workdir_result(item, workdir_removal_response(&child));
-    }
-    Ok(())
-}
-
-pub(super) async fn lookup(
-    api: &WorkspaceApi,
-    runtime: &str,
-    request: ExecuteRuntimeCleanupRequest,
-    context: &WorkerOperationContext,
-) -> ApiResult<Batch> {
-    let key = Receipt::authorize(api, runtime, &request, context).await?;
-    let saved = key.load(api).await?.ok_or_else(|| {
-        cleanup_api_error(
-            runtime,
-            "workspace_cleanup_receipt_unavailable",
-            "No matching cleanup receipt. Do not repeat the removal.",
-        )
-    })?;
-    context.authorize_workspace(api).await?;
-    Ok(saved)
-}
+pub(super) const WORKDIR_OBSERVATION_UNAVAILABLE: &str =
+    "workspace_cleanup_runtime_observation_unavailable";
+const PLAN_UNAVAILABLE: &str = "workspace_cleanup_plan_unavailable";
 
 async fn plan(api: &WorkspaceApi, runtime: &str) -> ApiResult<RuntimeCleanupPlanResponse> {
     let owner = api.clone();
@@ -187,38 +29,33 @@ fn selection<'a>(
     snapshot: &'a RuntimeCleanupPlanResponse,
     request: &'a ExecuteRuntimeCleanupRequest,
 ) -> ApiResult<Vec<Target<'a>>> {
-    let workers = &request.worker_target_ids;
-    let workdirs = &request.workdir_target_ids;
-    if workers.len() + workdirs.len() > 1000
-        || workers.iter().chain(workdirs).collect::<HashSet<_>>().len()
-            != workers.len() + workdirs.len()
-    {
-        return Err(
-            Error::InvalidInput("Expected at most 1000 distinct cleanup targets".into()).into(),
-        );
+    // Preserve plan order and the original de-duplication. Only IDs absent
+    // from their requested kind are left after matching the two lists.
+    let mut workers: std::collections::BTreeSet<_> = request
+        .worker_target_ids
+        .iter()
+        .map(String::as_str)
+        .collect();
+    let mut workdirs: std::collections::BTreeSet<_> = request
+        .workdir_target_ids
+        .iter()
+        .map(String::as_str)
+        .collect();
+    if !workers.is_disjoint(&workdirs) {
+        return Err(Error::InvalidInput("Ambiguous cleanup target kind".into()).into());
     }
     let mut selected = Vec::new();
     for candidate in &snapshot.workers {
-        if workers.contains(&candidate.target_id) {
+        if workers.remove(candidate.target_id.as_str()) {
             selected.push(Target::Worker(candidate));
         }
     }
     for candidate in &snapshot.workdirs {
-        if workdirs.contains(&candidate.target_id) {
+        if workdirs.remove(candidate.target_id.as_str()) {
             selected.push(Target::Workdir(candidate));
         }
     }
-    for id in workers
-        .iter()
-        .filter(|id| !snapshot.workers.iter().any(|c| c.target_id == **id))
-        .chain(
-            workdirs
-                .iter()
-                .filter(|id| !snapshot.workdirs.iter().any(|c| c.target_id == **id)),
-        )
-    {
-        selected.push(Target::Missing(id));
-    }
+    selected.extend(workers.into_iter().chain(workdirs).map(Target::Missing));
     Ok(selected)
 }
 
@@ -240,7 +77,6 @@ impl Target<'_> {
             }
             .into(),
             removal: None,
-            operation_id: None,
         }
     }
 }
@@ -251,19 +87,26 @@ pub(super) async fn execute(
     request: ExecuteRuntimeCleanupRequest,
     context: &WorkerOperationContext,
 ) -> ApiResult<Batch> {
-    let key = Receipt::authorize(api, runtime, &request, context).await?;
-    if let Some(saved) = key.load(api).await? {
-        context.authorize_workspace(api).await?;
-        return Ok(saved);
+    if matches!(context, WorkerOperationContext::WorkerControl { .. }) {
+        return Err(Error::WorkspacePermissionDenied(
+            "Worker control uses target-bound WorkerRemove authority, not aggregate cleanup".into(),
+        )
+        .into());
     }
+    context.authorize_workspace(api).await?;
     let snapshot = plan(api, runtime).await?;
+    if request.expected_plan_digest != snapshot.digest {
+        return Err(cleanup_api_error(
+            runtime,
+            "workspace_cleanup_plan_stale",
+            "cleanup candidates or blockers changed; refresh the preview before executing",
+        ));
+    }
     dispatch(
         api,
-        runtime,
-        request,
         context,
-        key,
         &snapshot,
+        &request,
         remove_worker,
         plan(api, runtime),
     )
@@ -272,190 +115,97 @@ pub(super) async fn execute(
 
 async fn dispatch(
     api: &WorkspaceApi,
-    runtime: &str,
-    request: ExecuteRuntimeCleanupRequest,
     context: &WorkerOperationContext,
-    key: Receipt,
     snapshot: &RuntimeCleanupPlanResponse,
+    request: &ExecuteRuntimeCleanupRequest,
     worker_action: impl AsyncFn(
         &WorkspaceApi,
         &WorkerOperationContext,
         &CleanupWorkerCandidate,
-        ChildBinding,
         &mut Item,
     ) -> ApiResult<()>,
     observe: impl Future<Output = ApiResult<RuntimeCleanupPlanResponse>>,
 ) -> ApiResult<Batch> {
-    let targets = selection(snapshot, &request)?;
-    let stale = request.expected_plan_digest != snapshot.digest;
-    let mut batch = Batch {
-        batch_id: key.id.clone(),
-        workspace_id: key.workspace.clone(),
-        runtime_id: runtime.to_owned(),
-        executed_at: now_registry_timestamp(),
-        results: targets.iter().map(Target::pending).collect(),
-        batch_error: Some("execution_incomplete".into()),
-        plan_after: None,
-        plan_after_error: Some("not_observed".into()),
-        diagnostics: vec![],
-    };
-    if stale {
-        batch.batch_error = Some("workspace_cleanup_plan_stale".into());
-        for row in &mut batch.results {
-            row.action = None;
-            row.message = "Preview changed before admission".into();
-        }
-    }
-    context.authorize_workspace(api).await?;
-    if !key.save(&batch, true).await? {
-        return lookup(api, runtime, request, context).await;
-    }
-    if stale {
-        return Err(cleanup_api_error(
-            runtime,
-            "workspace_cleanup_plan_stale",
-            "cleanup candidates or blockers changed; refresh the preview before executing",
-        ));
-    }
-    let mut failure = None;
-    for (index, target) in targets.iter().enumerate() {
-        if matches!(target, Target::Missing(_)) {
-            batch.batch_error = Some("workspace_cleanup_target_not_executed".into());
-            break;
-        }
-        context.authorize_workspace(api).await?;
-        let mut item = batch.results[index].clone();
-        item.status = "unknown".into();
-        item.message = "Removal outcome unconfirmed; do not resend".into();
-        let request_id = format!("{}:{index}", key.id);
-        let requester = format!("runtime-cleanup:{runtime}");
-        if matches!(
-            item.action,
-            Some(CleanupTargetKind::WorkdirCleanCleanup | CleanupTargetKind::WorkdirRecordDelete)
-        ) {
-            item.operation_id = Some(crate::workdir_removal::workdir_removal_request_id(
-                &key.workspace,
-                &requester,
-                &request_id,
-            )?);
-        }
-        let previous = std::mem::replace(&mut batch.results[index], item);
-        if !matches!(key.save(&batch, false).await, Ok(true)) {
-            batch.results[index] = previous;
-            batch.batch_error = Some("receipt_unavailable".into());
-            context.authorize_workspace(api).await?;
-            return Ok(batch);
-        }
-        let item = &mut batch.results[index];
+    let targets = selection(snapshot, request)?;
+    let mut results: Vec<_> = targets.iter().map(Target::pending).collect();
+    for (target, item) in targets.iter().zip(&mut results) {
         let outcome = match target {
-            Target::Worker(candidate) => {
-                let binding = ChildBinding {
-                    key: key.clone(),
-                    index,
-                    worker: RuntimeWorkerRef::new(runtime, &candidate.runtime_worker_id),
-                    operation: Default::default(),
-                };
-                let result = worker_action(api, context, candidate, binding.clone(), item).await;
-                item.operation_id = binding.operation.get().cloned();
-                result
+            Target::Worker(c) => worker_action(api, context, c, item).await,
+            Target::Workdir(c) => {
+                context.authorize_workspace(api).await?;
+                remove_workdir(api, c, item).await
             }
-            Target::Workdir(candidate) => {
-                remove_workdir(api, candidate, requester, request_id, item).await
-            }
-            Target::Missing(_) => unreachable!(),
+            Target::Missing(_) => continue,
         };
         if let Err(error) = outcome {
+            // Preserve the existing one-target error contract, including
+            // managed Workdir conflicts with typed stage and correlation.
+            if targets.len() == 1 {
+                context.authorize_workspace(api).await?;
+                if let Error::RuntimeControlFailed {
+                    cause:
+                        cause @ (protocol::control_failure::RuntimeControlCause::RemovalBlocked
+                        | protocol::control_failure::RuntimeControlCause::RemovalNotStopped),
+                    ..
+                } = error.error
+                {
+                    let response = worker_remove_control_response(cause);
+                    return Err(cleanup_api_error(
+                        &snapshot.runtime_id,
+                        "workspace_cleanup_worker_removal_rejected",
+                        &response.body,
+                    ));
+                }
+                return Err(error);
+            }
             describe_failure(item, &error.error);
-            batch.batch_error = Some("target_failed".into());
-            failure = Some(error);
             break;
         }
-        // Do not wait for the next target's authorization or an inventory read
-        // before checkpointing a returned result (including a local retention).
-        if index + 1 < targets.len() && !matches!(key.save(&batch, false).await, Ok(true)) {
-            batch.batch_error = Some("receipt_unavailable".into());
-            context.authorize_workspace(api).await?;
-            return Ok(batch);
-        }
-    }
-    if batch.batch_error.as_deref() == Some("execution_incomplete") {
-        batch.batch_error = batch
-            .results
-            .iter()
-            .any(|i| matches!(i.status.as_str(), "attention_required" | "unknown"))
-            .then(|| "target_attention_required".to_owned());
-    }
-    if !matches!(key.save(&batch, false).await, Ok(true)) {
-        batch.batch_error = Some("receipt_unavailable".into());
-        context.authorize_workspace(api).await?;
-        return Ok(batch);
     }
     context.authorize_workspace(api).await?;
-    // Keep the original single-target Problem Details and logging contracts.
-    // The same request also has a read-only receipt, even for these failures.
-    if batch.results.len() == 1
-        && let Some(error) = failure
-    {
-        if let Error::RuntimeControlFailed {
-            cause:
-                cause @ (protocol::control_failure::RuntimeControlCause::RemovalBlocked
-                | protocol::control_failure::RuntimeControlCause::RemovalNotStopped),
-            ..
-        } = error.error
-        {
-            let response = worker_remove_control_response(cause);
-            return Err(cleanup_api_error(
-                runtime,
-                "workspace_cleanup_worker_removal_rejected",
-                &response.body,
-            ));
+    let (plan_after, mut diagnostics) = match observe.await {
+        Ok(plan) => {
+            let diagnostics = plan.diagnostics.clone();
+            (Some(plan), diagnostics)
         }
-        return Err(error);
-    }
-    let observation = observe.await;
-    finish_observation(&key, &mut batch, observation).await;
-    context.authorize_workspace(api).await?;
-    Ok(batch)
-}
-
-pub(super) const WORKDIR_OBSERVATION_UNAVAILABLE: &str =
-    "workspace_cleanup_runtime_observation_unavailable";
-
-async fn finish_observation(
-    key: &Receipt,
-    batch: &mut Batch,
-    observation: ApiResult<RuntimeCleanupPlanResponse>,
-) {
-    // A receipt must not replay an old inventory as if it were current.
-    batch.plan_after_error = match &observation {
-        Ok(snapshot) => snapshot
-            .diagnostics
-            .iter()
-            .any(|d| d.code == WORKDIR_OBSERVATION_UNAVAILABLE)
-            .then(|| WORKDIR_OBSERVATION_UNAVAILABLE.into()),
-        Err(err) => Some(
-            match &err.error {
-                Error::Store(_) => "cleanup_plan_store_unavailable",
-                Error::RuntimeControlFailed { cause, .. } => cause.reason(),
-                _ => "cleanup_plan_unavailable",
-            }
-            .into(),
-        ),
+        Err(error) => {
+            let reason = match &error.error {
+                Error::Store(_) => "storage unavailable",
+                Error::RuntimeControlFailed { cause, .. } => cause.explanation(),
+                _ => "inventory could not be rebuilt",
+            };
+            (
+                None,
+                vec![server_api::Diagnostic {
+                    code: PLAN_UNAVAILABLE.into(),
+                    severity: server_api::DiagnosticSeverity::Warning,
+                    message: format!("Post-cleanup plan unavailable: {reason}"),
+                }],
+            )
+        }
     };
-    if !matches!(key.save(batch, false).await, Ok(true)) {
-        batch.batch_error = Some("observation_receipt_unavailable".into());
+    if targets.iter().any(|t| matches!(t, Target::Missing(_))) {
+        diagnostics.push(server_api::Diagnostic {
+            code: "workspace_cleanup_target_not_executed".into(),
+            severity: server_api::DiagnosticSeverity::Warning,
+            message: "Selected targets missing from the verified plan were not executed".into(),
+        });
     }
-    if let Ok(plan) = observation {
-        batch.diagnostics = plan.diagnostics.clone();
-        batch.plan_after = Some(plan);
-    }
+    context.authorize_workspace(api).await?;
+    Ok(Batch {
+        workspace_id: snapshot.workspace_id.clone(),
+        runtime_id: snapshot.runtime_id.clone(),
+        executed_at: now_registry_timestamp(),
+        results,
+        plan_after,
+        diagnostics,
+    })
 }
 
 async fn remove_worker(
     api: &WorkspaceApi,
     context: &WorkerOperationContext,
     c: &CleanupWorkerCandidate,
-    child: ChildBinding,
     item: &mut Item,
 ) -> ApiResult<()> {
     if let Some(reason) = &c.blocking_reason {
@@ -473,11 +223,21 @@ async fn remove_worker(
         ));
     }
     parse_runtime_worker_id_for_registry(&c.runtime_worker_id)?;
-    let worker = child.worker.clone();
+    let worker = RuntimeWorkerRef::new(&c.runtime_id, &c.runtime_worker_id);
     let result = WorkspaceWorker::resolve_async(api, &worker.runtime_id, &worker.worker_id)
         .await?
-        .delete_cleanup_target(context, c, Some(child))
+        .delete_from_plan(context, c)
         .await?;
+    if result.runtime_id != worker.runtime_id
+        || result.worker_id != worker.worker_id
+        || matches!((&c.removal_operation_id,&result.operation_id),(Some(expected),Some(actual)) if expected!=actual)
+    {
+        return Err(Error::RuntimeControlFailed {
+            runtime_id: c.runtime_id.clone(),
+            cause: protocol::control_failure::RuntimeControlCause::InvalidResponse,
+        }
+        .into());
+    }
     if result.removed {
         api.workdir_session_locks
             .lock()
@@ -508,8 +268,6 @@ fn worker_result(item: &mut Item, removal: Option<server_api::WorkerRemovalObser
 async fn remove_workdir(
     api: &WorkspaceApi,
     c: &CleanupWorkdirCandidate,
-    requester: String,
-    request_id: String,
     item: &mut Item,
 ) -> ApiResult<()> {
     if let Some(reason) = &c.blocking_reason {
@@ -542,8 +300,8 @@ async fn remove_workdir(
                     remove_bound_workdir(
                         &owner,
                         &c,
-                        &requester,
-                        &request_id,
+                        &format!("runtime-cleanup:{}", c.runtime_id),
+                        &uuid::Uuid::now_v7().to_string(),
                         owner.runtime.as_ref(),
                     )
                 })
@@ -595,8 +353,7 @@ fn remove_bound_workdir(
     {
         return Err(denied());
     }
-    // The store checks the materialization fingerprint, request and all
-    // authority guards in the reservation transaction, including on replay.
+    // Reservation validates the request and the materialization under the writer lock.
     let child = api
         .config_store
         .reserve_workdir_removal_operation(&intent)
@@ -609,12 +366,15 @@ fn remove_bound_workdir(
     {
         return Err(denied());
     }
-    run_workdir_removal(api,child,false,provider,|child| {
-        api.config_store.commit_workdir_removal_removed(child).map_err(|_|Error::RuntimeOperationFailed{
-            runtime_id:c.runtime_id.clone(), code:PROVIDER_CONFIRMED.into(),
-            message:"Provider confirmed absence; Backend metadata commit is unconfirmed. Check the original operation.".into(),
+    run_workdir_removal(api, child, false, provider, |child| {
+        api.config_store.commit_workdir_removal_removed(child).map_err(|_| {
+            Error::RuntimeOperationFailed {
+                runtime_id: c.runtime_id.clone(),
+                code: PROVIDER_CONFIRMED.into(),
+                message: format!("Provider confirmed absence; Backend metadata commit unconfirmed for operation {}.",child.operation_id),
+            }
         })
-    }).map(|child|workdir_removal_response(&child))
+    }).map(|child| workdir_removal_response(&child))
 }
 
 fn workdir_result(item: &mut Item, result: WorkingDirectoryRemovalResponse) {
@@ -694,13 +454,22 @@ fn describe_failure(item: &mut Item, error: &Error) {
         Error::RuntimeOperationFailed { code, .. }
             if code == RESERVATION_DENIED || code == "workspace_cleanup_workdir_blocked" =>
         {
-            item.operation_id = None;
             (true, code.clone())
         }
-        Error::RuntimeOperationFailed { code, .. } if code.starts_with("workspace_cleanup_") => (
-            code != "workspace_cleanup_worker_removal_failed",
-            code.clone(),
-        ),
+        Error::RuntimeOperationFailed { code, .. }
+            if matches!(
+                code.as_str(),
+                "workspace_cleanup_worker_blocked"
+                    | "workspace_cleanup_worker_pinned"
+                    | "workspace_cleanup_invalid_target_kind"
+                    | "workspace_cleanup_worker_removal_failed"
+            ) =>
+        {
+            (
+                code != "workspace_cleanup_worker_removal_failed",
+                code.clone(),
+            )
+        }
         Error::WorkdirAttachmentConflict(_) => (false, "workdir_attachment_conflict".into()),
         Error::WorkspacePermissionDenied(_) => (true, "permission_denied".into()),
         Error::UnknownWorker { .. } => (true, "worker_not_found".into()),

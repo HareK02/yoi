@@ -6,13 +6,17 @@ import {
   runtimeControlMessage,
 } from "#lib/workspace/failure/runtime-control.ts";
 import {
+  parseRuntimeCleanupExecution,
   parseRuntimeCleanupPlan,
   parseRuntimeWorkerLifecycleResult,
   parseWorkerRestoreResponse,
   type WorkdirCleanupReceipt,
 } from "#lib/workspace/api/runtime-workers.ts";
-import type { Worker } from "./types";
-import { CleanupUnconfirmed, type WorkerCleanups } from "#lib/workspace/workers/cleanup.ts";
+import type { CleanupWorkerCandidate, RuntimeCleanupPlanResponse, Worker } from "./types";
+import {
+  type WorkerDeletionOutcome,
+  workerDeletionOutcome,
+} from "#lib/workspace/workers/worker-removal.ts";
 
 type FetchFn = typeof fetch;
 type WorkerActionTarget = Pick<Worker, "runtime_id" | "worker_id" | "state">;
@@ -207,7 +211,7 @@ export function stopCleanupMessage(receipts: WorkdirCleanupReceipt[]): string {
 export function deletionErrorNotice(error: unknown, key: Worker["resource_key"]) {
   const receipt = error instanceof RuntimeControlHttpError ? error.receipt : null;
   const failure = receipt?.kind === "problem" ? receipt.problem.yoi_failure : null;
-  const unconfirmed = error instanceof CleanupUnconfirmed || failure?.reason === "removal_managed_workdir_conflict" ||
+  const unconfirmed = failure?.reason === "removal_managed_workdir_conflict" ||
     failure?.reason === "removal_store_unavailable" ||
     failure?.context.operations.some((op) =>
       op.operation === "worker_remove" && op.stage === "target_lookup"
@@ -221,26 +225,82 @@ export function deletionErrorNotice(error: unknown, key: Worker["resource_key"])
 }
 
 export async function deleteSidebarWorker(
-  cleanups: WorkerCleanups,
-  worker: WorkerActionTarget & Pick<Worker, "resource_key">,
+  workspaceId: string,
+  worker: WorkerActionTarget,
   fetchFn: FetchFn = fetch,
-  isCurrent: () => boolean = cleanups.current,
-) {
-  const workspaceId = cleanups.workspaceId;
+): Promise<WorkerDeletionOutcome> {
   const runtimePath = `/runtimes/${encodeURIComponent(worker.runtime_id)}`;
   const planResponse = await fetchFn(
     workspaceApiPath(workspaceId, `${runtimePath}/cleanup-plan`),
   );
   if (!planResponse.ok) throw await responseError(planResponse);
 
-  const plan = parseRuntimeCleanupPlan(await readBoundedJson(planResponse, 8 * 1024 * 1024));
+  const plan = parseRuntimeCleanupPlan(await planResponse.json());
   const candidate = plan.workers.find((item) =>
     item.runtime_id === worker.runtime_id &&
     item.runtime_worker_id === worker.worker_id
   );
   if (!candidate) throw new Error("Worker is not available for deletion");
-  if (candidate.blocking_reason) throw new Error(candidate.blocking_reason);
+  return executeWorkerDeletion(workspaceId, worker, plan, candidate, fetchFn);
+}
 
-  if (!isCurrent()) throw new Error("Worker action is no longer current");
-  return cleanups.execute(worker, plan, candidate, fetchFn);
+export async function executeWorkerDeletion(
+  workspaceId: string,
+  worker: WorkerActionTarget,
+  plan: RuntimeCleanupPlanResponse,
+  candidate: CleanupWorkerCandidate,
+  fetchFn: FetchFn = fetch,
+): Promise<WorkerDeletionOutcome> {
+  if (
+    plan.workspace_id !== workspaceId || plan.runtime_id !== worker.runtime_id ||
+    candidate.runtime_id !== worker.runtime_id || candidate.runtime_worker_id !== worker.worker_id ||
+    candidate.action !== "worker_delete"
+  ) throw new Error("Cleanup plan does not match the requested Worker");
+  if (candidate.blocking_reason) throw new Error(candidate.blocking_reason);
+  if (candidate.pinned || candidate.running_linked) throw new Error("Worker is protected from deletion");
+
+  let response: Response;
+  try {
+    response = await fetchFn(
+      workspaceApiPath(workspaceId, `/runtimes/${encodeURIComponent(worker.runtime_id)}/cleanup-executions`),
+      {
+        method: "POST",
+        redirect: "error",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({
+          expected_plan_digest: plan.digest,
+          worker_target_ids: [candidate.target_id],
+          workdir_target_ids: [],
+          confirm_dirty_discard_target_ids: [],
+        }),
+      },
+    );
+  } catch {
+    return { removed: false, status: "unknown", message: "No deletion response was received." };
+  }
+  if (!response.ok) throw await responseError(response, candidate);
+
+  let execution;
+  try {
+    execution = parseRuntimeCleanupExecution(await readBoundedJson(response, 8 * 1024 * 1024));
+  } catch {
+    return { removed: false, status: "unknown", message: "The deletion response could not be read safely." };
+  }
+  const [result] = execution.results;
+  if (
+    execution.workspace_id !== workspaceId || execution.runtime_id !== worker.runtime_id ||
+    execution.results.length !== 1 || result.target_id !== candidate.target_id ||
+    (result.removal && candidate.removal_operation_id != null &&
+      result.removal.operation_id !== candidate.removal_operation_id)
+  ) return workerDeletionOutcome(undefined);
+
+  const outcome = workerDeletionOutcome(result);
+  const planAfter = execution.plan_after;
+  const diagnostics = [...execution.diagnostics, ...(planAfter?.diagnostics ?? [])];
+  if (!planAfter || diagnostics.some(({ code }) => code === "workspace_cleanup_plan_unavailable")) {
+    outcome.planWarning = "The cleanup plan could not be refreshed after execution.";
+  } else if (diagnostics.some(({ code }) => code === "workspace_cleanup_runtime_observation_unavailable")) {
+    outcome.planWarning = "Runtime state was unavailable. The cleanup plan may be out of date.";
+  }
+  return outcome;
 }

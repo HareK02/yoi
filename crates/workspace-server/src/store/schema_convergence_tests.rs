@@ -251,18 +251,6 @@ mod schema_convergence_contract {
                     version: 155,
                     name: job_repository_convergence::MIGRATION_NAME.into(),
                 },
-                WorkspaceSchemaMigrationStep {
-                    version: 156,
-                    name: crate::user_notifications::MIGRATION_NAME.into(),
-                },
-                WorkspaceSchemaMigrationStep {
-                    version: 157,
-                    name: retire_ticket_assignments::MIGRATION_NAME.into(),
-                },
-                WorkspaceSchemaMigrationStep {
-                    version: 158,
-                    name: runtime_cleanup_schema::MIGRATION_NAME.into(),
-                },
             ]);
             assert_eq!(plan.migrations, expected);
             assert_eq!(snapshot(&conn), before, "dry-run changed schema{version}");

@@ -1,3 +1,4 @@
+import { pushWorkspaceAlert } from "#lib/workspace/alerts/store.ts";
 import type { RuntimeCleanupExecutionResult } from "#lib/generated/runtime-api.ts";
 import type {
   WorkerRemovalCause,
@@ -33,18 +34,29 @@ export function removalDescription(removal: WorkerRemovalObservation): string {
   }. Worker retained, not deleted.`;
 }
 
-export type WorkerDeletionOutcome =
+export type WorkerDeletionOutcome = { planWarning?: string } & (
   | { removed: true }
   | { removed: false; removal: WorkerRemovalObservation }
-  | { removed: false; status: string };
+  | { removed: false; status: "rejected" | "unknown" | "not_started"; message: string }
+);
 
 /** Cleanup status and the saved removal observation must both confirm deletion. */
 export function workerDeletionOutcome(
   result: RuntimeCleanupExecutionResult | undefined,
 ): WorkerDeletionOutcome {
-  if (result?.removal) return { removed: false, removal: result.removal };
-  if (result?.status === "deleted") return { removed: true };
-  return { removed: false, status: result?.status ?? "unknown" };
+  if (result && (result.action === "worker_delete" || result.action === undefined)) {
+    const { status, message, removal } = result;
+    if (!removal && (status === "rejected" || status === "unknown" || status === "not_started")) {
+      return { removed: false, status, message };
+    }
+    if (result.action === "worker_delete") {
+      if (removal && (status === removal.state || status === "accepted" || status === "deleted")) {
+        return { removed: false, removal };
+      }
+      if (status === "deleted") return { removed: true };
+    }
+  }
+  return { removed: false, status: "unknown", message: "The response did not confirm this Worker deletion." };
 }
 
 export function deletionNotice(outcome: WorkerDeletionOutcome): {
@@ -60,16 +72,17 @@ export function deletionNotice(outcome: WorkerDeletionOutcome): {
     };
   }
   if ("status" in outcome) {
-    const { status } = outcome;
-    const title = status === "rejected" ? "Worker deletion rejected"
-      : status === "not_started" ? "Worker deletion not started"
-      : status === "accepted" ? "Worker removal accepted"
-      : "Worker deletion unconfirmed";
+    const title = {
+      rejected: "Worker deletion rejected",
+      not_started: "Worker deletion not started",
+      unknown: "Worker deletion unconfirmed",
+    }[outcome.status];
     return {
-      level: status === "rejected" ? "error" : "warning",
+      level: "error",
       title,
-      message: status === "unknown" ? "Outcome unknown. Check the original request in Workers."
-        : `${title} (${status}).`,
+      message: outcome.status === "unknown"
+        ? (outcome.message || "Outcome unknown.") + " Check Worker state before another action. Do not repeat deletion."
+        : outcome.message || title,
     };
   }
   return {
@@ -77,4 +90,18 @@ export function deletionNotice(outcome: WorkerDeletionOutcome): {
     title: "Worker removal accepted",
     message: `${removalDescription(outcome.removal)} View Removal operation for the saved intent.`,
   };
+}
+
+export function notifyWorkerDeletion(outcome: WorkerDeletionOutcome, key?: string | null): void {
+  const notice = deletionNotice(outcome);
+  pushWorkspaceAlert(notice.level, key ? `${key}: ${notice.message}` : notice.message, { title: notice.title });
+  if (outcome.planWarning) {
+    pushWorkspaceAlert("warning", outcome.planWarning, { title: "Cleanup plan incomplete" });
+  }
+}
+
+export function notifyDeletionRefreshFailure(target: "Worker list" | "Cleanup plan"): void {
+  pushWorkspaceAlert("warning", "Reload Workers to check the latest state. Do not repeat deletion.", {
+    title: `${target} refresh failed`,
+  });
 }

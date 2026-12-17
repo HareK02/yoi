@@ -2568,7 +2568,6 @@ impl WorkerRemovalFailure {
 
 #[derive(Clone)]
 struct WorkerRemovalService {
-    cleanup_child: Option<runtime_cleanup::ChildBinding>,
     workspace_id: String,
     journal_storage: crate::WorkspaceFeatureStorage,
     journal_registration: crate::RegisteredFeature,
@@ -2587,7 +2586,6 @@ struct WorkerRemovalService {
 impl WorkerRemovalService {
     fn new(api: &WorkspaceApi) -> Self {
         Self {
-            cleanup_child: None,
             workspace_id: api.config.workspace_id.clone(),
             worker_authority: subject_authorization::WorkerAuthorityView::from(api),
             journal_storage: api.feature_storage.clone(),
@@ -3162,9 +3160,6 @@ impl WorkerRemovalService {
                 "Saved Worker removal changed or disappeared; refresh the cleanup plan",
             ));
         }
-        if let (Some(child), Some(plan)) = (&self.cleanup_child, &recovered_plan) {
-            child.bind(plan)?;
-        }
         let expected_removal = job_cleanup_owner
             .map(|owner| {
                 owner
@@ -3426,9 +3421,6 @@ impl WorkerRemovalService {
             Ok(plan) => plan,
             Err(error) => return WorkerRemovalFailure::before_retention_response(error),
         };
-        if let Some(child) = &self.cleanup_child {
-            child.bind(&plan)?;
-        }
         // A Blocked diagnostic plan cannot pass prepare and has no Runtime child.
         // Keep continuity pinned for every executable/uncertain child, not a Hold.
         if let Some(owner) = job_cleanup_owner
@@ -9110,9 +9102,6 @@ fn generated_workspace_contract_router(service: ServerApiContractService) -> Rou
         .merge(server_api::server_api_axum::runtime_cleanup_execute(
             service.clone(),
         ))
-        .merge(server_api::server_api_axum::runtime_cleanup_lookup(
-            service.clone(),
-        ))
         .merge(server_api::server_api_axum::runtime_worker_input_alias(
             service.clone(),
         ))
@@ -13150,25 +13139,6 @@ impl server_api::ServerApi for ServerApiContractService {
         validate_workspace_scope(&api, &workspace_id)
             .map_err(ApiError::into_repository_api_error)?;
         execute_runtime_cleanup_with_context(&api, &runtime_id, request, &operation_context)
-            .await
-            .map_err(ApiError::into_repository_api_error)
-    }
-
-    async fn runtime_cleanup_lookup(
-        &self,
-        context: server_api::ServerRequestContext,
-        workspace_id: String,
-        runtime_id: String,
-        request: server_api::ExecuteRuntimeCleanupRequest,
-    ) -> std::result::Result<
-        server_api::RuntimeCleanupExecutionResponse,
-        server_api::RepositoryApiError,
-    > {
-        let api = self.workspace_api()?.clone();
-        let operation_context = WorkerOperationContext::from_request_async(&api, &context).await?;
-        validate_workspace_scope(&api, &workspace_id)
-            .map_err(ApiError::into_repository_api_error)?;
-        runtime_cleanup::lookup(&api, &runtime_id, request, &operation_context)
             .await
             .map_err(ApiError::into_repository_api_error)
     }
@@ -40311,7 +40281,7 @@ mod tests {
     mod worker_drive_tests;
     mod worker_launch_policy_api_tests;
     mod worker_list_tests;
-    pub(super) mod worker_operations_tests;
+    mod worker_operations_tests;
     mod worker_protocol_tests;
     mod worker_registry_access_tests;
     mod workspace_admission_tests;
@@ -65069,7 +65039,6 @@ mod tests {
         // Change the candidate set after preview, without changing the requested target.
         seed_cleanup_worker(&api, 2, "normal");
         let stale = ExecuteRuntimeCleanupRequest {
-            batch_id: uuid::Uuid::new_v4().to_string(),
             expected_plan_digest: plan.digest.clone(),
             worker_target_ids: vec![target.clone()],
             workdir_target_ids: Vec::new(),
@@ -65086,7 +65055,6 @@ mod tests {
         let refreshed = build_runtime_cleanup_plan(&api, "runtime-test").unwrap();
         assert_ne!(plan.digest, refreshed.digest);
         let pinned = ExecuteRuntimeCleanupRequest {
-            batch_id: uuid::Uuid::new_v4().to_string(),
             expected_plan_digest: refreshed.digest,
             worker_target_ids: vec![target],
             workdir_target_ids: Vec::new(),
@@ -65307,7 +65275,6 @@ mod tests {
             .find(|candidate| candidate.worker_id == worker_id)
             .unwrap();
         let request = ExecuteRuntimeCleanupRequest {
-            batch_id: uuid::Uuid::new_v4().to_string(),
             expected_plan_digest: plan.digest,
             worker_target_ids: vec![candidate.target_id.clone()],
             workdir_target_ids: Vec::new(),
@@ -65511,7 +65478,6 @@ mod tests {
             .target_id
             .clone();
         let missing_confirmation = ExecuteRuntimeCleanupRequest {
-            batch_id: uuid::Uuid::new_v4().to_string(),
             expected_plan_digest: plan.digest.clone(),
             worker_target_ids: Vec::new(),
             workdir_target_ids: vec![dirty_target],
@@ -65528,7 +65494,6 @@ mod tests {
                 .is_some()
         );
         let delete_removed = ExecuteRuntimeCleanupRequest {
-            batch_id: uuid::Uuid::new_v4().to_string(),
             expected_plan_digest: plan.digest,
             worker_target_ids: Vec::new(),
             workdir_target_ids: vec![removed_target],

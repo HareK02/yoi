@@ -196,7 +196,6 @@ async fn cleanup_retention_failures_preserve_cause_on_execution_and_recovery() {
             operation_id.as_ref()
         );
         let request = ExecuteRuntimeCleanupRequest {
-            batch_id: uuid::Uuid::new_v4().to_string(),
             expected_plan_digest: plan.digest,
             worker_target_ids: vec![candidate.target_id.clone()],
             workdir_target_ids: Vec::new(),
@@ -219,23 +218,6 @@ async fn cleanup_retention_failures_preserve_cause_on_execution_and_recovery() {
             .recover_worker_removal_execution(TEST_WORKSPACE_ID, &worker)
             .unwrap()
             .unwrap();
-        let (lookup_status, saved, _) = request_with_logs(
-            app.clone(),
-            Request::builder()
-                .method(Method::POST)
-                .uri(format!("{path}/lookup"))
-                .header(CONTENT_TYPE, "application/json")
-                .body(Body::from(serde_json::to_vec(&request).unwrap()))
-                .unwrap(),
-        )
-        .await;
-        assert_eq!(lookup_status, StatusCode::OK, "{saved}");
-        assert_eq!(saved["batch_id"], request.batch_id);
-        let row = &saved["results"][0];
-        assert_eq!(row["operation_id"], prepared.plan.operation_id);
-        assert_eq!(row["status"], "unknown");
-        assert_eq!(row["message"], "runtime_retention_failed");
-        assert!(!saved.to_string().contains(runtime_root.to_str().unwrap()));
         if let Some(previous) = &operation_id {
             assert_eq!(previous, &prepared.plan.operation_id);
         } else {
@@ -323,7 +305,6 @@ async fn cleanup_retention_failures_preserve_cause_on_execution_and_recovery() {
     );
 
     let request = ExecuteRuntimeCleanupRequest {
-        batch_id: uuid::Uuid::new_v4().to_string(),
         expected_plan_digest: plan.digest,
         worker_target_ids: vec![candidate.target_id.clone()],
         workdir_target_ids: Vec::new(),

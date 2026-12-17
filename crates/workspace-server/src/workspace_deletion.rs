@@ -75,7 +75,6 @@ const WORKSPACE_DELETION_PURGE_TABLES: &[&str] = &[
     "typed_ticket_resources",
     "ticket_objective_origins",
     "repositories",
-    "runtime_cleanup_receipts",
     "runtime_removal_operations",
     "repository_secret_audit_events",
     "repository_secret_operations",

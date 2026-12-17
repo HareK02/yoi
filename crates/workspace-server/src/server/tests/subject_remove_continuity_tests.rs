@@ -207,7 +207,6 @@ async fn subject_successor_keeps_children_after_old_parent_public_cleanup_refusa
             "POST",
             &format!("{cleanup}/cleanup-executions"),
             json!({
-                "batch_id":uuid::Uuid::new_v4().to_string(),
                 "expected_plan_digest":preview["digest"],
                 "worker_target_ids":[candidate["target_id"]],
                 "workdir_target_ids":[],"confirm_dirty_discard_target_ids":[]

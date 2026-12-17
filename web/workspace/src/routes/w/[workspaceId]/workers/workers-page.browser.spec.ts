@@ -119,24 +119,7 @@ function publish(store: ReturnType<typeof catalog>, items: Worker[]) {
     catalogRefreshing: false,
   }));
 }
-const auth = vi.hoisted(() => ({ generation: 1, account: "account-a" }));
-vi.mock("#lib/workspace/auth/session-state.ts", () => ({
-  browserSession: {
-    get verifiedGeneration() { return auth.generation; },
-    get snapshot() {
-      return { kind: "ready", value: { session: { kind: "authenticated" }, actor: { account_id: auth.account } } };
-    },
-    subscribe(listener: (snapshot: unknown) => void) {
-      listener(this.snapshot);
-      return () => {};
-    },
-  },
-}));
-
 afterEach(() => {
-  auth.generation++;
-  auth.account = "account-a";
-  sessionStorage.clear();
   cleanup();
   shared.stores.clear();
   vi.clearAllMocks();
@@ -561,9 +544,8 @@ test.each(["unavailable", "observed"] as const)(
         ? Response.json({
           workspace_id: "page-test",
           runtime_id: "runtime-a",
-          batch_id: JSON.parse(String(_init?.body)).batch_id,
           executed_at: "2026-12-09T00:00:01Z",
-          results: [{ target_id: cleanupPlan.workers[0].target_id, action: "worker_delete", status: "accepted", message: "", removal }],
+          results: [{ target_id: cleanupPlan.workers[0].target_id, action: "worker_delete", status: removal.state, message: "", removal }],
           plan_after: cleanupPlan,
           diagnostics: [],
         })
@@ -584,7 +566,6 @@ test.each(["unavailable", "observed"] as const)(
     expect(operations[0][0]).toBe("/api/w/page-test/runtimes/runtime-a/cleanup-executions");
     expect(operations[0][1]?.method).toBe("POST");
     expect(JSON.parse(String(operations[0][1]?.body))).toEqual({
-      batch_id: expect.stringMatching(/^[0-9a-f-]{36}$/),
       expected_plan_digest: cleanupPlan.digest,
       worker_target_ids: [cleanupPlan.workers[0].target_id],
       workdir_target_ids: [],
@@ -783,228 +764,80 @@ test.each([
   }
 });
 
-function execution(body: string, status: string, extra = {}) {
-  const original = JSON.parse(body);
-  return Response.json({
-    batch_id: original.batch_id,
-    workspace_id: "page-test",
-    runtime_id: "runtime-a",
-    executed_at: "2026-12-09T00:00:01Z",
-    results: [{ target_id: original.worker_target_ids[0], operation_id: "op-1", status, message: "owner explanation" }],
-    diagnostics: [],
-    plan_after_error: "plan_unavailable",
-    ...extra,
-  });
-}
+test.each(["deleted", "lost", "rejected", "not_started", "unknown"])(
+  "Delete without storage preserves the %s outcome independently of observation failures",
+  async (status) => {
+    const denied = new Proxy({}, { get() { throw new Error("Storage denied"); } });
+    vi.stubGlobal("sessionStorage", denied);
+    vi.stubGlobal("localStorage", denied);
+    const store = catalog();
+    const item = worker({ pinned: false });
+    const cleanupPlan = plan();
+    const request = vi.fn(async (url: RequestInfo | URL, _init?: RequestInit) => {
+      if (String(url).endsWith("/cleanup-plan")) return Response.json(cleanupPlan);
+      if (status === "lost") throw new Error("private-canary");
+      return Response.json({
+        workspace_id: "page-test", runtime_id: "runtime-a", executed_at: cleanupPlan.generated_at,
+        results: [{ target_id: cleanupPlan.workers[0].target_id, action: "worker_delete", status, message: "Target explanation" }],
+        diagnostics: [{ code: "workspace_cleanup_plan_unavailable", severity: "warning", message: "private-canary" }],
+      });
+    });
+    vi.stubGlobal("fetch", request);
+    if (status === "deleted") shared.refresh.mockRejectedValueOnce(new Error("private-canary"));
+    render(WorkersPage, { data: data("page-test", item) });
+    publish(store, [item]);
+    let alerts: unknown[] = [];
+    const unsubscribe = workspaceAlerts.subscribe((value) => { alerts = value; });
+    try {
+      await fireEvent.click(await screen.findByRole("button", { name: "Delete Catalog worker" }));
+      const expected = status === "deleted"
+        ? expect.objectContaining({ title: "Worker deleted", level: "info", message: expect.stringContaining("W-1") })
+        : expect.objectContaining({
+          title: status === "rejected" ? "Worker deletion rejected"
+            : status === "not_started" ? "Worker deletion not started" : "Worker deletion unconfirmed",
+          message: expect.stringContaining(status === "lost" ? "No deletion response" : "Target explanation"),
+        });
+      await waitFor(() => expect(alerts).toEqual([
+        expected,
+        ...(status === "lost" ? [] : [expect.objectContaining({ level: "warning", title: "Cleanup plan incomplete" })]),
+        ...(status === "deleted" ? [expect.objectContaining({ level: "warning", title: "Worker list refresh failed" })] : []),
+      ]));
+      expect(JSON.stringify(alerts)).not.toContain("private-canary");
+      expect(request.mock.calls.map(([url]) => String(url).split("/").pop())).toEqual(["cleanup-plan", "cleanup-executions"]);
+      expect(request.mock.calls[1][1]?.method).toBe("POST");
+    } finally {
+      unsubscribe();
+    }
+  },
+);
 
-test("lost deletion response: reload with no row, check only the original request, never overwrite deletion", async () => {
+test("Delete remains confirmed when only the subsequent cleanup-plan GET fails", async () => {
   const store = catalog();
-  const endpoint = "/api/w/page-test/runtimes/runtime-a/cleanup-executions";
-  const posts: { url: string; body: string }[] = [];
-  vi.stubGlobal("fetch", vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
-    if (init?.method !== "POST") return Response.json(plan("before"));
-    const body = String(init.body);
-    posts.push({ url: String(input), body });
-    if (posts.length === 1) throw new Error("private transport details");
-    if (posts.length === 2) return execution(body, "deleted", { batch_error: "batch_interrupted" });
-    if (posts.length === 3) return execution(body, "unknown");
-    return Response.json({ message: "private response details" }, { status: 403 });
-  }));
-  const view = render(WorkersPage, { data: data() });
-  publish(store, [worker({ pinned: false })]);
-  await fireEvent.click(await screen.findByRole("button", { name: "Delete Catalog worker" }));
-  await screen.findByText(/Deletion outcome unknown/);
-  expect(screen.queryByText(/private/)).toBeNull();
-  view.unmount();
-  publish(store, []);
-  auth.generation++;
-  auth.account = "account-b";
-  const other = render(WorkersPage, { data: data() });
-  expect(screen.queryByText("Check deletion result")).toBeNull();
-  other.unmount();
-  auth.account = "account-a";
-  auth.generation++;
-  render(WorkersPage, { data: data() });
-  await screen.findByText("No Workers are visible.");
-  const check = await screen.findByRole("button", { name: "Check deletion result" });
-  expect(posts).toHaveLength(1);
-  expect(screen.getByText("digest-before")).toBeTruthy();
-  await fireEvent.click(check);
-  const status = await screen.findByRole("status");
-  await waitFor(() => expect(status.textContent).toContain("Worker deleted"));
-  expect(status.textContent).toContain("plan_unavailable");
-  expect(status.textContent).toContain("batch_interrupted");
-  expect(screen.getByText("op-1")).toBeTruthy();
-  await fireEvent.click(check);
-  await screen.findByText(/last confirmed result/);
-  expect(status.textContent).toContain("Worker deleted");
-  await fireEvent.click(check);
-  await waitFor(() => expect(posts).toHaveLength(4));
-  expect(status.textContent).toContain("Worker deleted");
-  expect(status.textContent).not.toContain("private");
-  const { body } = posts[0];
-  expect(posts).toEqual([{ url: endpoint, body }, ...Array(3).fill({ url: `${endpoint}/lookup`, body })]);
-  expect(shared.refresh).not.toHaveBeenCalled();
-});
-
-test.each([
-  ["rejected", "Worker deletion rejected"],
-  ["not_started", "Worker deletion not started"],
-  ["unknown", "Outcome unknown"],
-  ["deleted", "Worker deleted"],
-])("%s survives post-plan and catalog observation failure", async (status, expected) => {
-  const store = catalog();
-  shared.refresh.mockRejectedValueOnce(new Error("private"));
-  vi.stubGlobal("fetch", vi.fn(async (_input: RequestInfo | URL, init?: RequestInit) =>
-    init?.method === "POST" ? execution(String(init.body), status) : Response.json(plan())
-  ));
-  render(WorkersPage, { data: data() });
-  publish(store, [worker({ pinned: false })]);
-  await fireEvent.click(await screen.findByRole("button", { name: "Delete Catalog worker" }));
-  await waitFor(() => expect(shared.refresh).toHaveBeenCalledOnce());
-  const receipt = screen.getByRole("status").textContent;
-  expect(receipt).toContain(expected);
-  expect(receipt).toContain("owner explanation");
-  expect(receipt).toContain("plan_unavailable");
+  const item = worker({ pinned: false });
+  const cleanupPlan = plan();
+  const request = vi.fn()
+    .mockResolvedValueOnce(Response.json(cleanupPlan))
+    .mockResolvedValueOnce(Response.json({
+      workspace_id: "page-test", runtime_id: "runtime-a", executed_at: cleanupPlan.generated_at,
+      results: [{ target_id: cleanupPlan.workers[0].target_id, action: "worker_delete", status: "deleted", message: "" }],
+      plan_after: cleanupPlan, diagnostics: [],
+    }))
+    .mockResolvedValueOnce(new Response(null, { status: 503 }));
+  vi.stubGlobal("fetch", request);
+  render(WorkersPage, { data: data("page-test", item) });
+  publish(store, [item]);
   let alerts: unknown[] = [];
-  workspaceAlerts.subscribe((value) => { alerts = value; })();
-  expect(alerts).toContainEqual(expect.objectContaining({ level: "warning", message: expect.stringMatching(/refresh Workers/) }));
-  expect(JSON.stringify(alerts)).not.toMatch(/private|Worker deletion failed/);
-});
-
-test.each([
-  { batch_id: "other" }, { runtime_id: "other" }, { workspace_id: "other" },
-  { results: [] },
-  { results: [{ target_id: "other", status: "deleted", message: "private" }] },
-  { results: [{ target_id: "target-plan-1", action: "workdir_record_delete", status: "deleted", message: "private" }] },
-])("cleanup cannot attribute unrelated or missing results: %j", async (extra) => {
-  const store = catalog();
-  vi.stubGlobal("fetch", vi.fn(async (_input: RequestInfo | URL, init?: RequestInit) =>
-    init?.method === "POST" ? execution(String(init.body), "deleted", extra) : Response.json(plan())
-  ));
-  render(WorkersPage, { data: data() });
-  publish(store, [worker({ pinned: false })]);
-  await fireEvent.click(await screen.findByRole("button", { name: "Delete Catalog worker" }));
-  const receipt = await screen.findByRole("status");
-  await waitFor(() => expect(receipt.textContent).toMatch(/Deletion unconfirmed/));
-  expect(receipt.textContent).not.toMatch(/private|Worker deleted/);
-});
-
-test("partial post-cleanup plan shows the safe observation failure on execution and fresh lookup", async () => {
-  const store = catalog();
-  const code = "workspace_cleanup_runtime_observation_unavailable";
-  const partial = plan("after");
-  partial.diagnostics = [{ severity: "warning", code, message: "private diagnostic" }];
-  vi.stubGlobal("fetch", vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
-    if (init?.method !== "POST") return Response.json(plan());
-    return execution(String(init.body), "deleted", {
-      plan_after: String(input).endsWith("/lookup") ? undefined : partial,
-      plan_after_error: code,
-    });
-  }));
-  const view = render(WorkersPage, { data: data() });
-  publish(store, [worker({ pinned: false })]);
-  await fireEvent.click(await screen.findByRole("button", { name: "Delete Catalog worker" }));
-  const checkNotice = async () => {
-    const status = await screen.findByRole("status");
-    await waitFor(() => expect(status.textContent).toContain("Worker deleted"));
-    expect(status.textContent).toContain("Post-cleanup plan incomplete");
-    expect(status.textContent).toContain(code);
-    expect(status.textContent).not.toContain("private");
-  };
-  await checkNotice();
-  view.unmount();
-  auth.generation++;
-  render(WorkersPage, { data: data() });
-  await fireEvent.click(await screen.findByRole("button", { name: "Check deletion result" }));
-  await checkNotice();
-});
-
-test("after response loss a reserved not_started row permits only lookup until terminal", async () => {
-  const store = catalog();
-  const posts: { url: string; body: string }[] = [];
-  vi.stubGlobal("fetch", vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
-    if (init?.method !== "POST") return Response.json(plan());
-    const body = String(init.body);
-    posts.push({ url: String(input), body });
-    if (posts.length === 1) throw new Error("transport interrupted");
-    return execution(body, "not_started", {
-      batch_error: posts.length === 2 ? "execution_incomplete" : "partial",
-      plan_after_error: undefined,
-      results: [{ target_id: "target-plan-1", status: "not_started", message: "" }],
-    });
-  }));
-  const view = render(WorkersPage, { data: data() });
-  publish(store, [worker({ pinned: false })]);
-  const name = "Delete Catalog worker";
-  await fireEvent.click(await screen.findByRole("button", { name }));
-  await screen.findByText(/Deletion outcome unknown/);
-  view.unmount();
-  auth.generation++;
-  render(WorkersPage, { data: data() });
-  const check = await screen.findByRole("button", { name: "Check deletion result" });
-  const remove = await screen.findByRole("button", { name }) as HTMLButtonElement;
-  await fireEvent.click(check);
-  await screen.findByText(/batch may still run/);
-  expect(remove.disabled).toBe(true);
-  await fireEvent.click(remove);
-  await fireEvent.click(check);
-  await waitFor(() => expect(remove.disabled).toBe(false));
-  expect(screen.getByRole("status").textContent).toContain("Batch: partial");
-  const { url, body } = posts[0];
-  expect(posts).toEqual([{ url, body }, ...Array(2).fill({ url: `${url}/lookup`, body })]);
-});
-
-test("saved removal ID rejects a conflicting deleted lookup after reload, then accepts the matching result", async () => {
-  const store = catalog();
-  const before = plan();
-  before.workers[0].removal_operation_id = "saved-operation";
-  let operation = "other-operation";
-  vi.stubGlobal("fetch", vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
-    if (init?.method !== "POST") return Response.json(before);
-    if (!String(input).endsWith("/lookup")) throw new Error("transport interrupted");
-    return execution(String(init.body), "deleted", {
-      results: [{ target_id: "target-plan-1", status: "deleted", operation_id: operation, message: "" }],
-    });
-  }));
-  const view = render(WorkersPage, { data: data() });
-  publish(store, [worker({ pinned: false })]);
-  await fireEvent.click(await screen.findByRole("button", { name: "Delete Catalog worker" }));
-  await screen.findByText(/Deletion outcome unknown/);
-  view.unmount();
-  auth.generation++;
-  render(WorkersPage, { data: data() });
-  const check = await screen.findByRole("button", { name: "Check deletion result" });
-  await fireEvent.click(check);
-  await screen.findByText(/Could not verify/);
-  expect(screen.getByRole("status").textContent).not.toContain("Worker deleted");
-  expect(screen.queryByText("other-operation")).toBeNull();
-  operation = "saved-operation";
-  await fireEvent.click(check);
-  await screen.findByText(/Worker deleted/);
-});
-
-const held = { operation_id: "op-1", state: "held", phase: "awaiting_effects_end", cause: "storage_unavailable" };
-test.each([
-  [{ removal: held }, { status: "deleted", operation_id: "op-2" }, "Removal held"],
-  [{ operation_id: "op-1" }, { status: "accepted", removal: { ...held, operation_id: "op-2" } }, "Worker removal accepted"],
-  [{}, { status: "accepted", operation_id: "op-2", removal: held }, "Worker removal accepted"],
-] as const)("conflicting lookup preserves the earlier receipt: %j → %j", async (first, next, label) => {
-  const store = catalog();
-  vi.stubGlobal("fetch", vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
-    if (init?.method !== "POST") return Response.json(plan());
-    const row = String(input).endsWith("/lookup") ? next : { status: "accepted", ...first };
-    return execution(String(init.body), row.status, {
-      results: [{ target_id: "target-plan-1", message: "", ...row }],
-    });
-  }));
-  render(WorkersPage, { data: data() });
-  publish(store, [worker({ pinned: false })]);
-  await fireEvent.click(await screen.findByRole("button", { name: "Delete Catalog worker" }));
-  const status = await screen.findByRole("status");
-  await waitFor(() => expect(status.textContent).toContain(label));
-  await fireEvent.click(screen.getByRole("button", { name: "Check deletion result" }));
-  await screen.findByText(/Could not verify/);
-  expect(status.textContent).toContain(label);
-  expect(screen.queryByText("op-2")).toBeNull();
+  const unsubscribe = workspaceAlerts.subscribe((value) => { alerts = value; });
+  try {
+    await fireEvent.click(await screen.findByRole("button", { name: "Delete Catalog worker" }));
+    await waitFor(() => expect(alerts).toEqual([
+      expect.objectContaining({ title: "Worker deleted" }),
+      expect.objectContaining({ level: "warning", title: "Cleanup plan refresh failed" }),
+    ]));
+    expect(request.mock.calls.map(([url]) => String(url).split("/").pop())).toEqual([
+      "cleanup-plan", "cleanup-executions", "cleanup-plan",
+    ]);
+  } finally {
+    unsubscribe();
+  }
 });
