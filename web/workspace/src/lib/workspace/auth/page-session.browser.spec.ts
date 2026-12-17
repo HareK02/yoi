@@ -46,7 +46,12 @@ test("concurrent API 401 responses return errors without checking or changing th
     loadJson(unauthorized, "/api/w/team/repositories"),
   ]);
   for (const result of results) {
-    expect(result).toEqual({ data: null, error: "denied", status: 401 });
+    expect(result).toEqual({
+      data: null,
+      error: "Workspace API request failed with HTTP 401: Unexpected error response format.",
+      status: 401,
+      failure: { status: 401, kind: "other_media" },
+    });
   }
   expect(fetcher).toHaveBeenCalledTimes(1);
   expect(browserSession.snapshot).toBe(admitted);

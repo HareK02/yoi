@@ -57,7 +57,7 @@ for (const options of [{ saveStatus: 409 }, { unknown: true }]) test(`failed/unk
   const fetcher = boundary(options); render(Members, { workspaceId: 'workspace-a' });
   await screen.findByText('Alice Example');
   await fireEvent.click(screen.getByRole('button', { name: 'Remove @alice' }));
-  await screen.findByRole('alert');
+  expect((await screen.findByRole('alert')).textContent).toContain('could not be confirmed');
   expect(screen.getByText('Alice Example')).toBeTruthy();
   expect((screen.getByRole('button', { name: 'Remove @alice' }) as HTMLButtonElement).disabled).toBe(true);
   expect(fetcher.mock.calls.filter(([, init]) => init?.method === 'DELETE')).toHaveLength(1);
