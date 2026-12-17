@@ -1,5 +1,6 @@
 import {
   cleanupConflict,
+  cleanupRemovalFailure,
   controlProblem,
   controlProblemResponse,
   removalConflictProblem,
@@ -1092,6 +1093,25 @@ Deno.test("Delete recognizes only verified pre-execution RepositoryApiError conf
     assertEquals(notice.title, "Worker deletion unconfirmed");
     assert(notice.message.includes("Do not repeat deletion"));
     assert(!notice.message.includes("private-canary"));
+  }
+});
+
+Deno.test("Delete validates the nested refusal rather than trusting the cleanup 400 wrapper", async () => {
+  for (const [inner, reason] of [
+    [controlProblem("removal_blocked", "private-canary"), "blocked"],
+    [{ code: "worker_removal_conflict", message: "private-canary" }, "state changed"],
+  ] as const) {
+    const { notice } = await sidebarDeleteFailure(jsonResponse(cleanupRemovalFailure(JSON.stringify(inner)), 400));
+    assertEquals(notice.title, "Worker deletion rejected");
+    assert(notice.message.includes(reason) && !notice.message.includes("private-canary"));
+  }
+  for (const message of [
+    "worker_not_stopped", "{", '{"code":"other","code":"worker_removal_conflict","message":"x"}',
+    JSON.stringify({ ...controlProblem("worker_not_stopped"), type: "urn:other" }),
+    JSON.stringify({ code: "unknown", message: "worker_removal_conflict" }),
+  ]) {
+    const { notice } = await sidebarDeleteFailure(jsonResponse(cleanupRemovalFailure(message), 400));
+    assertEquals(notice.title, "Worker deletion unconfirmed");
   }
 });
 

@@ -29,8 +29,9 @@ import type {
   StartupSecondaryFailure,
 } from "#lib/generated/protocol.ts";
 import { FAILURE_LIMITS } from "#lib/generated/error-contract.ts";
-import { decodeFailure, failureString } from "#lib/workspace/failure/receive.ts";
+import { decodeFailure, decodeProblem, failureString, parseUnambiguousJson } from "#lib/workspace/failure/receive.ts";
 import {
+  decodeRuntimeControl,
   parseRuntimeCommand,
   parseRuntimeControl,
 } from "#lib/workspace/failure/runtime-control.ts";
@@ -730,14 +731,53 @@ function executionResult(
   };
 }
 
-/** Only these single-Worker conflicts are known to precede removal. */
-export function parseWorkerCleanupRejection(value: unknown): string | undefined {
+// The single-target 400 wrapper covers failures both before and after
+// dispatch. Only the nested, bounded owner response can distinguish them.
+function removalRefusal(message: string): string | undefined {
+  const path = "Worker removal refusal";
+  const inner = object(parseUnambiguousJson(message), path);
+  if ("code" in inner) {
+    exactKeys(inner, ["code", "message"], [], path);
+    if (typeof inner.message !== "string") return;
+    switch (inner.code) {
+      case "worker_removal_conflict":
+        return "Worker removal state changed before execution. Refresh Workers.";
+      case "worker_removal_operation_changed":
+        return "The saved removal changed. Refresh Workers.";
+      case "worker_not_found":
+        return "The Worker was not found in this Workspace.";
+      case "invalid_worker_remove":
+        return "The removal request was invalid.";
+      case "journal_handoff_incomplete":
+        return "Journal handoff was incomplete.";
+      default:
+        return;
+    }
+  }
+  // The embedded control problem has its own status, distinct from HTTP 400.
+  const receipt = decodeProblem(message, 409, "application/problem+json", decodeRuntimeControl);
+  if (receipt.kind !== "problem" || receipt.problem.type !== "urn:yoi:problem:runtime-control") return;
+  const failure = receipt.problem.yoi_failure;
+  if (failure.context.operations.length !== 0) return;
+  switch (failure.details) {
+    case "worker_not_stopped":
+      return "The Worker was not stopped.";
+    case "removal_blocked":
+      return "Worker removal was blocked before execution.";
+  }
+}
+
+export function parseWorkerCleanupRejection(value: unknown, status: number): string | undefined {
   const path = "Worker cleanup conflict";
   const item = object(value, path);
   exactKeys(item, ["error", "message", "diagnostics"], [], path);
-  if (item.error !== "Conflict" || typeof item.message !== "string") return;
+  if (typeof item.message !== "string") return;
   const entries = diagnostics(item.diagnostics, "Worker cleanup conflict.diagnostics");
   if (entries.length !== 1 || entries[0].severity !== "error") return;
+  if (status === 400 && item.error === "Bad Request" && entries[0].code === "workspace_cleanup_worker_removal_rejected") {
+    return removalRefusal(entries[0].message);
+  }
+  if (status !== 409 || item.error !== "Conflict") return;
   switch (entries[0].code) {
     case "workspace_cleanup_plan_stale":
       return "The cleanup plan changed. Refresh Workers to review the latest plan.";

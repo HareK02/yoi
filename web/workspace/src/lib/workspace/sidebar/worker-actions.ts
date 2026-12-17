@@ -1,6 +1,7 @@
 import { FAILURE_LIMITS } from "#lib/generated/error-contract.ts";
 import type { WorkerRestoreRequest } from "#lib/generated/runtime-api.ts";
-import { readBoundedJson, workspaceApiPath } from "#lib/workspace/api/http.ts";
+import { parseUnambiguousJson } from "#lib/workspace/failure/receive.ts";
+import { readBoundedJson, readBoundedText, workspaceApiPath } from "#lib/workspace/api/http.ts";
 import {
   RuntimeControlHttpError,
   runtimeControlHttpError as responseError,
@@ -251,10 +252,14 @@ async function deletionFailure(
   candidate: CleanupWorkerCandidate,
 ): Promise<WorkerDeletionOutcome> {
   const type = response.headers.get("content-type")?.split(";")[0].trim().toLowerCase();
-  if (response.status === 409 && type === "application/json") {
+  if ((response.status === 400 || response.status === 409) && type === "application/json") {
     try {
-      const reason = parseWorkerCleanupRejection(await readBoundedJson(response, FAILURE_LIMITS.bytes));
-      if (reason) return { removed: false, status: "rejected", message: "Deletion did not start. " + reason };
+      const body = parseUnambiguousJson(await readBoundedText(response, FAILURE_LIMITS.bytes));
+      const reason = parseWorkerCleanupRejection(body, response.status);
+      if (reason) {
+        const stage = response.status === 400 ? "This attempt stopped before deletion. " : "Deletion did not start. ";
+        return { removed: false, status: "rejected", message: stage + reason };
+      }
     } catch {
       // Never infer rejection from HTTP status or unvalidated error text.
     }

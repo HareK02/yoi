@@ -147,7 +147,19 @@ export function cleanupConflict(code = "workspace_cleanup_plan_stale") {
   };
 }
 
+export function cleanupRemovalFailure(message: string) {
+  const code = "workspace_cleanup_worker_removal_rejected";
+  return {
+    error: "Bad Request",
+    message: code + ": " + message,
+    diagnostics: [{ code, severity: "error", message }],
+  };
+}
+
 export const deletionCases = [
+  { scenario: "running", title: "Worker deletion rejected", message: "This attempt stopped before deletion. The Worker was not stopped." },
+  { scenario: "retention", title: "Worker deletion unconfirmed", message: "Do not repeat deletion." },
+  { scenario: "bad-control", title: "Worker deletion unconfirmed", message: "Do not repeat deletion." },
   { scenario: "stale", title: "Worker deletion rejected", message: "Deletion did not start. The cleanup plan changed." },
   { scenario: "unreadable", title: "Worker deletion unconfirmed", message: "Do not repeat deletion." },
   { scenario: "marker", title: "Worker deleted", message: "Worker deleted", warning: "Runtime state was unavailable" },
@@ -158,6 +170,12 @@ export function deletionResponse(
   scenario: typeof deletionCases[number]["scenario"],
   plan: { workspace_id: string; runtime_id: string; generated_at: string; workers: { target_id: string }[] },
 ) {
+  if (scenario === "running" || scenario === "bad-control" || scenario === "retention") {
+    const inner = scenario === "retention"
+      ? { code: "runtime_retention_failed", message: "worker_not_stopped private-canary" }
+      : controlProblem("worker_not_stopped", "private-canary", scenario === "running" ? 409 : 503);
+    return Response.json(cleanupRemovalFailure(JSON.stringify(inner)), { status: 400 });
+  }
   if (scenario === "stale") {
     return Response.json(cleanupConflict(), { status: 409, headers: { "content-type": "application/json; charset=utf-8" } });
   }
