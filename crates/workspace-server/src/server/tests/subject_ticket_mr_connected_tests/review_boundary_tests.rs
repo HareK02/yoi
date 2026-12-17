@@ -463,10 +463,10 @@ async fn run_boundary(boundary: Boundary) {
                     replaced.store(true, Ordering::SeqCst);
                     if boundary == Boundary::InvalidSuccess { return "FixtureReplyUnavailable".into_response(); }
                     if boundary == Boundary::Interrupted {
-                        // A short body after valid headers forces the blocking transport
-                        // to distinguish a receive error from a JSON decoding failure.
-                        let stream=futures::stream::iter([Ok::<_,std::io::Error>(axum::body::Bytes::from_static(b"{"))]);
-                        return axum::response::Response::builder().header("content-length","1000").body(axum::body::Body::from_stream(stream)).unwrap();
+                        // Exceed the HTTP write buffer before the short EOF so headers
+                        // and body bytes reach the client before the connection closes.
+                        let stream = futures::stream::iter((0..32).map(|_| Ok::<_,std::io::Error>(axum::body::Bytes::from_static(&[b'x';8192]))));
+                        return axum::response::Response::builder().header("content-length","262145").body(axum::body::Body::from_stream(stream)).unwrap();
                     }
                 }
                 replaced.store(true, Ordering::SeqCst);
