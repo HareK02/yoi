@@ -55,16 +55,50 @@ Deno.test("Runtime trust distinguishes conflict and fresh reads", async () => {
         ["auth-change", 390, "dark"],
         ["late-replace", 768, "light"],
         ["late-revoke", 390, "dark"],
-        ["retry-change", 1440, "light"],
+        ["settings", 1440, "light"],
+        ["edit-change", 390, "dark"],
+        ["reference-change", 768, "light"],
+        ["after-change", 1440, "light"],
+        ["before-replace", 768, "dark"],
+        ["before-revoke", 390, "light"],
+        ["binding-mismatch", 390, "dark"],
         ["whoami-change", 768, "dark"],
         ["navigate", 768, "light"],
+        ["settings-binding", 768, "dark"],
+        ["settings-late", 390, "light"],
+        ["query-reference", 1440, "light"],
+        ["earlier-first", 768, "light"],
+        ["earlier-last", 390, "dark"],
+        ["earlier-settings", 390, "light"],
+        ["earlier-replace", 1440, "dark"],
+        ["earlier-revoke", 768, "light"],
+        ["parent-registration", 1440, "light"],
+        ["parent-member", 390, "dark"],
+        ["parent-fingerprint", 768, "light"],
+        ["during-member", 768, "dark"],
+        ["during-registration", 768, "light"],
+        ["during-denied", 390, "light"],
+        ["during-reference", 1440, "light"],
       ] as const
     ) {
       const late = scenario === "late-replace" || scenario === "late-revoke";
+      const parentWait = scenario.startsWith("parent-");
+      const during = scenario.startsWith("during-");
+      const overlap = scenario.startsWith("earlier-");
+      const earlierSuccess = overlap && scenario !== "earlier-first" &&
+        scenario !== "earlier-last";
+      const query = scenario === "query-reference";
+      const saveRefresh = scenario === "settings-binding" ||
+        scenario === "settings-late";
       if (
         before &&
-        (late || scenario === "retry-change" || scenario === "whoami-change")
+        (parentWait || during || overlap || query || saveRefresh ||
+          scenario.startsWith("before-") ||
+          scenario === "after-change" ||
+          scenario === "binding-mismatch")
       ) continue;
+      const settings = saveRefresh || query || scenario === "settings" ||
+        scenario === "edit-change";
       const context = await browser.newContext({
         viewport: { width, height: 900 },
         colorScheme: theme,
@@ -104,18 +138,41 @@ Deno.test("Runtime trust distinguishes conflict and fresh reads", async () => {
           ),
       );
       const hold = Promise.withResolvers<void>();
+      const earlier = Promise.withResolvers<void>();
       const writes: string[] = [];
-      const replace = scenario === "replace" || scenario === "success" ||
-        scenario === "wrong" || scenario === "late-replace";
-      const normal = scenario === "replace" || scenario === "revoke";
+      const replace = scenario === "parent-fingerprint" ||
+        scenario === "earlier-replace" ||
+        scenario === "replace" || scenario === "success" ||
+        scenario === "wrong" || scenario === "late-replace" ||
+        scenario === "before-replace";
+      const normal = earlierSuccess || saveRefresh || scenario === "replace" ||
+        scenario === "revoke" ||
+        scenario === "settings";
+      const gets: string[] = [];
       let reads = 0;
+      let verifying = false;
       await page.route("**/*", async (route) => {
         const req = route.request(), url = new URL(req.url());
         if (url.origin !== origin) return route.abort();
         if (!url.pathname.startsWith("/api/")) return route.continue();
         if (req.method() !== "GET") {
           writes.push(`${req.method()} ${url.pathname}`);
-          if (late) await hold.promise;
+          if (late || overlap || parentWait) await hold.promise;
+          if (earlierSuccess) {
+            const next = detail();
+            next.runtime.management.binding.binding_id = "successor";
+            next.trust_key.binding_id = "successor";
+            if (scenario === "earlier-revoke") {
+              Object.assign(next.trust_key, {
+                status: "revoked",
+                revoked_at: "2026-09-01T14:00:00Z",
+              });
+            }
+            if (scenario === "earlier-settings") {
+              next.endpoint = "https://next.example.test";
+            }
+            return route.fulfill({ json: replace ? next.runtime : next });
+          }
           if (normal) {
             return route.fulfill({ json: replace ? runtime() : detail() });
           }
@@ -127,19 +184,37 @@ Deno.test("Runtime trust distinguishes conflict and fresh reads", async () => {
             },
           });
         }
-        if (changed && url.pathname.endsWith("/whoami")) {
+        if (writes.length) gets.push(url.pathname);
+        if (
+          parentWait && gets.length === 1 && url.pathname.endsWith("/whoami")
+        ) {
+          await earlier.promise;
+          return route.continue();
+        }
+        if (
+          (changed || (verifying && scenario === "during-reference")) &&
+          url.pathname.endsWith("/whoami")
+        ) {
           checked = true;
           const json = await (await route.fetch()).json();
-          Object.assign(json.actor, { user_id: "b", account_id: "b" });
+          if (!query && !during && scenario !== "reference-change") {
+            Object.assign(json.actor, { user_id: "b", account_id: "b" });
+          }
           json.authentication_reference = "second-session";
           return route.fulfill({ json });
         }
         if (url.pathname.endsWith("/workspace") && writes.length) {
-          if (scenario === "denied") {
+          if (
+            scenario === "denied" || (verifying && scenario === "during-denied")
+          ) {
             await hold.promise;
             return route.fulfill({ status: 403, body: "PRIVATE" });
           }
-          if (scenario === "member" || changed) {
+          if (
+            (verifying && scenario === "during-member") ||
+            (scenario === "parent-member" && !verifying) ||
+            scenario === "member" || scenario === "earlier-last" || changed
+          ) {
             const json = await (await route.fetch()).json();
             json.permissions.manage_runtimes = false;
             return route.fulfill({ json });
@@ -155,19 +230,52 @@ Deno.test("Runtime trust distinguishes conflict and fresh reads", async () => {
           return route.continue();
         }
         const json = detail();
-        if (++reads > 1) {
-          if (!normal) await hold.promise;
+        if (++reads === 2 && overlap) {
+          await earlier.promise;
+          json.runtime.label = "Earlier";
+          return route.fulfill({ json });
+        }
+        if (during && reads === 3) {
+          json.runtime.label = "Delayed";
+          await earlier.promise;
+        }
+        if (reads > 1) {
+          if (scenario === "settings-late" || (!normal && !query)) {
+            await hold.promise;
+          }
           if (
-            (scenario === "failure" || scenario === "retry-change") &&
+            parentWait || during || overlap || scenario === "settings-binding"
+          ) {
+            json.runtime.management.binding.binding_id =
+              json.trust_key
+                .binding_id =
+                "successor";
+          }
+          if (
+            scenario === "failure" &&
             reads === 2
           ) {
             return route.fulfill({ status: 503, body: "PRIVATE" });
           }
+          if (scenario === "earlier-settings") {
+            json.endpoint = "https://next.example.test";
+          }
+          if (
+            (scenario === "during-registration" &&
+              json.runtime.label === "Delayed") ||
+            (parentWait && !verifying && scenario !== "parent-member")
+          ) {
+            json.runtime.management.binding.binding_id = "another";
+            json.trust_key.binding_id = "another";
+          }
           if (scenario === "wrong") json.runtime.runtime_id = "different";
+          if (scenario === "binding-mismatch") {
+            json.trust_key.binding_id = "different";
+          }
           if (changed) json.runtime.label = "Second account";
           json.trust_key.fingerprint = "SHA256:new";
           json.recent_audit = [];
-          if (scenario === "revoke") {
+          if (scenario === "revoke" || scenario === "earlier-revoke") {
             Object.assign(json.trust_key, {
               status: "revoked",
               revoked_at: "2026-09-01T14:00:00Z",
@@ -201,9 +309,11 @@ Deno.test("Runtime trust distinguishes conflict and fresh reads", async () => {
             sha256: await sha256File(image),
             snapshot,
             errors: [...errors],
+            gets: [...gets],
+            writes: [...writes],
             overflow,
           });
-          console.log(scenario, stage, reads, errors, overflow);
+          console.log(scenario, stage, JSON.stringify(gets), writes.length);
           if (!before) {
             assert(!snapshot.includes("PRIVATE"));
             assert(!overflow);
@@ -211,58 +321,289 @@ Deno.test("Runtime trust distinguishes conflict and fresh reads", async () => {
         }
         const button = (name: string) =>
           page.getByRole("button", { name, exact: true });
-        const writing = page.waitForRequest((r) =>
-          r.method() === (replace ? "POST" : "DELETE")
-        );
-        async function checkSwitch() {
-          await has("Your session changed");
-          assert(
-            !/has been reloaded|Second account|SHA256:|Revoke trust/.test(
-              await region.innerText(),
-            ),
-          );
-          await capture("session-changed");
-          checked = false;
-          await button("Reload page").click();
-          await has("Second account");
-          assert(checked);
-          assert(
-            !/conflict|has been reloaded|Revoke trust/i.test(
-              await region.innerText(),
-            ),
-          );
-          await capture("new-account");
+        const alerts = page.locator(".workspace-alert");
+        const unsent = scenario.startsWith("before-") ||
+          scenario === "edit-change";
+        if (settings || overlap) {
+          await button("Edit Runtime").click();
+          await page.getByLabel("Label", { exact: true }).fill("Edited");
         }
-        if (replace) {
+        if (
+          replace || query || earlierSuccess || scenario === "settings-binding"
+        ) {
           await page.getByLabel("Runtime public key", { exact: true }).fill(
             `yoi-ed25519-pub:v1:${"A".repeat(43)}`,
           );
           await has("sha256:66687");
-          await button("Replace trusted key").click();
-        } else await button("Revoke trust").click();
-        await writing;
+        }
+        if (unsent) {
+          // 初回取得中ではなく、操作可能になった旧詳細での交代を検査する。
+          await button("Revoke trust").waitFor();
+          await switchAccount();
+        }
+        const assertCleared = async () => {
+          await has("SHA256:new");
+          assertEquals(await page.locator("textarea").inputValue(), "");
+          assertEquals(await button("Save Runtime settings").count(), 0);
+          assert(!(await region.innerText()).includes("sha256:66687"));
+        };
+        const refresh = async () => {
+          await region.locator("a").first().evaluate(
+            (link: HTMLAnchorElement) => {
+              link.href = location.pathname + "?view=detail";
+              link.click();
+            },
+          );
+        };
+        const assertUnverified = async () => {
+          assertEquals(await alerts.count(), 1);
+          const reason = replace
+            ? "fingerprint is already in use"
+            : "binding changed";
+          const notice = await alerts.innerText();
+          assert(
+            notice.includes(reason) &&
+              notice.includes(
+                "Could not verify Runtime trust. Reload the page.",
+              ),
+          );
+        };
+        if (parentWait) {
+          // 遷移自体は競合前。親の待機が解けて実際に登録・権限を読むのは検証後。
+          const write = page.waitForRequest((r) => r.method() !== "GET");
+          await button(replace ? "Replace trusted key" : "Revoke trust")
+            .click();
+          await write;
+          const parent = page.waitForRequest((r) =>
+            r.url().endsWith("/whoami")
+          );
+          await refresh();
+          await parent;
+          verifying = true;
+          hold.resolve();
+          await has("SHA256:new");
+          await button("Edit Runtime").click();
+          await page.getByLabel("Label", { exact: true }).fill("New draft");
+          const detail = page.waitForResponse((r) =>
+            r.url().endsWith("/runtimes/arcadia")
+          );
+          verifying = false;
+          earlier.resolve();
+          await detail;
+          await page.waitForURL("**/arcadia?view=detail");
+          await page.locator(".deferred-refresh").waitFor({
+            state: "detached",
+          });
+          await capture("settled");
+          await assertUnverified();
+          assertEquals(await button("Save Runtime settings").count(), 0);
+          assertEquals(await button("Edit Runtime").count(), 0);
+          assertEquals(await button("Revoke trust").count(), 0);
+          assert(!(await region.innerText()).includes("SHA256:new"));
+          assertEquals(reads, 3);
+          assertEquals(writes, [
+            replace
+              ? "POST /api/w/home-owner/runtimes"
+              : "DELETE /api/w/home-owner/runtimes/arcadia/trust-key",
+          ]);
+          continue;
+        }
+        if (during) {
+          // 競合後の詳細を止め、通常読取の認証と権限だけ先に通す。
+          const readDetail = () =>
+            page.waitForRequest((r) => r.url().endsWith("/runtimes/arcadia"));
+          const conflict = readDetail();
+          await button("Revoke trust").click();
+          await conflict;
+          const route = readDetail();
+          const workspace = page.waitForResponse((r) =>
+            r.url().endsWith("/workspace") && r.status() === 200
+          );
+          await refresh();
+          await Promise.all([route, workspace]);
+          await page.locator(".deferred-refresh").waitFor();
+          verifying = true;
+          hold.resolve();
+          const member = scenario === "during-member";
+          if (member || scenario === "during-registration") {
+            await has("SHA256:new");
+          } else {await alerts.filter({
+              hasText: scenario === "during-denied"
+                ? "Could not verify"
+                : "session changed",
+            }).waitFor();}
+          earlier.resolve();
+          await page.locator(".deferred-refresh").waitFor({
+            state: "detached",
+          });
+          await capture("settled");
+          assertEquals(await button("Revoke trust").count(), 0);
+          assertEquals(await button("Edit Runtime").count(), 0);
+          assertEquals(await alerts.count(), 1);
+          if (scenario === "during-registration") await assertUnverified();
+          const text = await region.innerText();
+          assert(!text.includes("Delayed"));
+          assertEquals(text.includes("SHA256:new"), member);
+          assertEquals(writes, [
+            "DELETE /api/w/home-owner/runtimes/arcadia/trust-key",
+          ]);
+          assertEquals(reads, 3);
+          continue;
+        }
+        if (overlap) {
+          const reading = page.waitForRequest((r) =>
+            r.url().endsWith("/runtimes/arcadia")
+          );
+          await refresh();
+          await reading;
+          await page.locator(".deferred-refresh").waitFor();
+          const save = scenario === "earlier-settings";
+          if (save) {
+            await page.getByLabel("Endpoint", { exact: true }).fill(
+              "https://next.example.test",
+            );
+          }
+          await button(
+            save
+              ? "Save Runtime settings"
+              : replace
+              ? "Replace trusted key"
+              : "Revoke trust",
+          ).click();
+          if (scenario !== "earlier-last") {
+            earlier.resolve();
+            await has("Earlier");
+          }
+          hold.resolve();
+          await has("SHA256:new");
+          earlier.resolve();
+          await page.locator(".deferred-refresh").waitFor({
+            state: "detached",
+          });
+          await capture("fresh");
+          assert((await region.innerText()).includes("SHA256:new"));
+          if (earlierSuccess) {
+            await assertCleared();
+            await has(
+              save
+                ? "Runtime settings were updated."
+                : replace
+                ? "The trusted Runtime key was replaced."
+                : "Workspace trust was revoked.",
+            );
+            assertEquals(writes, [
+              save
+                ? "POST /api/w/home-owner/runtimes/arcadia"
+                : replace
+                ? "POST /api/w/home-owner/runtimes"
+                : "DELETE /api/w/home-owner/runtimes/arcadia/trust-key",
+            ]);
+            assertEquals(gets.length, 5);
+            continue;
+          }
+          assert((await alerts.innerText()).includes("binding changed"));
+          assertEquals(await button("Save Runtime settings").count(), 0);
+          assertEquals(
+            await button("Edit Runtime").count(),
+            scenario === "earlier-first" ? 1 : 0,
+          );
+          assertEquals(writes, [
+            "DELETE /api/w/home-owner/runtimes/arcadia/trust-key",
+          ]);
+          assertEquals(gets.length, 3);
+          continue;
+        }
+        if (query) {
+          changed = true;
+          await refresh();
+          await has("Second account");
+          assert(checked);
+          await assertCleared();
+          await capture("fresh");
+          assertEquals(writes, []);
+          continue;
+        }
+        const delayed = scenario === "settings-late"
+          ? page.waitForRequest((r) =>
+            r.method() === "GET" && r.url().endsWith("/runtimes/arcadia")
+          )
+          : null;
+        const writing = unsent
+          ? null
+          : page.waitForRequest((r) =>
+            r.method() === (replace || settings ? "POST" : "DELETE")
+          );
+        await button(
+          settings
+            ? "Save Runtime settings"
+            : replace
+            ? "Replace trusted key"
+            : "Revoke trust",
+        ).click();
+        const written = await writing;
+        const hidden = async () => {
+          assert(
+            !/SHA256:|Second account|Revoke trust|Edited|Arcadia|has been reloaded/
+              .test(await region.innerText()),
+          );
+          assertEquals(await region.locator("input, textarea").count(), 0);
+        };
+        const notice = (message: string) =>
+          alerts.filter({ hasText: message }).waitFor();
+        if (unsent) {
+          if (!before) {
+            await notice(
+              settings
+                ? "Settings were not sent. Reload the page."
+                : "Trust change was not sent. Reload the page.",
+            );
+            await hidden();
+          }
+          await capture("unsent");
+          assertEquals(writes, []);
+          continue;
+        }
         if (late) {
           await switchAccount();
           hold.resolve();
-          await checkSwitch();
-          assertEquals(reads, 2);
+          if (before) await has("Your session changed");
+          else await notice("Reload the page");
+          await hidden();
+          await capture("session-changed");
+          assertEquals(reads, 1);
+        } else if (delayed) {
+          await delayed;
+          await switchAccount();
+          hold.resolve();
+          await notice("Reload the page");
+          await hidden();
+          await capture("retired");
         } else if (normal) {
+          if (scenario === "settings-binding") await assertCleared();
           await has("SHA256:new");
           await has(
-            replace
+            settings
+              ? "Runtime settings were updated."
+              : replace
               ? "The trusted Runtime key was replaced."
               : "Workspace trust was revoked.",
           );
-          await capture("normal");
-        } else {
-          await has(before ? "has been reloaded" : "Reloading Runtime trust");
-          if (!before) {
-            assert(
-              !/has been reloaded|SHA256:current|PRIVATE/.test(
-                await region.innerText(),
-              ),
-            );
+          if (settings) {
+            assertEquals(written?.postDataJSON(), {
+              display_name: "Edited",
+              endpoint: detail().endpoint,
+            });
           }
+          await capture("normal");
+          assertEquals(gets.length, 5);
+          assertEquals(new Set(gets).size, 5);
+        } else {
+          const reason = replace
+            ? "fingerprint is already in use"
+            : "binding changed";
+          if (before) await has("Reloading Runtime trust");
+          else await notice(reason);
+          await hidden();
           await capture("pending");
           if (scenario === "navigate") {
             await page.getByRole("link", { name: "Runtimes", exact: true })
@@ -280,62 +621,92 @@ Deno.test("Runtime trust distinguishes conflict and fresh reads", async () => {
               )
             );
           }
-          if (scenario === "whoami-change") changed = true;
+          if (scenario === "whoami-change" || scenario === "reference-change") {
+            changed = true;
+          }
           hold.resolve();
-          if (scenario === "retry-change") {
-            await has("could not be reloaded");
-            await switchAccount();
-            await button("Reload Runtime trust").click();
-            await checkSwitch();
-            assertEquals(reads, 3);
-          } else if (scenario === "whoami-change") {
-            await checkSwitch();
-          } else if (scenario === "navigate") {
+          if (scenario === "navigate") {
             await capture("other");
-            assert(!/conflict|SHA256:new/i.test(await region.innerText()));
-          } else if (before) {
-            await page.locator(".deferred-refresh").waitFor({
-              state: "hidden",
-            });
-            await capture("settled");
+            assert(
+              !/conflict|SHA256:new|binding changed/i.test(
+                await page.locator("body").innerText(),
+              ),
+            );
+          } else if (changed || scenario === "auth-change") {
+            if (before) await has("Your session changed");
+            else await notice("Reload the page");
+            if (changed) assert(checked);
+            if (!before) {
+              assert(!/binding changed/.test(await alerts.innerText()));
+            }
+            await hidden();
+            await capture("session-changed");
           } else {
-            if (
-              ["failure", "wrong", "denied"].includes(scenario)
-            ) {
-              await has("could not be reloaded");
-              await button("Reload Runtime trust").focus();
+            const failed = ["failure", "wrong", "denied", "binding-mismatch"]
+              .includes(scenario);
+            if (failed) {
+              if (before) await has("could not be reloaded");
+              else await notice("Reload the page");
+              await hidden();
               await capture("failed");
-              assert(
-                !/has been reloaded|SHA256:|Revoke trust/.test(
-                  await region.innerText(),
-                ),
-              );
-              if (scenario === "failure") await page.keyboard.press("Enter");
-            }
-            if (scenario === "auth-change") {
-              await has("Your session changed");
-              await capture("session-changed");
-            }
-            if (["failure", "member", "success"].includes(scenario)) {
-              await has("has been reloaded");
+            } else {
               await has("SHA256:new");
               if (scenario === "member") {
                 assertEquals(await button("Revoke trust").count(), 0);
               }
+              if (!before && replace) {
+                assertEquals(await page.locator("textarea").inputValue(), "");
+              }
               await capture("fresh");
             }
-            await has(
-              replace ? "fingerprint is already in use" : "binding changed",
-            );
+            if (!before) {
+              await notice(reason);
+              assertEquals(
+                await region.getByText(/Reload Runtime trust|has been reloaded/)
+                  .count(),
+                0,
+              );
+            }
+            if (scenario === "after-change") {
+              await switchAccount();
+              await alerts.waitFor({ state: "detached" });
+              await hidden();
+              await capture("retired");
+            }
           }
         }
+        // 別タブ通知後のshell購読と遷移先の読取はこの操作に含めない。
+        if (
+          !normal && !late && scenario !== "navigate" &&
+          scenario !== "after-change"
+        ) {
+          const count =
+            ["wrong", "failure", "binding-mismatch", "auth-change"].includes(
+                scenario,
+              )
+              ? 1
+              : scenario === "denied"
+              ? 2
+              : 3;
+          assertEquals(
+            gets,
+            [
+              "/api/w/home-owner/runtimes/arcadia",
+              "/api/w/home-owner/workspace",
+              "/api/auth/whoami",
+            ].slice(0, count),
+          );
+        }
         assertEquals(writes, [
-          replace
+          settings
+            ? "POST /api/w/home-owner/runtimes/arcadia"
+            : replace
             ? "POST /api/w/home-owner/runtimes"
             : "DELETE /api/w/home-owner/runtimes/arcadia/trust-key",
         ]);
       } finally {
         hold.resolve();
+        earlier.resolve();
         await context.close();
       }
     }

@@ -28,17 +28,20 @@ export function _loadRuntimeDetail(
   );
 }
 
-export const load = deferPage(
+const loadDetail = deferPage(
   async ({ fetch, params }: Parameters<PageLoad>[0]) => {
     const { workspaceId, runtimeId } = params;
     // 詳細の取得中に認証が変わっても、旧登録を新しい主体の削除対象にしない。
     const session = browserSession.snapshot;
     const generation = browserSession.verifiedGeneration;
+    // 親の認証待ちをまたぐため、遷移開始と実際の詳細取得は別に記録する。
+    const detailStarted = performance.now();
     const detail = await _loadRuntimeDetail(fetch, workspaceId, runtimeId);
     return {
       workspaceId,
       runtimeId,
       generation,
+      detailStarted,
       authentication: session.kind === "ready"
         ? session.value.authentication_reference
         : null,
@@ -48,3 +51,9 @@ export const load = deferPage(
     };
   },
 );
+
+// 親の認証・権限取得を含む読取全体の開始時点（SSRなしの同一ページ内）。
+export const load = (event: Parameters<PageLoad>[0]) => ({
+  readStarted: performance.now(),
+  ...loadDetail(event),
+});

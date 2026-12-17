@@ -2,7 +2,7 @@
   // 接続テストはWorkspace／Runtime／現在bindingが一致する結果だけを表示する。
   // 同じpublic keyでも再登録したbindingへ古い成功を適用しない。route世代は遅延応答の
   // 除外用であり、binding identityやBackendの変更受理条件を代替しない。
-  import { onDestroy, tick } from 'svelte';
+  import { onDestroy, untrack } from 'svelte';
   import { loadJson, workspaceApiPath } from '#lib/workspace/api/http.ts';
   import { parseWorkspaceResponse } from '#lib/workspace/api/workspace-model.ts';
   import { dismissWorkspaceAlert, pushWorkspaceAlert } from '#lib/workspace/alerts/store.ts';
@@ -39,33 +39,15 @@
   type PageData = ResolvedPageData<GeneratedPageData>;
   type TrustAction = 'create' | 'replace' | 'reactivate';
 
-  let { data: routeData }: { data: PageData } = $props();
-  function captureAuth() {
-    const snapshot = browserSession.snapshot;
-    return {
-      generation: browserSession.authenticationGeneration,
-      stamp: browserSession.authenticationStamp,
-      session: snapshot.kind === 'ready' ? snapshot.value : null,
-    };
-  }
-
-  type TrustAuth = ReturnType<typeof captureAuth>;
-  function changed(auth: TrustAuth): boolean {
-    return auth.generation !== browserSession.authenticationGeneration ||
-      auth.stamp !== browserSession.authenticationStamp;
-  }
-
-  type Conflict = {
-    auth: TrustAuth;
-    source: PageData;
-    reason: RuntimeTrustConflictKind;
-  } & (
-    | { state: 'loading' | 'failed' | 'session-changed'; fresh?: never }
-    | { state: 'loaded' | 'dismissed'; fresh: PageData }
-  );
-  let recovery = $state.raw<Conflict | null>(null);
-  const conflict = $derived(recovery?.source === routeData ? recovery : null);
-  const data = $derived(conflict?.fresh ?? routeData);
+  let { data: incoming }: { data: PageData } = $props();
+  // 通常読取は親の認証から先に始まる。競合の検証が終わるまでに開始したものは
+  // 遅着しても権限を戻せない。同じ刻みは先行扱い。別の認証への遷移は妨げない。
+  let conflictRead = $state.raw<{ route: PageData; message: string; started: number; finished?: number } | null>(null);
+  const routeData = $derived(conflictRead &&
+    (conflictRead.finished === undefined || incoming.readStarted <= conflictRead.finished) &&
+    incoming.workspaceId === conflictRead.route.workspaceId && incoming.runtimeId === conflictRead.route.runtimeId &&
+    sameSession(conflictRead.route) ? conflictRead.route : incoming);
+  let data = $derived(routeData);
   type Registration = { workspaceId: string; runtimeId: string; binding: string };
   function matchesRegistration(registration: Registration, detail: PageData['runtimeDetail']): boolean {
     return detail?.workspace_id === registration.workspaceId && detail.runtime.runtime_id === registration.runtimeId &&
@@ -76,9 +58,24 @@
   let pendingRemoval = $state.raw<Registration | null>(null);
   const removalLocked = $derived(pendingRemoval !== null && matchesRegistration(pendingRemoval, data.runtimeDetail));
   let hiddenDetail = $state.raw<PageData | null>(null);
-  const unavailable = $derived(hiddenDetail === data || (conflict && !conflict.fresh));
+  // 親が先行しても、その待機中に競合を検証し終えることがある。親の古い認可で
+  // 上書きせず、後から読んだ別登録や失権とも両立しない場合はどちらも採用しない。
+  const inconsistent = $derived.by(() => {
+    if (!conflictRead || routeData === incoming || hiddenDetail === data) return false;
+    if (!incoming.workspace.permissions.manage_runtimes && data.workspace.permissions.manage_runtimes) return true;
+    return incoming.detailStarted >= conflictRead.started &&
+      (incoming.runtimeDetail?.trust_key.binding_id !== data.runtimeDetail?.trust_key.binding_id ||
+        incoming.runtimeDetail?.runtime.management.binding?.binding_id !== data.runtimeDetail?.runtime.management.binding?.binding_id);
+  });
+  $effect(() => {
+    if (inconsistent && conflictRead && sameSession(data)) {
+      hiddenDetail = data;
+      reportTrustFailure(conflictRead.message);
+    }
+  });
+  // 表示中の通知の有無とは独立に、取得開始時の認証が失効した遅着詳細を除外する。
+  const unavailable = $derived(hiddenDetail === data || !sameSession(data) || inconsistent);
   const title = $derived(unavailable ? 'Runtime' : data.runtimeDetail?.runtime.label ?? data.runtimeId);
-  let notice = $state<HTMLDivElement>();
   let disposed = false;
   onDestroy(() => { disposed = true; });
   let showPublicKey = $state(false);
@@ -96,12 +93,22 @@
   let connectionError = $state<string | null>(null);
   let fingerprintGeneration = 0;
   const routeFence = new RuntimeTrustRouteFence();
-  let routeGeneration = 0;
+  let previous: PageData | undefined;
 
-  $effect(() => {
-    const nextGeneration = routeFence.enter(data.runtimeId);
-    if (nextGeneration === routeGeneration) return;
-    routeGeneration = nextGeneration;
+  // query遷移や設定保存後も同じcomponentが残る。編集中の値を次の表示へ
+  // 引き継ぐのは、本人・認証参照・登録・管理権限が連続している間だけ。
+  $effect.pre(() => {
+    const from = previous;
+    previous = data;
+    routeFence.enter(data.runtimeId);
+    const sameTarget = from && from.workspaceId === data.workspaceId && from.runtimeId === data.runtimeId;
+    const continuing = sameTarget && sameSession(from) && sameSession(data);
+    const binding = from?.runtimeDetail?.runtime.management.binding?.binding_id;
+    if (continuing && !unavailable && binding && from.runtimeDetail?.trust_key.binding_id === binding &&
+        data.workspace.permissions.manage_runtimes &&
+        matchesRegistration({ workspaceId: from.workspaceId, runtimeId: from.runtimeId, binding }, data.runtimeDetail)) return;
+    if (!sameTarget) busyAction = null;
+    if (!continuing) successMessage = null;
     fingerprintGeneration += 1;
     connectionResult = null;
     connectionError = null;
@@ -110,10 +117,8 @@
     publicKey = '';
     draft = null;
     deleteRuntimeConfirmation = '';
-    busyAction = null;
     fieldError = null;
     requestError = null;
-    successMessage = null;
     replacementFingerprint = null;
     replacementFingerprintError = null;
   });
@@ -192,61 +197,96 @@
     return !disposed && routeFence.isCurrent(operation, data.runtimeId);
   }
 
-  // 全体のinvalidateではWorkspace失敗時にこの画面ごと破棄される。
-  // 競合の確認は詳細と権限の読取りに限定し、以前の値やエラー本文を表示しない。
-  async function reloadTrust(reason: RuntimeTrustConflictKind, auth: TrustAuth): Promise<void> {
-    const source = routeData;
+  function currentResult(source: PageData): boolean {
+    if (disposed || source !== data) return false;
+    if (sameSession(source)) return true;
+    hiddenDetail = source;
+    reportDetail('Your session changed. Reload the page.');
+    return false;
+  }
+
+  function canSend(message: string): boolean {
+    if (busyAction !== null || unavailable || !data.workspace.permissions.manage_runtimes) return false;
+    if (!sameSession(data)) {
+      hiddenDetail = data;
+      reportDetail(message);
+      return false;
+    }
+    clearDetailAlert();
+    return true;
+  }
+
+  function canChangeTrust(): boolean {
+    if (!canSend('Trust change was not sent. Reload the page.')) return false;
+    const detail = data.runtimeDetail;
+    if (detail && detail.trust_key.status !== 'unconfigured' &&
+        detail.trust_key.binding_id !== detail.runtime.management.binding?.binding_id) {
+      hiddenDetail = data;
+      reportDetail('The Runtime registration could not be verified. Reload the page.');
+      return false;
+    }
+    return true;
+  }
+
+  // 通常読取が変更応答の直前に完了しても、同じ本人の同じ登録が残っていれば
+  // 成功・競合のどちらも処理する。先行GETのオブジェクト差替えは登録交代ではない。
+  function currentMutation(sent: PageData): boolean {
+    if (sent !== data) {
+      const { workspaceId, runtimeId } = sent;
+      const binding = sent.runtimeDetail?.runtime.management.binding?.binding_id;
+      if (!sameSession(sent) || !binding ||
+          !matchesRegistration({ workspaceId, runtimeId, binding }, data.runtimeDetail)) return false;
+    }
+    return currentResult(data);
+  }
+
+  function reportTrustFailure(message: string) {
+    reportDetail(`${message} Could not verify Runtime trust. Reload the page.`);
+  }
+
+  async function reloadTrust(reason: RuntimeTrustConflictKind): Promise<void> {
+    const message = reason === 'stale_binding'
+      ? 'The Runtime binding changed.' : 'The key fingerprint is already in use.';
+    const read = { route: routeData, message, started: performance.now() };
+    conflictRead = read;
+    try {
+      await verifyTrust(data, message);
+    } finally {
+      conflictRead = { ...read, finished: performance.now() };
+    }
+  }
+
+  async function verifyTrust(source: PageData, message: string): Promise<void> {
     const { workspaceId, runtimeId } = source;
-    const request = { source, reason, auth, state: 'loading' } as const;
-    recovery = request;
+    hiddenDetail = source;
+    publicKey = '';
     deleteRuntimeConfirmation = '';
     showPublicKey = false;
     revealedPublicKey = null;
     connectionResult = null;
     connectionError = null;
-    // 409や読取りの待機中に別タブで認証が変わった場合、元の操作に新主体の結果を結合しない。
-    function current(): boolean {
-      if (disposed || recovery !== request || routeData !== source) return false;
-      if (!changed(auth)) return true;
-      publicKey = '';
-      recovery = { ...request, state: 'session-changed' };
-      return false;
-    }
-    await tick();
-    if (!disposed && recovery === request) notice?.focus();
-    if (!current()) return;
+    reportDetail(message);
+
+    // 詳細だけでは管理権限は分からず、どちらの応答にも認証参照はない。
+    // 全体のinvalidate（catalog・repositoriesを含む）を重ねず、失敗した時点で打ち切る。
     const init: RequestInit = { cache: 'no-store', signal: AbortSignal.timeout(30000) };
-    const detail = await _loadRuntimeDetail(fetch, workspaceId, runtimeId, init);
-    if (!current()) return;
-    const workspace = detail.data && await loadJson(
+    const detail = (await _loadRuntimeDetail(fetch, workspaceId, runtimeId, init)).data;
+    if (!currentResult(source)) return;
+    if (!detail || detail.trust_key.binding_id !== detail.runtime.management.binding?.binding_id) return reportTrustFailure(message);
+    const workspace = (await loadJson(
       fetch, workspaceApiPath(workspaceId, '/workspace'), init, parseWorkspaceResponse,
       { diagnosticLabel: 'Workspace API', maxResponseBytes: 1024 * 1024 },
-    );
-    if (!current()) return;
-    const session = workspace?.data && await loadWhoami(init.signal ?? undefined).catch(() => null);
-    if (!current()) return;
-    if (!detail.data || workspace?.data?.workspace_id !== workspaceId || !session) {
-      publicKey = '';
-      recovery = { ...request, state: 'failed' };
+    )).data;
+    if (!currentResult(source)) return;
+    if (workspace?.workspace_id !== workspaceId) return reportTrustFailure(message);
+    const session = await loadWhoami(init.signal ?? undefined).catch(() => null);
+    if (!currentResult(source)) return;
+    if (!session) return reportTrustFailure(message);
+    if (!sameActor(source, session)) {
+      reportDetail('Your session changed. Reload the page.');
       return;
     }
-    if (!session.actor || !auth.session?.actor ||
-        session.authentication_reference !== auth.session.authentication_reference ||
-        session.actor.account_id !== auth.session.actor.account_id ||
-        session.actor.user_id !== auth.session.actor.user_id) {
-      publicKey = '';
-      recovery = { ...request, state: 'session-changed' };
-      return;
-    }
-    if (!workspace.data.permissions.manage_runtimes) publicKey = '';
-    // 読込み中のdataは元のrouteDataに戻る。何度交代しても、編集開始時の登録と直接比べる。
-    if (draft && (!workspace.data.permissions.manage_runtimes || !matchesRegistration(draft, detail.data))) {
-      draft = null;
-    }
-    recovery = {
-      source, reason, auth, state: 'loaded',
-      fresh: { ...source, workspace: workspace.data, runtimeDetail: detail.data, runtimeDetailError: null },
-    };
+    data = { ...source, workspace, runtimeDetail: detail, runtimeDetailError: null };
   }
 
   function editRuntimeMetadata(): void {
@@ -263,8 +303,9 @@
 
   async function saveRuntimeMetadata(event: SubmitEvent): Promise<void> {
     event.preventDefault();
-    if (busyAction !== null || unavailable || removalLocked || !draft || !matchesRegistration(draft, data.runtimeDetail) ||
-        !data.workspace.permissions.manage_runtimes || !sameSession(data)) return;
+    if (removalLocked || !draft || !matchesRegistration(draft, data.runtimeDetail) ||
+        !canSend('Settings were not sent. Reload the page.')) return;
+    const source = data;
 
     requestError = null;
     successMessage = null;
@@ -286,12 +327,12 @@
         display_name: normalizedDisplayName,
         endpoint: normalizedEndpoint,
       });
-      if (!isCurrentRoute(operation)) return;
+      if (!currentMutation(source)) return;
       successMessage = 'Runtime settings were updated.';
       draft = null;
       await reloadAuthority();
     } catch (error) {
-      if (!isCurrentRoute(operation)) return;
+      if (!currentMutation(source)) return;
       requestError = error instanceof Error ? error.message : 'Runtime settings update failed.';
     } finally {
       if (isCurrentRoute(operation)) busyAction = null;
@@ -300,7 +341,8 @@
 
   async function saveTrustKey(event: SubmitEvent): Promise<void> {
     event.preventDefault();
-    if (busyAction !== null || !data.runtimeDetail) return;
+    if (!data.runtimeDetail || !canChangeTrust()) return;
+    const source = data;
 
     fieldError = null;
     requestError = null;
@@ -328,8 +370,6 @@
     const action = trustAction(trust.status);
 
     const operation = routeFence.capture(data.runtimeId);
-    const auth = captureAuth();
-    if (conflict?.state === 'loaded') recovery = { ...conflict, state: 'dismissed' };
     busyAction = 'trust';
     try {
       const binding = data.runtimeDetail.runtime.management.binding;
@@ -347,7 +387,7 @@
         endpoint: data.runtimeDetail.endpoint,
         expected_binding_id: binding.binding_id,
       });
-      if (!isCurrentRoute(operation)) return;
+      if (!currentMutation(source)) return;
       publicKey = '';
       showPublicKey = false;
       revealedPublicKey = null;
@@ -358,10 +398,9 @@
         : 'Workspace trust was reactivated.';
       await reloadAuthority();
     } catch (error) {
-      if (!isCurrentRoute(operation)) return;
-      if (error instanceof RuntimeTrustConflictError) {
-        await reloadTrust(error.conflict.error, auth);
-      } else if (error instanceof RuntimeTrustRequestError && error.field === 'public_key') {
+      if (!currentMutation(source)) return;
+      if (error instanceof RuntimeTrustConflictError) return await reloadTrust(error.conflict.error);
+      if (error instanceof RuntimeTrustRequestError && error.field === 'public_key') {
         fieldError = error.message;
       } else {
         requestError = error instanceof Error ? error.message : 'Runtime trust update failed.';
@@ -372,7 +411,8 @@
   }
 
   async function revokeTrust(): Promise<void> {
-    if (busyAction !== null || !data.runtimeDetail) return;
+    if (!data.runtimeDetail || !canChangeTrust()) return;
+    const source = data;
     const trust = data.runtimeDetail.trust_key;
     if (trust.binding_id == null || trust.status !== 'active') {
       requestError = 'Only active Workspace trust can be revoked.';
@@ -387,8 +427,6 @@
     requestError = null;
     successMessage = null;
     const operation = routeFence.capture(data.runtimeId);
-    const auth = captureAuth();
-    if (conflict?.state === 'loaded') recovery = { ...conflict, state: 'dismissed' };
     busyAction = 'revoke';
     const request: RevokeRuntimeTrustKeyRequest = {
       expected_binding_id: trust.binding_id,
@@ -402,53 +440,58 @@
         trust.fingerprint,
         trust.fingerprint,
       );
-      if (!isCurrentRoute(operation)) return;
+      if (!currentMutation(source)) return;
       publicKey = '';
       showPublicKey = false;
       revealedPublicKey = null;
       successMessage = 'Workspace trust was revoked.';
       await reloadAuthority();
     } catch (error) {
-      if (!isCurrentRoute(operation)) return;
-      if (error instanceof RuntimeTrustConflictError) {
-        await reloadTrust(error.conflict.error, auth);
-      } else {
-        requestError = error instanceof Error ? error.message : 'Runtime trust revoke failed.';
-      }
+      if (!currentMutation(source)) return;
+      if (error instanceof RuntimeTrustConflictError) return await reloadTrust(error.conflict.error);
+      requestError = error instanceof Error ? error.message : 'Runtime trust revoke failed.';
     } finally {
       if (isCurrentRoute(operation)) busyAction = null;
     }
   }
 
+  function sameActor(source: PageData, session: Awaited<ReturnType<typeof loadWhoami>>): boolean {
+    return !!session.actor && session.authentication_reference === source.authentication &&
+      session.actor.account_id === source.actor?.account_id && session.actor.user_id === source.actor?.user_id;
+  }
+
   function sameSession(source: PageData): boolean {
     const session = browserSession.snapshot;
     return source.generation !== null && source.generation === browserSession.verifiedGeneration &&
-      session.kind === 'ready' && !!session.value.actor &&
-      session.value.authentication_reference === source.authentication &&
-      session.value.actor.account_id === source.actor?.account_id &&
-      session.value.actor.user_id === source.actor?.user_id;
+      session.kind === 'ready' && sameActor(source, session.value);
   }
 
-  let removalAlert: string | undefined;
-  function clearRemovalAlert() {
-    if (removalAlert) dismissWorkspaceAlert(removalAlert);
-    removalAlert = undefined;
+  let detailAlert: string | undefined;
+  function clearDetailAlert() {
+    if (detailAlert) dismissWorkspaceAlert(detailAlert);
+    detailAlert = undefined;
+  }
+
+  function reportDetail(message: string, title = 'Runtime settings') {
+    clearDetailAlert();
+    detailAlert = pushWorkspaceAlert('error', message, { title });
   }
 
   function reportRemoval(message: string) {
-    clearRemovalAlert();
-    removalAlert = pushWorkspaceAlert('error', message, { title: 'Runtime registration' });
+    reportDetail(message, 'Runtime registration');
   }
 
   $effect(() => {
-    const source = data;
+    // 通知はrouteの再取得・離脱時に破棄し、同一画面での詳細差替えでは残す。
+    const source = routeData;
     const unsubscribe = browserSession.subscribe(() => {
-      if (removalAlert && !sameSession(source)) {
-        clearRemovalAlert();
-        hiddenDetail = source;
+      if (!sameSession(source) && (detailAlert || browserSession.verifiedGeneration !== null)) {
+        clearDetailAlert();
+        hiddenDetail = untrack(() => data);
       }
     });
-    return () => { unsubscribe(); clearRemovalAlert(); };
+    if (!sameSession(source)) reportDetail('Your session changed. Reload the page.');
+    return () => { unsubscribe(); clearDetailAlert(); };
   });
 
   async function deleteRegistration(): Promise<void> {
@@ -475,7 +518,7 @@
       reportRemoval('Your session changed. Cannot display the removal result.');
       return false;
     }
-    clearRemovalAlert();
+    clearDetailAlert();
     busyAction = 'delete';
     pendingRemoval = { workspaceId, runtimeId, binding: trust.binding_id };
     try {
@@ -516,18 +559,19 @@
       revealedPublicKey = null;
       return;
     }
-    if (busyAction !== null) return;
+    if (busyAction !== null || !currentResult(data)) return;
+    const source = data;
     const operation = routeFence.capture(data.runtimeId);
     busyAction = 'reveal';
     requestError = null;
     successMessage = null;
     try {
       const response = await revealRuntimeTrustKey(data.workspaceId, operation.runtimeId);
-      if (!isCurrentRoute(operation)) return;
+      if (!currentResult(source)) return;
       revealedPublicKey = response.public_key;
       showPublicKey = true;
     } catch (error) {
-      if (!isCurrentRoute(operation)) return;
+      if (!currentResult(source)) return;
       requestError = error instanceof Error ? error.message : 'Public key reveal failed.';
     } finally {
       if (isCurrentRoute(operation)) busyAction = null;
@@ -535,19 +579,20 @@
   }
 
   async function copyPublicKey(): Promise<void> {
-    if (busyAction !== null) return;
+    if (busyAction !== null || !currentResult(data)) return;
+    const source = data;
     const operation = routeFence.capture(data.runtimeId);
     busyAction = 'copy';
     requestError = null;
     successMessage = null;
     try {
       const response = await revealRuntimeTrustKey(data.workspaceId, operation.runtimeId);
-      if (!isCurrentRoute(operation)) return;
+      if (!currentResult(source)) return;
       await navigator.clipboard.writeText(response.public_key);
-      if (!isCurrentRoute(operation)) return;
+      if (!currentResult(source)) return;
       successMessage = 'Public key copied.';
     } catch (error) {
-      if (!isCurrentRoute(operation)) return;
+      if (!currentResult(source)) return;
       requestError = error instanceof Error
         ? error.message
         : 'The browser could not copy the public key.';
@@ -575,28 +620,6 @@
       </a>
     {/if}
   </header>
-
-  {#if hiddenDetail !== data && conflict && conflict.state !== 'dismissed'}
-    <div class="runtime-detail-section" bind:this={notice} tabindex="-1">
-      <p class="section-state error" role="alert">Trust conflict: {conflict.reason === 'stale_binding'
-        ? 'The Runtime binding changed.' : 'The key fingerprint is already in use.'}</p>
-      <p class="section-state" role="status">
-        {#if conflict.state === 'loading'}Reloading Runtime trust…
-        {:else if conflict.state === 'loaded'}Runtime trust has been reloaded.
-        {:else if conflict.state === 'session-changed'}Your session changed. Reload the page to check Runtime trust.
-        {:else}Runtime trust could not be reloaded.{/if}
-      </p>
-      {#if conflict.state === 'failed'}
-        <div class="settings-action-row">
-          <button type="button" onclick={() => conflict && reloadTrust(conflict.reason, conflict.auth)}>Reload Runtime trust</button>
-        </div>
-      {:else if conflict.state === 'session-changed'}
-        <div class="settings-action-row">
-          <button type="button" onclick={() => location.reload()}>Reload page</button>
-        </div>
-      {/if}
-    </div>
-  {/if}
 
   {#if unavailable}
     <!-- Do not present pre-mutation detail as current. -->
