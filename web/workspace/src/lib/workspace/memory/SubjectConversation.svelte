@@ -66,10 +66,11 @@
   let sendError = $state<string | null>(null);
   let storageBlocked = $state(false);
   const saveNotice = $derived.by(() => {
-    if (!attempt || attempt.conversationId !== conversation?.id || sending || storageBlocked) return null;
+    if (!attempt || attempt.conversationId !== conversation?.id) return null;
     if (historyEvidence === 'conflict') {
       return { text: 'Save conflict: this operation already saved a different message. Your input is retained. Do not resend it.', error: true };
     }
+    if (sending || storageBlocked) return null;
     if (historyEvidence === 'match' || delivery) {
       return { text: 'Message saved. Delivery not confirmed.', error: false };
     }

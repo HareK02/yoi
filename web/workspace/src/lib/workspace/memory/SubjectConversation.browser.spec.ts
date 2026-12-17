@@ -17,7 +17,7 @@ vi.mock("#lib/workspace/multiplexer.ts", () => ({ workspaceMultiplexer: () => ({
 import SubjectConversation from "./SubjectConversation.svelte";
 import { browserSession } from "#lib/workspace/auth/session-state.ts";
 import { authUser } from "#lib/workspace/auth/api.test-fixtures.ts";
-import { conversationAttemptKey, readConversationAttempt } from "./conversation-attempt.ts";
+import { conversationAttemptKey, readConversationAttempt, saveConversationAttempt } from "./conversation-attempt.ts";
 import type { ChatMessage, ChatUserMessageRequest } from "#lib/generated/chat-api.ts";
 
 const props = {
@@ -534,6 +534,51 @@ for (const field of ['text', 'work_ref', 'reply_to'] as const) {
     expect(readConversationAttempt(sessionStorage, props)).toEqual(retained);
   });
 }
+
+test('a verified conflict is visible while local storage blocks posting and is withdrawn on access loss', async () => {
+  const h = harness();
+  const retained = { conversationId: 'c', operationId: 'retained-op', text: 'retained private input', replyTo: null, workRef: null };
+  const originalStorage = sessionStorage;
+  const { workspaceId, subjectId, accountId } = props;
+  saveConversationAttempt(originalStorage, { workspaceId, subjectId, accountId }, retained);
+  render(SubjectConversation, props);
+  const retry = await screen.findByRole('button', { name: 'Retry message' });
+  vi.stubGlobal('sessionStorage', {
+    getItem: originalStorage.getItem.bind(originalStorage),
+    setItem: () => { throw new DOMException('quota', 'QuotaExceededError'); },
+    removeItem: originalStorage.removeItem.bind(originalStorage),
+  });
+  await fireEvent.click(retry);
+  const storageError = 'Local storage could not be updated. Sending is paused.';
+  await screen.findByText(storageError);
+  expect(requests()).toEqual(['open', 'history', 'subscribe']);
+  expect(screen.queryByText(/Save conflict/)).toBeNull();
+
+  h.messages.push({
+    id: 'confirmed', sequence: 1, conversation_id: retained.conversationId, operation_id: retained.operationId,
+    text: 'different saved input', sender: { kind: 'user', account_id: props.accountId },
+    reply_to: null, work_ref: null, last_user_message_id: 'confirmed', created_at: null,
+  });
+  h.publish();
+  const notices = await screen.findAllByText(/Save conflict/);
+  expect(notices).toHaveLength(1);
+  expect(notices[0].getAttribute('role')).toBe('alert');
+  expect(screen.getByText(storageError).getAttribute('role')).toBe('alert');
+  expect(screen.queryByText('conflict', { exact: true })).toBeNull();
+  expect(screen.queryByRole('button', { name: 'Retry message' })).toBeNull();
+  expect((send() as HTMLButtonElement).disabled).toBe(true);
+  expect(screen.getAllByRole('listitem', { name: 'You' })).toHaveLength(2);
+  expect(requests()).toEqual(['open', 'history', 'subscribe']);
+
+  transport.listener!.onEvent({ kind: 'closed', subscription_id: 'sub', reason: 'access_revoked' });
+  await screen.findByText('You do not have access to this conversation.');
+  expect(screen.queryByText(/Save conflict|Sending is paused|retained private input|different saved input/)).toBeNull();
+  expect(screen.queryByRole('textbox')).toBeNull();
+  expect(screen.queryByRole('button', { name: 'Recheck local storage' })).toBeNull();
+  expect(h.posts).toHaveLength(0);
+  expect(requests()).toEqual(['open', 'history', 'subscribe']);
+  expect(readConversationAttempt(originalStorage, props)).toEqual(retained);
+});
 
 test('a verified save with unconfirmed delivery has one status with no additional request', async () => {
   const h = harness();
