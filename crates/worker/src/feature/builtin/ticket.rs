@@ -527,7 +527,7 @@ impl WorkspaceTicketDecisionTool {
         &self,
         value: WorkspaceTicketCaseUpdateInput,
     ) -> Result<ToolOutput, ToolError> {
-        let value = self.execute_value(value)?;
+        let value = self.execute_value(value, None)?;
         Ok(ToolOutput {
             summary: self.kind.name().into(),
             content: Some(
@@ -538,7 +538,11 @@ impl WorkspaceTicketDecisionTool {
         })
     }
 
-    fn execute_value(&self, value: WorkspaceTicketCaseUpdateInput) -> Result<Value, ToolError> {
+    fn execute_value(
+        &self,
+        value: WorkspaceTicketCaseUpdateInput,
+        observations: Option<TicketObservations>,
+    ) -> Result<Value, ToolError> {
         self.client.workspace_id().ok_or_else(|| {
             ToolError::InvalidArgument("Ticket decisions require Workspace identity".into())
         })?;
@@ -583,10 +587,12 @@ impl WorkspaceTicketDecisionTool {
             .expect("typed Ticket input is an object")
             .remove("ticket");
         // Actor identity is transport-bound, never a model-visible author/role input.
-        let result = WorkspaceHttpTicketBackend::new(self.client.clone()).update_case(
+        let request = serde_json::from_value(body)
+            .map_err(|error| ToolError::InvalidArgument(error.to_string()))?;
+        let result = WorkspaceHttpTicketBackend::new(self.client.clone()).submit_case(
             &value.ticket,
-            serde_json::from_value(body)
-                .map_err(|error| ToolError::InvalidArgument(error.to_string()))?,
+            request,
+            observations,
         );
         let observation = match result {
             Ok(record) => {
@@ -1048,18 +1054,26 @@ impl WorkspaceHttpTicketBackend {
         &self,
         operation: TicketBackendOperation,
     ) -> TicketResult<TicketBackendOperationResult> {
+        self.invoke_observed(operation, None)
+    }
+
+    fn invoke_observed(
+        &self,
+        operation: TicketBackendOperation,
+        observations: Option<TicketObservations>,
+    ) -> TicketResult<TicketBackendOperationResult> {
         let client = self.client.clone();
         let workspace_id = self.client.workspace_id().unwrap_or_default().to_string();
         if tokio::runtime::Handle::try_current().is_ok() {
             return std::thread::spawn(move || {
-                Self::invoke_client(client, workspace_id, operation)
+                Self::invoke_client(client, workspace_id, operation, observations)
             })
             .join()
             .map_err(|_| {
                 TicketError::Conflict("ticket REST request thread panicked".to_string())
             })?;
         }
-        Self::invoke_client(client, workspace_id, operation)
+        Self::invoke_client(client, workspace_id, operation, observations)
     }
 
     fn show_unprojected(&self, ticket_ref: &str) -> TicketResult<Ticket> {
@@ -1223,6 +1237,7 @@ impl WorkspaceHttpTicketBackend {
         client: Arc<dyn WorkspaceClient>,
         workspace_id: String,
         operation: TicketBackendOperation,
+        observations: Option<TicketObservations>,
     ) -> TicketResult<TicketBackendOperationResult> {
         let base = format!("/api/w/{workspace_id}/tickets");
         match operation {
@@ -1512,6 +1527,17 @@ impl WorkspaceHttpTicketBackend {
                     &request.operation_key,
                     &ticket,
                 )?;
+                // Invalidate the actual WIP target at acceptance, even when the
+                // first use of an alias is a write and the later read is denied.
+                // The public receipt must keep only the caller's selector.
+                if let Some(observations) = observations {
+                    update_ticket_observation(
+                        &observations,
+                        Some(&ticket),
+                        summary.resource_key.as_deref(),
+                        None,
+                    );
+                }
                 // A fresh read is independent evidence, never the mutation receipt.
                 let observe = || {
                     authorize_ticket_item(client.as_ref(), "ticket.read", &id)?;
@@ -1639,6 +1665,26 @@ macro_rules! expect_ticket_result {
             ))),
         }
     };
+}
+
+impl WorkspaceHttpTicketBackend {
+    fn submit_case(
+        &self,
+        ticket: &str,
+        request: ticket::TicketCaseUpdate,
+        observations: Option<TicketObservations>,
+    ) -> TicketResult<Ticket> {
+        expect_ticket_result!(
+            self.invoke_observed(
+                TicketBackendOperation::UpdateCase {
+                    ticket: ticket.to_owned(),
+                    request
+                },
+                observations
+            ),
+            TicketBackendOperationResult::Ticket
+        )
+    }
 }
 
 impl TicketBackend for WorkspaceHttpTicketBackend {
@@ -1803,13 +1849,7 @@ impl TicketBackend for WorkspaceHttpTicketBackend {
     }
 
     fn update_case(&self, ticket: &str, request: ticket::TicketCaseUpdate) -> TicketResult<Ticket> {
-        expect_ticket_result!(
-            self.invoke(TicketBackendOperation::UpdateCase {
-                ticket: ticket.to_string(),
-                request
-            }),
-            TicketBackendOperationResult::Ticket
-        )
+        self.submit_case(ticket, request, None)
     }
 
     // Local TicketBackend requires these methods. Neither operation is exposed by the Workspace API.
@@ -2364,7 +2404,13 @@ impl WipOperationHandler for TicketItemWipHandler {
             &self.merge_request_route,
         )?;
         let result_namespaces = context.result_namespaces.clone();
-        let response = execute_native_ticket_tool(tool, input, context).await?;
+        let response = execute_native_ticket_tool_observed(
+            tool,
+            input,
+            context,
+            Some(self.observations.clone()),
+        )
+        .await?;
         if operation == "parent_set" {
             // Old-parent CAS IDs may not have a locally observed canonical alias. A receipt
             // is not a fresh representation; conservatively invalidate rather than leave a
@@ -2376,7 +2422,9 @@ impl WipOperationHandler for TicketItemWipHandler {
                 .clear();
         }
         // Partial pages and classification receipts are not full item observations.
-        if !matches!(operation, "tags_set" | "children_query") {
+        // Case already invalidated the canonical key, which is intentionally
+        // absent from the public output for alias-based writes.
+        if !matches!(operation, "tags_set" | "children_query" | "case_update") {
             record_ticket_observation(
                 &self.observations,
                 Some(&self.ticket_reference),
@@ -2402,19 +2450,29 @@ async fn execute_native_ticket_tool(
     input: Value,
     context: WipCallContext,
 ) -> Result<Value, WipOperationError> {
+    execute_native_ticket_tool_observed(tool, input, context, None).await
+}
+
+async fn execute_native_ticket_tool_observed(
+    tool: &NativeTicketTool,
+    input: Value,
+    context: WipCallContext,
+    observations: Option<TicketObservations>,
+) -> Result<Value, WipOperationError> {
     let attempt = authorization_attempt::Attempt::new(tool.client.clone());
     let scoped = NativeTicketTool {
         name: tool.name.clone(),
         client: attempt.clone(),
         projection: tool.projection,
     };
-    attempt.finish(execute_native_ticket_tool_inner(&scoped, input, context).await)
+    attempt.finish(execute_native_ticket_tool_inner(&scoped, input, context, observations).await)
 }
 
 async fn execute_native_ticket_tool_inner(
     tool: &NativeTicketTool,
     input: Value,
     context: WipCallContext,
+    observations: Option<TicketObservations>,
 ) -> Result<Value, WipOperationError> {
     if let Some(value) = parent_links::execute_value(tool.client.clone(), &tool.name, input.clone())
     {
@@ -2501,9 +2559,12 @@ async fn execute_native_ticket_tool_inner(
             client: tool.client.clone(),
             kind: WorkspaceTicketDecisionKind::CaseUpdate,
         }
-        .execute_value(serde_json::from_value(input).map_err(|error| {
-            map_ticket_tool_error(ToolError::InvalidArgument(error.to_string()))
-        })?)
+        .execute_value(
+            serde_json::from_value(input).map_err(|error| {
+                map_ticket_tool_error(ToolError::InvalidArgument(error.to_string()))
+            })?,
+            observations,
+        )
         .map_err(map_ticket_tool_error)?,
         _ => ticket::tool::execute_ticket_command_value(
             TicketToolBackend::new(WorkspaceHttpTicketBackend::new(tool.client.clone())),
@@ -2727,7 +2788,21 @@ fn record_ticket_observation(
     response: &Value,
     mutation: bool,
 ) {
-    let observed_canonical = ticket_reference(response).map(ToOwned::to_owned);
+    update_ticket_observation(
+        observations,
+        bound_reference,
+        ticket_reference(response),
+        (!mutation).then_some(response),
+    );
+}
+
+fn update_ticket_observation(
+    observations: &TicketObservations,
+    bound_reference: Option<&str>,
+    canonical: Option<&str>,
+    representation: Option<&Value>,
+) {
+    let observed_canonical = canonical.map(ToOwned::to_owned);
     let mut state = observations
         .lock()
         .unwrap_or_else(|error| error.into_inner());
@@ -2775,12 +2850,12 @@ fn record_ticket_observation(
     // Mutation receipts are not full representations. Forget the observed
     // content rather than manufacturing a local change counter.
     for alias in &aliases {
-        if mutation {
-            state.content_digests.remove(alias);
-        } else {
+        if let Some(response) = representation {
             let bytes = Sha256::digest(response.to_string().as_bytes());
             let digest = bytes.iter().map(|byte| format!("{byte:02x}")).collect();
             state.content_digests.insert(alias.clone(), digest);
+        } else {
+            state.content_digests.remove(alias);
         }
     }
     state.aliases_by_canonical.insert(group_key, aliases);
@@ -3719,6 +3794,21 @@ mod tests {
         }
     }
 
+    fn case_arguments(expected: &Value) -> BTreeMap<String, WipValue> {
+        let input = json!({
+            "operation_key":expected["operation_key"],
+            "observed":{"content_digest":expected["expected_content_digest"],"state":expected["expected_state"],"closure_key":{"$case":"null"}},
+            "action":{"$case":"close","value":{"reason":{"$case":"not_planned"}}},
+            "explanation":expected["explanation"]
+        });
+        input
+            .as_object()
+            .unwrap()
+            .iter()
+            .map(|(key, value)| (key.clone(), json_to_wip(value).unwrap()))
+            .collect()
+    }
+
     #[tokio::test]
     async fn native_case_update_binds_subject_requires_closure_observation_and_stales_only_its_ticket()
      {
@@ -3773,18 +3863,7 @@ mod tests {
         let before = bound.object.validator;
         let other = resolver.resolve("T-740").unwrap().object.validator;
         let expected = decision_input();
-        let input = json!({
-            "operation_key":expected["operation_key"],
-            "observed":{"content_digest":expected["expected_content_digest"],"state":expected["expected_state"],"closure_key":{"$case":"null"}},
-            "action":{"$case":"close","value":{"reason":{"$case":"not_planned"}}},
-            "explanation":expected["explanation"]
-        });
-        let arguments = input
-            .as_object()
-            .unwrap()
-            .iter()
-            .map(|(key, value)| (key.clone(), json_to_wip(value).unwrap()))
-            .collect();
+        let arguments = case_arguments(&expected);
         bound
             .handler
             .call(

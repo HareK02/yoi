@@ -19,6 +19,7 @@ enum ReplyAt {
     ReadUnknown,
     ReadDenied,
     LostGet,
+    OversizedGet,
     RejectedGet,
     LaterDecision,
 }
@@ -92,6 +93,7 @@ impl WorkspaceClient for Transport {
             reply.body = summary.to_string();
         } else {
             match self.fault {
+                OversizedGet => return Err(WorkspaceClientError::ResponseTooLarge { status: 200 }),
                 LostGet => return Err(lost()),
                 RejectedGet => {
                     reply.status = 404;
@@ -169,6 +171,93 @@ async fn numeric_slug_and_real_key_accept_only_the_resolved_identity_even_after_
             *client.paths.lock().unwrap(),
             [format!("/workspaces/workspace/tickets/{reference}/case"),]
         );
+    }
+}
+
+// Exercise the bound WIP handler and resolve validators again, not just
+// the public receipt: it deliberately contains only the original selector.
+#[tokio::test]
+async fn first_case_write_by_alias_invalidates_only_the_verified_wip_target() {
+    use ReplyAt::*;
+    let mut record: Value =
+        serde_json::from_str(&decision_client(200, TicketState::Open).response.body).unwrap();
+    record["meta"]["id"] = json!("00001TICKET");
+    record["meta"]["resource_key"] = json!("T-1");
+    record["meta"]["slug"] = json!("T-90001");
+    let arguments = case_arguments(&decision_input());
+    for reference in ["T-90001", "00001TICKET"] {
+        for fault in [LaterDecision, ReadDenied, OversizedGet, WrongTicket] {
+            let client = Arc::new(Transport {
+                fault,
+                record: record.clone(),
+                summary: record["meta"].clone(),
+                paths: Default::default(),
+            });
+            let resolver = TicketItemResolver {
+                tools: operation_map(
+                    native_ticket_tools(client.clone(), TicketFeatureAccess::work_report())
+                        .unwrap(),
+                ),
+                collection_route: "/tickets".into(),
+                merge_request_route: "/merge-requests".into(),
+                observations: Default::default(),
+            };
+            for (route, key) in [("T-1", "T-1"), ("O-77", "T-1"), ("T-2", "T-2")] {
+                record_ticket_observation(
+                    &resolver.observations,
+                    Some(route),
+                    &json!({"ticket":key}),
+                    false,
+                );
+            }
+            let validator = |route: &str| resolver.resolve(route).unwrap().object.validator;
+            let before = [validator("T-1"), validator("O-77")];
+            let other = validator("T-2");
+            assert!(before.iter().all(Option::is_some) && other.is_some());
+            assert!(validator(reference).is_none());
+            let result = resolver
+                .resolve(reference)
+                .unwrap()
+                .handler
+                .call(
+                    "case_update",
+                    &arguments,
+                    WipCallContext {
+                        result_namespaces: Default::default(),
+                        execution: ToolExecutionContext::direct(),
+                        security_context: "coder".into(),
+                    },
+                )
+                .await;
+            assert_eq!(other, validator("T-2"));
+            let after = [validator("T-1"), validator("O-77")];
+            let mut expected_paths =
+                vec![format!("/workspaces/workspace/tickets/{reference}/case")];
+            if fault == WrongTicket {
+                assert!(result.is_err());
+                assert_eq!(after, before);
+            } else {
+                let output = result.unwrap_or_else(|_| panic!("{reference} {fault:?}"));
+                let data = &crate::wip::wip_to_json(&output.value).unwrap()["data"];
+                assert_eq!(data["ticket"], reference);
+                assert_eq!(data["accepted"], true);
+                assert_eq!(data["operation_key"], "case-1");
+                assert_eq!(data.as_object().unwrap().len(), 4);
+                assert!(!data.to_string().contains("T-1"));
+                let current = &data["current_observation"];
+                match fault {
+                    LaterDecision => assert_eq!(current["status"], "observed"),
+                    ReadDenied => assert_eq!(current["cause"], "host_authorization_denied"),
+                    OversizedGet => assert_eq!(current["failure"]["cause"], "oversized"),
+                    _ => unreachable!(),
+                }
+                if fault != ReadDenied {
+                    expected_paths.push(format!("/api/w/workspace/tickets/{reference}/record"));
+                }
+                assert_eq!(after, [None, None], "{reference} {fault:?}");
+            }
+            assert_eq!(*client.paths.lock().unwrap(), expected_paths);
+        }
     }
 }
 
