@@ -208,16 +208,13 @@ fn read_failure(
     explanation: &'static str,
     classify: fn(String) -> Error,
 ) -> ApiError {
-    // Correlate without disclosing raw storage errors, identifiers or post content.
-    let reference = Uuid::now_v7();
-    tracing::warn!(code, %reference, "Ticket post read failed");
-    let message = format!("{explanation} Reference: {reference}");
+    // The HTTP failure log already records the status and safe diagnostic.
     ApiError::with_diagnostics(
-        classify(message.clone()),
+        classify(explanation.into()),
         vec![settings_diagnostic(
             code,
             HostDiagnosticSeverity::Error,
-            message,
+            explanation,
         )],
     )
 }

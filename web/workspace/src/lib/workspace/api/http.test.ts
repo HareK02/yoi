@@ -489,3 +489,59 @@ Deno.test("only a canonical empty-diagnostics envelope carries the legacy status
     );
   }
 });
+
+Deno.test("post-edit failures describe the known stage without trusting response prose or IDs", async () => {
+  for (
+    const [code, status, statusText, stage] of [
+      [
+        "ticket_post_preimage_unavailable",
+        500,
+        "Internal Server Error",
+        "this edit was not attempted",
+      ],
+      [
+        "ticket_post_projection_unavailable",
+        500,
+        "Internal Server Error",
+        "The edit transaction succeeded",
+      ],
+      [
+        "ticket_post_projection_unavailable",
+        403,
+        "Forbidden",
+        "The edit transaction succeeded",
+      ],
+    ] as const
+  ) {
+    for (
+      const legacy of ["", " Reference: 018f813c-f14b-7336-b451-5aa242b18b0c"]
+    ) {
+      const message = `PRIVATE${legacy}`;
+      const payload = {
+        error: statusText,
+        message,
+        diagnostics: [{ code, message, severity: "error" }],
+      };
+      const result = await loadJson(
+        async () => Response.json(payload, { status }),
+        "/post",
+      );
+      assertEquals(result.failure, { status, kind: "diagnostic", code });
+      assert(result.error?.includes(stage), "Post failure stage was lost");
+      assert(
+        !JSON.stringify(result).includes("PRIVATE"),
+        "Untrusted text was exposed",
+      );
+      assert(
+        !JSON.stringify(result).includes("018f813c"),
+        "Legacy UUID was exposed",
+      );
+      const denied = await loadJson(
+        async () =>
+          Response.json({ ...payload, error: "Not Found" }, { status: 404 }),
+        "/post",
+      );
+      assertEquals(denied.failure, { status: 404, kind: "invalid" });
+    }
+  }
+});

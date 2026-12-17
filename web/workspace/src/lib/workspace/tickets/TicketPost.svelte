@@ -82,9 +82,15 @@
       observed = null;
     } catch (cause) {
       const message = cause instanceof Error ? cause.message : String(cause);
-      error = cause instanceof HttpResponseError && cause.status === 409
-        ? `Post update conflict. Your draft is preserved. Load the current post before editing again. ${message}`
-        : `Post save was not confirmed. Your draft is preserved; read the current post before retrying. ${message}`;
+      if (cause instanceof HttpResponseError && cause.failure.kind === "diagnostic" &&
+        (cause.failure.code === "ticket_post_preimage_unavailable" ||
+          cause.failure.code === "ticket_post_projection_unavailable")) {
+        error = `${message} Your draft is preserved.`;
+      } else {
+        error = cause instanceof HttpResponseError && cause.status === 409
+          ? `Post update conflict. Your draft is preserved. Load the current post before editing again. ${message}`
+          : `Post save was not confirmed. Your draft is preserved; read the current post before retrying. ${message}`;
+      }
       reconcile = true;
     } finally {
       saving = false;

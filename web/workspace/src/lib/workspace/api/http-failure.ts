@@ -49,6 +49,14 @@ const diagnostics = {
     500,
     "The Ticket service encountered an internal error",
   ],
+  ticket_post_preimage_unavailable: [
+    500,
+    "The Ticket could not be read before editing; this edit was not attempted",
+  ],
+  ticket_post_projection_unavailable: [
+    [403, 500],
+    "The edit transaction succeeded, but Ticket detail could not be displayed. Read the current post; do not edit again to verify",
+  ],
   host_authorization_denied: [403, "Permission denied"],
   host_authorization_unconfirmed: [503, "Authorization could not be confirmed"],
   invalid_merge_request_limit: [400, "The Merge Request page size is invalid"],
@@ -97,7 +105,11 @@ function diagnostic(text: string, status: number): HttpFailure {
     500: "Internal Server Error",
     503: "Service Unavailable",
   };
-  return diagnostics[code][0] === status && raw.error === canonical[status] &&
+  const expectedStatus = diagnostics[code][0];
+  const statusMatches = typeof expectedStatus === "number"
+    ? status === expectedStatus
+    : expectedStatus.some((expected) => status === expected);
+  return statusMatches && raw.error === canonical[status] &&
       raw.message.trim() !== "" && item.message.trim() !== ""
     ? { status, kind: "diagnostic", code }
     : { status, kind: "invalid" };
