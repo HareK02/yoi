@@ -633,12 +633,23 @@ pub(crate) async fn run_backend_runtime(
     run_backend_console(target, client, true, None).await
 }
 
+pub(crate) enum CreatedWorkerConsoleError {
+    Connection,
+    AfterOpening,
+}
+
 pub(crate) async fn run_created_worker(
     target: BackendRuntimeTarget,
-) -> Result<(), Box<dyn std::error::Error>> {
-    let mut client = connect_backend_runtime(target.clone()).await?;
-    let opening = created_worker_opening(&mut client).await?;
-    run_backend_console(target, client, true, Some(opening)).await
+) -> Result<(), CreatedWorkerConsoleError> {
+    let mut client = connect_backend_runtime(target.clone())
+        .await
+        .map_err(|_| CreatedWorkerConsoleError::Connection)?;
+    let opening = created_worker_opening(&mut client)
+        .await
+        .map_err(|_| CreatedWorkerConsoleError::Connection)?;
+    run_backend_console(target, client, true, Some(opening))
+        .await
+        .map_err(|_| CreatedWorkerConsoleError::AfterOpening)
 }
 
 // The Backend upgrades WS before connecting the Worker. Until the protocol
