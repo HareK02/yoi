@@ -2087,3 +2087,68 @@ async fn signed_drive_tool_retains_real_storage_cause_and_unknown_without_a_seco
     .await;
     assert!(list["entries"].as_array().unwrap().is_empty());
 }
+
+#[tokio::test]
+async fn signed_drive_reads_preserve_storage_causes_without_disclosing_them_after_revocation() {
+    let f = Fixture::new(["read_write", "read_only"]).await;
+    let created = f.create("note.md", "original").await;
+    let id = entry(&created);
+    let args = json!({"entry":id});
+    let reader = &f.features[1];
+    let first = value(tool(reader, "DriveRead", args.clone()).await.unwrap());
+    let path = std::fs::read_dir(f.api.config.drive_blob_root().unwrap())
+        .unwrap()
+        .next()
+        .unwrap()
+        .unwrap()
+        .path();
+    std::fs::write(&path, b"truncated-data").unwrap();
+    for (name, input, reason) in [
+        ("DriveRead", args.clone(), "blob_length_mismatch"),
+        (
+            "DriveSearch",
+            json!({"query":"original","include_text":true}),
+            "blob_length_mismatch",
+        ),
+        ("DriveRead", args.clone(), "blob_failure"),
+    ] {
+        if reason == "blob_failure" {
+            std::fs::remove_file(&path).unwrap();
+        }
+        let ToolError::ExecutionFailure(output) = tool(reader, name, input).await.unwrap_err()
+        else {
+            panic!("expected a typed read failure")
+        };
+        let report = value(output);
+        let server = &report["failure"]["details"]["server"];
+        assert_eq!(server["code"], "storage_unavailable");
+        assert_eq!(server["storage"]["reason"], reason);
+        assert_eq!(report["result"]["error_class"], "execution_failed");
+        assert_eq!(report["result"]["mutation"]["kind"], "not_reported");
+        assert!(
+            !report
+                .to_string()
+                .contains(path.file_name().unwrap().to_str().unwrap())
+        );
+        assert!(!report.to_string().contains("truncated-data"));
+    }
+    std::fs::write(&path, b"original").unwrap();
+    let observed = value(tool(reader, "DriveRead", args.clone()).await.unwrap());
+    assert_eq!(observed["text"], "original");
+    assert_eq!(entry(&observed), id);
+    assert!(first["entry"]["metadata"]["last_mutation_id"].is_string());
+    assert_eq!(
+        observed["entry"]["metadata"]["last_mutation_id"],
+        first["entry"]["metadata"]["last_mutation_id"]
+    );
+    f.revoke(1).await;
+    std::fs::write(&path, b"short").unwrap();
+    let ToolError::ExecutionFailure(output) = tool(reader, "DriveRead", args).await.unwrap_err()
+    else {
+        panic!("expected denial")
+    };
+    let report = value(output);
+    assert_eq!(report["failure"]["reason"], "authorization_denied");
+    assert!(report["failure"]["details"]["server"].is_null());
+    assert!(!report.to_string().contains("blob_length_mismatch"));
+}

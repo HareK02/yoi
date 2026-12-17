@@ -523,11 +523,11 @@ fn text_read_is_bounded_utf8_and_referenced_size_corruption_is_diagnosed() {
     std::fs::write(&path, b"corrupt length").unwrap();
     assert!(matches!(
         d.read(f.id, &f.last_mutation_id, 0, 1),
-        Err(Error::Invalid(_))
+        Err(Error::BlobLengthMismatch)
     ));
     assert!(matches!(
         d.search("not-the-name", true, None, 10),
-        Err(Error::Invalid(_))
+        Err(Error::BlobLengthMismatch)
     ));
     // Missing zero-sized references are not silently successful empty reads.
     let empty = file(&d, &root, "empty", "empty", "text/plain", b"");
