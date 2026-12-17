@@ -47,6 +47,7 @@ impl Attempt {
                 }
                 WorkspaceClientError::ResponseTooLarge { .. }
                 | WorkspaceClientError::InvalidResponseEncoding { .. }
+                | WorkspaceClientError::ResponseInterrupted { .. }
                 | WorkspaceClientError::Request(_)
                 | WorkspaceClientError::WorkerInput(_) => {
                     F::local(C::RequestFailed, R::RequestFailed)

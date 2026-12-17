@@ -192,6 +192,7 @@ impl WorkspaceConfigBackend {
                     WorkspaceClientError::InvalidPath(_) => Cause::InvalidPath,
                     WorkspaceClientError::ResponseTooLarge { .. }
                     | WorkspaceClientError::InvalidResponseEncoding { .. }
+                    | WorkspaceClientError::ResponseInterrupted { .. }
                     | WorkspaceClientError::Request(_) => Cause::Communication,
                     WorkspaceClientError::WorkerInput(_) => Cause::BackendRejected,
                     WorkspaceClientError::AuthorizationRejected { .. }

@@ -1609,6 +1609,7 @@ fn control_tool_error(error: WorkspaceClientError) -> ToolError {
         // neither a cause classifier nor safe material to copy into model history.
         WorkspaceClientError::ResponseTooLarge { .. }
         | WorkspaceClientError::InvalidResponseEncoding { .. }
+        | WorkspaceClientError::ResponseInterrupted { .. }
         | WorkspaceClientError::Request(_) => C::ResultUnavailable,
         WorkspaceClientError::AuthorizationFailed(diagnostic)
             if diagnostic.classification

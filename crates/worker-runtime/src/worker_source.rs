@@ -6,6 +6,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 #[cfg(feature = "http-server")]
 use crate::workspace_request::{
     RuntimeWorkspaceRequest, RuntimeWorkspaceRequestClient, RuntimeWorkspaceRequestError,
+    TextPolicy,
 };
 use worker::WorkspaceResponse;
 #[cfg(feature = "http-server")]
@@ -491,19 +492,24 @@ impl RuntimeOwnedWorkspaceClient {
         })
     }
 
-    fn execute_with_optional_timeout(
-        &self,
-        request: WorkspaceRequest,
-        timeout: Option<Duration>,
-        exact_target: bool,
-    ) -> Result<WorkspaceResponse, WorkspaceClientError> {
-        let method = match request.method {
+    fn text_method(method: WorkspaceRequestMethod) -> reqwest::Method {
+        match method {
             WorkspaceRequestMethod::Get => reqwest::Method::GET,
             WorkspaceRequestMethod::Post => reqwest::Method::POST,
             WorkspaceRequestMethod::Put => reqwest::Method::PUT,
             WorkspaceRequestMethod::Patch => reqwest::Method::PATCH,
             WorkspaceRequestMethod::Delete => reqwest::Method::DELETE,
-        };
+        }
+    }
+
+    fn send_text(
+        &self,
+        policy: TextPolicy,
+        request: WorkspaceRequest,
+        timeout: Option<Duration>,
+    ) -> Result<crate::workspace_request::RuntimeWorkspaceResponse, RuntimeWorkspaceRequestError>
+    {
+        let method = Self::text_method(request.method);
         let body = request.body.unwrap_or_default().into_bytes();
         let mut headers = reqwest::header::HeaderMap::new();
         if !body.is_empty() {
@@ -512,57 +518,83 @@ impl RuntimeOwnedWorkspaceClient {
                 reqwest::header::HeaderValue::from_static("application/json"),
             );
         }
+        let started = std::time::Instant::now();
+        tracing::debug!(target: "yoi::workspace_request_timing", stage = "text_request_started", timeout_ms = ?timeout.map(|value| value.as_millis()));
+        let response = self
+            .request_client
+            .execute_text_blocking(
+                policy,
+                RuntimeWorkspaceRequest {
+                    method,
+                    path_and_query: request.path,
+                    body,
+                    headers,
+                    permission: WORKSPACE_REQUEST_PERMISSION.to_string(),
+                    worker_id: Some(self.worker_id.clone()),
+                    timeout,
+                    max_response_bytes: 8 * 1024 * 1024,
+                },
+            )
+            .inspect_err(|error| {
+                // Keep transport classification before the legacy text conversion.
+                // No URL, proof, response body, or source error enters this event.
+                let kind = match error {
+                    RuntimeWorkspaceRequestError::InvalidRequest(_) => "invalid_request",
+                    RuntimeWorkspaceRequestError::Sign(_) => "signing",
+                    RuntimeWorkspaceRequestError::ResponseTooLarge { .. } => "response_budget",
+                    RuntimeWorkspaceRequestError::Transport { timeout: true, .. } => "timeout",
+                    RuntimeWorkspaceRequestError::Transport { .. } => "transport",
+                };
+                tracing::warn!(
+                    stage = "text_request",
+                    kind,
+                    elapsed_ms = started.elapsed().as_millis(),
+                    "Runtime Workspace request failed"
+                );
+            })?;
+        tracing::debug!(target: "yoi::workspace_request_timing", stage = "text_request_finished", elapsed_ms = started.elapsed().as_millis(), status = response.status.as_u16());
+        Ok(response)
+    }
+
+    fn execute_with_optional_timeout(
+        &self,
+        request: WorkspaceRequest,
+        timeout: Option<Duration>,
+        exact_target: bool,
+    ) -> Result<WorkspaceResponse, WorkspaceClientError> {
+        let exact_target = exact_target || is_ticket_endpoint(&request.path);
         let authorization_request = request.path.split('?').next().is_some_and(|path| {
             path.ends_with("/authorization/check") || path.ends_with("/authorization/bound-check")
         });
-        // Only the original signed endpoint can attest a Ticket operation. In
-        // particular a 303 must not substitute a GET, nor a 307/308 replay a POST.
-        let exact_target = exact_target || is_ticket_endpoint(&request.path);
-        let request_label = format!("{method} {}", request.path);
-        let started = std::time::Instant::now();
-        tracing::debug!(target: "yoi::workspace_request_timing", stage = "text_request_started", timeout_ms = ?timeout.map(|value| value.as_millis()));
-        let wire = RuntimeWorkspaceRequest {
-            method,
-            path_and_query: request.path,
-            body,
-            headers,
-            permission: WORKSPACE_REQUEST_PERMISSION.to_string(),
-            worker_id: Some(self.worker_id.clone()),
-            timeout,
-            max_response_bytes: 8 * 1024 * 1024,
-        };
-        let response = if exact_target {
-            self.request_client.execute_binary_blocking(wire)
-        } else {
-            self.request_client.execute_blocking(wire)
-        }
-        .map_err(|error| {
-            // Keep transport classification before the legacy text conversion.
-            // No URL, proof, response body, or source error enters this event.
-            let kind = match &error {
-                RuntimeWorkspaceRequestError::InvalidRequest(_) => "invalid_request",
-                RuntimeWorkspaceRequestError::Sign(_) => "signing",
-                RuntimeWorkspaceRequestError::ResponseTooLarge { .. } => "response_budget",
-                RuntimeWorkspaceRequestError::Transport { timeout: true, .. } => "timeout",
-                RuntimeWorkspaceRequestError::Transport { .. } => "transport",
-            };
-            tracing::warn!(
-                stage = "text_request",
-                kind,
-                elapsed_ms = started.elapsed().as_millis(),
-                "Runtime Workspace request failed"
-            );
-            if authorization_request {
-                return host_authorization_transport_error(error);
-            }
-            if exact_target
-                && let RuntimeWorkspaceRequestError::ResponseTooLarge { status, .. } = error
-            {
-                return WorkspaceClientError::ResponseTooLarge { status };
-            }
-            WorkspaceClientError::Request(format!("{request_label} failed: {error}"))
-        })?;
-        tracing::debug!(target: "yoi::workspace_request_timing", stage = "text_request_finished", elapsed_ms = started.elapsed().as_millis(), status = response.status.as_u16());
+        let request_label = format!("{} {}", Self::text_method(request.method), request.path);
+        let response = self
+            .send_text(
+                if exact_target {
+                    TextPolicy::Ticket
+                } else {
+                    TextPolicy::Ordinary
+                },
+                request,
+                timeout,
+            )
+            .map_err(|error| {
+                if authorization_request {
+                    return host_authorization_transport_error(error);
+                }
+                if exact_target {
+                    match error {
+                        RuntimeWorkspaceRequestError::ResponseTooLarge { status, .. } => {
+                            return WorkspaceClientError::ResponseTooLarge { status };
+                        }
+                        RuntimeWorkspaceRequestError::Transport {
+                            response_status: Some(status),
+                            ..
+                        } => return WorkspaceClientError::ResponseInterrupted { status },
+                        _ => {}
+                    }
+                }
+                WorkspaceClientError::Request(format!("{request_label} failed: {error}"))
+            })?;
         let content_type = response_content_type(&response.headers);
         let body = String::from_utf8(response.body).map_err(|error| {
             if authorization_request {
@@ -745,6 +777,32 @@ impl WorkspaceClient for RuntimeOwnedWorkspaceClient {
         request: WorkspaceRequest,
     ) -> Result<WorkspaceResponse, WorkspaceClientError> {
         self.execute_with_optional_timeout(request, self.request_timeout, false)
+    }
+
+    fn execute_review(
+        &self,
+        request: WorkspaceRequest,
+    ) -> Result<WorkspaceResponse, worker::ReviewDispatchError> {
+        use RuntimeWorkspaceRequestError as R;
+        use worker::ReviewDispatchError as E;
+        let response = self
+            .send_text(TextPolicy::SingleUseReview, request, self.request_timeout)
+            .map_err(|error| match error {
+                R::InvalidRequest(_) | R::Sign(_) => E::Preparation,
+                R::ResponseTooLarge { .. } => E::TooLarge,
+                R::Transport {
+                    response_status: Some(status),
+                    ..
+                } => E::Interrupted(status),
+                R::Transport { timeout: true, .. } => E::Timeout,
+                R::Transport { .. } => E::Transport,
+            })?;
+        let status = response.status.as_u16();
+        Ok(WorkspaceResponse {
+            status,
+            content_type: response_content_type(&response.headers),
+            body: String::from_utf8(response.body).map_err(|_| E::Encoding(status))?,
+        })
     }
 
     fn execute_binary(
@@ -1294,7 +1352,7 @@ mod tests {
     fn ticket_transport_preserves_rejected_body_status_without_bytes() {
         let identity = RuntimeIdentityMaterial::generate("runtime-a").unwrap();
         for typed in [false, true] {
-            for (status, length) in [(409, 8388609), (404, 1)] {
+            for (status, length) in [(409, 8388609), (404, 1), (503, 12)] {
                 let mut wire=format!("HTTP/1.1 {status} Error\r\nContent-Type: application/json\r\nContent-Length: {length}\r\nConnection: close\r\n\r\n").into_bytes();
                 wire.push(0xff);
                 let (url, server) = binary_loopback(wire);
@@ -1319,6 +1377,10 @@ mod tests {
                 assert!(matches!(
                     (status, err),
                     (409, WorkspaceClientError::ResponseTooLarge { status: 409 })
+                        | (
+                            503,
+                            WorkspaceClientError::ResponseInterrupted { status: 503 }
+                        )
                         | (
                             404,
                             WorkspaceClientError::InvalidResponseEncoding { status: 404 }
@@ -2419,6 +2481,7 @@ mod authorization_transport_tests {
             ),
             (
                 RuntimeWorkspaceRequestError::Transport {
+                    response_status: None,
                     message: "proof-secret /private/path".into(),
                     timeout: false,
                 },
@@ -2426,6 +2489,7 @@ mod authorization_transport_tests {
             ),
             (
                 RuntimeWorkspaceRequestError::Transport {
+                    response_status: None,
                     message: "proof-secret /private/path".into(),
                     timeout: true,
                 },

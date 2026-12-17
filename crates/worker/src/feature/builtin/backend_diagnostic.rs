@@ -116,6 +116,7 @@ impl Diagnostic {
                 WorkspaceClientError::InvalidPath(_) => Reason::InvalidPath,
                 WorkspaceClientError::ResponseTooLarge { .. }
                 | WorkspaceClientError::InvalidResponseEncoding { .. }
+                | WorkspaceClientError::ResponseInterrupted { .. }
                 | WorkspaceClientError::Request(_) => Reason::Communication,
                 WorkspaceClientError::WorkerInput(_) => Reason::BackendRejected,
                 WorkspaceClientError::AuthorizationRejected { .. }

@@ -319,6 +319,7 @@ pub(crate) fn record_backend_session(
                 }
                 crate::WorkspaceClientError::ResponseTooLarge { .. }
                 | crate::WorkspaceClientError::InvalidResponseEncoding { .. }
+                | crate::WorkspaceClientError::ResponseInterrupted { .. }
                 | crate::WorkspaceClientError::Request(_)
                 | crate::WorkspaceClientError::AuthorizationRejected { .. }
                 | crate::WorkspaceClientError::AuthorizationFailed(_) => {

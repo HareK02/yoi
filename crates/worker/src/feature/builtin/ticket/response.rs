@@ -79,6 +79,9 @@ impl Reply {
                     Cause::InvalidEnvelope
                 },
             ),
+            Err(WorkspaceClientError::ResponseInterrupted { status }) => {
+                (Some(status), Cause::Unconfirmed)
+            }
             Err(_) => (None, Cause::Unconfirmed),
         };
         Err(TicketError::Response(TicketResponseFailure {

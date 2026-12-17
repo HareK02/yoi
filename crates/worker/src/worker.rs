@@ -780,6 +780,8 @@ pub enum WorkspaceClientError {
     ResponseTooLarge { status: u16 },
     #[error("workspace response encoding invalid: HTTP status {status}")]
     InvalidResponseEncoding { status: u16 },
+    #[error("workspace response interrupted: HTTP status {status}")]
+    ResponseInterrupted { status: u16 },
     /// Actual status from the Host authorization response, never parsed from body text.
     #[error("workspace authorization response rejected: HTTP status {status}")]
     AuthorizationRejected { status: u16 },
@@ -1524,6 +1526,20 @@ pub trait WorkspaceClient: std::fmt::Debug + Send + Sync {
         ))
     }
 
+    /// Non-secret original registration identity, never inferred from the latest MR.
+    fn review_target(&self) -> Option<ReviewTarget> {
+        None
+    }
+
+    /// Preserve only closed failure categories across the private verdict boundary.
+    fn execute_review(
+        &self,
+        request: WorkspaceRequest,
+    ) -> Result<WorkspaceResponse, ReviewDispatchError> {
+        self.execute(request)
+            .map_err(|_| ReviewDispatchError::Transport)
+    }
+
     /// Trusted review capability context is injected by the Internal SubWorker spawn layer.
     /// It is never accepted from a model-visible tool argument.
     fn reviewer_context(&self) -> Option<&ReviewerContext> {
@@ -1538,6 +1554,29 @@ pub struct ReviewerContext {
     pub merge_request_id: String,
 }
 
+pub struct ReviewTarget {
+    pub request_event_id: String,
+    pub subject_ref: String,
+}
+
+#[derive(Debug, thiserror::Error)]
+pub enum ReviewDispatchError {
+    #[error("preflight: {0}")]
+    Refused(#[from] ReviewerContinuationRefusal),
+    #[error("request preparation failed")]
+    Preparation,
+    #[error("transport failure")]
+    Transport,
+    #[error("transport timeout")]
+    Timeout,
+    #[error("response body interrupted (status={0})")]
+    Interrupted(u16),
+    #[error("response budget exceeded")]
+    TooLarge,
+    #[error("invalid UTF-8 response (status={0})")]
+    Encoding(u16),
+}
+
 pub struct ReviewerChildWorkspaceClient {
     inner: Arc<dyn WorkspaceClient>,
     context: ReviewerContext,
@@ -1547,6 +1586,16 @@ pub struct ReviewerChildWorkspaceClient {
 }
 
 impl ReviewerChildWorkspaceClient {
+    fn is_review_post(&self, request: &WorkspaceRequest) -> bool {
+        request.method == WorkspaceRequestMethod::Post
+            && request.path
+                == format!(
+                    "/api/w/{}/merge-requests/{}/reviews",
+                    encode_workspace_path_segment(self.workspace_id().unwrap_or_default()),
+                    encode_workspace_path_segment(&self.context.merge_request_id),
+                )
+    }
+
     /// Construct the private pre-registration client. Verdicts remain refused
     /// until trusted spawn calls `bind_registered_request` with the exact receipt.
     pub fn new(
@@ -1638,9 +1687,58 @@ impl WorkspaceClient for ReviewerChildWorkspaceClient {
         self.inner.execute_binary_with_timeout(request, timeout)
     }
 
-    fn execute(
+    fn execute_with_timeout(
+        &self,
+        request: WorkspaceRequest,
+        timeout: Duration,
+    ) -> Result<WorkspaceResponse, WorkspaceClientError> {
+        if request.method == WorkspaceRequestMethod::Get {
+            self.inner.execute_with_timeout(request, timeout)
+        } else {
+            self.execute(request)
+        }
+    }
+
+    fn review_target(&self) -> Option<ReviewTarget> {
+        Some(self.continuation.lock().ok()?.as_ref()?.target())
+    }
+
+    fn execute_review(
         &self,
         mut request: WorkspaceRequest,
+    ) -> Result<WorkspaceResponse, ReviewDispatchError> {
+        use ReviewDispatchError::Preparation;
+        if !self.is_review_post(&request) {
+            return Err(Preparation);
+        }
+        let mut value: serde_json::Value =
+            serde_json::from_str(request.body.as_deref().ok_or(Preparation)?)
+                .map_err(|_| Preparation)?;
+        value.as_object_mut().ok_or(Preparation)?.insert(
+            "capability_token".to_string(),
+            serde_json::Value::String(self.capability_token.clone()),
+        );
+        request.body = Some(value.to_string());
+        // Serialize the last authorized observation and POST, including callers
+        // using the ordinary Workspace adapter. Only the store consumes authority.
+        let slot = self
+            .continuation
+            .lock()
+            .map_err(|_| ReviewerContinuationRefusal::Unknown)?;
+        let binding = slot
+            .as_ref()
+            .ok_or(ReviewerContinuationRefusal::MissingBinding)?;
+        binding.check_continuation(
+            self.inner.as_ref(),
+            &self.context,
+            binding.child_session_id(),
+        )?;
+        self.inner.execute_review(request)
+    }
+
+    fn execute(
+        &self,
+        request: WorkspaceRequest,
     ) -> Result<WorkspaceResponse, WorkspaceClientError> {
         let workspace_id = self.workspace_id().unwrap_or_default();
         let ticket_query_path = format!("/api/w/{workspace_id}/tickets/query");
@@ -1659,56 +1757,14 @@ impl WorkspaceClient for ReviewerChildWorkspaceClient {
                         .bytes()
                         .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_'))
             });
-        let merge_request_id = &self.context.merge_request_id;
-        let review_path = format!(
-            "/api/w/{}/merge-requests/{}/reviews",
-            encode_workspace_path_segment(workspace_id),
-            encode_workspace_path_segment(merge_request_id),
-        );
         let read_allowed = request.method == WorkspaceRequestMethod::Get
             || (request.method == WorkspaceRequestMethod::Post
                 && (request.path == ticket_query_path || is_ticket_show));
-        if request.method == WorkspaceRequestMethod::Post && request.path == review_path {
-            let body = request.body.take().ok_or_else(|| {
-                WorkspaceClientError::Request("review submission requires a JSON body".to_string())
-            })?;
-            let mut value: serde_json::Value = serde_json::from_str(&body)
-                .map_err(|error| WorkspaceClientError::Request(error.to_string()))?;
-            let object = value.as_object_mut().ok_or_else(|| {
-                WorkspaceClientError::Request(
-                    "review submission body must be an object".to_string(),
-                )
-            })?;
-            object.insert(
-                "capability_token".to_string(),
-                serde_json::Value::String(self.capability_token.clone()),
-            );
-            request.body = Some(
-                serde_json::to_string(&value)
-                    .map_err(|error| WorkspaceClientError::Request(error.to_string()))?,
-            );
-            // Reconcile the original request immediately before every verdict,
-            // including retries after rejected input or an uncertain response.
-            // Hold the lock through dispatch so concurrent calls cannot both
-            // pass a not_saved observation in this client.
-            let binding = self
-                .continuation
-                .lock()
-                .map_err(|_| ReviewerContinuationRefusal::Unknown.into_workspace_error())?;
-            let binding = binding.as_ref().ok_or_else(|| {
-                ReviewerContinuationRefusal::MissingBinding.into_workspace_error()
-            })?;
-            binding
-                .check_continuation(
-                    self.inner.as_ref(),
-                    &self.context,
-                    binding.child_session_id(),
-                )
-                .map_err(ReviewerContinuationRefusal::into_workspace_error)?;
-            return self
-                .inner
-                .execute(request)
-                .map_err(|_| ReviewerContinuationRefusal::Unknown.into_workspace_error());
+        if self.is_review_post(&request) {
+            return self.execute_review(request).map_err(|error| match error {
+                ReviewDispatchError::Refused(reason) => reason.into_workspace_error(),
+                _ => ReviewerContinuationRefusal::Unknown.into_workspace_error(),
+            });
         } else if !read_allowed {
             return Err(WorkspaceClientError::Unavailable(
                 "Reviewer child Workspace authority is read-only except for its one attested Merge Request review submission".to_string(),
