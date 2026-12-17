@@ -22,7 +22,8 @@ struct Facts {
     publish_requested: bool,
     // Only fixed operation names and enum variants. Distinct observations,
     // not counts, dispatch order, receipt keys, or a claim of rollback.
-    host: BTreeSet<String>,
+    host_issues: BTreeSet<String>,
+    observed_effects: BTreeSet<String>,
 }
 
 impl ObservedOwner {
@@ -34,7 +35,22 @@ impl ObservedOwner {
         }
     }
 
-    pub(super) fn summary(&self, stage: &str, reason: &str) -> String {
+    pub(super) fn success_summary(&self, guest_summary: String) -> String {
+        let facts = self.facts.lock().expect("Plugin observations");
+        if facts.host_issues.is_empty() {
+            return guest_summary;
+        }
+        // Guest success does not settle a failed or unconfirmed Host operation.
+        let mut summary = String::from("Plugin guest returned success with Host issues:");
+        for issue in &facts.host_issues {
+            summary.push_str(&format!(" host={issue}"));
+        }
+        summary.push_str("; do not replay to check effects\n");
+        summary.push_str(&guest_summary);
+        summary
+    }
+
+    fn summary(&self, stage: &str, reason: &str) -> String {
         let facts = self.facts.lock().expect("Plugin observations");
         let mut summary = format!(
             "Plugin stage={stage} reason={reason} tool_call_id={}",
@@ -43,7 +59,7 @@ impl ObservedOwner {
         if let Some(id) = &facts.invocation {
             summary.push_str(&format!(" invocation_id={id}"));
         }
-        for observation in &facts.host {
+        for observation in facts.host_issues.union(&facts.observed_effects) {
             summary.push_str(&format!(" host={observation}"));
         }
         summary
@@ -129,7 +145,7 @@ impl Drop for HostWait<'_> {
             self.facts
                 .lock()
                 .expect("Plugin observations")
-                .host
+                .host_issues
                 .insert(format!("{}:unconfirmed", self.operation));
         }
     }
@@ -193,19 +209,25 @@ impl PluginHostOwner for ObservedOwner {
         };
         let result = self.owner.call(request).await;
         wait.completed = true;
-        let observation = match (operation, &result) {
-            (_, Err(e)) => format!("{operation}:{:?}:{:?}", e.code, e.effect),
+        let mut facts = self.facts.lock().expect("Plugin observations");
+        match (operation, &result) {
+            (_, Err(e)) => {
+                facts
+                    .host_issues
+                    .insert(format!("{operation}:{:?}:{:?}", e.code, e.effect));
+            }
             ("send", Ok(Response::Response { .. }))
             | ("data_mutate", Ok(Response::DataMutated { .. }))
-            | ("log", Ok(Response::Logged)) => format!("{operation}:ResponseObserved"),
-            ("send" | "data_mutate" | "log", _) => format!("{operation}:unconfirmed"),
-            _ => return result,
-        };
-        self.facts
-            .lock()
-            .expect("Plugin observations")
-            .host
-            .insert(observation);
+            | ("log", Ok(Response::Logged)) => {
+                facts
+                    .observed_effects
+                    .insert(format!("{operation}:ResponseObserved"));
+            }
+            ("send" | "data_mutate" | "log", _) => {
+                facts.host_issues.insert(format!("{operation}:unconfirmed"));
+            }
+            _ => (),
+        }
         result
     }
 }
