@@ -211,6 +211,18 @@ fn observation_problem(error: ApiError, fallback: &'static str) -> &'static str 
         return fallback;
     };
     match code.as_str() {
+        "source_ref_not_found" => {
+            "Not dispatched: provider did not return the requested source ref"
+        }
+        "repository_ref_not_found" => {
+            "Not dispatched: provider did not return the requested target ref"
+        }
+        "source_ref_selector_invalid" => "Not dispatched: invalid source selector",
+        "repository_ref_selector_invalid" => "Not dispatched: invalid target selector",
+        "source_ref_provider_unavailable" => "Not dispatched: source provider unavailable",
+        "repository_ref_provider_unavailable" | "repository_access_provider_unavailable" => {
+            "Not dispatched: target provider unavailable"
+        }
         "source_ref_provider_timeout" => "Not dispatched: source observation timed out",
         "repository_ref_provider_timeout" => "Not dispatched: target observation timed out",
         "source_ref_provider_auth_failed" => "Not dispatched: source authentication failed",
@@ -428,6 +440,27 @@ fn confirm(
                 "Not published: Git root mismatch"
             }
             "publication target observation invalid" => "Not published: invalid target observation",
+            "Repository provider did not return the requested ref" => {
+                "Not published: provider did not return the requested ref"
+            }
+            "Repository provider operation failed" => "Not published: provider operation failed",
+            "Repository provider rejected the operation-scoped authentication" => {
+                "Not published: provider rejected authentication"
+            }
+            "Repository provider operation exceeded the Runtime time limit" => {
+                "Not published: provider operation timed out"
+            }
+            "Repository provider operation could not be started" => {
+                "Not published: provider operation could not start"
+            }
+            "Repository provider response could not be captured"
+            | "Repository provider diagnostic could not be captured"
+            | "Repository provider operation status could not be observed" => {
+                "Not published: provider observation unavailable"
+            }
+            "Repository provider returned a non-UTF-8 ref observation" => {
+                "Not published: invalid provider ref response"
+            }
             _ => "Not published: Runtime declined publication",
         }),
         RepositoryPublicationOutcome::Unknown {} => {
@@ -666,6 +699,36 @@ impl Drop for TargetUse {
 mod tests {
     use super::*;
     #[test]
+    fn missing_ref_reply_is_distinct_from_unavailability_without_disclosing_unknown_details() {
+        for (code, expected) in [
+            (
+                "source_ref_not_found",
+                "Not dispatched: provider did not return the requested source ref",
+            ),
+            (
+                "repository_ref_not_found",
+                "Not dispatched: provider did not return the requested target ref",
+            ),
+            (
+                "source_ref_provider_unavailable",
+                "Not dispatched: source provider unavailable",
+            ),
+            (
+                "repository_ref_provider_unavailable",
+                "Not dispatched: target provider unavailable",
+            ),
+            ("repository_ref_not_found:private", "unconfirmed"),
+        ] {
+            let error = Error::RuntimeOperationFailed {
+                runtime_id: "private".into(),
+                code: code.into(),
+                message: "private".into(),
+            };
+            assert_eq!(observation_problem(error.into(), "unconfirmed"), expected);
+        }
+    }
+
+    #[test]
     fn unavailable_workdir_does_not_disclose_unrecognized_codes_or_messages() {
         let error = Error::RuntimeOperationFailed {
             runtime_id: "private".into(),
@@ -708,6 +771,18 @@ mod tests {
             },
         };
         for (reason, expected) in [
+            (
+                "Repository provider did not return the requested ref",
+                "Not published: provider did not return the requested ref",
+            ),
+            (
+                "Repository provider operation failed",
+                "Not published: provider operation failed",
+            ),
+            (
+                "Repository provider did not return the requested ref: private",
+                "Not published: Runtime declined publication",
+            ),
             (
                 "Current Repository credentials could not be resolved",
                 "Not published: repository credential resolution failed",
