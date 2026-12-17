@@ -39136,6 +39136,7 @@ impl From<Error> for ApiError {
                     | ticket::TicketError::CaseAccepted { .. }
                     | ticket::TicketError::Io { .. }
                     | ticket::TicketError::Parse { .. }
+                    | ticket::TicketError::BackendRequest(_)
                     | ticket::TicketError::Sqlite(_) => "ticket_backend_error",
                 }
                 .to_string(),

@@ -7,6 +7,7 @@ license.workspace = true
 [dependencies]
 async-trait.workspace = true
 chrono = { version = "0.4", default-features = false, features = ["clock"] }
+error-contract = { workspace = true }
 protocol = { workspace = true }
 runtime-api.workspace = true
 ticket = { workspace = true }
@@ -19,6 +20,7 @@ thiserror = { workspace = true }
 tokio = { workspace = true, features = ["rt", "macros", "net", "io-util", "sync", "time"] }
 tokio-tungstenite = { workspace = true }
 uuid = { workspace = true }
+workdir = { workspace = true }
 
 [dev-dependencies]
 tempfile = { workspace = true }
