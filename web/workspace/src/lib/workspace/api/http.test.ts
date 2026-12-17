@@ -229,6 +229,19 @@ Deno.test("same HTTP status preserves distinct allowlisted diagnostics, never ar
   }
   const good = diagnostic("ticket_locked");
   for (
+    const invalid of [{ ...good, error: "Internal Server Error" }, {
+      ...good,
+      message: "",
+    }]
+  ) {
+    const result = await loadJson(
+      async () => fail(JSON.stringify(invalid)),
+      "/test",
+    );
+    assertEquals(result.failure?.kind, "invalid");
+    assertEquals(result.status, 409);
+  }
+  for (
     const body of [
       JSON.stringify(diagnostic("PRIVATE")),
       JSON.stringify(diagnostic("ticket_not_found")),

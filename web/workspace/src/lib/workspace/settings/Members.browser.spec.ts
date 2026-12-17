@@ -12,12 +12,13 @@ function boundary(options: { listStatus?: number; saveStatus?: number; unknown?:
   const fetcher = vi.fn<typeof fetch>().mockImplementation(async (input, init) => {
     const path = String(input);
     if (init?.method === 'POST' || init?.method === 'DELETE') {
+      const { operation_key } = JSON.parse(String(init.body));
       if (options.unknown) throw new TypeError('offline');
       if (options.saveStatus) return new Response(null, { status: options.saveStatus });
-      if (init.method === 'POST') members = [...members, { ...member, account_id: 'bob-account', handle: 'bob', display_name: 'Bob Example', membership_key: 'membership-bob' }];
+      if (init.method === 'POST') members = [...members, { ...member, account_id: 'bob-account', handle: 'bob', display_name: 'Bob Example', membership_key: operation_key }];
       else members = members.filter(m => m.account_id !== 'member-account');
-      changeKey = 'change-new';
-      return Response.json({ workspace_id: 'workspace-a', account_id: init.method === 'POST' ? 'bob-account' : 'member-account', membership_key: init.method === 'POST' ? 'membership-bob' : null, membership_change_key: changeKey, present: init.method === 'POST', replayed: false });
+      changeKey = operation_key;
+      return Response.json({ workspace_id: 'workspace-a', account_id: init.method === 'POST' ? 'bob-account' : 'member-account', membership_key: init.method === 'POST' ? operation_key : null, membership_change_key: changeKey, present: init.method === 'POST', replayed: false });
     }
     if (!path.startsWith('/api/w/workspace-a/members')) throw new Error(`Unexpected path ${path}`);
     if (options.listStatus) return new Response(null, { status: options.listStatus });
@@ -62,7 +63,9 @@ for (const options of [{ saveStatus: 409 }, { unknown: true }]) test(`failed/unk
   expect((screen.getByRole('button', { name: 'Remove @alice' }) as HTMLButtonElement).disabled).toBe(true);
   expect(fetcher.mock.calls.filter(([, init]) => init?.method === 'DELETE')).toHaveLength(1);
   await fireEvent.click(screen.getByRole('button', { name: 'Reload members' }));
-  await waitFor(() => expect((screen.getByRole('button', { name: 'Remove @alice' }) as HTMLButtonElement).disabled).toBe(false));
+  await screen.findByText(/does not confirm your change/);
+  expect((screen.getByRole('button', { name: 'Remove @alice' }) as HTMLButtonElement).disabled).toBe(true);
+  expect(fetcher.mock.calls.filter(([, init]) => init?.method === 'DELETE')).toHaveLength(1);
 });
 test('session change clears previously loaded member data on authorization loss', async () => {
   const options = { listStatus: 0 };
@@ -103,4 +106,37 @@ test('late response from previous Workspace cannot replace current denied state'
   await new Promise(r => setTimeout(r, 0));
   expect(screen.queryByText('Workspace owner')).toBeNull();
   expect(screen.queryByRole('button', { name: 'Add member' })).toBeNull();
+});
+
+for (const adding of [true, false]) test(`ambiguous membership change confirms only the original key and target, add=${adding}`, async () => {
+  let key = '';
+  let reads = 0;
+  let writes = 0;
+  vi.stubGlobal('fetch', vi.fn<typeof fetch>().mockImplementation(async (_input, init) => {
+    if (init?.method === 'POST' || init?.method === 'DELETE') {
+      writes++;
+      key = JSON.parse(String(init.body)).operation_key;
+      return new Response('PRIVATE', { status: 409 });
+    }
+    reads++;
+    const bob = { ...member, account_id: 'bob-account', handle: 'bob', membership_key: key };
+    const members = reads === 1 || reads === 3 ? [owner, member] : adding ? [owner, member, bob] : [owner];
+    return Response.json({ workspace_id: 'workspace-a', membership_change_key: reads < 3 ? 'other' : key, members, next_after_account_id: null });
+  }));
+  render(Members, { workspaceId: 'workspace-a' });
+  await screen.findByText('Alice Example');
+  if (adding) {
+    await fireEvent.click(screen.getByRole('button', { name: 'Add member' }));
+    await fireEvent.input(screen.getByLabelText('Account ID (handle)'), { target: { value: 'bob' } });
+  }
+  await fireEvent.click(screen.getByRole('button', { name: adding ? 'Add member' : 'Remove @alice' }));
+  await screen.findByRole('alert');
+  for (let i = 0; i < 2; i++) {
+    await fireEvent.click(screen.getByRole('button', { name: 'Reload members' }));
+    await screen.findByText(/does not confirm your change/);
+    expect(screen.getByRole('button', { name: 'Add member' }).hasAttribute('disabled')).toBe(true);
+  }
+  await fireEvent.click(screen.getByRole('button', { name: 'Reload members' }));
+  await screen.findByText(/Change confirmed/);
+  expect(writes).toBe(1);
 });

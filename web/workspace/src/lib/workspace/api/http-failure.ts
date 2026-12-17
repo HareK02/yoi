@@ -75,7 +75,18 @@ function diagnostic(text: string, status: number): HttpFailure {
     typeof item.code !== "string" || !Object.hasOwn(diagnostics, item.code)
   ) return { status, kind: "unsupported" };
   const code = item.code as keyof typeof diagnostics;
-  return diagnostics[code][0] === status
+  // RepositoryApiError and ApiError emit the canonical error field for
+  // these closed codes. A contradictory envelope is not a rejection.
+  const canonical: Record<number, string> = {
+    400: "Bad Request",
+    403: "Forbidden",
+    404: "Not Found",
+    409: "Conflict",
+    500: "Internal Server Error",
+    503: "Service Unavailable",
+  };
+  return diagnostics[code][0] === status && raw.error === canonical[status] &&
+      raw.message.trim() !== "" && item.message.trim() !== ""
     ? { status, kind: "diagnostic", code }
     : { status, kind: "invalid" };
 }

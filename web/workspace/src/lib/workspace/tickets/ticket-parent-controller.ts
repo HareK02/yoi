@@ -12,7 +12,12 @@ import {
 } from "#lib/workspace/api/ticket-parent.ts";
 
 export const MAX_VISIBLE_CHILDREN = 500;
-type Attempt = { operation: ObservedOperation; key: string; rejected: boolean };
+type Attempt = {
+  desired: string | null;
+  operation: ObservedOperation;
+  key: string;
+  rejected: boolean;
+};
 export type TicketParentState = {
   workspaceId: string;
   ticketId: string;
@@ -164,6 +169,7 @@ export class TicketParentController {
     ) throw new Error("Invalid retained request");
     const attempt: Attempt = {
       operation,
+      desired: request.parent,
       key: request.operation_key,
       rejected: value.rejected,
     };
@@ -203,7 +209,7 @@ export class TicketParentController {
     this.patch({
       workspaceId,
       ticketId,
-      parent: initial.ticket_id === ticketId ? initial : null,
+      parent: !pending && initial.ticket_id === ticketId ? initial : null,
       canSetParent,
       pending,
       retentionError,
@@ -236,7 +242,8 @@ export class TicketParentController {
       }
       const pending = this.value.pending;
       const saved = pending !== null &&
-        link.observation.last_operation_key === pending.key;
+        link.observation.last_operation_key === pending.key &&
+        link.observation.parent_ticket_id === pending.desired;
       if (saved) this.retain(null);
       this.patch({
         parent: link,
@@ -247,7 +254,14 @@ export class TicketParentController {
       if (epoch === this.epoch) {
         this.patch({
           parentError: failure(cause),
-          ...(accessDenied(cause) ? { canSetParent: false } : {}),
+          ...(accessDenied(cause)
+            ? {
+              canSetParent: false,
+              parent: null,
+              candidates: [],
+              saved: false,
+            }
+            : {}),
         });
       }
     } finally {
@@ -345,13 +359,17 @@ export class TicketParentController {
         desired,
         operationKey,
       ),
+      desired,
       key: operationKey,
       rejected: false,
     };
     await this.run(attempt);
   }
   async retry(): Promise<void> {
-    if (this.value.pending && this.value.canSetParent) {
+    if (
+      this.value.pending && this.value.canSetParent && this.value.parent &&
+      !this.value.parentError
+    ) {
       await this.run(this.value.pending);
     }
   }
@@ -377,7 +395,8 @@ export class TicketParentController {
       if (epoch !== this.epoch) return;
       if (
         result.ticket_id !== this.value.ticketId ||
-        result.observation.last_operation_key !== attempt.key
+        result.observation.last_operation_key !== attempt.key ||
+        result.observation.parent_ticket_id !== attempt.desired
       ) throw new Error("Wrong mutation response identity");
       this.retain(null);
       this.unknownKeys.delete(attempt.key);
@@ -394,7 +413,14 @@ export class TicketParentController {
         this.patch({
           pending: updated,
           operationError: failure(cause),
-          ...(accessDenied(cause) ? { canSetParent: false } : {}),
+          ...(accessDenied(cause)
+            ? {
+              canSetParent: false,
+              parent: null,
+              candidates: [],
+              saved: false,
+            }
+            : {}),
         });
       }
     } finally {

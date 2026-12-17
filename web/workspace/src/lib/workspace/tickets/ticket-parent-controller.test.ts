@@ -217,7 +217,11 @@ Deno.test("permission and CAS rejections never report success or automatically r
     await h.controller.select("ws", "1", link("1"), true);
     await h.controller.change(summary("8"), `rejected-${status}`);
     assert(h.state.pending?.rejected && !h.state.saved);
-    assert(h.state.parent?.observation.parent_ticket_id === null);
+    assert(
+      status === 403
+        ? h.state.parent === null
+        : h.state.parent?.observation.parent_ticket_id === null,
+    );
     h.controller.useRefreshedObservation();
     assert(h.state.pending);
     await h.controller.readParent();
@@ -374,4 +378,26 @@ Deno.test("ineligible parent actions cannot search or mutate even with visible l
   await h.controller.search("anything");
   await h.controller.change(null, "forbidden");
   assert(calls === 0 && !h.state.pending && !h.state.saved);
+});
+
+Deno.test("neither PUT nor GET confirms a key for a different desired parent or unlink", async () => {
+  for (const desired of ["8", null]) {
+    let observed = link("1", "7");
+    let writes = 0;
+    const h = harness({
+      parent: async () => observed,
+      set: async () => {
+        writes++;
+        return observed = link("1", "9", "same-key");
+      },
+    });
+    await h.controller.select("ws", "1", observed, true);
+    await h.controller.change(desired ? summary(desired) : null, "same-key");
+    assert(h.state.pending && !h.state.saved);
+    await h.controller.readParent();
+    assert(h.state.pending && !h.state.saved);
+    observed = link("1", desired, "same-key");
+    await h.controller.readParent();
+    assert(!h.state.pending && h.state.saved && writes === 1);
+  }
 });

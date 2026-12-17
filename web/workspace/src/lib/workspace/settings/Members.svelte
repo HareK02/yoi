@@ -12,6 +12,16 @@
   let handle = $state('');
   let busy = $state(false);
   let blocked = $state(false);
+  type Attempt = { key: string; workspace: string } & ({ add: string } | { remove: string });
+  let pending = $state<Attempt | null>(null);
+  // Absence proves nothing on a partial page or after an intervening change.
+  function confirms(page: WorkspaceMemberListResponse, attempt: Attempt): boolean {
+    if (page.workspace_id !== attempt.workspace || page.membership_change_key !== attempt.key) return false;
+    if ('add' in attempt) {
+      return page.members.some(m => m.handle === attempt.add && m.membership_key === attempt.key);
+    }
+    return !page.next_after_account_id && !page.members.some(m => m.account_id === attempt.remove);
+  }
   let input = $state<HTMLInputElement>();
   let addButton = $state<HTMLButtonElement>();
   let reloadButton = $state<HTMLButtonElement>();
@@ -27,7 +37,7 @@
     controller?.abort(); controller = new AbortController();
     if (append) busy = true;
     else { snapshot = null; loadState = 'loading'; showAdd = false; handle = ''; busy = false; }
-    error = ''; blocked = false;
+    error = ''; blocked = pending !== null;
     const result = await loadMembers(fetch, id, after, controller.signal);
     if (current !== generation) return;
     busy = false;
@@ -41,11 +51,20 @@
       blocked = true; error = 'Membership changed while loading. Reload members before making changes.'; return;
     }
     snapshot = prior ? { ...result.data, members: [...prior.members, ...result.data.members] } : result.data;
+    if (pending) {
+      if (confirms(snapshot, pending)) {
+        pending = null;
+        blocked = false;
+        status = 'Change confirmed by the current membership list.';
+      } else {
+        error = 'The current list does not confirm your change. Check remaining pages or reload members.';
+      }
+    }
     loadState = 'ready';
   }
   $effect(() => {
     workspaceId;
-    untrack(() => { status = ''; void load(); });
+    untrack(() => { pending = null; status = ''; void load(); });
     return () => { ++generation; controller?.abort(); };
   });
   onMount(() => {
@@ -65,12 +84,16 @@
     const id = workspaceId;
     const operation_key = crypto.randomUUID();
     busy = true; error = ''; status = '';
+    pending = { workspace: id, key: operation_key, ...(member ? { remove: member.account_id } : { add: handle.trim() }) };
     const result = member
       ? await removeMember(fetch, id, member.account_id, { operation_key, expected_membership_key: member.membership_key! }, controller?.signal)
       : await addMember(fetch, id, { operation_key, account_handle: handle.trim(), expected_membership_change_key: snapshot.membership_change_key }, controller?.signal);
     if (current !== generation) return;
     busy = false;
-    if (!result.data) {
+    const receipt = result.data;
+    if (!receipt || receipt.membership_change_key !== operation_key ||
+      (member ? receipt.present || receipt.account_id !== member.account_id || receipt.membership_key !== null
+        : !receipt.present || receipt.membership_key !== operation_key)) {
       if (result.status === 401 || result.status === 403) {
         snapshot = null; showAdd = false; loadState = 'denied'; return;
       }
@@ -78,6 +101,7 @@
       error = 'The change could not be confirmed. Reload members to check the result before making another change. ' + (result.error ?? '');
       return;
     }
+    pending = null;
     status = 'Change recorded. Current membership is shown below.';
     await load();
     await tick();
@@ -130,7 +154,7 @@
       {/each}
     </ul>
     {#if snapshot.next_after_account_id}
-      <button type="button" disabled={busy || blocked} onclick={() => load(true)}>{busy ? 'Loading…' : 'Load more members'}</button>
+      <button type="button" disabled={busy || (blocked && !pending)} onclick={() => load(true)}>{busy ? 'Loading…' : 'Load more members'}</button>
     {/if}
     <p class="muted">Removing a member revokes their Workspace access, including active subscriptions. Their account is not deleted.</p>
     <a href={workspaceRoute(workspaceId)}>Back to Workspace</a>

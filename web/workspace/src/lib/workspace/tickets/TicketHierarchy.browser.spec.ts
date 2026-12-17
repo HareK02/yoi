@@ -11,6 +11,13 @@ import type {
 import { fixtureDetail } from "#lib/workspace/home/dashboard.test-fixtures.ts";
 import TicketHierarchy from "./TicketHierarchy.svelte";
 
+const session = vi.hoisted(() => ({
+  snapshot: {kind:"ready",value:{actor:{account_id:"alice"},authentication_reference:"auth-a"}},
+  verifiedGeneration: 1,
+  subscribe(listener: () => void) { listener(); return () => {}; },
+}));
+vi.mock("#lib/workspace/auth/session-state.ts", () => ({browserSession:session}));
+
 // 本番のcomponent/controller/clientを接続し、HTTP境界だけを置換する。
 // DOM操作の検証であり、実Backendの認可や実描画の確認ではない。
 afterEach(() => {
@@ -665,6 +672,14 @@ test("unreadable 409 keeps the exact attempt until a permitted GET confirms its 
   await waitFor(() => expect(view.container.textContent).toContain("HTTP 403"));
   expect(view.queryByRole("button", { name: "Retry exact parent operation" })).toBeNull();
   expect(sessionStorage.getItem(sessionStorage.key(0)!)).toBe(retained);
+  expect(view.container.textContent).not.toContain("Parent work");
+  expect(view.container.textContent).not.toContain(JSON.parse(bodies[0]).operation_key);
+  session.snapshot.value.authentication_reference = "auth-b";
+  const other = render(TicketHierarchy, { workspaceId: "ws", routeTicketId: ticket.id, ticket });
+  await waitFor(() => expect(other.container.textContent).toContain("HTTP 403"));
+  expect(other.container.textContent).not.toContain("Unresolved parent operation");
+  other.unmount();
+  session.snapshot.value.authentication_reference = "auth-a";
   permitted = true;
   await view.rerender({ workspaceId: "ws", routeTicketId: ticket.id, ticket: { ...ticket } });
   await waitFor(() => expect(view.getByText("Parent change saved.")).toBeTruthy());

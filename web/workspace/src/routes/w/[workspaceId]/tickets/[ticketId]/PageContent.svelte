@@ -36,6 +36,7 @@
   } from "#lib/workspace/tickets/ticket-panel.ts";
   import type {
     TicketCaseAction,
+    TicketCaseUpdateRequest,
     TicketEventDetail,
     TicketPostEditRequest,
     TicketClosureReason,
@@ -66,7 +67,8 @@
   let threadBody = $state("");
   let busy = $state<string | null>(null);
   let errorMessage = $state<string | null>(null);
-  let caseOperation = $state<ObservedOperation | null>(null);
+  type CaseAttempt = ObservedOperation & { ticketId: string; request: TicketCaseUpdateRequest };
+  let caseOperation = $state<CaseAttempt | null>(null);
   let caseSaved = $state(false);
   let caseComment = $state<string | null>(null);
   let commentError = $state<string | null>(null);
@@ -246,10 +248,10 @@
     const request = ticketCaseRequest(ticket, action, threadBody, crypto.randomUUID());
     caseComment = threadBody;
     const path = `/workspaces/${encodeURIComponent(data.workspaceId)}/tickets/${encodeURIComponent(data.ticketId)}/case`;
-    await runCaseDecision(observeOperation(path, "POST", request));
+    await runCaseDecision({ ...observeOperation(path, "POST", request), ticketId: ticket.id, request });
   }
 
-  async function runCaseDecision(operation: ObservedOperation): Promise<void> {
+  async function runCaseDecision(operation: CaseAttempt): Promise<void> {
     if (busy) return;
     const generation = routeGeneration;
     const path = ticketPath;
@@ -261,6 +263,9 @@
     try {
       const saved = await workspaceApiJsonWithBody(operation.path, { method: operation.method, body: operation.body }, parseTicketSummary, TICKET_BROWSER_API_MAX_RESPONSE_BYTES);
       if (generation !== routeGeneration) return;
+      if (saved.id !== operation.ticketId || saved.workflow_state !== (operation.request.action.action === "reopen" ? "open" : "closed")) {
+        throw new Error("The response did not confirm this case change.");
+      }
       caseOperation = null;
       caseSaved = true;
       ticket = { ...ticket, state: saved.workflow_state };
@@ -287,11 +292,33 @@
   }
 
   async function reconcileCase(): Promise<void> {
-    if (busy) return;
+    if (busy || !caseOperation) return;
+    const attempt = caseOperation;
     const generation = routeGeneration;
-    await refreshCommentThread();
-    if (generation !== routeGeneration) return;
-    if (!commentError) { caseOperation = null; caseComment = null; }
+    busy = "refresh";
+    try {
+      const updated = await workspaceApiJson(ticketPath, parseTicketDetail, TICKET_BROWSER_API_MAX_RESPONSE_BYTES);
+      if (generation !== routeGeneration) return;
+      if (updated.id !== attempt.ticketId) throw new Error("The response belongs to another Ticket.");
+      applyTicket(updated);
+      const request = attempt.request;
+      const records = updated.closure_history.filter(entry => entry.operation_key === request.operation_key);
+      const record = records[0];
+      if (records.length !== 1 || JSON.stringify(record.action) !== JSON.stringify(request.action) ||
+        record.explanation !== request.explanation || (record.previous_closure_operation_key ?? null) !== request.expected_closure_operation_key) {
+        commentError = "The latest Ticket history does not confirm this case change. The original request is retained.";
+        return;
+      }
+      if (threadBody === caseComment) threadBody = "";
+      caseOperation = null;
+      caseComment = null;
+      caseSaved = true;
+      commentError = null;
+    } catch (error) {
+      if (generation === routeGeneration) commentError = ticketMutationError(error);
+    } finally {
+      if (generation === routeGeneration) busy = null;
+    }
   }
 
   function closureReasonLabel(reason: TicketClosureReason): string {
