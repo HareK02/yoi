@@ -40,10 +40,11 @@
   type TrustAction = 'create' | 'replace' | 'reactivate';
 
   let { data: incoming }: { data: PageData } = $props();
-  // 同じpathnameの更新中も旧画面を操作できる。409より前に始まった読取では
-  // 拒否された登録を復活させない。同じ刻みは先行扱い。時刻で本人や登録を判定しない。
-  let conflictRead = $state.raw<{ route: PageData; started: number } | null>(null);
-  const routeData = $derived(conflictRead && incoming.readStarted <= conflictRead.started &&
+  // 通常読取は親の認証から先に始まる。競合の検証が終わるまでに開始したものは
+  // 遅着しても権限を戻せない。同じ刻みは先行扱い。別の認証への遷移は妨げない。
+  let conflictRead = $state.raw<{ route: PageData; started: number; finished?: number } | null>(null);
+  const routeData = $derived(conflictRead &&
+    (conflictRead.finished === undefined || incoming.readStarted <= conflictRead.finished) &&
     incoming.workspaceId === conflictRead.route.workspaceId && incoming.runtimeId === conflictRead.route.runtimeId &&
     sameSession(conflictRead.route) ? conflictRead.route : incoming);
   let data = $derived(routeData);
@@ -57,8 +58,16 @@
   let pendingRemoval = $state.raw<Registration | null>(null);
   const removalLocked = $derived(pendingRemoval !== null && matchesRegistration(pendingRemoval, data.runtimeDetail));
   let hiddenDetail = $state.raw<PageData | null>(null);
+  // 競合後に重なった別の読取で、逆に失権・登録交代が見えた場合も古い権限を使わない。
+  const inconsistent = $derived(routeData !== incoming && conflictRead && incoming.readStarted >= conflictRead.started &&
+    hiddenDetail !== data && (incoming.runtimeDetail?.trust_key.binding_id !== data.runtimeDetail?.trust_key.binding_id ||
+      incoming.runtimeDetail?.runtime.management.binding?.binding_id !== data.runtimeDetail?.runtime.management.binding?.binding_id ||
+      (!incoming.workspace.permissions.manage_runtimes && data.workspace.permissions.manage_runtimes)));
+  $effect(() => {
+    if (inconsistent && sameSession(data)) reportDetail('Runtime information changed during verification. Reload the page.');
+  });
   // 表示中の通知の有無とは独立に、取得開始時の認証が失効した遅着詳細を除外する。
-  const unavailable = $derived(hiddenDetail === data || !sameSession(data));
+  const unavailable = $derived(hiddenDetail === data || !sameSession(data) || inconsistent);
   const title = $derived(unavailable ? 'Runtime' : data.runtimeDetail?.runtime.label ?? data.runtimeId);
   let disposed = false;
   onDestroy(() => { disposed = true; });
@@ -225,9 +234,17 @@
   }
 
   async function reloadTrust(reason: RuntimeTrustConflictKind): Promise<void> {
-    const source = data;
+    const read = { route: routeData, started: performance.now() };
+    conflictRead = read;
+    try {
+      await verifyTrust(data, reason);
+    } finally {
+      conflictRead = { ...read, finished: performance.now() };
+    }
+  }
+
+  async function verifyTrust(source: PageData, reason: RuntimeTrustConflictKind): Promise<void> {
     const { workspaceId, runtimeId } = source;
-    conflictRead = { route: routeData, started: performance.now() };
     hiddenDetail = source;
     publicKey = '';
     deleteRuntimeConfirmation = '';

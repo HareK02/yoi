@@ -72,9 +72,14 @@ Deno.test("Runtime trust distinguishes conflict and fresh reads", async () => {
         ["earlier-settings", 390, "light"],
         ["earlier-replace", 1440, "dark"],
         ["earlier-revoke", 768, "light"],
+        ["during-member", 768, "dark"],
+        ["during-registration", 768, "light"],
+        ["during-denied", 390, "light"],
+        ["during-reference", 1440, "light"],
       ] as const
     ) {
       const late = scenario === "late-replace" || scenario === "late-revoke";
+      const during = scenario.startsWith("during-");
       const overlap = scenario.startsWith("earlier-");
       const earlierSuccess = overlap && scenario !== "earlier-first" &&
         scenario !== "earlier-last";
@@ -83,7 +88,8 @@ Deno.test("Runtime trust distinguishes conflict and fresh reads", async () => {
         scenario === "settings-late";
       if (
         before &&
-        (overlap || query || saveRefresh || scenario.startsWith("before-") ||
+        (during || overlap || query || saveRefresh ||
+          scenario.startsWith("before-") ||
           scenario === "after-change" ||
           scenario === "binding-mismatch")
       ) continue;
@@ -139,6 +145,7 @@ Deno.test("Runtime trust distinguishes conflict and fresh reads", async () => {
         scenario === "settings";
       const gets: string[] = [];
       let reads = 0;
+      let verifying = false;
       await page.route("**/*", async (route) => {
         const req = route.request(), url = new URL(req.url());
         if (url.origin !== origin) return route.abort();
@@ -173,21 +180,29 @@ Deno.test("Runtime trust distinguishes conflict and fresh reads", async () => {
           });
         }
         if (writes.length) gets.push(url.pathname);
-        if (changed && url.pathname.endsWith("/whoami")) {
+        if (
+          (changed || (verifying && scenario === "during-reference")) &&
+          url.pathname.endsWith("/whoami")
+        ) {
           checked = true;
           const json = await (await route.fetch()).json();
-          if (!query && scenario !== "reference-change") {
+          if (!query && !during && scenario !== "reference-change") {
             Object.assign(json.actor, { user_id: "b", account_id: "b" });
           }
           json.authentication_reference = "second-session";
           return route.fulfill({ json });
         }
         if (url.pathname.endsWith("/workspace") && writes.length) {
-          if (scenario === "denied") {
+          if (
+            scenario === "denied" || (verifying && scenario === "during-denied")
+          ) {
             await hold.promise;
             return route.fulfill({ status: 403, body: "PRIVATE" });
           }
-          if (scenario === "member" || scenario === "earlier-last" || changed) {
+          if (
+            (verifying && scenario === "during-member") ||
+            scenario === "member" || scenario === "earlier-last" || changed
+          ) {
             const json = await (await route.fetch()).json();
             json.permissions.manage_runtimes = false;
             return route.fulfill({ json });
@@ -208,11 +223,15 @@ Deno.test("Runtime trust distinguishes conflict and fresh reads", async () => {
           json.runtime.label = "Earlier";
           return route.fulfill({ json });
         }
+        if (during && reads === 3) {
+          json.runtime.label = "Delayed";
+          await earlier.promise;
+        }
         if (reads > 1) {
           if (scenario === "settings-late" || (!normal && !query)) {
             await hold.promise;
           }
-          if (overlap || scenario === "settings-binding") {
+          if (during || overlap || scenario === "settings-binding") {
             json.runtime.management.binding.binding_id =
               json.trust_key
                 .binding_id =
@@ -226,6 +245,13 @@ Deno.test("Runtime trust distinguishes conflict and fresh reads", async () => {
           }
           if (scenario === "earlier-settings") {
             json.endpoint = "https://next.example.test";
+          }
+          if (
+            scenario === "during-registration" &&
+            json.runtime.label === "Delayed"
+          ) {
+            json.runtime.management.binding.binding_id = "another";
+            json.trust_key.binding_id = "another";
           }
           if (scenario === "wrong") json.runtime.runtime_id = "different";
           if (scenario === "binding-mismatch") {
@@ -314,6 +340,47 @@ Deno.test("Runtime trust distinguishes conflict and fresh reads", async () => {
             },
           );
         };
+        if (during) {
+          // 競合後の詳細を止め、通常読取の認証と権限だけ先に通す。
+          const readDetail = () =>
+            page.waitForRequest((r) => r.url().endsWith("/runtimes/arcadia"));
+          const conflict = readDetail();
+          await button("Revoke trust").click();
+          await conflict;
+          const route = readDetail();
+          const workspace = page.waitForResponse((r) =>
+            r.url().endsWith("/workspace") && r.status() === 200
+          );
+          await refresh();
+          await Promise.all([route, workspace]);
+          await page.locator(".deferred-refresh").waitFor();
+          verifying = true;
+          hold.resolve();
+          const member = scenario === "during-member";
+          if (member || scenario === "during-registration") {
+            await has("SHA256:new");
+          } else {await alerts.filter({
+              hasText: scenario === "during-denied"
+                ? "Could not verify"
+                : "session changed",
+            }).waitFor();}
+          earlier.resolve();
+          await page.locator(".deferred-refresh").waitFor({
+            state: "detached",
+          });
+          await capture("settled");
+          assertEquals(await button("Revoke trust").count(), 0);
+          assertEquals(await button("Edit Runtime").count(), 0);
+          assertEquals(await alerts.count(), 1);
+          const text = await region.innerText();
+          assert(!text.includes("Delayed"));
+          assertEquals(text.includes("SHA256:new"), member);
+          assertEquals(writes, [
+            "DELETE /api/w/home-owner/runtimes/arcadia/trust-key",
+          ]);
+          assertEquals(reads, 3);
+          continue;
+        }
         if (overlap) {
           const reading = page.waitForRequest((r) =>
             r.url().endsWith("/runtimes/arcadia")
