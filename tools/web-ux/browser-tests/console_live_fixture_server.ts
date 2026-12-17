@@ -302,6 +302,7 @@ Deno.serve({ hostname: "127.0.0.1", port }, async (request) => {
   if (url.pathname === `${workerPath}/session/history`) {
     historyRequests++;
     return json({
+      subject: { kind: "runtime_worker", runtime_id: runtimeId, worker_id: workerId },
       availability: "page",
       page: {
         session_id: "session-a",

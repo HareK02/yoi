@@ -66,7 +66,6 @@
         Method as ProtocolMethod,
         PendingSubmissionsSnapshot,
         Segment,
-        SessionHistoryPage,
         SessionToolAttachment,
     } from "#lib/generated/protocol.ts";
     import {
@@ -96,6 +95,7 @@
     } from "#lib/workspace/session-observation.ts";
     import {
         applyConsoleHistoryPage,
+        CONSOLE_HISTORY_PAGE_TURNS,
         beginConsoleHistoryRequest,
         conversationTurnPreviewsFromLines,
         emptyConsoleHistoryState,
@@ -105,6 +105,7 @@
         shouldLoadHistoryAtTop,
         type ConsoleHistoryState,
     } from "#lib/workspace/console/history.ts";
+    import { receiveHistoryPage } from "#lib/workspace/console/history-response.ts";
     import type { TurnNavigationItem } from "#lib/workspace/console/turn-navigation.ts";
     import type { Diagnostic, Worker } from "#lib/workspace/sidebar/types.ts";
 
@@ -330,7 +331,7 @@
         else internalReload += 1;
     }
     const selectedHistoryKey = $derived(
-        `${workspaceId}:${runtimeId ?? ""}:${workerId ?? ""}:${selectedWorkerViewSessionId ?? "main"}`,
+        JSON.stringify([workspaceId, runtimeId, workerId, selectedWorkerViewSessionId]),
     );
     const selectedHistory = $derived(
         historyByView[selectedHistoryKey] ?? emptyConsoleHistoryState(),
@@ -423,16 +424,8 @@
         return response.json() as Promise<T>;
     }
 
-    type WorkerSessionHistoryResponse =
-        | { availability: "page"; page: SessionHistoryPage }
-        | {
-            availability: "unavailable";
-            reason: string;
-            message: string;
-        };
-
     function mainHistoryKey(target: ConsoleTarget): string {
-        return `${target.workspaceId}:${target.runtimeId}:${target.workerId}:main`;
+        return JSON.stringify([target.workspaceId, target.runtimeId, target.workerId, null]);
     }
 
     function historyStateFor(key: string): ConsoleHistoryState {
@@ -454,29 +447,26 @@
         setHistoryState(key, started);
 
         const anchors = cursor === null ? null : captureHistoryAnchors();
-        const query = new URLSearchParams({ limit: "5" });
-        if (cursor) query.set("cursor", cursor);
-        const path = workerApiPath(
+        const query = new URLSearchParams({ limit: String(CONSOLE_HISTORY_PAGE_TURNS) });
+        if (cursor !== null) query.set("cursor", cursor);
+        const path = workspaceApiPath(target.workspaceId,
             `/runtimes/${encodeURIComponent(target.runtimeId)}/workers/${encodeURIComponent(target.workerId)}/session/history?${query}`,
         );
         try {
             const response = await fetch(path, {
                 credentials: "same-origin",
+                cache: "no-store",
+                redirect: "error",
+                signal: AbortSignal.timeout(30000),
                 headers: { accept: "application/json" },
             });
-            if (response.status === 404 || response.status === 405) {
-                throw new Error("Earlier conversation is not supported by this Runtime version.");
-            }
-            if (!response.ok) {
-                throw new Error(`History request failed (${response.status}).`);
-            }
-            const payload = (await response.json()) as WorkerSessionHistoryResponse;
+            const payload = await receiveHistoryPage(response, target, cursor);
             if (token !== reloadToken || mainHistoryKey(target) !== key) return;
             if (pendingHistoryRefreshes.has(key)) return;
-            if (payload.availability === "unavailable") {
+            if ("error" in payload) {
                 setHistoryState(
                     key,
-                    failConsoleHistoryRequest(historyStateFor(key), payload.message),
+                    failConsoleHistoryRequest(historyStateFor(key), payload.error),
                 );
                 return;
             }
@@ -486,7 +476,7 @@
             );
             await tick();
             restoreHistoryAnchors(anchors);
-        } catch (error) {
+        } catch {
             if (
                 token !== reloadToken ||
                 mainHistoryKey(target) !== key ||
@@ -497,7 +487,7 @@
                 key,
                 failConsoleHistoryRequest(
                     historyStateFor(key),
-                    error instanceof Error ? error.message : String(error),
+                    "History request could not be completed.",
                 ),
             );
         } finally {
@@ -575,7 +565,7 @@
         void requestHistoryPage(
             target,
             key,
-            state.hasMore ? state.cursor : null,
+            state.retryCursor,
             reloadToken,
         );
     }
@@ -2109,6 +2099,7 @@
                             type="button"
                             disabled={selectedHistory.status === "loading"}
                             onclick={selectedHistory.error ? retryHistoryLoad : loadEarlierHistory}
+                            title={selectedHistory.error ?? undefined}
                         >
                             {selectedHistory.status === "loading"
                                 ? "Loading earlier conversation…"

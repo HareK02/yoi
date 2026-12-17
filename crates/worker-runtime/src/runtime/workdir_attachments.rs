@@ -140,15 +140,7 @@ impl RuntimeState {
         scope: Option<&RuntimeWorkspaceScope>,
     ) -> Result<(), RuntimeError> {
         if let Some(scope) = scope {
-            if !self
-                .worker(worker_ref)?
-                .belongs_to_workspace(&scope.workspace_id)
-                || !self.ensure_workspace_owner(scope, false)?
-            {
-                return Err(RuntimeError::WorkerNotFound {
-                    worker_id: worker_ref.worker_id,
-                });
-            }
+            self.check_worker_read_scope(worker_ref, scope)?;
         }
         Ok(())
     }

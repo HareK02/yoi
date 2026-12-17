@@ -2385,10 +2385,10 @@ impl Runtime {
         let _operation_guard = operation_lock
             .lock()
             .map_err(|_| RuntimeError::StatePoisoned)?;
-        self.ensure_worker_in_workspace(scope, worker_ref)?;
+        // Reading a page must not claim an absent owner or persist a snapshot.
         let backend = {
-            let state = self.lock()?;
-            state.worker(worker_ref)?;
+            let mut state = self.lock()?;
+            state.check_worker_read_scope(worker_ref, scope)?;
             state.execution_backend.clone()
         };
         Ok(match backend {
@@ -7868,6 +7868,23 @@ impl RuntimeState {
 
     fn ensure_worker_ref(&self, worker_ref: &WorkerRef) -> Result<(), RuntimeError> {
         if !self.workers.contains_key(&worker_ref.worker_id) {
+            return Err(RuntimeError::WorkerNotFound {
+                worker_id: worker_ref.worker_id,
+            });
+        }
+        Ok(())
+    }
+
+    fn check_worker_read_scope(
+        &mut self,
+        worker_ref: &WorkerRef,
+        scope: &RuntimeWorkspaceScope,
+    ) -> Result<(), RuntimeError> {
+        if !self
+            .worker(worker_ref)?
+            .belongs_to_workspace(&scope.workspace_id)
+            || !self.ensure_workspace_owner(scope, false)?
+        {
             return Err(RuntimeError::WorkerNotFound {
                 worker_id: worker_ref.worker_id,
             });
@@ -19226,6 +19243,39 @@ mod tests {
             runtime.worker_detail(&detail.worker_ref).unwrap().status,
             WorkerStatus::Stopped
         );
+    }
+
+    #[test]
+    fn console_history_rechecks_workspace_and_never_claims_an_absent_owner() {
+        let runtime = runtime_with_backend();
+        let owner = scope("workspace-a", "server-a");
+        let worker = runtime
+            .create_worker_scoped(&owner, scoped_task_request("history", "workspace-a"))
+            .unwrap();
+        let read = |scope| {
+            runtime.worker_session_history_scoped(
+                scope,
+                &worker.worker_ref,
+                Some("same-page".into()),
+                Some(5),
+            )
+        };
+        let first = read(&owner).unwrap();
+        assert_eq!(read(&owner).unwrap(), first);
+        assert!(matches!(
+            read(&scope("workspace-b", "server-a")),
+            Err(RuntimeError::WorkerNotFound { .. })
+        ));
+        assert!(matches!(
+            read(&scope("workspace-a", "server-b")),
+            Err(RuntimeError::WorkspaceOwnerMismatch { .. })
+        ));
+        runtime.lock().unwrap().workspace_owners.clear();
+        assert!(matches!(
+            read(&owner),
+            Err(RuntimeError::WorkerNotFound { .. })
+        ));
+        assert!(runtime.lock().unwrap().workspace_owners.is_empty());
     }
 
     #[test]

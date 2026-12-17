@@ -120,6 +120,7 @@ function sessionWithUserMessage(content: string): SessionSnapshot {
 
 function emptyHistoryPage() {
   return {
+    subject: { kind: "runtime_worker", runtime_id: "runtime-a", worker_id: "worker-a" },
     availability: "page",
     page: {
       session_id: "session-a",
@@ -142,6 +143,7 @@ function historyPage(
   },
 ) {
   return {
+    subject: { kind: "runtime_worker", runtime_id: "runtime-a", worker_id: "worker-a" },
     availability: "page",
     page: {
       session_id: "session-a",
@@ -1063,6 +1065,7 @@ test.each(["live_protocol", "retained_snapshot"] as const)("overlapping history 
   }
   await screen.findByText("searched 1 time・ran 1 command");
   historyResponse.resolve(Response.json({
+    subject: { kind: "runtime_worker", runtime_id: "runtime-a", worker_id: "worker-a" },
     availability: "page", page: {
       ...emptyHistoryPage().page,
       turns: [{ turn_id: session.entries[0].entry_id, entries: session.entries }],
@@ -1092,7 +1095,7 @@ test.each(["live_protocol", "retained_snapshot"] as const)("overlapping history 
   expect(overview.getAttribute("aria-checked")).toBe("true");
   expect(overview.textContent?.trim()).toBe("Overview");
   expect(view.container.querySelectorAll(".activity-summary")).toHaveLength(1);
-  expect(multiplexer.sendWorkerMethod).not.toHaveBeenCalled();
+  expectOnlyConfigReads();
 });
 
 test.each([
@@ -1887,6 +1890,7 @@ test("route changes clear prior content and fence stale Session responses", asyn
 test("loads retained conversation turns five at a time into the log and turn bar", async () => {
   const historyPages = [
     {
+      subject: { kind: "runtime_worker", runtime_id: "runtime-a", worker_id: "worker-a" },
       availability: "page",
       page: {
         session_id: "session-a",
@@ -1918,6 +1922,7 @@ test("loads retained conversation turns five at a time into the log and turn bar
       },
     },
     {
+      subject: { kind: "runtime_worker", runtime_id: "runtime-a", worker_id: "worker-a" },
       availability: "page",
       page: {
         session_id: "session-a",
@@ -2057,7 +2062,7 @@ test("fences delayed history pages when the selected Worker route changes", asyn
       const path = String(input);
       if (path.includes("/session/history")) {
         return path.includes("worker-b")
-          ? Promise.resolve(Response.json(historyPage([21], null)))
+          ? Promise.resolve(Response.json({ ...historyPage([21], null), subject: {kind: "runtime_worker", runtime_id: "runtime-b", worker_id: "worker-b"} }))
           : stale.promise;
       }
       return Promise.resolve(Response.json({
@@ -2129,6 +2134,7 @@ test("rewind selects existing history by ID, follows arrows, tolerates appended 
   latestListener().onFrame(subscribedFrame(rewindSession()));
   await waitFor(() => expect(view.container.querySelectorAll(".console-line.user")).toHaveLength(2));
   const rows = () => [...view.container.querySelectorAll(".console-line.user")];
+  expectOnlyConfigReads();
   await enterRewind(cm, form);
   expect(multiplexer.sendWorkerMethod).not.toHaveBeenCalled();
   expect(rows()[1].classList.contains("rewind-selected")).toBe(true);
@@ -2243,6 +2249,7 @@ test("rewind Up loads the next history page and selects its nearest user input",
   await waitFor(() => expect(multiplexer.subscribe).toHaveBeenCalledOnce());
   latestListener().onFrame(subscribedFrame());
   await waitFor(() => expect(view.container.querySelector(".console-line.user")?.textContent).toContain("question 2"));
+  expectOnlyConfigReads();
   const cm = EditorView.findFromDOM(view.container.querySelector(".cm-editor") as HTMLElement)!;
   await enterRewind(cm, view.container.querySelector(".console-composer") as HTMLFormElement);
   await fireEvent.keyDown(cm.contentDOM, { key: "ArrowUp" });
@@ -2262,4 +2269,40 @@ test("rewind does not confirm an IME Enter", async () => {
   expect(multiplexer.sendWorkerMethod).not.toHaveBeenCalled();
   expect(cm.state.readOnly).toBe(false);
   await fireEvent.compositionEnd(cm.contentDOM);
+});
+
+function expectOnlyConfigReads() {
+  for (const [method] of multiplexer.sendWorkerMethod.mock.calls) {
+    expect(["config_get", "config_list"]).toContain(method.method);
+  }
+  multiplexer.sendWorkerMethod.mockClear();
+}
+
+test("history access loss preserves read turns and retries only the failed GET", async () => {
+  const urls: string[] = [];
+  vi.stubGlobal("fetch", vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+    const path = String(input);
+    if (!path.includes("/session/history")) {
+      return Response.json({ availability: "retained_snapshot", snapshot: emptySession() });
+    }
+    expect(init?.cache).toBe("no-store");
+    expect(init?.method ?? "GET").toBe("GET");
+    urls.push(path);
+    if (urls.length === 1) return Response.json(historyPage([2], "opaque+cursor"));
+    if (urls.length === 2) return new Response("private", { status: 403 });
+    return Response.json(historyPage([1], null));
+  }));
+  render(ConsolePage, { data: pageData() });
+  await fireEvent.click(await screen.findByRole("button", { name: "Earlier conversation available" }));
+  const retry = await screen.findByRole("button", { name: "Retry earlier conversation" });
+  expect(retry.title).toContain("403");
+  expectHistoryTurn("question 2");
+  expect(screen.queryByText("Start of conversation")).toBeNull();
+  await fireEvent.click(retry);
+  await waitFor(() => expectHistoryTurn("question 1"));
+  expectHistoryTurn("question 2");
+  expect(urls).toHaveLength(3);
+  expect(urls[1]).toMatch(/runtime-a\/workers\/worker-a\/session\/history\?limit=5&cursor=opaque%2Bcursor$/);
+  expect(urls[2]).toBe(urls[1]);
+  expect(multiplexer.sendWorkerMethod).not.toHaveBeenCalled();
 });

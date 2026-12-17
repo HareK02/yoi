@@ -1394,7 +1394,7 @@ pub enum WorkerSessionHistoryUnavailableReason {
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-#[serde(tag = "availability", rename_all = "snake_case")]
+#[serde(tag = "availability", rename_all = "snake_case", deny_unknown_fields)]
 pub enum WorkerSessionHistoryAvailability {
     Page {
         page: protocol::SessionHistoryPage,
@@ -3708,6 +3708,9 @@ mod tests {
 
     #[test]
     fn worker_session_history_availability_has_closed_tagged_wire_shape() {
+        assert!(serde_json::from_value::<WorkerSessionHistoryAvailability>(serde_json::json!({
+            "availability":"unavailable", "reason":"unsupported", "message":"untrusted", "page":{}
+        })).is_err());
         let value = serde_json::to_value(WorkerSessionHistoryAvailability::Unavailable {
             reason: WorkerSessionHistoryUnavailableReason::InvalidCursor,
             message: "cursor is stale".to_string(),

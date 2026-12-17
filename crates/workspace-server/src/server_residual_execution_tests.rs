@@ -1292,3 +1292,74 @@ async fn repository_provider_reads_do_not_consume_the_sql_execution_queue() {
     observed(fixture.executor.drain()).await.unwrap();
     observed(fixture.host_executor.drain()).await.unwrap();
 }
+
+#[tokio::test]
+async fn console_history_hides_lookup_misses_and_sanitizes_remote_observations() {
+    use server_api::ServerApi;
+    let fixture = fixture().await;
+    let service = ServerApiContractService::Workspace(fixture.api.clone());
+    let id = Uuid::now_v7().to_string();
+    let read = |runtime: &str| {
+        service.worker_session_history(
+            WORKSPACE.into(),
+            runtime.into(),
+            id.clone(),
+            server_api::WorkspaceWorkerSessionHistoryQuery {
+                cursor: Some("opaque+cursor".into()),
+                limit: Some(5),
+            },
+        )
+    };
+    let missing = read("missing-runtime").await.unwrap_err();
+    assert_eq!(missing.error.code, "worker_not_found");
+    assert!(
+        !serde_json::to_string(&missing)
+            .unwrap()
+            .contains("missing-runtime")
+    );
+
+    for (name, payload) in [
+        (
+            "normal",
+            serde_json::json!({"availability":"page","page":{"session_id":"s","lineage_id":"l","turns":[],"has_more":false}}),
+        ),
+        (
+            "unsupported",
+            serde_json::json!({"availability":"unavailable","reason":"unsupported","message":"private diagnostic"}),
+        ),
+        (
+            "retained",
+            serde_json::json!({"availability":"unavailable", "reason":"retention_missing", "message":"private diagnostic"}),
+        ),
+        (
+            "invalid",
+            serde_json::json!({"availability":"unavailable", "reason":"invalid_cursor", "message":"private diagnostic"}),
+        ),
+        (
+            "broken",
+            serde_json::json!({"availability":"private diagnostic"}),
+        ),
+    ] {
+        let mut reply = HeldRuntimeReply::with_response(None, Some(payload.clone()));
+        install_remote_fixture(&fixture, name, &format!("http://{}", reply.address), false);
+        reply.release.take();
+        let result = read(name).await;
+        let request = observed(reply.entered.take().unwrap()).await.unwrap();
+        assert!(
+            request.contains("/session/history?")
+                && request.contains("limit=5")
+                && request.contains("cursor=opaque%2Bcursor")
+        );
+        let value = serde_json::to_value(&result).unwrap();
+        assert!(!value.to_string().contains("private diagnostic"));
+        if name == "broken" {
+            assert_eq!(result.unwrap_err().error.code, "history_invalid_response");
+        } else {
+            let wire = serde_json::to_value(result.unwrap()).unwrap();
+            assert_eq!(wire["reason"], payload["reason"]);
+            assert_eq!(wire["availability"], payload["availability"]);
+            assert_eq!(wire["page"], payload["page"]);
+            assert_eq!(wire["subject"]["worker_id"], id);
+        }
+    }
+}
