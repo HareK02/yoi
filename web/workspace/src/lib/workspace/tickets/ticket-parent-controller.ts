@@ -1,3 +1,4 @@
+import { pushWorkspaceAlert } from "#lib/workspace/alerts/store.ts";
 import { HttpResponseError } from "#lib/workspace/api/http.ts";
 import type {
   TicketChildrenPage,
@@ -98,7 +99,7 @@ function failure(cause: unknown): string {
 export class TicketParentController {
   private value = empty();
   private listeners = new Set<(state: TicketParentState) => void>();
-  private attempts = new Map<string, Attempt>();
+  private attempts = new Map<string, Attempt | null>();
   private epoch = 0;
   private searchEpoch = 0;
   private identity = "";
@@ -109,25 +110,25 @@ export class TicketParentController {
   private storageKey(): string {
     return `yoi.ticket-parent-attempt:${this.identity}`;
   }
-  private retain(attempt: Attempt | null): boolean {
+  private retain(attempt: Attempt | null): void {
+    // タブ保存が使えなくても、同じ画面内の二重送信防止と確定済みの結果を優先する。
+    this.attempts.set(this.identity, attempt);
     try {
       if (attempt) {
         this.storage?.setItem(this.storageKey(), JSON.stringify(attempt));
-      } else this.storage?.removeItem(this.storageKey());
-      if (attempt) this.attempts.set(this.identity, attempt);
-      else this.attempts.delete(this.identity);
-      return true;
+      } else {
+        this.storage?.removeItem(this.storageKey());
+        this.attempts.delete(this.identity);
+      }
     } catch {
       this.patch({
-        retentionError:
-          "Parent request retention is unavailable. Keep this page open; new changes are blocked.",
+        retentionError: "Parent request recovery across reloads is unavailable.",
       });
-      return false;
     }
   }
   private restore(workspaceId: string, ticketId: string): Attempt | null {
     const memory = this.attempts.get(this.identity);
-    if (memory) return memory;
+    if (memory !== undefined) return memory;
     const raw = this.storage?.getItem(this.storageKey());
     if (!raw) return null;
     if (raw.length > 16_384) throw new Error("Invalid retained request");
@@ -204,7 +205,7 @@ export class TicketParentController {
       pending = this.restore(workspaceId, ticketId);
     } catch {
       retentionError =
-        "Retained parent request cannot be read. New changes are blocked; do not discard an unknown operation.";
+        "Previous parent request could not be read. Check the current parent before changing it.";
     }
     this.patch({
       workspaceId,
@@ -244,14 +245,20 @@ export class TicketParentController {
       const saved = pending !== null &&
         link.observation.last_operation_key === pending.key &&
         link.observation.parent_ticket_id === pending.desired;
-      if (saved) this.retain(null);
+      // 初回の正式拒否なら、通常の再取得でも新しい観測から編集できる。
+      const resolved = pending && (saved || pending.rejected);
+      if (resolved) {
+        this.retain(null);
+        this.unknownKeys.delete(pending.key);
+      }
       this.patch({
         parent: link,
         reconciled: true,
-        ...(saved ? { pending: null, saved: true, operationError: null } : {}),
+        ...(resolved ? { pending: null, saved, operationError: null } : {}),
       });
     } catch (cause) {
       if (epoch === this.epoch) {
+        pushWorkspaceAlert("error", cause instanceof HttpResponseError ? cause.message : "Could not load parent.");
         this.patch({
           parentError: failure(cause),
           ...(accessDenied(cause)
@@ -345,7 +352,7 @@ export class TicketParentController {
   ): Promise<void> {
     const state = this.value;
     if (
-      !state.canSetParent || state.retentionError || !state.parent ||
+      !state.canSetParent || !state.parent ||
       state.parentError || state.loadingParent || state.saving ||
       state.pending ||
       parent?.id === state.ticketId
@@ -374,10 +381,8 @@ export class TicketParentController {
     }
   }
   private async run(attempt: Attempt): Promise<void> {
-    if (
-      this.value.saving || this.value.loadingParent || this.value.retentionError
-    ) return;
-    if (!this.retain({ ...attempt, rejected: false })) return;
+    if (this.value.saving || this.value.loadingParent) return;
+    this.retain({ ...attempt, rejected: false });
     const epoch = this.epoch;
     const previouslyUnknown = this.unknownKeys.has(attempt.key);
     this.unknownKeys.add(attempt.key);
@@ -410,9 +415,11 @@ export class TicketParentController {
         };
         if (updated.rejected) this.unknownKeys.delete(attempt.key);
         this.retain(updated);
+        const operationError = failure(cause);
+        pushWorkspaceAlert("error", operationError, { title: "Parent change" });
         this.patch({
           pending: updated,
-          operationError: failure(cause),
+          operationError,
           ...(accessDenied(cause)
             ? {
               canSetParent: false,
@@ -430,14 +437,6 @@ export class TicketParentController {
     if (epoch === this.epoch && !this.value.pending) await this.readParent();
   }
   private unknownKeys = new Set<string>();
-  useRefreshedObservation(): void {
-    if (
-      this.value.saving || !this.value.reconciled ||
-      !this.value.pending?.rejected
-    ) return;
-    if (!this.retain(null)) return;
-    this.patch({ pending: null, operationError: null, saved: false });
-  }
   dispose(): void {
     ++this.epoch;
     ++this.searchEpoch;
