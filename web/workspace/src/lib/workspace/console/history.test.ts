@@ -1,3 +1,4 @@
+import { receiveHistoryPage } from "./history-response.ts";
 import type {
   SessionConversationTurn,
   SessionHistoryPage,
@@ -10,6 +11,7 @@ import {
   conversationTurnPreviews,
   conversationTurnPreviewsFromLines,
   emptyConsoleHistoryState,
+  failConsoleHistoryRequest,
   historyEntries,
   setConsoleHistoryTopEdge,
   shouldLoadHistoryAtTop,
@@ -99,7 +101,7 @@ Deno.test("history prepends 12 turns as 5 then 5 then 2 without duplicates", () 
     "final short page must end history",
   );
 
-  state = { ...state, requestedCursor: "__initial__", status: "loading" };
+  state = { ...state, requestedCursor: null, status: "loading" };
   state = applyConsoleHistoryPage(
     state,
     page([8, 9, 10, 11, 12].map(turn), "cursor-8"),
@@ -162,7 +164,7 @@ Deno.test("same-lineage refresh without overlap replaces the paging boundary", (
     cursor: null,
     hasMore: false,
     status: "loading",
-    requestedCursor: "__initial__",
+    requestedCursor: null,
   };
   state = applyConsoleHistoryPage(
     state,
@@ -221,7 +223,7 @@ Deno.test("Compact lineage refresh preserves already loaded adopted history", ()
     lineageId: "lineage-a",
     turns: Array.from({ length: 10 }, (_, index) => turn(index + 1)),
     status: "loading",
-    requestedCursor: "__initial__",
+    requestedCursor: null,
   };
   state = applyConsoleHistoryPage(
     state,
@@ -254,7 +256,7 @@ Deno.test("fork lineage boundary preserves an adopted prefix without page overla
     cursor: null,
     hasMore: false,
     status: "loading",
-    requestedCursor: "__initial__",
+    requestedCursor: null,
   };
   state.turns[24]!.entries.push(
     message("a-unadopted-25", "assistant", "stale sibling response"),
@@ -302,7 +304,7 @@ Deno.test("changed lineage without a stable overlap replaces retained turns", ()
     cursor: "old-cursor",
     hasMore: true,
     status: "loading",
-    requestedCursor: "__initial__",
+    requestedCursor: null,
   };
   state = applyConsoleHistoryPage(
     state,
@@ -414,5 +416,134 @@ Deno.test("top sentinel requests only once until it leaves the edge", () => {
   assert(
     shouldLoadHistoryAtTop(state, true),
     "leaving the top must rearm one request",
+  );
+});
+
+Deno.test("failed newest history refresh does not retry the retained older cursor", () => {
+  const state = {
+    ...emptyConsoleHistoryState(),
+    cursor: "older",
+    hasMore: true,
+  };
+  const failed = failConsoleHistoryRequest(
+    beginConsoleHistoryRequest(state, null)!,
+    "offline",
+  );
+  assert(
+    failed.retryCursor === null && failed.cursor === "older",
+    "distinct ranges",
+  );
+  assert(!shouldLoadHistoryAtTop(failed, true), "no implicit range switch");
+});
+
+Deno.test("history accepts only complete matching formal unavailable observations", async () => {
+  const target = { runtimeId: "r", workerId: "w" };
+  const subject = { kind: "runtime_worker", runtime_id: "r", worker_id: "w" };
+  const body = {
+    subject,
+    availability: "unavailable",
+    reason: "unsupported",
+    message: "private diagnostic",
+  };
+  async function failure(response: Response, supported = false) {
+    const result = await receiveHistoryPage(response, target, null);
+    if (!("error" in result)) throw new Error("unexpected page");
+    assert(
+      result.error.includes("not supported") === supported &&
+        !result.error.includes("private"),
+      result.error,
+    );
+    return result.error;
+  }
+  const errors = new Set<string>();
+  for (
+    const reason of [
+      "retention_missing",
+      "active_pointer_missing",
+      "corrupt_log",
+      "migration_required",
+      "retention_expired",
+      "storage_unavailable",
+      "invalid_cursor",
+      "resource_limit",
+      "unsupported",
+    ]
+  ) {
+    errors.add(
+      await failure(
+        Response.json({ ...body, reason }),
+        reason === "unsupported",
+      ),
+    );
+  }
+  assert(errors.size === 9, "distinct causes");
+  for (const status of [401, 403, 404, 405, 502]) {
+    await failure(Response.json(body, { status }));
+    await failure(
+      new Response("<html>private</html>", {
+        status,
+        headers: { "content-type": "text/html" },
+      }),
+    );
+  }
+  for (
+    const invalid of [
+      { ...body, subject: null },
+      { ...body, subject: { ...subject, worker_id: "other" } },
+      { ...body, page: {} },
+      { ...body, message: null },
+      { ...body, reason: "unknown" },
+      {
+        subject,
+        availability: "page",
+        page: { session_id: "s", lineage_id: "l", turns: [], has_more: true },
+      },
+      {
+        subject,
+        availability: "page",
+        page: {
+          session_id: "s",
+          lineage_id: "l",
+          turns: [{ turn_id: "u", entries: [{ entry_id: "u" }] }],
+          has_more: false,
+        },
+      },
+    ]
+  ) await failure(Response.json(invalid));
+  const headers = { "content-type": "application/json" };
+  for (
+    const value of [
+      "{private",
+      JSON.stringify(body).replace('"reason":', '"reason":"unknown","reason":'),
+      new Uint8Array([255]),
+    ]
+  ) await failure(new Response(value, { headers }));
+  const broken = new ReadableStream({
+    start(controller) {
+      controller.error(new Error("private"));
+    },
+  });
+  assert(
+    (await failure(new Response(broken, { headers }))).includes("interrupted"),
+    "body interruption",
+  );
+  const correlation_id = "bd166fb2-3406-418b-8410-fc250dd4a944";
+  const error = {
+    code: "history_interrupted",
+    stage: "response",
+    correlation_id,
+    message: "private",
+  };
+  assert(
+    (await failure(Response.json({ error }, { status: 502 }))).includes(
+      correlation_id,
+    ),
+    "safe correlation",
+  );
+  assert(
+    !(await failure(
+      Response.json({ error: { ...error, stage: "request" } }, { status: 502 }),
+    )).includes(correlation_id),
+    "unverified stage",
   );
 });

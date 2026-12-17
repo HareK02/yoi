@@ -5,10 +5,11 @@
     state: ConsoleDisplayState;
     hasContent: boolean;
     hasUnfilteredContent: boolean;
+    historyConfirmed: boolean;
     onRetry: () => void;
   };
 
-  let { state, hasContent, hasUnfilteredContent, onRetry }: Props = $props();
+  let { state, hasContent, hasUnfilteredContent, historyConfirmed, onRetry }: Props = $props();
 </script>
 
 {#if state.kind === "loading"}
@@ -57,7 +58,7 @@
     </div>
   {/if}
 
-  {#if state.kind === "ready" && !hasContent}
+  {#if state.kind === "ready" && !hasContent && (hasUnfilteredContent || historyConfirmed)}
     <div class="console-display-state empty" role="status">
       <span>
         <strong>No conversation to display</strong>
