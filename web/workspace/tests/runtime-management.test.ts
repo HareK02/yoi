@@ -384,7 +384,7 @@ Deno.test("Runtime removal accepts only a verified direct result and bounds erro
       ["format", new Response(JSON.stringify(success))],
       ["status", Response.json(success, { status: 202 })],
       ["rejected", Response.json(conflict, { status: 409 })],
-      ["rejected", Response.json(stale, { status: 409 })],
+      ["stale_binding", Response.json(stale, { status: 409 })],
       ["format", Response.json(stale, { status: 400 })],
       [
         "format",
@@ -395,7 +395,7 @@ Deno.test("Runtime removal accepts only a verified direct result and bounds erro
         Response.json({ ...stale, error: "unknown" }, { status: 409 }),
       ],
       [
-        "rejected",
+        "active_workers",
         Response.json({ ...conflict, diagnostics: [blocked] }, { status: 409 }),
       ],
       [

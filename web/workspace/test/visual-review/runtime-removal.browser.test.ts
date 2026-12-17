@@ -10,7 +10,7 @@ import { sha256File } from "../../../../tools/web-ux/src/artifacts.ts";
 
 // 本番buildと合成HTTPを接続する。Backendの認証・所有証明・永続化の検証ではない。
 // --before は変更前buildの目視証拠だけを採取し、新機能の成功とは扱わない。
-Deno.test("Runtime removal separates receipt, current registration and navigation", async () => {
+Deno.test("Runtime removal uses one DELETE and reports only failures", async () => {
   const before = Deno.args.includes("--before");
   const root = new URL("../../../../", import.meta.url).pathname;
   const output = `${root}target/web-ux/runtime-removal/${
@@ -54,17 +54,17 @@ Deno.test("Runtime removal separates receipt, current registration and navigatio
         ["rejected", 768, "dark"],
         ["stale", 390, "light"],
         ["success", 1440, "light"],
-        ["changed", 390, "dark"],
         ["member", 768, "light"],
         ["denied", 1440, "light"],
         ["mismatch", 390, "light"],
-        ["read-denied", 768, "dark"],
-        ["missing", 390, "light"],
         ["session", 390, "dark"],
         ["preflight", 1440, "dark"],
       ] as const
     ) {
-      if (before && !["wrong", "goto", "invalid"].includes(scenario)) continue;
+      if (
+        before &&
+        !["success", "goto", "rejected", "lost", "denied"].includes(scenario)
+      ) continue;
       const context = await browser.newContext({
         viewport: { width, height: 900 },
         colorScheme: theme,
@@ -94,9 +94,13 @@ Deno.test("Runtime removal separates receipt, current registration and navigatio
           writes.push(`${req.method()} ${url.pathname}`);
           const body = req.postDataJSON();
           assertEquals(body.expected_binding_id, "binding-3");
-          if (
-            ["lost", "read-denied", "session", "missing"].includes(scenario)
-          ) return route.abort();
+          assert(body.operation_id);
+          if (scenario === "lost") return route.abort();
+          if (scenario === "session") {
+            await page.evaluate(() =>
+              localStorage.setItem("yoi.browser-auth-generation", "second")
+            );
+          }
           if (scenario === "invalid") {
             return route.fulfill({
               contentType: "application/json",
@@ -155,44 +159,46 @@ Deno.test("Runtime removal separates receipt, current registration and navigatio
           });
         }
         if (
-          writes.length && scenario === "member" &&
+          scenario === "member" &&
           url.pathname.endsWith("/workspace")
         ) {
           const json = await (await route.fetch()).json();
           json.permissions.manage_runtimes = false;
           return route.fulfill({ json });
         }
-        if (
-          ((writes.length && scenario === "changed") ||
-            (reads && scenario === "preflight")) &&
-          url.pathname.endsWith("/whoami")
-        ) {
-          const json = await (await route.fetch()).json();
-          json.authentication_reference = "second";
-          json.actor.account_id = "second";
-          return route.fulfill({ json });
+        if (url.pathname.endsWith("/runtimes")) {
+          return route.fulfill({
+            json: {
+              workspace_id: "home-owner",
+              items: [],
+              limit: 200,
+              source: "fixture",
+              diagnostics: [],
+            },
+          });
+        }
+        if (url.pathname.endsWith("/runtime-enrollments")) {
+          return route.fulfill({ json: { items: [] } });
+        }
+        if (url.pathname.endsWith("/settings/signing-identity")) {
+          return route.fulfill({
+            json: {
+              identity: {
+                workspace_id: "home-owner",
+                key_id: "fixture",
+                algorithm: "ed25519",
+                state: "pending_provisioning",
+                created_at: "2026-09-01T12:00:00Z",
+              },
+            },
+          });
         }
         if (!url.pathname.endsWith("/runtimes/arcadia")) {
           return route.continue();
         }
         reads++;
-        if (
-          writes.length &&
-          (scenario === "missing" || scenario === "read-denied")
-        ) {
-          return route.fulfill({
-            status: scenario === "missing" ? 404 : 403,
-            body: "PRIVATE",
-          });
-        }
         const json = detail();
         if (scenario === "mismatch") json.trust_key.binding_id = "PRIVATE";
-        if (writes.length && (scenario === "goto" || scenario === "stale")) {
-          json.trust_key.binding_id =
-            json.runtime.management.binding
-              .binding_id =
-              "PRIVATE-successor";
-        }
         return route.fulfill({ json });
       });
       const region = page.locator(".runtime-detail-page");
@@ -230,42 +236,66 @@ Deno.test("Runtime removal separates receipt, current registration and navigatio
         }
         const button = (name: string) =>
           page.getByRole("button", { name, exact: true });
-        if (scenario === "goto") {
-          await page.evaluate(() => {
-            // SvelteKitのgotoが遷移先を解決する段階で失敗させる。
-            window.URL = class extends URL {
-              constructor(input: string | URL, base?: string | URL) {
-                if (
-                  String(input) === "/w/home-owner/settings/runtimes"
-                ) throw new Error("PRIVATE navigation");
-                super(input, base);
-              }
-            };
-          });
-        }
-        await page.getByLabel("Confirm Runtime ID").fill("arcadia");
+        const alerts = page.locator(".workspace-alert");
         const remove = button("Remove Runtime registration");
-        await remove.press("Enter");
-        if ((before && scenario === "wrong") || scenario === "success") {
+        if (scenario === "member") {
+          await has("Identity and binding");
+          assertEquals(await remove.count(), 0);
+          await capture("readonly");
+          assertEquals(writes, []);
+          continue;
+        }
+        const confirmation = page.getByLabel("Confirm Runtime ID");
+        await confirmation.fill("another");
+        assert(await remove.isDisabled());
+        await confirmation.fill("arcadia");
+        await remove.focus();
+        if (["success", "goto", "rejected"].includes(scenario)) {
+          await capture("ready");
+        }
+        // gotoのURL解決を境界にし、遷移先が開始する通常のGETは数えない。
+        await page.evaluate((scenario) => {
+          const trace: string[] = [];
+          const send = window.fetch;
+          window.fetch = (input, init) => {
+            const req = new Request(input, init);
+            trace.push(req.method + " " + new URL(req.url).pathname);
+            return send(input, init);
+          };
+          Object.assign(window, { trace });
+          window.URL = class extends URL {
+            constructor(input: string | URL, base?: string | URL) {
+              if (String(input) === "/w/home-owner/settings/runtimes") {
+                trace.push("goto");
+                if (scenario === "goto") throw new Error("PRIVATE navigation");
+              }
+              super(input, base);
+            }
+          };
+          if (scenario === "preflight") {
+            localStorage.setItem("yoi.browser-auth-generation", "second");
+          }
+        }, scenario);
+        if (scenario === "lost") {
+          await remove.evaluate((el: HTMLElement) => {
+            el.click();
+            el.click();
+          });
+        } else await remove.press("Enter");
+        if (scenario === "success") {
           await page.waitForURL(origin + "/w/home-owner/settings/runtimes");
+          await page.getByText("No Runtimes are visible.").waitFor();
+          assertEquals(await alerts.count(), 0);
           await capture("list");
         } else if (before) {
           await has(
-            scenario === "goto"
-              ? "PRIVATE navigation"
-              : "Runtime removal failed (200)",
+            ({
+              goto: "Could not open",
+              denied: "Access denied",
+              lost: "No response",
+            } as Record<string, string>)[scenario] ?? "Request rejected",
           );
-          await capture("error");
-        } else if (scenario === "preflight") {
-          await has("Cannot verify access");
-          await capture("changed");
-          assertEquals(writes, []);
-          continue;
-        } else if (scenario === "mismatch") {
-          await has("Reload before removal");
-          await capture("stale");
-          assertEquals(writes, []);
-          continue;
+          await capture("result");
         } else {
           const result = {
             wrong: "does not match",
@@ -273,62 +303,76 @@ Deno.test("Runtime removal separates receipt, current registration and navigatio
             date: "Unexpected response format",
             hour: "Unexpected response format",
             lost: "No response",
-            "read-denied": "No response",
-            missing: "No response",
-            session: "No response",
-            rejected: "Request rejected",
-            stale: "Request rejected",
+            rejected: "active Workers",
+            stale: "registration changed",
             goto: "Registration removed",
-            changed: "Cannot verify access",
-            member: "Cannot verify access",
             denied: "Access denied",
+            session: "session changed",
+            preflight: "session changed",
+            mismatch: "Reload before removal",
           }[scenario];
-          await has(result);
-          if (scenario === "goto") await has("Could not open the Runtime list");
-          if (["changed", "member", "denied"].includes(scenario)) {
+          await alerts.getByText(result, { exact: false }).waitFor();
+          assertEquals(await alerts.count(), 1);
+          if (scenario === "goto") {
             assert(
-              !(await region.innerText()).includes("Registration removed"),
+              (await alerts.innerText()).includes(
+                "Could not open the Runtime list",
+              ),
             );
+          } else {
+            assert(
+              !(await alerts.innerText()).includes("Registration removed"),
+            );
+          }
+          assertEquals(await button("Check current registration").count(), 0);
+          assertEquals(await button("Check access").count(), 0);
+          if (["denied", "preflight", "session"].includes(scenario)) {
+            assert(!(await region.innerText()).includes("SHA256:current"));
+          } else if (scenario !== "goto") {
+            await has("Identity and binding");
           }
           await capture("result");
-          assertEquals(await remove.count(), 0);
-          if (scenario === "session") {
-            const peer = await context.newPage();
-            await peer.goto(origin + "/health");
-            await peer.evaluate(() =>
-              localStorage.setItem("yoi.browser-auth-generation", "second")
-            );
-            await has("Cannot verify access");
-            assert(!(await region.innerText()).includes(result));
-            await capture("hidden");
-          } else if (scenario === "read-denied" || scenario === "missing") {
-            await button("Check current registration").click();
-            await has(
-              scenario === "missing"
-                ? "could not be verified"
-                : "Cannot verify access",
-            );
-            assertEquals(
-              (await region.innerText()).includes(result),
-              scenario === "missing",
-            );
-            await capture("read");
-          } else if (
-            ["goto", "invalid", "lost", "wrong", "rejected", "stale"].includes(
-              scenario,
-            )
-          ) {
-            await button("Check current registration").click();
-            await has(
-              (scenario === "goto" || scenario === "stale")
-                ? "different registration"
-                : "original registration is present",
-            );
-            await has(result);
-            await capture("read");
+          if (scenario === "rejected") {
+            assert(await button("Test").isEnabled());
+            assertEquals(await confirmation.inputValue(), "");
+            assert(await remove.isDisabled());
+          } else if (await remove.count() && scenario !== "mismatch") {
+            if (await confirmation.isEnabled()) {
+              await confirmation.fill("arcadia");
+            }
+            assert(await remove.isDisabled());
           }
         }
-        assertEquals(writes, ["DELETE /api/w/home-owner/runtimes/arcadia"]);
+        const trace = await page.evaluate(() =>
+          (window as Window & typeof globalThis & { trace: string[] }).trace
+        );
+        const calls = trace.includes("goto")
+          ? trace.slice(0, trace.indexOf("goto"))
+          : trace;
+        console.log(scenario, calls);
+        const expected = ["preflight", "mismatch"].includes(scenario)
+          ? []
+          : ["DELETE /api/w/home-owner/runtimes/arcadia"];
+        assertEquals(writes, expected);
+        assertEquals(
+          trace.includes("goto"),
+          scenario === "success" || scenario === "goto",
+        );
+        if (!before) assertEquals(calls, expected);
+        // 別タブの認証変更による共通購読の再接続は削除の通信に含めない。
+        // 通知と旧詳細が消え、変更後もDELETEを再送しないことは別に検証する。
+        if (!before && scenario === "lost") {
+          const peer = await context.newPage();
+          await peer.goto(origin + "/health");
+          await peer.evaluate(() =>
+            localStorage.setItem("yoi.browser-auth-generation", "second")
+          );
+          await alerts.waitFor({ state: "detached" });
+          assertEquals(await remove.count(), 0);
+          assert(!(await region.innerText()).includes("SHA256:current"));
+          await capture("hidden");
+          assertEquals(writes, expected);
+        }
       } finally {
         await context.close();
       }
