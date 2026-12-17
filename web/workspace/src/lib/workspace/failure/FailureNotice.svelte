@@ -1,11 +1,11 @@
 <script lang="ts">
   import type { FailureNoticeModel } from './model.ts';
 
-  let { failure }: { failure: FailureNoticeModel } = $props();
+  let { failure, title = 'Operation failed' }: { failure: FailureNoticeModel; title?: string } = $props();
 </script>
 
 <div class="failure-notice" role="alert" aria-atomic="true">
-  <p class="failure-notice__cause"><strong>Operation failed</strong> — {failure.explanation}</p>
+  <p class="failure-notice__cause"><strong>{title}</strong> — {failure.explanation}</p>
   {#if failure.compensation.length > 0}
     <div class="failure-notice__compensation">
       <strong>Cleanup needs attention</strong>
