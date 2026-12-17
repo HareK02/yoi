@@ -319,9 +319,12 @@ pub(super) fn advance(
     store: &MergeRequestStore,
     mr_id: &str,
     approval: &str,
-) -> ApiResult<Option<merge_request::MergeEvent>> {
+) -> ApiResult<server_api::ReviewPublicationState> {
     let workspace = api.workspace_id();
-    let operation = store.start_automatic_publication(workspace, mr_id, approval)?;
+    use server_api::ReviewPublicationState;
+    let Some(operation) = store.start_automatic_publication(workspace, mr_id, approval)? else {
+        return Ok(ReviewPublicationState::NotRequested);
+    };
     let dispatch = prepare(api, store, mr_id, operation.clone(), approval);
     let effect = match dispatch.as_ref() {
         Err(reason) => Effect::NotDispatched { reason: *reason },
@@ -343,7 +346,11 @@ pub(super) fn advance(
         diagnostic.push_str(" Provider evidence write unconfirmed; completion not attempted.");
     } else if let (Effect::Published { .. }, Ok(d)) = (effect, dispatch) {
         match store.record_confirmed_publication(&d.binding, &d.digest, Utc::now()) {
-            Ok(event) => return Ok(Some(event)),
+            Ok(event) => {
+                return Ok(ReviewPublicationState::Completed {
+                    merge_event_id: event.event_id,
+                });
+            }
             Err(error) => {
                 let cause = match error {
                     MergeRequestError::Conflict(_) | MergeRequestError::NotReady(_) => {
@@ -370,7 +377,7 @@ pub(super) fn advance(
     {
         store.publication_comment_error(workspace, &operation)?;
     }
-    Ok(None)
+    Ok(ReviewPublicationState::Unconfirmed)
 }
 /// Manual recovery records only a provider-confirmed result. It deliberately does
 /// not use Workdir commands, publication dispatch, or the old Subject-only gate.

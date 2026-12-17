@@ -317,6 +317,7 @@ fn lost_response_cannot_be_redispatched_or_overwritten_on_reopen() {
     let mut b = binding(&store);
     b.operation_id = store
         .start_automatic_publication("W", "MR", &b.approval_event_id)
+        .unwrap()
         .unwrap();
     assert!(
         store
@@ -370,4 +371,56 @@ fn lost_response_cannot_be_redispatched_or_overwritten_on_reopen() {
     assert_eq!(saved.effect, Some(PublicationEffect::ResponseUnavailable));
     assert_eq!(saved.operation_id, b.operation_id);
     assert!(saved.merge_event_id.is_none());
+}
+
+#[test]
+fn concurrent_completion_never_enters_an_older_show_snapshot() {
+    let (dir, store) = fixture();
+    open(&store);
+    let mut b = binding(&store);
+    let path = dir.path().join("db");
+    Connection::open(&path)
+        .unwrap()
+        .execute_batch("PRAGMA journal_mode=WAL;")
+        .unwrap();
+    let writer =
+        MergeRequestStore::open(path, Arc::new(AllowOpen), Arc::new(Repositories)).unwrap();
+    b.operation_id = writer
+        .start_automatic_publication("W", "MR", &b.approval_event_id)
+        .unwrap()
+        .unwrap();
+    let digest = writer.admit_publication(&b, |_| Ok(())).unwrap();
+    let (mr, rows) = store
+        .publication_snapshot("W", "MR", |_| {
+            // Advance the writer after the reader has loaded the MR, before it
+            // selects attempt rows. Both must still come from the reader's snapshot.
+            writer
+                .save_publication_effect(
+                    "W",
+                    &b.operation_id,
+                    PublicationEffect::Published {
+                        observed_at_epoch_seconds: Some(8),
+                    },
+                )
+                .unwrap();
+            writer
+                .record_confirmed_publication(&b, &digest, at(9))
+                .unwrap();
+            vec![b.approval_event_id.clone()]
+        })
+        .unwrap();
+    assert!(!mr.state.is_completed());
+    assert_eq!(rows[0].evidence.effect, None);
+    assert_eq!(rows[0].evidence.merge_event_id, None);
+    let (later, rows) = store
+        .publication_snapshot("W", "MR", |_| vec![b.approval_event_id.clone()])
+        .unwrap();
+    assert_eq!(
+        rows[0].evidence.merge_event_id.as_ref(),
+        Some(&later.merged_result().unwrap().event_id)
+    );
+    assert!(matches!(
+        rows[0].evidence.effect,
+        Some(PublicationEffect::Published { .. })
+    ));
 }

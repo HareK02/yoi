@@ -19777,15 +19777,53 @@ fn merge_request_status_summary(
     }
 }
 
+fn mr_page_limit(query: &server_api::MergeRequestThreadQuery) -> usize {
+    // Preserve the larger legacy HTTP default.
+    query
+        .limit
+        .unwrap_or(if query.view.is_none() { 100 } else { 20 })
+        .clamp(1, 200)
+}
+
+fn publication_approvals(
+    mr: &merge_request::MergeRequest,
+    query: &server_api::MergeRequestThreadQuery,
+) -> Vec<String> {
+    if query.view == Some(server_api::MergeRequestReadView::Summary) {
+        // A review of a completed result never supplants its integration proof.
+        if mr.state.is_completed() {
+            return mr
+                .merged_result()
+                .ok()
+                .map(|e| e.approval_event_id.clone())
+                .into_iter()
+                .collect();
+        }
+        return mr
+            .thread
+            .iter()
+            .rev()
+            .find_map(mr_publication::approval_id)
+            .map(str::to_owned)
+            .into_iter()
+            .collect();
+    }
+    mr.thread
+        .iter()
+        .filter(|e| query.after.is_none_or(|after| e.sequence() > after))
+        .take(mr_page_limit(query))
+        .filter_map(mr_publication::approval_id)
+        .map(str::to_owned)
+        .collect()
+}
+
 // Page the same complete snapshot used for the canonical summary. A second store
 // read could include a revocation newer than the summary (or miss one it includes).
 fn project_merge_request_thread(
     mr: &mut merge_request::MergeRequest,
     query: &server_api::MergeRequestThreadQuery,
 ) -> server_api::MergeRequestEventPage {
-    // Preserve legacy HTTP callers; explicit compact/detail reads use the smaller default.
-    let default_limit = if query.view.is_none() { 100 } else { 20 };
-    let limit = query.limit.unwrap_or(default_limit).clamp(1, 200);
+    let limit = mr_page_limit(query);
     if query.view == Some(server_api::MergeRequestReadView::Summary) {
         let has_more = !mr.thread.is_empty();
         mr.thread.clear();
@@ -19824,7 +19862,10 @@ async fn scoped_show_merge_request(
                 require_mr_operation(&api, worker, &merge_request_id, "merge_request.read")?;
             }
             let store = merge_request_store(&api, &workspace_id)?;
-            let mut mr = store.get_by_id(&workspace_id, &merge_request_id)?;
+            let (mut mr, attempts) =
+                store.publication_snapshot(&workspace_id, &merge_request_id, |mr| {
+                    publication_approvals(mr, &query)
+                })?;
             let integrated_refs = integrated_merge_refs(&mr);
             if query.view == Some(server_api::MergeRequestReadView::Summary)
                 && (query.after.is_some() || query.limit.is_some())
@@ -19945,35 +19986,19 @@ async fn scoped_show_merge_request(
                 None,
                 current_snapshot.as_ref(),
             )?;
-            let latest_approval = mr
-                .thread
-                .iter()
-                .rev()
-                .find_map(mr_publication::approval_id)
-                .map(str::to_owned);
             let event_page = project_merge_request_thread(&mut mr, &query);
-            let approvals = if event_page.omitted {
-                latest_approval.as_deref().into_iter().collect::<Vec<_>>()
-            } else {
-                mr.thread
-                    .iter()
-                    .filter_map(mr_publication::approval_id)
-                    .collect()
-            };
-            let mut automatic_publications = Vec::new();
-            for approval in approvals {
-                if let Some(mut saved) =
-                    store.automatic_publication(&workspace_id, &merge_request_id, approval)?
-                {
+            let automatic_publications = attempts
+                .into_iter()
+                .map(|mut saved| {
                     if let Some(observed) = observed_target.as_ref().filter(|o| {
                         Some(&o.source_fingerprint) == saved.source_fingerprint.as_ref()
                             && o.selector == saved.evidence.target
                     }) {
                         saved.evidence.reobserved_target = Some(observed.resolved_ref.clone());
                     }
-                    automatic_publications.push(saved.evidence);
-                }
-            }
+                    saved.evidence
+                })
+                .collect();
             let linked_tickets = mr
                 .ticket_ids
                 .iter()

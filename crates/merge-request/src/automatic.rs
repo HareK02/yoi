@@ -111,13 +111,22 @@ impl MergeRequestStore {
         workspace: &str,
         mr: &str,
         approval: &str,
-    ) -> Result<String, MergeRequestError> {
+    ) -> Result<Option<String>, MergeRequestError> {
         let operation = format!("mr-publication-{}", Uuid::now_v7());
-        changed(self.lock()?.execute("INSERT INTO merge_request_automatic_publications(workspace_id,merge_request_id,approval_event_id,operation_id)
+        let mut conn = self.lock()?;
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        // A completed result can receive a fresh review, but not a new
+        // publication attempt. Do not require its mutable branches to exist.
+        let phase:String=tx.query_row("SELECT json_extract(state,'$.kind') FROM merge_requests WHERE workspace_id=?1 AND merge_request_id=?2",params![workspace,mr],|r|r.get(0))?;
+        if phase != "integration" {
+            return Ok(None);
+        }
+        changed(tx.execute("INSERT INTO merge_request_automatic_publications(workspace_id,merge_request_id,approval_event_id,operation_id)
             SELECT workspace_id,merge_request_id,event_id,?4 FROM merge_request_thread_events
             WHERE workspace_id=?1 AND merge_request_id=?2 AND event_id=?3 AND kind='review' AND json_extract(payload_json,'$.decision')='approve'",
             params![workspace,mr,approval,operation])?)?;
-        Ok(operation)
+        tx.commit()?;
+        Ok(Some(operation))
     }
 
     pub fn save_publication_effect(
@@ -150,6 +159,27 @@ impl MergeRequestStore {
         changed(self.lock()?.execute("UPDATE merge_request_automatic_publications SET comment_error=1 WHERE workspace_id=?1 AND operation_id=?2",params![workspace,operation])?)
     }
 
+    /// Capture MR lifecycle, history and the selected attempts before any
+    /// provider reads. Never retain this SQLite snapshot during network I/O.
+    pub fn publication_snapshot(
+        &self,
+        workspace: &str,
+        mr: &str,
+        select: impl FnOnce(&MergeRequest) -> Vec<String>,
+    ) -> Result<(MergeRequest, Vec<PublicationObservation>), MergeRequestError> {
+        let mut conn = self.lock()?;
+        let tx = conn.transaction()?;
+        let snapshot = load_mr(&tx, workspace, mr)?.ok_or(MergeRequestError::NotFound)?;
+        let mut attempts = Vec::new();
+        for approval in select(&snapshot) {
+            if let Some(row) = Self::read_attempt(&tx, workspace, mr, &approval)? {
+                attempts.push(row);
+            }
+        }
+        tx.commit()?;
+        Ok((snapshot, attempts))
+    }
+
     /// Look up only approvals selected by the authorized MR read. A historical
     /// approval without an attempt is not evidence that Git did nothing.
     pub fn automatic_publication(
@@ -159,6 +189,15 @@ impl MergeRequestStore {
         approval: &str,
     ) -> Result<Option<PublicationObservation>, MergeRequestError> {
         let c = self.lock()?;
+        Self::read_attempt(&c, workspace, mr, approval)
+    }
+
+    fn read_attempt(
+        c: &Connection,
+        workspace: &str,
+        mr: &str,
+        approval: &str,
+    ) -> Result<Option<PublicationObservation>, MergeRequestError> {
         let mut query = c.prepare_cached("SELECT p.operation_id,json_extract(a.payload_json,'$.subject_ref'),COALESCE(json_extract(p.dispatch_json,'$.target'),m.selector_to),
             json_extract(p.dispatch_json,'$.target_before'),json_extract(p.dispatch_json,'$.repository_source_fingerprint'),
             p.effect_json,p.record_error,p.comment_error,g.event_id,d.event_id

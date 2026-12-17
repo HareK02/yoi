@@ -641,6 +641,35 @@ async fn latest_postmerge_approval_requires_exact_content_and_stored_source_resu
     assert_eq!(fixture.show().await.state.as_str(), "open");
 
     let latest = fixture.approve("latest-content");
+    let before = fixture
+        .store
+        .get_by_id(TEST_WORKSPACE_ID, EVIDENCE_MR)
+        .unwrap();
+    let submission = review_status::submission_response(
+        &fixture.api,
+        &fixture.store,
+        EVIDENCE_MR,
+        latest.clone(),
+    )
+    .unwrap();
+    assert_eq!(
+        submission.publication,
+        server_api::ReviewPublicationState::NotRequested
+    );
+    assert!(
+        fixture
+            .store
+            .automatic_publication(TEST_WORKSPACE_ID, EVIDENCE_MR, &latest.event_id)
+            .unwrap()
+            .is_none()
+    );
+    assert_eq!(
+        before,
+        fixture
+            .store
+            .get_by_id(TEST_WORKSPACE_ID, EVIDENCE_MR)
+            .unwrap()
+    );
     assert_eq!(latest.created_at, integration.created_at);
     assert_eq!(latest.ticket_content_digest, content_digest);
     assert_eq!(latest.ticket_merge_request_subjects, fixture.subjects());
@@ -1462,10 +1491,9 @@ async fn automatic_approval_reread_failure_is_not_a_git_result() {
     // Keep the operation index readable; restore the fixture before ShowMR.
     let db = rusqlite::Connection::open(&f.api.config.database_path).unwrap();
     db.execute_batch("CREATE TEMP TABLE original AS SELECT event_id,payload_json FROM merge_request_thread_events WHERE kind='review_requested'; UPDATE merge_request_thread_events SET payload_json='{}' WHERE kind='review_requested';").unwrap();
-    assert!(
-        mr_publication::advance(&f.api, &f.store, EVIDENCE_MR, &approval.event_id)
-            .unwrap()
-            .is_none()
+    assert_eq!(
+        mr_publication::advance(&f.api, &f.store, EVIDENCE_MR, &approval.event_id).unwrap(),
+        server_api::ReviewPublicationState::Unconfirmed
     );
     db.execute_batch("UPDATE merge_request_thread_events SET payload_json=(SELECT original.payload_json FROM original WHERE original.event_id=merge_request_thread_events.event_id) WHERE kind='review_requested';").unwrap();
     let detail = f.detail(0, 50).await;

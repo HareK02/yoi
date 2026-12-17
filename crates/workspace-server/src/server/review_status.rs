@@ -56,12 +56,8 @@ pub(super) fn submission_response(
     // This is a committed fact, even if subsequent publication or its record fails.
     let review_attempt = merge_request::ReviewAttemptStatus::saved(&event);
     let publication = if event.decision == merge_request::ReviewDecision::Approve {
-        match mr_publication::advance(api, store, merge_request_id, &event.event_id) {
-            Ok(Some(merge)) => server_api::ReviewPublicationState::Completed {
-                merge_event_id: merge.event_id,
-            },
-            _ => server_api::ReviewPublicationState::Unconfirmed,
-        }
+        mr_publication::advance(api, store, merge_request_id, &event.event_id)
+            .unwrap_or(server_api::ReviewPublicationState::Unconfirmed)
     } else {
         server_api::ReviewPublicationState::NotRequested
     };
