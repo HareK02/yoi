@@ -64,6 +64,7 @@ const WORKSPACE_DELETION_PURGE_TABLES: &[&str] = &[
     "flow_source_contents",
     "flow_sources",
     "merge_request_source_observations",
+    "merge_request_automatic_publications",
     "merge_request_publications",
     "ticket_implementation_results",
     "merge_request_review_grants",

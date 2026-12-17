@@ -129,6 +129,17 @@ impl MergeRequestStore {
         body: &str,
         now: DateTime<Utc>,
     ) -> Result<CommentEvent, MergeRequestError> {
+        self.record_publication_comment(workspace, mr_id, body, now, Uuid::now_v7().to_string())
+    }
+
+    pub fn record_publication_comment(
+        &self,
+        workspace: &str,
+        mr_id: &str,
+        body: &str,
+        now: DateTime<Utc>,
+        event_id: String,
+    ) -> Result<CommentEvent, MergeRequestError> {
         nonempty("publication comment", body)?;
         bounded_body("publication comment", body)?;
         let mut c = self.lock()?;
@@ -137,7 +148,7 @@ impl MergeRequestStore {
         let event = CommentEvent {
             operation_id: None,
             owner_operation_id: None,
-            event_id: Uuid::now_v7().to_string(),
+            event_id,
             sequence: next_seq(&t, workspace, mr_id)?,
             body: body.into(),
             author: None,
@@ -157,6 +168,23 @@ impl MergeRequestStore {
         &self,
         binding: &PublicationBinding,
         admit: impl Fn(&Connection) -> Result<(), MergeRequestError>,
+    ) -> Result<String, MergeRequestError> {
+        self.check_publication(binding, admit, false)
+    }
+
+    pub fn admit_publication(
+        &self,
+        binding: &PublicationBinding,
+        admit: impl Fn(&Connection) -> Result<(), MergeRequestError>,
+    ) -> Result<String, MergeRequestError> {
+        self.check_publication(binding, admit, true)
+    }
+
+    fn check_publication(
+        &self,
+        binding: &PublicationBinding,
+        admit: impl Fn(&Connection) -> Result<(), MergeRequestError>,
+        dispatch: bool,
     ) -> Result<String, MergeRequestError> {
         nonempty("source", &binding.source)?;
         nonempty("target_before", &binding.target_before)?;
@@ -205,6 +233,10 @@ impl MergeRequestStore {
             return Err(MergeRequestError::NotReady(
                 "publication approval predates requirements".into(),
             ));
+        }
+        if dispatch {
+            automatic::admit(&t, binding)?;
+            t.commit()?;
         }
         Ok(digest)
     }
@@ -338,19 +370,6 @@ pub(super) fn tables(c: &Connection) -> Result<(), MergeRequestError> {
         CREATE UNIQUE INDEX merge_request_publication_target_claim ON merge_request_publications(workspace_id,repository_id,target) WHERE confirmed=0;
         CREATE TRIGGER merge_request_publication_result_immutable BEFORE UPDATE ON merge_request_publications WHEN OLD.confirmed=1 BEGIN SELECT RAISE(ABORT,'publication evidence is immutable'); END;
         CREATE TRIGGER merge_request_publication_no_delete BEFORE DELETE ON merge_request_publications BEGIN SELECT RAISE(ABORT,'publication evidence is retained'); END;")?;
-    Ok(())
-}
-
-pub(super) fn migrate(c: &Connection) -> Result<(), MergeRequestError> {
-    let t = c.unchecked_transaction()?;
-    super::verify(&t)?;
-    verify_lifecycle_schema(&t)?;
-    tables(&t)?;
-    t.execute(
-        "UPDATE merge_request_schema SET version=16 WHERE singleton=1",
-        [],
-    )?;
-    t.commit()?;
     Ok(())
 }
 

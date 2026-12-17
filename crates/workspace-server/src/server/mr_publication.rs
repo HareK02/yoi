@@ -1,7 +1,12 @@
-//! Each approval makes one publication attempt. Failures return through ordinary
-//! MR comments and notifications, not a receipt or automatic retry loop.
+//! A saved approval can cause one attempt, not a queue. Store the provider
+//! observation before trying completion. Neither attention comments nor a later
+//! read of the branch determine whether the original operation took effect.
 use super::*;
 use merge_request::PublicationBinding;
+use merge_request::{
+    MergeRequestError, MergeRequestStore, PublicationEffect as Effect, PublicationRecordError,
+    PublicationRefusal as Refusal,
+};
 use worker_runtime::catalog::{
     RepositoryPublicationBinding, RepositoryPublicationOutcome, RepositoryPublicationRequest,
     RepositoryPublicationResult,
@@ -164,22 +169,27 @@ pub(super) fn with_completion_authority<T>(
     }
 }
 
-pub(super) fn publish(
+struct Dispatch {
+    binding: PublicationBinding,
+    digest: String,
+    request: RepositoryPublicationRequest,
+    _target: TargetUse,
+}
+
+fn prepare(
     api: &WorkspaceApi,
+    store: &MergeRequestStore,
     mr_id: &str,
     operation_id: String,
-    approval_event_id: String,
-) -> ApiResult<()> {
-    if operation_id.trim().is_empty() || operation_id.len() > 200 {
-        return Err(Error::InvalidInput(
-            "publication operation_id must be nonempty and at most 200 bytes".into(),
-        )
-        .into());
-    }
-    let store = merge_request_store(api, api.workspace_id())?;
-    let mr = store.get_by_id(api.workspace_id(), mr_id)?;
-    let (owner, worker) = current_mr_worker(&store, api.workspace_id(), mr_id)?;
-    require_mr_operation(api, &worker, mr_id, "merge_request.publish")?;
+    approval_event_id: &str,
+) -> std::result::Result<Dispatch, Refusal> {
+    let mr = store
+        .get_by_id(api.workspace_id(), mr_id)
+        .map_err(|_| Refusal::ApprovalReadFailed)?;
+    let (owner, worker) = current_mr_worker(store, api.workspace_id(), mr_id)
+        .map_err(|_| Refusal::AuthorityDenied)?;
+    require_mr_operation(api, &worker, mr_id, "merge_request.publish")
+        .map_err(|_| Refusal::AuthorityDenied)?;
     let approval = mr
         .thread
         .iter()
@@ -191,39 +201,42 @@ pub(super) fn publish(
             }
             _ => None,
         })
-        .ok_or_else(|| Error::InvalidInput("publication approval was not found".into()))?;
+        .ok_or(Refusal::ApprovalConflict)?;
     let selector = mr
         .selector_from
         .as_deref()
-        .ok_or_else(|| Error::InvalidInput("MR source requires repair".into()))?;
+        .ok_or(Refusal::SourceUnavailable)?;
     let observed = observe_published_source_ref(
         api,
         api.workspace_id(),
         &worker.runtime_id,
         &mr.repository_id,
         selector,
-    )?;
+    )
+    .map_err(|_| Refusal::SourceUnavailable)?;
     if observed.resolved_ref != approval.subject_ref {
-        return Err(merge_request::MergeRequestError::NotReady(
-            "MR source differs from the requested approval".into(),
-        )
-        .into());
+        return Err(Refusal::SourceChanged);
     }
-    let source_workdir = mr_source::resolve(
+    let link = mr_source::resolve(
         api,
         &worker,
         &mr.repository_id,
         selector,
         &approval.subject_ref,
-    )?;
-    let link = source_workdir.link.clone();
+    )
+    .map_err(|_| Refusal::WorkdirUnavailable)?
+    .link;
     let target = observe_published_merge_ref(
         api,
         api.workspace_id(),
         &worker.runtime_id,
         &mr.repository_id,
         &mr.selector_to,
-    )?;
+    )
+    .map_err(|_| Refusal::TargetUnavailable)?;
+    if target.source_fingerprint != observed.source_fingerprint {
+        return Err(Refusal::RepositoryMismatch);
+    }
     let binding = PublicationBinding {
         workspace_id: api.workspace_id().into(),
         merge_request_id: mr_id.into(),
@@ -243,37 +256,122 @@ pub(super) fn publish(
         alias: link.alias,
         target_before: target.resolved_ref,
     };
-    let runtime_request = request(api, &binding)?;
-    let _target = TargetUse::acquire(api.workspace_id(), &binding.repository_id, &binding.target)?;
+    let runtime_request = request(api, &binding).map_err(|_| Refusal::AdmissionUnavailable)?;
+    let guard = TargetUse::acquire(api.workspace_id(), &binding.repository_id, &binding.target)
+        .map_err(|_| Refusal::TargetBusy)?;
     let digest = with_validation_authority(api, |authority| {
         store
-            .validate_publication(&binding, |_| {
-                authorize_dispatch(authority, &binding).map_err(|e| {
-                    merge_request::MergeRequestError::Unauthorized(e.error.to_string())
+            .admit_publication(&binding, |_| {
+                authorize_dispatch(authority, &binding).map_err(|_| {
+                    MergeRequestError::Unauthorized("publication authority unavailable".into())
                 })
             })
             .map_err(Error::from)
             .map_err(Into::into)
-    })?;
-    let result: RepositoryPublicationResult = api.runtime
-        .publish_repository_source(&worker.runtime_id, runtime_request)
-        .map_err(|_| Error::InvalidInput("Git publication response was not received; success or non-publication cannot be confirmed. Inspect the remote before deciding the next action.".into()))?;
-    if result.binding != runtime_binding(&binding)? {
-        return Err(Error::InvalidInput(
-            "Git publication result binding mismatch; outcome cannot be confirmed".into(),
-        )
-        .into());
-    }
-    match result.outcome {
-        RepositoryPublicationOutcome::Published { target_after, .. } if target_after == binding.source => {
-            store.record_confirmed_publication(&binding, &digest, Utc::now())?;
-            Ok(())
+    })
+    .map_err(|failure| match failure.error {
+        Error::WorkspacePermissionDenied(_)
+        | Error::MergeRequest(MergeRequestError::Unauthorized(_)) => Refusal::AuthorityDenied,
+        Error::MergeRequest(MergeRequestError::Conflict(_) | MergeRequestError::NotReady(_)) => {
+            Refusal::ApprovalConflict
         }
-        RepositoryPublicationOutcome::NotPublished { reason } => Err(Error::InvalidInput(reason).into()),
-        _ => Err(Error::InvalidInput("Git publication outcome cannot be confirmed; MR remains incomplete. Inspect the remote before deciding the next action.".into()).into()),
+        _ => Refusal::AdmissionUnavailable,
+    })?;
+    Ok(Dispatch {
+        binding,
+        digest,
+        request: runtime_request,
+        _target: guard,
+    })
+}
+
+fn classify(
+    expected: &RepositoryPublicationBinding,
+    result: std::result::Result<RepositoryPublicationResult, crate::hosts::RuntimeRegistryError>,
+) -> Effect {
+    use crate::hosts::RuntimeRegistryError;
+    let result = match result {
+        Err(RuntimeRegistryError::RuntimeOperationFailed { code, .. })
+            if code == "repository_publication_result_mismatch" =>
+        {
+            return Effect::BindingMismatch;
+        }
+        Err(_) => return Effect::ResponseUnavailable,
+        Ok(result) if result.binding != *expected => return Effect::BindingMismatch,
+        Ok(result) => result,
+    };
+    match result.outcome {
+        RepositoryPublicationOutcome::Published {
+            target_after,
+            observed_at_epoch_seconds,
+        } if target_after == expected.source => Effect::Published {
+            observed_at_epoch_seconds: (observed_at_epoch_seconds <= 9_007_199_254_740_991)
+                .then_some(observed_at_epoch_seconds),
+        },
+        RepositoryPublicationOutcome::Published { .. } => Effect::TargetMismatch,
+        RepositoryPublicationOutcome::NotPublished { .. } => Effect::NotPublished,
+        RepositoryPublicationOutcome::Unknown {} => Effect::ProviderUnknown,
     }
 }
 
+pub(super) fn advance(
+    api: &WorkspaceApi,
+    store: &MergeRequestStore,
+    mr_id: &str,
+    approval: &str,
+) -> ApiResult<Option<merge_request::MergeEvent>> {
+    let workspace = api.workspace_id();
+    let operation = store.start_automatic_publication(workspace, mr_id, approval)?;
+    let dispatch = prepare(api, store, mr_id, operation.clone(), approval);
+    let effect = match dispatch.as_ref() {
+        Err(reason) => Effect::NotDispatched { reason: *reason },
+        Ok(d) => classify(
+            &d.request.binding,
+            api.runtime
+                .publish_repository_source(&d.binding.worker.runtime_id, d.request.clone()),
+        ),
+    };
+    // Report only closed categories and Backend IDs. Runtime messages, bindings
+    // and SQLite errors can include paths, credentials or inaccessible resources.
+    let mut diagnostic = format!(
+        "Automatic Git publication did not complete with confirmed MR evidence. Operation {operation}, approval {approval}: {effect:?}."
+    );
+    if store
+        .save_publication_effect(workspace, &operation, effect)
+        .is_err()
+    {
+        diagnostic.push_str(" Provider evidence write unconfirmed; completion not attempted.");
+    } else if let (Effect::Published { .. }, Ok(d)) = (effect, dispatch) {
+        match store.record_confirmed_publication(&d.binding, &d.digest, Utc::now()) {
+            Ok(event) => return Ok(Some(event)),
+            Err(error) => {
+                let cause = match error {
+                    MergeRequestError::Conflict(_) | MergeRequestError::NotReady(_) => {
+                        PublicationRecordError::Conflict
+                    }
+                    _ => PublicationRecordError::Storage,
+                };
+                diagnostic.push_str(&format!(
+                    " Provider confirmed the target. Merge recording error: {cause:?}."
+                ));
+                if store
+                    .publication_record_error(workspace, &operation, cause)
+                    .is_err()
+                {
+                    diagnostic.push_str(" Record diagnostic write unconfirmed.");
+                }
+            }
+        }
+    }
+    diagnostic.push_str(" No automatic retry. Check ShowMergeRequest and provider evidence; do not repush or reapprove to check the outcome.");
+    if store
+        .record_publication_comment(workspace, mr_id, &diagnostic, Utc::now(), operation.clone())
+        .is_err()
+    {
+        store.publication_comment_error(workspace, &operation)?;
+    }
+    Ok(None)
+}
 /// Manual recovery records only a provider-confirmed result. It deliberately does
 /// not use Workdir commands, publication dispatch, or the old Subject-only gate.
 pub(super) fn complete(
@@ -297,6 +395,12 @@ pub(super) fn complete(
     }
     require_mr_operation(api, worker, mr_id, "merge_request.complete")?;
     require_mr_operation(api, worker, mr_id, "merge_request.read")?;
+    if request.operation_id.starts_with("mr-publication-") {
+        return Err(Error::InvalidInput(
+            "automatic publication operations cannot be used for manual completion".into(),
+        )
+        .into());
+    }
     let store = merge_request_store(api, api.workspace_id())?;
     let mr = store.get_by_id(api.workspace_id(), mr_id)?;
     // Check ownership before any provider access as well as under the writer lock.
@@ -477,39 +581,13 @@ impl Drop for TargetUse {
     }
 }
 
-pub(super) fn advance(api: &WorkspaceApi, mr_id: &str) -> ApiResult<()> {
-    let store = merge_request_store(api, api.workspace_id())?;
-    let mr = store.get_by_id(api.workspace_id(), mr_id)?;
-    if !matches!(
-        mr.state,
-        merge_request::MergeRequestState::Integration { .. }
-    ) {
-        return Ok(());
-    }
-    let Some(approval) = mr.thread.iter().rev().find_map(|e| match e {
-        merge_request::MergeRequestThreadEvent::Review(r)
-            if r.decision == merge_request::ReviewDecision::Approve
-                && mr
-                    .effective_review(&r.subject_ref)
-                    .is_some_and(|current| current.event_id == r.event_id) =>
+pub(super) fn approval_id(event: &merge_request::MergeRequestThreadEvent) -> Option<&str> {
+    match event {
+        merge_request::MergeRequestThreadEvent::Review(review)
+            if review.decision == merge_request::ReviewDecision::Approve =>
         {
-            Some(r)
+            Some(&review.event_id)
         }
         _ => None,
-    }) else {
-        return Ok(());
-    };
-    if let Err(error) = publish(
-        api,
-        mr_id,
-        format!("mr-publication-{}", Uuid::now_v7()),
-        approval.event_id.clone(),
-    ) {
-        let body = format!(
-            "Automatic Git publication did not complete the MR: {}\n\nNo automatic retry is scheduled. Reread the MR, current authority and remote target; the Subject decides the next action through the ordinary workflow.",
-            error.error
-        );
-        store.record_publication_problem(api.workspace_id(), mr_id, &body, Utc::now())?;
     }
-    Ok(())
 }

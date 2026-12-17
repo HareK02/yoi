@@ -211,6 +211,80 @@
         ],
         "type": "object"
       },
+      "AutomaticPublication": {
+        "properties": {
+          "approval_event_id": {
+            "type": "string"
+          },
+          "comment_error": {
+            "type": "boolean"
+          },
+          "comment_event_id": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "effect": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/PublicationEffect"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Null means no saved outcome; never infer non-publication."
+          },
+          "merge_event_id": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "operation_id": {
+            "type": "string"
+          },
+          "record_error": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/PublicationRecordError"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "reobserved_target": {
+            "description": "Later provider observation, not evidence of who updated the branch.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "source": {
+            "type": "string"
+          },
+          "target": {
+            "type": "string"
+          },
+          "target_before": {
+            "description": "Set at dispatch admission, not proof of delivery.",
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "operation_id",
+          "approval_event_id",
+          "source",
+          "target",
+          "comment_error"
+        ],
+        "type": "object"
+      },
       "BrowserAppendTicketEventRequest": {
         "additionalProperties": false,
         "properties": {
@@ -4884,6 +4958,13 @@
       "MergeRequestDetailResponse": {
         "additionalProperties": false,
         "properties": {
+          "automatic_publications": {
+            "description": "Latest approval in summary, or approvals on this detail page. Absence does not settle publication.",
+            "items": {
+              "$ref": "#/components/schemas/AutomaticPublication"
+            },
+            "type": "array"
+          },
           "created_at": {
             "type": "string"
           },
@@ -4975,6 +5056,7 @@
           }
         },
         "required": [
+          "automatic_publications",
           "workspace_id",
           "merge_request_id",
           "repository_key",
@@ -11913,6 +11995,130 @@
           "thread"
         ],
         "type": "object"
+      },
+      "PublicationEffect": {
+        "oneOf": [
+          {
+            "properties": {
+              "kind": {
+                "const": "not_dispatched",
+                "type": "string"
+              },
+              "reason": {
+                "$ref": "#/components/schemas/PublicationRefusal"
+              }
+            },
+            "required": [
+              "kind",
+              "reason"
+            ],
+            "type": "object"
+          },
+          {
+            "properties": {
+              "kind": {
+                "const": "response_unavailable",
+                "type": "string"
+              }
+            },
+            "required": [
+              "kind"
+            ],
+            "type": "object"
+          },
+          {
+            "properties": {
+              "kind": {
+                "const": "binding_mismatch",
+                "type": "string"
+              }
+            },
+            "required": [
+              "kind"
+            ],
+            "type": "object"
+          },
+          {
+            "properties": {
+              "kind": {
+                "const": "target_mismatch",
+                "type": "string"
+              }
+            },
+            "required": [
+              "kind"
+            ],
+            "type": "object"
+          },
+          {
+            "properties": {
+              "kind": {
+                "const": "provider_unknown",
+                "type": "string"
+              }
+            },
+            "required": [
+              "kind"
+            ],
+            "type": "object"
+          },
+          {
+            "properties": {
+              "kind": {
+                "const": "not_published",
+                "type": "string"
+              }
+            },
+            "required": [
+              "kind"
+            ],
+            "type": "object"
+          },
+          {
+            "description": "Only an exact binding and target_after == approved source qualify.",
+            "properties": {
+              "kind": {
+                "const": "published",
+                "type": "string"
+              },
+              "observed_at_epoch_seconds": {
+                "format": "uint64",
+                "maximum": 9007199254740991,
+                "minimum": 0,
+                "type": [
+                  "integer",
+                  "null"
+                ]
+              }
+            },
+            "required": [
+              "kind"
+            ],
+            "type": "object"
+          }
+        ]
+      },
+      "PublicationRecordError": {
+        "enum": [
+          "conflict",
+          "storage"
+        ],
+        "type": "string"
+      },
+      "PublicationRefusal": {
+        "enum": [
+          "approval_read_failed",
+          "authority_denied",
+          "source_unavailable",
+          "source_changed",
+          "workdir_unavailable",
+          "target_unavailable",
+          "repository_mismatch",
+          "target_busy",
+          "approval_conflict",
+          "admission_unavailable"
+        ],
+        "type": "string"
       },
       "PutFlowRequest": {
         "additionalProperties": false,
@@ -26435,7 +26641,7 @@
   "info": {
     "title": "Yoi Server API",
     "version": "0.1.0",
-    "x-yoi-source-digest": "sha256:85c300c92f47c6ab852fd45c99b0732972cdd48f1f830c61b48fd92c6990faa6"
+    "x-yoi-source-digest": "sha256:200770da6d5719bdbaedec72d37de8cd2a2a4578618638683ed88d702fafd3ed"
   },
   "openapi": "3.1.0",
   "paths": {

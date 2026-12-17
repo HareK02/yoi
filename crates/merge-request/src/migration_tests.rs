@@ -61,7 +61,7 @@ fn future_step_adds_data_once_preserves_receipts_and_rolls_back_before_retry_on_
     c.execute_batch(&guard).unwrap();
     let data = rows(&c, "merge_requests");
     let receipts = rows(&c, "merge_request_publications");
-    c.execute_batch("CREATE TRIGGER fail_next_schema BEFORE UPDATE ON merge_request_schema WHEN NEW.version=18 BEGIN SELECT RAISE(ABORT,'injected next-step failure'); END;").unwrap();
+    c.execute_batch("CREATE TRIGGER fail_next_schema BEFORE UPDATE ON merge_request_schema WHEN NEW.version=19 BEGIN SELECT RAISE(ABORT,'injected next-step failure'); END;").unwrap();
     let before_schema = schema(&c);
     assert!(migrate_with(&c, SCHEMA_VERSION + 1, next_step).is_err());
     assert_eq!(schema(&c), before_schema);

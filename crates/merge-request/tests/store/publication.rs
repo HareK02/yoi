@@ -292,11 +292,11 @@ fn publication_schema_migration_is_atomic_and_preserves_ownership() {
     open(&store);
     let before = store.get_by_id("W", "MR").unwrap();
     let c = Connection::open(dir.path().join("db")).unwrap();
-    c.execute_batch("DROP TABLE merge_request_publications; UPDATE merge_request_schema SET version=15; CREATE TRIGGER reject_publication_schema BEFORE UPDATE ON merge_request_schema BEGIN SELECT RAISE(ABORT,'injected'); END;").unwrap();
+    c.execute_batch("DROP TABLE merge_request_automatic_publications; UPDATE merge_request_schema SET version=17; CREATE TRIGGER reject_publication_schema BEFORE UPDATE ON merge_request_schema BEGIN SELECT RAISE(ABORT,'injected'); END;").unwrap();
     assert!(merge_request::migrate(&c).is_err());
     assert_eq!(
         c.query_row(
-            "SELECT count(*) FROM sqlite_schema WHERE name='merge_request_publications'",
+            "SELECT count(*) FROM sqlite_schema WHERE name='merge_request_automatic_publications'",
             [],
             |r| r.get::<_, i64>(0)
         )

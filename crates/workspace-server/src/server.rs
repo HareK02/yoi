@@ -18770,17 +18770,27 @@ fn observe_published_ref_with_ancestor(
         &projection,
         &mut materialization_request,
     )?;
-    api.runtime
+    let observation = api
+        .runtime
         .observe_repository_ref(
             runtime_id,
             RepositoryRefObservationRequest {
                 repository: materialization_request.repository,
-                selector: canonical_selector,
+                selector: canonical_selector.clone(),
                 required_ancestor: required_ancestor.map(str::to_owned),
                 materialization: materialization_request.materialization,
             },
         )
-        .map_err(repository_ref_observation_error)
+        .map_err(repository_ref_observation_error)?;
+    if observation.repository_id != repository_id
+        || observation.selector != canonical_selector
+        || observation.source_fingerprint != repository.source_fingerprint
+    {
+        return Err(
+            Error::InvalidInput("Repository ref observation binding mismatch".into()).into(),
+        );
+    }
+    Ok(observation)
 }
 
 fn source_ref_error_code(code: &str) -> String {
@@ -19748,6 +19758,7 @@ async fn scoped_show_merge_request(
             let assignment = worker_assignment
                 .as_ref()
                 .and_then(|assignment| assignment.worker.as_ref());
+            let mut observed_target = None;
             let (source, target) = if let Some(refs) = integrated_refs {
                 refs
             } else {
@@ -19783,7 +19794,10 @@ async fn scoped_show_merge_request(
                         &mr.repository_id,
                         &mr.selector_to,
                     ) {
-                        Ok(observation) => merge_ref_response(observation),
+                        Ok(observation) => {
+                            observed_target = Some(observation.clone());
+                            merge_ref_response(observation)
+                        }
                         Err(error) => unknown_merge_ref_response(error),
                     },
                     None => unknown_merge_ref(
@@ -19844,7 +19858,35 @@ async fn scoped_show_merge_request(
                 None,
                 current_snapshot.as_ref(),
             )?;
+            let latest_approval = mr
+                .thread
+                .iter()
+                .rev()
+                .find_map(mr_publication::approval_id)
+                .map(str::to_owned);
             let event_page = project_merge_request_thread(&mut mr, &query);
+            let approvals = if event_page.omitted {
+                latest_approval.as_deref().into_iter().collect::<Vec<_>>()
+            } else {
+                mr.thread
+                    .iter()
+                    .filter_map(mr_publication::approval_id)
+                    .collect()
+            };
+            let mut automatic_publications = Vec::new();
+            for approval in approvals {
+                if let Some(mut saved) =
+                    store.automatic_publication(&workspace_id, &merge_request_id, approval)?
+                {
+                    if let Some(observed) = observed_target.as_ref().filter(|o| {
+                        Some(&o.source_fingerprint) == saved.source_fingerprint.as_ref()
+                            && o.selector == saved.evidence.target
+                    }) {
+                        saved.evidence.reobserved_target = Some(observed.resolved_ref.clone());
+                    }
+                    automatic_publications.push(saved.evidence);
+                }
+            }
             let linked_tickets = mr
                 .ticket_ids
                 .iter()
@@ -19861,6 +19903,7 @@ async fn scoped_show_merge_request(
                 .collect::<Result<Vec<_>>>()?;
             let merge_request = public_merge_request(&api, &workspace_id, mr)?;
             Ok(Json(server_api::MergeRequestDetailResponse {
+                automatic_publications,
                 merge_request,
                 source,
                 target,
@@ -20189,7 +20232,6 @@ async fn scoped_submit_merge_request_review(
             Ok(Json(review_status::submission_response(
                 &api,
                 &store,
-                &workspace_id,
                 &merge_request_id,
                 event,
             )?))
