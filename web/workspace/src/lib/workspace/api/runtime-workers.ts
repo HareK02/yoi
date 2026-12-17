@@ -740,6 +740,8 @@ function removalRefusal(message: string): string | undefined {
     exactKeys(inner, ["code", "message"], [], path);
     if (typeof inner.message !== "string") return;
     switch (inner.code) {
+      case "retention_inventory_unavailable":
+        return "Retention inventory could not be loaded.";
       case "worker_removal_conflict":
         return "Worker removal state changed before execution. Refresh Workers.";
       case "worker_removal_operation_changed":

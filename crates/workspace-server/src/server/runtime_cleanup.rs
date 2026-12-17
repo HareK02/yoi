@@ -448,17 +448,20 @@ fn describe_failure(item: &mut Item, error: &Error) {
                 .as_str()
                 .filter(|s| s.len() < 100 && s.bytes().all(|b| b.is_ascii_lowercase() || b == b'_'))
                 .unwrap_or("worker_removal_unconfirmed");
-            (
-                matches!(
-                    reason,
-                    "worker_not_found"
-                        | "worker_removal_operation_changed"
-                        | "worker_removal_conflict"
-                        | "invalid_worker_remove"
-                        | "journal_handoff_incomplete"
+            match reason {
+                "retention_inventory_unavailable" => (
+                    true,
+                    format!(
+                        "{reason}: This attempt stopped before deletion. Retention inventory could not be loaded."
+                    ),
                 ),
-                reason.to_string(),
-            )
+                "worker_not_found"
+                | "worker_removal_operation_changed"
+                | "worker_removal_conflict"
+                | "invalid_worker_remove"
+                | "journal_handoff_incomplete" => (true, reason.to_string()),
+                _ => (false, reason.to_string()),
+            }
         }
         Error::RuntimeOperationFailed { code, message, .. }
             if code == PROVIDER_CONFIRMED || code == WORKER_COMMIT_UNCONFIRMED =>

@@ -157,6 +157,7 @@ export function cleanupRemovalFailure(message: string) {
 }
 
 export const deletionCases = [
+  { scenario: "inventory", title: "Worker deletion rejected", message: "This attempt stopped before deletion. Retention inventory could not be loaded." },
   { scenario: "running", title: "Worker deletion rejected", message: "This attempt stopped before deletion. The Worker was not stopped." },
   { scenario: "retention", title: "Worker deletion unconfirmed", message: "Do not repeat deletion." },
   { scenario: "bad-control", title: "Worker deletion unconfirmed", message: "Do not repeat deletion." },
@@ -170,6 +171,10 @@ export function deletionResponse(
   scenario: typeof deletionCases[number]["scenario"],
   plan: { workspace_id: string; runtime_id: string; generated_at: string; workers: { target_id: string }[] },
 ) {
+  if (scenario === "inventory") {
+    const inner = { code: "retention_inventory_unavailable", message: "private-canary" };
+    return Response.json(cleanupRemovalFailure(JSON.stringify(inner)), { status: 400 });
+  }
   if (scenario === "running" || scenario === "bad-control" || scenario === "retention") {
     const inner = scenario === "retention"
       ? { code: "runtime_retention_failed", message: "worker_not_stopped private-canary" }

@@ -157,7 +157,7 @@ async fn cleanup_batch_keeps_committed_child_across_later_failures() {
 }
 
 #[tokio::test]
-async fn cleanup_batch_waiting_then_transport_loss_does_not_dispatch_suffix() {
+async fn cleanup_batch_preserves_prefix_and_stops_at_preflight_or_execution_failure() {
     let root = tempfile::tempdir().unwrap();
     init_clean_git_workspace(root.path());
     let api = test_api(root.path()).await;
@@ -193,6 +193,44 @@ async fn cleanup_batch_waiting_then_transport_loss_does_not_dispatch_suffix() {
             running_linked: false,
             estimated_reclaim_bytes: None,
         });
+    }
+    for (reason, expected) in [
+        ("retention_inventory_unavailable", "rejected"),
+        ("runtime_retention_failed", "unknown"),
+    ] {
+        let failure =
+            worker_remove_error_response(StatusCode::SERVICE_UNAVAILABLE, reason, "private-canary");
+        let batch = dispatch(
+            &api,
+            &context,
+            &snapshot,
+            &request,
+            async |_, _, _, row: &mut Item| match row.target_id.as_str() {
+                id if id == request.worker_target_ids[0] => {
+                    worker_result(row, None);
+                    Ok(())
+                }
+                id if id == request.worker_target_ids[1] => Err(cleanup_api_error(
+                    runtime,
+                    "workspace_cleanup_worker_removal_rejected",
+                    &failure.body,
+                )),
+                _ => panic!("dispatched untouched suffix"),
+            },
+            plan(&api, runtime),
+        )
+        .await
+        .unwrap();
+        let second = &batch.results[1];
+        assert_eq!(batch.results[0].status, "deleted");
+        assert_eq!(second.status, expected);
+        assert!(second.message.contains(reason));
+        assert!(!second.message.contains("private-canary"));
+        assert_eq!(
+            second.message.contains("before deletion"),
+            expected == "rejected"
+        );
+        assert_eq!(batch.results[2].status, "not_started");
     }
     let observed = dispatch(
         &api,
