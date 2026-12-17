@@ -65,19 +65,34 @@ pub(crate) enum PluginCatalogCommand {
     Operation(String),
 }
 
+#[derive(Clone, Copy)]
+enum CatalogEffect {
+    Read,
+    Upload,
+    KeyedChange,
+}
+
+#[derive(Clone, Copy)]
+struct CatalogOutputContext {
+    command: &'static str,
+    effect: CatalogEffect,
+}
+
 impl PluginCatalogCommand {
-    // Correlate the diagnostic without echoing arbitrary arguments or keys.
-    fn name(&self) -> &'static str {
-        match self {
-            Self::Upload(_) => "upload",
-            Self::Install(_) => "install",
-            Self::List(_) => "list",
-            Self::Show(_) => "show",
-            Self::AddArtifact { .. } => "add-artifact",
-            Self::Revoke { .. } => "revoke",
-            Self::Uninstall { .. } => "uninstall",
-            Self::Operation(_) => "operation",
-        }
+    // Carry only static output metadata, never arguments or keys.
+    fn output_context(&self) -> CatalogOutputContext {
+        use CatalogEffect::*;
+        let (command, effect) = match self {
+            Self::Upload(_) => ("upload", Upload),
+            Self::Install(_) => ("install", KeyedChange),
+            Self::List(_) => ("list", Read),
+            Self::Show(_) => ("show", Read),
+            Self::AddArtifact { .. } => ("add-artifact", KeyedChange),
+            Self::Revoke { .. } => ("revoke", KeyedChange),
+            Self::Uninstall { .. } => ("uninstall", KeyedChange),
+            Self::Operation(_) => ("operation", Read),
+        };
+        CatalogOutputContext { command, effect }
     }
 }
 
@@ -276,6 +291,19 @@ impl CatalogFailure {
             diagnostics: Vec::new(),
         }
     }
+
+    fn outcome_unknown(&self) -> bool {
+        match self.stage {
+            CatalogStage::Local => false,
+            // A complete public error can explicitly report a lost acknowledgement.
+            CatalogStage::PublicError => self.error == "catalog_outcome_unknown",
+            CatalogStage::BeforeHeaders
+            | CatalogStage::BodyTimeout
+            | CatalogStage::BodyTransport
+            | CatalogStage::BodyLimit
+            | CatalogStage::InvalidResponse => true,
+        }
+    }
 }
 
 impl From<server_api::client_support::ClientError<server_api::RepositoryApiError>>
@@ -329,7 +357,7 @@ pub(crate) async fn run_catalog(
     args: PluginCliArgs,
     target: client::ResolvedTarget,
 ) -> CatalogOutput {
-    let name = command.name();
+    let context = command.output_context();
     let result = async {
         let client::ResolvedTarget::Backend { base_url, workspace_id } = target else {
             return Err(CatalogFailure::local("Plugin catalog requires a Backend Workspace target; use --backend and --workspace-id"));
@@ -343,25 +371,39 @@ pub(crate) async fn run_catalog(
             .response_body_limit(16 * 1024 * 1024).build().map_err(CatalogFailure::local)?;
         execute_catalog(command, &api, workspace_id).await
     }.await;
-    catalog_output(name, result, args.json)
+    catalog_output(context, &result, args.json)
 }
 
 fn catalog_output(
-    command: &str,
-    result: std::result::Result<serde_json::Value, CatalogFailure>,
+    context: CatalogOutputContext,
+    result: &std::result::Result<serde_json::Value, CatalogFailure>,
     json: bool,
 ) -> CatalogOutput {
-    let (success, value) = match result {
-        Ok(value) => (true, value),
-        Err(error) => (
-            false,
-            serde_json::json!({
-                "status": "failed", "command": command, "diagnostic": error,
-                "reconciliation": "A failed response does not establish the mutation outcome. Keep the same operation key and exact input, including the original expected-last-operation-id. Do not resend. In the original Workspace with current permissions, use plugin operation <operation-id> for the original operation ID (not the key). If unknown, inspect plugin list / plugin show <installation-id> for context; current state alone does not prove the outcome. If not verifiable, leave it unknown."
-            }),
-        ),
-    };
-    let rendered = serde_json::to_string_pretty(&value).expect("JSON value is serializable");
+    let rendered = match result {
+        Ok(value) => serde_json::to_string_pretty(value),
+        Err(error) => {
+            let mut report = serde_json::json!({
+                "status": "failed", "command": context.command, "diagnostic": error,
+            });
+            if error.outcome_unknown() {
+                match context.effect {
+                    CatalogEffect::Read => {}
+                    CatalogEffect::Upload => {
+                        report["outcome_notice"] = "Upload outcome is unknown. Do not resend.".into();
+                    }
+                    CatalogEffect::KeyedChange => {
+                        report["outcome_notice"] = "Change outcome is unknown. Keep the original input and operation key; do not resend.".into();
+                        // The receipt lookup accepts the original operation ID only.
+                        // An input key or expected-last-operation-id is not that ID.
+                        report["reconciliation"] = "Only if you know this change's operation ID (not the key or previous ID), use `yoi plugin operation <operation-id>` in the same Workspace if authorized.".into();
+                    }
+                }
+            }
+            serde_json::to_string_pretty(&report)
+        }
+    }
+    .expect("JSON value is serializable");
+    let success = result.is_ok();
     let stdout = if json {
         format!("{rendered}\n")
     } else {
@@ -1248,6 +1290,26 @@ mod tests {
             }
         }
 
+        fn loopback_client(
+            origin: &str,
+            limit: usize,
+        ) -> server_api::ServerApiClient<TestAuthorizer> {
+            server_api::ServerApiClient::builder(origin)
+                .unwrap()
+                .client(
+                    reqwest::Client::builder()
+                        .no_proxy()
+                        .redirect(reqwest::redirect::Policy::none())
+                        .build()
+                        .unwrap(),
+                )
+                .authorizer(TestAuthorizer)
+                .request_timeout(Duration::from_secs(2))
+                .response_body_limit(limit)
+                .build()
+                .unwrap()
+        }
+
         async fn server(
             status: u16,
             response: serde_json::Value,
@@ -1418,20 +1480,11 @@ mod tests {
             ];
             for (subcommand, args, method, path, expected_body, response) in cases {
                 let (origin, captured) = server(200, response.clone()).await;
-                let api = server_api::ServerApiClient::builder(origin.as_str())
-                    .unwrap()
-                    .authorizer(TestAuthorizer)
-                    .build()
-                    .unwrap();
-                let result =
-                    execute_catalog(catalog_command(subcommand, &args), &api, "ws space".into())
-                        .await
-                        .unwrap();
-                assert_eq!(
-                    result, response,
-                    "{subcommand} output must retain authoritative metadata"
-                );
-                let output = catalog_output(subcommand, Ok(result), true);
+                let api = loopback_client(&origin, 16 * 1024 * 1024);
+                let command = catalog_command(subcommand, &args);
+                let context = command.output_context();
+                let result = execute_catalog(command, &api, "ws space".into()).await;
+                let output = catalog_output(context, &result, true);
                 assert!(output.success);
                 assert_eq!(
                     serde_json::from_str::<serde_json::Value>(&output.stdout).unwrap(),
@@ -1465,6 +1518,91 @@ mod tests {
                     );
                 } else {
                     assert!(body.is_empty());
+                }
+            }
+        }
+
+        fn failure_report(
+            context: CatalogOutputContext,
+            result: &std::result::Result<serde_json::Value, CatalogFailure>,
+        ) -> (serde_json::Value, String) {
+            let normal = catalog_output(context, result, false);
+            let json = catalog_output(context, result, true);
+            assert!(!normal.success && !json.success);
+            assert_eq!(
+                normal.stdout.strip_prefix("plugin catalog: failed\n"),
+                Some(json.stdout.as_str())
+            );
+            (serde_json::from_str(&json.stdout).unwrap(), json.stdout)
+        }
+
+        // Each command makes one synthetic request. The two output modes render
+        // the same observed failure; neither executes the command again.
+        #[tokio::test]
+        async fn same_body_failure_guides_only_the_applicable_catalog_operation() {
+            let dir = tempdir().unwrap();
+            let path = dir.path().join("path-secret.yoi-plugin");
+            fs::write(&path, b"upload-secret").unwrap();
+            let prefix = br#"{"error":"forbidden","message":"body-secret"}"#;
+            let cases = [
+                ("show", vec!["installation-secret"], "GET", None),
+                (
+                    "upload",
+                    vec![path.to_str().unwrap()],
+                    "POST",
+                    Some("Upload"),
+                ),
+                (
+                    "uninstall",
+                    vec![
+                        "installation-secret",
+                        "--expected-last-operation-id=previous-secret",
+                        "--operation-key=key-secret",
+                    ],
+                    "POST",
+                    Some("Change"),
+                ),
+            ];
+            for (subcommand, args, method, mutation) in cases {
+                let (origin, captured) =
+                    raw_server(Some(409), prefix.len() + 1, prefix.to_vec(), false).await;
+                let api = loopback_client(&origin, 16 * 1024 * 1024);
+                let command = catalog_command(subcommand, &args);
+                let context = command.output_context();
+                let result = execute_catalog(command, &api, "workspace-secret".into()).await;
+                let (report, rendered) = failure_report(context, &result);
+                let (headers, _) = captured.await.unwrap();
+                assert!(headers.starts_with(&format!("{method} ")));
+                assert_eq!(report["command"], subcommand);
+                assert_eq!(report["diagnostic"]["status"], 409);
+                assert_eq!(report["diagnostic"]["stage"], "body_transport");
+                assert_eq!(report["diagnostic"]["error"], "plugin_cli");
+                assert_eq!(report["diagnostic"]["diagnostics"], serde_json::json!([]));
+                if let Some(mutation) = mutation {
+                    let notice = report["outcome_notice"].as_str().unwrap();
+                    assert!(notice.starts_with(&format!("{mutation} outcome is unknown")));
+                    assert!(notice.to_lowercase().contains("do not resend"));
+                } else {
+                    assert!(report.get("outcome_notice").is_none());
+                }
+                if subcommand == "uninstall" {
+                    let guidance = report["reconciliation"].as_str().unwrap();
+                    assert!(guidance.contains("Only if you know this change's operation ID"));
+                    assert!(guidance.contains("not the key or previous ID"));
+                    assert!(guidance.contains("yoi plugin operation <operation-id>"));
+                    assert!(guidance.contains("same Workspace if authorized"));
+                } else {
+                    assert!(report.get("reconciliation").is_none());
+                    assert!(!rendered.contains("operation key"));
+                }
+                for hidden in [
+                    "secret",
+                    "test-only",
+                    "forbidden",
+                    "plugin list",
+                    "plugin show",
+                ] {
+                    assert!(!rendered.contains(hidden));
                 }
             }
         }
@@ -1511,13 +1649,7 @@ mod tests {
             ] {
                 let (origin, captured) =
                     raw_server(status, length, bytes.to_vec(), hold_open).await;
-                let api = server_api::ServerApiClient::builder(origin.as_str())
-                    .unwrap()
-                    .authorizer(TestAuthorizer)
-                    .request_timeout(Duration::from_secs(2))
-                    .response_body_limit(limit)
-                    .build()
-                    .unwrap();
+                let api = loopback_client(&origin, limit);
                 let command = catalog_command(
                     "uninstall",
                     &[
@@ -1526,22 +1658,12 @@ mod tests {
                         "--operation-key=key-secret",
                     ],
                 );
-                let name = command.name();
+                let context = command.output_context();
                 let result = execute_catalog(command, &api, "ws".into()).await;
-                let output = catalog_output(name, result, status != Some(200));
-                assert!(!output.success);
+                let (report, rendered) = failure_report(context, &result);
                 let (_, body) = captured.await.unwrap();
                 let body: serde_json::Value = serde_json::from_slice(&body).unwrap();
                 assert_eq!(body["operation_key"], "key-secret");
-                let rendered = if status == Some(200) {
-                    output
-                        .stdout
-                        .strip_prefix("plugin catalog: failed\n")
-                        .unwrap()
-                } else {
-                    &output.stdout
-                };
-                let report: serde_json::Value = serde_json::from_str(rendered).unwrap();
                 let diagnostic = &report["diagnostic"];
                 assert_eq!(report["command"], "uninstall");
                 assert_eq!(diagnostic["status"], serde_json::json!(status));
@@ -1549,63 +1671,48 @@ mod tests {
                 assert_eq!(diagnostic["error"], "plugin_cli");
                 assert_eq!(diagnostic["diagnostics"], serde_json::json!([]));
                 for secret in ["body-secret", "key-secret", "test-only", "forbidden"] {
-                    assert!(!output.stdout.contains(secret));
+                    assert!(!rendered.contains(secret));
                 }
-                let guidance = report["reconciliation"].as_str().unwrap();
-                for required in [
-                    "Do not resend",
-                    "current permissions",
-                    "plugin operation",
-                    "not the key",
-                ] {
-                    assert!(guidance.contains(required));
-                }
+                assert!(
+                    report["outcome_notice"]
+                        .as_str()
+                        .unwrap()
+                        .contains("do not resend")
+                );
             }
         }
 
         #[tokio::test]
-        async fn catalog_rejections_keep_concrete_diagnostics_without_retry() {
-            for (status, code) in [
-                (401, "unauthenticated"),
-                (403, "forbidden"),
-                (409, "plugin_operation_conflict"),
-                (413, "plugin_upload_too_large"),
+        async fn complete_catalog_errors_distinguish_rejection_from_unknown_outcome() {
+            for (status, code, unknown) in [
+                (401, "unauthenticated", false),
+                (403, "forbidden", false),
+                (409, "plugin_conflict", false),
+                (413, "plugin_too_large", false),
+                (503, "catalog_outcome_unknown", true),
             ] {
                 let diagnostics = serde_json::json!([{"code":"catalog_rejected", "severity":"error", "message":"safe blocker detail"}]);
                 let response = serde_json::json!({"error":code,"message":"concrete rejection detail","diagnostics":diagnostics});
                 let (origin, captured) = server(status, response).await;
-                let api = server_api::ServerApiClient::builder(origin.as_str())
-                    .unwrap()
-                    .authorizer(TestAuthorizer)
-                    .build()
-                    .unwrap();
-                let result = execute_catalog(
-                    catalog_command(
-                        "uninstall",
-                        &[
-                            "inst",
-                            "--expected-last-operation-id=observed",
-                            "--operation-key=exact",
-                        ],
-                    ),
-                    &api,
-                    "ws".into(),
-                )
-                .await;
-                let output = catalog_output("uninstall", result, true);
-                assert!(!output.success);
-                let report: serde_json::Value = serde_json::from_str(&output.stdout).unwrap();
+                let api = loopback_client(&origin, 16 * 1024 * 1024);
+                let command = catalog_command(
+                    "uninstall",
+                    &[
+                        "inst",
+                        "--expected-last-operation-id=observed",
+                        "--operation-key=exact",
+                    ],
+                );
+                let context = command.output_context();
+                let result = execute_catalog(command, &api, "ws".into()).await;
+                let (report, _) = failure_report(context, &result);
                 assert_eq!(report["diagnostic"]["status"], status);
                 assert_eq!(report["diagnostic"]["stage"], "public_error");
                 assert_eq!(report["diagnostic"]["error"], code);
                 assert_eq!(report["diagnostic"]["message"], "concrete rejection detail");
                 assert_eq!(report["diagnostic"]["diagnostics"], diagnostics);
-                assert!(
-                    report["reconciliation"]
-                        .as_str()
-                        .unwrap()
-                        .contains("same operation key and exact input")
-                );
+                assert_eq!(report.get("outcome_notice").is_some(), unknown);
+                assert_eq!(report.get("reconciliation").is_some(), unknown);
                 let (_, body) = captured.await.unwrap();
                 let body: serde_json::Value = serde_json::from_slice(&body).unwrap();
                 assert_eq!(body["expected_last_operation"], "observed");
@@ -1615,15 +1722,21 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn catalog_standalone_target_is_rejected_with_json_diagnostic() {
+    async fn catalog_local_rejection_does_not_offer_mutation_reconciliation() {
         let output = run_catalog(
-            catalog_command("list", &[]),
+            catalog_command(
+                "install",
+                &["--upload-id=upload", "--alias=alias", "--operation-key=key"],
+            ),
             PluginCliArgs { json: true },
             client::ResolvedTarget::Standalone,
         )
         .await;
         assert!(!output.success);
         let report: serde_json::Value = serde_json::from_str(&output.stdout).unwrap();
+        assert_eq!(report["diagnostic"]["stage"], "local");
+        assert!(report.get("outcome_notice").is_none());
+        assert!(report.get("reconciliation").is_none());
         assert!(
             report["diagnostic"]["message"]
                 .as_str()
