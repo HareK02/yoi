@@ -45,7 +45,8 @@ pub struct RemovalAttempt {
     pub stage: RemovalConflictStage,
     pub operation_id: String,
     pub worker_id: Uuid,
-    pub correlation: Uuid,
+    /// Historical conflict audit reference or a detach store-failure reference.
+    pub correlation: Option<Uuid>,
 }
 
 impl RemovalAttempt {
@@ -75,7 +76,10 @@ impl RemovalAttempt {
             .ok()?,
             operation_id: removal.operation_ref.clone()?,
             worker_id: canonical_uuid(target.operation_ref.as_deref()?)?,
-            correlation: canonical_uuid(context.correlation.as_ref()?.as_str())?,
+            correlation: match &context.correlation {
+                None => None,
+                Some(reference) => Some(canonical_uuid(reference.as_str())?),
+            },
         };
         attempt.validate().ok()?;
         Some(attempt)
@@ -90,10 +94,14 @@ impl RemovalAttempt {
             ),
             _ => (self.cause.explanation(), self.stage.evidence()),
         };
-        Ok(format!(
-            "{cause} {evidence} Check WorkerWorkdirStatus with target Worker {} and removal_operation_id {}. Do not resend the removal. Support reference: {}.",
-            self.worker_id, self.operation_id, self.correlation,
-        ))
+        let mut explanation = format!(
+            "{cause} {evidence} Check the saved plan with WorkerWorkdirStatus (target Worker {}, removal_operation_id {}). Do not resend the removal.",
+            self.worker_id, self.operation_id,
+        );
+        if let Some(reference) = self.correlation {
+            explanation.push_str(&format!(" Support reference: {reference}."));
+        }
+        Ok(explanation)
     }
 
     fn disclosure(&self) -> Result<Disclosure<RuntimeControlCause>, ContractError> {
@@ -103,7 +111,9 @@ impl RemovalAttempt {
         let mut target = OperationContext::new("worker_target", "identified")?;
         target.operation_ref = Some(self.worker_id.to_string());
         disclosure.context.operations = vec![removal, target];
-        disclosure.context.correlation = Some(CorrelationRef::new(self.correlation.to_string())?);
+        if let Some(reference) = self.correlation {
+            disclosure.context.correlation = Some(CorrelationRef::new(reference.to_string())?);
+        }
         Ok(disclosure)
     }
 }
@@ -117,7 +127,7 @@ impl FailureCause for RemovalAttempt {
         match self.cause {
             RuntimeControlCause::RemovalManagedWorkdirConflict => (),
             RuntimeControlCause::RemovalStoreUnavailable
-                if self.stage == RemovalConflictStage::Detach =>
+                if self.stage == RemovalConflictStage::Detach && self.correlation.is_some() =>
             {
                 ()
             }
@@ -128,7 +138,8 @@ impl FailureCause for RemovalAttempt {
         });
         let uuid_v7 =
             |id: Uuid| id.get_version_num() == 7 && id.get_variant() == uuid::Variant::RFC4122;
-        if !valid_id || !uuid_v7(self.worker_id) || !uuid_v7(self.correlation) {
+        if !valid_id || !uuid_v7(self.worker_id) || self.correlation.is_some_and(|id| !uuid_v7(id))
+        {
             return Err(ContractError::InvalidDetails);
         }
         Ok(())

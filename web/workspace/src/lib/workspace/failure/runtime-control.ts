@@ -329,7 +329,7 @@ function validRemovalAttempt(context: FailureContext, raw: unknown): boolean {
   const { operations, correlation, causes, diagnostics, supplementary_omitted } = context;
   if (
     operations.length !== 2 || causes.length || diagnostics.length || supplementary_omitted ||
-    !correlation || !uuidV7.test(correlation)
+    (correlation !== null && !uuidV7.test(correlation))
   ) return false;
   const [removal, target] = operations;
   try {
@@ -372,7 +372,7 @@ export const decodeRuntimeControl: DetailsDecoder<RuntimeControlDetails> = (
       failure.details !== failure.reason || (wire?.status !== undefined && wire.status !== 503) ||
       (failure.context.operations.length !== 0 && (
         !validRemovalAttempt(failure.context, wire?.context ?? failure.context) ||
-        failure.context.operations[0].stage !== "detach"
+        !failure.context.correlation || failure.context.operations[0].stage !== "detach"
       ))
     ) return { kind: "invalid" };
   }

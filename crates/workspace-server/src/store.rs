@@ -2955,14 +2955,13 @@ impl SqliteWorkspaceStore {
                 conn,
                 rusqlite::TransactionBehavior::Immediate,
             )?;
-            let tx = if let Some(plan) = removal {
-                managed_workdirs::admit_removal(tx, plan, protocol::control_failure::RemovalConflictStage::Detach)?
+            if let Some(plan) = removal {
+                managed_workdirs::admit_removal(&tx, plan, protocol::control_failure::RemovalConflictStage::Detach)?;
             } else {
                 managed_workdirs::require_managed_workdir_admission_on(
                     &tx, workspace_id, Some(worker), &[], None,
                 )?;
-                tx
-            };
+            }
             let active = tx
                 .query_row(
                     r#"SELECT workspace_id, runtime_id, worker_id, workdir_id, alias, capabilities, linked_at, unlinked_at, connection_id

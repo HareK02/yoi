@@ -96,7 +96,7 @@ mod tests {
             stage,
             operation_id: "wro_0123456789abcdef0123456789abcdef".into(),
             worker_id: "01968f08-2122-7000-8000-000000000001".parse().unwrap(),
-            correlation: "01968f08-2122-7000-8000-000000000002".parse().unwrap(),
+            correlation: Some("01968f08-2122-7000-8000-000000000002".parse().unwrap()),
         }
     }
 
@@ -112,47 +112,52 @@ mod tests {
                 "metadata commit is not confirmed",
             ),
         ] {
-            let expected = conflict(stage);
-            let response = WorkerRemoveApiError::from_removal_attempt(expected.clone())
-                .custom_response()
-                .unwrap();
-            assert_eq!(response.status, 409);
-            let wire: Value = serde_json::from_slice(&response.body).unwrap();
-            let failure = &wire["yoi_failure"];
-            assert_eq!(failure["details"], "removal_managed_workdir_conflict");
-            assert_eq!(failure["category"], "conflict");
-            assert_eq!(
-                failure["context"]["operations"],
-                json!([
-                    {"operation":"worker_remove", "stage":name, "operation_ref":expected.operation_id},
-                    {"operation":"worker_target", "stage":"identified", "operation_ref":expected.worker_id}
-                ])
-            );
-            assert_eq!(
-                failure["context"]["correlation"],
-                expected.correlation.to_string()
-            );
-            let detail = wire["detail"].as_str().unwrap();
-            for fragment in [
-                evidence,
-                "WorkerWorkdirStatus",
-                "removal_operation_id",
-                &expected.operation_id,
-                &expected.worker_id.to_string(),
-                &expected.correlation.to_string(),
-            ] {
-                assert!(detail.contains(fragment), "missing {fragment}");
+            for correlation in [None, conflict(stage).correlation] {
+                let expected = RemovalAttempt {
+                    correlation,
+                    ..conflict(stage)
+                };
+                let response = WorkerRemoveApiError::from_removal_attempt(expected.clone())
+                    .custom_response()
+                    .unwrap();
+                assert_eq!(response.status, 409);
+                let wire: Value = serde_json::from_slice(&response.body).unwrap();
+                let failure = &wire["yoi_failure"];
+                assert_eq!(failure["details"], "removal_managed_workdir_conflict");
+                assert_eq!(failure["category"], "conflict");
+                assert_eq!(
+                    failure["context"]["operations"],
+                    json!([
+                        {"operation":"worker_remove", "stage":name, "operation_ref":expected.operation_id},
+                        {"operation":"worker_target", "stage":"identified", "operation_ref":expected.worker_id}
+                    ])
+                );
+                assert_eq!(
+                    failure["context"]["correlation"],
+                    json!(expected.correlation)
+                );
+                let detail = wire["detail"].as_str().unwrap();
+                for fragment in [
+                    evidence,
+                    "WorkerWorkdirStatus",
+                    "removal_operation_id",
+                    &expected.operation_id,
+                    &expected.worker_id.to_string(),
+                ] {
+                    assert!(detail.contains(fragment), "missing {fragment}");
+                }
+                assert_eq!(detail.contains("Support reference:"), correlation.is_some());
+                assert!(decode(&response.body, response.status, response.content_type).is_none());
+                let received =
+                    decode_attempt(&response.body, response.status, response.content_type).unwrap();
+                let cleanup = RepositoryApiError::from_removal_attempt(received)
+                    .custom_response()
+                    .unwrap();
+                assert_eq!(
+                    decode_attempt(&cleanup.body, cleanup.status, cleanup.content_type),
+                    Some(expected)
+                );
             }
-            assert!(decode(&response.body, response.status, response.content_type).is_none());
-            let received =
-                decode_attempt(&response.body, response.status, response.content_type).unwrap();
-            let cleanup = RepositoryApiError::from_removal_attempt(received)
-                .custom_response()
-                .unwrap();
-            assert_eq!(
-                decode_attempt(&cleanup.body, cleanup.status, cleanup.content_type),
-                Some(expected)
-            );
         }
     }
 
@@ -246,7 +251,6 @@ mod tests {
                 json!("01968F08-2122-7000-8000-000000000001"),
             ),
             ("correlation", json!("01968f08-2122-7000-0000-000000000002")),
-            ("correlation", Value::Null),
             (
                 "diagnostics",
                 json!([{"code":"extra", "explanation":"private"}]),

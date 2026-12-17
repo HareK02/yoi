@@ -90,8 +90,11 @@ export function removalLookupProblem() {
 
 export const removalWorkerId = "01900000-0000-7000-8000-000000000abc";
 
-export function removalConflictProblem(stage: "prepare" | "detach" | "metadata_commit") {
-  const correlation = "01900000-0000-7000-8000-000000000def";
+export function removalConflictProblem(
+  stage: "prepare" | "detach" | "metadata_commit",
+  legacyReference = true,
+) {
+  const correlation = legacyReference ? "01900000-0000-7000-8000-000000000def" : null;
   const operation = "wro_0123456789abcdef0123456789abcdef";
   const evidence = {
     prepare: "The removal plan was saved. This attempt stopped before retention execution.",
@@ -100,7 +103,8 @@ export function removalConflictProblem(stage: "prepare" | "detach" | "metadata_c
   }[stage];
   const problem = controlProblem(
     "removal_managed_workdir_conflict",
-    `Worker removal conflicts with a managed Workdir attachment change. ${evidence} Check WorkerWorkdirStatus with target Worker ${removalWorkerId} and removal_operation_id ${operation}. Do not resend the removal. Support reference: ${correlation}.`,
+    `Worker removal conflicts with a managed Workdir attachment change. ${evidence} Check WorkerWorkdirStatus with target Worker ${removalWorkerId} and removal_operation_id ${operation}. Do not resend the removal.` +
+      (correlation === null ? "" : ` Support reference: ${correlation}.`),
   );
   return {
     ...problem,
