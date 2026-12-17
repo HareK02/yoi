@@ -1043,12 +1043,29 @@ async fn legacy_checkpoint_reopens_with_engine_effort_and_migrates_pending_befor
     original.model.reasoning = Some(manifest::ReasoningControl::Effort(
         manifest::ReasoningEffort::High,
     ));
-    store.append(session,segment,&LogEntry::Extension {
-        ts:0,domain:crate::configuration::DOMAIN.into(),payload:json!({
-            "states":{"core.model":{"key":"core.model","revision":9,"effective":"fixture/old","pending":"codex-oauth/gpt-6-astra","failure":null}},
-            "recovery":{"core.model":pinned},"receipts":{}
-        })
-    }).unwrap();
+    let mut legacy = crate::configuration::Journal::default();
+    legacy.states.insert(
+        "core.model".into(),
+        protocol::ConfigState {
+            key: "core.model".into(),
+            state_sequence: 9,
+            effective: json!("fixture/old"),
+            pending: Some(json!("codex-oauth/gpt-6-astra")),
+            failure: None,
+        },
+    );
+    legacy.recovery.insert("core.model".into(), json!(pinned));
+    store
+        .append(
+            session,
+            segment,
+            &LogEntry::Extension {
+                ts: 0,
+                domain: crate::configuration::DOMAIN.into(),
+                payload: json!(legacy),
+            },
+        )
+        .unwrap();
     let mut restored = Worker::<Box<dyn LlmClient>, _>::restore_from_manifest_with_context(
         session,
         segment,
