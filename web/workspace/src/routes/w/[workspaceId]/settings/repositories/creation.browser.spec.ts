@@ -86,10 +86,13 @@ test("confirmed creation survives a thrown refresh and read-only retry", async (
     })
   );
   await submit("team");
-  await screen.findByText(/Repository created/);
-  expect(screen.getByText(/Refreshing repository/)).toBeTruthy();
+  await screen.findByText(/Refreshing repository/);
+  expect(screen.queryByText(/Repository created/)).toBeNull();
   expect(screen.queryByText("Adding…")).toBeNull();
   reject(new Error("/private/token"));
+  expect((await screen.findByRole("alert")).textContent).toMatch(
+    /tools.*Repository created.*could not be refreshed/,
+  );
   await fireEvent.click(
     await screen.findByRole("button", { name: "Retry list" }),
   );
@@ -205,6 +208,11 @@ test("validated rejection keeps the editable draft without publishing the error 
   expect((screen.getByLabelText(/^Source/) as HTMLInputElement).value).toBe(
     "/private/source",
   );
+  expect(screen.queryByText("Refresh list")).toBeNull();
+  await fireEvent.input(screen.getByLabelText(/^Source/), {
+    target: { value: "corrected" },
+  });
+  expect(screen.queryByRole("alert")).toBeNull();
   expect(refresh).not.toHaveBeenCalled();
 });
 
@@ -326,3 +334,89 @@ test("a remounted page fences late success even before the storage notification"
   expect(post).toHaveBeenCalledTimes(1);
   expect(refresh).toHaveBeenCalledTimes(1);
 });
+
+for (
+  const [status, error] of [[401, "Unauthorized"], [403, "Forbidden"]] as const
+) {
+  test(`${status}: hide stale access without automatically reloading`, async () => {
+    const workspace = `denied-${status}`;
+    post.mockResolvedValue(
+      Response.json({ error, message: "/private/token", diagnostics: [] }, {
+        status,
+      }),
+    );
+    const view = await submit(workspace);
+    expect((await screen.findByRole("alert")).textContent).toContain(
+      "Registration denied",
+    );
+    expect(document.body.textContent).not.toMatch(
+      /tools|private|No Repositories/,
+    );
+    expect(screen.queryByRole("button", { name: "Add Repository" })).toBeNull();
+    expect(refresh).not.toHaveBeenCalled();
+    await fireEvent.click(
+      screen.getByRole("button", { name: "Refresh access" }),
+    );
+    // Routerは遷移に追い越されると新しいpropsを適用しないままresolveする。
+    await screen.findByText("Access could not be verified.");
+    expect(screen.queryByRole("button", { name: "Add Repository" })).toBeNull();
+    expect(document.body.textContent).not.toContain("No Repositories");
+    const manage = status === 403;
+    refresh.mockImplementationOnce(async () => {
+      await view.rerender({ data: data(workspace, manage) });
+    });
+    await fireEvent.click(
+      screen.getByRole("button", { name: "Refresh access" }),
+    );
+    await screen.findByText("No Repositories are registered.");
+    expect(screen.queryByRole("alert")).toBeNull();
+    expect(Boolean(screen.queryByRole("button", { name: "Add Repository" })))
+      .toBe(manage);
+    expect(refresh).toHaveBeenCalledTimes(2);
+    expect(post).toHaveBeenCalledTimes(1);
+  });
+}
+
+for (const replayed of [true, false]) {
+  test(`listed registration replaces feedback, including after recovery (existing: ${replayed})`, async () => {
+    const workspace = `listed-${replayed}`;
+    post.mockResolvedValue(success(workspace, replayed));
+    const view = await submit(workspace);
+    await vi.waitFor(() => expect(refresh).toHaveBeenCalledTimes(1));
+    const failed = {
+      ...data(workspace),
+      repositories: null,
+      repositoriesStatus: 503,
+    };
+    if (replayed) {
+      await view.rerender({ data: failed });
+      expect(screen.getByRole("alert").textContent).toMatch(
+        /matching registration.*unavailable/,
+      );
+      await fireEvent.click(screen.getByRole("button", { name: "Retry list" }));
+    }
+    const listed = data(workspace);
+    listed.repositories!.items.push(
+      {
+        kind: "git",
+        provider: "git",
+        record_authority: "fixture",
+        source_fingerprint: "example",
+        observed_status: "unverified",
+        repository_key: "tools",
+        source: { kind: "ssh", uri: "ssh://git@example.test/tools.git" },
+      },
+    );
+    await view.rerender({ data: listed });
+    expect(screen.getByRole("link", { name: "tools" })).toBeTruthy();
+    expect(
+      screen.queryByText(
+        /Repository created|matching registration|Refresh list|Retry list/,
+      ),
+    ).toBeNull();
+    await view.rerender({ data: failed });
+    expect(screen.getByRole("alert").textContent).not.toContain("tools");
+    expect(post).toHaveBeenCalledTimes(1);
+    expect(refresh).toHaveBeenCalledTimes(replayed ? 2 : 1);
+  });
+}
