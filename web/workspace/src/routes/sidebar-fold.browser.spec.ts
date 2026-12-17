@@ -20,7 +20,7 @@ import Layout from "./+layout.svelte";
 vi.mock(
   "$app/state",
   () => ({
-    page: { url: new URL("https://example.test/w/example") },
+    page: { params: {}, url: new URL("https://example.test/w/example") },
     navigating: { to: null },
   }),
 );

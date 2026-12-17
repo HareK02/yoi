@@ -428,7 +428,6 @@ test("common refresh and cancel do not discard an unknown operation or change it
   expect((view.getByLabelText("Search existing Tickets") as HTMLInputElement).value).toBe("Existing");
   expect(view.getByRole("button", { name: "Set selected parent" }).hasAttribute("disabled"))
     .toBe(true);
-  expect(view.queryByRole("button", { name: "Use refreshed parent observation" })).toBeNull();
   expect(sessionStorage.getItem(storageKey)).toBe(retained);
   await fireEvent.click(view.getByRole("button", { name: "Cancel" }));
   expect(view.getByText("Unresolved parent operation retained. New changes are blocked."))
@@ -629,12 +628,9 @@ test.each([403, 409])("parent save rejection %s preserves recovery and never cla
       .toBe("Existing");
     expect(view.getByRole("button", { name: "Set selected parent" }).hasAttribute("disabled"))
       .toBe(true);
-    expect(view.queryByRole("button", { name: "Use refreshed parent observation" })).toBeNull();
     await fireEvent.click(view.getByRole("button", { name: "Reread and reconcile parent" }));
-    await waitFor(() => expect(view.getByRole("button", { name: "Use refreshed parent observation" })).toBeTruthy());
-    await fireEvent.click(view.getByRole("button", { name: "Use refreshed parent observation" }));
-    expect(view.queryByText("Unresolved parent operation retained. New changes are blocked."))
-      .toBeNull();
+    await waitFor(() => expect(view.queryByText("Unresolved parent operation retained. New changes are blocked."))
+      .toBeNull());
     expect(bodies).toHaveLength(1);
     expect(view.getByRole("button", { name: "Set selected parent" }).hasAttribute("disabled"))
       .toBe(false);
