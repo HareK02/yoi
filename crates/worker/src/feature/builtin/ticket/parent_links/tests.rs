@@ -81,9 +81,9 @@ impl WorkspaceClient for Client {
                 .next()
                 .unwrap();
             let id = match reference {
-                "T-1" => "internalchild",
+                "T-1" | "T-95678" => "internalchild",
                 "T-2" => "internalold",
-                "T-3" => "internalnew",
+                "T-3" | "T-91234" => "internalnew",
                 _ => reference,
             };
             let key = match id {
@@ -534,8 +534,21 @@ async fn check_receipt(input: Value, response: Value, valid: bool) {
     wip.ticket_reference = child.into();
     let native = wip.call("parent_set", &args, context()).await;
     let writes = client.writes();
-    assert_eq!(writes.len(), 2);
+    assert_eq!(writes.len(), 2, "{child} -> {parent:?}");
     assert_eq!(writes[0], writes[1]);
+    assert_eq!(
+        writes[0].path,
+        format!("/api/w/workspace/tickets/{child}/parent")
+    );
+    let body: Value = serde_json::from_str(writes[0].body.as_deref().unwrap()).unwrap();
+    assert_eq!(
+        body,
+        json!({
+            "expected": input["expected"],
+            "parent": input["parent"],
+            "operation_key": input["operation_key"]
+        })
+    );
     if valid {
         let output = direct.unwrap();
         assert_eq!(
@@ -572,6 +585,30 @@ async fn check_receipt(input: Value, response: Value, valid: bool) {
             })
         );
     }
+}
+
+#[tokio::test]
+async fn initial_attach_by_key_or_numeric_slug_binds_resolved_child_and_parent_in_tool_and_wip() {
+    let initial = |child: &str, parent: &str| {
+        let mut input = set_input(json!(parent));
+        input["ticket"] = json!(child);
+        input["expected"] = detached(Value::Null)["observation"].clone();
+        input
+    };
+    for child in ["T-1", "T-95678"] {
+        for parent in ["T-3", "T-91234"] {
+            check_receipt(initial(child, parent), attached(), true).await;
+        }
+    }
+
+    let input = initial("T-95678", "T-91234");
+    let mut wrong_child = attached();
+    wrong_child["ticket_id"] = json!("PRIVATE-other-child");
+    check_receipt(input.clone(), wrong_child, false).await;
+    let mut wrong_parent = link();
+    wrong_parent["observation"]["last_operation_key"] = json!("same-key");
+    wrong_parent["parent"]["title"] = json!("PRIVATE-other-parent");
+    check_receipt(input, wrong_parent, false).await;
 }
 
 #[tokio::test]

@@ -67,8 +67,7 @@ impl WorkspaceClient for Transport {
             body: String::new(),
         };
         if request.method == WorkspaceRequestMethod::Get && paths.len() == 1 {
-            assert!(paths[0].ends_with("/record"));
-            reply.body = self.record.to_string();
+            reply.body = identity_body(&paths[0], &self.record);
         } else if post {
             assert_eq!(request.method, WorkspaceRequestMethod::Post);
             let mut summary = self.summary.clone();
@@ -164,7 +163,7 @@ async fn numeric_slug_and_real_key_accept_only_the_resolved_identity_even_after_
         assert_eq!(
             *client.paths.lock().unwrap(),
             [
-                format!("/api/w/workspace/tickets/{reference}/record"),
+                format!("/api/w/workspace/tickets/{reference}/identity"),
                 format!("/workspaces/workspace/tickets/{reference}/case"),
             ]
         );
@@ -266,7 +265,7 @@ async fn only_verified_post_acceptance_survives_independent_observation_failures
         let reference = input["ticket"].as_str().unwrap();
         assert_eq!(
             paths[0],
-            format!("/api/w/workspace/tickets/{reference}/record")
+            format!("/api/w/workspace/tickets/{reference}/identity")
         );
         assert_eq!(paths.iter().filter(|p| p.ends_with("/case")).count(), 1);
     }

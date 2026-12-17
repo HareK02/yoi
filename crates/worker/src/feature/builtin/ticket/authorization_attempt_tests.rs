@@ -165,7 +165,7 @@ async fn case_write_then_typed_read_denial_keeps_receipt_without_disclosure() {
     );
     let requests = host.provider_requests.lock().unwrap();
     assert_eq!(requests.len(), 2);
-    assert!(requests[0].path.ends_with("/T-739/record"));
+    assert!(requests[0].path.ends_with("/T-739/identity"));
     assert!(requests[1].path.ends_with("/T-739/case"));
 }
 

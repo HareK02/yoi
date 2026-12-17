@@ -94,7 +94,14 @@ impl WorkspaceClient for TicketRouterClient {
                 .get(CONTENT_TYPE)
                 .and_then(|value| value.to_str().ok())
                 .map(str::to_owned);
-            let bytes = to_bytes(response.into_body(), 2 * 1024 * 1024)
+            // Permit a bounded oversized record in the fixture so the Worker
+            // response parser, rather than this adapter, enforces its 8 MiB cap.
+            let limit = if request.path.ends_with("/record") {
+                10
+            } else {
+                2
+            };
+            let bytes = to_bytes(response.into_body(), limit * 1024 * 1024)
                 .await
                 .map_err(|e| WorkspaceClientError::Request(e.to_string()))?;
             let body = String::from_utf8(bytes.to_vec()).unwrap();
@@ -241,6 +248,22 @@ impl TicketSurface {
             ToolExecutionContext::direct(),
         )
         .await?;
+        if name == "TicketCaseUpdate" {
+            // This shared scenario closes an open Ticket with no prior judgment.
+            assert_eq!(
+                input["expected_closure_operation_key"],
+                serde_json::Value::Null
+            );
+            assert_eq!(input["action"]["action"], "close");
+            let arguments = serde_json::json!({
+                "operation_key":input["operation_key"],
+                "observed":{"content_digest":input["expected_content_digest"],"state":input["expected_state"],"closure_key":{"$case":"null"}},
+                "action":{"$case":"close","value":{"reason":{"$case":input["action"]["reason"]}}},
+                "explanation":input["explanation"]
+            });
+            let output=execute_tool(self.tools["Invoke"].clone(),serde_json::json!({"path":path,"interface":inspected["interfaces"][0]["reference"],"operation":"case_update","arguments":arguments}),context).await?;
+            return Ok(Self::native_data(output, &path));
+        }
         if name == "ShowTicket" {
             let mut page = serde_json::Map::new();
             for (tool_field, native_field) in [("event_cursor", "cursor"), ("event_limit", "limit")]
@@ -1031,6 +1054,80 @@ async fn signed_case_references_never_require_relation_metadata() {
             .iter()
             .all(|(p, _, _)| p.ends_with("/case")
                 || p.ends_with("/record")
+                || p.ends_with("/identity")
                 || p.ends_with("/authorization/check"))
     );
+}
+
+#[tokio::test]
+async fn signed_case_large_history_keeps_one_acceptance_on_tool_and_wip() {
+    for wip in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let operations = ["ticket.case.update", "ticket.read"];
+        let (api, subject, identity, source, id) =
+            ticket_tools_fixture(dir.path(), &operations).await;
+        let policy = api
+            .config_store
+            .current_subject_permission_policy(api.workspace_id(), &subject)
+            .unwrap()
+            .unwrap();
+        set_test_subject_policy_as_owner(
+            &api,
+            &subject,
+            test_operation_assignment(&api, &operations),
+            policy.delegation.clone(),
+        );
+        let backend = browser_ticket_backend(&api).unwrap();
+        for index in 0..5 {
+            backend
+                .conversation_comment(
+                    id.clone().into(),
+                    ticket::TicketConversationComment {
+                        operation_key: format!("comment-{index}"),
+                        body: "private-thread".repeat(64000).into(),
+                        mentions: vec![],
+                        reply_to: None,
+                        author: Some(ticket::TicketConversationPrincipal::User {
+                            account_id: test_owner_actor().account_id.clone(),
+                        }),
+                    },
+                )
+                .unwrap();
+        }
+        let before = backend.show(id.clone().into()).unwrap();
+        let key = "large-close";
+        let mut input = serde_json::to_value(case_test_request(
+            &before,
+            key,
+            ticket::TicketCaseAction::Close {
+                reason: ticket::TicketClosureReason::Completed,
+            },
+        ))
+        .unwrap();
+        input.as_object_mut().unwrap().remove("author");
+        input["ticket"] = serde_json::json!(before.meta.resource_key.unwrap());
+        let client = ticket_client(&api, identity, &source);
+        let surface = TicketSurface::new(dir.path(), client.clone(), wip).await;
+        let receipt = surface
+            .call("TicketCaseUpdate", input, context(key))
+            .await
+            .unwrap();
+        assert_eq!(receipt["accepted"], true);
+        assert_eq!(receipt["operation_key"], key);
+        assert_eq!(receipt["current_observation"]["status"], "unavailable");
+        assert_eq!(receipt["current_observation"]["cause"], "oversized");
+        assert!(!receipt.to_string().contains("private-thread"));
+        let after = backend.show(id.into()).unwrap();
+        assert_eq!(after.case_history.len(), 1);
+        assert_eq!(after.case_history[0].operation_key, key);
+        let requests = client.requests.lock().unwrap();
+        let business: Vec<_> = requests
+            .iter()
+            .filter(|(path, _, _)| !path.ends_with("/authorization/check"))
+            .collect();
+        assert_eq!(business.len(), 3);
+        assert!(business[0].0.ends_with("/identity") && business[0].2.len() < 1024);
+        assert!(business[1].0.ends_with("/case"));
+        assert!(business[2].0.ends_with("/record") && business[2].2.len() > 8 * 1024 * 1024);
+    }
 }

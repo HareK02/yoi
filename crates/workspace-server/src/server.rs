@@ -8843,6 +8843,9 @@ fn generated_workspace_contract_router(service: ServerApiContractService) -> Rou
         .merge(server_api::server_api_axum::ticket_relation_query(
             service.clone(),
         ))
+        .merge(server_api::server_api_axum::ticket_identity_get(
+            service.clone(),
+        ))
         .merge(server_api::server_api_axum::ticket_record_get(
             service.clone(),
         ))
@@ -13756,6 +13759,40 @@ impl server_api::ServerApi for ServerApiContractService {
         .await
         .map_err(ApiError::into_repository_api_error)?;
         Ok(server_api::TicketRelationRecordList(response))
+    }
+
+    async fn ticket_identity_get(
+        &self,
+        context: server_api::ServerRequestContext,
+        workspace_id: String,
+        id: String,
+    ) -> std::result::Result<server_api::TicketIdentityResponse, server_api::RepositoryApiError>
+    {
+        let api = self.workspace_api()?.clone();
+        let headers = contract_request_headers(&context)?;
+        api.host_executors
+            .host()
+            .map_err(ApiError::from)
+            .map_err(ApiError::into_repository_api_error)?
+            .run(move || {
+                validate_workspace_scope(&api, &workspace_id)?;
+                let reference = id;
+                let id = resolve_workspace_ticket_reference(&api, &workspace_id, &reference)?;
+                authorize_ticket_resource_operation(&api, &headers, &context, &id, "ticket.read")?;
+                let resource_key = api
+                    .store
+                    .resource_key(&workspace_id, WorkspaceResourceKind::Ticket, &id)?
+                    .ok_or_else(|| {
+                        Error::Ticket(ticket::TicketError::NotFound(reference.clone()))
+                    })?;
+                Ok::<_, ApiError>(server_api::TicketIdentityResponse {
+                    reference,
+                    id,
+                    resource_key,
+                })
+            })
+            .await
+            .map_err(ApiError::into_repository_api_error)
     }
 
     async fn ticket_record_get(

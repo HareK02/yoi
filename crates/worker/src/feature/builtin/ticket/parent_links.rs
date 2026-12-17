@@ -131,8 +131,6 @@ fn resolve_identity(
     if summary.id.trim().is_empty()
         || !is_canonical_ticket_resource_key(&summary.resource_key)
         || matches!(reference, TicketIdOrSlug::Id(id) if id != &summary.id)
-        || matches!(reference, TicketIdOrSlug::Query(key)
-            if is_canonical_ticket_resource_key(key) && key != &summary.resource_key)
     {
         return Err(reply.invalid());
     }

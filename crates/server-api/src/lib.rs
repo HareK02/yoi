@@ -727,6 +727,7 @@ impl_openapi_schema!(
     TicketDependencyCheckResponse,
     TicketDetail,
     TicketMigrationOrigin,
+    TicketIdentityResponse,
     TicketMigrationTarget,
     TicketEventDetail,
     TicketPostEditRequest,
@@ -4217,6 +4218,13 @@ pub trait ServerApi {
         #[path] workspace_id: String,
         #[body] request: TicketRelationSearchRequest,
     ) -> Result<TicketRelationRecordList, RepositoryApiError>;
+    #[get("/api/w/{workspace_id}/tickets/{id}/identity", status = 200, error_status = 404, additional_error_statuses = [400, 401, 403, 500], bearer_auth = true, browser_auth = true)]
+    async fn ticket_identity_get(
+        &self,
+        #[extension] context: ServerRequestContext,
+        #[path] workspace_id: String,
+        #[path] id: String,
+    ) -> Result<TicketIdentityResponse, RepositoryApiError>;
     #[get("/api/w/{workspace_id}/tickets/{id}/record", status = 200, error_status = 404, additional_error_statuses = [400, 401, 403, 500], bearer_auth = true, browser_auth = true)]
     async fn ticket_record_get(
         &self,
@@ -9087,6 +9095,17 @@ pub struct TicketShowRequest {
     #[schemars(range(min = 0, max = 1000))]
     pub event_limit: Option<usize>,
     pub event_cursor: Option<String>,
+}
+
+// An identity read must not depend on the size or visibility of the thread
+// or its relations. Echo the selector so a consumer can bind the resolution.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, JsonSchema)]
+#[cfg_attr(feature = "typescript", derive(ts_rs::TS))]
+#[serde(deny_unknown_fields)]
+pub struct TicketIdentityResponse {
+    pub reference: String,
+    pub id: String,
+    pub resource_key: String,
 }
 
 /// Body-free compatibility target, disclosed only after ordinary Ticket read

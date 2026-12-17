@@ -1498,30 +1498,26 @@ impl WorkspaceHttpTicketBackend {
                 body.as_object_mut()
                     .expect("typed case update is an object")
                     .remove("author");
-                // Even T-<digits> can be a slug. Resolve every reference via the
-                // unprojected record; detail would require relation authority.
+                // T-<digits> may be a slug. Bind the summary to the resolved
+                // identity without fetching relations or an unbounded history.
                 let encoded_ticket = Self::ticket_path(&id);
-                let read_record = || {
+                let read = |projection: &str| {
                     authorize_ticket_item(client.as_ref(), "ticket.read", &id)?;
                     Reply::json_ok(
                         client.execute(WorkspaceRequest::get(format!(
-                            "{base}/{encoded_ticket}/record"
+                            "{base}/{encoded_ticket}/{projection}"
                         ))),
                         None,
                     )
                 };
-                let (expected_id, expected_key) = {
-                    let reply = read_record()?;
-                    let meta = reply.parse::<Ticket>()?.meta;
-                    let key = meta
-                        .resource_key
-                        .filter(|k| is_canonical_ticket_resource_key(k))
-                        .ok_or_else(|| reply.invalid())?;
-                    if meta.id.trim().is_empty() {
-                        return Err(reply.invalid());
-                    }
-                    (meta.id, key)
-                };
+                let identity = read("identity")?;
+                let expected: server_api::TicketIdentityResponse = identity.parse()?;
+                if expected.reference != ticket
+                    || expected.id.trim().is_empty()
+                    || !is_canonical_ticket_resource_key(&expected.resource_key)
+                {
+                    return Err(identity.invalid());
+                }
                 authorize_ticket_item(client.as_ref(), "ticket.case.update", &id)?;
                 let summary = response::case_summary(
                     client.execute(WorkspaceRequest::json(
@@ -1530,12 +1526,12 @@ impl WorkspaceHttpTicketBackend {
                         body.to_string(),
                     )),
                     &request.operation_key,
-                    &expected_id,
-                    &expected_key,
+                    &expected.id,
+                    &expected.resource_key,
                 )?;
                 // A fresh read is independent evidence, never the mutation receipt.
                 let observe = || {
-                    let reply = read_record()?;
+                    let reply = read("record")?;
                     let mut record: Ticket = reply.parse()?;
                     if record.meta.id != summary.id
                         || record.meta.resource_key != summary.resource_key
@@ -2965,6 +2961,12 @@ mod tests {
             // Reject the mutation independently of the successful record read.
             if request.method == WorkspaceRequestMethod::Get {
                 response.status = 200;
+                if request.path.ends_with("/identity") {
+                    response.body = identity_body(
+                        &request.path,
+                        &serde_json::from_str(&response.body).unwrap(),
+                    );
+                }
             } else if request.path.ends_with("/case") {
                 response.body = if response.status == 200 {
                     let record: Value = serde_json::from_str(&response.body).unwrap();
@@ -2976,6 +2978,16 @@ mod tests {
             self.requests.lock().unwrap().push(request);
             Ok(response)
         }
+    }
+
+    fn identity_body(path: &str, record: &Value) -> String {
+        assert!(path.ends_with("/identity"));
+        json!({
+            "reference":path.rsplit('/').nth(1).unwrap(),
+            "id":record["meta"]["id"],
+            "resource_key":record["meta"]["resource_key"]
+        })
+        .to_string()
     }
 
     fn decision_client(status: u16, state: TicketState) -> Arc<DecisionClient> {
@@ -3169,12 +3181,13 @@ mod tests {
 
     fn case_request_body(requests: &[WorkspaceRequest]) -> Value {
         let [before, post, after] = requests else {
-            panic!("expected record resolution, case update, then observation")
+            panic!("expected identity resolution, case update, then observation")
         };
         for get in [before, after] {
             assert_eq!(get.method, WorkspaceRequestMethod::Get);
-            assert_eq!(get.path, "/api/w/workspace/tickets/T-739/record");
         }
+        assert_eq!(before.path, "/api/w/workspace/tickets/T-739/identity");
+        assert_eq!(after.path, "/api/w/workspace/tickets/T-739/record");
         assert_eq!(post.method, WorkspaceRequestMethod::Post);
         assert_eq!(post.path, "/workspaces/workspace/tickets/T-739/case");
         serde_json::from_str(post.body.as_deref().unwrap()).unwrap()
@@ -3721,7 +3734,7 @@ mod tests {
             assert!(native_status_matches(error, status, code));
             let requests = client.requests.lock().unwrap();
             assert_eq!(requests.len(), 2);
-            assert!(requests[0].path.ends_with("/T-739/record"));
+            assert!(requests[0].path.ends_with("/T-739/identity"));
             assert!(requests[1].path.ends_with("/T-739/case"));
         }
     }
@@ -5732,8 +5745,7 @@ mod tests {
                 self.record["meta"].to_string()
             } else if self.case {
                 assert_eq!(request.method, WorkspaceRequestMethod::Get);
-                assert!(request.path.ends_with("/record"));
-                self.record.to_string()
+                identity_body(&request.path, &self.record)
             } else {
                 assert_eq!(request.method, WorkspaceRequestMethod::Get);
                 json!({"resource_key":"T-739"}).to_string()
@@ -5789,7 +5801,7 @@ mod tests {
                     2,
                     "resolved and dispatched judgment, but no post-write record read"
                 );
-                assert!(requests[0].path.ends_with("/T-739/record"));
+                assert!(requests[0].path.ends_with("/T-739/identity"));
                 assert!(requests[1].path.ends_with("/T-739/case"));
                 assert!(matches!(error, TicketError::CaseAccepted { .. }));
             } else {
