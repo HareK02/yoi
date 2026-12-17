@@ -2396,6 +2396,7 @@ mod tests {
                         choices: vec![ConfigChoice {
                             label: "Runtime custom".into(),
                             value: serde_json::json!("catalog/custom"),
+                            metadata: None,
                         }],
                     }],
                 },
@@ -2409,7 +2410,7 @@ mod tests {
         let state = ConfigState {
             key: "core.model".into(),
             state_sequence: 5,
-            effective: serde_json::json!("catalog/old"),
+            effective: serde_json::json!({"ref": "catalog/old", "reasoning": "high"}),
             pending: None,
             failure: None,
         };
@@ -2468,7 +2469,7 @@ mod tests {
             .unwrap();
         let mut accepted = state;
         accepted.state_sequence = 6;
-        accepted.pending = Some(serde_json::json!("catalog/custom"));
+        accepted.pending = Some(serde_json::json!({"ref": "catalog/custom", "reasoning": null}));
         handle_console_event(
             &mut app,
             &mut connection,

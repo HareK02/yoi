@@ -52,6 +52,10 @@ pub struct ModelManifest {
     /// provider `default_capability`, then scheme default.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub capability: Option<ModelCapability>,
+    /// Selected effort or token budget, independent of `capability.reasoning`.
+    /// Omission inherits a lower layer's selection, or leaves the provider default.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reasoning: Option<ReasoningControl>,
     /// Desired model context window in tokens. Can explicitly override uncataloged
     /// or inline models. The effective value is clamped by `max_context_window`
     /// or the catalog's backend maximum.
@@ -74,6 +78,7 @@ impl ModelManifest {
             model_id: upper.model_id.or(self.model_id),
             auth: upper.auth.or(self.auth),
             capability: upper.capability.or(self.capability),
+            reasoning: upper.reasoning.or(self.reasoning),
             context_window: upper.context_window.or(self.context_window),
             max_context_window: upper.max_context_window.or(self.max_context_window),
         }

@@ -31,7 +31,7 @@ pub struct ModelConfig {
     pub state: Option<ConfigState>,
     pub descriptor: Option<ConfigDescriptor>,
     requests: HashMap<String, Pending>,
-    reconciliation_required: bool,
+    reconcile_from: Option<u64>,
 }
 
 impl ModelConfig {
@@ -48,7 +48,6 @@ impl ModelConfig {
     }
 
     pub fn refresh(&mut self) -> Method {
-        self.state = None;
         self.descriptor = None;
         self.requests.retain(|_, pending| {
             matches!(
@@ -88,7 +87,7 @@ impl ModelConfig {
             ModelCommand::Show => None,
             ModelCommand::Select(reference) => Some(reference),
         };
-        let request_id = self.track(if selection.is_none() && self.reconciliation_required {
+        let request_id = self.track(if selection.is_none() && self.reconcile_from.is_some() {
             Request::Reconcile
         } else {
             Request::Get { selection }
@@ -100,7 +99,7 @@ impl ModelConfig {
     }
 
     pub fn blocks_run(&self) -> bool {
-        self.reconciliation_required
+        self.reconcile_from.is_some()
             || self.requests.values().any(|pending| {
                 matches!(
                     pending.request,
@@ -155,8 +154,7 @@ impl ModelConfig {
     ) -> (Option<Method>, Option<String>) {
         if request_id.is_empty() {
             if let ConfigResponse::Value { state } = result {
-                if state.key == MODEL_KEY {
-                    self.observe(state);
+                if state.key == MODEL_KEY && self.observe(state).is_ok() {
                     return (None, Some(self.summary()));
                 }
             }
@@ -176,7 +174,7 @@ impl ModelConfig {
                 self.descriptor = settings
                     .into_iter()
                     .find(|descriptor| descriptor.key == MODEL_KEY);
-                let request_id = self.track(if self.reconciliation_required {
+                let request_id = self.track(if self.reconcile_from.is_some() {
                     Request::Reconcile
                 } else {
                     Request::Get { selection: None }
@@ -193,7 +191,9 @@ impl ModelConfig {
                 if state.key == MODEL_KEY =>
             {
                 let state_sequence = state.state_sequence;
-                self.observe(state);
+                if let Err(message) = self.observe(state) {
+                    return (None, Some(message));
+                }
                 if let Some(reference) = selection {
                     if self
                         .descriptor
@@ -225,19 +225,17 @@ impl ModelConfig {
                 }
             }
             (Request::Reconcile, ConfigResponse::Value { state }) if state.key == MODEL_KEY => {
-                self.observe(state);
-                self.reconciliation_required = false;
+                if let Err(message) = self.observe(state) {
+                    return (None, Some(message));
+                }
+                self.reconcile_from = None;
                 (None, Some(self.summary()))
             }
             (Request::Set { .. }, ConfigResponse::Value { state }) if state.key == MODEL_KEY => {
-                self.reconciliation_required = true;
-                // A replayed Set receipt can describe an earlier state sequence. The
-                // subsequent Get, not that receipt, refreshes current pending.
-                let request_id = self.track(if self.reconciliation_required {
-                    Request::Reconcile
-                } else {
-                    Request::Get { selection: None }
-                });
+                self.reconcile_from = Some(state.state_sequence);
+                // A replayed receipt is only a lower bound. Only a subsequent
+                // Get can confirm the current pair, even if the ref is unchanged.
+                let request_id = self.track(Request::Reconcile);
                 (
                     Some(Method::ConfigGet {
                         request_id,
@@ -264,14 +262,22 @@ impl ModelConfig {
         }
     }
 
-    fn observe(&mut self, state: ConfigState) {
+    fn observe(&mut self, state: ConfigState) -> Result<(), String> {
+        if !is_model_value(&state.effective) || !state.pending.as_ref().is_none_or(is_model_value) {
+            return Err("Unsupported model state. Use :model to reload.".into());
+        }
         if self
             .state
             .as_ref()
-            .is_none_or(|current| current.state_sequence <= state.state_sequence)
+            .is_some_and(|current| state.state_sequence < current.state_sequence)
+            || self
+                .reconcile_from
+                .is_some_and(|accepted| state.state_sequence < accepted)
         {
-            self.state = Some(state);
+            return Err("Stale model state. Use :model to reload.".into());
         }
+        self.state = Some(state);
+        Ok(())
     }
 
     fn summary(&self) -> String {
@@ -299,6 +305,14 @@ impl ModelConfig {
         }
         result
     }
+}
+
+fn is_model_value(value: &serde_json::Value) -> bool {
+    value.is_string()
+        || (value.get("ref").is_some_and(serde_json::Value::is_string)
+            && value.get("reasoning").is_some_and(|reasoning| {
+                reasoning.is_null() || reasoning.is_string() || reasoning.is_i64()
+            }))
 }
 
 pub fn display_value(value: &serde_json::Value) -> String {
@@ -366,6 +380,7 @@ mod tests {
             choices: vec![ConfigChoice {
                 label: "Runtime custom model".into(),
                 value: json!("catalog/custom"),
+                metadata: Some(json!({"efforts": ["low", "high"], "budget_tokens": false})),
             }],
         };
         let (get, _) = model.response(
@@ -424,6 +439,59 @@ mod tests {
             Some(json!("catalog/new"))
         );
         assert!(!model.blocks_run());
+    }
+
+    #[test]
+    fn reasoning_only_application_requires_a_current_pair_to_reconcile() {
+        let mut model = ModelConfig::default();
+        let set = begin_set(&mut model);
+        let mut accepted = state(8, None);
+        accepted.pending = Some(json!({"ref": "catalog/new", "reasoning": null}));
+        let (get, _) = model.response(id(&set), ConfigResponse::Value { state: accepted });
+        model.response(
+            id(&get.unwrap()),
+            ConfigResponse::Value {
+                state: state(7, None),
+            },
+        );
+        assert!(model.blocks_run(), "read predates the receipt");
+
+        let show = model.command(ModelCommand::Show).unwrap();
+        let mut pending = state(10, None);
+        pending.effective = json!({"ref": "catalog/new", "reasoning": null});
+        pending.pending = Some(json!({"ref": "catalog/new", "reasoning": 1024}));
+        let mut applied = state(11, None);
+        applied.effective = pending.pending.clone().unwrap();
+        for state in [pending.clone(), applied.clone()] {
+            model.response("", ConfigResponse::Value { state });
+        }
+        model.response(id(&show), ConfigResponse::Value { state: pending });
+        assert_eq!(model.state.as_ref(), Some(&applied));
+        assert!(model.blocks_run(), "stale read cannot confirm application");
+
+        let show = model.command(ModelCommand::Show).unwrap();
+        model.response(id(&show), ConfigResponse::Value { state: applied });
+        assert!(!model.blocks_run());
+    }
+
+    #[test]
+    fn malformed_model_read_cannot_start_a_selection() {
+        for invalid in [
+            json!({"ref": "catalog/old"}),
+            json!({"ref": 1, "reasoning": null}),
+            json!({"ref": "catalog/old", "reasoning": false}),
+        ] {
+            let mut model = ModelConfig::default();
+            let get = model
+                .command(ModelCommand::Select("catalog/new".into()))
+                .unwrap();
+            let mut current = state(1, None);
+            current.pending = Some(invalid);
+            let (set, error) = model.response(id(&get), ConfigResponse::Value { state: current });
+            assert!(set.is_none());
+            assert!(error.unwrap().contains("Unsupported model state"));
+            assert!(model.state.is_none());
+        }
     }
 
     #[test]

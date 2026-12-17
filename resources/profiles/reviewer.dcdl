@@ -2,10 +2,9 @@ import "./base.dcdl" // {
     slug = "reviewer";
     description = "Ticket review profile.";
     scope = "workspace_read";
-    model = { ref = "codex-oauth/gpt-6.3-astra"; };
+    model = { ref = "codex-oauth/gpt-6.3-astra"; reasoning = "high"; };
     engine = {
         instruction = "role.reviewer";
-        reasoning = "high";
     };
 
     feature = {

@@ -4,14 +4,11 @@ scope = "workspace_write";
 
 model = {
     ref = "codex-oauth/gpt-6.3-astra";
+    reasoning = "high";
 };
 
 session = {
     record_event_trace = true;
-};
-
-engine = {
-    reasoning = "high";
 };
 
 compaction = {

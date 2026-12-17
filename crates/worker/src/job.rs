@@ -378,6 +378,7 @@ impl PreparedInternalJob {
         }
         let accepted = feature.accepted();
         let engine_policy = self.manifest.engine.clone();
+        let model = self.manifest.model.clone();
         let spec = InternalWorkerSpec {
             identity: InternalWorkerIdentity {
                 kind: "job",
@@ -385,7 +386,7 @@ impl PreparedInternalJob {
             },
             max_turns: engine_policy.max_turns.map(|n| n.get()),
             engine_configurator: Some(Box::new(move |engine| {
-                crate::apply_worker_manifest(engine, &engine_policy);
+                crate::apply_worker_manifest(engine, &engine_policy, &model);
             })),
             manifest: self.manifest,
             client: self.client,
