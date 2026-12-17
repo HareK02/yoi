@@ -6,7 +6,7 @@ use serde::{Deserialize, Serialize};
 use tools::failure::{ToolFailureBoundary, execution_failure};
 
 use super::{
-    backend::DriveError,
+    backend::{DriveError, WorkdirReadFailure},
     failure::{DriveClientFailure, DriveClientFailureOperation, DriveClientFailureVisibility},
 };
 
@@ -29,6 +29,7 @@ pub enum DriveToolConflictCode {
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub enum DriveToolMutationObservation {
     NotReported,
+    UploadNotSent,
     OutcomeUnknown { request_id: String },
 }
 
@@ -41,8 +42,7 @@ pub struct DriveToolFailureResult {
 }
 
 /// This entrance is only for the registered Tool's current call, not a stored
-/// cause or another caller's error. The closed operation/reason are the same facts
-/// already public in the old Tool error. No protected resource identity, grant,
+/// cause or another caller's error. No protected resource identity, grant,
 /// provider prose or historical visibility is disclosed. The sole identity in
 /// `result` is this call's existing Host-generated unknown mutation request ID.
 pub(super) fn tool_error(
@@ -63,13 +63,18 @@ pub(super) fn tool_error(
             DriveToolErrorClass::StructuredConflict,
             Some(DriveToolConflictCode::DriveConflict),
         ),
-        DriveError::Invalid(_) | DriveError::Limit => (DriveToolErrorClass::InvalidArgument, None),
+        DriveError::WorkdirRead(WorkdirReadFailure::Limit | WorkdirReadFailure::InvalidPath)
+        | DriveError::Invalid(_)
+        | DriveError::Limit => (DriveToolErrorClass::InvalidArgument, None),
         _ => (DriveToolErrorClass::ExecutionFailed, None),
     };
-    let mutation = match error.classification_source() {
-        DriveError::OutcomeUnknown(request_id) => DriveToolMutationObservation::OutcomeUnknown {
-            request_id: request_id.clone(),
-        },
+    let mutation = match (&error, error.classification_source()) {
+        (DriveError::WorkdirRead(_), _) => DriveToolMutationObservation::UploadNotSent,
+        (_, DriveError::OutcomeUnknown(request_id)) => {
+            DriveToolMutationObservation::OutcomeUnknown {
+                request_id: request_id.clone(),
+            }
+        }
         _ => DriveToolMutationObservation::NotReported,
     };
     let boundary = match error.classification_source() {
@@ -103,12 +108,14 @@ pub(super) fn tool_error(
     );
     // Tool content is prunable. Keep the original identity and non-resend guidance
     // in the normal retained summary, independently of the cause's explanation.
-    if let (
-        DriveToolMutationObservation::OutcomeUnknown { request_id },
-        ToolError::ExecutionFailure(output),
-    ) = (&result.mutation, &mut error)
-    {
-        output.summary.push_str(&format!(" Original request_id={request_id}; query the same request_status; do not resend the mutation."));
+    if let ToolError::ExecutionFailure(output) = &mut error {
+        match &result.mutation {
+            DriveToolMutationObservation::UploadNotSent => output.summary.push_str(
+                " Drive upload not sent for this attempt.",
+            ),
+            DriveToolMutationObservation::OutcomeUnknown { request_id } => output.summary.push_str(&format!(" Original request_id={request_id}; query the same request_status; do not resend the mutation.")),
+            DriveToolMutationObservation::NotReported => {}
+        }
     }
     error
 }

@@ -32,7 +32,7 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use server_api::DriveMutation;
 
-use super::backend::DriveError;
+use super::backend::{DriveError, WorkdirReadFailure};
 
 /// Caller-selected operation kind only; no arguments, resource or request identity.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize, JsonSchema)]
@@ -123,6 +123,12 @@ pub enum DriveClientFailureReason {
     Limit,
     Unavailable,
     OutcomeUnknown,
+    SourceInaccessible,
+    SourceInvalidPath,
+    SourceReadLimit,
+    SourceChanged,
+    SourceInvalidResponse,
+    SourceProviderFailure,
 }
 
 impl DriveClientFailureReason {
@@ -137,6 +143,12 @@ impl DriveClientFailureReason {
             Self::Limit => "limit",
             Self::Unavailable => "unavailable",
             Self::OutcomeUnknown => "outcome_unknown",
+            Self::SourceInaccessible => "source_inaccessible",
+            Self::SourceInvalidPath => "source_invalid_path",
+            Self::SourceReadLimit => "source_read_limit",
+            Self::SourceChanged => "source_changed",
+            Self::SourceInvalidResponse => "source_invalid_response",
+            Self::SourceProviderFailure => "source_provider_failure",
         }
     }
 
@@ -148,7 +160,10 @@ impl DriveClientFailureReason {
             Self::NotFound | Self::Invalid | Self::Limit => Category::InvalidInput,
             Self::Conflict => Category::Conflict,
             Self::Unavailable => Category::Dependency,
-            Self::OutcomeUnknown => Category::Unknown,
+            Self::OutcomeUnknown | Self::SourceInaccessible => Category::Unknown,
+            Self::SourceInvalidPath | Self::SourceReadLimit => Category::InvalidInput,
+            Self::SourceChanged => Category::Conflict,
+            Self::SourceInvalidResponse | Self::SourceProviderFailure => Category::Dependency,
         }
     }
 
@@ -174,6 +189,14 @@ impl DriveClientFailureReason {
             Self::Unavailable => {
                 "the Drive client reported storage or transport unavailable; no more specific typed cause was retained"
             }
+            Self::SourceInaccessible => "the Workdir source could not be accessed for reading",
+            Self::SourceInvalidPath => "the Workdir source requires a logical relative path",
+            Self::SourceReadLimit => "the Workdir source exceeds the 16 MiB upload limit",
+            Self::SourceChanged => "the Workdir source changed during the read",
+            Self::SourceInvalidResponse => "the Workdir provider returned inconsistent read data",
+            Self::SourceProviderFailure => {
+                "the Workdir provider could not complete the source read"
+            }
             Self::OutcomeUnknown => {
                 "the Drive client reported an unknown mutation outcome; the existing original-request receipt protocol remains authoritative"
             }
@@ -195,6 +218,14 @@ impl From<&DriveError> for DriveClientFailureReason {
             DriveError::Limit => Self::Limit,
             DriveError::Unavailable => Self::Unavailable,
             DriveError::OutcomeUnknown(_) => Self::OutcomeUnknown,
+            DriveError::WorkdirRead(reason) => match reason {
+                WorkdirReadFailure::Inaccessible => Self::SourceInaccessible,
+                WorkdirReadFailure::InvalidPath => Self::SourceInvalidPath,
+                WorkdirReadFailure::Limit => Self::SourceReadLimit,
+                WorkdirReadFailure::Changed => Self::SourceChanged,
+                WorkdirReadFailure::InvalidResponse => Self::SourceInvalidResponse,
+                WorkdirReadFailure::Provider => Self::SourceProviderFailure,
+            },
             DriveError::Remote { result, .. } => Self::from(result.as_ref()),
         }
     }

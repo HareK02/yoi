@@ -18,6 +18,9 @@
 //! Saving from a Workdir reads bytes through the selected alias's scoped session and verifies each
 //! chunk's path, offset, size, and hash plus the overall SHA256. Source reads and Drive destination
 //! writes are independent capabilities; completing blob transfer alone does not prove publication.
+//! A source read failure proves only this attempt stopped before upload. Even an unknown
+//! Workdir outcome is not an unknown Drive mutation. After handoff only the Backend's
+//! completion checks and original-request receipt can resolve an uncertain upload.
 //! Images are assembled from chunks bound to the entry's commit request; bytes from mixed
 //! generations are never attached. Image type is detected from bytes, not URLs or filenames.
 //! `ImageAttachment` returns through existing ToolOutput. Later Drive updates/deletions do not
@@ -50,7 +53,7 @@ use agen::tool::{
     ToolOutput,
 };
 use async_trait::async_trait;
-use backend::{DriveBackend, DriveError};
+use backend::{DriveBackend, DriveError, WorkdirReadFailure};
 use schemars::JsonSchema;
 use serde::{Deserialize, de::DeserializeOwned};
 use serde_json::{Value, json};
@@ -376,36 +379,29 @@ impl DriveFeature {
                 let selected = self
                     .router
                     .resolve(Some(&args.target_workdir))
-                    .map_err(|_| DriveError::Denied)?;
+                    .map_err(|_| DriveError::WorkdirRead(WorkdirReadFailure::Inaccessible))?;
                 if !selected
                     .session
                     .capabilities()
                     .supports(WorkdirSessionCapability::Read)
                 {
-                    return Err(DriveError::Denied);
+                    return Err(DriveError::WorkdirRead(WorkdirReadFailure::Inaccessible));
                 }
                 if args.path.starts_with('/')
                     || args.path.contains('\\')
                     || args.path.split('/').any(|part| part == "..")
                 {
-                    return Err(DriveError::Invalid(
-                        "logical Workdir-relative path required".into(),
-                    ));
+                    return Err(DriveError::WorkdirRead(WorkdirReadFailure::InvalidPath));
                 }
-                let path = WorkdirPath::new(&args.path).map_err(|_| {
-                    DriveError::Invalid("logical Workdir-relative path required".into())
-                })?;
+                let path = WorkdirPath::new(&args.path)
+                    .map_err(|_| DriveError::WorkdirRead(WorkdirReadFailure::InvalidPath))?;
                 let bytes = tools::view_image::read_workdir_bytes(
                     selected.session.as_ref(),
                     path,
                     DRIVE_FILE_MAX_BYTES as usize,
                 )
                 .await
-                .map_err(|_| {
-                    DriveError::Invalid(
-                        "Workdir source denied, changed, oversized or unavailable".into(),
-                    )
-                })?;
+                .map_err(|error| DriveError::WorkdirRead(error.into()))?;
                 let query = DriveUploadQuery {
                     operation: DriveUploadOperation::Create,
                     request_id,
