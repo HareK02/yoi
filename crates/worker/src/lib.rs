@@ -75,8 +75,9 @@ pub use session_history::{
 };
 pub use shared_state::WorkerSharedState;
 pub use worker::{
-    LocalWorkingDirectory, PreparedConfig, PreparedImmediateConfig, ReviewerChildWorkspaceClient,
-    ReviewerContext, SubjektivSessionAttributionLifecycle, TypedConfigOwner, Worker, WorkerError,
+    LocalWorkingDirectory, PreparedConfig, PreparedImmediateConfig, ReviewDispatchError,
+    ReviewTarget, ReviewerChildWorkspaceClient, ReviewerContext,
+    SubjektivSessionAttributionLifecycle, TypedConfigOwner, Worker, WorkerError,
     WorkerFilesystemAuthority, WorkerRunResult, WorkerStartupFeatureCleanup,
     WorkerWorkspaceContext, WorkspaceBinaryRequest, WorkspaceBinaryResponse, WorkspaceClient,
     WorkspaceClientError, WorkspaceId, WorkspaceIdError, WorkspacePromptCatalogResolution,
