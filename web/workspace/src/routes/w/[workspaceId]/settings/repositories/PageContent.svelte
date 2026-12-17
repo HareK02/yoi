@@ -13,7 +13,7 @@
   import { refreshPageData } from '#lib/workspace/navigation/refresh.ts';
   import { workspaceRoute } from '#lib/workspace/api/http.ts';
   import { createWorkspaceRepository } from '#lib/workspace/api/repositories.ts';
-  import { onMount } from 'svelte';
+  import { onMount, tick } from 'svelte';
   import type {
     CreateWorkspaceRepositoryRequest,
     RepositorySourceKind,
@@ -74,12 +74,24 @@
 
   async function retryList(): Promise<void> {
     if (!active || refreshingList || pending) return;
-    const { workspaceId } = data;
+    const { workspaceId, workspace, repositories } = data;
     const refusal = denied ? creation : null;
     refreshingList = true;
     try {
       await refreshPageData();
-      if (refusal && creations.get(workspaceId) === refusal) creations.delete(workspaceId);
+      if (refusal) {
+        // 遷移がinvalidateAllを追い越すと古い解決済みデータのまま正常終了する。
+        // 同じ認証でWorkspaceと一覧の両方が画面に反映されるまで拒否を解除しない。
+        await tick();
+        if (!active || data.workspaceId !== workspaceId || creations.get(workspaceId) !== refusal) return;
+        checkSession();
+        if (!authenticated || data.authentication !== refusal.authentication ||
+            data.workspace === workspace || data.repositories === repositories || listUnavailable) {
+          refreshError = true;
+          return;
+        }
+        creations.delete(workspaceId);
+      }
       refreshError = false;
     } catch { refreshError = true; }
     finally { refreshingList = false; }

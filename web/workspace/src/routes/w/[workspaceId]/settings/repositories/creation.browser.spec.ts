@@ -357,10 +357,22 @@ for (
     await fireEvent.click(
       screen.getByRole("button", { name: "Refresh access" }),
     );
-    await view.rerender({ data: data(workspace, false) });
-    expect(screen.queryByRole("alert")).toBeNull();
+    // Routerは遷移に追い越されると新しいpropsを適用しないままresolveする。
+    await screen.findByText("Access could not be verified.");
     expect(screen.queryByRole("button", { name: "Add Repository" })).toBeNull();
-    expect(refresh).toHaveBeenCalledTimes(1);
+    expect(document.body.textContent).not.toContain("No Repositories");
+    const manage = status === 403;
+    refresh.mockImplementationOnce(async () => {
+      await view.rerender({ data: data(workspace, manage) });
+    });
+    await fireEvent.click(
+      screen.getByRole("button", { name: "Refresh access" }),
+    );
+    await screen.findByText("No Repositories are registered.");
+    expect(screen.queryByRole("alert")).toBeNull();
+    expect(Boolean(screen.queryByRole("button", { name: "Add Repository" })))
+      .toBe(manage);
+    expect(refresh).toHaveBeenCalledTimes(2);
     expect(post).toHaveBeenCalledTimes(1);
   });
 }
