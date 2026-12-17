@@ -1016,8 +1016,23 @@ async fn cancelled_feature_shutdown_keeps_sql_close_owned_without_blocking_contr
         _ = fenced => {},
         result = &mut close => panic!("close completed while its connection is held: {result:?}"),
     }
-    // Observing the real shutdown fence proves close was dequeued and started;
-    // only now can the one waiting slot be filled deterministically.
+    // Check manager admission separately from the handle's fence, before
+    // releasing the real transaction. A regressed open must not block Tokio.
+    let storage = fixture.api.feature_storage.clone();
+    let registration = fixture.api.subjektiv_registration.clone();
+    let refused = observed(tokio::task::spawn_blocking(move || {
+        matches!(
+            storage.open(&registration),
+            Err(crate::FeatureStorageError::ShuttingDown)
+        )
+    }))
+    .await
+    .unwrap();
+    assert!(
+        refused,
+        "new Feature opens must be refused while close is pending"
+    );
+    // The real close has started; only now fill the one waiting slot.
     runtime_progress_while_locked(&lock).await;
     assert_eq!(
         observed(fixture.host_executor.run(|| Ok::<_, Error>("control")))
@@ -1041,13 +1056,6 @@ async fn cancelled_feature_shutdown_keeps_sql_close_owned_without_blocking_contr
         database.with_connection(|_| Ok(())).is_err(),
         "accepted shutdown must fence later use"
     );
-    assert!(matches!(
-        fixture
-            .api
-            .feature_storage
-            .open(&fixture.api.subjektiv_registration),
-        Err(crate::FeatureStorageError::ShuttingDown)
-    ));
 }
 
 #[tokio::test(flavor = "current_thread")]
