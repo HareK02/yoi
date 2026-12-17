@@ -2433,6 +2433,7 @@
           "storage_failure",
           "metadata_failure",
           "blob_failure",
+          "blob_length_mismatch",
           "encoding_failure"
         ],
         "type": "string"
@@ -26446,7 +26447,7 @@
   "info": {
     "title": "Yoi Server API",
     "version": "0.1.0",
-    "x-yoi-source-digest": "sha256:2618cea5d61e63de98bf67ec6152a7e43259b77c152eb8bd3f383b3af7cd1113"
+    "x-yoi-source-digest": "sha256:d6eb61a7b8d50c7ba7794e6887b8fafdaf4656b51ac2c896c21a3a66b5f4af73"
   },
   "openapi": "3.1.0",
   "paths": {

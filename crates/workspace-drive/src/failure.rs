@@ -132,6 +132,7 @@ pub enum DriveFailureReason {
     StorageFailure,
     MetadataFailure,
     BlobFailure,
+    BlobLengthMismatch,
     EncodingFailure,
 }
 
@@ -146,6 +147,7 @@ impl DriveFailureReason {
             Self::StorageFailure => "storage_failure",
             Self::MetadataFailure => "metadata_failure",
             Self::BlobFailure => "blob_failure",
+            Self::BlobLengthMismatch => "blob_length_mismatch",
             Self::EncodingFailure => "encoding_failure",
         }
     }
@@ -158,6 +160,7 @@ impl DriveFailureReason {
             Self::StorageFailure
             | Self::MetadataFailure
             | Self::BlobFailure
+            | Self::BlobLengthMismatch
             | Self::EncodingFailure => Category::Internal,
         }
     }
@@ -174,6 +177,9 @@ impl DriveFailureReason {
             Self::StorageFailure => "the Drive feature-storage boundary reported a failure",
             Self::MetadataFailure => "the Drive metadata database reported a failure",
             Self::BlobFailure => "the Drive blob store reported a failure",
+            Self::BlobLengthMismatch => {
+                "stored Drive content length disagrees with the selected file; this read does not establish a mutation outcome"
+            }
             Self::EncodingFailure => "the Drive result could not be encoded or decoded",
         }
     }
@@ -191,6 +197,7 @@ impl From<&Error> for DriveFailureReason {
             Error::Fenced => Self::Fenced,
             Error::Storage(_) => Self::StorageFailure,
             Error::Sqlite(_) => Self::MetadataFailure,
+            Error::BlobLengthMismatch => Self::BlobLengthMismatch,
             Error::Blob(_) => Self::BlobFailure,
             Error::Encoding(_) => Self::EncodingFailure,
         }

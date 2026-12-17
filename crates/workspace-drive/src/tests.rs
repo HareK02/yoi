@@ -488,3 +488,33 @@ fn revoke_serializes_with_publication_and_cached_handle_denies_after_revoke_comm
 
 #[path = "failure/tests.rs"]
 mod drive_failure_contract;
+
+#[test]
+fn short_range_after_matching_size_is_a_storage_mismatch_for_read_and_search() {
+    let t = tempfile::tempdir().unwrap();
+    let mut d = fixture(&t);
+    let file = d
+        .mutate("saved", "actor", create(d.root().unwrap().id, "file"))
+        .unwrap()
+        .node;
+    let original = d.blobs.clone();
+    d.blobs = Arc::new(
+        blob::BlobStore::open(&t.path().join("blobs"))
+            .unwrap()
+            .with_fault(blob::TestFault::ShortRead),
+    );
+    assert!(matches!(
+        d.read(file.id, &file.last_mutation_id, 1, 3),
+        Err(Error::BlobLengthMismatch)
+    ));
+    assert!(matches!(
+        d.search("persisted", true, None, 10),
+        Err(Error::BlobLengthMismatch)
+    ));
+    d.blobs = original;
+    assert_eq!(
+        d.read(file.id, &file.last_mutation_id, 1, 3).unwrap().bytes,
+        b"ers"
+    );
+    assert_eq!(d.search("persisted", true, None, 10).unwrap().nodes, [file]);
+}
