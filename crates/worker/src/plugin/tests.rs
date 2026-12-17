@@ -74,9 +74,13 @@ struct Fixture {
 
 impl Fixture {
     fn new() -> Self {
+        Self::component(MANIFEST, COMPONENT)
+    }
+
+    fn component(manifest: &str, component: &[u8]) -> Self {
         let directory = tempfile::tempdir().unwrap();
-        std::fs::write(directory.path().join("plugin.toml"), MANIFEST).unwrap();
-        std::fs::write(directory.path().join("plugin.component.wasm"), COMPONENT).unwrap();
+        std::fs::write(directory.path().join("plugin.toml"), manifest).unwrap();
+        std::fs::write(directory.path().join("plugin.component.wasm"), component).unwrap();
         let limits = PluginPackageLimits::default();
         let package =
             plugin::read_plugin_directory(directory.path(), PluginSourceKind::Explicit, &limits)
@@ -101,8 +105,12 @@ impl Fixture {
             required_imports: m.runtime.required_imports,
             tools: serde_json::from_value(serde_json::to_value(m.tools).unwrap()).unwrap(),
             services: vec![],
-            connections: vec![],
-            requested_grants: vec![],
+            connections: serde_json::from_value(serde_json::to_value(m.connections).unwrap())
+                .unwrap(),
+            requested_grants: serde_json::from_value(
+                serde_json::to_value(m.requested_grants).unwrap(),
+            )
+            .unwrap(),
             data_collections: vec![],
             config_schema: PluginSchemaContribution {
                 identity: format!("{}/config", m.id),
@@ -148,10 +156,19 @@ impl Fixture {
                     artifact_digest: self.source.artifact.artifact_digest.clone(),
                 },
                 expectation: ArtifactExpectation::new(self.source.artifact.clone()),
-                tools: vec!["example_echo".into()],
+                tools: vec![self.source.artifact.tools[0].name.clone()],
                 services: vec![],
                 config: json!({}),
-                grants: Grants::default(),
+                grants: Grants {
+                    connection_slots: self
+                        .source
+                        .artifact
+                        .connections
+                        .iter()
+                        .map(|c| c.name.clone())
+                        .collect(),
+                    ..Grants::default()
+                },
             })
             .collect();
         PluginToolsFeature::prepare(
@@ -171,7 +188,12 @@ impl Fixture {
 enum Behavior {
     Allow,
     DenyBegin,
+    Expired,
+    UnavailableBegin,
     DenyAdmit,
+    LostSend,
+    DenyPublish,
+    UnavailableLatePublish,
     DenyLatePublish,
     HoldAdmit,
 }
@@ -251,7 +273,10 @@ impl PluginHostOwner for Owner {
                     installation_id.as_str(),
                     "installation_a" | "installation_c"
                 ));
-                assert_eq!(tool_name, "example_echo");
+                assert!(matches!(
+                    tool_name.as_str(),
+                    "example_echo" | "example_status"
+                ));
                 let invocation_id = format!("owner-{installation_id}-{tool_call_id}");
                 // This fixture scripts owner rejection of an already cancelled
                 // consumer; the production owner persistence belongs to its suite.
@@ -260,6 +285,18 @@ impl PluginHostOwner for Owner {
                 });
                 if self.behavior == Behavior::DenyBegin || cancelled {
                     return Err(denied());
+                }
+                if self.behavior == Behavior::UnavailableBegin {
+                    return Err(PluginHostError {
+                        code: PluginHostErrorCode::Unavailable,
+                        ..denied()
+                    });
+                }
+                if self.behavior == Behavior::Expired {
+                    return Ok(PluginHostResponse::Invocation {
+                        invocation_id,
+                        expires_at_ms: 0,
+                    });
                 }
                 Ok(PluginHostResponse::Invocation {
                     invocation_id,
@@ -280,16 +317,37 @@ impl PluginHostOwner for Owner {
                         std::future::pending::<()>().await;
                     }
                 }
-                // Executor publication succeeds; only the adapter's final
-                // publication fence is denied after the guest has returned.
-                if operation == PluginHostOperation::Publish
-                    && self.behavior == Behavior::DenyLatePublish
-                    && self.publications() == 2
-                {
-                    return Err(denied());
+                if operation == PluginHostOperation::Publish {
+                    match (self.behavior, self.publications()) {
+                        (Behavior::DenyPublish, 1) | (Behavior::DenyLatePublish, 2) => {
+                            return Err(denied());
+                        }
+                        (Behavior::UnavailableLatePublish, 2) => {
+                            return Err(PluginHostError {
+                                code: PluginHostErrorCode::Unavailable,
+                                ..denied()
+                            });
+                        }
+                        _ => (),
+                    }
                 }
                 Ok(PluginHostResponse::Authorized)
             }
+            PluginHostRequest::Open { .. } => Ok(PluginHostResponse::Opened),
+            PluginHostRequest::Send { .. } if self.behavior == Behavior::LostSend => {
+                Err(PluginHostError {
+                    code: PluginHostErrorCode::Indeterminate,
+                    effect: PluginEffectObservation::Indeterminate,
+                    diagnostic_id: "private-diagnostic".into(),
+                })
+            }
+            PluginHostRequest::Send { .. } => Ok(PluginHostResponse::Response {
+                response: server_api::PluginHttpResponse {
+                    status: 503,
+                    headers: vec![],
+                    body: b"private-response".to_vec(),
+                },
+            }),
             PluginHostRequest::Cancel { .. } => Ok(PluginHostResponse::Authorized),
             other => panic!("pure Component must not request Host effects: {other:?}"),
         }
@@ -404,7 +462,7 @@ async fn pure_component_returns_normal_tool_output_and_structured_json() {
         .call_tool(TOOL_A, INPUT, context("call-echo", "batch-a"))
         .await
         .unwrap();
-    assert_eq!(output.summary, "example_echo echoed text");
+    assert!(output.summary.ends_with("\nexample_echo echoed text"));
     assert!(output.attachments.is_empty());
     let output: Value = serde_json::from_str(output.content.as_deref().unwrap()).unwrap();
     assert_eq!(
@@ -432,7 +490,12 @@ async fn pure_component_returns_normal_tool_output_and_structured_json() {
 
 #[tokio::test]
 async fn pure_component_owner_denial_applies_to_cold_and_cached_artifacts() {
-    for behavior in [Behavior::DenyBegin, Behavior::DenyAdmit] {
+    for (behavior, stage, reason) in [
+        (Behavior::DenyBegin, "begin", "Denied"),
+        (Behavior::UnavailableBegin, "begin", "Unavailable"),
+        (Behavior::Expired, "begin", "DeadlineExceeded"),
+        (Behavior::DenyAdmit, "admit", "Denied"),
+    ] {
         let fixture = Fixture::new();
         for session in ["cold", "cache-hit"] {
             let authorizations = fixture.source.authorizations.load(Ordering::SeqCst);
@@ -449,6 +512,18 @@ async fn pure_component_owner_denial_applies_to_cold_and_cached_artifacts() {
                 result.is_err(),
                 "{session}: pure code is not an execution lease"
             );
+            let error = result.unwrap_err().to_string();
+            assert!(
+                error.contains(&format!("stage={stage} reason={reason}")),
+                "{error}"
+            );
+            assert!(error.contains("operation_effect=NotDispatched"));
+            assert!(error.contains("tool_call_id=tool-"));
+            assert_eq!(
+                error.contains("invocation_id="),
+                matches!(behavior, Behavior::DenyAdmit | Behavior::Expired)
+            );
+            assert!(!error.contains("component-fixture-denial"));
             assert_eq!(owner.consumers().len(), 1);
             assert_eq!(owner.publications(), 0);
             let admits = owner
@@ -476,33 +551,88 @@ async fn pure_component_owner_denial_applies_to_cold_and_cached_artifacts() {
 }
 
 #[tokio::test]
-async fn adapter_late_publish_denial_withholds_successful_guest_output() {
-    let fixture = Fixture::new();
-    let owner = Owner::new(Behavior::DenyLatePublish);
-    let feature = fixture
-        .prepare(&["installation_a"], owner.clone(), "session-a")
-        .await;
-    let (engine, _) = install(feature);
-    let error = engine
-        .tool_server_handle()
-        .call_tool(TOOL_A, INPUT, context("late", "batch"))
-        .await
-        .unwrap_err();
-    assert!(
-        error
-            .to_string()
-            .contains("Plugin result publication refused")
+async fn https_preserves_send_observations_independently_of_guest_and_both_publish_fences() {
+    let fixture = Fixture::component(
+        include_str!("../../../../resources/plugin/templates/rust-component-https/plugin.toml"),
+        include_bytes!("../../../plugin-pdk/tests/fixtures/https-tool-v2.component.wasm"),
     );
-    assert_eq!(
-        owner.publications(),
-        2,
-        "guest/executor fence passed before adapter denial"
-    );
-    assert_eq!(
-        owner.consumers().len(),
-        1,
-        "publication refusal must not retry the call"
-    );
+    for (behavior, stage, reason, publications) in [
+        (Behavior::Allow, "adapter_publish", "Authorized", 2),
+        (Behavior::LostSend, "guest_result", "guest_error", 1),
+        (Behavior::DenyPublish, "executor_publish", "Denied", 1),
+        (Behavior::DenyLatePublish, "adapter_publish", "Denied", 2),
+        (
+            Behavior::UnavailableLatePublish,
+            "adapter_publish",
+            "Unavailable",
+            2,
+        ),
+    ] {
+        let owner = Owner::new(behavior);
+        let feature = fixture
+            .prepare(
+                &["installation_a"],
+                owner.clone(),
+                &format!("{stage}-{reason}"),
+            )
+            .await;
+        let (engine, _) = install(feature);
+        let result = engine
+            .tool_server_handle()
+            .call_tool(
+                "installation_a__example_status",
+                "{}",
+                context("https", "batch"),
+            )
+            .await;
+        let summary = if behavior == Behavior::Allow {
+            let output = result.unwrap();
+            assert!(output.summary.ends_with("\nHTTP response observed"));
+            assert!(output.content.unwrap().contains("503"));
+            output.summary
+        } else {
+            let error = result.unwrap_err();
+            let details = format!("{error:?}");
+            for withheld in [
+                "HTTP response observed",
+                "body_bytes",
+                "private-response",
+                "private-diagnostic",
+                "component-fixture-denial",
+            ] {
+                assert!(!details.contains(withheld));
+            }
+            error.to_string()
+        };
+        assert!(
+            summary.contains(&format!("stage={stage} reason={reason}")),
+            "{summary}"
+        );
+        if behavior == Behavior::LostSend {
+            assert!(summary.contains("host=send:Indeterminate:Indeterminate"));
+        } else {
+            assert!(summary.contains("host=send:ResponseObserved"));
+            if behavior != Behavior::Allow {
+                assert!(summary.contains("operation_effect=NotDispatched"));
+            }
+        }
+        let consumers = owner.consumers();
+        let [PluginConsumer::ToolCall { tool_call_id, .. }] = consumers.as_slice() else {
+            panic!("expected one Begin")
+        };
+        assert!(summary.contains(&format!(
+            "tool_call_id={tool_call_id} invocation_id=owner-installation_a-{tool_call_id}"
+        )));
+        assert_eq!(owner.publications(), publications);
+        assert_eq!(
+            owner
+                .requests()
+                .iter()
+                .filter(|r| matches!(r, PluginHostRequest::Send { .. }))
+                .count(),
+            1
+        );
+    }
 }
 
 #[tokio::test]
