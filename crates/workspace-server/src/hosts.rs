@@ -1369,6 +1369,17 @@ impl RuntimePingFailure {
     }
 }
 
+// Only local preparation can prove non-dispatch. Neither the peer's error
+// codes nor a transport failure carry that authority.
+#[derive(Debug, PartialEq, Eq)]
+pub enum PublicationDispatchError {
+    RuntimeUnavailable,
+    PreparationFailed,
+    AuthorizationFailed,
+    ResponseUnavailable,
+    BindingMismatch,
+}
+
 pub trait WorkspaceWorkerRuntime: Send + Sync {
     fn runtime_id(&self) -> &str;
 
@@ -1587,12 +1598,8 @@ pub trait WorkspaceWorkerRuntime: Send + Sync {
     fn publish_repository_source(
         &self,
         _request: RepositoryPublicationRequest,
-    ) -> std::result::Result<RepositoryPublicationResult, Error> {
-        Err(Error::RuntimeOperationFailed {
-            runtime_id: self.runtime_id().to_string(),
-            code: "repository_publication_provider_unavailable".to_string(),
-            message: "Runtime does not support Repository publication publish".to_string(),
-        })
+    ) -> Result<RepositoryPublicationResult, PublicationDispatchError> {
+        Err(PublicationDispatchError::RuntimeUnavailable)
     }
 
     fn list_working_directories(&self) -> RuntimeList<WorkingDirectoryStatus> {
@@ -2801,25 +2808,12 @@ impl RuntimeRegistry {
         &self,
         runtime_id: &str,
         request: RepositoryPublicationRequest,
-    ) -> Result<RepositoryPublicationResult, RuntimeRegistryError> {
-        validate_backend_identifier("runtime_id", runtime_id)?;
-        let runtime = self.runtime(runtime_id)?;
-        runtime
+    ) -> Result<RepositoryPublicationResult, PublicationDispatchError> {
+        validate_backend_identifier("runtime_id", runtime_id)
+            .map_err(|_| PublicationDispatchError::PreparationFailed)?;
+        self.runtime(runtime_id)
+            .map_err(|_| PublicationDispatchError::RuntimeUnavailable)?
             .publish_repository_source(request)
-            .map_err(|error| match error {
-                Error::RuntimeOperationFailed { code, message, .. } => {
-                    RuntimeRegistryError::RuntimeOperationFailed {
-                        runtime_id: runtime_id.to_string(),
-                        code,
-                        message,
-                    }
-                }
-                other => RuntimeRegistryError::RuntimeOperationFailed {
-                    runtime_id: runtime_id.to_string(),
-                    code: "repository_publication_provider_unavailable".to_string(),
-                    message: other.to_string(),
-                },
-            })
     }
 
     pub fn list_working_directories(
@@ -3737,16 +3731,11 @@ impl RuntimeRegistry {
 fn validate_repository_publication_workspace(
     request: &RepositoryPublicationRequest,
     workspace_id: &str,
-    runtime_id: &str,
-) -> Result<(), Error> {
+) -> Result<(), PublicationDispatchError> {
     if request.binding.workspace_id != workspace_id
         || request.materialization.workspace_id != workspace_id
     {
-        return Err(Error::RuntimeOperationFailed {
-            runtime_id: runtime_id.to_string(),
-            code: "repository_publication_workspace_mismatch".to_string(),
-            message: "Repository publication is outside the selected Workspace".to_string(),
-        });
+        return Err(PublicationDispatchError::PreparationFailed);
     }
     Ok(())
 }
@@ -4467,24 +4456,11 @@ impl WorkspaceWorkerRuntime for EmbeddedWorkerRuntime {
     fn publish_repository_source(
         &self,
         request: RepositoryPublicationRequest,
-    ) -> std::result::Result<RepositoryPublicationResult, Error> {
-        validate_repository_publication_workspace(&request, &self.workspace_id, &self.runtime_id)?;
+    ) -> Result<RepositoryPublicationResult, PublicationDispatchError> {
+        validate_repository_publication_workspace(&request, &self.workspace_id)?;
         self.runtime
             .publish_repository_source(request)
-            .map_err(|error| match error {
-                worker_runtime::error::RuntimeError::WorkingDirectory(diagnostic) => {
-                    Error::RuntimeOperationFailed {
-                        runtime_id: self.runtime_id.clone(),
-                        code: diagnostic.code,
-                        message: diagnostic.message,
-                    }
-                }
-                error => Error::RuntimeOperationFailed {
-                    runtime_id: self.runtime_id.clone(),
-                    code: "repository_publication_provider_unavailable".to_string(),
-                    message: error.to_string(),
-                },
-            })
+            .map_err(|_| PublicationDispatchError::ResponseUnavailable)
     }
 
     fn list_working_directories(&self) -> RuntimeList<WorkingDirectoryStatus> {
@@ -6678,22 +6654,22 @@ impl RemoteWorkerRuntime {
         &self,
         path: &str,
         request: RepositoryPublicationRequest,
-    ) -> Result<RepositoryPublicationResult, Error> {
-        validate_repository_publication_workspace(&request, &self.workspace_id, &self.runtime_id)?;
-        let receipt = self
-            .post_json::<_, RepositoryPublicationResult>(path, &request)
-            .map_err(|diagnostic| Error::RuntimeOperationFailed {
-                runtime_id: self.runtime_id.clone(),
-                code: diagnostic.code,
-                message: diagnostic.message,
-            })?;
+    ) -> Result<RepositoryPublicationResult, PublicationDispatchError> {
+        use PublicationDispatchError as Failure;
+        validate_repository_publication_workspace(&request, &self.workspace_id)?;
+        let body = serde_json::to_vec(&request).map_err(|_| Failure::PreparationFailed)?;
+        let post = self.http.post(self.endpoint(path));
+        let prepared = self
+            .authorize_json(path, "POST", &body, post)
+            .map_err(|_| Failure::AuthorizationFailed)?
+            .body(body)
+            .build()
+            .map_err(|_| Failure::PreparationFailed)?;
+        let receipt: RepositoryPublicationResult = self
+            .execute_json(prepared)
+            .map_err(|_| Failure::ResponseUnavailable)?;
         if receipt.binding != request.binding {
-            return Err(Error::RuntimeOperationFailed {
-                runtime_id: self.runtime_id.clone(),
-                code: "repository_publication_result_mismatch".to_string(),
-                message: "Runtime publication result does not match the requested binding"
-                    .to_string(),
-            });
+            return Err(Failure::BindingMismatch);
         }
         Ok(receipt)
     }
@@ -6766,9 +6742,20 @@ impl RemoteWorkerRuntime {
     where
         T: DeserializeOwned + Send + 'static,
     {
-        let runtime_id = self.runtime_id.clone();
-        let workspace_id = self.workspace_id.clone();
-        let bearer_token = self.bearer_token.clone();
+        let request = self
+            .authorize_json(path, method, body, request)?
+            .build()
+            .map_err(|err| remote_reqwest_diagnostic(&self.runtime_id, err))?;
+        self.execute_json(request)
+    }
+
+    fn authorize_json(
+        &self,
+        path: &str,
+        method: &str,
+        body: &[u8],
+        request: RequestBuilder,
+    ) -> Result<RequestBuilder, RuntimeDiagnostic> {
         let publication_permission =
             worker_runtime::auth::repository_publication_request_permission(method, path, body)
                 .map_err(|_| {
@@ -6792,18 +6779,27 @@ impl RemoteWorkerRuntime {
             ),
             None => None,
         };
+        let request = request
+            .header(CONTENT_TYPE, "application/json")
+            .header(RUNTIME_WORKSPACE_SCOPE_HEADER, &self.workspace_id);
+        Ok(
+            if let Some(token) = capability_token.as_deref().or(self.bearer_token.as_deref()) {
+                request.header(AUTHORIZATION, format!("Bearer {token}"))
+            } else {
+                request
+            },
+        )
+    }
+
+    fn execute_json<T>(&self, request: reqwest::blocking::Request) -> Result<T, RuntimeDiagnostic>
+    where
+        T: DeserializeOwned + Send + 'static,
+    {
+        let runtime_id = self.runtime_id.clone();
+        let http = self.http.clone();
         run_blocking_http(move || {
-            let request = request
-                .header(CONTENT_TYPE, "application/json")
-                .header(RUNTIME_WORKSPACE_SCOPE_HEADER, &workspace_id);
-            let request =
-                if let Some(token) = capability_token.as_deref().or(bearer_token.as_deref()) {
-                    request.header(AUTHORIZATION, format!("Bearer {token}"))
-                } else {
-                    request
-                };
-            let response = request
-                .send()
+            let response = http
+                .execute(request)
                 .map_err(|err| remote_reqwest_diagnostic(&runtime_id, err))?;
             let status = response.status();
             if status.is_success() {
@@ -7718,7 +7714,7 @@ impl WorkspaceWorkerRuntime for RemoteWorkerRuntime {
     fn publish_repository_source(
         &self,
         request: RepositoryPublicationRequest,
-    ) -> std::result::Result<RepositoryPublicationResult, Error> {
+    ) -> Result<RepositoryPublicationResult, PublicationDispatchError> {
         self.post_repository_publication(
             runtime_api::RUNTIME_ROUTE_REPOSITORY_PUBLICATIONS_PUBLISH,
             request,
@@ -13134,13 +13130,10 @@ mod tests {
             "test Worker",
         ))]);
         let request = repository_publication_request_fixture();
-        for result in [registry.publish_repository_source("runtime-test", request.clone())] {
-            assert!(matches!(
-                result,
-                Err(RuntimeRegistryError::RuntimeOperationFailed { code, .. })
-                    if code == "repository_publication_provider_unavailable"
-            ));
-        }
+        assert_eq!(
+            registry.publish_repository_source("runtime-test", request),
+            Err(PublicationDispatchError::RuntimeUnavailable)
+        );
     }
 
     // Registry and remote HTTP serialization are real; only the remote peer is a
@@ -13205,10 +13198,7 @@ mod tests {
             for receipt in receipts {
                 assert_eq!(call().unwrap(), receipt);
             }
-            assert!(
-                matches!(call(), Err(RuntimeRegistryError::RuntimeOperationFailed { code, .. })
-                if code == "repository_publication_result_mismatch")
-            );
+            assert_eq!(call(), Err(PublicationDispatchError::BindingMismatch));
             server.join().unwrap();
         }
     }

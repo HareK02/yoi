@@ -1,7 +1,8 @@
-//! Each approval makes one publication attempt. Failures return through ordinary
-//! MR comments and notifications, not a receipt or automatic retry loop.
+//! Only submission of a saved approval dispatches publication. Neither
+//! attention comments nor a later branch read establish the original effect.
 use super::*;
-use merge_request::PublicationBinding;
+use merge_request::{MergeRequestError, MergeRequestStore, PublicationBinding};
+use server_api::ReviewPublicationState;
 use worker_runtime::catalog::{
     RepositoryPublicationBinding, RepositoryPublicationOutcome, RepositoryPublicationRequest,
     RepositoryPublicationResult,
@@ -164,22 +165,148 @@ pub(super) fn with_completion_authority<T>(
     }
 }
 
-pub(super) fn publish(
+// Keep reasons local and closed: raw Runtime and storage errors can contain
+// credentials, internal paths or details about inaccessible resources.
+fn workdir_problem(error: ApiError) -> &'static str {
+    match error.error {
+        Error::RuntimeOperationFailed { code, .. } => match code.as_str() {
+            "source_workdir_dirty" => "Not dispatched: source Workdir not confirmed clean",
+            "source_workdir_ref_mismatch" => {
+                "Not dispatched: source Workdir selector or HEAD mismatch"
+            }
+            "source_workdir_repository_mismatch" => {
+                "Not dispatched: source Workdir repository mismatch"
+            }
+            _ => "Not dispatched: Workdir observation unavailable",
+        },
+        Error::MergeRequest(MergeRequestError::Conflict(reason)) => {
+            match reason.split(':').next() {
+                Some(
+                    "merge_request_source_workdir_missing" | "source_workdir_repository_mismatch",
+                ) => "Not dispatched: no usable source connection",
+                Some("merge_request_source_connection_busy") => {
+                    "Not dispatched: Workdir connection busy"
+                }
+                Some("merge_request_source_connection_changed") => {
+                    "Not dispatched: Workdir connection changed"
+                }
+                Some("merge_request_source_connection_unconfirmed") => {
+                    "Not dispatched: Workdir connection unconfirmed"
+                }
+                Some("merge_request_source_workdir_ambiguous") => {
+                    "Not dispatched: ambiguous source Workdir"
+                }
+                Some("merge_request_source_workdir_identity_mismatch") => {
+                    "Not dispatched: Workdir identity mismatch"
+                }
+                Some("merge_request_source_workdir_unavailable") => {
+                    "Not dispatched: Workdir observation unavailable"
+                }
+                _ => "Not dispatched: Workdir unavailable",
+            }
+        }
+        _ => "Not dispatched: Workdir unavailable",
+    }
+}
+
+fn observation_problem(error: ApiError, fallback: &'static str) -> &'static str {
+    let Error::RuntimeOperationFailed { code, .. } = error.error else {
+        return fallback;
+    };
+    match code.as_str() {
+        "source_ref_not_found" => {
+            "Not dispatched: provider did not return the requested source ref"
+        }
+        "repository_ref_not_found" => {
+            "Not dispatched: provider did not return the requested target ref"
+        }
+        "source_ref_selector_invalid" => "Not dispatched: invalid source selector",
+        "repository_ref_selector_invalid" => "Not dispatched: invalid target selector",
+        "source_ref_provider_unavailable" => "Not dispatched: source provider unavailable",
+        "repository_ref_provider_unavailable" | "repository_access_provider_unavailable" => {
+            "Not dispatched: target provider unavailable"
+        }
+        "source_ref_provider_timeout" => "Not dispatched: source observation timed out",
+        "repository_ref_provider_timeout" => "Not dispatched: target observation timed out",
+        "source_ref_provider_auth_failed" => "Not dispatched: source authentication failed",
+        "repository_ref_provider_auth_failed" => "Not dispatched: target authentication failed",
+        "source_ref_response_invalid" => "Not dispatched: invalid source observation",
+        "repository_ref_response_invalid" => "Not dispatched: invalid target observation",
+        "source_ref_credential_expired" | "repository_access_credential_expired" => {
+            "Not dispatched: repository credential expired"
+        }
+        "source_ref_credential_unavailable" | "repository_access_credential_unavailable" => {
+            "Not dispatched: repository credential unavailable"
+        }
+        "source_ref_credential_invalid" | "repository_access_credential_invalid" => {
+            "Not dispatched: invalid repository credential"
+        }
+        "source_ref_credential_unauthorized" | "repository_access_credential_unauthorized" => {
+            "Not dispatched: repository credential not authorized"
+        }
+        "working_directory_repository_agent_failed" => {
+            "Not dispatched: SSH agent preparation failed"
+        }
+        "working_directory_repository_agent_unavailable" => "Not dispatched: SSH agent unavailable",
+        "working_directory_repository_access_setup_failed" => {
+            "Not dispatched: repository access preparation failed"
+        }
+        "working_directory_repository_access_expired" => "Not dispatched: SSH access expired",
+        "working_directory_repository_access_binding_mismatch" => {
+            "Not dispatched: repository access binding mismatch"
+        }
+        "working_directory_repository_access_unavailable" => {
+            "Not dispatched: repository access unavailable"
+        }
+        "working_directory_repository_access_denied" => "Not dispatched: repository access denied",
+        "working_directory_repository_host_trust_failed" => {
+            "Not dispatched: repository host trust check failed"
+        }
+        "working_directory_repository_authentication_failed" => {
+            "Not dispatched: repository authentication failed"
+        }
+        "working_directory_repository_connection_failed" => {
+            "Not dispatched: repository connection failed"
+        }
+        "working_directory_repository_limit_exceeded" => {
+            "Not dispatched: Runtime object or storage limit exceeded"
+        }
+        "working_directory_remote_repository_access_required" => {
+            "Not dispatched: repository access required"
+        }
+        "working_directory_remote_repository_host_trust_mismatch" => {
+            "Not dispatched: repository host trust mismatch"
+        }
+        "working_directory_repository_materialization_authority_invalid" => {
+            "Not dispatched: invalid repository materialization authority"
+        }
+        "working_directory_repository_materialization_authority_required" => {
+            "Not dispatched: repository materialization authority required"
+        }
+        _ => fallback,
+    }
+}
+
+fn publish(
     api: &WorkspaceApi,
+    store: &MergeRequestStore,
     mr_id: &str,
     operation_id: String,
-    approval_event_id: String,
-) -> ApiResult<()> {
-    if operation_id.trim().is_empty() || operation_id.len() > 200 {
-        return Err(Error::InvalidInput(
-            "publication operation_id must be nonempty and at most 200 bytes".into(),
-        )
-        .into());
+    approval_event_id: &str,
+) -> std::result::Result<ReviewPublicationState, &'static str> {
+    let mr = store
+        .get_by_id(api.workspace_id(), mr_id)
+        .map_err(|_| "Not dispatched: approval reread failed")?;
+    if !matches!(
+        mr.state,
+        merge_request::MergeRequestState::Integration { .. }
+    ) {
+        return Ok(ReviewPublicationState::NotRequested);
     }
-    let store = merge_request_store(api, api.workspace_id())?;
-    let mr = store.get_by_id(api.workspace_id(), mr_id)?;
-    let (owner, worker) = current_mr_worker(&store, api.workspace_id(), mr_id)?;
-    require_mr_operation(api, &worker, mr_id, "merge_request.publish")?;
+    let (owner, worker) = current_mr_worker(store, api.workspace_id(), mr_id)
+        .map_err(|_| "Not dispatched: authority unavailable")?;
+    require_mr_operation(api, &worker, mr_id, "merge_request.publish")
+        .map_err(|_| "Not dispatched: authority unavailable")?;
     let approval = mr
         .thread
         .iter()
@@ -191,23 +318,23 @@ pub(super) fn publish(
             }
             _ => None,
         })
-        .ok_or_else(|| Error::InvalidInput("publication approval was not found".into()))?;
+        .ok_or("Not dispatched: approval or MR conflict")?;
     let selector = mr
         .selector_from
         .as_deref()
-        .ok_or_else(|| Error::InvalidInput("MR source requires repair".into()))?;
+        .ok_or("Not dispatched: source observation unavailable")?;
     let observed = observe_published_source_ref(
         api,
         api.workspace_id(),
         &worker.runtime_id,
         &mr.repository_id,
         selector,
-    )?;
+    )
+    .map_err(|error| {
+        observation_problem(error, "Not dispatched: source observation unavailable")
+    })?;
     if observed.resolved_ref != approval.subject_ref {
-        return Err(merge_request::MergeRequestError::NotReady(
-            "MR source differs from the requested approval".into(),
-        )
-        .into());
+        return Err("Not dispatched: source changed");
     }
     let source_workdir = mr_source::resolve(
         api,
@@ -215,7 +342,8 @@ pub(super) fn publish(
         &mr.repository_id,
         selector,
         &approval.subject_ref,
-    )?;
+    )
+    .map_err(workdir_problem)?;
     let link = source_workdir.link.clone();
     let target = observe_published_merge_ref(
         api,
@@ -223,7 +351,13 @@ pub(super) fn publish(
         &worker.runtime_id,
         &mr.repository_id,
         &mr.selector_to,
-    )?;
+    )
+    .map_err(|error| {
+        observation_problem(error, "Not dispatched: target observation unavailable")
+    })?;
+    if target.source_fingerprint != observed.source_fingerprint {
+        return Err("Not dispatched: repository mismatch");
+    }
     let binding = PublicationBinding {
         workspace_id: api.workspace_id().into(),
         merge_request_id: mr_id.into(),
@@ -243,34 +377,208 @@ pub(super) fn publish(
         alias: link.alias,
         target_before: target.resolved_ref,
     };
-    let runtime_request = request(api, &binding)?;
-    let _target = TargetUse::acquire(api.workspace_id(), &binding.repository_id, &binding.target)?;
+    let runtime_request =
+        request(api, &binding).map_err(|_| "Not dispatched: publication validation unavailable")?;
+    let _target = TargetUse::acquire(api.workspace_id(), &binding.repository_id, &binding.target)
+        .map_err(|_| "Not dispatched: target lock unavailable")?;
     let digest = with_validation_authority(api, |authority| {
         store
             .validate_publication(&binding, |_| {
-                authorize_dispatch(authority, &binding).map_err(|e| {
-                    merge_request::MergeRequestError::Unauthorized(e.error.to_string())
+                authorize_dispatch(authority, &binding).map_err(|_| {
+                    MergeRequestError::Unauthorized("publication authority unavailable".into())
                 })
             })
             .map_err(Error::from)
             .map_err(Into::into)
+    })
+    .map_err(|failure| match failure.error {
+        Error::WorkspacePermissionDenied(_)
+        | Error::MergeRequest(MergeRequestError::Unauthorized(_)) => {
+            "Not dispatched: authority unavailable"
+        }
+        Error::MergeRequest(MergeRequestError::Conflict(_) | MergeRequestError::NotReady(_)) => {
+            "Not dispatched: approval or MR conflict"
+        }
+        _ => "Not dispatched: publication validation unavailable",
     })?;
-    let result: RepositoryPublicationResult = api.runtime
-        .publish_repository_source(&worker.runtime_id, runtime_request)
-        .map_err(|_| Error::InvalidInput("Git publication response was not received; success or non-publication cannot be confirmed. Inspect the remote before deciding the next action.".into()))?;
-    if result.binding != runtime_binding(&binding)? {
-        return Err(Error::InvalidInput(
-            "Git publication result binding mismatch; outcome cannot be confirmed".into(),
-        )
-        .into());
+    let expected = runtime_request.binding.clone();
+    let result = api
+        .runtime
+        .publish_repository_source(&worker.runtime_id, runtime_request);
+    confirm(&expected, result)?;
+    // No diagnostic write or reread may gate or mask the canonical merge event.
+    let event = store
+        .record_confirmed_publication(&binding, &digest, Utc::now())
+        .map_err(|error| match error {
+            MergeRequestError::Conflict(_) | MergeRequestError::NotReady(_) => {
+                "Target confirmed at approved source; merge recording conflict"
+            }
+            _ => "Target confirmed at approved source; merge recording failed",
+        })?;
+    Ok(ReviewPublicationState::Completed {
+        merge_event_id: event.event_id,
+    })
+}
+
+fn confirm(
+    expected: &RepositoryPublicationBinding,
+    result: std::result::Result<
+        RepositoryPublicationResult,
+        crate::hosts::PublicationDispatchError,
+    >,
+) -> std::result::Result<(), &'static str> {
+    use crate::hosts::PublicationDispatchError as Failure;
+    let result = result.map_err(|error| match error {
+        Failure::RuntimeUnavailable => "Not dispatched: Runtime unavailable",
+        Failure::PreparationFailed => "Not dispatched: publication request preparation failed",
+        Failure::AuthorizationFailed => "Not dispatched: Runtime authorization failed",
+        Failure::BindingMismatch => "Publication unknown: response binding mismatch",
+        Failure::ResponseUnavailable => "Publication unknown: response unavailable",
+    })?;
+    if result.binding != *expected {
+        return Err("Publication unknown: response binding mismatch");
     }
     match result.outcome {
-        RepositoryPublicationOutcome::Published { target_after, .. } if target_after == binding.source => {
-            store.record_confirmed_publication(&binding, &digest, Utc::now())?;
+        RepositoryPublicationOutcome::Published { target_after, .. }
+            if target_after == expected.source =>
+        {
             Ok(())
         }
-        RepositoryPublicationOutcome::NotPublished { reason } => Err(Error::InvalidInput(reason).into()),
-        _ => Err(Error::InvalidInput("Git publication outcome cannot be confirmed; MR remains incomplete. Inspect the remote before deciding the next action.".into()).into()),
+        RepositoryPublicationOutcome::Published { .. } => {
+            Err("Publication unknown: target mismatch")
+        }
+        // Runtime reasons are free text, not safe to relay verbatim.
+        RepositoryPublicationOutcome::NotPublished { reason } => Err(match reason.as_str() {
+            "Git rejected the exact publication ref" => {
+                "Not published: Git rejected the exact publication ref"
+            }
+            "publication is not a fast-forward from expected target" => {
+                "Not published: fast-forward from expected target not established"
+            }
+            "publication target changed from expected before" => {
+                "Not published: target changed before push"
+            }
+            "publication source HEAD changed from approved fixed commit" => {
+                "Not published: source HEAD changed"
+            }
+            "publication source Workdir is not clean" => {
+                "Not published: source Workdir is not clean"
+            }
+            "Current Repository credentials could not be resolved" => {
+                "Not published: repository credential resolution failed"
+            }
+            "Publication preflight or required Worker/Workdir resource unavailable" => {
+                "Not published: preflight or required Worker/Workdir resource unavailable"
+            }
+            "publication requires current Repository write access" => {
+                "Not published: current repository write access required"
+            }
+            "publication Workdir materialization does not match Repository" => {
+                "Not published: Workdir materialization mismatch"
+            }
+            "publication Git directory unavailable" => "Not published: Git directory unavailable",
+            "publication Git directory differs from materialized checkout" => {
+                "Not published: Git directory mismatch"
+            }
+            "publication Git root differs from materialized checkout" => {
+                "Not published: Git root mismatch"
+            }
+            "publication target observation invalid" => "Not published: invalid target observation",
+            "Repository provider did not return the requested ref" => {
+                "Not published: provider did not return the requested ref"
+            }
+            "Repository provider operation failed" => "Not published: provider operation failed",
+            "Repository provider rejected the operation-scoped authentication" => {
+                "Not published: provider rejected authentication"
+            }
+            "Repository provider operation exceeded the Runtime time limit" => {
+                "Not published: provider operation timed out"
+            }
+            "Repository provider operation could not be started" => {
+                "Not published: provider operation could not start"
+            }
+            "Repository provider response could not be captured"
+            | "Repository provider diagnostic could not be captured"
+            | "Repository provider operation status could not be observed" => {
+                "Not published: provider observation unavailable"
+            }
+            "Repository provider returned a non-UTF-8 ref observation" => {
+                "Not published: invalid provider ref response"
+            }
+            "Git Repository exceeds Runtime object or storage limits" => {
+                "Not published: Runtime object or storage limit exceeded"
+            }
+            "operation-scoped SSH credential and host-trust authority has expired" => {
+                "Not published: SSH access expired"
+            }
+            "operation-scoped SSH credential or host-trust authority is invalid" => {
+                "Not published: invalid SSH access"
+            }
+            "operation-scoped Repository access could not be prepared" => {
+                "Not published: repository access preparation failed"
+            }
+            "Publication requires Repository write access" => {
+                "Not published: current repository write access required"
+            }
+            "Repository SSH access authority does not match the requested Repository source"
+            | "SSH Repository source does not match the operation-scoped host-trust authority" => {
+                "Not published: repository access binding mismatch"
+            }
+            "A filesystem resource is busy or changed during removal. Release the resource and retry." => {
+                "Not published: Workdir resource busy or changed"
+            }
+            "working directory working_directory is not active"
+            | "working directory working_directory was not found"
+            | "working directory working_directory record is invalid; backend-private path details were omitted" => {
+                "Not published: Workdir binding unavailable"
+            }
+            "Runtime-managed Repository SSH agent could not be created" => {
+                "Not published: SSH agent creation failed"
+            }
+            "Runtime-managed Repository SSH agent could not be started" => {
+                "Not published: SSH agent startup failed"
+            }
+            "Runtime-managed Repository SSH agent is unavailable" => {
+                "Not published: SSH agent unavailable"
+            }
+            "Runtime-managed Repository SSH agent rejected credential material" => {
+                "Not published: SSH agent rejected credentials"
+            }
+            "Repository SSH access URI is invalid" => "Not published: invalid SSH access URI",
+            "Repository SSH broker could not be prepared" => {
+                "Not published: SSH broker preparation failed"
+            }
+            "Repository SSH broker client could not be resolved" => {
+                "Not published: SSH broker client unavailable"
+            }
+            _ => "Not published: Runtime declined publication",
+        }),
+        RepositoryPublicationOutcome::Unknown {} => {
+            Err("Publication unknown: provider could not confirm the outcome")
+        }
+    }
+}
+
+pub(super) fn advance(
+    api: &WorkspaceApi,
+    store: &MergeRequestStore,
+    mr_id: &str,
+    approval: &str,
+) -> ReviewPublicationState {
+    let operation = format!("mr-publication-{}", Uuid::now_v7());
+    let reason = match publish(api, store, mr_id, operation.clone(), approval) {
+        Ok(state) => return state,
+        Err(reason) => reason,
+    };
+    let diagnostic = format!(
+        "Automatic Git publication did not complete with confirmed MR evidence. Operation {operation}, approval {approval}: {reason}. Check ShowMergeRequest and provider evidence; do not repush or reapprove to check the outcome."
+    );
+    let comment_confirmed = store
+        .record_publication_problem(api.workspace_id(), mr_id, &diagnostic, Utc::now())
+        .is_ok();
+    ReviewPublicationState::Unconfirmed {
+        diagnostic,
+        comment_confirmed,
     }
 }
 
@@ -477,39 +785,236 @@ impl Drop for TargetUse {
     }
 }
 
-pub(super) fn advance(api: &WorkspaceApi, mr_id: &str) -> ApiResult<()> {
-    let store = merge_request_store(api, api.workspace_id())?;
-    let mr = store.get_by_id(api.workspace_id(), mr_id)?;
-    if !matches!(
-        mr.state,
-        merge_request::MergeRequestState::Integration { .. }
-    ) {
-        return Ok(());
-    }
-    let Some(approval) = mr.thread.iter().rev().find_map(|e| match e {
-        merge_request::MergeRequestThreadEvent::Review(r)
-            if r.decision == merge_request::ReviewDecision::Approve
-                && mr
-                    .effective_review(&r.subject_ref)
-                    .is_some_and(|current| current.event_id == r.event_id) =>
-        {
-            Some(r)
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn missing_ref_reply_is_distinct_from_unavailability_without_disclosing_unknown_details() {
+        for (code, expected) in [
+            (
+                "working_directory_repository_agent_failed",
+                "Not dispatched: SSH agent preparation failed",
+            ),
+            (
+                "working_directory_repository_agent_unavailable",
+                "Not dispatched: SSH agent unavailable",
+            ),
+            (
+                "working_directory_repository_access_setup_failed",
+                "Not dispatched: repository access preparation failed",
+            ),
+            (
+                "working_directory_repository_access_expired",
+                "Not dispatched: SSH access expired",
+            ),
+            (
+                "working_directory_repository_agent_failed:private",
+                "unconfirmed",
+            ),
+            (
+                "source_ref_not_found",
+                "Not dispatched: provider did not return the requested source ref",
+            ),
+            (
+                "repository_ref_not_found",
+                "Not dispatched: provider did not return the requested target ref",
+            ),
+            (
+                "source_ref_provider_unavailable",
+                "Not dispatched: source provider unavailable",
+            ),
+            (
+                "repository_ref_provider_unavailable",
+                "Not dispatched: target provider unavailable",
+            ),
+            ("repository_ref_not_found:private", "unconfirmed"),
+        ] {
+            let error = Error::RuntimeOperationFailed {
+                runtime_id: "private".into(),
+                code: code.into(),
+                message: "private".into(),
+            };
+            assert_eq!(observation_problem(error.into(), "unconfirmed"), expected);
         }
-        _ => None,
-    }) else {
-        return Ok(());
-    };
-    if let Err(error) = publish(
-        api,
-        mr_id,
-        format!("mr-publication-{}", Uuid::now_v7()),
-        approval.event_id.clone(),
-    ) {
-        let body = format!(
-            "Automatic Git publication did not complete the MR: {}\n\nNo automatic retry is scheduled. Reread the MR, current authority and remote target; the Subject decides the next action through the ordinary workflow.",
-            error.error
-        );
-        store.record_publication_problem(api.workspace_id(), mr_id, &body, Utc::now())?;
     }
-    Ok(())
+
+    #[test]
+    fn unavailable_workdir_does_not_disclose_unrecognized_codes_or_messages() {
+        for code in [
+            "merge_request_source_workdir_missing",
+            "source_workdir_repository_mismatch",
+        ] {
+            let conflict = MergeRequestError::Conflict(format!("{code}: private"));
+            assert_eq!(
+                workdir_problem(conflict.into()),
+                "Not dispatched: no usable source connection"
+            );
+        }
+        let unknown = MergeRequestError::Conflict("private".into());
+        assert_eq!(
+            workdir_problem(unknown.into()),
+            "Not dispatched: Workdir unavailable"
+        );
+        let error = Error::RuntimeOperationFailed {
+            runtime_id: "private".into(),
+            code: "source_workdir_dirty-private".into(),
+            message: "private".into(),
+        };
+        assert_eq!(
+            workdir_problem(error.into()),
+            "Not dispatched: Workdir observation unavailable"
+        );
+        assert_eq!(
+            workdir_problem(Error::WorkspacePermissionDenied("private".into()).into()),
+            "Not dispatched: Workdir unavailable"
+        );
+    }
+
+    #[test]
+    fn lost_reply_wrong_binding_and_wrong_target_never_confirm_the_publication() {
+        let binding = RepositoryPublicationBinding {
+            workspace_id: "W".into(),
+            merge_request_id: "MR".into(),
+            operation_id: "attempt".into(),
+            repository_id: "R".into(),
+            repository_source_fingerprint: "private".into(),
+            target: "refs/heads/main".into(),
+            source: "approved".into(),
+            approval_event_id: "approval".into(),
+            owner_operation_id: "owner".into(),
+            worker: RuntimeWorkerRef::new("runtime", "worker"),
+            working_directory_id: "workdir".into(),
+            connection_id: "private".into(),
+            alias: workdir::WorkdirAttachmentAlias::new("source").unwrap(),
+            target_before: "base".into(),
+        };
+        let reply = |target: &str| RepositoryPublicationResult {
+            binding: binding.clone(),
+            outcome: RepositoryPublicationOutcome::Published {
+                target_after: target.into(),
+                observed_at_epoch_seconds: 42,
+            },
+        };
+        for (reason, expected) in [
+            (
+                "Runtime-managed Repository SSH agent could not be created",
+                "Not published: SSH agent creation failed",
+            ),
+            (
+                "Runtime-managed Repository SSH agent could not be started",
+                "Not published: SSH agent startup failed",
+            ),
+            (
+                "Runtime-managed Repository SSH agent is unavailable",
+                "Not published: SSH agent unavailable",
+            ),
+            (
+                "Runtime-managed Repository SSH agent rejected credential material",
+                "Not published: SSH agent rejected credentials",
+            ),
+            (
+                "Runtime-managed Repository SSH agent could not be started: private",
+                "Not published: Runtime declined publication",
+            ),
+            (
+                "Git Repository exceeds Runtime object or storage limits",
+                "Not published: Runtime object or storage limit exceeded",
+            ),
+            (
+                "operation-scoped SSH credential and host-trust authority has expired",
+                "Not published: SSH access expired",
+            ),
+            (
+                "operation-scoped SSH credential or host-trust authority is invalid",
+                "Not published: invalid SSH access",
+            ),
+            (
+                "operation-scoped Repository access could not be prepared",
+                "Not published: repository access preparation failed",
+            ),
+            (
+                "operation-scoped Repository access could not be prepared: private",
+                "Not published: Runtime declined publication",
+            ),
+            (
+                "Repository provider did not return the requested ref",
+                "Not published: provider did not return the requested ref",
+            ),
+            (
+                "Repository provider operation failed",
+                "Not published: provider operation failed",
+            ),
+            (
+                "Repository provider did not return the requested ref: private",
+                "Not published: Runtime declined publication",
+            ),
+            (
+                "Current Repository credentials could not be resolved",
+                "Not published: repository credential resolution failed",
+            ),
+            (
+                "Publication preflight or required Worker/Workdir resource unavailable",
+                "Not published: preflight or required Worker/Workdir resource unavailable",
+            ),
+            (
+                "publication requires current Repository write access",
+                "Not published: current repository write access required",
+            ),
+            (
+                "publication is not a fast-forward from expected target",
+                "Not published: fast-forward from expected target not established",
+            ),
+            (
+                "publication target changed from expected before",
+                "Not published: target changed before push",
+            ),
+            (
+                "publication target changed from expected before: private-canary",
+                "Not published: Runtime declined publication",
+            ),
+        ] {
+            let rejected = RepositoryPublicationResult {
+                binding: binding.clone(),
+                outcome: RepositoryPublicationOutcome::NotPublished {
+                    reason: reason.into(),
+                },
+            };
+            assert_eq!(confirm(&binding, Ok(rejected)), Err(expected));
+        }
+        let mut foreign = reply("approved");
+        foreign.binding.target = "refs/heads/other".into();
+        assert_eq!(
+            confirm(&binding, Ok(foreign)),
+            Err("Publication unknown: response binding mismatch")
+        );
+        assert_eq!(
+            confirm(&binding, Ok(reply("other"))),
+            Err("Publication unknown: target mismatch")
+        );
+        use crate::hosts::PublicationDispatchError as Failure;
+        for (failure, expected) in [
+            (
+                Failure::RuntimeUnavailable,
+                "Not dispatched: Runtime unavailable",
+            ),
+            (
+                Failure::PreparationFailed,
+                "Not dispatched: publication request preparation failed",
+            ),
+            (
+                Failure::AuthorizationFailed,
+                "Not dispatched: Runtime authorization failed",
+            ),
+            (
+                Failure::BindingMismatch,
+                "Publication unknown: response binding mismatch",
+            ),
+            (
+                Failure::ResponseUnavailable,
+                "Publication unknown: response unavailable",
+            ),
+        ] {
+            assert_eq!(confirm(&binding, Err(failure)), Err(expected));
+        }
+    }
 }

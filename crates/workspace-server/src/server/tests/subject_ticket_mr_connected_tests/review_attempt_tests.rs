@@ -98,7 +98,8 @@ fn duplicate_refused(request: &agen::llm_client::Request) -> bool {
 
 #[derive(Clone)]
 struct AttemptModel {
-    reject_publication: bool,
+    duplicate_control: bool,
+    problem: Option<(&'static str, bool)>,
     finished: tokio::sync::mpsc::Sender<std::result::Result<Value, String>>,
     emitted: Arc<Mutex<bool>>,
 }
@@ -321,8 +322,11 @@ impl AttemptModel {
             assert_eq!(serde_json::to_value(&returned.review).unwrap(), canonical);
             assert_saved(&saved, persisted, decision, ReviewSnapshotState::Unknown);
             assert_saved(&after, persisted, decision, ReviewSnapshotState::Current);
-            assert!(duplicate_refused(request));
+            if self.duplicate_control {
+                assert!(duplicate_refused(request));
+            }
             assert_eq!(attempt(&after).verdict, attempt(&saved).verdict);
+
             let publication: server_api::ReviewPublicationState =
                 serde_json::from_value(saved["publication"].clone()).unwrap();
             if first {
@@ -331,8 +335,24 @@ impl AttemptModel {
                     server_api::ReviewPublicationState::NotRequested
                 );
                 assert!(events_of(&after, "merge").is_empty());
-            } else if self.reject_publication {
-                assert_eq!(publication, server_api::ReviewPublicationState::Unconfirmed);
+            } else if let Some((reason, saved_comment)) = self.problem {
+                let server_api::ReviewPublicationState::Unconfirmed {
+                    diagnostic,
+                    comment_confirmed,
+                } = publication
+                else {
+                    panic!("unexpected completion")
+                };
+                assert!(diagnostic.contains(reason), "{diagnostic}");
+                assert!(diagnostic.contains(persisted["event_id"].as_str().unwrap()));
+                assert!(!diagnostic.contains("private-storage-detail"));
+                assert_eq!(comment_confirmed, saved_comment);
+                assert_eq!(
+                    events_of(&after, "comment")
+                        .iter()
+                        .any(|event| event["body"] == diagnostic),
+                    saved_comment
+                );
                 assert_ne!(after["state"]["kind"], "completed");
                 assert!(events_of(&after, "merge").is_empty());
             } else {
@@ -363,7 +383,9 @@ impl AttemptModel {
             );
             return done();
         }
-        if duplicate_refused(request) {
+        if (!self.duplicate_control && success(request, "attempt-review-save").is_some())
+            || (self.duplicate_control && duplicate_refused(request))
+        {
             return call(
                 request,
                 "attempt-review-after",
@@ -488,20 +510,21 @@ impl agen::llm_client::LlmClient for AttemptModel {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 8)]
 async fn unchanged_snapshot_new_formal_request_saves_approval_after_changes_and_input_correction() {
-    run_attempts(false, false).await;
+    run_attempts(false, false, true).await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 8)]
 async fn publication_rejection_keeps_saved_approval_and_refuses_duplicate_verdict() {
-    run_attempts(true, false).await;
+    run_attempts(true, false, true).await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 8)]
 async fn target_only_movement_preserves_saved_approval_and_current_attempt_snapshot() {
-    run_attempts(true, true).await;
+    run_attempts(true, true, true).await;
 }
 
 struct AttemptFixture {
+    subject: String,
     ticket: String,
     root: PathBuf,
     source: String,
@@ -609,7 +632,7 @@ async fn launch_fixture(
         { namespace = "filesystem"; keys = ["filesystem.read", "filesystem.write"]; },
         { namespace = "bash"; keys = ["bash.execute"]; },
         { namespace = "ticket"; keys = ["ticket.read", "ticket.relation.read"]; },
-        { namespace = "merge_request"; keys = ["merge_request.open", "merge_request.read", "merge_request.readiness", "merge_request.review", "merge_request.publish"]; },
+        { namespace = "merge_request"; keys = ["merge_request.open", "merge_request.read", "merge_request.readiness", "merge_request.review", "merge_request.publish", "merge_request.complete"]; },
         { namespace = "worker"; keys = ["worker.list"]; }
     ]; }"#,
     );
@@ -635,6 +658,7 @@ async fn launch_fixture(
     .await;
     assert_eq!(sent["delivery"]["state"], "accepted");
     AttemptFixture {
+        subject,
         ticket,
         root,
         source,
@@ -643,17 +667,22 @@ async fn launch_fixture(
     }
 }
 
-async fn run_attempts(reject_publication: bool, move_target: bool) {
+async fn run_attempts(reject_publication: bool, move_target: bool, duplicate_control: bool) {
     crate::restore_test_environment::require_restore_test_environment();
     let (finished, mut completion) = tokio::sync::mpsc::channel(1);
     let h = ConnectedWorkerHarness::start(AttemptModel {
-        reject_publication,
+        duplicate_control,
+        problem: reject_publication.then_some((
+            "Not published: Git rejected the exact publication ref",
+            true,
+        )),
         finished,
         emitted: Default::default(),
     })
     .await;
     let AttemptFixture {
-        ticket,
+        subject: _,
+        ticket: _,
         root,
         source,
         baseline,
@@ -853,4 +882,380 @@ async fn run_attempts(reject_publication: bool, move_target: bool) {
     assert_eq!(git(&root, &["rev-parse", "HEAD"]), source);
     assert!(git(&root, &["status", "--porcelain"]).is_empty());
     assert_eq!(historical_publications(&h), historical);
+}
+
+// Local Git + SQLite: a blocked comment must not gate a merge. If both
+// writes fail, only the original submission can still report the confirmed update.
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+async fn confirmed_target_survives_merge_and_diagnostic_write_failures() {
+    crate::restore_test_environment::require_restore_test_environment();
+    for (fail_merge, fail_comment) in [(false, true), (true, false), (true, true)] {
+        let (finished, mut completion) = tokio::sync::mpsc::channel(1);
+        let h = ConnectedWorkerHarness::start(AttemptModel {
+            duplicate_control: false,
+            problem: fail_merge.then_some((
+                "Target confirmed at approved source; merge recording failed",
+                !fail_comment,
+            )),
+            finished,
+            emitted: Default::default(),
+        })
+        .await;
+        let store = merge_request_store(&h.api, TEST_WORKSPACE_ID).unwrap();
+        let db = rusqlite::Connection::open(&h.api.config.database_path).unwrap();
+        for (blocked, kind) in [(fail_merge, "merge"), (fail_comment, "comment")] {
+            if blocked {
+                db.execute_batch(&format!("CREATE TRIGGER fail_{kind} BEFORE INSERT ON merge_request_thread_events WHEN NEW.kind='{kind}' AND EXISTS (SELECT 1 FROM merge_request_thread_events WHERE kind='review' AND merge_request_id=NEW.merge_request_id) BEGIN SELECT RAISE(ABORT,'private-storage-detail'); END;")).unwrap();
+            }
+        }
+        let fixture = launch_fixture(&h, false, None).await;
+        let shown = tokio::time::timeout(LIMIT, completion.recv())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        let id = shown["merge_request_id"].as_str().unwrap();
+        let read = ok(
+            &h,
+            "GET",
+            &format!("/api/w/{TEST_WORKSPACE_ID}/merge-requests/{id}?view=detail"),
+            Value::Null,
+        )
+        .await;
+        assert_eq!(read["target"]["ref"], fixture.source);
+        assert!(!read.to_string().contains("private-storage-detail"));
+        let mr = store.get_by_id(TEST_WORKSPACE_ID, id).unwrap();
+        assert_eq!(mr.state.is_completed(), !fail_merge);
+        let saved = serde_json::to_value(mr).unwrap();
+        assert_eq!(events_of(&saved, "review_requested").len(), 2);
+        assert_eq!(events_of(&saved, "review").len(), 2);
+        assert_eq!(events_of(&saved, "merge").len(), usize::from(!fail_merge));
+        assert_eq!(
+            events_of(&saved, "comment")
+                .iter()
+                .filter(|e| e["body"]
+                    .as_str()
+                    .unwrap()
+                    .contains("Automatic Git publication"))
+                .count(),
+            usize::from(fail_merge && !fail_comment)
+        );
+        assert_eq!(
+            git(
+                h._dir.path(),
+                &["rev-parse", &format!("refs/heads/{FULL_TARGET}")]
+            ),
+            fixture.source
+        );
+        // Once storage is available again, the signed completion route can
+        // record the existing Git result. Replay rechecks current authority.
+        if fail_merge && fail_comment {
+            db.execute_batch("DROP TRIGGER fail_merge; DROP TRIGGER fail_comment;")
+                .unwrap();
+            let path = format!("/api/w/{TEST_WORKSPACE_ID}/merge-requests/{id}/complete");
+            let owner = &shown["worker_assignment"];
+            let coder = RuntimeWorkerRef::new(
+                owner["worker"]["runtime_id"].as_str().unwrap(),
+                owner["worker"]["worker_id"].as_str().unwrap(),
+            );
+            let completion = json!({
+                "operation_id":"record-existing-target",
+                "expected_owner_operation_id":owner["operation_id"],
+                "approval_event_id":events_of(&saved,"review")[1]["event_id"],
+                "expected_source_ref":fixture.source,
+            });
+            let record = || {
+                connected_authorization_post(
+                    &h.backend_url,
+                    &h.identity,
+                    &coder,
+                    &path,
+                    &completion,
+                )
+            };
+            let (status, result) = record().await;
+            assert_eq!(status, StatusCode::OK, "{result}");
+            let (status, replay) = record().await;
+            assert_eq!(status, StatusCode::OK, "{replay}");
+            let recorded = store.get_by_id(TEST_WORKSPACE_ID, id).unwrap();
+            let event = recorded.merged_result().unwrap();
+            assert_eq!(result["event_id"], event.event_id);
+            assert_eq!(replay["event_id"], event.event_id);
+            assert_eq!(event.target_ref_after, fixture.source);
+            super::super::super::chat_tests::adopt_subject_policy(
+                &h.api,
+                &h.owner,
+                &fixture.subject,
+                "{}",
+                "{}",
+            )
+            .await;
+            let (status, error) = record().await;
+            assert!(
+                status.is_client_error(),
+                "revoked completion replay: {status} {error}"
+            );
+        }
+        assert_eq!(
+            fs::read_to_string(h._dir.path().join(".git/attempt-target-push-count")).unwrap(),
+            "attempt\n"
+        );
+    }
+}
+
+// Unlike the verdict-rejection controls, exercise publication recovery with
+// no duplicate submission. Each fixture owns its own DB and bare target.
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+async fn automatic_publication_reconciles_success_and_rejection_without_resubmission() {
+    run_attempts(false, false, false).await;
+    run_attempts(true, true, false).await;
+}
+
+// Observe the actual attachment locks on the Runtime side of the HTTP calls.
+// Discard one successful response only after Git has returned to the router.
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+async fn publication_fences_attachment_changes_through_the_runtime_reply() {
+    use axum::response::IntoResponse;
+    use runtime_api::{
+        RUNTIME_ROUTE_REPOSITORY_PUBLICATIONS_PUBLISH as PUBLISH,
+        RUNTIME_ROUTE_REPOSITORY_REFS_OBSERVE as OBSERVE,
+    };
+    use std::{collections::HashMap, sync::OnceLock};
+    type Locks = Arc<Mutex<HashMap<RuntimeWorkerRef, Arc<tokio::sync::Mutex<()>>>>>;
+    crate::restore_test_environment::require_restore_test_environment();
+    #[derive(Clone, Copy, PartialEq)]
+    enum Fault {
+        None,
+        StaleBinding,
+        LostReply,
+        RemoteError,
+    }
+    for (reject, fault, expected) in [
+        (false, Fault::None, None),
+        (
+            true,
+            Fault::None,
+            Some((
+                "Not published: Git rejected the exact publication ref",
+                true,
+            )),
+        ),
+        (
+            false,
+            Fault::StaleBinding,
+            Some(("Not dispatched: Runtime authorization failed", true)),
+        ),
+        (
+            false,
+            Fault::LostReply,
+            Some(("Publication unknown: response unavailable", true)),
+        ),
+        (
+            false,
+            Fault::RemoteError,
+            Some(("Publication unknown: response unavailable", true)),
+        ),
+    ] {
+        let (finished, mut completion) = tokio::sync::mpsc::channel(1);
+        let database = Arc::new(OnceLock::<PathBuf>::new());
+        let registry = Arc::new(OnceLock::<Locks>::new());
+        let probes = Arc::new(Mutex::new(Vec::new()));
+        let model = AttemptModel {
+            duplicate_control: false,
+            problem: expected,
+            finished,
+            emitted: Default::default(),
+        };
+        let h = ConnectedWorkerHarness::start_prepared_layers(model, None, |r| r, |_| {}, {
+            let database = database.clone();
+            let registry = registry.clone();
+            let probes = probes.clone();
+            move |router| {
+                router.layer(axum::middleware::from_fn(
+                    move |req: axum::extract::Request, next: axum::middleware::Next| {
+                        let database = database.clone();
+                        let registry = registry.clone();
+                        let probes = probes.clone();
+                        async move {
+                            let path = req.uri().path().to_owned();
+                            let reply = next.run(req).await;
+                            if matches!(path.as_str(), OBSERVE | PUBLISH)
+                                && let Some(locks) = registry.get()
+                            {
+                                let held = locks
+                                    .lock()
+                                    .unwrap()
+                                    .iter()
+                                    .filter_map(|(worker, lock)| {
+                                        lock.try_lock().is_err().then_some(worker.clone())
+                                    })
+                                    .collect::<Vec<_>>();
+                                probes.lock().unwrap().push((path.clone(), held));
+                            }
+                            if path == OBSERVE && reply.status().is_success()
+                                && let Some(database) = database.get()
+                            {
+                                // Replace the connection after observing the approved target,
+                                // before the Backend can sign the publication request.
+                                let (parts, body) = reply.into_parts();
+                                let bytes = axum::body::to_bytes(body, 65536).await.unwrap();
+                                let observed: Value = serde_json::from_slice(&bytes).unwrap();
+                                if observed["selector"].as_str().unwrap().ends_with(FULL_TARGET) {
+                                    let db = rusqlite::Connection::open(database).unwrap();
+                                    db.execute("UPDATE workspace_runtime_bindings
+                                        SET binding_id='private-replacement:' || binding_id
+                                        WHERE workspace_id=?1 AND binding_id NOT LIKE 'private-replacement:%'
+                                        AND (SELECT count(*) FROM merge_request_thread_events WHERE kind='review')=2
+                                        AND (SELECT kind FROM merge_request_thread_events ORDER BY sequence DESC LIMIT 1)='review'", [TEST_WORKSPACE_ID]).unwrap();
+                                }
+                                return axum::response::Response::from_parts(parts, axum::body::Body::from(bytes));
+                            }
+                            if path == PUBLISH {
+                                match fault {
+                                    Fault::LostReply => return StatusCode::BAD_GATEWAY.into_response(),
+                                    Fault::RemoteError => return (StatusCode::BAD_GATEWAY, axum::Json(json!({"error": {
+                                        "code": "workspace_runtime_authorization_stale",
+                                        "message": "private-remote-detail"
+                                    }}))).into_response(),
+                                    _ => {}
+                                }
+                            }
+                            reply
+                        }
+                    },
+                ))
+            }
+        })
+        .await;
+        assert!(registry.set(h.api.workdir_session_locks.clone()).is_ok());
+        if fault == Fault::StaleBinding {
+            let _ = merge_request_store(&h.api, TEST_WORKSPACE_ID).unwrap();
+            database.set(h.api.config.database_path.clone()).unwrap();
+            // Restore the fixture for the signed Show following submission.
+            rusqlite::Connection::open(database.get().unwrap()).unwrap().execute_batch(
+                "CREATE TRIGGER restore_binding AFTER INSERT ON merge_request_thread_events
+                    WHEN NEW.kind='comment' BEGIN
+                    UPDATE workspace_runtime_bindings SET binding_id=substr(binding_id, length('private-replacement:')+1)
+                    WHERE binding_id LIKE 'private-replacement:%'; END;"
+            ).unwrap();
+        }
+        let fixture = launch_fixture(&h, reject, None).await;
+        let shown = tokio::time::timeout(LIMIT, completion.recv())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        let owner = &shown["worker_assignment"]["worker"];
+        let worker = RuntimeWorkerRef::new(
+            owner["runtime_id"].as_str().unwrap(),
+            owner["worker_id"].as_str().unwrap(),
+        );
+        let probes = probes.lock().unwrap();
+        assert_eq!(events_of(&shown, "review").len(), 2);
+        assert!(!shown.to_string().contains("private-remote-detail"));
+        assert!(!shown.to_string().contains("private-replacement"));
+        if fault == Fault::StaleBinding {
+            assert_eq!(shown["target"]["ref"], fixture.baseline);
+            assert!(!probes.iter().any(|(path, _)| path == PUBLISH));
+            continue;
+        }
+        assert_eq!(probes.iter().filter(|(path, _)| path == PUBLISH).count(), 1);
+        let index = probes.iter().position(|(path, _)| path == PUBLISH).unwrap();
+        // The last provider read before publication is the target observation
+        // after source resolution. No connection change can start at either point.
+        assert_eq!(probes[index - 1].0, OBSERVE);
+        assert!(probes[index - 1].1.contains(&worker));
+        assert!(probes[index].1.contains(&worker));
+        assert!(
+            current_worker_session_lock(&h.api, &worker)
+                .try_lock_owned()
+                .is_ok()
+        );
+        if matches!(fault, Fault::LostReply | Fault::RemoteError) {
+            assert_eq!(shown["target"]["ref"], fixture.source);
+            assert!(events_of(&shown, "merge").is_empty());
+        }
+    }
+}
+
+// Change only the local checkout after the second grant, before the approval
+// POST. A clean remote source alone must not cause a Runtime publication.
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+async fn changed_checkout_preserves_the_preflight_reason_without_dispatch() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    crate::restore_test_environment::require_restore_test_environment();
+    for (dirty, reason) in [
+        (true, "Not dispatched: source Workdir not confirmed clean"),
+        (
+            false,
+            "Not dispatched: source Workdir selector or HEAD mismatch",
+        ),
+    ] {
+        let (finished, mut completion) = tokio::sync::mpsc::channel(1);
+        let model = AttemptModel {
+            duplicate_control: false,
+            problem: Some((reason, true)),
+            finished,
+            emitted: Default::default(),
+        };
+        let posts = Arc::new(AtomicUsize::new(0));
+        let publishes = Arc::new(AtomicUsize::new(0));
+        let (arrived, mut approval) = tokio::sync::mpsc::channel(1);
+        let h = ConnectedWorkerHarness::start_prepared_layers(
+            model,
+            None,
+            move |router| {
+                router.layer(axum::middleware::from_fn(
+                    move |req: axum::extract::Request, next: axum::middleware::Next| {
+                        let posts = posts.clone();
+                        let arrived = arrived.clone();
+                        async move {
+                            if req.method() == axum::http::Method::POST
+                                && req.uri().path().ends_with("/reviews")
+                                && posts.fetch_add(1, Ordering::SeqCst) == 1
+                            {
+                                let (release, ready) = tokio::sync::oneshot::channel();
+                                arrived.send(release).await.unwrap();
+                                tokio::time::timeout(LIMIT, ready).await.unwrap().unwrap();
+                            }
+                            next.run(req).await
+                        }
+                    },
+                ))
+            },
+            |_| {},
+            |router| {
+                let count = publishes.clone();
+                router.layer(axum::middleware::from_fn(
+                    move |req: axum::extract::Request, next: axum::middleware::Next| {
+                        if req.uri().path()
+                            == runtime_api::RUNTIME_ROUTE_REPOSITORY_PUBLICATIONS_PUBLISH
+                        {
+                            count.fetch_add(1, Ordering::SeqCst);
+                        }
+                        next.run(req)
+                    },
+                ))
+            },
+        )
+        .await;
+        let fixture = launch_fixture(&h, false, None).await;
+        let release = tokio::time::timeout(LIMIT, approval.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        if dirty {
+            fs::write(fixture.root.join("untracked.txt"), "dirty").unwrap();
+        } else {
+            git(&fixture.root, &["switch", "-c", "wrong-selector"]);
+        }
+        release.send(()).unwrap();
+        let shown = tokio::time::timeout(LIMIT, completion.recv())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        assert_eq!(shown["target"]["ref"], fixture.baseline);
+        assert_eq!(publishes.load(Ordering::SeqCst), 0);
+    }
 }

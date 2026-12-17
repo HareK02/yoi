@@ -514,6 +514,15 @@ async fn mr_query_http_checks_collection_and_item_permissions_and_authenticated_
     assert_eq!(status, StatusCode::OK, "{detail}");
     assert!(detail.get("publications").is_none());
     f.seed_saved_policy(vec![query_permission], vec![]);
+    for path in [
+        detail_path.clone(),
+        detail_path.replace("query-mr", "missing-mr"),
+        detail_path.replace("?view=summary", "/thread"),
+    ] {
+        let (status, denied) = response(&f.api, send(&path)).await;
+        assert_eq!(status, StatusCode::FORBIDDEN);
+        assert!(!denied.to_string().contains("Workdir unavailable"));
+    }
     let (status, denied) = response(&f.api, send(&listing)).await;
     assert_eq!(status, StatusCode::FORBIDDEN, "{denied}");
     assert!(

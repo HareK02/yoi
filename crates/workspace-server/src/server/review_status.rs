@@ -50,25 +50,13 @@ pub(super) fn rejection(status: merge_request::ReviewAttemptStatus) -> ApiError 
 pub(super) fn submission_response(
     api: &WorkspaceApi,
     store: &merge_request::MergeRequestStore,
-    workspace_id: &str,
     merge_request_id: &str,
     event: merge_request::ReviewEvent,
 ) -> ApiResult<server_api::ReviewSubmissionResponse> {
     // This is a committed fact, even if subsequent publication or its record fails.
     let review_attempt = merge_request::ReviewAttemptStatus::saved(&event);
     let publication = if event.decision == merge_request::ReviewDecision::Approve {
-        // advance already owns publication failure comments/notification. A failure
-        // after review commit must not erase the saved verdict from this response.
-        let advanced = mr_publication::advance(api, merge_request_id);
-        match (advanced, store.get_by_id(workspace_id, merge_request_id)) {
-            (Ok(()), Ok(mr)) => match mr.merged_result() {
-                Ok(merge) => server_api::ReviewPublicationState::Completed {
-                    merge_event_id: merge.event_id.clone(),
-                },
-                Err(_) => server_api::ReviewPublicationState::Unconfirmed,
-            },
-            _ => server_api::ReviewPublicationState::Unconfirmed,
-        }
+        mr_publication::advance(api, store, merge_request_id, &event.event_id)
     } else {
         server_api::ReviewPublicationState::NotRequested
     };

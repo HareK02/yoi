@@ -624,7 +624,15 @@ async fn ordinary_subject_explicit_coder_review_publishes_mr_and_preserves_unrev
         "completion requires current Coder authority: {error}"
     );
     // Nor does a Backend advance invent approval or move the target.
-    mr_publication::advance(&h.api, mr_id).unwrap();
+    assert_eq!(
+        mr_publication::advance(
+            &h.api,
+            &merge_request_store(&h.api, TEST_WORKSPACE_ID).unwrap(),
+            mr_id,
+            "absent"
+        ),
+        server_api::ReviewPublicationState::NotRequested
+    );
     let after = merge_request_store(&h.api, TEST_WORKSPACE_ID)
         .unwrap()
         .get_by_id(TEST_WORKSPACE_ID, mr_id)

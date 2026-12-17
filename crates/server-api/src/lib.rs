@@ -4306,6 +4306,7 @@ pub trait ServerApi {
     #[get("/api/w/{workspace_id}/merge-requests/{merge_request_id}", status = 200, error_status = 404, additional_error_statuses = [400, 401, 403, 500], bearer_auth = true, browser_auth = true)]
     async fn merge_request_show(
         &self,
+        #[extension] context: ServerRequestContext,
         #[path] workspace_id: String,
         #[path] merge_request_id: String,
         #[query] query: MergeRequestThreadQuery,
@@ -4321,6 +4322,7 @@ pub trait ServerApi {
     #[get("/api/w/{workspace_id}/merge-requests/{id}/thread", status = 200, error_status = 400, additional_error_statuses = [401, 403, 404, 500], bearer_auth = true, browser_auth = true)]
     async fn merge_request_thread(
         &self,
+        #[extension] context: ServerRequestContext,
         #[path] workspace_id: String,
         #[path] id: String,
         #[query] query: MergeRequestThreadQuery,
@@ -9724,7 +9726,10 @@ pub enum ReviewPublicationState {
     },
     /// No completion was confirmed here. Read the MR and its failure comments;
     /// do not infer failure, retry publication, or submit the verdict again.
-    Unconfirmed,
+    Unconfirmed {
+        diagnostic: String,
+        comment_confirmed: bool,
+    },
 }
 
 merge_request_event!(ReviewRevokedEvent {
@@ -15392,12 +15397,18 @@ mod tests {
             "review_attempt":{"request_event_id":"request", "subject_ref":"source",
                 "verdict":{"state":"saved","event_id":"verdict","decision":"approve"},
                 "grant":"consumed", "snapshot":"unknown", "next_action":"do_not_resubmit"},
-            "publication":{"state":"unconfirmed"}
+            "publication":{"state":"unconfirmed","diagnostic":"Target confirmed; merge record failed", "comment_confirmed":false}
         });
         let typed: ReviewSubmissionResponse = serde_json::from_value(response.clone()).unwrap();
         assert_eq!(serde_json::to_value(&typed).unwrap(), response);
         assert_eq!(typed.review.event_id, "verdict");
-        assert_eq!(typed.publication, ReviewPublicationState::Unconfirmed);
+        assert!(matches!(
+            typed.publication,
+            ReviewPublicationState::Unconfirmed {
+                comment_confirmed: false,
+                ..
+            }
+        ));
         assert!(matches!(
             typed.review_attempt.verdict,
             ReviewVerdictState::Saved { .. }
