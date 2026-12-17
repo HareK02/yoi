@@ -51,10 +51,10 @@ impl ReportKind {
 pub(super) fn description(name: &str) -> &'static str {
     match name {
         "TicketImplementationResult" => {
-            "Report facts as the authenticated active Workspace Worker for this Ticket: an explicit handoff, result or blocker with kind, bounded body and optional retained MR/source evidence. Do not supply actor claims. The Host owns transport retry identity: retries of the same tool invocation and full input are idempotent; a new invocation is a new report. If the outcome is uncertain, reconcile saved evidence rather than blindly submitting a new invocation. Result and durable notification source commit together. No case closure, approval, Worker stop or integration occurs."
+            "Report facts as the authenticated active Workspace Worker for this Ticket: an explicit handoff, result or blocker with kind, bounded body and optional retained MR/source evidence. Do not supply actor claims. The Host owns transport retry identity: retries of the same tool invocation and full input are idempotent; a new invocation is a new report. If the outcome is unknown, retain the Host operation_key as evidence and do not resubmit. Result and durable notification source commit together. No case closure, approval, Worker stop or integration occurs."
         }
         "TicketImplementationResultQuery" => {
-            "Read one saved implementation result by Ticket and result_id from a result notification/receipt. Historical evidence is not a new request or approval; reread the current Ticket and MR before acting."
+            "Read one saved implementation result by Ticket and result_id from a receipt or notification. A failed read does not prove the report was not saved. Do not resubmit to check. Historical evidence is not a new request or approval; reread the current Ticket and MR before acting."
         }
         _ => unreachable!("unknown implementation report tool"),
     }
@@ -177,6 +177,7 @@ async fn execute_value(
                     .into(),
             )
         })?;
+    let origin;
     let operation = match command {
         Command::ImplementationResult(input) => {
             identity("ticket", &input.ticket)?;
@@ -188,6 +189,7 @@ async fn execute_value(
                 input.ticket, ctx.call_id
             );
             identity("operation_key", &operation_key)?;
+            origin = Origin::OperationKey(operation_key.clone());
             if input.body.trim().is_empty() || input.body.len() > 16384 || input.body.contains('\0')
             {
                 return Err(ToolError::InvalidArgument(
@@ -213,47 +215,48 @@ async fn execute_value(
                 },
             }
         }
-        Command::ImplementationResultQuery(input) => {
-            identity("ticket", &input.ticket)?;
-            identity("result_id", &input.result_id)?;
+        Command::ImplementationResultQuery(ImplementationResultQuery { ticket, result_id }) => {
+            identity("ticket", &ticket)?;
             authorize_ticket_target(
                 client.as_ref(),
                 "ticket.implementation_result.read",
-                &input.ticket,
+                &ticket,
             )?;
+            identity("result_id", &result_id)?;
+            origin = Origin::ResultId(result_id.clone());
             WorkspaceServerOperation::TicketImplementationResultGet {
-                ticket_id: input.ticket,
-                result_id: input.result_id,
+                ticket_id: ticket,
+                result_id,
             }
         }
     };
-    let response = client
-        .execute_server_operation(operation)
-        .map_err(|error| ToolError::ExecutionFailed(error.to_string()))?;
-    if !response.is_success() {
-        return Err(ToolError::ExecutionFailed(format!(
-            "Implementation report request failed with HTTP status {}: {}",
-            response.status,
-            response.body.chars().take(1024).collect::<String>()
-        )));
-    }
-    if response.body.len() > 1024 * 1024 {
-        return Err(ToolError::ExecutionFailed(
-            "Implementation report response exceeds 1 MiB".into(),
-        ));
-    }
-    // Decode the actual public DTO and serialize only its declared fields; no raw
-    // backend payload/credentials or alternative result authority reaches the model.
-    let decode = |error: serde_json::Error| {
-        ToolError::ExecutionFailed(format!(
-            "Invalid Backend implementation report response (outcome unknown after dispatch): {error}"
-        ))
+    let name = "Ticket implementation report";
+    let reply = Reply::tool(
+        client.execute_server_operation(operation.clone()),
+        Some(origin),
+        name,
+        1024 * 1024,
+    )?;
+    let receipt = reply.decode::<server_api::TicketImplementationResultReceipt>(name)?;
+    let matches = match operation {
+        WorkspaceServerOperation::TicketImplementationResult { request, .. } => {
+            request == receipt.request
+        }
+        WorkspaceServerOperation::TicketImplementationResultGet { result_id, .. } => {
+            receipt.result_id == result_id
+        }
+        _ => unreachable!("only implementation reports"),
     };
-    let content = serde_json::to_value(
-        serde_json::from_str::<server_api::TicketImplementationResultReceipt>(&response.body)
-            .map_err(decode)?,
-    )
-    .map_err(|error| ToolError::Internal(error.to_string()))?;
+    if !matches
+        || identity("result_id", &receipt.result_id).is_err()
+        || identity("operation_key", &receipt.request.operation_key).is_err()
+        || receipt.ticket_id.trim().is_empty()
+        || receipt.created_at.trim().is_empty()
+    {
+        return Err(ticket::tool::backend_error(name, reply.invalid()));
+    }
+    let content =
+        serde_json::to_value(receipt).map_err(|error| ToolError::Internal(error.to_string()))?;
     Ok(content)
 }
 
@@ -283,6 +286,9 @@ mod native_command_tests {
                 ReportKind::ImplementationResult => "ticket.implementation_result.write",
                 ReportKind::ImplementationResultQuery => "ticket.implementation_result.read",
             };
+            let mut response = response;
+            response["request"]["operation_key"] =
+                json!("ticket-implementation-result:T-743:host-call");
             let client = AuthorizedClient::new(response);
             let ctx = ToolExecutionContext::new("host-call", "batch", 0);
             assert!(

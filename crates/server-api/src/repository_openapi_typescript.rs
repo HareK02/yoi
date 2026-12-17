@@ -484,7 +484,7 @@ fn validate_ticket_browser_operations(
             method: "put",
             operation_id: "ticket_parent_set",
             request: Some("TicketParentSetRequest"),
-            successes: &[("200", "TicketParentLink")],
+            successes: &[("200", "TicketParentSetResponse")],
         },
         OperationContract {
             error: "RepositoryApiError",
@@ -596,7 +596,7 @@ fn validate_ticket_browser_operations(
             method: "post",
             operation_id: "ticket_case_update",
             request: Some("TicketCaseUpdateRequest"),
-            successes: &[("200", "TicketSummary")],
+            successes: &[("200", "TicketCaseResponse")],
         },
         OperationContract {
             error: "RepositoryApiError",
@@ -703,7 +703,10 @@ fn validate_ticket_browser_operations(
             successes: &[("200", "MergeRequestDetailResponse")],
         },
     ];
-    validate_operation_contracts(paths, &operations)
+    let mut roots = validate_operation_contracts(paths, &operations)?;
+    // Browsers consume the original summary without Worker-only receipt fields.
+    roots.insert("TicketSummary".into());
+    Ok(roots)
 }
 
 fn validate_repository_operations(

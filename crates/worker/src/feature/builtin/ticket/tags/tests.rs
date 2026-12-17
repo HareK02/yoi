@@ -27,14 +27,14 @@ impl WorkspaceClient for RecordingClient {
             let body: Value = serde_json::from_str(request.body.as_deref().unwrap()).unwrap();
             assert_eq!(Some(body), self.authorizations.lock().unwrap().pop_front());
             return Ok(WorkspaceResponse {
-                content_type: None,
+                content_type: Some("application/json".into()),
                 status: 200,
                 body: json!({"scope": null}).to_string(),
             });
         }
         self.requests.lock().unwrap().push(request);
         Ok(WorkspaceResponse {
-            content_type: None,
+            content_type: Some("application/json".into()),
             status: self.status,
             body: self.body.clone(),
         })
@@ -300,17 +300,26 @@ async fn classification_tools_require_backend_workspace_and_bound_list_results()
         (0..3).map(|_| expected_authorization("ticket.tag.list", None)),
     );
     let (_, tool) = definition(client.clone(), TagToolKind::List)();
-    for (input, expected) in [
-        (json!({}), 200),
-        (json!({"limit":2, "after":"a&b"}), 2),
-        (json!({"limit":0}), 0),
+    for input in [
+        json!({}),
+        json!({"limit":2,"after":"a&b"}),
+        json!({"limit":0}),
     ] {
-        let output = tool
+        let ToolError::ExecutionFailure(output) = tool
             .execute(&input.to_string(), ToolExecutionContext::direct())
             .await
-            .unwrap();
-        let value: Value = serde_json::from_str(output.content.as_deref().unwrap()).unwrap();
-        assert_eq!(value.as_array().unwrap().len(), expected);
+            .unwrap_err()
+        else {
+            panic!("missing list failure")
+        };
+        assert_eq!(
+            serde_json::from_str::<ticket::TicketResponseFailure>(
+                output.content.as_deref().unwrap()
+            )
+            .unwrap()
+            .cause,
+            ticket::TicketResponseCause::Oversized
+        );
     }
     assert!(client.authorizations.lock().unwrap().is_empty());
     let requests = client.requests.lock().unwrap();

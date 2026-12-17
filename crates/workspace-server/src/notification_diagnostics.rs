@@ -257,7 +257,7 @@ pub(super) fn page_with_connection(
             WHERE nf.workspace_id=s.workspace_id AND nf.delivery_id=d.delivery_id
               AND (nf.code GLOB 'before_send_*' OR nf.code IN ('runtime_rejected','runtime_unsupported'))
             ORDER BY nf.sequence DESC LIMIT 1
-        ) END
+        ) END, CASE WHEN s.ticket_id=?2 AND tk.resource_key IS NOT NULL THEN s.ticket_id END
         {joins}
         LEFT JOIN notification_source_preparation_failures pf ON pf.sequence=(SELECT MAX(p.sequence) FROM notification_source_preparation_failures p WHERE p.source_sequence=s.sequence)
         LEFT JOIN notification_requests r ON r.workspace_id=s.workspace_id AND r.delivery_id=d.delivery_id
@@ -327,6 +327,7 @@ pub(super) fn page_with_connection(
             source_id: format!("notification-source:{}", row.get::<_, i64>(0)?),
             source_event_id: bounded(row.get(1)?).unwrap_or_default(),
             event_kind: bounded(row.get(2)?).unwrap_or_default(),
+            matched_ticket_id: bounded(row.get(22)?),
             ticket: bounded(row.get(3)?),
             merge_request_id: bounded(row.get(4)?),
             job_id: bounded(row.get(5)?),

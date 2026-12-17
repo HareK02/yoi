@@ -339,7 +339,7 @@ pub(super) fn contract(op: &str) -> Contract {
         ),
         "case_update" => (
             "case_update",
-            "Record a case judgment against exact observed content/state/closure key. Only completed asserts fulfillment. Reopen does not reissue work. Keep the operation key and full input on an uncertain outcome; never automatically replay.",
+            "Record a case judgment against exact observed content/state/closure key. Only completed asserts fulfillment. Reopen does not reissue work. Acceptance and current observation are distinct. Check closure_history via read with current authority and the original operation key; never automatically replay.",
             vec![
                 group(
                     "observed",
@@ -415,7 +415,7 @@ pub(super) fn contract(op: &str) -> Contract {
         ),
         "implementation_result" => (
             "implementation_result",
-            "Publish a result, handoff or blocker with a Host-owned retry identity. This neither closes the case nor approves or integrates an MR; uncertain results are not automatically replayed.",
+            "Publish a result, handoff or blocker with a Host-owned retry identity. This neither closes the case nor approves or integrates an MR. If the outcome is unknown, retain the Host operation_key as evidence and do not resubmit.",
             vec![
                 p("kind", true, enumeration(&["handoff", "result", "blocker"])),
                 p("body", true, Shape::String),
@@ -436,7 +436,7 @@ pub(super) fn contract(op: &str) -> Contract {
         ),
         "implementation_result_query" => (
             "implementation_result_query",
-            "Read one retained result; it is historical evidence, not new execution authority.",
+            "Read historical evidence by result_id from a receipt or notification. A failed read does not prove the report was not saved. Do not resubmit to check.",
             vec![p("result_id", true, Shape::String)],
         ),
         "identity_search" => (

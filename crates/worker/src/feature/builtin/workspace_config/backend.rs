@@ -190,7 +190,10 @@ impl WorkspaceConfigBackend {
                 let cause = match &error {
                     WorkspaceClientError::Unavailable(_) => Cause::TransportUnavailable,
                     WorkspaceClientError::InvalidPath(_) => Cause::InvalidPath,
-                    WorkspaceClientError::Request(_) => Cause::Communication,
+                    WorkspaceClientError::ResponseTooLarge { .. }
+                    | WorkspaceClientError::InvalidResponseEncoding { .. }
+                    | WorkspaceClientError::ResponseInterrupted { .. }
+                    | WorkspaceClientError::Request(_) => Cause::Communication,
                     WorkspaceClientError::WorkerInput(_) => Cause::BackendRejected,
                     WorkspaceClientError::AuthorizationRejected { .. }
                     | WorkspaceClientError::AuthorizationFailed(_) => Cause::BackendRejected,
