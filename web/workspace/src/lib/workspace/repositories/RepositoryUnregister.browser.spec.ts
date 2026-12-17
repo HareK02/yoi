@@ -18,22 +18,22 @@ const detail = {
   item,
   source: "fixture",
 };
+const goto = vi.hoisted(() => vi.fn(async () => {}));
+vi.mock("$app/navigation", () => ({ goto }));
+vi.mock("$app/state", () => ({ navigating: { to: null } }));
 const props = () => ({
-  workspaceId: "workspace-a",
-  canManage: true,
-  displayedRegistration: detail.registration_id,
-  displayedKey: item.repository_key,
-  selectedKey: "unused",
-  locked: false,
-  onUnregistered: vi.fn(async () => {}),
-  onClose: vi.fn(),
+  workspaceId: detail.workspace_id,
+  authentication: "session-a",
+  canManage: () => true,
+  registration: detail.registration_id,
+  repositoryKey: item.repository_key,
 });
 const receipt = (
   request: { expected_registration_id: string; operation_key: string },
   outcome = "unregistered",
   blockers: string[] = [],
 ) => ({
-  workspace_id: "workspace-a",
+  workspace_id: detail.workspace_id,
   repository_key: "unused",
   registration_id: request.expected_registration_id,
   operation_key: request.operation_key,
@@ -41,85 +41,31 @@ const receipt = (
   blockers,
 });
 
+let storageKey: string;
+let fixture = 0;
 beforeEach(() => {
   sessionStorage.clear();
+  detail.workspace_id = "workspace-" + (++fixture);
+  storageKey = "yoi.repository-unregister.v1:" + detail.workspace_id;
+  goto.mockClear();
 });
 afterEach(() => {
   cleanup();
   vi.unstubAllGlobals();
   vi.restoreAllMocks();
 });
-
-for (const outcome of ["blocked", "conflict"] as const) {
-  test(`${outcome} preserves registration, gives recovery, and needs explicit refresh before another confirmation`, async () => {
-    const p = props();
-    vi.stubGlobal(
-      "fetch",
-      vi.fn(async (_path, init) =>
-        !init?.method ? Response.json(detail) : Response.json(
-          receipt(
-            JSON.parse(String(init.body)),
-            outcome,
-            outcome === "blocked" ? ["workdir", "ticket_target"] : [],
-          ),
-        )
-      ),
-    );
-    const ui = render(RepositoryUnregister, p);
-    await fireEvent.click(
-      await ui.findByRole("button", {
-        name: "Unregister Repository",
-      }),
-    );
-    await ui.findByRole("button", { name: "Refresh registration" });
-    expect(p.onUnregistered).not.toHaveBeenCalled();
-    expect(ui.queryByRole("button", { name: "Retry same request" })).toBeNull();
-    expect(
-      ui.queryByRole("button", { name: "Unregister Repository" }),
-    ).toBeNull();
-    expect(sessionStorage.length).toBe(0);
-    if (outcome === "blocked") {
-      expect(ui.getByText(/Workdirs reference/).textContent).toContain(
-        "no Workdir is deleted here",
-      );
-    }
-    await fireEvent.click(
-      ui.getByRole("button", { name: "Refresh registration" }),
-    );
-    await ui.findByRole("button", {
-      name: "Unregister Repository",
-    });
-  });
-}
-
-test("denied is not unknown/success and permission projection hides mutation, without hiding explanation", async () => {
-  const p = props();
-  const fetcher = vi.fn(async (_path: string, init?: RequestInit) =>
-    !init?.method ? Response.json(detail) : Response.json({
-      error: "Forbidden",
-      diagnostics: [],
-      message: "Permission denied",
-    }, {
-      status: 403,
-    })
-  );
-  vi.stubGlobal("fetch", fetcher);
+const trigger = { name: "Unregister Repository…" };
+const submit = { name: "Unregister Repository" };
+async function open(p = props()) {
   const ui = render(RepositoryUnregister, p);
-  await fireEvent.click(
-    await ui.findByRole("button", {
-      name: "Unregister Repository",
-    }),
-  );
-  await ui.findByText(/Permission denied\. The original request/);
-  expect(p.onUnregistered).not.toHaveBeenCalled();
-  expect(ui.queryByRole("button", { name: "Retry same request" })).toBeNull();
-  await ui.rerender({ ...p, canManage: false });
-  expect(
-    ui.queryByRole("button", { name: "Unregister Repository" }),
-  ).toBeNull();
-});
-
-const storageKey = "yoi.repository-unregister.v1:workspace-a";
+  await fireEvent.click(await ui.findByRole("button", trigger));
+  return ui;
+}
+async function confirm(p = props()) {
+  const ui = await open(p);
+  await fireEvent.click(await ui.findByRole("button", submit));
+  return ui;
+}
 function ambiguous(prefix: string, payload: object, status: number) {
   return new Response("{" + prefix + "," + JSON.stringify(payload).slice(1), {
     status,
@@ -193,75 +139,46 @@ const success = (request: Parameters<typeof receipt>[0]) =>
   Response.json(receipt(request));
 
 for (const [name, reply] of Object.entries(badResponses)) {
-  test(`${name} keeps the exact original request; reentry and inspection cannot POST`, async () => {
-    let sent = 0;
-    let exact = false;
-    let saved: string | null = null;
-    let current = () => Response.json(detail);
-    vi.stubGlobal(
-      "fetch",
-      vi.fn(async (_path, init) => {
-        if (!init?.method) return current();
-        sent++;
-        saved = sessionStorage.getItem(storageKey);
-        const request = JSON.parse(init.body);
-        exact = JSON.stringify({
-          workspaceId: detail.workspace_id,
-          repositoryKey: item.repository_key,
-          request,
-        }) === saved;
-        return reply(request);
-      }),
-    );
-    const p = props();
-    let ui = render(RepositoryUnregister, p);
-    await fireEvent.click(
-      await ui.findByRole("button", { name: "Unregister Repository" }),
-    );
-    await ui.findByText(/result is unknown/);
-    expect(exact).toBe(true);
-    expect(sessionStorage.getItem(storageKey) === saved).toBe(true);
+  test(`${name}: keep only the matching generation guarded across reentry, no retry`, async () => {
+    let original: string | null = null;
+    const fetcher = vi.fn(async (_path, init) => {
+      if (!init?.method) return Response.json(detail);
+      original = sessionStorage.getItem(storageKey);
+      return reply(JSON.parse(init.body));
+    });
+    vi.stubGlobal("fetch", fetcher);
+    const ui = await confirm();
+    await ui.findByText("Unregister result unknown");
+    const request = JSON.parse(fetcher.mock.calls[1][1].body);
+    expect(JSON.parse(original!)).toEqual({
+      workspaceId: detail.workspace_id,
+      repositoryKey: item.repository_key,
+      request,
+    });
     cleanup();
-    ui = render(RepositoryUnregister, { ...p, selectedKey: null });
-    for (
-      const [get, expected] of [
-        [
-          () => Response.json({ ...detail, registration_id: "replacement" }),
-          /different registration/,
-        ],
-        [denied, /Check your access/],
-        [rejection, /could not be verified/],
-        [() => success(JSON.parse(saved!).request), /could not be verified/],
-        [() => Response.json(detail), /matches the original/],
-      ] as const
-    ) {
-      current = get;
-      await fireEvent.click(
-        await ui.findByRole("button", { name: "Check current registration" }),
-      );
-      await ui.findByText(expected);
-      expect(ui.getByText(/result is unknown/)).toBeTruthy();
-      expect(ui.queryByRole("button", { name: /Unregister|Retry|Cancel/i }))
-        .toBeNull();
-      expect(ui.container.textContent).not.toMatch(
-        /fixture-private|registration-old|\/srv\//,
-      );
-    }
-    expect(sessionStorage.getItem(storageKey) === saved).toBe(true);
-    expect(sent).toBe(1);
-    expect(p.onUnregistered).not.toHaveBeenCalled();
+    const revisit = render(RepositoryUnregister, props());
+    await revisit.findByRole("alert");
+    expect(revisit.container.textContent).not.toMatch(
+      /fixture-private|registration-old|\/srv\//,
+    );
+    expect(revisit.queryByRole("button")).toBeNull();
+    expect(sessionStorage.getItem(storageKey)).toBe(original);
+    expect(fetcher).toHaveBeenCalledTimes(2);
+    expect(goto).not.toHaveBeenCalled();
   });
 }
-
+const fail = () => {
+  throw new Error("fixture-private");
+};
 for (
   const [reply, expected] of [
-    [success, /was unregistered/],
+    [success, null],
     [denied, /Permission denied/],
     [rejection, /request was rejected/],
     [
       (r: Parameters<typeof receipt>[0]) =>
         Response.json(receipt(r, "blocked", ["workdir"])),
-      /References blocked/,
+      /Workdirs reference/,
     ],
     [
       (r: Parameters<typeof receipt>[0]) =>
@@ -270,153 +187,240 @@ for (
     ],
   ] as const
 ) {
-  test(`cleanup failure cannot undo ${expected} even after access loss or replacement`, async () => {
-    let sent = 0;
-    vi.stubGlobal(
-      "fetch",
-      vi.fn(async (_path, init) => {
-        if (!init?.method) {
-          return Response.json(
-            sent ? { ...detail, registration_id: "replacement" } : detail,
-          );
-        }
-        sent++;
-        return reply(JSON.parse(init.body));
-      }),
-    );
-    const p = props();
-    const ui = render(RepositoryUnregister, p);
+  test(`cleanup failure does not alter ${expected ?? "success"} or require another procedure`, async () => {
     const storage = sessionStorage;
+    const setItem = vi.fn(storage.setItem.bind(storage));
+    const removeItem = vi.fn(fail);
     vi.stubGlobal("sessionStorage", {
       getItem: storage.getItem.bind(storage),
-      setItem: storage.setItem.bind(storage),
-      removeItem() {
-        throw new Error("fixture-private");
-      },
+      setItem,
+      removeItem,
     });
-    await fireEvent.click(
-      await ui.findByRole("button", { name: "Unregister Repository" }),
+    const fetcher = vi.fn(async (_path, init) =>
+      init?.method ? reply(JSON.parse(init.body)) : Response.json(detail)
     );
-    await ui.findByText(expected);
-    await ui.findByText(/Local cleanup/);
-    expect(ui.container.textContent).not.toContain("fixture-private");
+    vi.stubGlobal("fetch", fetcher);
+    const ui = await confirm();
+    if (expected) {
+      expect((await ui.findByRole("alert")).textContent).toMatch(expected);
+      expect(goto).not.toHaveBeenCalled();
+      if (reply === denied) expect(ui.queryByRole("button")).toBeNull();
+    } else {
+      await waitFor(() => expect(goto).toHaveBeenCalledOnce());
+      expect(ui.queryByRole("alert")).toBeNull();
+    }
+    expect(ui.container.textContent).not.toMatch(
+      /fixture-private|Check current|Refresh registration|Retry/,
+    );
+    expect(setItem).toHaveBeenCalledOnce();
+    expect(removeItem).toHaveBeenCalledOnce();
+    expect(fetcher).toHaveBeenCalledTimes(2);
     cleanup();
-    const second = render(RepositoryUnregister, {
-      ...p,
-      selectedKey: null,
-      canManage: false,
+    const another = render(RepositoryUnregister, {
+      ...props(),
+      repositoryKey: "other",
     });
-    await second.findByText(/recorded in this tab only/);
-    await fireEvent.click(
-      await second.findByRole("button", { name: "Check current registration" }),
-    );
-    await second.findByText(/different registration/);
-    expect(second.queryByText(/result is unknown/)).toBeNull();
-    expect(second.getByText(expected)).toBeTruthy();
-    expect(second.queryByRole("button", { name: /Unregister|Retry|Cancel/ }))
-      .toBeNull();
-    expect(p.onUnregistered).not.toHaveBeenCalled();
-    expect(sent).toBe(1);
+    await another.findByRole("button", trigger);
+    expect(another.queryByRole("alert")).toBeNull();
   });
 }
 
-test("revisit while the original POST is in flight consumes only its matching response", async () => {
-  const pending = Promise.withResolvers<Response>();
-  vi.stubGlobal(
-    "fetch",
-    vi.fn(async (_path, init) =>
-      init?.method ? pending.promise : Response.json(detail)
-    ),
-  );
-  const p = props();
-  const first = render(RepositoryUnregister, p);
-  await fireEvent.click(
-    await first.findByRole("button", { name: "Unregister Repository" }),
-  );
-  await first.findByText(/Unregistering/);
-  cleanup();
-  const second = render(RepositoryUnregister, {
-    ...p,
-    selectedKey: null,
-    canManage: false,
-  });
-  pending.resolve(
-    success(JSON.parse(sessionStorage.getItem(storageKey)!).request),
-  );
-  await second.findByText(/was unregistered/);
-  expect(p.onUnregistered).not.toHaveBeenCalled();
-  expect(sessionStorage.length).toBe(0);
-});
-
-test("normal success clears the request and hands off once", async () => {
-  vi.stubGlobal(
-    "fetch",
-    vi.fn(async (_path, init) =>
-      init?.method ? success(JSON.parse(init.body)) : Response.json(detail)
-    ),
-  );
-  const p = props();
-  const ui = render(RepositoryUnregister, p);
-  await fireEvent.click(
-    await ui.findByRole("button", { name: "Unregister Repository" }),
-  );
-  await waitFor(() =>
-    expect(p.onUnregistered).toHaveBeenCalledExactlyOnceWith("unused")
-  );
-  expect(sessionStorage.length).toBe(0);
-});
-
-test("stale completion cannot clear a different stored operation", async () => {
-  const other = JSON.stringify({ fixture: "fixture-private" });
-  vi.stubGlobal(
-    "fetch",
-    vi.fn(async (_path, init) => {
+for (
+  const mode of [
+    "normal",
+    "read fails",
+    "write fails",
+    "malformed",
+    "replaced during POST",
+  ]
+) {
+  test(`${mode}: explicit inspection and one POST, no success notice or extra requests`, async () => {
+    const storage = sessionStorage;
+    if (mode === "read fails") {
+      vi.stubGlobal("sessionStorage", { getItem: fail });
+    }
+    if (mode === "write fails") {
+      vi.stubGlobal("sessionStorage", { getItem: () => null, setItem: fail });
+    }
+    if (mode === "malformed") storage.setItem(storageKey, "fixture-private");
+    const fetcher = vi.fn(async (_path, init) => {
       if (!init?.method) return Response.json(detail);
-      sessionStorage.setItem(storageKey, other);
+      if (mode === "replaced during POST") {
+        storage.setItem(storageKey, "fixture-private");
+      }
       return success(JSON.parse(init.body));
-    }),
-  );
-  const p = props();
-  const ui = render(RepositoryUnregister, p);
-  await fireEvent.click(
-    await ui.findByRole("button", { name: "Unregister Repository" }),
-  );
-  await ui.findByText(/was unregistered/);
-  await ui.findByText(/Local cleanup/);
-  expect(sessionStorage.getItem(storageKey) === other).toBe(true);
-  cleanup();
-  sessionStorage.setItem(storageKey, "fixture-private");
-  const second = render(RepositoryUnregister, { ...p, selectedKey: null });
-  await second.findByText(/could not be read/);
-  expect(second.container.textContent).not.toContain("fixture-private");
-  expect(second.queryByRole("button")).toBeNull();
-});
-
-test("the detail page cannot silently confirm a replacement", async () => {
-  vi.stubGlobal(
-    "fetch",
-    vi.fn(async () => Response.json({ ...detail, registration_id: "new" })),
-  );
-  const ui = render(RepositoryUnregister, props());
-  await ui.findByText(/differs from the page/);
-  expect(ui.queryByRole("button", { name: /Unregister/ })).toBeNull();
-});
-
-test("pre-send storage failure prevents any POST", async () => {
-  const fetcher = vi.fn(async () => Response.json(detail));
-  vi.stubGlobal("fetch", fetcher);
-  const ui = render(RepositoryUnregister, props());
-  const confirm = await ui.findByRole("button", {
-    name: "Unregister Repository",
+    });
+    vi.stubGlobal("fetch", fetcher);
+    const ui = await confirm();
+    await waitFor(() =>
+      expect(goto).toHaveBeenCalledExactlyOnceWith(
+        `/w/${detail.workspace_id}/settings/repositories`,
+        { invalidateAll: true },
+      )
+    );
+    expect(ui.queryByRole("alert")).toBeNull();
+    expect(ui.container.textContent).not.toContain("fixture-private");
+    expect(fetcher.mock.calls.map(([, init]) => init.method ?? "GET")).toEqual([
+      "GET",
+      "POST",
+    ]);
+    expect(JSON.parse(fetcher.mock.calls[1][1].body).expected_registration_id)
+      .toBe(detail.registration_id);
+    expect(storage.getItem(storageKey)).toBe(
+      ["malformed", "replaced during POST"].includes(mode)
+        ? "fixture-private"
+        : null,
+    );
   });
-  vi.stubGlobal("sessionStorage", {
-    getItem: () => null,
-    setItem() {
-      throw new Error("fixture-private");
+}
+
+test("saved A never authorizes a POST or prevents B or a freshly confirmed new A generation", async () => {
+  const existing = JSON.stringify({
+    workspaceId: detail.workspace_id,
+    repositoryKey: "unused",
+    request: {
+      operation_key: "fixture-private",
+      expected_registration_id: detail.registration_id,
     },
   });
-  await fireEvent.click(confirm);
-  await ui.findByText(/Nothing was sent/);
-  expect(fetcher).toHaveBeenCalledTimes(1);
-  expect(ui.container.textContent).not.toContain("fixture-private");
+  sessionStorage.setItem(storageKey, existing);
+  const fetcher = vi.fn(async (path, init) => {
+    const key = path.includes("/other") ? "other" : "unused";
+    return init.method
+      ? Response.json({
+        ...receipt(JSON.parse(init.body)),
+        repository_key: key,
+      })
+      : Response.json({
+        ...detail,
+        registration_id: key === "other" ? detail.registration_id : "new",
+        item: { ...item, repository_key: key },
+      });
+  });
+  vi.stubGlobal("fetch", fetcher);
+  const first = render(RepositoryUnregister, props());
+  await first.findByText("Unregister result unknown");
+  expect(first.queryByRole("button")).toBeNull();
+  expect(fetcher).not.toHaveBeenCalled();
+  cleanup();
+  await confirm({ ...props(), repositoryKey: "other" });
+  await waitFor(() => expect(goto).toHaveBeenCalledOnce());
+  cleanup();
+  await confirm({ ...props(), registration: "new" });
+  await waitFor(() => expect(goto).toHaveBeenCalledTimes(2));
+  expect(fetcher).toHaveBeenCalledTimes(4);
+  expect(JSON.parse(fetcher.mock.calls[3][1].body).expected_registration_id)
+    .toBe("new");
+  expect(sessionStorage.getItem(storageKey)).toBe(existing);
+});
+
+test("in-flight and lost A stay isolated without storage; B rejection cannot resolve A", async () => {
+  const pending = Promise.withResolvers<Response>();
+  vi.stubGlobal("sessionStorage", { getItem: fail });
+  const fetcher = vi.fn(async (path, init) => {
+    const other = path.includes("/other");
+    if (init.method) return other ? rejection() : pending.promise;
+    return Response.json(
+      other
+        ? { ...detail, item: { ...item, repository_key: "other" } }
+        : detail,
+    );
+  });
+  vi.stubGlobal("fetch", fetcher);
+  const ui = await open();
+  const button = await ui.findByRole("button", submit);
+  button.click();
+  button.click();
+  await ui.findByText("Unregistering…");
+  cleanup();
+  const second = render(RepositoryUnregister, props());
+  await second.findByText("Unregistering…");
+  expect(second.queryByRole("button")).toBeNull();
+  cleanup();
+  const b = await confirm({ ...props(), repositoryKey: "other" });
+  await b.findByText(/request was rejected/);
+  pending.reject(new Error("fixture-private"));
+  await pending.promise.catch(() => {});
+  expect(b.queryByText(/result unknown/)).toBeNull();
+  cleanup();
+  const again = render(RepositoryUnregister, props());
+  await again.findByText("Unregister result unknown");
+  expect(again.queryByRole("button")).toBeNull();
+  expect(goto).not.toHaveBeenCalled();
+  expect(fetcher).toHaveBeenCalledTimes(4);
+});
+
+for (
+  const change of [{ registration_id: "new" }, { workspace_id: "other" }, {
+    item: { ...item, repository_key: "other" },
+  }]
+) {
+  test(`inspection mismatch ${Object.keys(change)} cannot enable confirmation`, async () => {
+    const fetcher = vi.fn(async () => Response.json({ ...detail, ...change }));
+    vi.stubGlobal("fetch", fetcher);
+    const ui = await open();
+    await ui.findByRole("alert");
+    expect(ui.queryByRole("button", submit)).toBeNull();
+    expect(fetcher).toHaveBeenCalledOnce();
+  });
+}
+test("loss of authority at confirmation or before receipt prevents submission or navigation", async () => {
+  let allowed = true;
+  const pending = Promise.withResolvers<Response>();
+  const fetcher = vi.fn(async (_path, init) =>
+    init.method ? pending.promise : Response.json(detail)
+  );
+  vi.stubGlobal("fetch", fetcher);
+  const ui = await open({ ...props(), canManage: () => allowed });
+  const button = await ui.findByRole("button", submit);
+  allowed = false;
+  await fireEvent.click(button);
+  expect(fetcher).toHaveBeenCalledOnce();
+  cleanup();
+  allowed = true;
+  const second = await confirm({ ...props(), canManage: () => allowed });
+  allowed = false;
+  await second.rerender({ ...props(), canManage: () => false });
+  pending.resolve(success(JSON.parse(fetcher.mock.calls[2][1].body)));
+  await waitFor(() => expect(sessionStorage.length).toBe(0));
+  expect(second.queryByRole("button")).toBeNull();
+  expect(goto).not.toHaveBeenCalled();
+});
+
+for (const authentication of ["session-a", "session-b"]) {
+  test(`only a live same-session revisit may consume a delayed rejection: ${authentication}`, async () => {
+    const pending = Promise.withResolvers<Response>();
+    const fetcher = vi.fn(async (_path, init) =>
+      init.method ? pending.promise : Response.json(detail)
+    );
+    vi.stubGlobal("fetch", fetcher);
+    await confirm();
+    cleanup();
+    const ui = render(RepositoryUnregister, { ...props(), authentication });
+    await ui.findByText("Unregistering…");
+    pending.resolve(denied());
+    if (authentication === "session-a") {
+      await ui.findByText(/Permission denied/);
+      expect(ui.queryByRole("button")).toBeNull();
+    } else {
+      await ui.findByRole("button", trigger);
+      expect(ui.queryByRole("alert")).toBeNull();
+    }
+    expect(fetcher).toHaveBeenCalledTimes(2);
+    expect(goto).not.toHaveBeenCalled();
+  });
+}
+
+test("navigation failure never changes confirmed unregister into an unknown result", async () => {
+  goto.mockRejectedValueOnce(new Error("fixture-private"));
+  vi.stubGlobal(
+    "fetch",
+    vi.fn(async (_path, init) =>
+      init.method ? success(JSON.parse(init.body)) : Response.json(detail)
+    ),
+  );
+  const ui = await confirm();
+  await ui.findByText(/Repository was unregistered/);
+  expect(ui.container.textContent).not.toMatch(/fixture-private|unknown/);
+  expect(ui.queryByRole("button")).toBeNull();
 });
