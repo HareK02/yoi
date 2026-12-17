@@ -3,6 +3,7 @@
 //! access: callers bind exact persisted pins and current owner adapters before
 //! controller publication. Verified bytes and compiled Components are not leases.
 
+mod outcome;
 mod service;
 
 use crate::feature::background::{BackgroundTaskSpec, BackgroundTaskTrigger};
@@ -345,11 +346,14 @@ fn failure(message: &str) -> ToolError {
     ToolError::Internal(message.into())
 }
 impl PluginTool {
-    fn start(&self, context: &ToolExecutionContext) -> Result<CallLease, ToolError> {
+    fn start(&self, context: &ToolExecutionContext) -> Result<CallLease, &'static str> {
         let key = context.execution_id();
         let mut calls = self.calls.lock().expect("Plugin calls lock");
-        if calls.stopped || calls.active.contains_key(&key) {
-            return Err(failure("Plugin Tool is stopping or already running"));
+        if calls.stopped {
+            return Err("stopping");
+        }
+        if calls.active.contains_key(&key) {
+            return Err("already_running");
         }
         let call = Arc::new(ActiveCall {
             cancellation: CancellationToken::new(),
@@ -375,12 +379,6 @@ impl Tool for PluginTool {
             .as_deref()
             .filter(|id| !id.is_empty())
             .ok_or_else(|| failure("Plugin Tool requires committed logical Tool-call identity"))?;
-        let _capacity = self
-            .capacity
-            .clone()
-            .try_acquire_owned()
-            .map_err(|_| failure("Plugin invocation capacity exceeded"))?;
-        let lease = self.start(&context)?;
         // Only the host-owned persisted call identity is durable. Provider IDs may
         // repeat in a Session; batch/provider IDs identify live attempts only.
         let id_bytes = serde_json::to_vec(&(&self.session_id, logical_call_id))
@@ -390,6 +388,18 @@ impl Tool for PluginTool {
             .map(|b| format!("{b:02x}"))
             .collect();
         let call_id = format!("tool-{hex}");
+        let observed = Arc::new(outcome::ObservedOwner::new(
+            self.owner.clone(),
+            call_id.clone(),
+        ));
+        let _capacity = self
+            .capacity
+            .clone()
+            .try_acquire_owned()
+            .map_err(|_| observed.failure("local_admission", "capacity_exceeded"))?;
+        let lease = self
+            .start(&context)
+            .map_err(|reason| observed.failure("local_admission", reason))?;
         let invocation = InvocationContext {
             workspace: self.workspace.clone(),
             installation: self.installation.clone(),
@@ -404,7 +414,7 @@ impl Tool for PluginTool {
         };
         let host = Arc::new(
             OwnerHost::begin(
-                self.owner.clone(),
+                observed.clone(),
                 invocation,
                 server_api::PluginConsumer::ToolCall {
                     tool_call_id: call_id,
@@ -412,14 +422,14 @@ impl Tool for PluginTool {
                 },
             )
             .await
-            .map_err(|_| failure("Plugin live admission refused or unavailable"))?,
+            .map_err(|e| observed.owner_error("begin", e))?,
         );
         *lease.call.host.lock().expect("Plugin call lock") = Some(host.clone());
         if lease.call.cancellation.is_cancelled() {
             host.cancel()
                 .await
-                .map_err(|_| failure("Plugin cancellation requires reconciliation"))?;
-            return Err(failure("Plugin invocation cancelled"));
+                .map_err(|e| observed.owner_error("cancel", e))?;
+            return Err(observed.failure("cancel", "Cancelled"));
         }
         let output = self
             .executor
@@ -432,38 +442,25 @@ impl Tool for PluginTool {
                 &self.config_json,
             )
             .await
-            .map_err(|error| {
-                let reason = match error {
-                    yoi_plugin_runtime::ExecutionError::Artifact(_) => "artifact",
-                    yoi_plugin_runtime::ExecutionError::UnsupportedComponent(_) => {
-                        "unsupported-component"
-                    }
-                    yoi_plugin_runtime::ExecutionError::InvalidInput(_) => "invalid-input",
-                    yoi_plugin_runtime::ExecutionError::InvalidOutput(_) => "invalid-output",
-                    yoi_plugin_runtime::ExecutionError::Cancelled => "cancelled",
-                    yoi_plugin_runtime::ExecutionError::Deadline => "deadline",
-                    yoi_plugin_runtime::ExecutionError::Host(_) => "host-refused-or-unavailable",
-                    yoi_plugin_runtime::ExecutionError::Guest { .. } => "guest-error",
-                    yoi_plugin_runtime::ExecutionError::Trap(_) => "trap-or-limit",
-                };
-                failure(&format!(
-                    "Plugin invocation failed ({reason}); no automatic retry"
-                ))
-            })?
+            .map_err(|error| observed.execution_error(error))?
             .output;
         // Fence again at the adapter publication boundary, not just on guest return.
         host.authorize(host.context(), Operation::Publish)
             .await
-            .map_err(|_| failure("Plugin result publication refused"))?;
+            .map_err(|e| observed.failure("adapter_publish", &outcome::host_reason(e)))?;
         let content = match output.structured_json {
             Some(structured) => Some(serde_json::json!({
                 "content": output.content,
-                "structured": serde_json::from_str::<Value>(&structured).map_err(|_| failure("Plugin output is invalid"))?,
+                "structured": serde_json::from_str::<Value>(&structured).map_err(|_| observed.failure("guest_result", "invalid_output"))?,
             }).to_string()),
             None => output.content,
         };
         Ok(ToolOutput {
-            summary: output.summary,
+            summary: format!(
+                "{}\n{}",
+                observed.summary("adapter_publish", "Authorized"),
+                output.summary
+            ),
             content,
             attachments: Vec::new(),
         })
