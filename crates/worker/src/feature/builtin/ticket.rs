@@ -1494,32 +1494,34 @@ impl WorkspaceHttpTicketBackend {
                 let mut body = serde_json::to_value(&request).map_err(|error| {
                     TicketError::Conflict(format!("serialize Ticket case judgment: {error}"))
                 })?;
-                authorize_ticket_item(client.as_ref(), "ticket.read", &id)?;
                 // Domain callers cannot supply HTTP actor authority either.
                 body.as_object_mut()
                     .expect("typed case update is an object")
                     .remove("author");
-                // Resolve internal IDs, slugs and migration aliases with ticket.read only.
-                // Detail also includes protected relation metadata; never require that
-                // separate grant to submit a Case judgment.
-                let expected = if !is_canonical_ticket_resource_key(&ticket) {
-                    let reply = Reply::json_ok(
+                // Even T-<digits> can be a slug. Resolve every reference via the
+                // unprojected record; detail would require relation authority.
+                let encoded_ticket = Self::ticket_path(&id);
+                let read_record = || {
+                    authorize_ticket_item(client.as_ref(), "ticket.read", &id)?;
+                    Reply::json_ok(
                         client.execute(WorkspaceRequest::get(format!(
-                            "{base}/{}/record",
-                            Self::ticket_path(&id)
+                            "{base}/{encoded_ticket}/record"
                         ))),
                         None,
-                    )?;
-                    let record: Ticket = reply.parse()?;
-                    record
-                        .meta
+                    )
+                };
+                let (expected_id, expected_key) = {
+                    let reply = read_record()?;
+                    let meta = reply.parse::<Ticket>()?.meta;
+                    let key = meta
                         .resource_key
                         .filter(|k| is_canonical_ticket_resource_key(k))
-                        .ok_or_else(|| reply.invalid())?
-                } else {
-                    ticket
+                        .ok_or_else(|| reply.invalid())?;
+                    if meta.id.trim().is_empty() {
+                        return Err(reply.invalid());
+                    }
+                    (meta.id, key)
                 };
-                let encoded_ticket = Self::ticket_path(&id);
                 authorize_ticket_item(client.as_ref(), "ticket.case.update", &id)?;
                 let summary = response::case_summary(
                     client.execute(WorkspaceRequest::json(
@@ -1528,19 +1530,13 @@ impl WorkspaceHttpTicketBackend {
                         body.to_string(),
                     )),
                     &request.operation_key,
-                    &expected,
+                    &expected_id,
+                    &expected_key,
                 )?;
                 // A fresh read is independent evidence, never the mutation receipt.
                 let observe = || {
-                    authorize_ticket_item(client.as_ref(), "ticket.read", &id)?;
-                    let reply = Reply::json_ok(
-                        client.execute(WorkspaceRequest::get(format!(
-                            "{base}/{encoded_ticket}/record"
-                        ))),
-                        None,
-                    )?;
-                    let mut record: Ticket =
-                        serde_json::from_str(&reply.body).map_err(|_| reply.invalid())?;
+                    let reply = read_record()?;
+                    let mut record: Ticket = reply.parse()?;
                     if record.meta.id != summary.id
                         || record.meta.resource_key != summary.resource_key
                     {
@@ -2966,13 +2962,16 @@ mod tests {
                 });
             }
             let mut response = self.response.clone();
-            // Legacy adapters read a snapshot before the mutation. Let tests
-            // inject mutation rejection independently of that successful read.
+            // Reject the mutation independently of the successful record read.
             if request.method == WorkspaceRequestMethod::Get {
                 response.status = 200;
-            } else if response.status == 200 && request.path.ends_with("/case") {
-                let record: Value = serde_json::from_str(&response.body).unwrap();
-                response.body = record["meta"].to_string();
+            } else if request.path.ends_with("/case") {
+                response.body = if response.status == 200 {
+                    let record: Value = serde_json::from_str(&response.body).unwrap();
+                    record["meta"].to_string()
+                } else {
+                    public_error(response.status)
+                };
             }
             self.requests.lock().unwrap().push(request);
             Ok(response)
@@ -2992,11 +2991,7 @@ mod tests {
             response: crate::worker::WorkspaceResponse {
                 content_type: Some("application/json".into()),
                 status,
-                body: if status == 200 {
-                    serde_json::to_string(&record).unwrap()
-                } else {
-                    public_error(status)
-                },
+                body: serde_json::to_string(&record).unwrap(),
             },
         })
     }
@@ -3027,14 +3022,7 @@ mod tests {
             (404, ProtocolErrorCode::NotFound),
             (409, ProtocolErrorCode::InvalidArguments),
         ] {
-            let client = Arc::new(DecisionClient {
-                requests: Mutex::new(Vec::new()),
-                response: crate::worker::WorkspaceResponse {
-                    content_type: Some("application/json".into()),
-                    status,
-                    body: public_error(status),
-                },
-            });
+            let client = decision_client(status, TicketState::Open);
             let (_, tool) = workspace_ticket_decision_definition(
                 client.clone(),
                 WorkspaceTicketDecisionKind::CaseUpdate,
@@ -3066,8 +3054,16 @@ mod tests {
             ));
 
             // Unit-returning mutations and read tools share the same formatter.
+            let rejection = Arc::new(DecisionClient {
+                requests: Mutex::new(Vec::new()),
+                response: crate::worker::WorkspaceResponse {
+                    content_type: Some("application/json".into()),
+                    status,
+                    body: public_error(status),
+                },
+            });
             let error = WorkspaceHttpTicketBackend::request_unit(
-                client.clone(),
+                rejection.clone(),
                 WorkspaceRequestMethod::Post,
                 "/test".into(),
                 None,
@@ -3075,7 +3071,7 @@ mod tests {
             .unwrap_err();
             assert!(error.to_string().contains(&format!("HTTP status {status}")));
             let (_, read) =
-                workspace_ticket_read_definition(client.clone(), WorkspaceTicketReadKind::Show)();
+                workspace_ticket_read_definition(rejection, WorkspaceTicketReadKind::Show)();
             let error = read
                 .execute(r#"{"id":"T-739"}"#, ToolExecutionContext::direct())
                 .await
@@ -3171,6 +3167,19 @@ mod tests {
         }
     }
 
+    fn case_request_body(requests: &[WorkspaceRequest]) -> Value {
+        let [before, post, after] = requests else {
+            panic!("expected record resolution, case update, then observation")
+        };
+        for get in [before, after] {
+            assert_eq!(get.method, WorkspaceRequestMethod::Get);
+            assert_eq!(get.path, "/api/w/workspace/tickets/T-739/record");
+        }
+        assert_eq!(post.method, WorkspaceRequestMethod::Post);
+        assert_eq!(post.path, "/workspaces/workspace/tickets/T-739/case");
+        serde_json::from_str(post.body.as_deref().unwrap()).unwrap()
+    }
+
     #[test]
     fn case_backend_sends_explicit_judgment_without_domain_author_claim() {
         let client = decision_client(200, TicketState::Closed);
@@ -3181,11 +3190,7 @@ mod tests {
         backend
             .update_case("T-739", serde_json::from_value(input.clone()).unwrap())
             .unwrap();
-        let requests = client.requests.lock().unwrap();
-        assert_eq!(requests.len(), 2);
-        assert_eq!(requests[1].path, "/api/w/workspace/tickets/T-739/record");
-        assert_eq!(requests[0].path, "/workspaces/workspace/tickets/T-739/case");
-        let body: Value = serde_json::from_str(requests[0].body.as_deref().unwrap()).unwrap();
+        let body = case_request_body(&client.requests.lock().unwrap());
         input.as_object_mut().unwrap().remove("author");
         input["references"] = json!([]);
         assert_eq!(body, input);
@@ -3602,22 +3607,9 @@ mod tests {
             let mut expected = input.as_object().unwrap().clone();
             expected.remove("ticket");
             let requests = client.requests.lock().unwrap();
-            assert_eq!(requests.len(), 4);
-            assert_eq!(
-                requests
-                    .iter()
-                    .filter(|r| r.method == WorkspaceRequestMethod::Get)
-                    .count(),
-                2
-            );
-            for request in requests
-                .iter()
-                .filter(|r| r.method == WorkspaceRequestMethod::Post)
-            {
-                assert_eq!(request.path, "/workspaces/workspace/tickets/T-739/case");
-                assert_eq!(request.method, WorkspaceRequestMethod::Post);
-                let body: Value = serde_json::from_str(request.body.as_deref().unwrap()).unwrap();
-                assert_eq!(body, Value::Object(expected.clone()));
+            assert_eq!(requests.len(), 6);
+            for attempt in requests.chunks_exact(3) {
+                assert_eq!(case_request_body(attempt), Value::Object(expected.clone()));
             }
         }
     }
@@ -3727,7 +3719,10 @@ mod tests {
             .await
             .expect_err("Backend rejection must be preserved");
             assert!(native_status_matches(error, status, code));
-            assert_eq!(client.requests.lock().unwrap().len(), 1);
+            let requests = client.requests.lock().unwrap();
+            assert_eq!(requests.len(), 2);
+            assert!(requests[0].path.ends_with("/T-739/record"));
+            assert!(requests[1].path.ends_with("/T-739/case"));
         }
     }
 
@@ -3812,11 +3807,7 @@ mod tests {
             .unwrap_or_else(|_| panic!("WIP case update rejected"));
         assert_ne!(before, resolver.resolve("T-739").unwrap().object.validator);
         assert_eq!(other, resolver.resolve("T-740").unwrap().object.validator);
-        let requests = client.requests.lock().unwrap();
-        assert_eq!(requests.len(), 2);
-        assert_eq!(requests[0].path, "/workspaces/workspace/tickets/T-739/case");
-        assert_eq!(requests[1].path, "/api/w/workspace/tickets/T-739/record");
-        let body: Value = serde_json::from_str(requests[0].body.as_deref().unwrap()).unwrap();
+        let body = case_request_body(&client.requests.lock().unwrap());
         let mut expected = expected;
         expected.as_object_mut().unwrap().remove("ticket");
         expected["references"] = json!([]);
@@ -5725,31 +5716,33 @@ mod tests {
                 let check: Value = serde_json::from_str(request.body.as_deref().unwrap()).unwrap();
                 assert_eq!(check["resource"]["kind"], "ticket");
                 let operation = check["operation"].as_str().unwrap();
-                let calls = self.provider_requests.lock().unwrap().len();
+                let requests = self.provider_requests.lock().unwrap();
                 let revoked = if self.case {
-                    calls > 0 && operation == "ticket.read"
+                    requests.iter().any(|r| r.path.ends_with("/case")) && operation == "ticket.read"
                 } else {
-                    calls >= 2 && operation == "ticket.relation.record"
+                    requests.len() >= 2 && operation == "ticket.relation.record"
                 };
                 return Ok(crate::worker::test_host_authorization_response(
                     if revoked { 403 } else { 200 },
                     "{}".into(),
                 ));
             }
-            assert!(if self.case {
-                request.path.ends_with("/case")
+            let body = if self.case && request.path.ends_with("/case") {
+                assert_eq!(request.method, WorkspaceRequestMethod::Post);
+                self.record["meta"].to_string()
+            } else if self.case {
+                assert_eq!(request.method, WorkspaceRequestMethod::Get);
+                assert!(request.path.ends_with("/record"));
+                self.record.to_string()
             } else {
-                request.method == WorkspaceRequestMethod::Get
-            });
+                assert_eq!(request.method, WorkspaceRequestMethod::Get);
+                json!({"resource_key":"T-739"}).to_string()
+            };
             self.provider_requests.lock().unwrap().push(request);
             Ok(crate::worker::WorkspaceResponse {
                 content_type: Some("application/json".into()),
                 status: 200,
-                body: if self.case {
-                    self.record["meta"].to_string()
-                } else {
-                    json!({"resource_key":"T-739"}).to_string()
-                },
+                body,
             })
         }
     }
@@ -5793,9 +5786,11 @@ mod tests {
             if case {
                 assert_eq!(
                     requests.len(),
-                    1,
-                    "judgment dispatched, but no post-write record read"
+                    2,
+                    "resolved and dispatched judgment, but no post-write record read"
                 );
+                assert!(requests[0].path.ends_with("/T-739/record"));
+                assert!(requests[1].path.ends_with("/T-739/case"));
                 assert!(matches!(error, TicketError::CaseAccepted { .. }));
             } else {
                 assert_eq!(

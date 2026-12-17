@@ -87,6 +87,7 @@ async fn execute_value(
         &query.merge_request_id,
         &query.job_id,
         &query.source_event_id,
+        &query.assignment_id,
         &query.delivery_id,
         &query.source_id,
         &query.cursor,
@@ -158,12 +159,17 @@ async fn execute_value(
         });
     let reply = Reply::tool(
         result,
-        query.source_event_id.clone().map(Origin::SourceEventId),
+        query
+            .source_event_id
+            .clone()
+            .map(Origin::SourceEventId)
+            .or_else(|| query.source_id.clone().map(Origin::NotificationSourceId))
+            .or_else(|| query.delivery_id.clone().map(Origin::DeliveryId)),
         NAME,
         1024 * 1024,
     )?;
     let mut page: server_api::NotificationDiagnosticsPage = reply.decode(NAME)?;
-    if page.items.len() > 100 {
+    if page.items.len() > query.limit.unwrap_or(50) {
         return Err(ticket::tool::backend_error(
             NAME,
             reply.failure(ticket::TicketResponseCause::Oversized),
@@ -190,7 +196,15 @@ async fn execute_value(
     // Internal selectors may be projected to a key only with a matching ID
     // from the same row. Never fetch a Ticket body for a diagnostics read.
     let mut displayed = None;
+    let mut previous = query.cursor.as_deref().and_then(sequence).unwrap_or(0);
     for row in &mut page.items {
+        let Some(id) = sequence(&row.source_id) else {
+            return Err(ticket::tool::backend_error(NAME, reply.invalid()));
+        };
+        if id <= previous || !matches_row(&query, row, id) {
+            return Err(ticket::tool::backend_error(NAME, reply.invalid()));
+        }
+        previous = id;
         let alias = row.matched_ticket_id.take();
         if let Some(requested) = query.ticket.as_deref() {
             let Some(ticket) = row.ticket.as_deref() else {
@@ -216,6 +230,40 @@ async fn execute_value(
         }
     }
     serde_json::to_value(page).map_err(|e| ToolError::Internal(e.to_string()))
+}
+
+// Match the positive decimal sequence used by the Server, not its spelling.
+fn sequence(id: &str) -> Option<i64> {
+    id.strip_prefix("notification-source:")?
+        .parse::<i64>()
+        .ok()
+        .filter(|n| *n > 0)
+}
+
+fn matches_row(
+    query: &server_api::NotificationDiagnosticsQuery,
+    row: &server_api::NotificationDiagnostic,
+    id: i64,
+) -> bool {
+    use server_api::{
+        NotificationDiagnosticStage as Stage, NotificationTargetResolution as Target,
+    };
+    let accepted = row.stage == Stage::RuntimeAccepted;
+    !row.model_processing_confirmed
+        && accepted == (row.target_resolution == Target::RuntimeAccepted)
+        && !(accepted && (row.acceptance_outcome_unknown || row.retry_candidate))
+        && query
+            .source_id
+            .as_deref()
+            .is_none_or(|requested| sequence(requested) == Some(id))
+        && [
+            (&query.delivery_id, &row.delivery_id),
+            (&query.assignment_id, &row.assignment_id),
+            (&query.job_id, &row.job_id),
+            (&query.merge_request_id, &row.merge_request_id),
+        ]
+        .into_iter()
+        .all(|(requested, actual)| requested.is_none() || requested == actual)
 }
 
 #[cfg(test)]

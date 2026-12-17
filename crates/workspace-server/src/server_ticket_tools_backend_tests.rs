@@ -989,6 +989,40 @@ async fn signed_case_references_never_require_relation_metadata() {
         assert_eq!(receipt["current_observation"]["status"], "observed");
     }
     assert_eq!(backend.show(id.into()).unwrap().case_history.len(), 3);
+
+    // An exact replay via the actual key identifies the same judgment as
+    // the first request via a key-shaped slug, without a second history entry.
+    let mut numeric = ticket::NewTicket::new("Numeric slug");
+    numeric.slug = Some("T-90001".into());
+    let created = backend.create(numeric).unwrap();
+    let before = backend.show(created.id.clone().into()).unwrap();
+    let slug = before.meta.slug.as_str();
+    let key = before.meta.resource_key.as_deref().unwrap();
+    assert_eq!(slug, "T-90001");
+    assert_ne!(key, slug);
+    let operation_key = "numeric-slug-close";
+    let mut input = serde_json::to_value(case_test_request(
+        &before,
+        operation_key,
+        ticket::TicketCaseAction::Close {
+            reason: ticket::TicketClosureReason::Completed,
+        },
+    ))
+    .unwrap();
+    input.as_object_mut().unwrap().remove("author");
+    for reference in [slug, key] {
+        input["ticket"] = serde_json::json!(reference);
+        let receipt = surface
+            .call("TicketCaseUpdate", input.clone(), context(operation_key))
+            .await
+            .unwrap();
+        assert_eq!(receipt["accepted"], true);
+        assert_eq!(receipt["operation_key"], operation_key);
+        assert_eq!(receipt["current_observation"]["state"], "closed");
+        let after = backend.show(created.id.clone().into()).unwrap();
+        assert_eq!(after.case_history.len(), 1);
+        assert_eq!(after.case_history[0].operation_key, operation_key);
+    }
     assert!(
         client
             .requests

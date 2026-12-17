@@ -24,6 +24,7 @@ enum ReplyAt {
 struct Transport {
     fault: ReplyAt,
     record: Value,
+    summary: Value,
     paths: Mutex<Vec<String>>,
 }
 impl WorkspaceClient for Transport {
@@ -66,10 +67,11 @@ impl WorkspaceClient for Transport {
             body: String::new(),
         };
         if request.method == WorkspaceRequestMethod::Get && paths.len() == 1 {
-            assert!(paths[0].ends_with("/decision/record"));
+            assert!(paths[0].ends_with("/record"));
             reply.body = self.record.to_string();
         } else if post {
-            let mut summary = self.record["meta"].clone();
+            assert_eq!(request.method, WorkspaceRequestMethod::Post);
+            let mut summary = self.summary.clone();
             match self.fault {
                 LostPost => return Err(lost()),
                 Redirect(code) => reply.status = code,
@@ -96,6 +98,76 @@ impl WorkspaceClient for Transport {
             }
         }
         Ok(reply)
+    }
+}
+
+#[tokio::test]
+async fn numeric_slug_and_real_key_accept_only_the_resolved_identity_even_after_revocation() {
+    let mut record: Value =
+        serde_json::from_str(&decision_client(200, TicketState::Open).response.body).unwrap();
+    record["meta"]["id"] = json!("internal1");
+    record["meta"]["resource_key"] = json!("T-1");
+    record["meta"]["slug"] = json!("T-90001");
+    let summary = record["meta"].clone();
+    // Hold the POST summary fixed. Neither ID nor key alone is sufficient.
+    for (reference, id, key, accepted) in [
+        ("T-90001", "internal1", "T-1", true),
+        ("T-1", "internal1", "T-1", true),
+        ("T-90002", "internal2", "T-2", false),
+        ("T-90001", "internal2", "T-1", false),
+        ("T-90001", "internal1", "T-2", false),
+    ] {
+        let mut resolved = record.clone();
+        resolved["meta"]["id"] = json!(id);
+        resolved["meta"]["resource_key"] = json!(key);
+        if reference == "T-90002" {
+            resolved["meta"]["slug"] = json!(reference);
+        }
+        let client = Arc::new(Transport {
+            fault: ReplyAt::ReadDenied,
+            record: resolved,
+            summary: summary.clone(),
+            paths: Default::default(),
+        });
+        let (_, tool) = workspace_ticket_decision_definition(
+            client.clone(),
+            WorkspaceTicketDecisionKind::CaseUpdate,
+        )();
+        let mut input = decision_input();
+        input["ticket"] = json!(reference);
+        let result = tool
+            .execute(&input.to_string(), ToolExecutionContext::direct())
+            .await;
+        if accepted {
+            let receipt: Value = serde_json::from_str(&result.unwrap().content.unwrap()).unwrap();
+            assert_eq!(
+                receipt,
+                json!({
+                    "ticket":reference,"accepted":true,"operation_key":"case-1",
+                    "current_observation":{"status":"unavailable","stage":"authorization",
+                        "cause":"host_authorization_denied"}
+                })
+            );
+        } else {
+            let ToolError::ExecutionFailure(output) = result.unwrap_err() else {
+                panic!("expected structured failure")
+            };
+            let failure: ticket::TicketResponseFailure =
+                serde_json::from_str(output.content.as_deref().unwrap()).unwrap();
+            assert_eq!(failure.status, Some(200));
+            assert_eq!(failure.cause, ticket::TicketResponseCause::InvalidSuccess);
+            assert_eq!(
+                failure.operation,
+                Some(Origin::OperationKey("case-1".into()))
+            );
+        }
+        assert_eq!(
+            *client.paths.lock().unwrap(),
+            [
+                format!("/api/w/workspace/tickets/{reference}/record"),
+                format!("/workspaces/workspace/tickets/{reference}/case"),
+            ]
+        );
     }
 }
 
@@ -129,6 +201,7 @@ async fn only_verified_post_acceptance_survives_independent_observation_failures
         let client = Arc::new(Transport {
             fault,
             record: record.clone(),
+            summary: record["meta"].clone(),
             paths: Default::default(),
         });
         let (_, tool) = workspace_ticket_decision_definition(
@@ -189,7 +262,12 @@ async fn only_verified_post_acceptance_survives_independent_observation_failures
             "{fault:?}"
         );
         let paths = client.paths.lock().unwrap();
-        assert_eq!(paths.len(), accesses + usize::from(slug));
+        assert_eq!(paths.len(), accesses + 1);
+        let reference = input["ticket"].as_str().unwrap();
+        assert_eq!(
+            paths[0],
+            format!("/api/w/workspace/tickets/{reference}/record")
+        );
         assert_eq!(paths.iter().filter(|p| p.ends_with("/case")).count(), 1);
     }
 }

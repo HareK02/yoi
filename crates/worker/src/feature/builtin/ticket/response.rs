@@ -171,19 +171,14 @@ impl Reply {
 // Its summary describes the current Ticket on replay, not the original state.
 pub(super) fn case_summary(
     result: Result<WorkspaceResponse, WorkspaceClientError>,
-    key: &str,
-    reference: &str,
+    operation_key: &str,
+    expected_id: &str,
+    expected_key: &str,
 ) -> TicketResult<ticket::TicketSummary> {
-    let reply = Reply::json_ok(result, Some(Origin::OperationKey(key.to_owned())))?;
-    if let Ok(summary) = serde_json::from_str::<ticket::TicketSummary>(&reply.body)
-        && !summary.id.trim().is_empty()
-        && (if is_canonical_ticket_resource_key(reference) {
-            summary.resource_key.as_deref() == Some(reference)
-        } else {
-            summary.id == reference
-        })
-    {
-        return Ok(summary);
+    let reply = Reply::json_ok(result, Some(Origin::OperationKey(operation_key.to_owned())))?;
+    let summary: ticket::TicketSummary = reply.parse()?;
+    if summary.id != expected_id || summary.resource_key.as_deref() != Some(expected_key) {
+        return Err(reply.invalid());
     }
-    Err(reply.invalid())
+    Ok(summary)
 }

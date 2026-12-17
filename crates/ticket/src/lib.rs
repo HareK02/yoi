@@ -105,6 +105,8 @@ pub enum TicketResponseCause {
 pub enum TicketOperationRef {
     OperationKey(String),
     SourceEventId(String),
+    NotificationSourceId(String),
+    DeliveryId(String),
     ResultId(String),
 }
 

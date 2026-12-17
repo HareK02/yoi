@@ -116,7 +116,7 @@ async fn notification_tool_and_wip_share_bounded_read_contract() {
     let client = Arc::new(Client {
         requests: Mutex::new(vec![]),
         status: 200,
-        body: json!({"items":[{"source_id":"notification-source:5","source_event_id":"mr-event:m:e","event_kind":"mr_review","ticket":"T-755","recipient_role":"orchestrator","stage":"acceptance_unknown","acceptance_outcome_unknown":true,"target_resolution":"multiple_authorized_targets","retry_candidate":true,"model_processing_confirmed":false}],"next_cursor":null,"source_checks":[]}).to_string(),
+        body: json!({"items":[{"source_id":"notification-source:5","source_event_id":"mr-event:m:e","event_kind":"mr_review","ticket":"T-755","merge_request_id":"mr/1?","job_id":"job","recipient_role":"orchestrator","stage":"acceptance_unknown","acceptance_outcome_unknown":true,"target_resolution":"multiple_authorized_targets","retry_candidate":true,"model_processing_confirmed":false}],"next_cursor":null,"source_checks":[]}).to_string(),
     });
     let (meta, tool) = definition(client.clone())();
     let schema = jsonschema::validator_for(&meta.input_schema).unwrap();
@@ -276,10 +276,6 @@ async fn notification_tool_and_wip_allow_only_the_requested_event_across_recipie
 
     let event = "ticket-event:7";
     let input = json!({"ticket":"T-1", "source_event_id":event});
-    let args = BTreeMap::from([(
-        "filter".into(),
-        json_to_wip(&json!({"ticket":"/tickets/T-1", "source_event_id":event})).unwrap(),
-    )]);
     let item = |id: &str, role: &str, source: &str| {
         json!({
             "source_id":id, "source_event_id":source, "event_kind":"comment", "ticket":"T-1",
@@ -296,20 +292,49 @@ async fn notification_tool_and_wip_allow_only_the_requested_event_across_recipie
     let mut missing = foreign.clone();
     missing.as_object_mut().unwrap().remove("ticket");
     let check = |source: &str| json!({"resource_kind":"source_event", "reference":source, "origin_present":true, "captured":true});
-    for (items, checks, valid) in [
-        (json!([]), json!([]), true),
-        (json!([first, second]), json!([check(event)]), true),
-        (json!([first, other]), json!([check(event)]), false),
-        (json!([foreign]), json!([check(event)]), false),
-        (json!([first, foreign]), json!([check(event)]), false),
-        (json!([missing]), json!([]), false),
-        (json!([]), json!([check("PRIVATE")]), false),
-        (
-            json!([]),
-            json!([{"resource_kind":"ticket", "reference":"PRIVATE", "captured":true}]),
-            false,
-        ),
+    let mut accepted = first.clone();
+    accepted["stage"] = json!("runtime_accepted");
+    accepted["target_resolution"] = json!("runtime_accepted");
+    accepted["delivery_id"] = json!("delivery-1");
+    let mut exact = input.clone();
+    exact["source_id"] = json!("notification-source:001");
+    exact["delivery_id"] = json!("delivery-1");
+    let mut cases = vec![
+        (exact.clone(), json!([accepted]), json!([]), true),
+        (exact.clone(), json!([]), json!([]), true),
+    ];
+    for (field, wrong) in [
+        ("delivery_id", json!("PRIVATE")),
+        ("source_id", json!("notification-source:2")),
+        ("model_processing_confirmed", json!(true)),
+        ("acceptance_outcome_unknown", json!(true)),
+        ("target_resolution", json!("unresolved")),
     ] {
+        let mut mismatched = accepted.clone();
+        mismatched[field] = wrong;
+        cases.push((exact.clone(), json!([mismatched]), json!([]), false));
+    }
+    cases.extend(
+        [
+            (json!([]), json!([]), true),
+            (json!([first, second]), json!([check(event)]), true),
+            (json!([first, other]), json!([check(event)]), false),
+            (json!([foreign]), json!([check(event)]), false),
+            (json!([first, foreign]), json!([check(event)]), false),
+            (json!([missing]), json!([]), false),
+            (json!([]), json!([check("PRIVATE")]), false),
+            (
+                json!([]),
+                json!([{"resource_kind":"ticket", "reference":"PRIVATE", "captured":true}]),
+                false,
+            ),
+        ]
+        .map(|(items, checks, valid)| (input.clone(), items, checks, valid)),
+    );
+    for (input, items, checks, valid) in cases {
+        let mut filter = input.clone();
+        filter["ticket"] = json!("/tickets/T-1");
+        let args = BTreeMap::from([("filter".into(), json_to_wip(&filter).unwrap())]);
         let client = AuthorizedClient::new(json!({
             "items":items, "next_cursor":null, "source_checks":checks
         }));
