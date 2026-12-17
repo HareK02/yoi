@@ -57,7 +57,6 @@ pub(super) fn submission_response(
     let review_attempt = merge_request::ReviewAttemptStatus::saved(&event);
     let publication = if event.decision == merge_request::ReviewDecision::Approve {
         mr_publication::advance(api, store, merge_request_id, &event.event_id)
-            .unwrap_or(server_api::ReviewPublicationState::Unconfirmed)
     } else {
         server_api::ReviewPublicationState::NotRequested
     };

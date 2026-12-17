@@ -6973,7 +6973,7 @@ status: 200,
                     "review_attempt":{"request_event_id":"request-1","subject_ref":"source-1",
                         "verdict":{"state":"saved","event_id":"review-1","decision":"approve"},
                         "grant":"consumed","snapshot":"unknown","next_action":"do_not_resubmit"},
-                    "publication":{"state":"unconfirmed"},
+                    "publication":{"state":"unconfirmed","diagnostic":"Target confirmed; merge record failed", "comment_confirmed":false},
                     "created_at": "2026-10-03T00:00:00Z"
                 })
                 .to_string(),

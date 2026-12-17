@@ -2,15 +2,15 @@
 use super::*;
 
 fn freeze_supported_schema(c: &Connection, version: i64) {
-    assert!(matches!(version, 16 | 17));
+    assert!(matches!(version, 15 | 16));
     c.execute_batch(
-        "DROP TABLE merge_request_automatic_publications; UPDATE merge_request_schema SET version=17;",
+        "DROP TABLE merge_request_publications; UPDATE merge_request_schema SET version=15;",
     )
     .unwrap();
     if version == 16 {
         // Frozen publication schema before history-only storage; never invoke a
         // product migration to manufacture the historical input under test.
-        c.execute_batch("DROP TABLE merge_request_publications; CREATE TABLE merge_request_publications(
+        c.execute_batch("CREATE TABLE merge_request_publications(
         workspace_id TEXT NOT NULL,operation_id TEXT NOT NULL,merge_request_id TEXT NOT NULL,
         repository_id TEXT NOT NULL,target TEXT NOT NULL,approval_event_id TEXT NOT NULL,
         confirmed INTEGER NOT NULL CHECK(confirmed IN(0,1)),payload_json TEXT NOT NULL CHECK(json_valid(payload_json)),
@@ -55,7 +55,7 @@ fn reopen(dir: &tempfile::TempDir) -> MergeRequestStore {
 fn retained_schemas_preserve_evidence_grants_ownership_and_match_fresh_on_reopen() {
     let (fresh_dir, _fresh_store) = fixture();
     let fresh = Connection::open(fresh_dir.path().join("db")).unwrap();
-    for version in [16, 17] {
+    for version in [15, 16] {
         let (dir, store) = fixture();
         open(&store);
         let approved = approve(&store, "source", "consumed");
@@ -235,7 +235,7 @@ fn history_only_upgrade_rolls_back_retries_and_preserves_receipt_and_legacy_data
 
 #[test]
 fn unsupported_future_and_corrupt_schemas_are_rejected_without_mutation() {
-    for version in [-1, 0, 1, 12, 13, 14, 15, 19, i64::MAX] {
+    for version in [-1, 0, 1, 12, 13, 14, 18, i64::MAX] {
         let (dir, _store) = fixture();
         let c = Connection::open(dir.path().join("db")).unwrap();
         c.execute("UPDATE merge_request_schema SET version=?1", [version])
@@ -262,7 +262,7 @@ fn unsupported_future_and_corrupt_schemas_are_rejected_without_mutation() {
         assert!(migrate(&c).is_err(), "{damage}");
         assert_eq!(schema(&c), before);
     }
-    for version in [16, 17] {
+    for version in [15, 16] {
         let (dir, _store) = fixture();
         let c = Connection::open(dir.path().join("db")).unwrap();
         freeze_supported_schema(&c, version);

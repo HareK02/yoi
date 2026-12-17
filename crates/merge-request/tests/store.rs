@@ -704,7 +704,7 @@ fn fresh_schema_reopens_as_current() {
             r.get::<_, i64>(0)
         })
         .unwrap(),
-        18
+        17
     );
     merge_request::migrate(&c).unwrap();
 }

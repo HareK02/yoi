@@ -292,11 +292,11 @@ fn publication_schema_migration_is_atomic_and_preserves_ownership() {
     open(&store);
     let before = store.get_by_id("W", "MR").unwrap();
     let c = Connection::open(dir.path().join("db")).unwrap();
-    c.execute_batch("DROP TABLE merge_request_automatic_publications; UPDATE merge_request_schema SET version=17; CREATE TRIGGER reject_publication_schema BEFORE UPDATE ON merge_request_schema BEGIN SELECT RAISE(ABORT,'injected'); END;").unwrap();
+    c.execute_batch("DROP TABLE merge_request_publications; UPDATE merge_request_schema SET version=15; CREATE TRIGGER reject_publication_schema BEFORE UPDATE ON merge_request_schema BEGIN SELECT RAISE(ABORT,'injected'); END;").unwrap();
     assert!(merge_request::migrate(&c).is_err());
     assert_eq!(
         c.query_row(
-            "SELECT count(*) FROM sqlite_schema WHERE name='merge_request_automatic_publications'",
+            "SELECT count(*) FROM sqlite_schema WHERE name='merge_request_publications'",
             [],
             |r| r.get::<_, i64>(0)
         )
@@ -308,119 +308,4 @@ fn publication_schema_migration_is_atomic_and_preserves_ownership() {
     merge_request::migrate(&c).unwrap();
     assert_eq!(store.get_by_id("W", "MR").unwrap(), before);
     assert!(store.publications("W", "MR").unwrap().is_empty());
-}
-
-#[test]
-fn lost_response_cannot_be_redispatched_or_overwritten_on_reopen() {
-    let (dir, store) = fixture();
-    open(&store);
-    let mut b = binding(&store);
-    b.operation_id = store
-        .start_automatic_publication("W", "MR", &b.approval_event_id)
-        .unwrap()
-        .unwrap();
-    assert!(
-        store
-            .admit_publication(&b, |_| Err(MergeRequestError::Unauthorized(
-                "revoked".into()
-            )))
-            .is_err()
-    );
-    assert!(
-        store
-            .automatic_publication("W", "MR", &b.approval_event_id)
-            .unwrap()
-            .unwrap()
-            .evidence
-            .target_before
-            .is_none()
-    );
-    store.admit_publication(&b, |_| Ok(())).unwrap();
-    store
-        .save_publication_effect("W", &b.operation_id, PublicationEffect::ResponseUnavailable)
-        .unwrap();
-    drop(store);
-    let store = MergeRequestStore::open(
-        dir.path().join("db"),
-        Arc::new(AllowOpen),
-        Arc::new(Repositories),
-    )
-    .unwrap();
-    assert!(
-        store
-            .start_automatic_publication("W", "MR", &b.approval_event_id)
-            .is_err()
-    );
-    assert!(store.admit_publication(&b, |_| Ok(())).is_err());
-    assert!(
-        store
-            .save_publication_effect("W", &b.operation_id, PublicationEffect::NotPublished)
-            .is_err()
-    );
-    assert!(
-        store
-            .automatic_publication("W", "other", &b.approval_event_id)
-            .unwrap()
-            .is_none()
-    );
-    let saved = store
-        .automatic_publication("W", "MR", &b.approval_event_id)
-        .unwrap()
-        .unwrap()
-        .evidence;
-    assert_eq!(saved.effect, Some(PublicationEffect::ResponseUnavailable));
-    assert_eq!(saved.operation_id, b.operation_id);
-    assert!(saved.merge_event_id.is_none());
-}
-
-#[test]
-fn concurrent_completion_never_enters_an_older_show_snapshot() {
-    let (dir, store) = fixture();
-    open(&store);
-    let mut b = binding(&store);
-    let path = dir.path().join("db");
-    Connection::open(&path)
-        .unwrap()
-        .execute_batch("PRAGMA journal_mode=WAL;")
-        .unwrap();
-    let writer =
-        MergeRequestStore::open(path, Arc::new(AllowOpen), Arc::new(Repositories)).unwrap();
-    b.operation_id = writer
-        .start_automatic_publication("W", "MR", &b.approval_event_id)
-        .unwrap()
-        .unwrap();
-    let digest = writer.admit_publication(&b, |_| Ok(())).unwrap();
-    let (mr, rows) = store
-        .publication_snapshot("W", "MR", |_| {
-            // Advance the writer after the reader has loaded the MR, before it
-            // selects attempt rows. Both must still come from the reader's snapshot.
-            writer
-                .save_publication_effect(
-                    "W",
-                    &b.operation_id,
-                    PublicationEffect::Published {
-                        observed_at_epoch_seconds: Some(8),
-                    },
-                )
-                .unwrap();
-            writer
-                .record_confirmed_publication(&b, &digest, at(9))
-                .unwrap();
-            vec![b.approval_event_id.clone()]
-        })
-        .unwrap();
-    assert!(!mr.state.is_completed());
-    assert_eq!(rows[0].evidence.effect, None);
-    assert_eq!(rows[0].evidence.merge_event_id, None);
-    let (later, rows) = store
-        .publication_snapshot("W", "MR", |_| vec![b.approval_event_id.clone()])
-        .unwrap();
-    assert_eq!(
-        rows[0].evidence.merge_event_id.as_ref(),
-        Some(&later.merged_result().unwrap().event_id)
-    );
-    assert!(matches!(
-        rows[0].evidence.effect,
-        Some(PublicationEffect::Published { .. })
-    ));
 }

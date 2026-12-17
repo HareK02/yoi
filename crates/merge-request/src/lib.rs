@@ -10,7 +10,7 @@ use std::{
 use thiserror::Error;
 use uuid::Uuid;
 
-const SCHEMA_VERSION: i64 = 18;
+const SCHEMA_VERSION: i64 = 17;
 const MAX_BODY_BYTES: usize = 16 * 1024;
 const DOMAIN_TABLES: [&str; 5] = [
     "merge_requests",
@@ -28,8 +28,6 @@ mod ownership;
 pub use ownership::*;
 mod publication;
 pub use publication::*;
-mod automatic;
-pub use automatic::*;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(rename_all = "snake_case")]
@@ -1937,8 +1935,7 @@ fn migrate_with(
         SchemaState::Current(v) if v == current_version => {
             verify(c)?;
             verify_lifecycle_schema(c)?;
-            publication::verify(c)?;
-            automatic::verify(c)
+            publication::verify(c)
         }
         SchemaState::Current(v) if (current_version - 2..current_version).contains(&v) => {
             upgrade(c, v)
@@ -1950,20 +1947,16 @@ fn migrate_with(
 }
 
 fn migrate_retained(c: &Connection, version: i64) -> Result<(), MergeRequestError> {
-    if version == 16 {
-        publication::migrate_history_only(c)?;
+    match version {
+        16 => publication::migrate_history_only(c),
+        15 => {
+            publication::migrate(c)?;
+            publication::migrate_history_only(c)
+        }
+        v => Err(MergeRequestError::Operation(format!(
+            "unsupported schema {v}"
+        ))),
     }
-    let t = c.unchecked_transaction()?;
-    verify(&t)?;
-    verify_lifecycle_schema(&t)?;
-    publication::verify(&t)?;
-    automatic::table(&t)?;
-    t.execute(
-        "UPDATE merge_request_schema SET version=18 WHERE singleton=1",
-        [],
-    )?;
-    t.commit()?;
-    Ok(())
 }
 
 #[cfg(test)]
@@ -2015,7 +2008,6 @@ fn fresh(c: &Connection) -> Result<(), MergeRequestError> {
     ownership::worker_event_tables(&t)?;
     publication::tables(&t)?;
     publication::install_history_only(&t)?;
-    automatic::table(&t)?;
     lifecycle::add_lifecycle_column(&t, "state")?;
     lifecycle::lifecycle_triggers(&t)?;
     t.execute(

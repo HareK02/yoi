@@ -656,13 +656,6 @@ async fn latest_postmerge_approval_requires_exact_content_and_stored_source_resu
         submission.publication,
         server_api::ReviewPublicationState::NotRequested
     );
-    assert!(
-        fixture
-            .store
-            .automatic_publication(TEST_WORKSPACE_ID, EVIDENCE_MR, &latest.event_id)
-            .unwrap()
-            .is_none()
-    );
     assert_eq!(
         before,
         fixture
@@ -1488,26 +1481,25 @@ async fn automatic_approval_reread_failure_is_not_a_git_result() {
     let f = EvidenceApiFixture::new().await;
     let approval = f.approve("reread");
     // The approval is committed, then an unrelated thread row cannot decode.
-    // Keep the operation index readable; restore the fixture before ShowMR.
     let db = rusqlite::Connection::open(&f.api.config.database_path).unwrap();
     db.execute_batch("CREATE TEMP TABLE original AS SELECT event_id,payload_json FROM merge_request_thread_events WHERE kind='review_requested'; UPDATE merge_request_thread_events SET payload_json='{}' WHERE kind='review_requested';").unwrap();
-    assert_eq!(
-        mr_publication::advance(&f.api, &f.store, EVIDENCE_MR, &approval.event_id).unwrap(),
-        server_api::ReviewPublicationState::Unconfirmed
-    );
+    let response =
+        review_status::submission_response(&f.api, &f.store, EVIDENCE_MR, approval.clone())
+            .unwrap();
+    assert_eq!(response.review.event_id, approval.event_id);
+    let server_api::ReviewPublicationState::Unconfirmed {
+        diagnostic,
+        comment_confirmed,
+    } = response.publication
+    else {
+        panic!("no publication could be confirmed")
+    };
+    assert!(diagnostic.contains("Not dispatched: approval reread failed"));
+    assert!(!comment_confirmed);
     db.execute_batch("UPDATE merge_request_thread_events SET payload_json=(SELECT original.payload_json FROM original WHERE original.event_id=merge_request_thread_events.event_id) WHERE kind='review_requested';").unwrap();
     let detail = f.detail(0, 50).await;
-    let attempt = &detail.automatic_publications[0];
-    assert_eq!(attempt.approval_event_id, approval.event_id);
-    assert_eq!(
-        attempt.effect,
-        Some(merge_request::PublicationEffect::NotDispatched {
-            reason: merge_request::PublicationRefusal::ApprovalReadFailed
-        })
-    );
-    assert!(
-        attempt.target_before.is_none()
-            && attempt.merge_event_id.is_none()
-            && attempt.comment_error
-    );
+    assert!(matches!(
+        detail.merge_request.state,
+        server_api::MergeRequestState::Integration { .. }
+    ));
 }

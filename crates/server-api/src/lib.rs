@@ -9678,7 +9678,10 @@ pub enum ReviewPublicationState {
     },
     /// No completion was confirmed here. Read the MR and its failure comments;
     /// do not infer failure, retry publication, or submit the verdict again.
-    Unconfirmed,
+    Unconfirmed {
+        diagnostic: String,
+        comment_confirmed: bool,
+    },
 }
 
 merge_request_event!(ReviewRevokedEvent {
@@ -9923,8 +9926,6 @@ pub struct MergeRequestEventPage {
 #[cfg_attr(feature = "typescript", derive(ts_rs::TS))]
 #[serde(deny_unknown_fields)]
 pub struct MergeRequestDetailResponse {
-    /// Match approval_event_id. Summary selects the integration approval after completion, otherwise the latest approval. Detail selects approvals on this page. Absence does not settle publication.
-    pub automatic_publications: Vec<merge_request::AutomaticPublication>,
     #[serde(flatten)]
     pub merge_request: PublicMergeRequest,
     pub source: MergeRequestRefResponse,
@@ -15346,12 +15347,18 @@ mod tests {
             "review_attempt":{"request_event_id":"request", "subject_ref":"source",
                 "verdict":{"state":"saved","event_id":"verdict","decision":"approve"},
                 "grant":"consumed", "snapshot":"unknown", "next_action":"do_not_resubmit"},
-            "publication":{"state":"unconfirmed"}
+            "publication":{"state":"unconfirmed","diagnostic":"Target confirmed; merge record failed", "comment_confirmed":false}
         });
         let typed: ReviewSubmissionResponse = serde_json::from_value(response.clone()).unwrap();
         assert_eq!(serde_json::to_value(&typed).unwrap(), response);
         assert_eq!(typed.review.event_id, "verdict");
-        assert_eq!(typed.publication, ReviewPublicationState::Unconfirmed);
+        assert!(matches!(
+            typed.publication,
+            ReviewPublicationState::Unconfirmed {
+                comment_confirmed: false,
+                ..
+            }
+        ));
         assert!(matches!(
             typed.review_attempt.verdict,
             ReviewVerdictState::Saved { .. }

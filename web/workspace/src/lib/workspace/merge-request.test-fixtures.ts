@@ -28,15 +28,6 @@ export function mergeRequestDetailFixture(): MergeRequestDetailResponse {
       },
     },
     view: "detail",
-    automatic_publications: [],
-    review_attempt: {
-      request_event_id: "request-1",
-      subject_ref: "a".repeat(40),
-      grant: "consumed",
-      snapshot: "current",
-      verdict: { state: "saved", event_id: "findings-review", decision: "request_changes" },
-      next_action: "request_fresh_review",
-    },
     summary: {
       review_status: "request_changes",
       review: null,

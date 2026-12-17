@@ -415,7 +415,7 @@ async fn run_boundary(boundary: Boundary) {
     let model = BoundaryModel {
         base: AttemptModel {
             duplicate_control: true,
-            reject_publication: true,
+            problem: Some(("Not published", true)),
             finished,
             emitted: Default::default(),
         },

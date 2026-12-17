@@ -124,8 +124,6 @@ function detail(
       thread_event_count: thread.length,
       readiness: { ready: false, blockers: [] },
     },
-    automatic_publications: [],
-    review_attempt: null,
     event_page: { omitted: false, has_more: false, next_after: null, limit: 100 as MergeRequestDetail["event_page"]["limit"] },
     merge_request_id: "MR-1",
     workspace_id: "W",

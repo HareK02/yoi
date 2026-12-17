@@ -630,8 +630,7 @@ async fn ordinary_subject_explicit_coder_review_publishes_mr_and_preserves_unrev
             &merge_request_store(&h.api, TEST_WORKSPACE_ID).unwrap(),
             mr_id,
             "absent"
-        )
-        .unwrap(),
+        ),
         server_api::ReviewPublicationState::NotRequested
     );
     let after = merge_request_store(&h.api, TEST_WORKSPACE_ID)

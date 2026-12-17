@@ -500,7 +500,7 @@ async fn mr_query_http_checks_collection_and_item_permissions_and_authenticated_
         released_detail["worker_assignment"]
     );
 
-    // Legacy diagnostic comments alone do not create an attempt.
+    // Publication failures are ordinary thread comments, not an operation ledger.
     let listing = format!("/api/w/{TEST_WORKSPACE_ID}/merge-requests");
     store
         .record_publication_problem(
@@ -521,7 +521,7 @@ async fn mr_query_http_checks_collection_and_item_permissions_and_authenticated_
     ] {
         let (status, denied) = response(&f.api, send(&path)).await;
         assert_eq!(status, StatusCode::FORBIDDEN);
-        assert!(denied.get("automatic_publications").is_none());
+        assert!(!denied.to_string().contains("Workdir unavailable"));
     }
     let (status, denied) = response(&f.api, send(&listing)).await;
     assert_eq!(status, StatusCode::FORBIDDEN, "{denied}");

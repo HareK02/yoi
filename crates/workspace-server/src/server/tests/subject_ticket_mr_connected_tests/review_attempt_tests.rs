@@ -99,7 +99,7 @@ fn duplicate_refused(request: &agen::llm_client::Request) -> bool {
 #[derive(Clone)]
 struct AttemptModel {
     duplicate_control: bool,
-    reject_publication: bool,
+    problem: Option<(&'static str, bool)>,
     finished: tokio::sync::mpsc::Sender<std::result::Result<Value, String>>,
     emitted: Arc<Mutex<bool>>,
 }
@@ -335,8 +335,24 @@ impl AttemptModel {
                     server_api::ReviewPublicationState::NotRequested
                 );
                 assert!(events_of(&after, "merge").is_empty());
-            } else if self.reject_publication {
-                assert_eq!(publication, server_api::ReviewPublicationState::Unconfirmed);
+            } else if let Some((reason, saved_comment)) = self.problem {
+                let server_api::ReviewPublicationState::Unconfirmed {
+                    diagnostic,
+                    comment_confirmed,
+                } = publication
+                else {
+                    panic!("unexpected completion")
+                };
+                assert!(diagnostic.contains(reason), "{diagnostic}");
+                assert!(diagnostic.contains(persisted["event_id"].as_str().unwrap()));
+                assert!(!diagnostic.contains("private-storage-detail"));
+                assert_eq!(comment_confirmed, saved_comment);
+                assert_eq!(
+                    events_of(&after, "comment")
+                        .iter()
+                        .any(|event| event["body"] == diagnostic),
+                    saved_comment
+                );
                 assert_ne!(after["state"]["kind"], "completed");
                 assert!(events_of(&after, "merge").is_empty());
             } else {
@@ -654,13 +670,13 @@ async fn run_attempts(reject_publication: bool, move_target: bool, duplicate_con
     let (finished, mut completion) = tokio::sync::mpsc::channel(1);
     let h = ConnectedWorkerHarness::start(AttemptModel {
         duplicate_control,
-        reject_publication,
+        problem: reject_publication.then_some(("Not published", true)),
         finished,
         emitted: Default::default(),
     })
     .await;
     let AttemptFixture {
-        ticket,
+        ticket: _,
         root,
         source,
         baseline,
@@ -715,12 +731,7 @@ async fn run_attempts(reject_publication: bool, move_target: bool, duplicate_con
         fs::read_to_string(h._dir.path().join(".git/attempt-target-push-count")).unwrap(),
         "attempt\n"
     );
-    let evidence = &final_mr["automatic_publications"][0];
-    assert_eq!(evidence["approval_event_id"], reviews[1]["event_id"]);
-    assert_eq!(evidence["target_before"], baseline);
     if reject_publication {
-        assert_eq!(evidence["effect"]["kind"], "not_published");
-        assert!(evidence["comment_event_id"].is_string());
         // Historical publication rows are read-only; inspect the actual target,
         // hook invocations and canonical completion instead of expecting a row.
         assert!(!settled.state.is_completed());
@@ -739,9 +750,6 @@ async fn run_attempts(reject_publication: bool, move_target: bool, duplicate_con
             1,
             "one canonical completion, not a second publication"
         );
-        assert_eq!(evidence["effect"]["kind"], "published");
-        assert_eq!(evidence["merge_event_id"], merges[0]["event_id"]);
-        assert_eq!(evidence["operation_id"], merges[0]["operation_id"]);
         assert_eq!(merges[0]["approval_event_id"], reviews[1]["event_id"]);
         assert_eq!(merges[0]["approved_source_ref"], source);
         assert_eq!(merges[0]["target_ref_before"], baseline);
@@ -848,18 +856,6 @@ async fn run_attempts(reject_publication: bool, move_target: bool, duplicate_con
         .await;
         assert_eq!(observed["source"]["ref"], source);
         assert_eq!(observed["target"]["ref"], target_after);
-        assert_eq!(
-            observed["automatic_publications"][0]["operation_id"],
-            evidence["operation_id"]
-        );
-        assert_eq!(
-            observed["automatic_publications"][0]["effect"],
-            evidence["effect"]
-        );
-        assert_eq!(
-            observed["automatic_publications"][0]["reobserved_target"],
-            target_after
-        );
         assert_eq!(observed["summary"]["review_status"], "approved");
         assert_saved(
             &observed,
@@ -882,74 +878,74 @@ async fn run_attempts(reject_publication: bool, move_target: bool, duplicate_con
     assert_eq!(historical_publications(&h), historical);
 }
 
-// Real approval -> Runtime local Git update -> SQLite failures -> ShowMR.
-// Only the two INSERTs fail; reading evidence must not repeat either effect.
+// Local Git + SQLite: a blocked comment must not gate a merge. If both
+// writes fail, only the original submission can still report the confirmed update.
 #[tokio::test(flavor = "multi_thread", worker_threads = 8)]
 async fn confirmed_target_survives_merge_and_diagnostic_write_failures() {
     crate::restore_test_environment::require_restore_test_environment();
-    let (finished, mut completion) = tokio::sync::mpsc::channel(1);
-    let h = ConnectedWorkerHarness::start(AttemptModel {
-        duplicate_control: false,
-        reject_publication: true,
-        finished,
-        emitted: Default::default(),
-    })
-    .await;
-    let _store = merge_request_store(&h.api, TEST_WORKSPACE_ID).unwrap();
-    rusqlite::Connection::open(&h.api.config.database_path).unwrap().execute_batch("CREATE TRIGGER fail_after_push BEFORE INSERT ON merge_request_thread_events WHEN NEW.kind='merge' OR (NEW.kind='comment' AND NEW.event_id LIKE 'mr-publication-%') BEGIN SELECT RAISE(ABORT,'private-storage-detail'); END;").unwrap();
-    let fixture = launch_fixture(&h, false, None).await;
-    let shown = tokio::time::timeout(LIMIT, completion.recv())
-        .await
-        .unwrap()
-        .unwrap()
-        .unwrap();
-    let id = shown["merge_request_id"].as_str().unwrap();
-    let evidence = &shown["automatic_publications"][0];
-    let reviews = events_of(&shown, "review");
-    assert_eq!(evidence["approval_event_id"], reviews[1]["event_id"]);
-    assert_eq!(evidence["source"], fixture.source);
-    assert_eq!(evidence["target_before"], fixture.baseline);
-    assert_eq!(evidence["effect"]["kind"], "published");
-    assert_eq!(evidence["record_error"], "storage");
-    assert_eq!(evidence["comment_error"], true);
-    assert!(evidence["merge_event_id"].is_null() && evidence["comment_event_id"].is_null());
-    assert_eq!(shown["state"]["kind"], "integration");
-    assert_eq!(
-        git(
-            h._dir.path(),
-            &["rev-parse", &format!("refs/heads/{FULL_TARGET}")]
-        ),
-        fixture.source
-    );
-    let after = reviews[1]["sequence"].as_u64().unwrap() - 1;
-    for query in [
-        "view=summary".into(),
-        format!("view=detail&after={after}&limit=1"),
-    ] {
+    for (fail_merge, fail_comment) in [(false, true), (true, false), (true, true)] {
+        let (finished, mut completion) = tokio::sync::mpsc::channel(1);
+        let h = ConnectedWorkerHarness::start(AttemptModel {
+            duplicate_control: false,
+            problem: fail_merge.then_some((
+                "Target update confirmed; merge recording failed",
+                !fail_comment,
+            )),
+            finished,
+            emitted: Default::default(),
+        })
+        .await;
+        let store = merge_request_store(&h.api, TEST_WORKSPACE_ID).unwrap();
+        let db = rusqlite::Connection::open(&h.api.config.database_path).unwrap();
+        for (blocked, kind) in [(fail_merge, "merge"), (fail_comment, "comment")] {
+            if blocked {
+                db.execute_batch(&format!("CREATE TRIGGER fail_{kind} BEFORE INSERT ON merge_request_thread_events WHEN NEW.kind='{kind}' AND EXISTS (SELECT 1 FROM merge_request_thread_events WHERE kind='review' AND merge_request_id=NEW.merge_request_id) BEGIN SELECT RAISE(ABORT,'private-storage-detail'); END;")).unwrap();
+            }
+        }
+        let fixture = launch_fixture(&h, false, None).await;
+        let shown = tokio::time::timeout(LIMIT, completion.recv())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        let id = shown["merge_request_id"].as_str().unwrap();
         let read = ok(
             &h,
             "GET",
-            &format!("/api/w/{TEST_WORKSPACE_ID}/merge-requests/{id}?{query}"),
+            &format!("/api/w/{TEST_WORKSPACE_ID}/merge-requests/{id}?view=detail"),
             Value::Null,
         )
         .await;
-        assert_eq!(read["automatic_publications"][0], *evidence);
+        assert_eq!(read["target"]["ref"], fixture.source);
+        assert!(!read.to_string().contains("private-storage-detail"));
+        let mr = store.get_by_id(TEST_WORKSPACE_ID, id).unwrap();
+        assert_eq!(mr.state.is_completed(), !fail_merge);
+        let saved = serde_json::to_value(mr).unwrap();
+        assert_eq!(events_of(&saved, "review_requested").len(), 2);
+        assert_eq!(events_of(&saved, "review").len(), 2);
+        assert_eq!(events_of(&saved, "merge").len(), usize::from(!fail_merge));
         assert_eq!(
-            read["automatic_publications"][0]["reobserved_target"],
+            events_of(&saved, "comment")
+                .iter()
+                .filter(|e| e["body"]
+                    .as_str()
+                    .unwrap()
+                    .contains("Automatic Git publication"))
+                .count(),
+            usize::from(fail_merge && !fail_comment)
+        );
+        assert_eq!(
+            git(
+                h._dir.path(),
+                &["rev-parse", &format!("refs/heads/{FULL_TARGET}")]
+            ),
             fixture.source
         );
-        for private in [
-            "private-storage-detail",
-            "source_fingerprint",
-            "connection_id",
-        ] {
-            assert!(!read.to_string().contains(private));
-        }
+        assert_eq!(
+            fs::read_to_string(h._dir.path().join(".git/attempt-target-push-count")).unwrap(),
+            "attempt\n"
+        );
     }
-    assert_eq!(
-        fs::read_to_string(h._dir.path().join(".git/attempt-target-push-count")).unwrap(),
-        "attempt\n"
-    );
 }
 
 // Unlike the verdict-rejection controls, exercise publication recovery with
@@ -973,16 +969,20 @@ async fn publication_fences_attachment_changes_through_the_runtime_reply() {
     type Locks = Arc<Mutex<HashMap<RuntimeWorkerRef, Arc<tokio::sync::Mutex<()>>>>>;
     crate::restore_test_environment::require_restore_test_environment();
     for (reject, lose_reply, expected) in [
-        (false, false, "published"),
-        (true, false, "not_published"),
-        (false, true, "response_unavailable"),
+        (false, false, None),
+        (true, false, Some(("Not published", true))),
+        (
+            false,
+            true,
+            Some(("Publication unknown: response unavailable", true)),
+        ),
     ] {
         let (finished, mut completion) = tokio::sync::mpsc::channel(1);
         let registry = Arc::new(OnceLock::<Locks>::new());
         let probes = Arc::new(Mutex::new(Vec::new()));
         let model = AttemptModel {
             duplicate_control: false,
-            reject_publication: reject || lose_reply,
+            problem: expected,
             finished,
             emitted: Default::default(),
         };
@@ -1045,11 +1045,9 @@ async fn publication_fences_attachment_changes_through_the_runtime_reply() {
                 .try_lock_owned()
                 .is_ok()
         );
-        let evidence = &shown["automatic_publications"][0];
-        assert_eq!(evidence["effect"]["kind"], expected);
         if lose_reply {
-            assert_eq!(evidence["reobserved_target"], fixture.source);
-            assert!(evidence["merge_event_id"].is_null());
+            assert_eq!(shown["target"]["ref"], fixture.source);
+            assert!(events_of(&shown, "merge").is_empty());
         }
     }
 }

@@ -8,7 +8,7 @@ async fn show_tool_and_native_preserve_publications_in_summary_and_detail() {
     for view in ["summary", "detail"] {
         let evidence = json!({
             "worker_assignment":{"operation_id":"owner-1","worker":null},
-            "automatic_publications":[{"operation_id":"publication-1","effect":{"kind":"response_unavailable"}}]
+            "publications":[{"operation_id":"publication-1","outcome":{"kind":"unconfirmed"}}]
         });
         let client = Arc::new(RecordingWorkspaceClient::new(vec![
             response(

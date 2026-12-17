@@ -534,15 +534,6 @@ Deno.test("Ticket migration origin remains optional and rejects incomplete metad
 
 function mergeRequestDetailFixture() {
   return {
-    automatic_publications: [],
-    review_attempt: {
-      request_event_id: "event-1",
-      subject_ref: "abc123",
-      grant: "issued",
-      snapshot: "current",
-      verdict: { state: "not_saved" },
-      next_action: "correct_input_or_continue_review",
-    },
     worker_resource_key: null,
     worker_assignment: null,
 
@@ -591,88 +582,6 @@ function mergeRequestDetailFixture() {
     linked_tickets: [{ ticket_id: "ticket-id", key: "T-1" }],
   };
 }
-
-Deno.test("MR detail keeps publication effects separate from recording, diagnostics and later observations", () => {
-  const fixture = mergeRequestDetailFixture();
-  const automatic_publications = [
-    { effect: null },
-    {
-      effect: { kind: "not_dispatched", reason: "authority_denied" },
-      target_before: null, comment_event_id: "comment-1",
-    },
-    { effect: { kind: "response_unavailable" }, comment_error: true },
-    { effect: { kind: "binding_mismatch" } },
-    { effect: { kind: "target_mismatch" } },
-    { effect: { kind: "provider_unknown" } },
-    { effect: { kind: "not_published" } },
-    { effect: { kind: "published", observed_at_epoch_seconds: null }, record_error: "storage" },
-    { effect: { kind: "published", observed_at_epoch_seconds: 1700000000 }, merge_event_id: "merge-1" },
-  ].map(({ effect, ...outcome }, index) => ({
-    operation_id: `op-${index}`,
-    approval_event_id: `approval-${index}`,
-    source: fixture.source.ref,
-    target: fixture.selector_to,
-    target_before: fixture.target.ref,
-    effect,
-    merge_event_id: null,
-    record_error: null,
-    comment_event_id: null,
-    comment_error: false,
-    reobserved_target: fixture.source.ref,
-    ...outcome,
-  }));
-  const parsed = parseMergeRequestDetailResponse({ ...fixture, automatic_publications });
-  assertEquals(parsed.automatic_publications, automatic_publications);
-  assertEquals(parsed.review_attempt, fixture.review_attempt);
-});
-
-Deno.test("MR detail rejects missing or malformed automatic publication evidence", () => {
-  const fixture = mergeRequestDetailFixture();
-  const publication = {
-    operation_id: "op", approval_event_id: "approval", source: "abc", target: "develop", comment_error: false,
-  };
-  for (const automatic_publications of [undefined, null, {}, [null], [{}]]) {
-    assertThrows(() => parseMergeRequestDetailResponse({ ...fixture, automatic_publications }), "automatic_publications");
-  }
-  for (const fields of [
-    { unexpected: true }, { comment_error: 0 }, { reobserved_target: true }, { record_error: "unknown" },
-    { effect: { kind: "unknown" } },
-    { effect: { kind: "not_dispatched" } },
-    { effect: { kind: "not_dispatched", reason: "unknown" } },
-    { effect: { kind: "not_published", reason: "authority_denied" } },
-    { effect: { kind: "published", extra: true } },
-    ...[-1, 1.5, Number.MAX_SAFE_INTEGER + 1].map((observed_at_epoch_seconds) => ({
-      effect: { kind: "published", observed_at_epoch_seconds },
-    })),
-  ]) {
-    assertThrows(() => parseMergeRequestDetailResponse({
-      ...fixture, automatic_publications: [{ ...publication, ...fields }],
-    }), "automatic_publications[0]");
-  }
-});
-
-Deno.test("MR show preserves absent and unknown review attempts and rejects invalid verdicts and actions", () => {
-  const fixture = mergeRequestDetailFixture();
-  const attempt = fixture.review_attempt;
-  for (const review_attempt of [undefined, null, {
-    ...attempt, grant: "unknown", snapshot: "unknown", verdict: { state: "unknown" }, next_action: "stop_and_diagnose",
-  }]) {
-    const parsed = parseMergeRequestDetailResponse({ ...fixture, view: "summary", review_attempt });
-    assertEquals(parsed.review_attempt, review_attempt);
-  }
-  for (const fields of [
-    { extra: true }, { grant: "active" }, { snapshot: "stale" }, { next_action: "retry" },
-    { verdict: { state: "pending" } },
-    { verdict: { state: "unknown", decision: "approve" } },
-    { verdict: { state: "not_saved", event_id: "review" } },
-    { verdict: { state: "saved", decision: "approve" } },
-    { verdict: { state: "saved", event_id: "review", decision: "reject" } },
-  ]) {
-    assertThrows(() => parseMergeRequestDetailResponse({
-      ...fixture, review_attempt: { ...attempt, ...fields },
-    }), "review_attempt");
-  }
-});
 
 Deno.test("MR show includes assignment CAS without thread history", () => {
   const worker = { runtime_id: "runtime-a", worker_id: "worker-a" };
@@ -1097,8 +1006,6 @@ Deno.test("MR HTTP review findings retain empty summary bodies, ordered long fin
     parseMergeRequestDetailResponse, TICKET_BROWSER_API_LOAD_POLICY,
   );
   assertEquals(result.error, null);
-  assertEquals(result.data?.automatic_publications, []);
-  assertEquals(result.data?.review_attempt, fixture.review_attempt);
   const review = result.data?.thread[0];
   const expected = fixture.thread[0];
   if (review?.kind !== "review" || expected.kind !== "review") throw new Error("expected review");
