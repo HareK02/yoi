@@ -4953,11 +4953,11 @@ fn embedded_runtime_request_audience(config: &ServerConfig) -> crate::Result<Str
         })
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 enum WorkspaceDatabasePreparation {
     Startup,
     #[cfg(test)]
-    PreparedFixture,
+    PreparedFixture(crate::store::FixtureCatalog),
 }
 
 impl WorkspaceDatabasePreparation {
@@ -4965,7 +4965,7 @@ impl WorkspaceDatabasePreparation {
         match self {
             Self::Startup => crate::SqliteWorkspaceStore::open(path),
             #[cfg(test)]
-            Self::PreparedFixture => crate::SqliteWorkspaceStore::connect_prepared_fixture(path),
+            Self::PreparedFixture(catalog) => catalog.connect(path),
         }
     }
 
@@ -4977,8 +4977,8 @@ impl WorkspaceDatabasePreparation {
         match self {
             Self::Startup => SqliteWorkspaceAuthority::new(path, workspace_id),
             #[cfg(test)]
-            Self::PreparedFixture => {
-                let store = self.open_store(&path)?;
+            Self::PreparedFixture(catalog) => {
+                let store = catalog.connect(&path)?;
                 SqliteWorkspaceAuthority::from_fixture_store(path, workspace_id, store)
             }
         }
@@ -5269,7 +5269,9 @@ impl WorkspaceApi {
         let preparation = if config.database_path.exists() {
             WorkspaceDatabasePreparation::Startup
         } else {
-            WorkspaceDatabasePreparation::PreparedFixture
+            WorkspaceDatabasePreparation::PreparedFixture(crate::store::FixtureCatalog::new(
+                &config.database_path,
+            )?)
         };
         let store = Arc::new(crate::SqliteWorkspaceStore::open_api_fixture(
             &config.database_path,
@@ -5385,10 +5387,11 @@ impl WorkspaceApi {
             ServerConfig::server_data_root_for_data_dir(&config.data_root).join("plugin-artifacts");
         let executor = store.db_executor();
         let config_executor = executor.clone();
+        let config_preparation = database_preparation.clone();
         let (config_store, repository_secrets) = executor
             .run(move || {
                 let config_store = Arc::new(
-                    database_preparation
+                    config_preparation
                         .open_store(&database_path)?
                         .with_db_executor(config_executor),
                 );

@@ -16513,6 +16513,8 @@ mod worker_create_failure_store_tests;
 #[cfg(test)]
 #[path = "store_test_support.rs"]
 mod test_support;
+#[cfg(test)]
+pub(crate) use test_support::FixtureCatalog;
 
 #[cfg(test)]
 pub(crate) fn prepare_retained_test_schema(path: &std::path::Path, version: i64) {

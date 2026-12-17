@@ -11,6 +11,9 @@ async fn backend_job_storage_lock_exhausts_budget_then_same_owner_probes_and_sav
         .await
         .unwrap();
     let execution = Arc::new(DeterministicExecutionBackend::default());
+    let preparation = WorkspaceDatabasePreparation::PreparedFixture(
+        crate::store::FixtureCatalog::new(&config.database_path).unwrap(),
+    );
     let api = WorkspaceApi::new_with_database_preparation(
         config,
         store.clone(),
@@ -18,7 +21,7 @@ async fn backend_job_storage_lock_exhausts_budget_then_same_owner_probes_and_sav
         BackendResourceBroker::default(),
         HostExecutors::default(),
         None,
-        WorkspaceDatabasePreparation::PreparedFixture,
+        preparation,
     )
     .await
     .unwrap();
