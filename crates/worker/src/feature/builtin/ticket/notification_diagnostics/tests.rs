@@ -264,3 +264,34 @@ impl WorkspaceClient for BoundClient {
         self.inner.execute(request)
     }
 }
+
+#[tokio::test]
+async fn notification_failure_keeps_source_identity_not_proxy_text_or_a_delivery_verdict() {
+    for (status, body, cause) in [
+        (409, "SECRET HTTP status 404".into(), "invalid_envelope"),
+        (200, "x".repeat(1024 * 1024 + 1), "oversized"),
+    ] {
+        let client = Arc::new(Client {
+            requests: Default::default(),
+            status,
+            body,
+        });
+        let (_, tool) = definition(client.clone())();
+        let error = tool
+            .execute(
+                r#"{"ticket":"T-1","source_event_id":"ticket-event:7"}"#,
+                ToolExecutionContext::direct(),
+            )
+            .await
+            .unwrap_err();
+        let text = error.to_string();
+        assert!(
+            text.contains("ticket-event:7") && text.contains(cause) && !text.contains("SECRET")
+        );
+        assert!(matches!(
+            map_ticket_tool_error(error),
+            WipOperationError::OutcomeUnknown(_)
+        ));
+        assert_eq!(client.requests.lock().unwrap().len(), 1);
+    }
+}

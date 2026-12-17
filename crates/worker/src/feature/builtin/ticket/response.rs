@@ -1,0 +1,153 @@
+// Business responses are not Host preflight receipts. Keep only closed public
+// evidence: neither proxy bodies, provider messages nor transport errors may
+// influence WIP classification or be copied into the next model request.
+use super::*;
+use crate::worker::{WorkspaceClientError, WorkspaceResponse};
+use ticket::{TicketOperationRef as Origin, TicketResponseCause as Cause, TicketResponseFailure};
+
+pub(super) struct Reply {
+    pub(super) body: String,
+    status: u16,
+    origin: Option<Origin>,
+}
+
+fn json(response: &WorkspaceResponse) -> bool {
+    response
+        .content_type
+        .as_deref()
+        .and_then(|s| s.split(';').next())
+        .is_some_and(|s| s.trim().eq_ignore_ascii_case("application/json"))
+}
+
+fn classify(response: &WorkspaceResponse) -> Cause {
+    if response.body.len() > 64 * 1024 {
+        return Cause::Oversized;
+    }
+    if !json(response) {
+        return Cause::InvalidEnvelope;
+    }
+    let Ok(error) = serde_json::from_str::<server_api::RepositoryApiError>(&response.body) else {
+        return Cause::InvalidEnvelope;
+    };
+    if error.failure.is_some()
+        || error.review_attempt.is_some()
+        || error.authorization.is_some() && !matches!(response.status, 401 | 403)
+    {
+        return Cause::OtherPublic;
+    }
+    let diagnostic = match error.diagnostics.as_slice() {
+        [d] if d.severity == server_api::DiagnosticSeverity::Error => Some(d.code.as_str()),
+        [] => None,
+        _ => return Cause::OtherPublic,
+    };
+    // A generic 404 can conceal a resource. Only a matching domain
+    // diagnostic supports a definitive not-found or CAS rejection.
+    match (response.status, error.error.as_str(), diagnostic) {
+        (409, "Conflict", Some("ticket_conflict" | "ticket_ambiguous" | "ticket_locked")) => {
+            Cause::Conflict
+        }
+        (400, "Bad Request", Some("invalid_ticket_request")) => Cause::InvalidRequest,
+        (404, "Not Found", Some("ticket_not_found")) => Cause::NotFound,
+        (404, "Not Found", _) => Cause::NotDisclosed,
+        (403, "Forbidden", _) | (401, "Unauthorized", _) => Cause::Rejected,
+        _ => Cause::OtherPublic,
+    }
+}
+
+impl Reply {
+    pub(super) fn receive(
+        result: Result<WorkspaceResponse, WorkspaceClientError>,
+        origin: Option<Origin>,
+    ) -> TicketResult<Self> {
+        let (status, cause) = match result {
+            Ok(response) if response.is_success() => {
+                return Ok(Self {
+                    status: response.status,
+                    body: response.body,
+                    origin,
+                });
+            }
+            Ok(response) => (Some(response.status), classify(&response)),
+            Err(_) => (None, Cause::Unconfirmed),
+        };
+        Err(TicketError::Response(TicketResponseFailure {
+            status,
+            cause,
+            operation: origin,
+        }))
+    }
+
+    pub(super) fn json_ok(
+        result: Result<WorkspaceResponse, WorkspaceClientError>,
+        origin: Option<Origin>,
+    ) -> TicketResult<Self> {
+        let media_ok = result.as_ref().is_ok_and(json);
+        let reply = Self::receive(result, origin)?;
+        if reply.body.len() > 8 * 1024 * 1024 {
+            return Err(reply.failure(Cause::Oversized));
+        }
+        if !media_ok || reply.status != 200 {
+            return Err(reply.invalid());
+        }
+        Ok(reply)
+    }
+
+    pub(super) fn tool(
+        result: Result<WorkspaceResponse, WorkspaceClientError>,
+        origin: Option<Origin>,
+        name: &str,
+        limit: usize,
+    ) -> Result<Self, ToolError> {
+        let reply = Self::receive(result, origin)
+            .map_err(|error| ticket::tool::backend_error(name, error))?;
+        if reply.status != 200 {
+            return Err(ticket::tool::backend_error(name, reply.invalid()));
+        }
+        if reply.body.len() > limit {
+            return Err(ticket::tool::backend_error(
+                name,
+                reply.failure(Cause::Oversized),
+            ));
+        }
+        Ok(reply)
+    }
+
+    pub(super) fn failure(&self, cause: Cause) -> TicketError {
+        TicketError::Response(TicketResponseFailure {
+            status: Some(self.status),
+            cause,
+            operation: self.origin.clone(),
+        })
+    }
+    pub(super) fn invalid(&self) -> TicketError {
+        self.failure(Cause::InvalidSuccess)
+    }
+    pub(super) fn decode<T: serde::de::DeserializeOwned>(
+        &self,
+        name: &str,
+    ) -> Result<T, ToolError> {
+        serde_json::from_str(&self.body)
+            .map_err(|_| ticket::tool::backend_error(name, self.invalid()))
+    }
+}
+
+// Only the authenticated, route-matching POST response attests acceptance.
+// Its summary describes the current Ticket on replay, not the original state.
+pub(super) fn case_summary(
+    result: Result<WorkspaceResponse, WorkspaceClientError>,
+    key: &str,
+    reference: &str,
+) -> TicketResult<ticket::TicketSummary> {
+    let reply = Reply::json_ok(result, Some(Origin::OperationKey(key.to_owned())))?;
+    if let Ok(summary) = serde_json::from_str::<ticket::TicketSummary>(&reply.body)
+        && !summary.id.trim().is_empty()
+        && (if is_canonical_ticket_resource_key(reference) {
+            summary.resource_key.as_deref() == Some(reference)
+        } else {
+            summary.id == reference
+        })
+    {
+        return Ok(summary);
+    }
+    Err(reply.invalid())
+}

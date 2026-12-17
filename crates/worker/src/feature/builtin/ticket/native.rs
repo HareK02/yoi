@@ -339,7 +339,7 @@ pub(super) fn contract(op: &str) -> Contract {
         ),
         "case_update" => (
             "case_update",
-            "Record a case judgment against exact observed content/state/closure key. Only completed asserts fulfillment. Reopen does not reissue work. Keep the operation key and full input on an uncertain outcome; never automatically replay.",
+            "Record a case judgment against exact observed content/state/closure key. Only completed asserts fulfillment. Reopen does not reissue work. Acceptance and current observation are distinct. Check closure_history via read with current authority and the original operation key; never automatically replay.",
             vec![
                 group(
                     "observed",

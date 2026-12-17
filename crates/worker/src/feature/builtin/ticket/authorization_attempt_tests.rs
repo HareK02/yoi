@@ -142,21 +142,24 @@ async fn dispatched_create_prose_cannot_attest_never_executed_denial() {
 }
 
 #[tokio::test]
-async fn case_write_then_typed_read_denial_remains_unknown_with_single_effect() {
+async fn case_write_then_typed_read_denial_keeps_receipt_without_disclosure() {
     let host = Arc::new(MidCallRevocationHost {
         case: true,
         provider_requests: Default::default(),
         record: serde_json::from_str(&decision_client(200, TicketState::Closed).response.body)
             .unwrap(),
     });
-    let error = execute_native_ticket_tool(
+    let output = execute_native_ticket_tool(
         &tool(host.clone(), "TicketCaseUpdate"),
         decision_input(),
         context(),
     )
     .await
-    .unwrap_err();
-    assert!(matches!(error, WipOperationError::OutcomeUnknown(_)));
+    .unwrap_or_else(|_| panic!("lost accepted judgment"));
+    assert_eq!(
+        output,
+        json!({"ticket":"T-739","accepted":true,"operation_key":"case-1","current_observation":{"status":"unavailable","stage":"authorization","cause":"host_authorization_denied"}})
+    );
     let requests = host.provider_requests.lock().unwrap();
     assert_eq!(requests.len(), 1);
     assert!(requests[0].path.ends_with("/case"));

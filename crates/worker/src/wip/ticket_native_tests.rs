@@ -647,9 +647,9 @@ async fn ticket_successful_create_is_never_replayed_after_selected_deleted_or_de
                     .to_string(),
             },
             crate::worker::WorkspaceResponse {
-                content_type: None,
+                content_type: Some("application/json".into()),
                 status: 404,
-                body: json!({"error":"not_found","message":"deleted"}).to_string(),
+                body: json!({"error":"Not Found","message":"deleted","diagnostics":[{"code":"ticket_not_found","severity":"error","message":"deleted"}]}).to_string(),
             },
             crate::worker::WorkspaceResponse {
                 content_type: None,
@@ -1168,7 +1168,7 @@ async fn diagnostics_uncaptured_mr_origin_is_typed_lazy_model_navigation_even_on
         crate::feature::builtin::ticket::mount_workspace_http_ticket_wip(
             &mut registry,
             client.clone(),
-            crate::feature::builtin::ticket::TicketFeatureAccess::read_only(),
+            crate::feature::builtin::ticket::TicketFeatureAccess::workflow(),
             &tickets,
         )
         .unwrap();

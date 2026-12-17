@@ -107,6 +107,7 @@ fn identity(name: &str, value: &str) -> Result<(), ToolError> {
 }
 fn execute(client: Arc<dyn WorkspaceClient>, kind: Kind, input: Value) -> Result<Value, ToolError> {
     let parse = |error: serde_json::Error| ToolError::InvalidArgument(error.to_string());
+    let mut origin = None;
     let (ticket_id, operation) = match kind {
         Kind::Add => {
             let input: AddInput = serde_json::from_value(input).map_err(parse)?;
@@ -118,6 +119,7 @@ fn execute(client: Arc<dyn WorkspaceClient>, kind: Kind, input: Value) -> Result
             ] {
                 identity(name, value)?;
             }
+            origin = Some(Origin::OperationKey(input.operation_key.clone()));
             let ticket_id = input.ticket.clone();
             (
                 ticket_id,
@@ -162,36 +164,18 @@ fn execute(client: Arc<dyn WorkspaceClient>, kind: Kind, input: Value) -> Result
         },
         &ticket_id,
     )?;
-    let response = client
-        .execute_server_operation(operation)
-        .map_err(|error| {
-            ToolError::ExecutionFailed(format!("Related Worker request outcome unknown: {error}"))
-        })?;
-    if !response.is_success() {
-        return Err(ToolError::ExecutionFailed(format!(
-            "Related Worker request HTTP {}: {}",
-            response.status,
-            response.body.chars().take(1024).collect::<String>()
-        )));
-    }
-    if response.body.len() > 1024 * 1024 {
-        return Err(ToolError::ExecutionFailed(
-            "Related Worker response exceeds 1 MiB".into(),
-        ));
-    }
-    let decode = |error: serde_json::Error| {
-        ToolError::ExecutionFailed(format!(
-            "Invalid related Worker response; reconcile outcome before mutation: {error}"
-        ))
-    };
+    let reply = Reply::tool(
+        client.execute_server_operation(operation),
+        origin,
+        kind.name(),
+        1024 * 1024,
+    )?;
     match kind {
         Kind::Add => serde_json::to_value(
-            serde_json::from_str::<server_api::TicketRelatedWorkerResponse>(&response.body)
-                .map_err(decode)?,
+            reply.decode::<server_api::TicketRelatedWorkerResponse>(kind.name())?,
         ),
         Kind::Query => {
-            let page: server_api::TicketRelatedWorkersResponse =
-                serde_json::from_str(&response.body).map_err(decode)?;
+            let page: server_api::TicketRelatedWorkersResponse = reply.decode(kind.name())?;
             if page.items.len() > 100 {
                 return Err(ToolError::ExecutionFailed(
                     "Related Worker page exceeds 100 records".into(),

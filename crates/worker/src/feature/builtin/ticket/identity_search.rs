@@ -65,24 +65,16 @@ pub(super) async fn search(
                     unavailable()
                 }
             })?;
-        client
-            .execute_server_operation(WorkspaceServerOperation::IdentitySearch(query))
-            .map_err(|_| unavailable())
+        Reply::tool(
+            client.execute_server_operation(WorkspaceServerOperation::IdentitySearch(query)),
+            None,
+            NAME,
+            64 * 1024,
+        )
     })
     .await
     .map_err(|_| unavailable())??;
-    match response.status {
-        200 if response.body.len() <= 64 * 1024 => (),
-        400 => {
-            return Err(ToolError::InvalidArgument(
-                "Invalid directory request or cursor".into(),
-            ));
-        }
-        401 | 403 => return Err(denied()),
-        _ => return Err(unavailable()),
-    }
-    let page: WorkspaceIdentityPage =
-        serde_json::from_str(&response.body).map_err(|_| unavailable())?;
+    let page: WorkspaceIdentityPage = response.decode(NAME)?;
     if page.items.len() > limit
         || page
             .next_cursor
@@ -195,10 +187,7 @@ mod tests {
                 .await
                 .unwrap_err();
             assert!(!error.to_string().contains("private"));
-            assert_eq!(
-                matches!(error, ToolError::StructuredConflict { .. }),
-                status == 403
-            );
+            assert!(matches!(error, ToolError::ExecutionFailed(_)));
         }
     }
 }

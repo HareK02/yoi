@@ -177,6 +177,7 @@ async fn execute_value(
                     .into(),
             )
         })?;
+    let origin;
     let operation = match command {
         Command::ImplementationResult(input) => {
             identity("ticket", &input.ticket)?;
@@ -188,6 +189,7 @@ async fn execute_value(
                 input.ticket, ctx.call_id
             );
             identity("operation_key", &operation_key)?;
+            origin = Origin::OperationKey(operation_key.clone());
             if input.body.trim().is_empty() || input.body.len() > 16384 || input.body.contains('\0')
             {
                 return Err(ToolError::InvalidArgument(
@@ -216,6 +218,7 @@ async fn execute_value(
         Command::ImplementationResultQuery(input) => {
             identity("ticket", &input.ticket)?;
             identity("result_id", &input.result_id)?;
+            origin = Origin::ResultId(input.result_id.clone());
             authorize_ticket_target(
                 client.as_ref(),
                 "ticket.implementation_result.read",
@@ -227,33 +230,16 @@ async fn execute_value(
             }
         }
     };
-    let response = client
-        .execute_server_operation(operation)
-        .map_err(|error| ToolError::ExecutionFailed(error.to_string()))?;
-    if !response.is_success() {
-        return Err(ToolError::ExecutionFailed(format!(
-            "Implementation report request failed with HTTP status {}: {}",
-            response.status,
-            response.body.chars().take(1024).collect::<String>()
-        )));
-    }
-    if response.body.len() > 1024 * 1024 {
-        return Err(ToolError::ExecutionFailed(
-            "Implementation report response exceeds 1 MiB".into(),
-        ));
-    }
-    // Decode the actual public DTO and serialize only its declared fields; no raw
-    // backend payload/credentials or alternative result authority reaches the model.
-    let decode = |error: serde_json::Error| {
-        ToolError::ExecutionFailed(format!(
-            "Invalid Backend implementation report response (outcome unknown after dispatch): {error}"
-        ))
-    };
-    let content = serde_json::to_value(
-        serde_json::from_str::<server_api::TicketImplementationResultReceipt>(&response.body)
-            .map_err(decode)?,
-    )
-    .map_err(|error| ToolError::Internal(error.to_string()))?;
+    let name = "Ticket implementation report";
+    let reply = Reply::tool(
+        client.execute_server_operation(operation),
+        Some(origin),
+        name,
+        1024 * 1024,
+    )?;
+    let content =
+        serde_json::to_value(reply.decode::<server_api::TicketImplementationResultReceipt>(name)?)
+            .map_err(|error| ToolError::Internal(error.to_string()))?;
     Ok(content)
 }
 

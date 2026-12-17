@@ -152,28 +152,15 @@ async fn execute_value(
             )
             .map_err(map_ticket_authorization_error)?;
     }
-    let response = client
-        .execute_server_operation(WorkspaceServerOperation::NotificationDiagnostics { query })
-        .map_err(|e| ToolError::ExecutionFailed(e.to_string()))?;
-    if !response.is_success() {
-        // Do not expose an arbitrary error body from upstream.
-        return Err(ToolError::ExecutionFailed(format!(
-            "Notification diagnostics failed with HTTP status {}",
-            response.status
-        )));
-    }
-    if response.body.len() > 1024 * 1024 {
-        return Err(ToolError::ExecutionFailed(
-            "Notification response exceeds 1 MiB".into(),
-        ));
-    }
-    let page: server_api::NotificationDiagnosticsPage = serde_json::from_str(&response.body)
-        .map_err(|_| {
-            ToolError::ExecutionFailed("Invalid notification diagnostics response".into())
-        })?;
+    let origin = query.source_event_id.clone().map(Origin::SourceEventId);
+    let result = client
+        .execute_server_operation(WorkspaceServerOperation::NotificationDiagnostics { query });
+    let reply = Reply::tool(result, origin, NAME, 1024 * 1024)?;
+    let page: server_api::NotificationDiagnosticsPage = reply.decode(NAME)?;
     if page.items.len() > 100 {
-        return Err(ToolError::ExecutionFailed(
-            "Notification response exceeds 100 items".into(),
+        return Err(ticket::tool::backend_error(
+            NAME,
+            reply.failure(ticket::TicketResponseCause::Oversized),
         ));
     }
     serde_json::to_value(page).map_err(|e| ToolError::Internal(e.to_string()))
