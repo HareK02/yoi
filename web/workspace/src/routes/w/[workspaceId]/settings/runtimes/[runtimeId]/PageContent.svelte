@@ -212,14 +212,21 @@
     return true;
   }
 
-  async function reloadTrust(sent: PageData, reason: RuntimeTrustConflictKind): Promise<void> {
-    // 409より先に通常読取が完了しても、拒否された登録がまだ表示中なら退役させる。
-    const { workspaceId, runtimeId } = sent;
-    const binding = sent.runtimeDetail?.runtime.management.binding?.binding_id;
+  // 通常読取が変更応答の直前に完了しても、同じ本人の同じ登録が残っていれば
+  // 成功・競合のどちらも処理する。先行GETのオブジェクト差替えは登録交代ではない。
+  function currentMutation(sent: PageData): boolean {
+    if (sent !== data) {
+      const { workspaceId, runtimeId } = sent;
+      const binding = sent.runtimeDetail?.runtime.management.binding?.binding_id;
+      if (!sameSession(sent) || !binding ||
+          !matchesRegistration({ workspaceId, runtimeId, binding }, data.runtimeDetail)) return false;
+    }
+    return currentResult(data);
+  }
+
+  async function reloadTrust(reason: RuntimeTrustConflictKind): Promise<void> {
     const source = data;
-    if (source !== sent && (!sameSession(sent) || !binding ||
-        !matchesRegistration({ workspaceId, runtimeId, binding }, source.runtimeDetail))) return;
-    if (!currentResult(source)) return;
+    const { workspaceId, runtimeId } = source;
     conflictRead = { route: routeData, started: performance.now() };
     hiddenDetail = source;
     publicKey = '';
@@ -293,12 +300,12 @@
         display_name: normalizedDisplayName,
         endpoint: normalizedEndpoint,
       });
-      if (!currentResult(source)) return;
+      if (!currentMutation(source)) return;
       successMessage = 'Runtime settings were updated.';
       draft = null;
       await reloadAuthority();
     } catch (error) {
-      if (!currentResult(source)) return;
+      if (!currentMutation(source)) return;
       requestError = error instanceof Error ? error.message : 'Runtime settings update failed.';
     } finally {
       if (isCurrentRoute(operation)) busyAction = null;
@@ -353,7 +360,7 @@
         endpoint: data.runtimeDetail.endpoint,
         expected_binding_id: binding.binding_id,
       });
-      if (!currentResult(source)) return;
+      if (!currentMutation(source)) return;
       publicKey = '';
       showPublicKey = false;
       revealedPublicKey = null;
@@ -364,8 +371,8 @@
         : 'Workspace trust was reactivated.';
       await reloadAuthority();
     } catch (error) {
-      if (error instanceof RuntimeTrustConflictError) return await reloadTrust(source, error.conflict.error);
-      if (!currentResult(source)) return;
+      if (!currentMutation(source)) return;
+      if (error instanceof RuntimeTrustConflictError) return await reloadTrust(error.conflict.error);
       if (error instanceof RuntimeTrustRequestError && error.field === 'public_key') {
         fieldError = error.message;
       } else {
@@ -406,15 +413,15 @@
         trust.fingerprint,
         trust.fingerprint,
       );
-      if (!currentResult(source)) return;
+      if (!currentMutation(source)) return;
       publicKey = '';
       showPublicKey = false;
       revealedPublicKey = null;
       successMessage = 'Workspace trust was revoked.';
       await reloadAuthority();
     } catch (error) {
-      if (error instanceof RuntimeTrustConflictError) return await reloadTrust(source, error.conflict.error);
-      if (!currentResult(source)) return;
+      if (!currentMutation(source)) return;
+      if (error instanceof RuntimeTrustConflictError) return await reloadTrust(error.conflict.error);
       requestError = error instanceof Error ? error.message : 'Runtime trust revoke failed.';
     } finally {
       if (isCurrentRoute(operation)) busyAction = null;

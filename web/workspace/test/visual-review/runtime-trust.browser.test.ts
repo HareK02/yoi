@@ -69,11 +69,15 @@ Deno.test("Runtime trust distinguishes conflict and fresh reads", async () => {
         ["query-reference", 1440, "light"],
         ["earlier-first", 768, "light"],
         ["earlier-last", 390, "dark"],
+        ["earlier-settings", 390, "light"],
+        ["earlier-replace", 1440, "dark"],
+        ["earlier-revoke", 768, "light"],
       ] as const
     ) {
       const late = scenario === "late-replace" || scenario === "late-revoke";
-      const overlap = scenario === "earlier-first" ||
-        scenario === "earlier-last";
+      const overlap = scenario.startsWith("earlier-");
+      const earlierSuccess = overlap && scenario !== "earlier-first" &&
+        scenario !== "earlier-last";
       const query = scenario === "query-reference";
       const saveRefresh = scenario === "settings-binding" ||
         scenario === "settings-late";
@@ -126,10 +130,11 @@ Deno.test("Runtime trust distinguishes conflict and fresh reads", async () => {
       const hold = Promise.withResolvers<void>();
       const earlier = Promise.withResolvers<void>();
       const writes: string[] = [];
-      const replace = scenario === "replace" || scenario === "success" ||
+      const replace = scenario === "earlier-replace" ||
+        scenario === "replace" || scenario === "success" ||
         scenario === "wrong" || scenario === "late-replace" ||
         scenario === "before-replace";
-      const normal = saveRefresh || scenario === "replace" ||
+      const normal = earlierSuccess || saveRefresh || scenario === "replace" ||
         scenario === "revoke" ||
         scenario === "settings";
       const gets: string[] = [];
@@ -141,6 +146,21 @@ Deno.test("Runtime trust distinguishes conflict and fresh reads", async () => {
         if (req.method() !== "GET") {
           writes.push(`${req.method()} ${url.pathname}`);
           if (late || overlap) await hold.promise;
+          if (earlierSuccess) {
+            const next = detail();
+            next.runtime.management.binding.binding_id = "successor";
+            next.trust_key.binding_id = "successor";
+            if (scenario === "earlier-revoke") {
+              Object.assign(next.trust_key, {
+                status: "revoked",
+                revoked_at: "2026-09-01T14:00:00Z",
+              });
+            }
+            if (scenario === "earlier-settings") {
+              next.endpoint = "https://next.example.test";
+            }
+            return route.fulfill({ json: replace ? next.runtime : next });
+          }
           if (normal) {
             return route.fulfill({ json: replace ? runtime() : detail() });
           }
@@ -204,6 +224,9 @@ Deno.test("Runtime trust distinguishes conflict and fresh reads", async () => {
           ) {
             return route.fulfill({ status: 503, body: "PRIVATE" });
           }
+          if (scenario === "earlier-settings") {
+            json.endpoint = "https://next.example.test";
+          }
           if (scenario === "wrong") json.runtime.runtime_id = "different";
           if (scenario === "binding-mismatch") {
             json.trust_key.binding_id = "different";
@@ -211,7 +234,7 @@ Deno.test("Runtime trust distinguishes conflict and fresh reads", async () => {
           if (changed) json.runtime.label = "Second account";
           json.trust_key.fingerprint = "SHA256:new";
           json.recent_audit = [];
-          if (scenario === "revoke") {
+          if (scenario === "revoke" || scenario === "earlier-revoke") {
             Object.assign(json.trust_key, {
               status: "revoked",
               revoked_at: "2026-09-01T14:00:00Z",
@@ -264,7 +287,9 @@ Deno.test("Runtime trust distinguishes conflict and fresh reads", async () => {
           await button("Edit Runtime").click();
           await page.getByLabel("Label", { exact: true }).fill("Edited");
         }
-        if (replace || query || scenario === "settings-binding") {
+        if (
+          replace || query || earlierSuccess || scenario === "settings-binding"
+        ) {
           await page.getByLabel("Runtime public key", { exact: true }).fill(
             `yoi-ed25519-pub:v1:${"A".repeat(43)}`,
           );
@@ -296,8 +321,20 @@ Deno.test("Runtime trust distinguishes conflict and fresh reads", async () => {
           await refresh();
           await reading;
           await page.locator(".deferred-refresh").waitFor();
-          await button("Revoke trust").click();
-          if (scenario === "earlier-first") {
+          const save = scenario === "earlier-settings";
+          if (save) {
+            await page.getByLabel("Endpoint", { exact: true }).fill(
+              "https://next.example.test",
+            );
+          }
+          await button(
+            save
+              ? "Save Runtime settings"
+              : replace
+              ? "Replace trusted key"
+              : "Revoke trust",
+          ).click();
+          if (scenario !== "earlier-last") {
             earlier.resolve();
             await has("Earlier");
           }
@@ -309,6 +346,25 @@ Deno.test("Runtime trust distinguishes conflict and fresh reads", async () => {
           });
           await capture("fresh");
           assert((await region.innerText()).includes("SHA256:new"));
+          if (earlierSuccess) {
+            await assertCleared();
+            await has(
+              save
+                ? "Runtime settings were updated."
+                : replace
+                ? "The trusted Runtime key was replaced."
+                : "Workspace trust was revoked.",
+            );
+            assertEquals(writes, [
+              save
+                ? "POST /api/w/home-owner/runtimes/arcadia"
+                : replace
+                ? "POST /api/w/home-owner/runtimes"
+                : "DELETE /api/w/home-owner/runtimes/arcadia/trust-key",
+            ]);
+            assertEquals(gets.length, 5);
+            continue;
+          }
           assert((await alerts.innerText()).includes("binding changed"));
           assertEquals(await button("Save Runtime settings").count(), 0);
           assertEquals(
