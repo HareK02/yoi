@@ -133,7 +133,15 @@ fn receipt(response: &crate::worker::WorkspaceResponse) -> Result<ResultReceipt,
     {
         return Err(unknown());
     }
-    serde_json::from_str(&response.body).map_err(|_| unknown())
+    // Decode directly first: converting through Value would discard duplicate
+    // keys. Serde also accepts positional structs, so require the named JSON
+    // shape emitted by the Backend (independent of whitespace and key order).
+    let receipt: ResultReceipt = serde_json::from_str(&response.body).map_err(|_| unknown())?;
+    let received: Value = serde_json::from_str(&response.body).map_err(|_| unknown())?;
+    if serde_json::to_value(&receipt).map_err(|_| unknown())? != received {
+        return Err(unknown());
+    }
+    Ok(receipt)
 }
 
 #[derive(Clone)]
@@ -495,6 +503,35 @@ mod tests {
                 _ => (),
             }
             let body = match fault {
+                Some("array success" | "array rejection") => {
+                    let positional = serde_json::json!([
+                        identity.workspace_id,
+                        identity.job_id,
+                        identity.attempt_id,
+                        identity.input_digest,
+                        identity.submission_digest
+                    ]);
+                    if fault == Some("array rejection") {
+                        status = 422;
+                        serde_json::json!({"outcome":"correctable", "identity":positional,
+                            "dispatch_id":first.dispatch_id, "rebuild_surface":false})
+                        .to_string()
+                    } else {
+                        serde_json::json!({"outcome":"accepted", "identity":positional}).to_string()
+                    }
+                }
+                Some("duplicate" | "extra") => {
+                    let field = if fault == Some("duplicate") {
+                        "job_id"
+                    } else {
+                        "other"
+                    };
+                    let object = serde_json::to_string(&identity).unwrap();
+                    format!(
+                        r#"{{"outcome":"accepted","identity":{{"{field}":"job",{}}}"#,
+                        &object[1..]
+                    )
+                }
                 Some("broken") => "{private".into(),
                 Some("html" | "denied") => "<html>private</html>".into(),
                 Some("stale rejection" | "late rejection") => {
@@ -582,6 +619,10 @@ mod tests {
         for fault in [
             "lost",
             "broken",
+            "array success",
+            "array rejection",
+            "duplicate",
+            "extra",
             "html",
             "media",
             "denied",
@@ -600,6 +641,10 @@ mod tests {
                 .execute(input, ToolExecutionContext::direct())
                 .await
                 .unwrap_err();
+            assert!(
+                err.to_string().contains("acceptance unconfirmed"),
+                "{fault}"
+            );
             assert!(!err.to_string().contains("private"));
             drop(tool);
             let restored = tool_for(client.clone(), dir.path());
