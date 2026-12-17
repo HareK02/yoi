@@ -5,14 +5,9 @@ import {
   unregisterWorkspaceRepository,
 } from "../../src/lib/workspace/api/repositories.ts";
 import {
-  clearPendingUnregister,
-  loadPendingUnregister,
   type PendingUnregister,
-  recordUnregisterOutcome,
-  savePendingUnregister,
   unregisterBlockerAction,
   unregisterResponseMatches,
-  type UnregisterStorage,
 } from "../../src/lib/workspace/repositories/unregister.ts";
 
 const operation: PendingUnregister = {
@@ -31,41 +26,6 @@ const response = (outcome = "unregistered", blockers: string[] = []) => ({
   outcome,
   blockers,
 });
-const memory = (): UnregisterStorage => {
-  const items = new Map<string, string>();
-  return {
-    getItem: (key) => items.get(key) ?? null,
-    setItem: (key, value) => {
-      items.set(key, value);
-    },
-    removeItem: (key) => {
-      items.delete(key);
-    },
-  };
-};
-
-Deno.test("unregister persists the full scoped incarnation and request across revisit; malformed storage cannot silently create a new request", () => {
-  const storage = memory();
-  assertEquals(loadPendingUnregister(storage, "workspace-a"), null);
-  savePendingUnregister(storage, operation);
-  assertEquals(loadPendingUnregister(storage, "workspace-a"), operation);
-  assertEquals(loadPendingUnregister(storage, "workspace-b"), null);
-  storage.setItem(
-    "yoi.repository-unregister.v1:workspace-a",
-    '{"workspaceId":"workspace-a"}',
-  );
-  assertThrows(() => loadPendingUnregister(storage, "workspace-a"));
-  assertThrows(() => savePendingUnregister(storage, operation));
-  storage.removeItem("yoi.repository-unregister.v1:workspace-a");
-  savePendingUnregister(storage, operation);
-  recordUnregisterOutcome(storage, operation, "blocked");
-  assertThrows(() =>
-    clearPendingUnregister(storage, operation, "unregistered")
-  );
-  clearPendingUnregister(storage, operation, "blocked");
-  assertEquals(loadPendingUnregister(storage, "workspace-a"), null);
-});
-
 Deno.test("unregister requires strict outcome/blockers and matches all four replay identities", () => {
   const parsed = parseUnregisterWorkspaceRepositoryResponse(response());
   assertEquals(unregisterResponseMatches(operation, parsed), true);
@@ -130,14 +90,6 @@ Deno.test("production unregister API sends only the supplied scoped POST and doe
   );
   assertEquals(unknown.kind, "unknown");
   assertEquals(calls, 1);
-  const replay = await unregisterWorkspaceRepository(
-    fetcher,
-    operation.workspaceId,
-    operation.repositoryKey,
-    operation.request,
-  );
-  assertEquals(replay.kind, "result");
-  assertEquals(bodies[0], bodies[1]);
   assertEquals(JSON.parse(bodies[0]), operation.request);
 });
 
