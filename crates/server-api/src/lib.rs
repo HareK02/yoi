@@ -856,6 +856,31 @@ pub struct WorkspaceWorkerSessionHistoryResponse {
     pub observation: runtime_api::WorkerSessionHistoryAvailability,
 }
 
+/// Keep the ordinary error envelope for concealed resources. For observable
+/// read failures, stage is the last confirmed boundary, not a retention verdict.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HistoryReadError {
+    #[serde(skip)]
+    pub status: u16,
+    pub error: HistoryReadDetail,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HistoryReadDetail {
+    pub code: String,
+    pub message: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub stage: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub correlation_id: Option<String>,
+}
+
+impl api_macros::HttpError for HistoryReadError {
+    fn status_code(&self) -> u16 {
+        self.status
+    }
+}
+
 /// Shared Workspace HTTP contract. Server/Runtime determine resource authorization and settlement.
 ///
 /// # Restore intent and results
@@ -2157,7 +2182,7 @@ pub trait ServerApi {
         #[path] runtime_id: String,
         #[path] worker_id: String,
         #[query] query: WorkspaceWorkerSessionHistoryQuery,
-    ) -> Result<WorkspaceWorkerSessionHistoryResponse, ServerApiError>;
+    ) -> Result<WorkspaceWorkerSessionHistoryResponse, HistoryReadError>;
 
     #[get(
         "/api/workers",

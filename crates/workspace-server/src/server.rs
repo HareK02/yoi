@@ -11814,21 +11814,14 @@ impl server_api::ServerApi for ServerApiContractService {
         query: server_api::WorkspaceWorkerSessionHistoryQuery,
     ) -> std::result::Result<
         server_api::WorkspaceWorkerSessionHistoryResponse,
-        server_api::ServerApiError,
+        server_api::HistoryReadError,
     > {
-        let api = self.workspace_api().map_err(|_| {
-            runtime_api::RuntimeApiError::new(
-                StatusCode::NOT_FOUND.as_u16(),
-                "workspace_not_found",
-                "Workspace was not found",
-            )
-        })?;
+        use crate::hosts::HistoryFailure;
+        let api = self
+            .workspace_api()
+            .map_err(|_| HistoryFailure::Workspace.public())?;
         if workspace_id != api.config.workspace_id {
-            return Err(runtime_api::RuntimeApiError::new(
-                StatusCode::NOT_FOUND.as_u16(),
-                "workspace_not_found",
-                "Workspace was not found",
-            ));
+            return Err(HistoryFailure::Workspace.public());
         }
         let worker = RuntimeWorkerRef::new(runtime_id.clone(), worker_id.clone());
         let operation_api = api.clone();
@@ -11836,7 +11829,7 @@ impl server_api::ServerApi for ServerApiContractService {
         let runtime_result = api
             .host_executors
             .host()
-            .map_err(runtime_execution_error)?
+            .map_err(|_| HistoryFailure::Dispatch.public())?
             .run(move || {
                 Ok::<_, Error>(operation_api.runtime.worker_session_history(
                     &operation_workspace,
@@ -11846,14 +11839,9 @@ impl server_api::ServerApi for ServerApiContractService {
                 ))
             })
             .await
-            .map_err(runtime_execution_error)?;
-        let observation = runtime_result.map_err(|_error| {
-            runtime_api::RuntimeApiError::new(
-                StatusCode::BAD_GATEWAY.as_u16(),
-                "worker_session_history_failed",
-                "Worker Session history request failed",
-            )
-        })?;
+            .map_err(|_| HistoryFailure::Execution.public())?;
+        let observation = runtime_result.map_err(HistoryFailure::public)?;
+        let observation = HistoryFailure::sanitize(observation);
         Ok(server_api::WorkspaceWorkerSessionHistoryResponse {
             subject: server_api::WorkspaceWorkerSubject::RuntimeWorker {
                 runtime_id,

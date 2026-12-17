@@ -120,6 +120,7 @@ function sessionWithUserMessage(content: string): SessionSnapshot {
 
 function emptyHistoryPage() {
   return {
+    subject: { kind: "runtime_worker", runtime_id: "runtime-a", worker_id: "worker-a" },
     availability: "page",
     page: {
       session_id: "session-a",
@@ -142,6 +143,7 @@ function historyPage(
   },
 ) {
   return {
+    subject: { kind: "runtime_worker", runtime_id: "runtime-a", worker_id: "worker-a" },
     availability: "page",
     page: {
       session_id: "session-a",
@@ -236,7 +238,7 @@ const runDescriptor: FeatureInvocationDescriptor = {
 };
 
 async function liveComposer() {
-  const fetchMock = vi.fn(async (_input: RequestInfo | URL, _init?: RequestInit) => Response.json({ availability: "live_protocol" }));
+  const fetchMock = vi.fn(async (input: RequestInfo | URL, _init?: RequestInit) => Response.json(String(input).includes("/session/history") ? emptyHistoryPage() : { availability: "live_protocol" }));
   vi.stubGlobal("fetch", fetchMock);
   const view = render(ConsolePage, { data: pageData() });
   await waitFor(() => expect(multiplexer.subscribe).toHaveBeenCalledOnce());
@@ -1063,6 +1065,7 @@ test.each(["live_protocol", "retained_snapshot"] as const)("overlapping history 
   }
   await screen.findByText("searched 1 time・ran 1 command");
   historyResponse.resolve(Response.json({
+    subject: { kind: "runtime_worker", runtime_id: "runtime-a", worker_id: "worker-a" },
     availability: "page", page: {
       ...emptyHistoryPage().page,
       turns: [{ turn_id: session.entries[0].entry_id, entries: session.entries }],
@@ -1092,7 +1095,7 @@ test.each(["live_protocol", "retained_snapshot"] as const)("overlapping history 
   expect(overview.getAttribute("aria-checked")).toBe("true");
   expect(overview.textContent?.trim()).toBe("Overview");
   expect(view.container.querySelectorAll(".activity-summary")).toHaveLength(1);
-  expect(multiplexer.sendWorkerMethod).not.toHaveBeenCalled();
+  expectOnlyConfigReads();
 });
 
 test.each([
@@ -1100,7 +1103,7 @@ test.each([
   { text: "keep this draft", message: "test transport failure", transportFailure: true },
 ])("Composer keeps $text on failure without adding any footer message", async ({ text, message, transportFailure }) => {
   const alert = vi.spyOn(alerts, "pushWorkspaceAlert");
-  vi.stubGlobal("fetch", vi.fn(async () => Response.json({ availability: "live_protocol" })));
+  vi.stubGlobal("fetch", vi.fn(async (input: RequestInfo | URL) => Response.json(String(input).includes("/session/history") ? emptyHistoryPage() : { availability: "live_protocol" })));
   const view = render(ConsolePage, { data: pageData() });
   await waitFor(() => expect(multiplexer.subscribe).toHaveBeenCalledOnce());
   latestListener().onFrame(subscribedFrame(emptySession()));
@@ -1133,7 +1136,7 @@ test.each([
 });
 
 test("pending inputs show literal previews above Composer with submission-identity icon actions", async () => {
-  vi.stubGlobal("fetch", vi.fn(async () => Response.json({ availability: "live_protocol" })));
+  vi.stubGlobal("fetch", vi.fn(async (input: RequestInfo | URL) => Response.json(String(input).includes("/session/history") ? emptyHistoryPage() : { availability: "live_protocol" })));
   const view = render(ConsolePage, { data: pageData() });
   await waitFor(() => expect(multiplexer.subscribe).toHaveBeenCalledOnce());
   const session = emptySession();
@@ -1193,7 +1196,7 @@ test("pending inputs show literal previews above Composer with submission-identi
 });
 
 test("notification-only state displays previews without actions and supports legacy runtimes", async () => {
-  vi.stubGlobal("fetch", vi.fn(async () => Response.json({ availability: "live_protocol" })));
+  vi.stubGlobal("fetch", vi.fn(async (input: RequestInfo | URL) => Response.json(String(input).includes("/session/history") ? emptyHistoryPage() : { availability: "live_protocol" })));
   render(ConsolePage, { data: pageData() });
   await waitFor(() => expect(multiplexer.subscribe).toHaveBeenCalledOnce());
   const session = emptySession();
@@ -1217,7 +1220,7 @@ test("notification-only state displays previews without actions and supports leg
 });
 
 test("queue-only state hides notifications and disables cancellation when disconnected", async () => {
-  vi.stubGlobal("fetch", vi.fn(async () => Response.json({ availability: "live_protocol" })));
+  vi.stubGlobal("fetch", vi.fn(async (input: RequestInfo | URL) => Response.json(String(input).includes("/session/history") ? emptyHistoryPage() : { availability: "live_protocol" })));
   render(ConsolePage, { data: pageData() });
   await waitFor(() => expect(multiplexer.subscribe).toHaveBeenCalledOnce());
   const session = emptySession();
@@ -1231,7 +1234,7 @@ test("queue-only state hides notifications and disables cancellation when discon
 });
 
 test.each(["idle", "running", "paused"] as const)("Composer completion executes Compact/Rewind without header controls or Submit (%s)", async (state) => {
-  vi.stubGlobal("fetch", vi.fn(async () => Response.json({ availability: "live_protocol" })));
+  vi.stubGlobal("fetch", vi.fn(async (input: RequestInfo | URL) => Response.json(String(input).includes("/session/history") ? emptyHistoryPage() : { availability: "live_protocol" })));
   const view = render(ConsolePage, { data: pageData() });
   await waitFor(() => expect(multiplexer.subscribe).toHaveBeenCalledOnce());
   const frame = subscribedFrame(emptySession());
@@ -1265,7 +1268,7 @@ test.each(["idle", "running", "paused"] as const)("Composer completion executes 
 });
 
 test("file completion nonces reject stale replies without blocking newer requests", async () => {
-  vi.stubGlobal("fetch", vi.fn(async () => Response.json({ availability: "live_protocol" })));
+  vi.stubGlobal("fetch", vi.fn(async (input: RequestInfo | URL) => Response.json(String(input).includes("/session/history") ? emptyHistoryPage() : { availability: "live_protocol" })));
   const view = render(ConsolePage, { data: pageData() });
   await waitFor(() => expect(multiplexer.subscribe).toHaveBeenCalledOnce());
   latestListener().onFrame(subscribedFrame(emptySession()));
@@ -1292,7 +1295,7 @@ test("file completion nonces reject stale replies without blocking newer request
 });
 
 test("mini task summary opens and closes details without a header Tasks button", async () => {
-  vi.stubGlobal("fetch", vi.fn(async () => Response.json({ availability: "live_protocol" })));
+  vi.stubGlobal("fetch", vi.fn(async (input: RequestInfo | URL) => Response.json(String(input).includes("/session/history") ? emptyHistoryPage() : { availability: "live_protocol" })));
   const view = render(ConsolePage, { data: pageData() });
   await waitFor(() => expect(multiplexer.subscribe).toHaveBeenCalledOnce());
   const session = emptySession();
@@ -1321,7 +1324,7 @@ test("mini task summary opens and closes details without a header Tasks button",
 });
 
 test.each([false, true])("live and committed TaskCreate render one task (committed first: %s)", async (committedFirst) => {
-  vi.stubGlobal("fetch", vi.fn(async () => Response.json({ availability: "live_protocol" })));
+  vi.stubGlobal("fetch", vi.fn(async (input: RequestInfo | URL) => Response.json(String(input).includes("/session/history") ? emptyHistoryPage() : { availability: "live_protocol" })));
   render(ConsolePage, { data: pageData() });
   await waitFor(() => expect(multiplexer.subscribe).toHaveBeenCalledOnce());
   latestListener().onFrame(subscribedFrame(emptySession()));
@@ -1463,17 +1466,17 @@ test("does not call Runtime APIs before the Worker execution target resolves", a
 
 test("keeps delayed Session and live initial snapshot work in loading state until projection applies", async () => {
   const sessionResponse = deferred<Response>();
-  vi.stubGlobal("fetch", vi.fn(() => sessionResponse.promise));
+  vi.stubGlobal("fetch", vi.fn((input: RequestInfo | URL) => String(input).includes("/session/history") ? Promise.resolve(Response.json(emptyHistoryPage())) : sessionResponse.promise));
   render(ConsolePage, { data: pageData() });
 
-  expect(screen.getByRole("status").textContent).toContain(
+  expect(within(screen.getByRole("article", { name: "main transcript" })).getByRole("status").textContent).toContain(
     "Loading conversation",
   );
   expect(screen.queryByText("No conversation to display")).toBeNull();
 
   sessionResponse.resolve(Response.json({ availability: "live_protocol" }));
   await waitFor(() => expect(multiplexer.subscribe).toHaveBeenCalledOnce());
-  expect(screen.getByRole("status").textContent).toContain(
+  expect(within(screen.getByRole("article", { name: "main transcript" })).getByRole("status").textContent).toContain(
     "Waiting for the initial conversation snapshot",
   );
   expect(screen.queryByText("No conversation to display")).toBeNull();
@@ -1491,6 +1494,7 @@ test("applies retained empty and nonempty snapshots before showing their read-on
   vi.stubGlobal(
     "fetch",
     vi.fn((input: RequestInfo | URL) => {
+      if (String(input).includes("/session/history")) return Promise.resolve(Response.json(emptyHistoryPage()));
       const pending = String(input).includes("worker-b")
         ? nextResponse.promise
         : response.promise;
@@ -1499,7 +1503,7 @@ test("applies retained empty and nonempty snapshots before showing their read-on
   );
   const view = render(ConsolePage, { data: pageData() });
 
-  expect(screen.getByRole("status").textContent).toContain(
+  expect(within(screen.getByRole("article", { name: "main transcript" })).getByRole("status").textContent).toContain(
     "Loading conversation",
   );
   expect(screen.queryByText("No conversation to display")).toBeNull();
@@ -1509,10 +1513,10 @@ test("applies retained empty and nonempty snapshots before showing their read-on
   }));
   expect(await screen.findByText("Read-only retained conversation")).not
     .toBeNull();
-  expect(screen.getByText("No conversation to display")).not.toBeNull();
+  expect(await screen.findByText("No conversation to display")).not.toBeNull();
 
   await view.rerender({ data: pageData("worker-b", "runtime-b") });
-  expect(screen.getByRole("status").textContent).toContain(
+  expect(within(screen.getByRole("article", { name: "main transcript" })).getByRole("status").textContent).toContain(
     "Loading conversation",
   );
   expect(screen.queryByText("No conversation to display")).toBeNull();
@@ -1887,6 +1891,7 @@ test("route changes clear prior content and fence stale Session responses", asyn
 test("loads retained conversation turns five at a time into the log and turn bar", async () => {
   const historyPages = [
     {
+      subject: { kind: "runtime_worker", runtime_id: "runtime-a", worker_id: "worker-a" },
       availability: "page",
       page: {
         session_id: "session-a",
@@ -1918,6 +1923,7 @@ test("loads retained conversation turns five at a time into the log and turn bar
       },
     },
     {
+      subject: { kind: "runtime_worker", runtime_id: "runtime-a", worker_id: "worker-a" },
       availability: "page",
       page: {
         session_id: "session-a",
@@ -2057,7 +2063,7 @@ test("fences delayed history pages when the selected Worker route changes", asyn
       const path = String(input);
       if (path.includes("/session/history")) {
         return path.includes("worker-b")
-          ? Promise.resolve(Response.json(historyPage([21], null)))
+          ? Promise.resolve(Response.json({ ...historyPage([21], null), subject: {kind: "runtime_worker", runtime_id: "runtime-b", worker_id: "worker-b"} }))
           : stale.promise;
       }
       return Promise.resolve(Response.json({
@@ -2129,6 +2135,7 @@ test("rewind selects existing history by ID, follows arrows, tolerates appended 
   latestListener().onFrame(subscribedFrame(rewindSession()));
   await waitFor(() => expect(view.container.querySelectorAll(".console-line.user")).toHaveLength(2));
   const rows = () => [...view.container.querySelectorAll(".console-line.user")];
+  expectOnlyConfigReads();
   await enterRewind(cm, form);
   expect(multiplexer.sendWorkerMethod).not.toHaveBeenCalled();
   expect(rows()[1].classList.contains("rewind-selected")).toBe(true);
@@ -2243,6 +2250,7 @@ test("rewind Up loads the next history page and selects its nearest user input",
   await waitFor(() => expect(multiplexer.subscribe).toHaveBeenCalledOnce());
   latestListener().onFrame(subscribedFrame());
   await waitFor(() => expect(view.container.querySelector(".console-line.user")?.textContent).toContain("question 2"));
+  expectOnlyConfigReads();
   const cm = EditorView.findFromDOM(view.container.querySelector(".cm-editor") as HTMLElement)!;
   await enterRewind(cm, view.container.querySelector(".console-composer") as HTMLFormElement);
   await fireEvent.keyDown(cm.contentDOM, { key: "ArrowUp" });
@@ -2262,4 +2270,96 @@ test("rewind does not confirm an IME Enter", async () => {
   expect(multiplexer.sendWorkerMethod).not.toHaveBeenCalled();
   expect(cm.state.readOnly).toBe(false);
   await fireEvent.compositionEnd(cm.contentDOM);
+});
+
+function expectOnlyConfigReads() {
+  for (const [method] of multiplexer.sendWorkerMethod.mock.calls) {
+    expect(["config_get", "config_list"]).toContain(method.method);
+  }
+  multiplexer.sendWorkerMethod.mockClear();
+}
+
+test("history access loss preserves read turns and retries only the failed GET", async () => {
+  const urls: string[] = [];
+  vi.stubGlobal("fetch", vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+    const path = String(input);
+    if (!path.includes("/session/history")) {
+      return Response.json({ availability: "retained_snapshot", snapshot: emptySession() });
+    }
+    expect(init?.cache).toBe("no-store");
+    expect(init?.method ?? "GET").toBe("GET");
+    urls.push(path);
+    if (urls.length === 1) return Response.json(historyPage([2], "opaque+cursor"));
+    if (urls.length === 2) return new Response("private", { status: 403 });
+    return Response.json(historyPage([1], null));
+  }));
+  render(ConsolePage, { data: pageData() });
+  await fireEvent.click(await screen.findByRole("button", { name: "Earlier conversation available" }));
+  const retry = await screen.findByRole("button", { name: "Retry earlier conversation" });
+  expect(retry.title).toContain("403");
+  expectHistoryTurn("question 2");
+  expect(screen.queryByText("Start of conversation")).toBeNull();
+  await fireEvent.click(retry);
+  await waitFor(() => expectHistoryTurn("question 1"));
+  expectHistoryTurn("question 2");
+  expect(urls).toHaveLength(3);
+  expect(urls[1]).toMatch(/runtime-a\/workers\/worker-a\/session\/history\?limit=5&cursor=opaque%2Bcursor$/);
+  expect(urls[2]).toBe(urls[1]);
+  expect(multiplexer.sendWorkerMethod).not.toHaveBeenCalled();
+});
+
+test.each([404, 502])("empty snapshot is not empty history on HTTP %i", async (status) => {
+  const pending = deferred<Response>();
+  let reads = 0;
+  vi.stubGlobal("fetch", vi.fn(async (input: RequestInfo | URL) => {
+    if (!String(input).includes("/session/history")) {
+      return Response.json({ availability: "retained_snapshot", snapshot: emptySession() });
+    }
+    return ++reads === 1 ? pending.promise : Response.json(emptyHistoryPage());
+  }));
+  render(ConsolePage, { data: pageData() });
+  await screen.findByText("Loading earlier conversation…");
+  expect(screen.queryByText(/no conversation history yet/)).toBeNull();
+  pending.resolve(new Response("private", { status }));
+  const retry = await screen.findByRole("button", { name: "Earlier conversation unavailable · retry" });
+  expect(screen.queryByText(/no conversation history yet/)).toBeNull();
+  await fireEvent.click(retry);
+  await screen.findByText(/no conversation history yet/);
+  expect(reads).toBe(2);
+});
+
+test.each([true, false])("history reopens A after B; stale A settled before return: %s", async (early) => {
+  const stale = deferred<Response>();
+  const fresh = deferred<Response>();
+  const requests: string[] = [];
+  vi.stubGlobal("fetch", vi.fn(async (input: RequestInfo | URL) => {
+    const path = String(input);
+    if (!path.includes("/session/history")) {
+      return Response.json({ availability: "retained_snapshot", snapshot: emptySession() });
+    }
+    requests.push(path);
+    if (path.includes("worker-b")) return Response.json({
+      ...historyPage([21], null), subject: { kind: "runtime_worker", runtime_id: "runtime-b", worker_id: "worker-b" },
+    });
+    return requests.length === 1 ? stale.promise : fresh.promise;
+  }));
+  const view = render(ConsolePage, { data: pageData() });
+  await waitFor(() => expect(requests).toHaveLength(1));
+  await view.rerender({ data: pageData("worker-b", "runtime-b") });
+  await waitFor(() => expectHistoryTurn("question 21"));
+  if (early) {
+    stale.resolve(new Response("private", { status: 403 }));
+    await settleMicrotasks();
+  }
+  await view.rerender({ data: pageData() });
+  await waitFor(() => expect(requests).toHaveLength(3));
+  expect(requests[2]).toBe(requests[0]);
+  if (!early) {
+    stale.resolve(Response.json(historyPage([12], null)));
+    await settleMicrotasks();
+    expect(screen.queryByText("question 12")).toBeNull();
+  }
+  fresh.resolve(Response.json(historyPage([33], null)));
+  await waitFor(() => expectHistoryTurn("question 33"));
+  expect(screen.queryByText("question 21")).toBeNull();
 });
