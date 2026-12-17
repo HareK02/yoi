@@ -274,15 +274,6 @@ pub(crate) fn display_worker_create(
     response: &ClientError<WorkerCreateApiError>,
     f: &mut fmt::Formatter<'_>,
 ) -> fmt::Result {
-    // Unlike access errors, TUI create preflight rejection is returned as
-    // BAD_REQUEST. Show only the decoded control cause, never an HTTP body's prose.
-    if let ClientError::Public { status, error } = response
-        && *status == StatusCode::BAD_REQUEST
-        && let Some(cause @ protocol::control_failure::RuntimeControlCause::SpawnWorkdirMissing) =
-            error.legacy().control_cause()
-    {
-        return write!(f, "Runtime control: {}", cause.reason());
-    }
     display_access(response, f, |status, error, f| {
         if let Some(failure) = error.failure() {
             use protocol::session_failure::{SessionPrincipal, SessionRegistrationCause};
