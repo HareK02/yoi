@@ -261,6 +261,8 @@ async fn durable_managed_intent_blocks_new_and_owned_restore_before_execution() 
         }
         let pending = ManagedWorkdirOperationRecord {
             operation: ManagedWorkerWorkdirOperation {
+                failure: None,
+                runtime_observation: None,
                 workspace_id: TEST_WORKSPACE_ID.into(),
                 request: ManagedWorkerWorkdirMutationRequest {
                     operation_id: "pending-connection-before-reserve".into(),
@@ -307,5 +309,120 @@ async fn durable_managed_intent_blocks_new_and_owned_restore_before_execution() 
                 .unwrap(),
             Some(pending)
         );
+    }
+}
+
+// Real embedded Runtime guard -> SQLite parent -> installed Status Tool.
+// Substitute the Controller and the Tool's response transport. Signed caller
+// and grant changes are covered in managed_workdirs_connected_tests.
+#[tokio::test]
+async fn managed_workdir_evidence_uses_embedded_receipts_without_settlement_or_redispatch() {
+    use runtime_api::WorkerWorkdirRouteReservationOutcome::{Rejected, Reserved};
+    use server_api::worker_workdirs::*;
+    for (result, fail, checkpoint) in [
+        (Rejected, false, "application_unknown"),
+        (Rejected, false, "not_applied"),
+        (Reserved, true, "applied_release_unconfirmed"),
+        (Reserved, false, "applied_release_confirmed"),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        init_clean_git_workspace(dir.path());
+        let (api, execution) = test_api_with_recording_backend(dir.path()).await;
+        let worker = create_restore_worker(&api).await;
+        *execution.route_result.lock().unwrap() = Some(result);
+        execution
+            .fail_settlement
+            .store(fail, std::sync::atomic::Ordering::SeqCst);
+        let target = ManagedWorkerWorkdirTarget {
+            runtime_id: worker.runtime_id.clone(),
+            worker_id: worker.worker_id.clone(),
+        };
+        let request = ManagedWorkerWorkdirMutationRequest {
+            operation_id: "change".into(),
+            target: target.clone(),
+            alias: "checkout".into(),
+            desired: None,
+            expected_connection: None,
+        };
+        let rejection_lost = checkpoint == "application_unknown";
+        if rejection_lost {
+            api.config_store.with_conn(|conn| {
+                conn.execute_batch("CREATE TRIGGER reject_write BEFORE UPDATE OF state_json ON managed_worker_workdir_operations WHEN json_extract(NEW.state_json,'$.state')='failed' BEGIN SELECT RAISE(ABORT,'private-reject'); END;")?;
+                Ok(())
+            }).unwrap();
+        }
+        let mut saved = managed_workdirs::mutate_managed_worker_workdir(
+            api.clone(),
+            WorkerOperationContext::Backend,
+            api.config_store.clone(),
+            request.clone(),
+        )
+        .await
+        .unwrap();
+        let failure = saved.failure.take();
+        if fail {
+            assert_eq!(failure.unwrap().stage, ChangeStage::Settlement);
+        } else {
+            if result == Rejected {
+                assert_eq!(
+                    failure.unwrap().confirmed,
+                    Some(RuntimeCheckpoint::ReservationRejected)
+                );
+            } else {
+                assert!(failure.is_none());
+            }
+            api.runtime
+                .stop_worker(
+                    &worker,
+                    WorkerLifecycleRequest {
+                        stop_intent: None,
+                        reason: None,
+                    },
+                )
+                .unwrap();
+        }
+        *execution.route_result.lock().unwrap() = None;
+        let query = WorkdirEvidenceRequest::Change {
+            target,
+            change_operation_id: request.operation_id.clone(),
+        };
+        let evidence =
+            managed_workdirs::read_evidence(&api, &WorkerOperationContext::Backend, query.clone())
+                .await
+                .unwrap();
+        let body = serde_json::to_string(&evidence).unwrap();
+        assert!(!body.contains("private-") && !body.contains("generation"));
+        let out = worker_remove_tool_test::consume_tool(
+            worker::WorkspaceResponse {
+                status: 200,
+                content_type: Some("application/json".into()),
+                body,
+            },
+            "WorkerWorkdirStatus",
+            serde_json::to_value(query).unwrap(),
+        )
+        .await
+        .unwrap();
+        let visible: Value = serde_json::from_str(out.content.as_deref().unwrap()).unwrap();
+        let change = &visible["change"];
+        assert_eq!(change["checkpoint"], checkpoint, "{visible}");
+        if rejection_lost {
+            assert_eq!(
+                change["runtime_observation"]["checkpoint"],
+                "reservation_rejected"
+            );
+        } else {
+            assert!(change.get("runtime_observation").is_none());
+        }
+        assert!(change.get("failure").is_none());
+        let status = managed_workdirs::managed_worker_workdir_status(
+            &api,
+            &WorkerOperationContext::Backend,
+            api.config_store.clone(),
+            request,
+        )
+        .await
+        .unwrap();
+        assert_eq!(status, Some(saved));
     }
 }

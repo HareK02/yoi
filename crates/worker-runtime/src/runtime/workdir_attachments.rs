@@ -86,6 +86,46 @@ impl WorkdirAttachmentsGuard {
         Ok(())
     }
 
+    // Reads must not change the receipt-only preconditions of apply/settle.
+    fn observation(
+        &self,
+        worker_ref: &WorkerRef,
+        workspace_id: &Option<String>,
+        request: &Request,
+    ) -> Outcome {
+        let id = &request.request_id;
+        let pending = self
+            .pending_route
+            .as_ref()
+            .filter(|r| &r.request.request_id == id);
+        if let Some(rejected) = self.rejected_routes.get(id) {
+            return if rejected.request != *request {
+                Outcome::Conflict
+            } else if self.owners.contains_key(id) || pending.is_some() {
+                Outcome::Unconfirmed
+            } else {
+                Outcome::ReservationRejected
+            };
+        }
+        let outcome = self.outcome(worker_ref, workspace_id, request);
+        if let Some(pending) = pending {
+            if pending.request != *request {
+                return Outcome::Conflict;
+            }
+            if matches!(outcome, Outcome::Absent) {
+                return Outcome::ReservationPending;
+            }
+        }
+        match outcome {
+            Outcome::Receipt { receipt }
+                if self.owners[id].source_bound && self.owners[id].settled =>
+            {
+                Outcome::Settled { receipt }
+            }
+            other => other,
+        }
+    }
+
     fn outcome(
         &self,
         worker_ref: &WorkerRef,
@@ -544,9 +584,13 @@ impl Runtime {
         let worker = state.worker(worker_ref)?;
         if worker
             .workdir_attachments_guard
-            .pending_route
-            .as_ref()
-            .is_some_and(|pending| !reserved_live_change || pending.request != request)
+            .rejected_routes
+            .contains_key(&request.request_id)
+            || worker
+                .workdir_attachments_guard
+                .pending_route
+                .as_ref()
+                .is_some_and(|pending| !reserved_live_change || pending.request != request)
         {
             return Err(RuntimeError::WorkdirAttachmentsRequestConflict {
                 worker_id: worker_ref.worker_id,
@@ -702,10 +746,11 @@ impl Runtime {
         let mut state = self.lock()?;
         state.check_attachment_scope(worker_ref, scope)?;
         let worker = state.worker(worker_ref)?;
-        let mut result =
-            worker
-                .workdir_attachments_guard
-                .outcome(worker_ref, &worker.workspace_id, &request);
+        let mut result = worker.workdir_attachments_guard.observation(
+            worker_ref,
+            &worker.workspace_id,
+            &request,
+        );
         let mut current_generation = Some(worker.workdir_attachments_guard.generation.clone());
         #[cfg(feature = "fs-store")]
         if let Some(store) = state.fs_store() {
@@ -717,7 +762,7 @@ impl Runtime {
                 result = Outcome::Unconfirmed;
                 current_generation = None;
             } else {
-                result = observed.workdir_attachments_guard.outcome(
+                result = observed.workdir_attachments_guard.observation(
                     worker_ref,
                     &observed.workspace_id,
                     &request,

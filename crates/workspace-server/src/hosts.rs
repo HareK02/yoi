@@ -612,6 +612,17 @@ pub struct RuntimeWorkerRouteObservation {
     pub cause: Option<RuntimeControlCause>,
 }
 
+// Admission can precede any error, even a typed public refusal. A cause is
+// diagnostic only here; only the exact reservation response proves rejection.
+fn uncertain_reservation(cause: RuntimeControlCause) -> RuntimeOperationResponse {
+    RuntimeOperationResponse {
+        status: RuntimeOperationStatus::Unknown,
+        cause: Some(cause),
+        worker: None,
+        diagnostics: Vec::new(),
+    }
+}
+
 fn route_reservation_response(
     worker_id: &str,
     expected: &runtime_api::WorkerWorkdirRouteReservationRequest,
@@ -706,10 +717,11 @@ impl RuntimeAttachmentOperationObservation {
         observation: runtime_api::WorkerWorkdirAttachmentsOperationObservation,
     ) -> Self {
         let receipt_valid = match &observation.result {
-            runtime_api::WorkerWorkdirAttachmentsOperationOutcome::Receipt { receipt } => {
+            runtime_api::WorkerWorkdirAttachmentsOperationOutcome::Receipt { receipt }
+            | runtime_api::WorkerWorkdirAttachmentsOperationOutcome::Settled { receipt } => {
                 receipt.worker_ref.worker_id.to_string() == worker_id
                     && &receipt.request == request
-                    && !receipt.resulting_generation.is_empty()
+                    && !receipt.resulting_generation.trim().is_empty()
                     && receipt.resulting_generation != request.expected_generation
             }
             _ => true,
@@ -4285,7 +4297,7 @@ impl WorkspaceWorkerRuntime for EmbeddedWorkerRuntime {
             reservation.clone(),
         ) {
             Ok(reserved) => route_reservation_response(worker_id, &reservation, reserved),
-            Err(_) => RuntimeAttachmentOperationResponse::failure(None).response,
+            Err(error) => uncertain_reservation(error.control_cause()),
         }
     }
 
@@ -7489,9 +7501,13 @@ impl WorkspaceWorkerRuntime for RemoteWorkerRuntime {
                     cause: None,
                 }
             }
-            _ => RuntimeWorkerRouteObservation {
+            result => RuntimeWorkerRouteObservation {
                 observation: None,
-                cause: None,
+                cause: Some(match result {
+                    Ok(Err(error)) => remote_control_cause(&error),
+                    Err(_) => RuntimeControlCause::ClientSetupFailed,
+                    _ => RuntimeControlCause::InvalidResponse,
+                }),
             },
         }
     }
@@ -7508,7 +7524,8 @@ impl WorkspaceWorkerRuntime for RemoteWorkerRuntime {
             Ok(Ok(reserved)) => route_reservation_response(worker_id, &expected, reserved),
             // A public error can follow a durable admission write. Only the
             // completed typed Rejected response above proves no pending route.
-            _ => RuntimeAttachmentOperationResponse::failure(None).response,
+            Ok(Err(error)) => uncertain_reservation(remote_control_cause(&error)),
+            Err(_) => uncertain_reservation(RuntimeControlCause::ClientSetupFailed),
         }
     }
 
@@ -7562,12 +7579,15 @@ impl WorkspaceWorkerRuntime for RemoteWorkerRuntime {
             Ok(Ok(receipt)) => {
                 RuntimeAttachmentOperationResponse::received(worker_id, &expected, receipt)
             }
-            Ok(Err(error)) => RuntimeAttachmentOperationResponse::failure(match error {
-                runtime_api::client_support::ClientError::Public { error, .. } => {
-                    error.control_cause()
+            Ok(Err(error)) => {
+                let mut failure =
+                    RuntimeAttachmentOperationResponse::failure(Some(remote_control_cause(&error)));
+                if !matches!(&error, runtime_api::client_support::ClientError::Public {error,..} if error.control_cause().is_some())
+                {
+                    failure.response.status = RuntimeOperationStatus::Unknown;
                 }
-                _ => None,
-            }),
+                failure
+            }
             Err(_) => RuntimeAttachmentOperationResponse::failure(Some(
                 RuntimeControlCause::ClientSetupFailed,
             )),
@@ -7592,13 +7612,8 @@ impl WorkspaceWorkerRuntime for RemoteWorkerRuntime {
         ) {
             Ok(Ok(settled)) => workdir_change_settled_response(worker_id, &expected, settled),
             Ok(Err(error)) => {
-                RuntimeAttachmentOperationResponse::failure(match error {
-                    runtime_api::client_support::ClientError::Public { error, .. } => {
-                        error.control_cause()
-                    }
-                    _ => None,
-                })
-                .response
+                RuntimeAttachmentOperationResponse::failure(Some(remote_control_cause(&error)))
+                    .response
             }
             Err(_) => {
                 RuntimeAttachmentOperationResponse::failure(Some(
@@ -7630,12 +7645,7 @@ impl WorkspaceWorkerRuntime for RemoteWorkerRuntime {
             }
             Ok(Err(error)) => RuntimeAttachmentOperationObservation {
                 observation: None,
-                cause: match error {
-                    runtime_api::client_support::ClientError::Public { error, .. } => {
-                        error.control_cause()
-                    }
-                    _ => None,
-                },
+                cause: Some(remote_control_cause(&error)),
             },
             Err(_) => RuntimeAttachmentOperationObservation {
                 observation: None,
