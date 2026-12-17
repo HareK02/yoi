@@ -524,6 +524,7 @@ async fn target_only_movement_preserves_saved_approval_and_current_attempt_snaps
 }
 
 struct AttemptFixture {
+    subject: String,
     ticket: String,
     root: PathBuf,
     source: String,
@@ -631,7 +632,7 @@ async fn launch_fixture(
         { namespace = "filesystem"; keys = ["filesystem.read", "filesystem.write"]; },
         { namespace = "bash"; keys = ["bash.execute"]; },
         { namespace = "ticket"; keys = ["ticket.read", "ticket.relation.read"]; },
-        { namespace = "merge_request"; keys = ["merge_request.open", "merge_request.read", "merge_request.readiness", "merge_request.review", "merge_request.publish"]; },
+        { namespace = "merge_request"; keys = ["merge_request.open", "merge_request.read", "merge_request.readiness", "merge_request.review", "merge_request.publish", "merge_request.complete"]; },
         { namespace = "worker"; keys = ["worker.list"]; }
     ]; }"#,
     );
@@ -657,6 +658,7 @@ async fn launch_fixture(
     .await;
     assert_eq!(sent["delivery"]["state"], "accepted");
     AttemptFixture {
+        subject,
         ticket,
         root,
         source,
@@ -679,6 +681,7 @@ async fn run_attempts(reject_publication: bool, move_target: bool, duplicate_con
     })
     .await;
     let AttemptFixture {
+        subject: _,
         ticket: _,
         root,
         source,
@@ -944,6 +947,55 @@ async fn confirmed_target_survives_merge_and_diagnostic_write_failures() {
             ),
             fixture.source
         );
+        // Once storage is available again, the signed completion route can
+        // record the existing Git result. Replay rechecks current authority.
+        if fail_merge && fail_comment {
+            db.execute_batch("DROP TRIGGER fail_merge; DROP TRIGGER fail_comment;")
+                .unwrap();
+            let path = format!("/api/w/{TEST_WORKSPACE_ID}/merge-requests/{id}/complete");
+            let owner = &shown["worker_assignment"];
+            let coder = RuntimeWorkerRef::new(
+                owner["worker"]["runtime_id"].as_str().unwrap(),
+                owner["worker"]["worker_id"].as_str().unwrap(),
+            );
+            let completion = json!({
+                "operation_id":"record-existing-target",
+                "expected_owner_operation_id":owner["operation_id"],
+                "approval_event_id":events_of(&saved,"review")[1]["event_id"],
+                "expected_source_ref":fixture.source,
+            });
+            let record = || {
+                connected_authorization_post(
+                    &h.backend_url,
+                    &h.identity,
+                    &coder,
+                    &path,
+                    &completion,
+                )
+            };
+            let (status, result) = record().await;
+            assert_eq!(status, StatusCode::OK, "{result}");
+            let (status, replay) = record().await;
+            assert_eq!(status, StatusCode::OK, "{replay}");
+            let recorded = store.get_by_id(TEST_WORKSPACE_ID, id).unwrap();
+            let event = recorded.merged_result().unwrap();
+            assert_eq!(result["event_id"], event.event_id);
+            assert_eq!(replay["event_id"], event.event_id);
+            assert_eq!(event.target_ref_after, fixture.source);
+            super::super::super::chat_tests::adopt_subject_policy(
+                &h.api,
+                &h.owner,
+                &fixture.subject,
+                "{}",
+                "{}",
+            )
+            .await;
+            let (status, error) = record().await;
+            assert!(
+                status.is_client_error(),
+                "revoked completion replay: {status} {error}"
+            );
+        }
         assert_eq!(
             fs::read_to_string(h._dir.path().join(".git/attempt-target-push-count")).unwrap(),
             "attempt\n"
