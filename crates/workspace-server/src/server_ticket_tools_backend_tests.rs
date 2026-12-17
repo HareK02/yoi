@@ -851,6 +851,33 @@ async fn conversation_tool_signed_roundtrip_preserves_reply_and_exact_unknown_re
         .unwrap();
     let source = post["notification_source_event_ids"][0].as_str().unwrap();
     assert!(source.starts_with("conversation-user-post:"));
+    let key = backend
+        .show(ticket.clone().into())
+        .unwrap()
+        .meta
+        .resource_key
+        .unwrap();
+    for filter in [&ticket, &key] {
+        let page = api
+            .store
+            .notification_diagnostics(
+                api.workspace_id(),
+                &server_api::NotificationDiagnosticsQuery {
+                    ticket: Some(filter.clone()),
+                    source_event_id: Some(source.to_owned()),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        assert!(!page.items.is_empty());
+        for item in page.items {
+            assert_eq!(item.ticket.as_ref(), Some(&key));
+            assert_eq!(
+                item.matched_ticket_id.as_ref(),
+                (filter == &ticket).then_some(&ticket)
+            );
+        }
+    }
     assert_eq!(
         client
             .requests

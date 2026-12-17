@@ -162,7 +162,7 @@ async fn execute_value(
         NAME,
         1024 * 1024,
     )?;
-    let page: server_api::NotificationDiagnosticsPage = reply.decode(NAME)?;
+    let mut page: server_api::NotificationDiagnosticsPage = reply.decode(NAME)?;
     if page.items.len() > 100 {
         return Err(ticket::tool::backend_error(
             NAME,
@@ -186,45 +186,36 @@ async fn execute_value(
     {
         return Err(ticket::tool::backend_error(NAME, reply.invalid()));
     }
-    if let Some(ticket) = &query.ticket
-        && !matches_ticket(client, ticket, &page.items)?
-    {
-        return Err(ticket::tool::backend_error(NAME, reply.invalid()));
+    // Ticket ordinals repeat. Require one consistent Ticket across all rows.
+    // Internal selectors may be projected to a key only with a matching ID
+    // from the same row. Never fetch a Ticket body for a diagnostics read.
+    let mut displayed = None;
+    for row in &mut page.items {
+        let alias = row.matched_ticket_id.take();
+        if let Some(requested) = query.ticket.as_deref() {
+            let Some(ticket) = row.ticket.as_deref() else {
+                return Err(ticket::tool::backend_error(NAME, reply.invalid()));
+            };
+            let matches = match alias.as_deref() {
+                None => ticket == requested,
+                Some(id) => {
+                    !is_canonical_ticket_resource_key(requested)
+                        && id == requested
+                        && is_canonical_ticket_resource_key(ticket)
+                }
+            };
+            if !matches
+                || displayed
+                    .replace(ticket)
+                    .is_some_and(|previous| previous != ticket)
+            {
+                return Err(ticket::tool::backend_error(NAME, reply.invalid()));
+            }
+        } else if alias.is_some() {
+            return Err(ticket::tool::backend_error(NAME, reply.invalid()));
+        }
     }
     serde_json::to_value(page).map_err(|e| ToolError::Internal(e.to_string()))
-}
-
-// Ticket event ordinals can repeat across Tickets. Every recipient must name
-// the same Ticket, even if the event and source check both match.
-fn matches_ticket(
-    client: Arc<dyn WorkspaceClient>,
-    requested: &str,
-    items: &[server_api::NotificationDiagnostic],
-) -> Result<bool, ToolError> {
-    let Some(first) = items.first() else {
-        return Ok(true);
-    };
-    let Some(displayed) = first.ticket.as_deref() else {
-        return Ok(false);
-    };
-    if items.iter().any(|item| item.ticket != first.ticket) {
-        return Ok(false);
-    }
-    if displayed == requested {
-        return Ok(true);
-    }
-    if is_canonical_ticket_resource_key(requested)
-        || !is_canonical_ticket_resource_key(displayed)
-        || matches!(requested, "." | "..")
-    {
-        return Ok(false);
-    }
-    // The server projects an internal ID to its public key. Resolve only the
-    // caller's ID, under ticket.read, and verify both sides before projection.
-    let record = WorkspaceHttpTicketBackend::new(client)
-        .show_unprojected(requested)
-        .map_err(|error| ticket::tool::backend_error(NAME, error))?;
-    Ok(record.meta.id == requested && record.meta.resource_key.as_deref() == Some(displayed))
 }
 
 #[cfg(test)]

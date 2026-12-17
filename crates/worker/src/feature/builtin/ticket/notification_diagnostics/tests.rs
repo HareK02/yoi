@@ -380,35 +380,6 @@ async fn notification_tool_and_wip_allow_only_the_requested_event_across_recipie
     }
 }
 
-#[derive(Debug)]
-struct AliasClient {
-    inner: Arc<authorization_support::AuthorizedClient>,
-    record: Value,
-}
-
-impl WorkspaceClient for AliasClient {
-    fn workspace_id(&self) -> Option<&str> {
-        self.inner.workspace_id()
-    }
-    fn kind(&self) -> &str {
-        "notification-alias-fixture"
-    }
-    fn is_available(&self) -> bool {
-        true
-    }
-    fn execute(
-        &self,
-        request: WorkspaceRequest,
-    ) -> Result<WorkspaceResponse, WorkspaceClientError> {
-        let record = request.path.ends_with("/record");
-        let mut response = self.inner.execute(request)?;
-        if record {
-            response.body = self.record.to_string();
-        }
-        Ok(response)
-    }
-}
-
 #[tokio::test]
 async fn notification_tool_and_wip_verify_internal_id_before_returning_public_ticket() {
     use crate::wip::wip_to_json;
@@ -421,34 +392,21 @@ async fn notification_tool_and_wip_verify_internal_id_before_returning_public_ti
         "filter".into(),
         json_to_wip(&json!({"ticket":format!("/tickets/{id}"), "source_event_id":event})).unwrap(),
     )]);
-    for (record_id, key, allowed) in [
-        (id, "T-1", true),
-        (id, "T-922", true),
-        ("00002PRIVATE", "T-1", true),
-        (id, "T-1", false),
+    for (record_id, valid) in [
+        (Some(id), true),
+        (Some("00002PRIVATE"), false),
+        (None, false),
     ] {
         let inner = AuthorizedClient::new(json!({
             "items":[{
-                "source_id":"notification-source:1", "source_event_id":event, "ticket":"T-1",
+                "source_id":"notification-source:1", "source_event_id":event, "ticket":"T-1", "matched_ticket_id":record_id,
                 "event_kind":"comment", "recipient_role":"orchestrator", "stage":"awaiting_routing",
                 "acceptance_outcome_unknown":false, "target_resolution":"unresolved",
                 "retry_candidate":false, "model_processing_confirmed":false
             }], "source_checks":[], "next_cursor":null
         }));
         inner.grant("notification.diagnostics.read", ticket(id));
-        if allowed {
-            inner.grant("ticket.read", ticket(id));
-        }
-        let client = Arc::new(AliasClient {
-            inner: inner.clone(),
-            record: json!({
-                "meta":{"id":record_id, "resource_key":key, "slug":"test", "title":"PRIVATE",
-                    "status":"Open", "kind":"task", "priority":"normal", "labels":[], "risk_flags":[],
-                    "workflow_state":"open", "workflow_state_explicit":true, "raw":{}},
-                "document":{"body":"PRIVATE", "raw_frontmatter":{}}, "events":[], "artifacts":[],
-                "relations":{"outgoing":[], "incoming":[], "blockers":[], "notices":[]}, "case_history":[]
-            }),
-        });
+        let client = inner.clone();
         let (_, tool) = definition(client.clone())();
         let direct = tool
             .execute(&input.to_string(), ToolExecutionContext::direct())
@@ -465,35 +423,16 @@ async fn notification_tool_and_wip_verify_internal_id_before_returning_public_ti
             )
             .await;
         let auth = inner.authorizations.lock().unwrap();
-        assert_eq!(auth.len(), 4);
-        for pair in auth.chunks_exact(2) {
-            assert_eq!(pair[0].operation, "notification.diagnostics.read");
-            assert_eq!(pair[1].operation, "ticket.read");
-            assert!(pair.iter().all(|request| request.resource == ticket(id)));
-        }
+        assert_eq!(auth.len(), 2);
+        assert!(auth.iter().all(|a|a.operation=="notification.diagnostics.read" && a.resource==ticket(id)));
         let requests = inner.requests.lock().unwrap();
-        assert_eq!(requests.len(), if allowed { 4 } else { 2 });
-        if !allowed {
-            assert!(requests.iter().all(|r| !r.path.ends_with("/record")));
-            assert!(matches!(direct, Err(ToolError::StructuredConflict { .. })));
-            assert!(matches!(
-                native,
-                Err(WipOperationError::Protocol(ProtocolError {
-                    code: ProtocolErrorCode::PermissionDenied,
-                    ..
-                }))
-            ));
-            continue;
-        }
-        for pair in requests.chunks_exact(2) {
-            assert!(pair[0].path.contains("ticket=00001INTERNAL"));
-            assert_eq!(pair[1].method, WorkspaceRequestMethod::Get);
-            assert_eq!(
-                pair[1].path,
-                "/api/w/workspace/tickets/00001INTERNAL/record"
-            );
-        }
-        if record_id == id && key == "T-1" {
+        assert_eq!(requests.len(), 2);
+        assert!(
+            requests
+                .iter()
+                .all(|r| r.path.contains("ticket=00001INTERNAL"))
+        );
+        if valid {
             let (Ok(output), Ok(result)) = (direct, native) else {
                 panic!("verified internal Ticket rejected")
             };
@@ -501,6 +440,7 @@ async fn notification_tool_and_wip_verify_internal_id_before_returning_public_ti
             let wip = wip_to_json(&result.value).unwrap();
             assert_eq!(wip["data"], page);
             assert_eq!(page["items"][0]["ticket"], "T-1");
+            assert!(page["items"][0].get("matched_ticket_id").is_none());
             assert!(!wip.to_string().contains("PRIVATE"));
         } else {
             let (

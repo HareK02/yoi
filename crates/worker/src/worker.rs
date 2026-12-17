@@ -909,6 +909,7 @@ pub enum WorkspaceServerOperation {
     },
     WorkerControlWorkdirInspect(server_api::worker_workdirs::ManagedWorkerWorkdirInspectRequest),
     WorkerControlWorkdirChange(server_api::worker_workdirs::ManagedWorkerWorkdirMutationRequest),
+    WorkerControlWorkdirEvidence(server_api::worker_workdirs::WorkdirEvidenceRequest),
     WorkerControlWorkdirStatus(server_api::worker_workdirs::ManagedWorkerWorkdirStatusRequest),
     WorkerControlAuthorize {
         runtime_id: String,
@@ -1107,6 +1108,12 @@ fn workspace_server_operation_request(
         WorkspaceServerOperation::WorkerControlWorkdirChange(request) => {
             workspace_server_json_request(
                 format!("{base}/worker-control/workdir-connections/change"),
+                &request,
+            )
+        }
+        WorkspaceServerOperation::WorkerControlWorkdirEvidence(request) => {
+            workspace_server_json_request(
+                format!("{base}/worker-control/workdir-connections/evidence"),
                 &request,
             )
         }

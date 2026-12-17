@@ -236,7 +236,7 @@
         },
       );
       if (!response.ok && response.headers.get('content-type')?.split(';')[0].trim().toLowerCase() === 'application/problem+json') {
-        throw await runtimeControlHttpError(response);
+        throw await runtimeControlHttpError(response, candidate);
       }
       const payload = await response.json().catch(() => null);
       if (!scope.isCurrent()) return;

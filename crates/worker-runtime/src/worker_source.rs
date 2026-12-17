@@ -312,7 +312,7 @@ fn execute_remote_worker_remove_http_blocking(
         .enable_all()
         .build()
         .map_err(|error| RuntimeWorkerMutationForwardError::Transport(error.to_string()))?;
-    let result = runtime.block_on(client.workspace_worker_remove(
+    let result = runtime.block_on(client.workspace_worker_remove_with_status(
         workspace_id,
         server_api::WorkerRemoveRequest {
             target_runtime_id: request.target_runtime_id,
@@ -321,9 +321,11 @@ fn execute_remote_worker_remove_http_blocking(
         },
     ));
     match result {
-        Ok(response) => Ok(WorkspaceResponse {
+        // The Tool checks the received status against `removed`; deriving one
+        // from the other would turn a contradictory observation into success.
+        Ok((status, response)) => Ok(WorkspaceResponse {
             content_type: Some("application/json".into()),
-            status: api_macros::HttpSuccess::status_code(&response),
+            status,
             body: serde_json::to_string(&response)
                 .map_err(|error| RuntimeWorkerMutationForwardError::Transport(error.to_string()))?,
         }),
@@ -800,6 +802,9 @@ impl WorkspaceClient for RuntimeOwnedWorkspaceClient {
                         ),
                         WorkspaceServerOperation::WorkerControlWorkdirChange(request) => generated_workspace_response(
                             client.worker_workdir_change(workspace_id, request).await,
+                        ),
+                        WorkspaceServerOperation::WorkerControlWorkdirEvidence(request) => generated_workspace_response(
+                            client.worker_workdir_evidence(workspace_id, request).await,
                         ),
                         WorkspaceServerOperation::WorkerControlWorkdirStatus(request) => generated_workspace_response(
                             client.worker_workdir_status(workspace_id, request).await,

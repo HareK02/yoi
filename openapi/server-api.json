@@ -6203,6 +6203,13 @@
               "null"
             ]
           },
+          "matched_ticket_id": {
+            "description": "Only echo an internal Ticket ID already supplied as a matching filter.\nBinds a projected public Ticket key without granting a Ticket body read.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
           "merge_request_id": {
             "type": [
               "string",
@@ -12419,6 +12426,8 @@
               "removal_held",
               "removal_ticket_claim_pending",
               "removal_blocked",
+              "removal_managed_workdir_conflict",
+              "removal_store_unavailable",
               "worker_not_stopped",
               "invalid_request",
               "workspace_binding_mismatch",
@@ -13532,6 +13541,8 @@
           "removal_held",
           "removal_ticket_claim_pending",
           "removal_blocked",
+          "removal_managed_workdir_conflict",
+          "removal_store_unavailable",
           "worker_not_stopped",
           "invalid_request",
           "workspace_binding_mismatch",
@@ -22002,6 +22013,8 @@
               "removal_held",
               "removal_ticket_claim_pending",
               "removal_blocked",
+              "removal_managed_workdir_conflict",
+              "removal_store_unavailable",
               "worker_not_stopped",
               "invalid_request",
               "workspace_binding_mismatch",
@@ -26447,7 +26460,7 @@
   "info": {
     "title": "Yoi Server API",
     "version": "0.1.0",
-    "x-yoi-source-digest": "sha256:d6eb61a7b8d50c7ba7794e6887b8fafdaf4656b51ac2c896c21a3a66b5f4af73"
+    "x-yoi-source-digest": "sha256:95cc5dff3a18d0bcc24fbb0e9d0f5d2e705fae9b3bceb1058071429770d1789d"
   },
   "openapi": "3.1.0",
   "paths": {
