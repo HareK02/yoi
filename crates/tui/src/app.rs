@@ -7208,7 +7208,10 @@ mod model_config_ui_tests {
         };
         let live = messages(&app);
         assert_eq!(live.len(), 2);
-        assert_eq!(live[0], "Configuration applied: core.model: catalog/old → catalog/new");
+        assert_eq!(
+            live[0],
+            "Configuration applied: core.model: catalog/old → catalog/new"
+        );
         let (previous, value) = live[1].split_once(" → ").unwrap();
         assert!(previous.contains("low"));
         assert!(value.contains("high"));

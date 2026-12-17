@@ -40,16 +40,28 @@ fn constraints(model: &ModelManifest) -> Constraints {
     use SchemeKind::*;
     let support = model.capability.as_ref().and_then(|cap| cap.reasoning);
     let efforts: &'static [&'static str] = match (model.scheme, support) {
-        (Some(OpenaiChat | OpenaiResponses), Some(Effort | Both)) => match model.model_id.as_deref().unwrap_or_default() {
-            "gpt-6.3-astra" | "gpt-6-astra" | "gpt-6.1-sol" => &["low", "medium", "high", "xhigh", "max"],
-            "gpt-6-luna" | "gpt-5.6-sol" | "gpt-5.6-luna" => &["none", "low", "medium", "high", "xhigh", "max"],
-            "gpt-5.4" | "gpt-5.4-mini" => &["none", "low", "medium", "high", "xhigh"],
-            "gpt-5.5" | "gpt-5.3-codex-spark" => &["low", "medium", "high", "xhigh"],
-            _ => &["low", "medium", "high"],
-        },
+        (Some(OpenaiChat | OpenaiResponses), Some(Effort | Both)) => {
+            match model.model_id.as_deref().unwrap_or_default() {
+                "gpt-6.3-astra" | "gpt-6-astra" | "gpt-6.1-sol" => {
+                    &["low", "medium", "high", "xhigh", "max"]
+                }
+                "gpt-6-luna" | "gpt-5.6-sol" | "gpt-5.6-luna" => {
+                    &["none", "low", "medium", "high", "xhigh", "max"]
+                }
+                "gpt-5.4" | "gpt-5.4-mini" => &["none", "low", "medium", "high", "xhigh"],
+                "gpt-5.5" | "gpt-5.3-codex-spark" => &["low", "medium", "high", "xhigh"],
+                _ => &["low", "medium", "high"],
+            }
+        }
         _ => &[],
     };
-    Constraints { efforts, budget_tokens: matches!((model.scheme, support), (Some(Anthropic | Gemini), Some(BudgetTokens | Both))) }
+    Constraints {
+        efforts,
+        budget_tokens: matches!(
+            (model.scheme, support),
+            (Some(Anthropic | Gemini), Some(BudgetTokens | Both))
+        ),
+    }
 }
 
 pub(super) struct MainModelOwner {
@@ -58,21 +70,33 @@ pub(super) struct MainModelOwner {
 }
 
 impl MainModelOwner {
-    pub(super) fn new(reference: String, model: ModelManifest, mut models: BTreeMap<String, ModelManifest>) -> Self {
-        let initial = Selection { reference: reference.clone(), reasoning: model.reasoning.clone() };
+    pub(super) fn new(
+        reference: String,
+        model: ModelManifest,
+        mut models: BTreeMap<String, ModelManifest>,
+    ) -> Self {
+        let initial = Selection {
+            reference: reference.clone(),
+            reasoning: model.reasoning.clone(),
+        };
         models.insert(reference, model);
         Self { initial, models }
     }
 
     fn check(&self, value: &Selection) -> Result<(), String> {
-        let model = self.models.get(&value.reference).ok_or("model is not in the Runtime catalog")?;
+        let model = self
+            .models
+            .get(&value.reference)
+            .ok_or("model is not in the Runtime catalog")?;
         let limits = constraints(model);
         let supported = match &value.reasoning {
             None => true,
             Some(ReasoningControl::BudgetTokens(_)) => limits.budget_tokens,
             Some(ReasoningControl::Effort(level)) => limits.efforts.contains(&level.as_str()),
         };
-        supported.then_some(()).ok_or_else(|| "unsupported reasoning for selected model".into())
+        supported
+            .then_some(())
+            .ok_or_else(|| "unsupported reasoning for selected model".into())
     }
 
     fn switch(&self, reference: &str, mut current: Selection) -> Selection {
@@ -84,37 +108,86 @@ impl MainModelOwner {
     }
 }
 
-impl<St: Store + Clone + Send + Sync + 'static> TypedConfigOwner<Box<dyn LlmClient>, St> for MainModelOwner {
+impl<St: Store + Clone + Send + Sync + 'static> TypedConfigOwner<Box<dyn LlmClient>, St>
+    for MainModelOwner
+{
     type Value = Selection;
     fn descriptor(&self) -> protocol::ConfigDescriptor {
         protocol::ConfigDescriptor {
-            key: KEY.into(), owner: "core".into(), writable: true,
-            value_schema: json!({"oneOf":[{"type":"string"},{"type":"object","required":["ref","reasoning"],"additionalProperties":false,"properties":{"ref":{"type":"string"},"reasoning":{"oneOf":[{"type":"null"},{"type":"string"},{"type":"integer","minimum":i32::MIN,"maximum":i32::MAX}]}}}]}),
+            key: KEY.into(),
+            owner: "core".into(),
+            writable: true,
+            value_schema: json!({"oneOf": [
+                {"type": "string"},
+                {"type":"object", "required":["ref","reasoning"], "additionalProperties":false,
+                 "properties":{
+                     "ref":{"type":"string"},
+                     "reasoning":{"oneOf":[
+                         {"type":"null"}, {"type":"string"},
+                         {"type":"integer","minimum":i32::MIN,"maximum":i32::MAX}
+                     ]}
+                 }}
+            ]}),
             apply_at: protocol::ConfigApplyAt::RunBoundary,
-            choices: self.models.iter().map(|(reference, model)| protocol::ConfigChoice {
-                label: reference.clone(), value: json!(reference), metadata: Some(json!(constraints(model))),
-            }).collect(),
+            choices: self
+                .models
+                .iter()
+                .map(|(reference, model)| protocol::ConfigChoice {
+                    label: reference.clone(),
+                    value: json!(reference),
+                    metadata: Some(json!(constraints(model))),
+                })
+                .collect(),
         }
     }
-    fn initial_value(&self) -> Selection { self.initial.clone() }
-    fn validate(&self, value: &Selection) -> Result<(), String> { self.check(value) }
+    fn initial_value(&self) -> Selection {
+        self.initial.clone()
+    }
+    fn validate(&self, value: &Selection) -> Result<(), String> {
+        self.check(value)
+    }
     fn selection(&self, input: &Value, current: &protocol::ConfigState) -> Result<Value, String> {
         let selected = if let Some(reference) = input.as_str() {
-            self.switch(reference, Selection::decode(current.pending.as_ref().unwrap_or(&current.effective))?)
-        } else { Selection::decode(input)? };
+            self.switch(
+                reference,
+                Selection::decode(current.pending.as_ref().unwrap_or(&current.effective))?,
+            )
+        } else {
+            Selection::decode(input)?
+        };
         self.check(&selected)?;
         Ok(json!(selected))
     }
-    fn restore(&self, _worker: &Worker<Box<dyn LlmClient>, St>, _value: Selection, recovery: &Value) -> Result<PreparedConfig<Box<dyn LlmClient>, St>, String> {
+    fn restore(
+        &self,
+        _worker: &Worker<Box<dyn LlmClient>, St>,
+        _value: Selection,
+        recovery: &Value,
+    ) -> Result<PreparedConfig<Box<dyn LlmClient>, St>, String> {
         // restore_model already installed the pinned pair before client construction.
-        Ok(PreparedConfig { recovery: recovery.clone(), apply: Box::new(|_| {}) })
+        Ok(PreparedConfig {
+            recovery: recovery.clone(),
+            apply: Box::new(|_| {}),
+        })
     }
-    fn prepare(&self, worker: &Worker<Box<dyn LlmClient>, St>, value: Selection) -> Result<PreparedConfig<Box<dyn LlmClient>, St>, String> {
-        let mut pinned = self.models.get(&value.reference).ok_or("model catalog selection unavailable")?.clone();
+    fn prepare(
+        &self,
+        worker: &Worker<Box<dyn LlmClient>, St>,
+        value: Selection,
+    ) -> Result<PreparedConfig<Box<dyn LlmClient>, St>, String> {
+        let mut pinned = self
+            .models
+            .get(&value.reference)
+            .ok_or("model catalog selection unavailable")?
+            .clone();
         pinned.reasoning = value.reasoning;
-        let resolved = crate::model_client::resolve_execution_model(&pinned).map_err(|_| "model resolution failed")?;
-        let client = crate::model_client::build_client_from_config(&resolved).map_err(|_| "model client/credential preparation failed")?;
-        worker.engine().validate_client_change(&client, worker.session.history())?;
+        let resolved = crate::model_client::resolve_execution_model(&pinned)
+            .map_err(|_| "model resolution failed")?;
+        let client = crate::model_client::build_client_from_config(&resolved)
+            .map_err(|_| "model client/credential preparation failed")?;
+        worker
+            .engine()
+            .validate_client_change(&client, worker.session.history())?;
         let mut config = worker.engine().request_config().clone();
         config.reasoning = pinned.reasoning.clone();
         Ok(PreparedConfig {
@@ -137,19 +210,27 @@ impl configuration::SharedConfiguration {
     // Legacy checkpoints pinned the endpoint but left reasoning on the engine.
     // Never replay that old RequestConfig over an applied pair, even for null.
     // Do not rewrite history or idempotency receipts during read conversion.
-    pub(crate) fn restore_model(&self, model: &mut ModelManifest, config: &mut RequestConfig) -> Result<(), String> {
+    pub(crate) fn restore_model(
+        &self,
+        model: &mut ModelManifest,
+        config: &mut RequestConfig,
+    ) -> Result<(), String> {
         let journal = self.journal.lock().unwrap();
         let legacy = config.reasoning.clone().or_else(|| model.reasoning.clone());
         match (journal.states.get(KEY), journal.recovery.get(KEY)) {
             (None, None) => model.reasoning = legacy,
             (Some(state), Some(recovery)) => {
                 if state.effective.is_string() {
-                    *model = serde_json::from_value(recovery.clone()).map_err(|_| "invalid legacy effective model")?;
+                    *model = serde_json::from_value(recovery.clone())
+                        .map_err(|_| "invalid legacy effective model")?;
                     model.reasoning = legacy;
                 } else {
                     let effective = Selection::decode(&state.effective)?;
-                    let pinned: ModelManifest = serde_json::from_value(recovery["model"].clone()).map_err(|_| "invalid saved effective model")?;
-                    if effective.reasoning != pinned.reasoning || recovery["reference"] != effective.reference {
+                    let pinned: ModelManifest = serde_json::from_value(recovery["model"].clone())
+                        .map_err(|_| "invalid saved effective model")?;
+                    if effective.reasoning != pinned.reasoning
+                        || recovery["reference"] != effective.reference
+                    {
                         return Err("saved model selection disagrees with recovery".into());
                     }
                     *model = pinned;
@@ -157,7 +238,13 @@ impl configuration::SharedConfiguration {
             }
             // Older sessions restored before the first switch could checkpoint
             // their initial string without pinning an endpoint.
-            (Some(state), None) if state.effective.is_string() && state.effective.as_str() == model.ref_.as_deref().or(model.model_id.as_deref()) => model.reasoning = legacy,
+            (Some(state), None)
+                if state.effective.is_string()
+                    && state.effective.as_str()
+                        == model.ref_.as_deref().or(model.model_id.as_deref()) =>
+            {
+                model.reasoning = legacy
+            }
             _ => return Err("incomplete saved model checkpoint".into()),
         }
         config.reasoning = model.reasoning.clone();
@@ -166,7 +253,10 @@ impl configuration::SharedConfiguration {
 }
 
 impl<St: Store + Clone + Send + Sync + 'static> Worker<Box<dyn LlmClient>, St> {
-    pub(crate) fn install_model_configuration(&mut self, snapshot: Option<&ModelManifest>) -> Result<(), WorkerError> {
+    pub(crate) fn install_model_configuration(
+        &mut self,
+        snapshot: Option<&ModelManifest>,
+    ) -> Result<(), WorkerError> {
         let unavailable = |_| WorkerError::InvalidState("Runtime model catalog unavailable".into());
         let providers = model_catalog::load_providers().map_err(unavailable)?;
         let entries = model_catalog::load_models().map_err(unavailable)?;
@@ -175,9 +265,15 @@ impl<St: Store + Clone + Send + Sync + 'static> Worker<Box<dyn LlmClient>, St> {
         let mut models = BTreeMap::new();
         for entry in &entries {
             let reference = format!("{}/{}", entry.provider, entry.id);
-            let model = ModelManifest { ref_: Some(reference.clone()), ..Default::default() };
+            let model = ModelManifest {
+                ref_: Some(reference.clone()),
+                ..Default::default()
+            };
             if let Ok(config) = model_catalog::resolve_with_catalogs(&model, &providers, &entries) {
-                models.insert(reference, crate::model_client::resolved_model_snapshot(&config));
+                models.insert(
+                    reference,
+                    crate::model_client::resolved_model_snapshot(&config),
+                );
             }
         }
         let model = &self.manifest.model;
@@ -187,9 +283,17 @@ impl<St: Store + Clone + Send + Sync + 'static> Worker<Box<dyn LlmClient>, St> {
         let reference = match &state {
             Some(state) => match state.effective.as_str() {
                 Some(reference) => reference.into(),
-                None => Selection::decode(&state.effective).map_err(WorkerError::InvalidState)?.reference,
+                None => {
+                    Selection::decode(&state.effective)
+                        .map_err(WorkerError::InvalidState)?
+                        .reference
+                }
             },
-            None => model.ref_.clone().or_else(|| model.model_id.clone()).unwrap_or_default(),
+            None => model
+                .ref_
+                .clone()
+                .or_else(|| model.model_id.clone())
+                .unwrap_or_default(),
         };
         let owner = MainModelOwner::new(reference, initial_model, models);
         if let Some(state) = state {
@@ -202,7 +306,10 @@ impl<St: Store + Clone + Send + Sync + 'static> Worker<Box<dyn LlmClient>, St> {
                 }
             }
         }
-        journal.recovery.insert(KEY.into(), json!({"reference":owner.initial.reference, "model":snapshot.unwrap_or(model)}));
+        journal.recovery.insert(
+            KEY.into(),
+            json!({"reference":owner.initial.reference, "model":snapshot.unwrap_or(model)}),
+        );
         drop(journal);
         self.register_config_owner(owner)
     }

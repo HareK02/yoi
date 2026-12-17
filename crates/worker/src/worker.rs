@@ -10150,7 +10150,8 @@ where
             .map_err(WorkerError::InvalidState)?;
         let mut manifest = manifest;
         let mut state = session_store::collect_state(&raw_entries);
-        configuration.restore_model(&mut manifest.model, &mut state.config)
+        configuration
+            .restore_model(&mut manifest.model, &mut state.config)
             .map_err(WorkerError::InvalidState)?;
         let manifest_snapshot = restore_snapshot_value(&manifest)?;
         if let Some(index) = raw_entries.iter().rposition(|entry| matches!(entry, LogEntry::Extension { domain, payload, .. } if domain == crate::configuration::APPLIED_DOMAIN && payload.get("key").and_then(serde_json::Value::as_str) == Some("core.model"))) {
