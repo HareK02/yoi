@@ -1311,11 +1311,12 @@ async fn console_history_hides_lookup_misses_and_sanitizes_remote_observations()
         )
     };
     let missing = read("missing-runtime").await.unwrap_err();
-    assert_eq!(missing.error.code, "worker_not_found");
-    assert!(
-        !serde_json::to_string(&missing)
-            .unwrap()
-            .contains("missing-runtime")
+    assert_eq!(missing.status, 404);
+    assert_eq!(
+        serde_json::to_value(missing).unwrap(),
+        serde_json::json!({"error": {
+            "code": "worker_not_found", "message": "Worker was not found in this Workspace",
+        }})
     );
 
     for (name, payload) in [
@@ -1365,13 +1366,26 @@ async fn console_history_hides_lookup_misses_and_sanitizes_remote_observations()
         let value = serde_json::to_value(&result).unwrap();
         assert!(!value.to_string().contains("private diagnostic"));
         if name == "broken" || name.starts_with("bad") {
-            assert_eq!(result.unwrap_err().error.code, "history_invalid_response");
+            let failure = result.unwrap_err();
+            assert_eq!(failure.status, 502);
+            assert_eq!(
+                serde_json::to_value(failure).unwrap(),
+                serde_json::json!({"error": {
+                    "code": "history_invalid_response", "stage": "response",
+                    "message": "Worker Session history request failed",
+                }})
+            );
         } else {
             let wire = serde_json::to_value(result.unwrap()).unwrap();
             assert_eq!(wire["reason"], payload["reason"]);
             assert_eq!(wire["availability"], payload["availability"]);
             assert_eq!(wire["page"], payload["page"]);
-            assert_eq!(wire["subject"]["worker_id"], id);
+            assert_eq!(
+                wire["subject"],
+                serde_json::json!({
+                    "kind": "runtime_worker", "runtime_id": name, "worker_id": id,
+                })
+            );
         }
     }
 }
