@@ -7,6 +7,9 @@ use crate::worker::{WorkspaceClientError, WorkspaceResponse};
 #[derive(Debug, Clone, Copy, PartialEq)]
 enum ReplyAt {
     LostPost,
+    Redirect(u16),
+    TooLarge(u16),
+    InvalidEncoding(u16),
     WrongTicket,
     InvalidSummary,
     WrongMedia,
@@ -69,6 +72,11 @@ impl WorkspaceClient for Transport {
             let mut summary = self.record["meta"].clone();
             match self.fault {
                 LostPost => return Err(lost()),
+                Redirect(code) => reply.status = code,
+                TooLarge(status) => return Err(WorkspaceClientError::ResponseTooLarge { status }),
+                InvalidEncoding(status) => {
+                    return Err(WorkspaceClientError::InvalidResponseEncoding { status });
+                }
                 WrongTicket => summary["resource_key"] = json!("T-740"),
                 InvalidSummary => summary = json!({"accepted":true,"secret":"PRIVATE"}),
                 Pending => reply.status = 202,
@@ -101,6 +109,13 @@ async fn only_verified_post_acceptance_survives_independent_observation_failures
     record["meta"]["title"] = json!("PRIVATE");
     for (fault, cause, accesses) in [
         (LostPost, "unconfirmed", 1),
+        (Redirect(303), "invalid_envelope", 1),
+        (Redirect(307), "invalid_envelope", 1),
+        (Redirect(308), "invalid_envelope", 1),
+        (TooLarge(409), "oversized", 1),
+        (TooLarge(200), "oversized", 1),
+        (InvalidEncoding(404), "invalid_envelope", 1),
+        (InvalidEncoding(200), "invalid_success", 1),
         (WrongTicket, "invalid_success", 1),
         (InvalidSummary, "invalid_success", 1),
         (WrongMedia, "invalid_success", 1),
@@ -143,6 +158,26 @@ async fn only_verified_post_acceptance_survives_independent_observation_failures
         } else {
             let error = result.unwrap_err();
             let text = error.to_string();
+            if let Redirect(status) | TooLarge(status) | InvalidEncoding(status) = fault {
+                let ToolError::ExecutionFailure(ref output) = error else {
+                    panic!("expected structured failure")
+                };
+                let failure: ticket::TicketResponseFailure =
+                    serde_json::from_str(output.content.as_deref().unwrap()).unwrap();
+                assert_eq!(failure.status, Some(status));
+                assert_eq!(
+                    failure.operation,
+                    Some(Origin::OperationKey("case-1".into()))
+                );
+                assert_eq!(
+                    failure.stage,
+                    if status == 200 {
+                        ticket::TicketResponseStage::SuccessResponse
+                    } else {
+                        ticket::TicketResponseStage::ErrorResponse
+                    }
+                );
+            }
             assert!(matches!(
                 map_ticket_tool_error(error),
                 WipOperationError::OutcomeUnknownWithFailure { .. }

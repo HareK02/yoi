@@ -75,7 +75,10 @@ pub(crate) enum RuntimeWorkspaceRequestError {
     #[error("Workspace request failed: {message}")]
     Transport { message: String, timeout: bool },
     #[error("Workspace response exceeded {max_response_bytes} bytes")]
-    ResponseTooLarge { max_response_bytes: usize },
+    ResponseTooLarge {
+        status: u16,
+        max_response_bytes: usize,
+    },
 }
 
 impl RuntimeWorkspaceRequestError {
@@ -313,6 +316,7 @@ impl RuntimeWorkspaceRequestClient {
             .is_some_and(|size| size > request.max_response_bytes as u64)
         {
             return Err(RuntimeWorkspaceRequestError::ResponseTooLarge {
+                status: status.as_u16(),
                 max_response_bytes: request.max_response_bytes,
             });
         }
@@ -322,6 +326,7 @@ impl RuntimeWorkspaceRequestClient {
             let chunk = chunk.map_err(RuntimeWorkspaceRequestError::transport)?;
             if body.len().saturating_add(chunk.len()) > request.max_response_bytes {
                 return Err(RuntimeWorkspaceRequestError::ResponseTooLarge {
+                    status: status.as_u16(),
                     max_response_bytes: request.max_response_bytes,
                 });
             }
@@ -445,6 +450,7 @@ impl RuntimeWorkspaceRequestClient {
                 .is_some_and(|size| size > request.max_response_bytes as u64)
             {
                 return Err(RuntimeWorkspaceRequestError::ResponseTooLarge {
+                    status: status.as_u16(),
                     max_response_bytes: request.max_response_bytes,
                 });
             }
@@ -461,6 +467,7 @@ impl RuntimeWorkspaceRequestClient {
                 })?;
             if body.len() > request.max_response_bytes {
                 return Err(RuntimeWorkspaceRequestError::ResponseTooLarge {
+                    status: status.as_u16(),
                     max_response_bytes: request.max_response_bytes,
                 });
             }
@@ -533,6 +540,7 @@ impl RuntimeWorkspaceRequestClient {
         })?;
         if response.body.len() > request.max_response_bytes {
             return Err(RuntimeWorkspaceRequestError::ResponseTooLarge {
+                status: response.status,
                 max_response_bytes: request.max_response_bytes,
             });
         }

@@ -45,7 +45,10 @@ impl Attempt {
                 WorkspaceClientError::InvalidPath(_) => {
                     F::local(C::InvalidResponse, R::ResponseInvalid)
                 }
-                WorkspaceClientError::Request(_) | WorkspaceClientError::WorkerInput(_) => {
+                WorkspaceClientError::ResponseTooLarge { .. }
+                | WorkspaceClientError::InvalidResponseEncoding { .. }
+                | WorkspaceClientError::Request(_)
+                | WorkspaceClientError::WorkerInput(_) => {
                     F::local(C::RequestFailed, R::RequestFailed)
                 }
             };

@@ -68,10 +68,23 @@ impl Reply {
                 });
             }
             Ok(response) => (Some(response.status), classify(&response)),
+            Err(WorkspaceClientError::ResponseTooLarge { status }) => {
+                (Some(status), Cause::Oversized)
+            }
+            Err(WorkspaceClientError::InvalidResponseEncoding { status }) => (
+                Some(status),
+                if (200..300).contains(&status) {
+                    Cause::InvalidSuccess
+                } else {
+                    Cause::InvalidEnvelope
+                },
+            ),
             Err(_) => (None, Cause::Unconfirmed),
         };
         Err(TicketError::Response(TicketResponseFailure {
-            stage: if status.is_some() {
+            stage: if status.is_some_and(|s| (200..300).contains(&s)) {
+                ticket::TicketResponseStage::SuccessResponse
+            } else if status.is_some() {
                 ticket::TicketResponseStage::ErrorResponse
             } else {
                 ticket::TicketResponseStage::NoUsableResponse

@@ -152,33 +152,81 @@ async fn execute_value(
             )
             .map_err(map_ticket_authorization_error)?;
     }
-    let source_event_id = query.source_event_id.clone();
-    let result = client
-        .execute_server_operation(WorkspaceServerOperation::NotificationDiagnostics { query });
+    let result =
+        client.execute_server_operation(WorkspaceServerOperation::NotificationDiagnostics {
+            query: query.clone(),
+        });
     let reply = Reply::tool(
         result,
-        source_event_id.clone().map(Origin::SourceEventId),
+        query.source_event_id.clone().map(Origin::SourceEventId),
         NAME,
         1024 * 1024,
     )?;
     let page: server_api::NotificationDiagnosticsPage = reply.decode(NAME)?;
-    if let Some(event) = source_event_id
-        && (page.items.iter().any(|item| item.source_event_id != event)
-            || page
-                .source_checks
-                .iter()
-                .any(|check| check.resource_kind == "source_event" && check.reference != event))
-    {
-        return Err(ticket::tool::backend_error(NAME, reply.invalid()));
-    }
     if page.items.len() > 100 {
         return Err(ticket::tool::backend_error(
             NAME,
             reply.failure(ticket::TicketResponseCause::Oversized),
         ));
     }
+    // Source checks are independent probes, not necessarily represented by a row.
+    for check in &page.source_checks {
+        let expected = match check.resource_kind.as_str() {
+            "source_event" => query.source_event_id.as_deref(),
+            "merge_request_events" => query.merge_request_id.as_deref(),
+            "job_result" => query.job_id.as_deref(),
+            _ => None,
+        };
+        if expected != Some(check.reference.as_str()) {
+            return Err(ticket::tool::backend_error(NAME, reply.invalid()));
+        }
+    }
+    if let Some(event) = &query.source_event_id
+        && page.items.iter().any(|item| &item.source_event_id != event)
+    {
+        return Err(ticket::tool::backend_error(NAME, reply.invalid()));
+    }
+    if let Some(ticket) = &query.ticket
+        && !matches_ticket(client, ticket, &page.items)?
+    {
+        return Err(ticket::tool::backend_error(NAME, reply.invalid()));
+    }
     serde_json::to_value(page).map_err(|e| ToolError::Internal(e.to_string()))
 }
+
+// Ticket event ordinals can repeat across Tickets. Every recipient must name
+// the same Ticket, even if the event and source check both match.
+fn matches_ticket(
+    client: Arc<dyn WorkspaceClient>,
+    requested: &str,
+    items: &[server_api::NotificationDiagnostic],
+) -> Result<bool, ToolError> {
+    let Some(first) = items.first() else {
+        return Ok(true);
+    };
+    let Some(displayed) = first.ticket.as_deref() else {
+        return Ok(false);
+    };
+    if items.iter().any(|item| item.ticket != first.ticket) {
+        return Ok(false);
+    }
+    if displayed == requested {
+        return Ok(true);
+    }
+    if is_canonical_ticket_resource_key(requested)
+        || !is_canonical_ticket_resource_key(displayed)
+        || matches!(requested, "." | "..")
+    {
+        return Ok(false);
+    }
+    // The server projects an internal ID to its public key. Resolve only the
+    // caller's ID, under ticket.read, and verify both sides before projection.
+    let record = WorkspaceHttpTicketBackend::new(client)
+        .show_unprojected(requested)
+        .map_err(|error| ticket::tool::backend_error(NAME, error))?;
+    Ok(record.meta.id == requested && record.meta.resource_key.as_deref() == Some(displayed))
+}
+
 #[cfg(test)]
 mod authorization_tests {
     use super::*;

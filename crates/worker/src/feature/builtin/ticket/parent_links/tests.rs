@@ -24,6 +24,24 @@ impl Client {
     fn grant(&self, operation: &str, id: &str) {
         self.authority.grant(operation, ticket(id));
     }
+    fn assert_set_requests(&self, parent: Option<&str>) {
+        let requests = self.requests.lock().unwrap();
+        let mut requests = requests.iter();
+        for _ in 0..2 {
+            for reference in parent.into_iter().chain(["internalchild"]) {
+                let lookup = requests.next().unwrap();
+                assert_eq!(lookup.method, WorkspaceRequestMethod::Get);
+                assert_eq!(
+                    lookup.path,
+                    format!("/api/w/workspace/tickets/{reference}/link-summary")
+                );
+            }
+            let write = requests.next().unwrap();
+            assert_eq!(write.method, WorkspaceRequestMethod::Put);
+            assert_eq!(write.path, "/api/w/workspace/tickets/internalchild/parent");
+        }
+        assert!(requests.next().is_none());
+    }
     fn writes(&self) -> Vec<WorkspaceRequest> {
         self.requests
             .lock()
@@ -100,6 +118,20 @@ fn link() -> Value {
         "ticket_id": "internalchild",
         "observation": {"parent_ticket_id": "internalold", "last_operation_key": "before"},
         "parent": summary("internalold", "T-2")
+    })
+}
+fn attached() -> Value {
+    json!({
+        "ticket_id": "internalchild",
+        "observation": {"parent_ticket_id": "internalnew", "last_operation_key": "same-key"},
+        "parent": summary("internalnew", "T-3")
+    })
+}
+fn detached(key: Value) -> Value {
+    json!({
+        "ticket_id": "internalchild",
+        "observation": {"parent_ticket_id": null, "last_operation_key": key},
+        "parent": null
     })
 }
 fn set_input(parent: Value) -> Value {
@@ -208,7 +240,7 @@ fn set_schema_and_json_require_explicit_nullable_observations_and_desired_parent
 
 #[tokio::test]
 async fn reparent_requires_record_on_child_new_and_remove_on_child_old_in_tool_and_wip() {
-    let client = Client::new(link());
+    let client = Client::new(attached());
     for operation in ["ticket.relation.record", "ticket.relation.remove"] {
         client.authority.grant(
             operation,
@@ -259,7 +291,7 @@ async fn reparent_requires_record_on_child_new_and_remove_on_child_old_in_tool_a
         .unwrap();
     assert_eq!(
         serde_json::from_str::<Value>(result.content.as_deref().unwrap()).unwrap(),
-        link()
+        attached()
     );
     wip.call("parent_set", &args, context())
         .await
@@ -281,7 +313,7 @@ async fn reparent_requires_record_on_child_new_and_remove_on_child_old_in_tool_a
 
 #[tokio::test]
 async fn reparent_does_not_require_record_on_old_or_remove_on_new() {
-    let client = Client::new(link());
+    let client = Client::new(attached());
     for id in ["internalchild", "T-3", "internalnew"] {
         client.grant("ticket.relation.read", id);
     }
@@ -319,17 +351,7 @@ async fn reparent_does_not_require_record_on_old_or_remove_on_new() {
         check.operation == "ticket.relation.read" && check.resource == ticket("internalold")
     }));
     drop(checks);
-    let requests = client.requests.lock().unwrap();
-    let lookups = requests
-        .iter()
-        .filter(|request| request.method == WorkspaceRequestMethod::Get)
-        .collect::<Vec<_>>();
-    assert_eq!(lookups.len(), 2);
-    assert!(
-        lookups
-            .iter()
-            .all(|request| request.path == "/api/w/workspace/tickets/T-3/link-summary")
-    );
+    client.assert_set_requests(Some("T-3"));
 }
 
 #[tokio::test]
@@ -364,18 +386,7 @@ async fn same_parent_alias_is_compared_after_resolution_without_remove_or_wire_r
                 check.operation != "ticket.relation.remove" && check.operation != "ticket.read"
             })
     );
-    let requests = client.requests.lock().unwrap();
-    let lookups = requests
-        .iter()
-        .filter(|request| request.method == WorkspaceRequestMethod::Get)
-        .collect::<Vec<_>>();
-    assert_eq!(lookups.len(), 2);
-    assert!(
-        lookups
-            .iter()
-            .all(|request| request.path == "/api/w/workspace/tickets/T-2/link-summary")
-    );
-    drop(requests);
+    client.assert_set_requests(Some("T-2"));
     for write in client.writes() {
         let actual: Value = serde_json::from_str(write.body.as_deref().unwrap()).unwrap();
         assert_eq!(
@@ -387,7 +398,7 @@ async fn same_parent_alias_is_compared_after_resolution_without_remove_or_wire_r
 
 #[tokio::test]
 async fn initial_attach_needs_only_record_and_metadata_read_without_remove_or_body_lookup() {
-    let client = Client::new(link());
+    let client = Client::new(attached());
     let (_, tool) = definition(client.clone(), ParentToolKind::Set)();
     let mut input = set_input(json!("T-3"));
     input["expected"] = json!({"parent_ticket_id":null,"last_operation_key":null});
@@ -420,6 +431,8 @@ async fn initial_attach_needs_only_record_and_metadata_read_without_remove_or_bo
     assert!(wip.call("parent_set", &args, context()).await.is_err());
     assert!(client.requests.lock().unwrap().is_empty());
     client.grant("ticket.relation.read", "T-3");
+    client.grant("ticket.relation.read", "internalnew");
+    client.grant("ticket.relation.record", "internalnew");
     tool.execute(&input.to_string(), ToolExecutionContext::direct())
         .await
         .unwrap();
@@ -427,14 +440,7 @@ async fn initial_attach_needs_only_record_and_metadata_read_without_remove_or_bo
         .await
         .unwrap_or_else(|_| panic!("WIP parent_set rejected authorized mutation"));
     assert_eq!(client.writes().len(), 2);
-    assert!(
-        client
-            .requests
-            .lock()
-            .unwrap()
-            .iter()
-            .all(|request| request.method == WorkspaceRequestMethod::Put)
-    );
+    client.assert_set_requests(Some("T-3"));
     let checks = client.authority.authorizations.lock().unwrap();
     assert!(checks.iter().all(|check| matches!(
         check.operation.as_str(),
@@ -452,7 +458,7 @@ async fn initial_attach_needs_only_record_and_metadata_read_without_remove_or_bo
 
 #[tokio::test]
 async fn unlink_needs_metadata_read_on_child_and_remove_on_child_old_only() {
-    let client = Client::new(link());
+    let client = Client::new(detached(json!("same-key")));
     let (_, tool) = definition(client.clone(), ParentToolKind::Set)();
     let input = set_input(Value::Null);
     let args = native_set(json!({"$case":"null"}));
@@ -475,14 +481,7 @@ async fn unlink_needs_metadata_read_on_child_and_remove_on_child_old_only() {
         .await
         .unwrap_or_else(|_| panic!("WIP parent_set rejected authorized mutation"));
     assert_eq!(client.writes().len(), 2);
-    assert!(
-        client
-            .requests
-            .lock()
-            .unwrap()
-            .iter()
-            .all(|request| request.method == WorkspaceRequestMethod::Put)
-    );
+    client.assert_set_requests(None);
     let checks = client.authority.authorizations.lock().unwrap();
     assert!(checks.iter().all(|check| matches!(
         check.operation.as_str(),
@@ -491,6 +490,140 @@ async fn unlink_needs_metadata_read_on_child_and_remove_on_child_old_only() {
     assert!(!checks.iter().any(|check| {
         check.operation == "ticket.relation.read" && check.resource == ticket("internalold")
     }));
+}
+
+// Exercise the same synthetic PUT receipt through both public entry points.
+async fn check_receipt(input: Value, response: Value, valid: bool) {
+    let client = Client::new(response.clone());
+    let child = input["ticket"].as_str().unwrap();
+    let parent = input["parent"].as_str();
+    for id in [child, "internalchild"] {
+        client.grant("ticket.relation.read", id);
+        client.grant("ticket.relation.record", id);
+        client.grant("ticket.relation.remove", id);
+    }
+    client.grant("ticket.relation.remove", "internalold");
+    if let Some(reference) = parent {
+        let id = if reference == "T-2" {
+            "internalold"
+        } else {
+            "internalnew"
+        };
+        for endpoint in [reference, id] {
+            client.grant("ticket.relation.read", endpoint);
+            client.grant("ticket.relation.record", endpoint);
+        }
+    }
+    let nullable = |value: &Value| match value.as_str() {
+        Some(value) => json!({"$case":"value", "value":value}),
+        None => json!({"$case":"null"}),
+    };
+    let args = arguments(json!({
+        "expected": {
+            "parent_ticket_id": nullable(&input["expected"]["parent_ticket_id"]),
+            "last_operation_key": nullable(&input["expected"]["last_operation_key"])
+        },
+        "parent": nullable(&json!(parent.map(|id| format!("/cases/{id}")))),
+        "operation_key": input["operation_key"]
+    }));
+    let (_, tool) = definition(client.clone(), ParentToolKind::Set)();
+    let direct = tool
+        .execute(&input.to_string(), ToolExecutionContext::direct())
+        .await;
+    let mut wip = handler(client.clone());
+    wip.ticket_reference = child.into();
+    let native = wip.call("parent_set", &args, context()).await;
+    let writes = client.writes();
+    assert_eq!(writes.len(), 2);
+    assert_eq!(writes[0], writes[1]);
+    if valid {
+        let output = direct.unwrap();
+        assert_eq!(
+            serde_json::from_str::<Value>(output.content.as_deref().unwrap()).unwrap(),
+            response
+        );
+        let Ok(output) = native else {
+            panic!("valid WIP receipt rejected")
+        };
+        let WipValue::Record(fields) = output.value else {
+            panic!("missing WIP envelope")
+        };
+        assert_eq!(fields.get("data"), Some(&json_to_wip(&response).unwrap()));
+        return;
+    }
+    let Err(ToolError::ExecutionFailure(output)) = direct else {
+        panic!("missing Tool failure")
+    };
+    let Err(WipOperationError::OutcomeUnknownWithFailure { message, failure }) = native else {
+        panic!("missing WIP failure")
+    };
+    assert!(!message.contains("PRIVATE"));
+    for result in [output, failure] {
+        let content = result.content.as_deref().unwrap();
+        assert!(!result.summary.contains("PRIVATE") && !content.contains("PRIVATE"));
+        assert!(result.attachments.is_empty());
+        assert_eq!(
+            serde_json::from_str::<Value>(content).unwrap(),
+            json!(ticket::TicketResponseFailure {
+                stage: ticket::TicketResponseStage::SuccessResponse,
+                status: Some(200),
+                cause: ticket::TicketResponseCause::InvalidSuccess,
+                operation: Some(Origin::OperationKey("same-key".into())),
+            })
+        );
+    }
+}
+
+#[tokio::test]
+async fn parent_receipt_binds_both_identities_and_observation_before_projection() {
+    let mut input = set_input(json!("T-3"));
+    input["ticket"] = json!("T-1");
+    let mut historical = attached();
+    historical["parent"]["title"] = json!("title at write time");
+    check_receipt(input.clone(), historical, true).await;
+    for (path, bad) in [
+        ("/ticket_id", json!("PRIVATE-child")),
+        ("/observation/parent_ticket_id", json!("internalold")),
+        ("/observation/last_operation_key", json!("before")),
+        ("/observation/last_operation_key", Value::Null),
+        ("/parent/id", json!("internalold")),
+        ("/parent/resource_key", json!("T-2")),
+        ("/parent", Value::Null),
+    ] {
+        let mut bad_link = attached();
+        bad_link["parent"]["title"] = json!("PRIVATE-title");
+        *bad_link.pointer_mut(path).unwrap() = bad;
+        check_receipt(input.clone(), bad_link, false).await;
+    }
+    let mut other = link();
+    other["parent"]["title"] = json!("PRIVATE-old-parent");
+    check_receipt(input.clone(), other.clone(), false).await;
+    other["observation"]["last_operation_key"] = json!("same-key");
+    check_receipt(set_input(Value::Null), other.clone(), false).await;
+    input["expected"] = detached(Value::Null)["observation"].clone();
+    other["parent"]["resource_key"] = json!("T-3");
+    check_receipt(input, other, false).await;
+}
+
+#[tokio::test]
+async fn only_changed_parent_advances_key_including_unlink_and_parentless_noop() {
+    let input = set_input(json!("T-2"));
+    check_receipt(input.clone(), link(), true).await;
+    let mut advanced = link();
+    advanced["observation"]["last_operation_key"] = json!("same-key");
+    check_receipt(input, advanced, false).await;
+    let mut input = set_input(Value::Null);
+    check_receipt(input.clone(), detached(json!("same-key")), true).await;
+    check_receipt(input.clone(), detached(json!("before")), false).await;
+    let mut missing = detached(json!("same-key"));
+    missing.as_object_mut().unwrap().remove("parent");
+    check_receipt(input.clone(), missing, false).await;
+    for key in [Value::Null, json!("previous-unlink")] {
+        let receipt = detached(key);
+        input["expected"] = receipt["observation"].clone();
+        check_receipt(input.clone(), receipt, true).await;
+        check_receipt(input.clone(), detached(json!("same-key")), false).await;
+    }
 }
 
 #[tokio::test]

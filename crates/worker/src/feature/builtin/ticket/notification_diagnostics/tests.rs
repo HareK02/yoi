@@ -116,7 +116,7 @@ async fn notification_tool_and_wip_share_bounded_read_contract() {
     let client = Arc::new(Client {
         requests: Mutex::new(vec![]),
         status: 200,
-        body: json!({"items":[{"source_id":"notification-source:5","source_event_id":"mr-event:m:e","event_kind":"mr_review","recipient_role":"orchestrator","stage":"acceptance_unknown","acceptance_outcome_unknown":true,"target_resolution":"multiple_authorized_targets","retry_candidate":true,"model_processing_confirmed":false}],"next_cursor":null,"source_checks":[]}).to_string(),
+        body: json!({"items":[{"source_id":"notification-source:5","source_event_id":"mr-event:m:e","event_kind":"mr_review","ticket":"T-755","recipient_role":"orchestrator","stage":"acceptance_unknown","acceptance_outcome_unknown":true,"target_resolution":"multiple_authorized_targets","retry_candidate":true,"model_processing_confirmed":false}],"next_cursor":null,"source_checks":[]}).to_string(),
     });
     let (meta, tool) = definition(client.clone())();
     let schema = jsonschema::validator_for(&meta.input_schema).unwrap();
@@ -290,12 +290,25 @@ async fn notification_tool_and_wip_allow_only_the_requested_event_across_recipie
     let first = item("notification-source:1", "orchestrator", event);
     let second = item("notification-source:2", "conversation_subject", event);
     let other = item("notification-source:2", "conversation_subject", "PRIVATE");
+    let mut foreign = second.clone();
+    foreign["ticket"] = json!("T-922");
+    foreign["reason"] = json!("PRIVATE");
+    let mut missing = foreign.clone();
+    missing.as_object_mut().unwrap().remove("ticket");
     let check = |source: &str| json!({"resource_kind":"source_event", "reference":source, "origin_present":true, "captured":true});
     for (items, checks, valid) in [
         (json!([]), json!([]), true),
         (json!([first, second]), json!([check(event)]), true),
         (json!([first, other]), json!([check(event)]), false),
+        (json!([foreign]), json!([check(event)]), false),
+        (json!([first, foreign]), json!([check(event)]), false),
+        (json!([missing]), json!([]), false),
         (json!([]), json!([check("PRIVATE")]), false),
+        (
+            json!([]),
+            json!([{"resource_kind":"ticket", "reference":"PRIVATE", "captured":true}]),
+            false,
+        ),
     ] {
         let client = AuthorizedClient::new(json!({
             "items":items, "next_cursor":null, "source_checks":checks
@@ -348,10 +361,12 @@ async fn notification_tool_and_wip_allow_only_the_requested_event_across_recipie
         else {
             panic!("foreign notification source not rejected with evidence")
         };
-        assert!(!message.contains("PRIVATE"));
+        assert!(!message.contains("PRIVATE") && !message.contains("T-922"));
         for result in [output, failure] {
-            let evidence: ticket::TicketResponseFailure =
-                serde_json::from_str(result.content.as_deref().unwrap()).unwrap();
+            let content = result.content.as_deref().unwrap();
+            assert!(!content.contains("PRIVATE") && !content.contains("T-922"));
+            assert!(!result.summary.contains("T-922"));
+            let evidence: ticket::TicketResponseFailure = serde_json::from_str(content).unwrap();
             assert_eq!(evidence.cause, ticket::TicketResponseCause::InvalidSuccess);
             assert_eq!(evidence.stage, ticket::TicketResponseStage::SuccessResponse);
             assert_eq!(evidence.status, Some(200));
@@ -361,6 +376,152 @@ async fn notification_tool_and_wip_allow_only_the_requested_event_across_recipie
             );
             assert!(!result.summary.contains("PRIVATE"));
             assert!(result.attachments.is_empty());
+        }
+    }
+}
+
+#[derive(Debug)]
+struct AliasClient {
+    inner: Arc<authorization_support::AuthorizedClient>,
+    record: Value,
+}
+
+impl WorkspaceClient for AliasClient {
+    fn workspace_id(&self) -> Option<&str> {
+        self.inner.workspace_id()
+    }
+    fn kind(&self) -> &str {
+        "notification-alias-fixture"
+    }
+    fn is_available(&self) -> bool {
+        true
+    }
+    fn execute(
+        &self,
+        request: WorkspaceRequest,
+    ) -> Result<WorkspaceResponse, WorkspaceClientError> {
+        let record = request.path.ends_with("/record");
+        let mut response = self.inner.execute(request)?;
+        if record {
+            response.body = self.record.to_string();
+        }
+        Ok(response)
+    }
+}
+
+#[tokio::test]
+async fn notification_tool_and_wip_verify_internal_id_before_returning_public_ticket() {
+    use crate::wip::wip_to_json;
+    use authorization_support::{AuthorizedClient, ticket};
+
+    let id = "00001INTERNAL";
+    let event = "ticket-event:7";
+    let input = json!({"ticket":id, "source_event_id":event});
+    let args = BTreeMap::from([(
+        "filter".into(),
+        json_to_wip(&json!({"ticket":format!("/tickets/{id}"), "source_event_id":event})).unwrap(),
+    )]);
+    for (record_id, key, allowed) in [
+        (id, "T-1", true),
+        (id, "T-922", true),
+        ("00002PRIVATE", "T-1", true),
+        (id, "T-1", false),
+    ] {
+        let inner = AuthorizedClient::new(json!({
+            "items":[{
+                "source_id":"notification-source:1", "source_event_id":event, "ticket":"T-1",
+                "event_kind":"comment", "recipient_role":"orchestrator", "stage":"awaiting_routing",
+                "acceptance_outcome_unknown":false, "target_resolution":"unresolved",
+                "retry_candidate":false, "model_processing_confirmed":false
+            }], "source_checks":[], "next_cursor":null
+        }));
+        inner.grant("notification.diagnostics.read", ticket(id));
+        if allowed {
+            inner.grant("ticket.read", ticket(id));
+        }
+        let client = Arc::new(AliasClient {
+            inner: inner.clone(),
+            record: json!({
+                "meta":{"id":record_id, "resource_key":key, "slug":"test", "title":"PRIVATE",
+                    "status":"Open", "kind":"task", "priority":"normal", "labels":[], "risk_flags":[],
+                    "workflow_state":"open", "workflow_state_explicit":true, "raw":{}},
+                "document":{"body":"PRIVATE", "raw_frontmatter":{}}, "events":[], "artifacts":[],
+                "relations":{"outgoing":[], "incoming":[], "blockers":[], "notices":[]}, "case_history":[]
+            }),
+        });
+        let (_, tool) = definition(client.clone())();
+        let direct = tool
+            .execute(&input.to_string(), ToolExecutionContext::direct())
+            .await;
+        let native = handler(client)
+            .call(
+                "notification_diagnostics",
+                &args,
+                WipCallContext {
+                    result_namespaces: Default::default(),
+                    execution: ToolExecutionContext::direct(),
+                    security_context: "worker".into(),
+                },
+            )
+            .await;
+        let auth = inner.authorizations.lock().unwrap();
+        assert_eq!(auth.len(), 4);
+        for pair in auth.chunks_exact(2) {
+            assert_eq!(pair[0].operation, "notification.diagnostics.read");
+            assert_eq!(pair[1].operation, "ticket.read");
+            assert!(pair.iter().all(|request| request.resource == ticket(id)));
+        }
+        let requests = inner.requests.lock().unwrap();
+        assert_eq!(requests.len(), if allowed { 4 } else { 2 });
+        if !allowed {
+            assert!(requests.iter().all(|r| !r.path.ends_with("/record")));
+            assert!(matches!(direct, Err(ToolError::StructuredConflict { .. })));
+            assert!(matches!(
+                native,
+                Err(WipOperationError::Protocol(ProtocolError {
+                    code: ProtocolErrorCode::PermissionDenied,
+                    ..
+                }))
+            ));
+            continue;
+        }
+        for pair in requests.chunks_exact(2) {
+            assert!(pair[0].path.contains("ticket=00001INTERNAL"));
+            assert_eq!(pair[1].method, WorkspaceRequestMethod::Get);
+            assert_eq!(
+                pair[1].path,
+                "/api/w/workspace/tickets/00001INTERNAL/record"
+            );
+        }
+        if record_id == id && key == "T-1" {
+            let (Ok(output), Ok(result)) = (direct, native) else {
+                panic!("verified internal Ticket rejected")
+            };
+            let page: Value = serde_json::from_str(output.content.as_deref().unwrap()).unwrap();
+            let wip = wip_to_json(&result.value).unwrap();
+            assert_eq!(wip["data"], page);
+            assert_eq!(page["items"][0]["ticket"], "T-1");
+            assert!(!wip.to_string().contains("PRIVATE"));
+        } else {
+            let (
+                Err(ToolError::ExecutionFailure(output)),
+                Err(WipOperationError::OutcomeUnknownWithFailure { message, failure }),
+            ) = (direct, native)
+            else {
+                panic!("unverified Ticket alias not rejected")
+            };
+            assert!(!message.contains("PRIVATE"));
+            for result in [output, failure] {
+                let content = result.content.as_deref().unwrap();
+                assert!(!content.contains("PRIVATE") && !content.contains("T-922"));
+                let evidence: ticket::TicketResponseFailure =
+                    serde_json::from_str(content).unwrap();
+                assert_eq!(evidence.cause, ticket::TicketResponseCause::InvalidSuccess);
+                assert_eq!(
+                    evidence.operation,
+                    Some(Origin::SourceEventId(event.into()))
+                );
+            }
         }
     }
 }

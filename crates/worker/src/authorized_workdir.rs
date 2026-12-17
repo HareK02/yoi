@@ -253,7 +253,9 @@ fn authorization_error(error: crate::WorkspaceClientError) -> WorkdirError {
         E::AuthorizationFailed(diagnostic) => diagnostic,
         E::AuthorizationRejected { .. } => F::local(C::Rejected, R::Rejected),
         E::Unavailable(_) => F::local(C::Unavailable, R::HostUnavailable),
-        E::InvalidPath(_) => F::local(C::InvalidResponse, R::ResponseInvalid),
+        E::InvalidPath(_) | E::ResponseTooLarge { .. } | E::InvalidResponseEncoding { .. } => {
+            F::local(C::InvalidResponse, R::ResponseInvalid)
+        }
         E::Request(_) => F::local(C::RequestFailed, R::RequestFailed),
         E::WorkerInput(_) => F::local(C::InvalidResponse, R::ResponseInvalid),
     };

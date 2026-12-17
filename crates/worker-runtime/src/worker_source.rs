@@ -513,6 +513,9 @@ impl RuntimeOwnedWorkspaceClient {
         let authorization_request = request.path.split('?').next().is_some_and(|path| {
             path.ends_with("/authorization/check") || path.ends_with("/authorization/bound-check")
         });
+        // Only the original signed endpoint can attest a Ticket operation. In
+        // particular a 303 must not substitute a GET, nor a 307/308 replay a POST.
+        let exact_target = exact_target || is_ticket_endpoint(&request.path);
         let request_label = format!("{method} {}", request.path);
         let started = std::time::Instant::now();
         tracing::debug!(target: "yoi::workspace_request_timing", stage = "text_request_started", timeout_ms = ?timeout.map(|value| value.as_millis()));
@@ -550,6 +553,11 @@ impl RuntimeOwnedWorkspaceClient {
             if authorization_request {
                 return host_authorization_transport_error(error);
             }
+            if exact_target
+                && let RuntimeWorkspaceRequestError::ResponseTooLarge { status, .. } = error
+            {
+                return WorkspaceClientError::ResponseTooLarge { status };
+            }
             WorkspaceClientError::Request(format!("{request_label} failed: {error}"))
         })?;
         tracing::debug!(target: "yoi::workspace_request_timing", stage = "text_request_finished", elapsed_ms = started.elapsed().as_millis(), status = response.status.as_u16());
@@ -564,6 +572,10 @@ impl RuntimeOwnedWorkspaceClient {
                     C::InvalidResponse,
                     R::ResponseInvalid,
                 ))
+            } else if exact_target {
+                WorkspaceClientError::InvalidResponseEncoding {
+                    status: response.status.as_u16(),
+                }
             } else {
                 WorkspaceClientError::Request(error.to_string())
             }
@@ -574,6 +586,20 @@ impl RuntimeOwnedWorkspaceClient {
             body,
         })
     }
+}
+
+#[cfg(feature = "http-server")]
+fn is_ticket_endpoint(path: &str) -> bool {
+    let path = path.split('?').next().unwrap_or_default();
+    let Some(rest) = path
+        .strip_prefix("/api/w/")
+        .or_else(|| path.strip_prefix("/workspaces/"))
+    else {
+        return false;
+    };
+    rest.split('/')
+        .nth(1)
+        .is_some_and(|s| matches!(s, "tickets" | "ticket-tags"))
 }
 
 #[cfg(feature = "http-server")]
@@ -1214,6 +1240,85 @@ mod tests {
             } else {
                 let error = received.unwrap_err();
                 assert!(!error.to_string().contains("PRIVATE_RECEIVED_TEXT"));
+            }
+        }
+    }
+
+    #[cfg(feature = "http-server")]
+    #[test]
+    fn ticket_transport_never_follows_redirects_or_replays_writes() {
+        let identity = RuntimeIdentityMaterial::generate("runtime-a").unwrap();
+        let path = "/workspaces/workspace-a/tickets/T-1/case";
+        for status in [303, 307, 308] {
+            let trap = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            trap.set_nonblocking(true).unwrap();
+            let (url,server)=binary_loopback(format!("HTTP/1.1 {status} Redirect\r\nLocation: http://{}/different\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",trap.local_addr().unwrap()).into_bytes());
+            let client =
+                RuntimeOwnedWorkspaceClient::new("workspace-a", url, "runtime-a", "worker-a")
+                    .with_runtime_request_source(&identity, "server-a");
+            let reply = client
+                .execute_with_timeout(
+                    WorkspaceRequest::json(
+                        WorkspaceRequestMethod::Post,
+                        path.to_string(),
+                        r#"{"operation_key":"original"}"#.to_owned(),
+                    ),
+                    Duration::from_secs(3),
+                )
+                .unwrap();
+            assert_eq!(reply.status, status);
+            let (head, body) = server.join().unwrap();
+            assert!(head.starts_with(&format!("POST {path} HTTP/1.1")));
+            assert_eq!(body, br#"{"operation_key":"original"}"#);
+            assert_eq!(
+                trap.accept().unwrap_err().kind(),
+                std::io::ErrorKind::WouldBlock
+            );
+        }
+        for path in [
+            "/api/w/w/tickets/T-1/thread-events",
+            "/api/w/w/ticket-tags",
+            "/api/w/w/tickets/T-1/parent",
+        ] {
+            assert!(is_ticket_endpoint(path));
+        }
+    }
+
+    #[cfg(feature = "http-server")]
+    #[test]
+    fn ticket_transport_preserves_rejected_body_status_without_bytes() {
+        let identity = RuntimeIdentityMaterial::generate("runtime-a").unwrap();
+        for typed in [false, true] {
+            for (status, length) in [(409, 8388609), (404, 1)] {
+                let mut wire=format!("HTTP/1.1 {status} Error\r\nContent-Type: application/json\r\nContent-Length: {length}\r\nConnection: close\r\n\r\n").into_bytes();
+                wire.push(0xff);
+                let (url, server) = binary_loopback(wire);
+                let client =
+                    RuntimeOwnedWorkspaceClient::new("workspace-a", url, "runtime-a", "worker-a")
+                        .with_runtime_request_source(&identity, "server-a");
+                let err = if typed {
+                    client.execute_server_operation(
+                        WorkspaceServerOperation::NotificationDiagnostics {
+                            query: Default::default(),
+                        },
+                    )
+                } else {
+                    client.execute(WorkspaceRequest::json(
+                        WorkspaceRequestMethod::Post,
+                        "/workspaces/workspace-a/tickets/T-1/case".to_owned(),
+                        "{}".to_owned(),
+                    ))
+                }
+                .unwrap_err();
+                server.join().unwrap();
+                assert!(matches!(
+                    (status, err),
+                    (409, WorkspaceClientError::ResponseTooLarge { status: 409 })
+                        | (
+                            404,
+                            WorkspaceClientError::InvalidResponseEncoding { status: 404 }
+                        )
+                ));
             }
         }
     }
@@ -2302,6 +2407,7 @@ mod authorization_transport_tests {
             ),
             (
                 RuntimeWorkspaceRequestError::ResponseTooLarge {
+                    status: 409,
                     max_response_bytes: 123,
                 },
                 C::InvalidResponse,

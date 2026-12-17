@@ -1239,14 +1239,14 @@ impl WorkspaceHttpTicketBackend {
             }
             TicketBackendOperation::SetParentLink { id, request } => {
                 parent_links::validate_set(&request)?;
-                parent_links::authorize_set(client.clone(), &base, &id, &request)?;
-                let link: ticket::TicketParentLink = Self::request_unprojected(
+                let target = parent_links::authorize_set(client.clone(), &base, &id, &request)?;
+                let reply = Self::send(
                     client,
                     WorkspaceRequestMethod::Put,
                     format!("{base}/{}/parent", Self::ticket_path(&id)),
                     Some(json!(request)),
                 )?;
-                // Return the exact typed receipt, not a follow-up observation; CAS IDs stay intact.
+                let link = target.receipt(&reply, &request)?;
                 Ok(TicketBackendOperationResult::ParentLink(link))
             }
             TicketBackendOperation::ChildrenPage { id, request } => {

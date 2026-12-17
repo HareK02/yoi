@@ -776,6 +776,10 @@ pub enum WorkspaceClientError {
     InvalidPath(String),
     #[error("workspace request failed: {0}")]
     Request(String),
+    #[error("workspace response exceeded byte budget: HTTP status {status}")]
+    ResponseTooLarge { status: u16 },
+    #[error("workspace response encoding invalid: HTTP status {status}")]
+    InvalidResponseEncoding { status: u16 },
     /// Actual status from the Host authorization response, never parsed from body text.
     #[error("workspace authorization response rejected: HTTP status {status}")]
     AuthorizationRejected { status: u16 },
