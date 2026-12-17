@@ -99,20 +99,29 @@ pub(crate) struct InternalWorkerSpec {
     pub input: String,
     pub cache_key: Option<String>,
     pub max_turns: Option<u32>,
-    pub engine_configurator: Option<
-        Box<
-            dyn FnOnce(
-                    &mut Engine<
-                        Box<dyn LlmClient>,
-                        agen::state::Mutable,
-                        crate::SessionHistoryMetadata,
-                    >,
-                ) + Send,
-        >,
-    >,
+    pub engine_configurator: Option<EngineConfigurator>,
     pub features: FeatureRegistryBuilder,
     pub required_tools: &'static [&'static str],
     pub authority: InternalWorkerAuthority,
+}
+
+type InternalEngine =
+    Engine<Box<dyn LlmClient>, agen::state::Mutable, crate::SessionHistoryMetadata>;
+type EngineConfigurator = Box<dyn FnOnce(&mut InternalEngine) + Send>;
+
+fn configure_internal_engine(
+    engine: &mut InternalEngine,
+    configure: Option<EngineConfigurator>,
+    model: &manifest::ModelManifest,
+) {
+    if let Some(configure) = configure {
+        configure(engine);
+    }
+    // Internal tasks may customize engine policy or use the default. The
+    // selected model owns reasoning independently of that choice.
+    let mut config = engine.request_config().clone();
+    config.reasoning = model.reasoning.clone();
+    engine.set_request_config(config);
 }
 
 pub(crate) struct InternalWorkerResult {
@@ -227,14 +236,7 @@ where
     });
     engine.set_cache_key(cache_key);
     engine.set_max_turns(max_turns);
-    if let Some(configure) = engine_configurator {
-        configure(&mut engine);
-    }
-    // Internal tasks may customize engine policy or use the default. The
-    // selected model owns reasoning independently of that choice.
-    let mut config = engine.request_config().clone();
-    config.reasoning = manifest.model.reasoning.clone();
-    engine.set_request_config(config);
+    configure_internal_engine(&mut engine, engine_configurator, &manifest.model);
     let store = EphemeralSessionStore::default();
     let inherited_workdir_session = authority.workdir_session.clone();
     let mut worker = Worker::new(
@@ -857,9 +859,7 @@ pub(crate) async fn spawn_internal_worker_session(
     });
     engine.set_cache_key(cache_key);
     engine.set_max_turns(max_turns);
-    if let Some(configure) = engine_configurator {
-        configure(&mut engine);
-    }
+    configure_internal_engine(&mut engine, engine_configurator, &manifest.model);
     let store = EphemeralSessionStore::default();
     let inherited_workdir_session = authority.workdir_session.clone();
     let mut worker = Worker::new(
@@ -950,9 +950,7 @@ pub(crate) fn prepare_internal_worker_from_spec(
                 .system_prompt(system_prompt);
         engine.set_cache_key(cache_key);
         engine.set_max_turns(max_turns);
-        if let Some(configure) = engine_configurator {
-            configure(&mut engine);
-        }
+        configure_internal_engine(&mut engine, engine_configurator, &manifest.model);
         let store = EphemeralSessionStore::default();
         let inherited_workdir_session = authority.workdir_session.clone();
         let mut worker = Worker::new(

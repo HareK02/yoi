@@ -1357,3 +1357,91 @@ async fn catalog_overrides_and_public_reference_survive_repeated_metadata_restor
         }
     }
 }
+
+// Only the HTTP provider is replaced. Capture the parent-visible service snapshot
+// while the real compactor is waiting for its first response, before teardown.
+#[tokio::test]
+async fn compaction_model_and_effort_match_internal_greeting_and_http_request() {
+    use axum::{Json, Router, http::StatusCode, response::IntoResponse, routing::post};
+    use manifest::ReasoningEffort::{High, Medium};
+
+    for (explicit, expected_model, expected_effort) in
+        [(false, "main", "high"), (true, "summary", "medium")]
+    {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let model = |id: &str, effort| manifest::ModelManifest {
+            model_id: Some(id.into()),
+            base_url: Some(format!("http://{address}")),
+            capability: Some(manifest::ModelCapability {
+                reasoning: Some(agen::llm_client::capability::ReasoningSupport::Effort),
+                ..manifest::ModelCapability::minimal()
+            }),
+            reasoning: Some(manifest::ReasoningControl::Effort(effort)),
+            ..manifest().model
+        };
+        let mut config = manifest();
+        config.engine.instruction = manifest::defaults::DEFAULT_INSTRUCTION.into();
+        config.model = model("main", High);
+        config.compaction = Some(manifest::CompactionConfig {
+            model: explicit.then(|| model("summary", Medium)),
+            ..Default::default()
+        });
+        let root = tempfile::tempdir().unwrap();
+        let mut worker = Worker::<Box<dyn LlmClient>, _>::from_manifest_with_context(
+            config,
+            session_store::CombinedStore::new(
+                session_store::FsStore::new(root.path().join("sessions")).unwrap(),
+                session_store::FsWorkerStore::new(root.path().join("workers")).unwrap(),
+            ),
+            crate::PromptCatalogSource::builtins_only(),
+            WorkerWorkspaceContext::no_workspace(),
+            WorkerFilesystemAuthority::None,
+        )
+        .await
+        .unwrap();
+        worker.install_compaction_feature().unwrap();
+        worker.attach_working_event_tx(tokio::sync::broadcast::channel(32).0);
+        worker.materialize_durable_session_head().await.unwrap();
+        let registry = worker.internal_worker_registry.clone().unwrap();
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let app = Router::new().route("/v1/chat/completions", post(move |Json(body): Json<serde_json::Value>| {
+            let snapshots = registry.internal_worker_snapshots();
+            let compacting = !snapshots.is_empty();
+            tx.send((body, snapshots)).unwrap();
+            async move {
+                if compacting {
+                    return StatusCode::BAD_REQUEST.into_response();
+                }
+                ([ ("content-type", "text/event-stream") ], concat!(
+                    "data: {\"id\":\"r\",\"object\":\"chat.completion.chunk\",\"created\":0,\"model\":\"main\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"ok\"},\"finish_reason\":\"stop\"}]}\n\n",
+                    "data: [DONE]\n\n")).into_response()
+            }
+        }));
+        tokio::select! {
+            result = axum::serve(listener, app) => panic!("provider stopped: {result:?}"),
+            _ = tokio::time::sleep(std::time::Duration::from_secs(15)) => panic!("compaction timed out"),
+            _ = async {
+                worker.run_text("summarize this").await.unwrap();
+                let (parent, _) = rx.try_recv().unwrap();
+                assert_eq!(parent["model"], "main");
+                assert_eq!(parent["reasoning_effort"], "high");
+                worker.compact(0).await.unwrap_err();
+            } => {}
+        }
+        let (request, snapshots) = rx.try_recv().unwrap();
+        let [snapshot] = snapshots.as_slice() else {
+            panic!("expected one compaction service")
+        };
+        let greeting = snapshot.greeting.as_ref().unwrap();
+        assert_eq!(greeting.model, expected_model);
+        assert_eq!(
+            greeting.reasoning,
+            Some(protocol::ReasoningConfig::Effort {
+                effort: expected_effort.into()
+            })
+        );
+        assert_eq!(request["model"], expected_model);
+        assert_eq!(request["reasoning_effort"], expected_effort);
+    }
+}
