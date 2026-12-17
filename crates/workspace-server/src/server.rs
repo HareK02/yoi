@@ -2411,6 +2411,8 @@ impl ServerApiContractService {
 
 #[derive(Debug, thiserror::Error)]
 enum WorkerRemovalFailure {
+    #[error("Runtime retention returned; metadata commit unconfirmed")]
+    CleanupCommit,
     #[error("{0}")]
     Internal(String),
     #[error("{error}")]
@@ -2460,6 +2462,19 @@ impl WorkerRemovalFailure {
             }
             error => Self::retention_response(error),
         }
+    }
+
+    // StalePlan can mean either prepare refusal or a metadata race after
+    // Runtime execution. Preserve that distinction before the wire conversion.
+    fn commit_response(
+        error: crate::retention::WorkerRetentionError,
+        cleanup: Option<&CleanupWorkerCandidate>,
+    ) -> std::result::Result<worker::WorkspaceResponse, Self> {
+        use crate::retention::WorkerRetentionError as E;
+        if cleanup.is_none() || matches!(error, E::ManagedConflict(_)) {
+            return Self::retention_response(error);
+        }
+        Err(Self::CleanupCommit)
     }
 
     fn retention_response(
@@ -2545,6 +2560,11 @@ impl WorkerRemovalFailure {
 
     fn into_error(self, runtime_id: &str) -> Error {
         match self {
+            Self::CleanupCommit => Error::RuntimeOperationFailed {
+                runtime_id: runtime_id.to_owned(),
+                code: runtime_cleanup::WORKER_COMMIT_UNCONFIRMED.into(),
+                message: runtime_cleanup::WORKER_COMMIT_MESSAGE.into(),
+            },
             Self::Internal(message) => Error::RuntimeOperationFailed {
                 runtime_id: runtime_id.to_owned(),
                 code: "backend_job_cleanup_removal_failed".to_string(),
@@ -2556,6 +2576,7 @@ impl WorkerRemovalFailure {
 
     fn into_response(self) -> std::result::Result<worker::WorkspaceResponse, String> {
         match self {
+            Self::CleanupCommit => Err(runtime_cleanup::WORKER_COMMIT_MESSAGE.into()),
             Self::Internal(message) => Err(message),
             Self::Storage {
                 response: Some(response),
@@ -2633,15 +2654,20 @@ impl WorkerRemovalService {
                 &target,
                 &format!("Browser cleanup: {}", candidate.reason),
                 None,
-                candidate.removal_operation_id.as_deref(),
+                Some(candidate),
             )
             .await
-            .map_err(|message| {
-                cleanup_api_error(
-                    candidate.runtime_id.as_str(),
-                    "workspace_cleanup_worker_removal_failed",
-                    message.as_str(),
-                )
+            .or_else(|failure| match failure {
+                WorkerRemovalFailure::CleanupCommit => {
+                    Err(ApiError::from(failure.into_error(&candidate.runtime_id)))
+                }
+                other => other.into_response().map_err(|message| {
+                    cleanup_api_error(
+                        &candidate.runtime_id,
+                        "workspace_cleanup_worker_removal_failed",
+                        &message,
+                    )
+                }),
             })?;
         if !(200..300).contains(&response.status) {
             if let Some(conflict) = removal_attempt(&response) {
@@ -2660,6 +2686,7 @@ impl WorkerRemovalService {
                 && matches!(
                     *failure.facts().cause(),
                     protocol::control_failure::RuntimeControlCause::RemovalStoreUnavailable
+                        | protocol::control_failure::RuntimeControlCause::RemovalHeld
                         | protocol::control_failure::RuntimeControlCause::RemovalNotStopped
                         | protocol::control_failure::RuntimeControlCause::RemovalBlocked
                 )
@@ -2766,6 +2793,7 @@ impl WorkerRemovalService {
         runtime: &RuntimeRegistry,
         target: &RuntimeWorkerRef,
         mut prepared: crate::retention::PreparedWorkerRemoval,
+        cleanup: Option<&CleanupWorkerCandidate>,
         parent_workspace_deletion_operation_id: Option<&str>,
     ) -> std::result::Result<worker::WorkspaceResponse, WorkerRemovalFailure> {
         if prepared.plan.session_disposition
@@ -2795,7 +2823,7 @@ impl WorkerRemovalService {
                             .store
                             .audit_erased_worker_removal_receipt(&prepared, &ack, &result)
                         {
-                            return WorkerRemovalFailure::retention_response(error);
+                            return WorkerRemovalFailure::commit_response(error, cleanup);
                         }
                         return match self.worker_projection.publish_ordered(|| {
                             self.store
@@ -2808,7 +2836,7 @@ impl WorkerRemovalService {
                                 .map(|commit| ((), commit.catalog))
                         }) {
                             Ok(()) => Ok(worker_remove_success_response(target)),
-                            Err(error) => WorkerRemovalFailure::retention_response(error),
+                            Err(error) => WorkerRemovalFailure::commit_response(error, cleanup),
                         };
                     }
                     Err(_) => {
@@ -2930,9 +2958,9 @@ impl WorkerRemovalService {
                     error,
                     crate::retention::WorkerRetentionError::ManagedConflict(_)
                 ) {
-                    return WorkerRemovalFailure::retention_response(save_error);
+                    return WorkerRemovalFailure::commit_response(save_error, cleanup);
                 }
-                WorkerRemovalFailure::retention_response(error)
+                WorkerRemovalFailure::commit_response(error, cleanup)
             }
         }
     }
@@ -3044,6 +3072,7 @@ impl WorkerRemovalService {
             None,
         )
         .await
+        .or_else(WorkerRemovalFailure::into_response)
     }
 
     async fn execute_target_removal_with_expected_operation(
@@ -3052,8 +3081,8 @@ impl WorkerRemovalService {
         target: &RuntimeWorkerRef,
         reason: &str,
         parent_workspace_deletion_operation_id: Option<&str>,
-        expected_removal_operation_id: Option<&str>,
-    ) -> std::result::Result<worker::WorkspaceResponse, String> {
+        cleanup: Option<&CleanupWorkerCandidate>,
+    ) -> std::result::Result<worker::WorkspaceResponse, WorkerRemovalFailure> {
         let runtime = self
             .runtime
             .upgrade()
@@ -3062,26 +3091,20 @@ impl WorkerRemovalService {
         let target = target.clone();
         let reason = reason.to_owned();
         let parent = parent_workspace_deletion_operation_id.map(str::to_owned);
-        let expected_operation = expected_removal_operation_id.map(str::to_owned);
-        run_host_workflow(
-            self.host_executors.host().map_err(|e| e.to_string())?,
-            async move {
-                service
-                    .execute_target_removal_on_host_checked(
-                        &runtime,
-                        &target,
-                        &reason,
-                        parent.as_deref(),
-                        None,
-                        expected_operation.as_deref(),
-                    )
-                    .await
-                    .or_else(WorkerRemovalFailure::into_response)
-                    .map_err(Error::Store)
-            },
-        )
+        let cleanup = cleanup.cloned();
+        run_host_workflow(self.host_executors.host()?, async move {
+            service
+                .execute_target_removal_on_host_checked(
+                    &runtime,
+                    &target,
+                    &reason,
+                    parent.as_deref(),
+                    None,
+                    cleanup.as_ref(),
+                )
+                .await
+        })
         .await
-        .map_err(|error| error.to_string())
     }
 
     async fn execute_target_removal_on_host(
@@ -3113,7 +3136,7 @@ impl WorkerRemovalService {
         reason: &str,
         parent_workspace_deletion_operation_id: Option<&str>,
         job_cleanup_owner: Option<&Mutex<Option<(String, String)>>>,
-        expected_removal_operation_id: Option<&str>,
+        cleanup: Option<&CleanupWorkerCandidate>,
     ) -> std::result::Result<worker::WorkspaceResponse, WorkerRemovalFailure> {
         let remove_lock = {
             let mut locks = self
@@ -3149,7 +3172,7 @@ impl WorkerRemovalService {
                     "Worker removal recovery authority is unavailable".to_string(),
                 ),
             })?;
-        if let Some(expected) = expected_removal_operation_id
+        if let Some(expected) = cleanup.and_then(|c| c.removal_operation_id.as_deref())
             && !recovered_plan
                 .as_ref()
                 .is_some_and(|plan| plan.operation_id == expected)
@@ -3306,6 +3329,7 @@ impl WorkerRemovalService {
                     runtime,
                     &target,
                     prepared,
+                    cleanup,
                     parent_workspace_deletion_operation_id,
                 )
                 .await;
@@ -3555,7 +3579,7 @@ impl WorkerRemovalService {
                     &plan.input_fingerprint,
                     "metadata_commit_failed",
                 );
-                return WorkerRemovalFailure::retention_response(error);
+                return WorkerRemovalFailure::commit_response(error, cleanup);
             }
         };
         subjektiv_journal::after_worker_removal(self, &retention_result);
@@ -30929,32 +30953,32 @@ fn build_runtime_cleanup_plan(
         .filter(|worker| worker.state == "running")
         .map(|worker| RuntimeWorkerRef::new(&worker.runtime_id, &worker.worker_id))
         .collect();
-    let (workdir_summaries, mut diagnostics) =
+    let (workdir_summaries, mut diagnostics, unavailable) =
         match runtime_working_directory_summaries(api, runtime_id) {
-            Ok(result) => result,
-            Err(error) => {
-                let mut diagnostics = error.diagnostics;
-                // Do not infer a complete inventory from a registry fallback, even
-                // when the provider supplied its own diagnostics. Keep the marker
-                // ahead of the bounded diagnostic list.
-                diagnostics.insert(
-                    0,
-                    RuntimeDiagnostic {
-                        command: None,
-                        session: None,
-                        workdir: None,
-                        control: None,
-                        startup: None,
-                        code: runtime_cleanup::WORKDIR_OBSERVATION_UNAVAILABLE.to_string(),
-                        severity: HostDiagnosticSeverity::Warning,
-                        message:
-                            "Runtime Workdir inventory unavailable; showing registry observations"
-                                .into(),
-                    },
-                );
-                (Vec::new(), diagnostics)
+            // Remote List returns GET failures as diagnostics, not Err. Only
+            // List diagnostics are present here, before adding plan warnings.
+            Ok((items, diagnostics)) => {
+                let incomplete = !diagnostics.is_empty();
+                (items, diagnostics, incomplete)
             }
+            Err(error) => (Vec::new(), error.diagnostics, true),
         };
+    if unavailable {
+        diagnostics.insert(
+            0,
+            RuntimeDiagnostic {
+                command: None,
+                session: None,
+                workdir: None,
+                control: None,
+                startup: None,
+                code: runtime_cleanup::WORKDIR_OBSERVATION_UNAVAILABLE.to_string(),
+                severity: HostDiagnosticSeverity::Warning,
+                message: "Runtime Workdir inventory unavailable; showing registry observations"
+                    .into(),
+            },
+        );
+    }
     let workdir_records = api
         .store
         .list_workdir_registry(&api.config.workspace_id, 500)?;

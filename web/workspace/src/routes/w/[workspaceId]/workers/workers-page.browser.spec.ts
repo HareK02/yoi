@@ -20,6 +20,8 @@ import {
 } from "#lib/workspace/alerts/store.ts";
 import { canDeleteSidebarWorker } from "#lib/workspace/sidebar/worker-actions.ts";
 import {
+  deletionCases,
+  deletionResponse,
   removalConflictProblem,
   removalLookupProblem,
   removalStoreProblem,
@@ -837,6 +839,36 @@ test("Delete remains confirmed when only the subsequent cleanup-plan GET fails",
     expect(request.mock.calls.map(([url]) => String(url).split("/").pop())).toEqual([
       "cleanup-plan", "cleanup-executions", "cleanup-plan",
     ]);
+  } finally {
+    unsubscribe();
+  }
+});
+
+test.each(deletionCases)("Workers Delete: $scenario preserves the operation outcome without retry", async (example) => {
+  const store = catalog();
+  const item = worker({ pinned: false });
+  const cleanupPlan = plan();
+  const request = vi.fn(async (url: RequestInfo | URL, _init?: RequestInit) => {
+    if (String(url).endsWith("/cleanup-plan")) return Response.json(cleanupPlan);
+    if (String(url).endsWith("/cleanup-executions")) return deletionResponse(example.scenario, cleanupPlan);
+    return Response.json({ workspace_id: cleanupPlan.workspace_id, items: [], limit: 10, source: "test" });
+  });
+  vi.stubGlobal("fetch", request);
+  render(WorkersPage, { data: data("page-test", item) });
+  publish(store, [item]);
+  let alerts: unknown[] = [];
+  const unsubscribe = workspaceAlerts.subscribe((value) => { alerts = value; });
+  try {
+    await fireEvent.click(await screen.findByRole("button", { name: "Delete Catalog worker" }));
+    await waitFor(() => expect(alerts).toEqual([
+      expect.objectContaining({ title: example.title, message: expect.stringContaining(example.message) }),
+      ...("warning" in example ? [expect.objectContaining({
+        level: "warning", title: "Cleanup plan incomplete", message: expect.stringContaining(example.warning),
+      })] : []),
+    ]));
+    expect(JSON.stringify(alerts)).not.toContain("private-canary");
+    expect(request.mock.calls.filter(([, init]) => init?.method === "POST")).toHaveLength(1);
+    if (!("warning" in example)) expect(request).toHaveBeenCalledTimes(2);
   } finally {
     unsubscribe();
   }

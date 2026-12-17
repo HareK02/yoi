@@ -1,3 +1,4 @@
+import { FAILURE_LIMITS } from "#lib/generated/error-contract.ts";
 import type { WorkerRestoreRequest } from "#lib/generated/runtime-api.ts";
 import { readBoundedJson, workspaceApiPath } from "#lib/workspace/api/http.ts";
 import {
@@ -9,6 +10,7 @@ import {
   parseRuntimeCleanupExecution,
   parseRuntimeCleanupPlan,
   parseRuntimeWorkerLifecycleResult,
+  parseWorkerCleanupRejection,
   parseWorkerRestoreResponse,
   type WorkdirCleanupReceipt,
 } from "#lib/workspace/api/runtime-workers.ts";
@@ -244,6 +246,27 @@ export async function deleteSidebarWorker(
   return executeWorkerDeletion(workspaceId, worker, plan, candidate, fetchFn);
 }
 
+async function deletionFailure(
+  response: Response,
+  candidate: CleanupWorkerCandidate,
+): Promise<WorkerDeletionOutcome> {
+  const type = response.headers.get("content-type")?.split(";")[0].trim().toLowerCase();
+  if (response.status === 409 && type === "application/json") {
+    try {
+      const reason = parseWorkerCleanupRejection(await readBoundedJson(response, FAILURE_LIMITS.bytes));
+      if (reason) return { removed: false, status: "rejected", message: "Deletion did not start. " + reason };
+    } catch {
+      // Never infer rejection from HTTP status or unvalidated error text.
+    }
+    return workerDeletionOutcome(undefined);
+  }
+
+  const error = await responseError(response, candidate);
+  if (error.receipt.kind !== "problem") return workerDeletionOutcome(undefined);
+  // Preserve validated, target-bound removal evidence and its public explanation.
+  throw error;
+}
+
 export async function executeWorkerDeletion(
   workspaceId: string,
   worker: WorkerActionTarget,
@@ -278,7 +301,7 @@ export async function executeWorkerDeletion(
   } catch {
     return { removed: false, status: "unknown", message: "No deletion response was received." };
   }
-  if (!response.ok) throw await responseError(response, candidate);
+  if (!response.ok) return deletionFailure(response, candidate);
 
   let execution;
   try {
@@ -301,6 +324,8 @@ export async function executeWorkerDeletion(
     outcome.planWarning = "The cleanup plan could not be refreshed after execution.";
   } else if (diagnostics.some(({ code }) => code === "workspace_cleanup_runtime_observation_unavailable")) {
     outcome.planWarning = "Runtime state was unavailable. The cleanup plan may be out of date.";
+  } else if (execution.diagnosticsUnavailable) {
+    outcome.planWarning = "The cleanup plan diagnostics could not be read safely.";
   }
   return outcome;
 }

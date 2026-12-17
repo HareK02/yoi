@@ -1,4 +1,5 @@
 import {
+  cleanupConflict,
   controlProblem,
   controlProblemResponse,
   removalConflictProblem,
@@ -996,10 +997,15 @@ async function sidebarDeleteFailure(response: Response, savedOperation: string |
     return response;
   }) as typeof fetch;
   const target = { ...worker, worker_id: removalWorkerId, state: "stopped" };
-  const error = await deleteSidebarWorker("team", target, request).catch((cause: unknown) => cause);
-  assert(error instanceof RuntimeControlHttpError, "expected a control error");
-  assertEquals(posts, 1);
-  return { error, notice: deletionErrorNotice(error, "W-1") };
+  try {
+    const outcome = await deleteSidebarWorker("team", target, request);
+    return { error: null, notice: deletionNotice(outcome) };
+  } catch (error) {
+    assert(error instanceof RuntimeControlHttpError, "expected a control error");
+    return { error, notice: deletionErrorNotice(error, "W-1") };
+  } finally {
+    assertEquals(posts, 1);
+  }
 }
 
 Deno.test("sidebar Delete preserves lookup, managed conflict and store explanations, not opaque responses", async () => {
@@ -1010,11 +1016,12 @@ Deno.test("sidebar Delete preserves lookup, managed conflict and store explanati
     }));
     assertEquals(notice.title, "W-1: deletion unconfirmed");
     assertEquals(notice.message, problem.detail);
-    assert(error.receipt.kind === "problem", "expected removal evidence");
+    assert(error?.receipt.kind === "problem", "expected removal evidence");
     assertEquals(error.receipt.problem.yoi_failure.context, problem.yoi_failure.context);
   }
   const { notice } = await sidebarDeleteFailure(jsonResponse({ message: "private-canary" }, 404));
-  assertEquals(notice.title, "Worker deletion failed");
+  assertEquals(notice.title, "Worker deletion unconfirmed");
+  assert(notice.message.includes("Do not repeat deletion"));
   assert(!notice.message.includes("private-canary"), "opaque 404 leaked text");
 });
 
@@ -1031,8 +1038,9 @@ Deno.test("sidebar Delete cannot attribute another target or saved operation to 
   target.operation_ref = "01900000-0000-7000-8000-000000000001";
   const unrelated = await sidebarDeleteFailure(response());
   for (const { error, notice } of [stale, unrelated]) {
-    assertEquals(error.receipt.kind, "invalid");
-    assert(notice.message.includes("not been confirmed"));
+    assertEquals(error, null);
+    assertEquals(notice.title, "Worker deletion unconfirmed");
+    assert(notice.message.includes("Do not repeat deletion"));
     assert(!notice.message.includes(removal.operation_ref));
   }
 });
@@ -1055,4 +1063,58 @@ Deno.test("Delete cannot confirm a mismatched, missing or ambiguous execution re
     assertEquals(deletionNotice(outcome).title, "Worker deletion unconfirmed");
     assert(!deletionNotice(outcome).message.includes("private-canary"));
   }
+});
+
+Deno.test("Delete recognizes only verified pre-execution RepositoryApiError conflicts", async () => {
+  for (const [code, explanation] of [
+    ["workspace_cleanup_plan_stale", "plan changed"],
+    ["workspace_cleanup_worker_pinned", "pinned"],
+    ["workspace_cleanup_worker_blocked", "blocks deletion"],
+  ]) {
+    const { notice } = await sidebarDeleteFailure(jsonResponse(cleanupConflict(code), 409));
+    assertEquals(notice.title, "Worker deletion rejected");
+    assert(notice.message.includes("did not start") && notice.message.includes(explanation));
+    assert(!notice.message.includes("private-canary"));
+  }
+  const stale = cleanupConflict();
+  for (const response of [
+    jsonResponse(stale, 502),
+    jsonResponse({ ...stale, diagnostics: [] }, 409),
+    jsonResponse({ ...stale, diagnostics: [...stale.diagnostics, ...stale.diagnostics] }, 409),
+    jsonResponse({ ...stale, diagnostics: [{ ...stale.diagnostics[0], severity: "warning" }] }, 409),
+    jsonResponse({ ...stale, message: "x".repeat(32769) }, 409),
+    jsonResponse(cleanupConflict("workspace_cleanup_worker_removal_rejected"), 409),
+    new Response(JSON.stringify(stale), { status: 409 }),
+    new Response("{private-canary", { status: 409, headers: { "content-type": "application/json" } }),
+    new Response("{private-canary", { status: 502, headers: { "content-type": "application/problem+json" } }),
+  ]) {
+    const { notice } = await sidebarDeleteFailure(response);
+    assertEquals(notice.title, "Worker deletion unconfirmed");
+    assert(notice.message.includes("Do not repeat deletion"));
+    assert(!notice.message.includes("private-canary"));
+  }
+});
+
+Deno.test("Delete isolates unusable diagnostics but still bounds and correlates the result", async () => {
+  const plan = parseRuntimeCleanupPlan(removalPlan(null));
+  const target = { ...worker, worker_id: removalWorkerId };
+  const result = { target_id: "target", action: "worker_delete", status: "deleted", message: "" };
+  const diagnostic = { code: "remote_runtime_timeout", severity: "error", message: "private-canary" };
+  const execute = (change: object, headers?: HeadersInit) => executeWorkerDeletion(
+    "team", target, plan, plan.workers[0], (async () => Response.json({
+      workspace_id: "team", runtime_id: worker.runtime_id, executed_at: plan.generated_at,
+      results: [result], plan_after: plan, diagnostics: [diagnostic], ...change,
+    }, { headers })) as typeof fetch,
+  );
+  assertEquals(await execute({}), { removed: true });
+  for (const diagnostics of [undefined, null, Array(65).fill(diagnostic), [{ ...diagnostic, message: "x".repeat(4097) }]]) {
+    const outcome = await execute({ diagnostics });
+    assert(outcome.removed && outcome.planWarning?.includes("diagnostics"));
+    assert(!JSON.stringify(outcome).includes("private-canary"));
+  }
+  for (const outcome of [
+    await execute({ diagnostics: null, results: [{ ...result, message: "x".repeat(4097) }] }),
+    await execute({ diagnostics: null, results: [{ ...result, target_id: "other" }] }),
+    await execute({}, { "content-length": String(8 * 1024 * 1024 + 1) }),
+  ]) assertEquals(deletionNotice(outcome).title, "Worker deletion unconfirmed");
 });

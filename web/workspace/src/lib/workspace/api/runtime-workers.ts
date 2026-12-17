@@ -730,9 +730,27 @@ function executionResult(
   };
 }
 
+/** Only these single-Worker conflicts are known to precede removal. */
+export function parseWorkerCleanupRejection(value: unknown): string | undefined {
+  const path = "Worker cleanup conflict";
+  const item = object(value, path);
+  exactKeys(item, ["error", "message", "diagnostics"], [], path);
+  if (item.error !== "Conflict" || typeof item.message !== "string") return;
+  const entries = diagnostics(item.diagnostics, "Worker cleanup conflict.diagnostics");
+  if (entries.length !== 1 || entries[0].severity !== "error") return;
+  switch (entries[0].code) {
+    case "workspace_cleanup_plan_stale":
+      return "The cleanup plan changed. Refresh Workers to review the latest plan.";
+    case "workspace_cleanup_worker_blocked":
+      return "The cleanup plan blocks deletion of this Worker.";
+    case "workspace_cleanup_worker_pinned":
+      return "The Worker is pinned.";
+  }
+}
+
 export function parseRuntimeCleanupExecution(
   value: unknown,
-): RuntimeCleanupExecutionResponse {
+): RuntimeCleanupExecutionResponse & { diagnosticsUnavailable?: boolean } {
   const item = object(value, "Runtime cleanup execution");
   exactKeys(
     item,
@@ -741,11 +759,18 @@ export function parseRuntimeCleanupExecution(
       "runtime_id",
       "executed_at",
       "results",
-      "diagnostics",
     ],
-    ["plan_after"],
+    ["plan_after", "diagnostics"],
     "Runtime cleanup execution",
   );
+  // The server also copies plan_after diagnostics to the top level. Neither
+  // copy is evidence of the operation's outcome.
+  let observed: Diagnostic[] | undefined;
+  try {
+    observed = diagnostics(item.diagnostics, "Runtime cleanup execution.diagnostics");
+  } catch (error) {
+    if (!(error instanceof RuntimeWorkerValidationError)) throw error;
+  }
   let plan_after: RuntimeCleanupPlanResponse | undefined;
   if (item.plan_after != null) {
     try {
@@ -778,9 +803,7 @@ export function parseRuntimeCleanupExecution(
       (entry, index) => executionResult(entry, `Runtime cleanup execution.results[${index}]`),
     ),
     plan_after,
-    diagnostics: diagnostics(
-      item.diagnostics,
-      "Runtime cleanup execution.diagnostics",
-    ),
+    diagnostics: observed ?? [],
+    ...(observed ? {} : { diagnosticsUnavailable: true }),
   };
 }

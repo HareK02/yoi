@@ -8,6 +8,8 @@ use server_api::{
 
 pub(super) const WORKDIR_OBSERVATION_UNAVAILABLE: &str =
     "workspace_cleanup_runtime_observation_unavailable";
+pub(super) const WORKER_COMMIT_UNCONFIRMED: &str = "worker_removal_commit_unconfirmed";
+pub(super) const WORKER_COMMIT_MESSAGE: &str = "Runtime retention result received; Worker metadata commit unconfirmed. Do not repeat deletion.";
 const PLAN_UNAVAILABLE: &str = "workspace_cleanup_plan_unavailable";
 
 async fn plan(api: &WorkspaceApi, runtime: &str) -> ApiResult<RuntimeCleanupPlanResponse> {
@@ -140,7 +142,14 @@ async fn dispatch(
         if let Err(error) = outcome {
             // Preserve the existing one-target error contract, including
             // managed Workdir conflicts with typed stage and correlation.
-            if targets.len() == 1 {
+            let item_outcome = matches!(
+                &error.error,
+                Error::RuntimeControlFailed {
+                    cause: protocol::control_failure::RuntimeControlCause::RemovalHeld,
+                    ..
+                }
+            ) || matches!(&error.error, Error::RuntimeOperationFailed {code,..} if code == WORKER_COMMIT_UNCONFIRMED);
+            if targets.len() == 1 && !item_outcome {
                 context.authorize_workspace(api).await?;
                 if let Error::RuntimeControlFailed {
                     cause:
@@ -425,7 +434,10 @@ fn describe_failure(item: &mut Item, error: &Error) {
             ),
         ),
         Error::RuntimeControlFailed { cause, .. } => (
-            matches!(cause, Cause::RemovalBlocked | Cause::RemovalNotStopped),
+            matches!(
+                cause,
+                Cause::RemovalHeld | Cause::RemovalBlocked | Cause::RemovalNotStopped
+            ),
             format!("{}: {}", cause.reason(), cause.explanation()),
         ),
         Error::RuntimeOperationFailed { code, message, .. }
@@ -448,7 +460,9 @@ fn describe_failure(item: &mut Item, error: &Error) {
                 reason.to_string(),
             )
         }
-        Error::RuntimeOperationFailed { code, message, .. } if code == PROVIDER_CONFIRMED => {
+        Error::RuntimeOperationFailed { code, message, .. }
+            if code == PROVIDER_CONFIRMED || code == WORKER_COMMIT_UNCONFIRMED =>
+        {
             (false, format!("{code}: {message}"))
         }
         Error::RuntimeOperationFailed { code, .. }

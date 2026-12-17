@@ -138,3 +138,40 @@ export function detachStoreProblem() {
   );
   return { ...problem, yoi_failure: { ...problem.yoi_failure, category: "dependency", context } };
 }
+
+export function cleanupConflict(code = "workspace_cleanup_plan_stale") {
+  return {
+    error: "Conflict",
+    message: `${code}: private-canary`,
+    diagnostics: [{ code, severity: "error", message: "private-canary" }],
+  };
+}
+
+export const deletionCases = [
+  { scenario: "stale", title: "Worker deletion rejected", message: "Deletion did not start. The cleanup plan changed." },
+  { scenario: "unreadable", title: "Worker deletion unconfirmed", message: "Do not repeat deletion." },
+  { scenario: "marker", title: "Worker deleted", message: "Worker deleted", warning: "Runtime state was unavailable" },
+  { scenario: "oversized", title: "Worker deleted", message: "Worker deleted", warning: "could not be refreshed" },
+] as const;
+
+export function deletionResponse(
+  scenario: typeof deletionCases[number]["scenario"],
+  plan: { workspace_id: string; runtime_id: string; generated_at: string; workers: { target_id: string }[] },
+) {
+  if (scenario === "stale") {
+    return Response.json(cleanupConflict(), { status: 409, headers: { "content-type": "application/json; charset=utf-8" } });
+  }
+  if (scenario === "unreadable") return new Response("private-canary", { status: 502 });
+  const diagnostics = [
+    { code: "workspace_cleanup_runtime_observation_unavailable", severity: "warning", message: "private-canary" },
+    { code: "remote_runtime_timeout", severity: "error", message: scenario === "oversized" ? "x".repeat(4097) : "private-canary" },
+  ];
+  return Response.json({
+    workspace_id: plan.workspace_id,
+    runtime_id: plan.runtime_id,
+    executed_at: plan.generated_at,
+    results: [{ target_id: plan.workers[0].target_id, action: "worker_delete", status: "deleted", message: "" }],
+    plan_after: { ...plan, workers: [], diagnostics },
+    diagnostics,
+  });
+}

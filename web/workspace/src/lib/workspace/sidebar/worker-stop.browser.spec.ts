@@ -12,6 +12,7 @@ import type {
   SubscriptionFrame,
   SubscriptionWorker,
 } from "#lib/generated/protocol.ts";
+import { deletionCases, deletionResponse } from "#lib/workspace/failure/runtime-control.test-fixtures.ts";
 import WorkersNavSection from "./WorkersNavSection.svelte";
 import { disposeWorkspaceWorkersStore } from "./worker-subscription";
 import {
@@ -486,6 +487,42 @@ test.each(["waiting", "lost"])("sidebar Delete without storage: %s response neve
       expected_plan_digest: plan.digest, worker_target_ids: ["worker-target"],
       workdir_target_ids: [], confirm_dirty_discard_target_ids: [],
     });
+  } finally {
+    unsubscribe();
+  }
+});
+
+test.each(deletionCases)("sidebar Delete: $scenario preserves the operation outcome without retry", async (example) => {
+  const cleanupPlan = deletionPlan();
+  const request = vi.fn(async (url: RequestInfo | URL, _init?: RequestInit) => {
+    if (String(url).endsWith("/cleanup-plan")) return Response.json(cleanupPlan);
+    if (String(url).endsWith("/cleanup-executions")) return deletionResponse(example.scenario, cleanupPlan);
+    return Response.json({ workspace_id: cleanupPlan.workspace_id, items: [], limit: 10, source: "test" });
+  });
+  vi.stubGlobal("fetch", request);
+  render(WorkersNavSection, { workspaceId: "stop-test" });
+  await waitFor(() => expect(transport.listener).not.toBeNull());
+  transport.listener!.onFrame(snapshot("stopped", "observed"));
+  await fireEvent.click(await screen.findByRole("button", { name: "Actions for Test worker" }));
+  clearWorkspaceAlerts();
+  let alerts: unknown[] = [];
+  const unsubscribe = workspaceAlerts.subscribe((value) => { alerts = value; });
+  try {
+    const start = request.mock.calls.length;
+    await fireEvent.click(screen.getByRole("menuitem", { name: "Delete" }));
+    await waitFor(() => expect(alerts).toEqual([
+      expect.objectContaining({ title: example.title, message: expect.stringContaining(example.message) }),
+      ...("warning" in example ? [expect.objectContaining({
+        level: "warning", title: "Cleanup plan incomplete", message: expect.stringContaining(example.warning),
+      })] : []),
+    ]));
+    expect(JSON.stringify(alerts)).not.toContain("private-canary");
+    expect(request.mock.calls.filter(([, init]) => init?.method === "POST")).toHaveLength(1);
+    if (!("warning" in example)) {
+      expect(request.mock.calls.slice(start).map(([url]) => String(url).split("/").pop())).toEqual([
+        "cleanup-plan", "cleanup-executions",
+      ]);
+    }
   } finally {
     unsubscribe();
   }

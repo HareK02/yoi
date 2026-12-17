@@ -353,3 +353,152 @@ async fn cleanup_batch_provider_absence_before_commit_conflict_remains_reconcila
         .unwrap();
     assert_ne!(retained.creation_selector, original.creation_selector);
 }
+
+#[tokio::test]
+async fn cleanup_batch_distinguishes_hold_prepare_and_commit_races() {
+    for stage in ["hold", "prepare", "commit"] {
+        let root = tempfile::tempdir().unwrap();
+        init_clean_git_workspace(root.path());
+        let api = test_api(root.path()).await;
+        let worker = stopped_cleanup_target(&api, &root).await;
+        let mut snapshot = plan(&api, &worker.runtime_id).await.unwrap();
+        let second = snapshot
+            .workers
+            .iter()
+            .find(|w| w.worker_id == worker.worker_id)
+            .unwrap()
+            .clone();
+        assert!(!second.pinned);
+        let mut first = second.clone();
+        first.worker_id = uuid::Uuid::now_v7().to_string();
+        first.runtime_worker_id = first.worker_id.clone();
+        first.target_id = format!("worker:{}:{}", worker.runtime_id, first.worker_id);
+        snapshot.workers = vec![first.clone(), second.clone()];
+        let request = ExecuteRuntimeCleanupRequest {
+            expected_plan_digest: snapshot.digest.clone(),
+            worker_target_ids: vec![first.target_id.clone(), second.target_id.clone()],
+            workdir_target_ids: vec!["workdir:suffix".into()],
+            confirm_dirty_discard_target_ids: vec![],
+        };
+        // Pin after preview, after planning, or just after the prepare fence.
+        // Only the last case can get as far as a Runtime receipt.
+        api.config_store.with_conn(|conn| {
+            match stage {
+                "hold" => conn.execute_batch("UPDATE worker_registry SET retention_state='pinned'")?,
+                "prepare" => conn.execute_batch("CREATE TRIGGER pin_planned AFTER INSERT ON worker_removal_operations BEGIN UPDATE worker_registry SET retention_state='pinned' WHERE worker_id=NEW.worker_id; END;")?,
+                _ => conn.execute_batch("CREATE TRIGGER pin_executing AFTER UPDATE OF state ON worker_removal_operations WHEN NEW.state='executing' BEGIN UPDATE worker_registry SET retention_state='pinned' WHERE worker_id=NEW.worker_id; END;")?,
+            }
+            Ok(())
+        }).unwrap();
+        let batch = dispatch(
+            &api,
+            &WorkerOperationContext::Backend,
+            &snapshot,
+            &request,
+            async |api, context, candidate: &CleanupWorkerCandidate, item| {
+                if candidate.target_id == first.target_id {
+                    worker_result(item, None);
+                    Ok(())
+                } else {
+                    remove_worker(api, context, candidate, item).await
+                }
+            },
+            plan(&api, &worker.runtime_id),
+        )
+        .await
+        .unwrap();
+        let row = &batch.results[1];
+        assert_eq!(batch.results[0].status, "deleted");
+        assert_eq!(batch.results[2].status, "not_started");
+        assert_eq!(
+            row.status,
+            if stage == "commit" {
+                "unknown"
+            } else {
+                "rejected"
+            },
+            "{stage}: {}",
+            row.message
+        );
+        assert!(
+            row.message.contains(match stage {
+                "hold" => "removal_held",
+                "prepare" => "worker_removal_conflict",
+                _ => WORKER_COMMIT_MESSAGE,
+            }),
+            "{stage}: {}",
+            row.message
+        );
+        assert_eq!(api.runtime.worker(&worker).is_err(), stage == "commit");
+        assert!(
+            api.store
+                .get_worker_registry(api.workspace_id(), &worker)
+                .unwrap()
+                .is_some()
+        );
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn cleanup_batch_registered_remote_list_failure_keeps_confirmed_result() {
+    let root = tempfile::tempdir().unwrap();
+    init_clean_git_workspace(root.path());
+    let api = test_api(root.path()).await;
+    let runtime = "list-fixture";
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base_url = format!("http://{}", listener.local_addr().unwrap());
+    let hits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let count = hits.clone();
+    let app = Router::new().route(
+        "/v1/working-directories",
+        axum::routing::get(move || async move {
+            count.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            StatusCode::BAD_GATEWAY
+        }),
+    );
+    seed_cleanup_workdir_for_runtime(&api, "dirty", runtime, "present", "dirty");
+    let snapshot = plan(&api, runtime).await.unwrap();
+    let task = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    api.runtime.register_or_replace(
+        RemoteWorkerRuntime::new(
+            RemoteRuntimeConfig {
+                runtime_id: runtime.into(),
+                workspace_id: Some(api.workspace_id().to_owned()),
+                display_name: "List fixture".into(),
+                base_url,
+                bearer_token: Some("fixture".into()),
+                workspace_authorization: None,
+                strict_public_egress: false,
+                cached_worker_creation_available: true,
+                cached_os: "linux".into(),
+                cached_arch: "x86_64".into(),
+                cached_status: "active".into(),
+                timeout: std::time::Duration::from_secs(2),
+            },
+            api.workspace_id().to_owned(),
+            "http://127.0.0.1:1".into(),
+        )
+        .unwrap(),
+    );
+    let request = ExecuteRuntimeCleanupRequest {
+        expected_plan_digest: snapshot.digest.clone(),
+        worker_target_ids: vec![],
+        workdir_target_ids: vec!["workdir:dirty".into()],
+        confirm_dirty_discard_target_ids: vec![],
+    };
+    let batch = dispatch(
+        &api,
+        &WorkerOperationContext::Backend,
+        &snapshot,
+        &request,
+        remove_worker,
+        plan(&api, runtime),
+    )
+    .await
+    .unwrap();
+    task.abort();
+    assert_eq!(hits.load(std::sync::atomic::Ordering::SeqCst), 1);
+    assert_eq!(batch.results[0].status, "retained");
+    assert_eq!(batch.diagnostics[0].code, WORKDIR_OBSERVATION_UNAVAILABLE);
+    assert!(batch.plan_after.unwrap().diagnostics.len() > 1);
+}
