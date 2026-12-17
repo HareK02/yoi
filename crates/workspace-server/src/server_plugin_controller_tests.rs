@@ -1201,16 +1201,18 @@ mod plugin_controller_tests {
         f.stop(&worker).await;
         let (session, history) = f.saved_history(&worker);
         assert_https_history(&history, &public_name);
-        let (consumer, state, status, body): (String, String, i64, Vec<u8>) = f.api.config_store.with_conn(|conn| {
-            Ok(conn.query_row("SELECT i.consumer_json,r.state,r.response_status,r.response_body FROM plugin_invocations i \
+        let (consumer, invocation, state, status, body): (String, String, String, i64, Vec<u8>) = f.api.config_store.with_conn(|conn| {
+            Ok(conn.query_row("SELECT i.consumer_json,i.invocation_id,r.state,r.response_status,r.response_body FROM plugin_invocations i \
                 JOIN plugin_effect_receipts r USING(workspace_id,invocation_id) \
                 WHERE i.workspace_id=?1 AND i.plan_id=?2 AND i.worker_id=?3 AND r.effect_key='status-v1'",
                 rusqlite::params![TEST_WORKSPACE_ID, saved.plan_id, worker.worker_id],
-                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)))?)
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?, row.get(4)?)))?)
         }).unwrap();
         let consumers = persisted_call_consumers(session, &f.saved_state(&worker).1, &public_name);
         assert_eq!(consumers.len(), 1);
         let consumer_id = consumers[0].clone();
+        assert!(history.iter().any(|item| matches!(item, agen::Item::ToolResult { summary, .. }
+            if summary.contains(&format!("tool_call_id={consumer_id} invocation_id={invocation}")))));
         assert_eq!(
             serde_json::from_str::<server_api::PluginConsumer>(&consumer).unwrap(),
             server_api::PluginConsumer::ToolCall {
@@ -1370,7 +1372,7 @@ mod plugin_controller_tests {
                 assert!(
                     requests[1].items.iter().any(|item| matches!(item,
                 agen::Item::ToolResult { summary, .. }
-                    if summary.contains("Plugin live admission refused or unavailable"))),
+                    if summary.contains("stage=begin reason=Denied operation_effect=NotDispatched tool_call_id=tool-") && !summary.contains("invocation_id="))),
                     "revoke must fail at live admission, not at schema validation or missing Tool lookup"
                 );
             }
@@ -1446,7 +1448,24 @@ mod plugin_controller_tests {
         assert_eq!(f.count("plugin_effect_receipts"), 1);
         drop(connection);
         f.stop(&worker).await;
-        assert_failed_tool_history(&f.saved_history(&worker).1, &public_name);
+        let history = f.saved_history(&worker).1;
+        assert_failed_tool_history(&history, &public_name);
+        let summary = history
+            .iter()
+            .find_map(|item| match item {
+                agen::Item::ToolResult { summary, .. } => Some(summary),
+                _ => None,
+            })
+            .unwrap();
+        assert!(
+            summary.contains("stage=executor_publish reason=Denied"),
+            "{summary}"
+        );
+        assert!(summary.contains("invocation_id="));
+        assert!(summary.contains("host=send:"), "{summary}");
+        assert!(!summary.contains("HTTP response observed"));
+        assert!(!summary.contains("peer data"));
+        assert_eq!(peer.connection_count(), 1);
         f.close().await;
     }
 
