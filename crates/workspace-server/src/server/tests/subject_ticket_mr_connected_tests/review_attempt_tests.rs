@@ -85,20 +85,14 @@ fn assert_saved(
     );
 }
 
-fn rejected_attempt(request: &agen::llm_client::Request, id: &str) -> Option<Value> {
-    tool_result(request, id).map(|(is_error, output)| {
+fn duplicate_refused(request: &agen::llm_client::Request) -> bool {
+    tool_result(request, "attempt-review-duplicate").is_some_and(|(error, output)| {
         assert!(
-            is_error,
-            "invalid review attempt must never accept a verdict"
+            error
+                && output.contains("before dispatch")
+                && output.contains("review_continuation_verdict_saved")
         );
-        let (_, body) = output
-            .split_once("HTTP 409: ")
-            .expect("the real Review adapter preserves the HTTP conflict status");
-        serde_json::Deserializer::from_str(body)
-            .into_iter::<Value>()
-            .next()
-            .unwrap()
-            .expect("structured conflict body")
+        true
     })
 }
 
@@ -327,10 +321,8 @@ impl AttemptModel {
             assert_eq!(serde_json::to_value(&returned.review).unwrap(), canonical);
             assert_saved(&saved, persisted, decision, ReviewSnapshotState::Unknown);
             assert_saved(&after, persisted, decision, ReviewSnapshotState::Current);
-            assert_eq!(
-                attempt(&saved),
-                attempt(&rejected_attempt(request, "attempt-review-duplicate").unwrap())
-            );
+            assert!(duplicate_refused(request));
+            assert_eq!(attempt(&after).verdict, attempt(&saved).verdict);
             let publication: server_api::ReviewPublicationState =
                 serde_json::from_value(saved["publication"].clone()).unwrap();
             if first {
@@ -371,7 +363,7 @@ impl AttemptModel {
             );
             return done();
         }
-        if rejected_attempt(request, "attempt-review-duplicate").is_some() {
+        if duplicate_refused(request) {
             return call(
                 request,
                 "attempt-review-after",

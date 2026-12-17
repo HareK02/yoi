@@ -96,6 +96,13 @@ struct ReviewObservation {
 }
 
 impl ReviewerContinuationBinding {
+    pub(super) fn target(&self) -> super::ReviewTarget {
+        super::ReviewTarget {
+            request_event_id: self.request_event_id.clone(),
+            subject_ref: self.subject_ref.clone(),
+        }
+    }
+
     pub(super) fn child_session_id(&self) -> &str {
         &self.child_session_id
     }
