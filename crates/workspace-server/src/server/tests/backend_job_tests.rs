@@ -1596,37 +1596,29 @@ async fn backend_job_result_http_response_precedes_cleanup_until_tracked_run_fin
         notification_target: None,
         limits: crate::backend_job::BackendJobLimits::default(),
     };
+    // The fixture normally publishes a finish marker in the Submit receipt.
+    // Start this run without one; a later Running event cannot undo a finish
+    // already retained by the Runtime.
+    execution
+        .leave_next_submission_running
+        .store(true, Ordering::Release);
     let dispatched = api.dispatch_backend_job(&request).unwrap();
     let worker = dispatched.attempt.worker.clone().unwrap();
     let runtime_run_id = dispatched.attempt.runtime_run_id.clone().unwrap();
     seed_worker_session_for_cleanup(temp.path(), &worker);
-    execution.publish_worker_state(
-        &worker,
-        protocol::WorkerStateSnapshot {
-            flow: protocol::WorkerFlowObservation::Unavailable,
-            state_sequence: 0,
-            last_command_id: 0,
-            last_finished_submission_request_id: None,
-            state: protocol::WorkerState::Busy(protocol::WorkerBusyState::Run(
-                protocol::WorkerRunState::Running,
-            )),
-        },
-    );
-    assert!(
-        api.runtime
-            .worker(&worker)
-            .unwrap()
-            .worker_state
-            .is_some_and(|snapshot| snapshot.state
-                == protocol::WorkerState::Busy(protocol::WorkerBusyState::Run(
-                    protocol::WorkerRunState::Running
-                )))
-    );
+    let observed = api.runtime.worker(&worker).unwrap();
+    assert!(observed.last_finished_submission_request_id.is_none());
+    assert!(observed.worker_state.is_some_and(|snapshot| snapshot.state
+        == protocol::WorkerState::Busy(protocol::WorkerBusyState::Run(
+            protocol::WorkerRunState::Running,
+        ))));
 
-    // Let the HTTP result return independently of the cleanup owner's first
-    // state read. The read is then held at its real Runtime observation boundary.
-    let claim = Arc::new(tokio::sync::Semaphore::new(0));
-    *api.backend_job_recovery.cleanup_after_claim.lock().unwrap() = Some(claim.clone());
+    // Let the HTTP result and the cleanup claim complete independently of the
+    // run wait. Keep admission to the wait closed until the contender holds
+    // the Runtime observation lock. Dropping the permit also releases on panic.
+    let claim = Arc::new(tokio::sync::Semaphore::new(1));
+    let hold_claim = claim.clone().try_acquire_owned().unwrap();
+    *api.backend_job_recovery.cleanup_after_claim.lock().unwrap() = Some(claim);
     let Json(acceptance) = scoped_submit_backend_job_result(
         State(api.clone()),
         AxumPath(ScopedWorkspacePath {
@@ -1641,12 +1633,23 @@ async fn backend_job_result_http_response_precedes_cleanup_until_tracked_run_fin
     .unwrap();
     assert_eq!(acceptance.job.state, BackendJobState::Finalizing);
     let bound = std::time::Duration::from_secs(5);
+    tokio::select! {
+        _ = api.backend_job_recovery.cleanup_stopped.notified() => {
+            let attempt = api.store.get_backend_job_attempt(
+                TEST_WORKSPACE_ID, &request.job_id, &dispatched.attempt.attempt_id,
+            ).unwrap();
+            panic!("cleanup stopped before the run wait: {attempt:?}");
+        }
+        claimed = tokio::time::timeout(bound, api.backend_job_recovery.cleanup_claimed_writer.notified()) => {
+            claimed.expect("cleanup must claim the attempt");
+        }
+    }
     let (entered, observing) = tokio::sync::oneshot::channel();
     let (release, held) = std::sync::mpsc::channel();
     *execution.before_snapshot.lock().unwrap() = Some(Box::new(move || {
         let _ = entered.send(());
-        // Dropping the sender on failure releases the independent state read.
-        let _ = held.recv_timeout(bound);
+        // The controlling test drops the sender on failure as well as on success.
+        let _ = held.recv();
     }));
     let (observations, mut waiting) = tokio::sync::mpsc::channel(4);
     *api.backend_job_recovery
@@ -1662,16 +1665,21 @@ async fn backend_job_result_http_response_precedes_cleanup_until_tracked_run_fin
         .await
         .unwrap()
         .unwrap();
-    claim.add_permits(1);
+    *api.backend_job_recovery.cleanup_after_claim.lock().unwrap() = None;
+    drop(hold_claim);
 
     // The independent read owns the actual operation lock. Only the production
     // run-wait branch emits these observations; Stop's preflight cannot emit one.
-    for _ in 0..2 {
+    for read_number in 1..=2 {
         tokio::select! {
             biased;
             stopped = &mut stop_entry => panic!("Stop entered before the tracked finish: {stopped:?}"),
             observation = tokio::time::timeout(bound, waiting.recv()) => {
-                assert_eq!(observation.expect("cleanup must keep waiting"), Some(false));
+                assert_eq!(
+                    observation.unwrap_or_else(|_| panic!("missing cleanup wait observation {read_number}")),
+                    Some(false),
+                    "cleanup wait observation {read_number} must lack a projection"
+                );
             }
         }
     }

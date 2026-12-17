@@ -55066,6 +55066,7 @@ mod tests {
             Option<Box<dyn FnOnce(&worker_runtime::identity::WorkerRef) + Send + 'static>>,
         >,
         before_snapshot: Mutex<Option<Box<dyn FnOnce() + Send>>>,
+        leave_next_submission_running: std::sync::atomic::AtomicBool,
         stop_entry: Mutex<Option<tokio::sync::oneshot::Sender<Option<String>>>>,
         input_request_ids: std::sync::Mutex<Vec<Option<String>>>,
         accept_restores: std::sync::atomic::AtomicBool,
@@ -55120,6 +55121,7 @@ mod tests {
                 cancel_failure: std::sync::Mutex::new(None),
                 input_hook: std::sync::Mutex::new(None),
                 before_snapshot: Mutex::new(None),
+                leave_next_submission_running: std::sync::atomic::AtomicBool::new(false),
                 stop_entry: Mutex::new(None),
                 input_request_ids: std::sync::Mutex::new(Vec::new()),
                 accept_restores: std::sync::atomic::AtomicBool::new(false),
@@ -55984,6 +55986,9 @@ mod tests {
                 )
                 .with_worker_state(execution.state.lock().unwrap().clone())
             } else if let Some(submission_request_id) = submission_request_id {
+                let running = self
+                    .leave_next_submission_running
+                    .swap(false, Ordering::AcqRel);
                 worker_runtime::execution::WorkerExecutionResult::accepted_submission(
                     worker_runtime::execution::WorkerExecutionOperation::Input,
                     submission_request_id.clone(),
@@ -55994,8 +55999,15 @@ mod tests {
                     flow: protocol::WorkerFlowObservation::Unavailable,
                     state_sequence: 0,
                     last_command_id: 0,
-                    last_finished_submission_request_id: Some(submission_request_id),
-                    state: protocol::WorkerState::Idle,
+                    last_finished_submission_request_id: (!running)
+                        .then_some(submission_request_id),
+                    state: if running {
+                        protocol::WorkerState::Busy(protocol::WorkerBusyState::Run(
+                            protocol::WorkerRunState::Running,
+                        ))
+                    } else {
+                        protocol::WorkerState::Idle
+                    },
                 })
             } else {
                 worker_runtime::execution::WorkerExecutionResult::accepted(
