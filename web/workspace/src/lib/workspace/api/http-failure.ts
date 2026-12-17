@@ -22,6 +22,7 @@ export type HttpFailure =
   }
   & (
     | { kind: "problem"; domain: string; reason: string; correlation?: string }
+    | { kind: "legacy_status" }
     | { kind: "diagnostic"; code: keyof typeof diagnostics }
     | {
       kind:
@@ -38,6 +39,7 @@ export type HttpFailure =
 // ApiError and RepositoryApiError both expose the single-diagnostic form
 // on Ticket routes. Never choose a cause by position among several entries.
 const diagnostics = {
+  invalid_handle: [400, "The account handle is invalid"],
   ticket_not_found: [404, "Ticket not found"],
   ticket_ambiguous: [409, "The Ticket reference matches multiple Tickets"],
   ticket_locked: [409, "The Ticket is locked"],
@@ -61,11 +63,21 @@ function diagnostic(text: string, status: number): HttpFailure {
   const raw = failureRecord(parseUnambiguousJson(text));
   if (
     typeof raw.error !== "string" || typeof raw.message !== "string" ||
-    !Array.isArray(raw.diagnostics) || raw.diagnostics.length !== 1 ||
+    !Array.isArray(raw.diagnostics) || raw.diagnostics.length > 1 ||
     Object.keys(raw).some((key) =>
       !["error", "message", "diagnostics"].includes(key)
     )
   ) return { status, kind: "unsupported" };
+  // Some RepositoryApiError responses carry no machine cause. Distinguish
+  // their exact wire form from arbitrary JSON without inferring an outcome.
+  if (raw.diagnostics.length === 0) {
+    const matches = (status === 409 && raw.error === "Conflict") ||
+      (status === 404 && raw.error === "Not Found");
+    return {
+      status,
+      kind: matches && raw.message.trim() ? "legacy_status" : "unsupported",
+    };
+  }
   const item = failureRecord(raw.diagnostics[0]);
   if (
     item.severity !== "error" || typeof item.message !== "string" ||
@@ -189,6 +201,8 @@ function describe(failure: HttpFailure): string {
       return "Invalid error response";
     case "unsupported":
       return "Unsupported error response";
+    case "legacy_status":
+      return "No additional cause supplied";
     case "other_media":
       return "Unexpected error response format";
   }

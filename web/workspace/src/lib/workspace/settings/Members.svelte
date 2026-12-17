@@ -85,6 +85,10 @@
     const operation_key = crypto.randomUUID();
     // Match normalize_handle without accepting Unicode case folding aliases.
     const accountHandle = handle.trim().replace(/[A-Z]/g, c => c.toLowerCase());
+    if (!member && !/^[a-z0-9_-]{1,64}$/.test(accountHandle)) {
+      error = 'Use 1–64 letters (A–Z), digits, underscores or hyphens for the account handle.';
+      return;
+    }
     busy = true; error = ''; status = '';
     pending = { workspace: id, key: operation_key, ...(member ? { remove: member.account_id } : { add: accountHandle }) };
     const result = member
@@ -99,7 +103,23 @@
       if (result.status === 401 || result.status === 403) {
         snapshot = null; showAdd = false; loadState = 'denied'; return;
       }
+      // workspace_members::add/remove reject an initial conflict in the
+      // transaction, before saving. Only add looks up a handle (404).
+      // Require the canonical RepositoryApiError, never a bare HTTP status.
+      const failure = result.failure;
+      if (!member && failure?.kind === 'diagnostic' && failure.code === 'invalid_handle') {
+        pending = null;
+        error = 'The account handle is invalid. Check the Account ID.';
+        return;
+      }
       blocked = true;
+      if (failure?.kind === 'legacy_status' && (failure.status === 409 || (!member && failure.status === 404))) {
+        pending = null;
+        error = failure.status === 409
+          ? 'Membership conflict. Reload members and review the current list before making another change.'
+          : 'Account not found. Reload members and check the Account ID.';
+        return;
+      }
       error = 'The change could not be confirmed. Reload members to check the result before making another change. ' + (result.error ?? '');
       return;
     }

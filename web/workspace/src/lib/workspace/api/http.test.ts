@@ -465,3 +465,27 @@ Deno.test("the smaller policy bound applies to errors; 2xx validation and size s
   );
   assertEquals(invalid.error, "Test response is invalid");
 });
+
+Deno.test("only a canonical empty-diagnostics envelope carries the legacy status receipt", async () => {
+  const legacy = { error: "Conflict", message: "PRIVATE", diagnostics: [] };
+  for (
+    const [body, kind] of [
+      [legacy, "legacy_status"],
+      [{ ...legacy, error: "Not Found" }, "unsupported"],
+      [{ ...legacy, message: "" }, "unsupported"],
+      [{ ...legacy, extra: true }, "unsupported"],
+      [{ message: "PRIVATE", error: "Conflict" }, "unsupported"],
+    ] as const
+  ) {
+    const result = await loadJson(
+      async () => Response.json(body, { status: 409 }),
+      "/PRIVATE",
+    );
+    assertEquals(result.failure?.kind, kind);
+    assertEquals(result.status, 409);
+    assert(
+      !JSON.stringify(result).includes("PRIVATE"),
+      "Legacy response exposed",
+    );
+  }
+});

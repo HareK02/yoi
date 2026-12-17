@@ -142,3 +142,41 @@ for (const adding of [true, false]) test(`ambiguous membership change confirms o
   await screen.findByText(/Change confirmed/);
   expect(writes).toBe(1);
 });
+
+test.each([400, 404, 409])('invalid handles stay editable; only a verified member rejection permits correction (%i)', async status => {
+  let reads = 0;
+  let writes = 0;
+  vi.stubGlobal('fetch', vi.fn<typeof fetch>().mockImplementation(async (_input, init) => {
+    if (init?.method === 'POST') {
+      writes++;
+      const error = status === 400 ? 'Bad Request' : status === 404 ? 'Not Found' : 'Conflict';
+      const diagnostics = status === 400 ? [{ code: 'invalid_handle', severity: 'error', message: 'PRIVATE' }] : [];
+      return Response.json({ error, message: 'PRIVATE', diagnostics }, { status });
+    }
+    if (++reads === 2) return new Response(null, { status: 403 });
+    return Response.json({ workspace_id: 'workspace-a', membership_change_key: 'original', members: [owner], next_after_account_id: null });
+  }));
+  render(Members, { workspaceId: 'workspace-a' });
+  const add = () => screen.getByRole('button', { name: 'Add member' });
+  await screen.findByText('Workspace owner');
+  await fireEvent.click(add());
+  const input = screen.getByLabelText('Account ID (handle)');
+  await fireEvent.input(input, { target: { value: 'a.b' } });
+  await fireEvent.click(add());
+  await screen.findByText(/underscores or hyphens/);
+  expect(writes).toBe(0);
+  await fireEvent.input(input, { target: { value: 'bob' } });
+  await fireEvent.click(add());
+  await screen.findByText(status === 400 ? /handle is invalid/ : status === 404 ? /Account not found/ : /Membership conflict/);
+  expect(screen.getByRole('alert').textContent).not.toContain('PRIVATE');
+  expect(add().hasAttribute('disabled')).toBe(status !== 400);
+  if (status !== 400) {
+    await fireEvent.click(screen.getByRole('button', { name: 'Reload members' }));
+    await screen.findByText(/Only the Workspace owner/);
+    expect(screen.queryByRole('button', { name: 'Add member' })).toBeNull();
+    window.dispatchEvent(new Event(SESSION_CHANGED_EVENT));
+    await screen.findByText('Workspace owner');
+    expect(add().hasAttribute('disabled')).toBe(false);
+  }
+  expect(writes).toBe(1);
+});
