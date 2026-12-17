@@ -2375,6 +2375,38 @@ fn worker_tool_contribution(
     ToolContribution::new(operation.tool_name(), definition)
 }
 
+// Providers need an object root even when the DTO is an untagged union.
+// Publish its top-level fields without flattening the closed alternatives or
+// following references inside field values (such as the target's own fields).
+fn expose_workdir_status_fields(schema: &mut serde_json::Value) {
+    use serde_json::{Map, Value};
+    fn collect(root: &Value, branch: &Value, fields: &mut Map<String, Value>) {
+        if let Some(pointer) = branch["$ref"].as_str().and_then(|r| r.strip_prefix('#')) {
+            collect(
+                root,
+                root.pointer(pointer)
+                    .expect("local status schema reference"),
+                fields,
+            );
+        } else if let Some(variants) = branch["anyOf"].as_array() {
+            for variant in variants {
+                collect(root, variant, fields);
+            }
+        } else {
+            fields.extend(
+                branch["properties"]
+                    .as_object()
+                    .expect("status object alternative")
+                    .clone(),
+            );
+        }
+    }
+    let mut fields = Map::new();
+    collect(schema, schema, &mut fields);
+    schema["type"] = Value::from("object");
+    schema["properties"] = Value::Object(fields);
+}
+
 fn definition<I: JsonSchema + 'static>(
     operation: WorkerOperation,
     control: Arc<dyn WorkerControlService>,
@@ -2382,7 +2414,10 @@ fn definition<I: JsonSchema + 'static>(
 ) -> ToolDefinition {
     Arc::new(move || {
         let schema = schemars::schema_for!(I);
-        let schema_value = serde_json::to_value(schema).unwrap_or(serde_json::json!({}));
+        let mut schema_value = serde_json::to_value(schema).unwrap_or(serde_json::json!({}));
+        if operation == WorkerOperation::WorkdirStatus {
+            expose_workdir_status_fields(&mut schema_value);
+        }
         let meta = ToolMeta::new(operation.tool_name())
             .description(operation.description())
             .input_schema(schema_value);
@@ -4156,6 +4191,37 @@ mod tests {
             .iter()
             .find(|(meta, _)| meta.name == "WorkerWorkdirStatus")
             .unwrap();
+        let schema = &meta.input_schema;
+        assert_eq!(schema["type"], "object");
+        let properties = schema["properties"].as_object().unwrap();
+        assert_eq!(properties.len(), 8);
+        for field in [
+            "target",
+            "operation_id",
+            "alias",
+            "expected_connection",
+            "desired",
+            "change_operation_id",
+            "removal_operation_id",
+            "correlation",
+        ] {
+            assert!(properties.contains_key(field), "missing {field}");
+        }
+        let mut mixed = mutation.clone();
+        mixed["change_operation_id"] = serde_json::json!("exact-intent");
+        for invalid in [
+            mixed,
+            serde_json::json!({"target":inspect["target"],"change_operation_id":"change","removal_operation_id":"removal"}),
+            serde_json::json!({"target":inspect["target"],"change_operation_id":"change","correlation":"support"}),
+        ] {
+            assert!(!jsonschema::is_valid(schema, &invalid), "{invalid}");
+            assert!(
+                tool.execute(&invalid.to_string(), ToolExecutionContext::direct())
+                    .await
+                    .is_err()
+            );
+        }
+        assert!(client.requests.lock().unwrap().is_empty());
         for reference in [
             serde_json::json!({"change_operation_id":"exact-intent"}),
             serde_json::json!({"removal_operation_id":"saved-removal","correlation":"support"}),
