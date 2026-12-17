@@ -91,18 +91,15 @@ impl HistoryFailure {
             Self::Hidden => "Worker was not found in this Workspace",
             _ => "Worker Session history request failed",
         };
-        let correlation_id = stage.map(|stage| {
-            let id = uuid::Uuid::new_v4().to_string();
-            tracing::warn!(correlation_id = %id, stage, code, "History read failed");
-            id
-        });
+        if let Some(stage) = stage {
+            tracing::warn!(stage, code, "History read failed");
+        }
         HistoryReadError {
             status,
             error: HistoryReadDetail {
                 code: code.into(),
                 message: message.into(),
                 stage: stage.map(String::from),
-                correlation_id,
             },
         }
     }
@@ -163,9 +160,20 @@ mod tests {
                 ClientError::Failure(failure),
             ))
             .public();
-            assert_eq!(public.error.code, code);
-            assert_eq!(public.error.stage.as_deref(), Some(stage));
-            assert!(uuid::Uuid::parse_str(&public.error.correlation_id.unwrap()).is_ok());
+            let wire = serde_json::json!({"error": {
+                "code": code,
+                "message": "Worker Session history request failed",
+                "stage": stage,
+            }});
+            assert_eq!(serde_json::to_value(&public).unwrap(), wire);
+            let mut legacy = wire;
+            legacy["error"]["correlation_id"] = "bd166fb2-3406-418b-8410-fc250dd4a944".into();
+            assert_eq!(
+                serde_json::from_value::<HistoryReadError>(legacy)
+                    .unwrap()
+                    .error,
+                public.error,
+            );
         }
         for status in [401, 403, 404] {
             let denial = HistoryFailure::remote(RemoteRuntimeApiError::Client(

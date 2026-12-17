@@ -1,3 +1,4 @@
+import { assertEquals } from "jsr:@std/assert";
 import { receiveHistoryPage } from "./history-response.ts";
 import type {
   SessionConversationTurn,
@@ -527,23 +528,91 @@ Deno.test("history accepts only complete matching formal unavailable observation
     (await failure(new Response(broken, { headers }))).includes("interrupted"),
     "body interruption",
   );
+});
+
+Deno.test("history verifies failure reason and stage with or without a legacy reference", async () => {
+  const target = { runtimeId: "r", workerId: "w" };
   const correlation_id = "bd166fb2-3406-418b-8410-fc250dd4a944";
   const error = {
     code: "history_interrupted",
     stage: "response",
-    correlation_id,
     message: "private",
   };
-  assert(
-    (await failure(Response.json({ error }, { status: 502 }))).includes(
-      correlation_id,
-    ),
-    "safe correlation",
+  const read = (value: unknown, status = 502) =>
+    receiveHistoryPage(
+      Response.json(value, { status }),
+      target,
+      "opaque+cursor",
+    );
+  for (
+    const [code, stage, status, reason] of [
+      [
+        "history_interrupted",
+        "response",
+        502,
+        "History response was interrupted.",
+      ],
+      ["history_timeout", "request", 504, "History request timed out."],
+      ["history_timeout", "response", 504, "History response timed out."],
+      [
+        "history_dispatch_failed",
+        "server",
+        503,
+        "History request could not start.",
+      ],
+      [
+        "history_runtime_failed",
+        "runtime",
+        502,
+        "Runtime could not read history.",
+      ],
+    ] as const
+  ) {
+    const detail = { ...error, code, stage };
+    assertEquals(await read({ error: detail }, status), { error: reason });
+    assertEquals(await read({ error: { ...detail, correlation_id } }, status), {
+      error: reason + " Reference: " + correlation_id,
+    });
+  }
+  for (const [byteLimit, status] of [[8192, 502], [16 * 1024 * 1024, 200]]) {
+    const oversized = new Response(" ".repeat(byteLimit + 1), {
+      status,
+      headers: { "content-type": "application/json" },
+    });
+    assertEquals(await receiveHistoryPage(oversized, target, null), {
+      error: "History response exceeded the size limit.",
+    });
+  }
+  for (
+    const [value, status] of [
+      [{ error }, 404],
+      [{ error }, 405],
+      [{ error }, 503],
+      [{ error: { ...error, stage: "request" } }, 502],
+      [{ error: { ...error, code: "unsupported" } }, 502],
+      [{ error: { ...error, message: null } }, 502],
+      [{ error: { ...error, correlation_id: "private" } }, 502],
+      [{ error: { ...error, correlation_id: null } }, 502],
+      [{ error: { ...error, request_ref: correlation_id } }, 502],
+      [{
+        error,
+        subject: {
+          kind: "runtime_worker",
+          runtime_id: "r",
+          worker_id: "other",
+        },
+      }, 502],
+    ] as const
+  ) {
+    assertEquals(await read(value, status), {
+      error: `History request failed (HTTP ${status}).`,
+    });
+  }
+  const duplicate = new Response(
+    '{"error":{"code":"history_interrupted","stage":"request","stage":"response","message":"private"}}',
+    { status: 502, headers: { "content-type": "application/json" } },
   );
-  assert(
-    !(await failure(
-      Response.json({ error: { ...error, stage: "request" } }, { status: 502 }),
-    )).includes(correlation_id),
-    "unverified stage",
-  );
+  assertEquals(await receiveHistoryPage(duplicate, target, null), {
+    error: "History request failed (HTTP 502).",
+  });
 });

@@ -2279,7 +2279,14 @@ function expectOnlyConfigReads() {
   multiplexer.sendWorkerMethod.mockClear();
 }
 
-test("history access loss preserves read turns and retries only the failed GET", async () => {
+const historyFailure = (legacy = false) => Response.json({
+  error: {
+    code: "history_interrupted", stage: "response", message: "private upstream detail",
+    ...(legacy ? { correlation_id: "bd166fb2-3406-418b-8410-fc250dd4a944" } : {}),
+  },
+}, { status: 502 });
+
+test.each(["denied", "without reference", "legacy"])("history failure (%s) preserves read turns and retries only the failed GET", async (kind) => {
   const urls: string[] = [];
   vi.stubGlobal("fetch", vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
     const path = String(input);
@@ -2290,13 +2297,15 @@ test("history access loss preserves read turns and retries only the failed GET",
     expect(init?.method ?? "GET").toBe("GET");
     urls.push(path);
     if (urls.length === 1) return Response.json(historyPage([2], "opaque+cursor"));
-    if (urls.length === 2) return new Response("private", { status: 403 });
+    if (urls.length === 2) return kind === "denied" ? new Response("private", { status: 403 }) : historyFailure(kind === "legacy");
     return Response.json(historyPage([1], null));
   }));
   render(ConsolePage, { data: pageData() });
   await fireEvent.click(await screen.findByRole("button", { name: "Earlier conversation available" }));
   const retry = await screen.findByRole("button", { name: "Retry earlier conversation" });
-  expect(retry.title).toContain("403");
+  expect(retry.title).toBe(kind === "denied" ? "History request failed (HTTP 403)."
+    : kind === "legacy" ? "History response was interrupted. Reference: bd166fb2-3406-418b-8410-fc250dd4a944"
+    : "History response was interrupted.");
   expectHistoryTurn("question 2");
   expect(screen.queryByText("Start of conversation")).toBeNull();
   await fireEvent.click(retry);
@@ -2348,16 +2357,18 @@ test.each([true, false])("history reopens A after B; stale A settled before retu
   await view.rerender({ data: pageData("worker-b", "runtime-b") });
   await waitFor(() => expectHistoryTurn("question 21"));
   if (early) {
-    stale.resolve(new Response("private", { status: 403 }));
+    stale.resolve(historyFailure(true));
     await settleMicrotasks();
+    expect(screen.queryByRole("button", { name: /retry/i })).toBeNull();
   }
   await view.rerender({ data: pageData() });
   await waitFor(() => expect(requests).toHaveLength(3));
   expect(requests[2]).toBe(requests[0]);
   if (!early) {
-    stale.resolve(Response.json(historyPage([12], null)));
+    stale.resolve(historyFailure());
     await settleMicrotasks();
-    expect(screen.queryByText("question 12")).toBeNull();
+    expect(screen.getByText("Loading earlier conversation…")).not.toBeNull();
+    expect(screen.queryByRole("button", { name: /retry/i })).toBeNull();
   }
   fresh.resolve(Response.json(historyPage([33], null)));
   await waitFor(() => expectHistoryTurn("question 33"));

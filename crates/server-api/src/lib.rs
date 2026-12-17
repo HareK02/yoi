@@ -904,8 +904,6 @@ pub struct HistoryReadDetail {
     pub message: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub stage: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub correlation_id: Option<String>,
 }
 
 impl api_macros::HttpError for HistoryReadError {
