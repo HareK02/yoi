@@ -279,7 +279,10 @@ impl<St: Store + Clone + Send + Sync + 'static> Worker<Box<dyn LlmClient>, St> {
         // changing their history on activation unless pinning would discard
         // a distinct public reference from the source manifest.
         let journal = self.configuration.journal.lock().unwrap();
-        journal.states[KEY].effective["ref"].as_str()
+        let Some(state) = journal.states.get(KEY) else {
+            return false;
+        };
+        state.effective["ref"].as_str()
             != self
                 .manifest
                 .model
