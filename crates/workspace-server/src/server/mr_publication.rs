@@ -422,16 +422,18 @@ fn publish(
 
 fn confirm(
     expected: &RepositoryPublicationBinding,
-    result: std::result::Result<RepositoryPublicationResult, crate::hosts::RuntimeRegistryError>,
+    result: std::result::Result<
+        RepositoryPublicationResult,
+        crate::hosts::PublicationDispatchError,
+    >,
 ) -> std::result::Result<(), &'static str> {
-    use crate::hosts::RuntimeRegistryError;
+    use crate::hosts::PublicationDispatchError as Failure;
     let result = result.map_err(|error| match error {
-        RuntimeRegistryError::RuntimeOperationFailed { code, .. }
-            if code == "repository_publication_result_mismatch" =>
-        {
-            "Publication unknown: response binding mismatch"
-        }
-        _ => "Publication unknown: response unavailable",
+        Failure::RuntimeUnavailable => "Not dispatched: Runtime unavailable",
+        Failure::PreparationFailed => "Not dispatched: publication request preparation failed",
+        Failure::AuthorizationFailed => "Not dispatched: Runtime authorization failed",
+        Failure::BindingMismatch => "Publication unknown: response binding mismatch",
+        Failure::ResponseUnavailable => "Publication unknown: response unavailable",
     })?;
     if result.binding != *expected {
         return Err("Publication unknown: response binding mismatch");
@@ -989,27 +991,30 @@ mod tests {
             confirm(&binding, Ok(reply("other"))),
             Err("Publication unknown: target mismatch")
         );
-        for (code, expected) in [
+        use crate::hosts::PublicationDispatchError as Failure;
+        for (failure, expected) in [
             (
-                "repository_publication_result_mismatch",
-                Err("Publication unknown: response binding mismatch"),
+                Failure::RuntimeUnavailable,
+                "Not dispatched: Runtime unavailable",
             ),
             (
-                "transport_failed",
-                Err("Publication unknown: response unavailable"),
+                Failure::PreparationFailed,
+                "Not dispatched: publication request preparation failed",
+            ),
+            (
+                Failure::AuthorizationFailed,
+                "Not dispatched: Runtime authorization failed",
+            ),
+            (
+                Failure::BindingMismatch,
+                "Publication unknown: response binding mismatch",
+            ),
+            (
+                Failure::ResponseUnavailable,
+                "Publication unknown: response unavailable",
             ),
         ] {
-            assert_eq!(
-                confirm(
-                    &binding,
-                    Err(crate::hosts::RuntimeRegistryError::RuntimeOperationFailed {
-                        runtime_id: "runtime".into(),
-                        code: code.into(),
-                        message: "private".into()
-                    })
-                ),
-                expected
-            );
+            assert_eq!(confirm(&binding, Err(failure)), Err(expected));
         }
     }
 }

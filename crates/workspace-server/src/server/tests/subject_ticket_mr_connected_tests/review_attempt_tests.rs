@@ -1023,11 +1023,18 @@ async fn publication_fences_attachment_changes_through_the_runtime_reply() {
     use std::{collections::HashMap, sync::OnceLock};
     type Locks = Arc<Mutex<HashMap<RuntimeWorkerRef, Arc<tokio::sync::Mutex<()>>>>>;
     crate::restore_test_environment::require_restore_test_environment();
-    for (reject, lose_reply, expected) in [
-        (false, false, None),
+    #[derive(Clone, Copy, PartialEq)]
+    enum Fault {
+        None,
+        StaleBinding,
+        LostReply,
+        RemoteError,
+    }
+    for (reject, fault, expected) in [
+        (false, Fault::None, None),
         (
             true,
-            false,
+            Fault::None,
             Some((
                 "Not published: Git rejected the exact publication ref",
                 true,
@@ -1035,11 +1042,22 @@ async fn publication_fences_attachment_changes_through_the_runtime_reply() {
         ),
         (
             false,
-            true,
+            Fault::StaleBinding,
+            Some(("Not dispatched: Runtime authorization failed", true)),
+        ),
+        (
+            false,
+            Fault::LostReply,
+            Some(("Publication unknown: response unavailable", true)),
+        ),
+        (
+            false,
+            Fault::RemoteError,
             Some(("Publication unknown: response unavailable", true)),
         ),
     ] {
         let (finished, mut completion) = tokio::sync::mpsc::channel(1);
+        let database = Arc::new(OnceLock::<PathBuf>::new());
         let registry = Arc::new(OnceLock::<Locks>::new());
         let probes = Arc::new(Mutex::new(Vec::new()));
         let model = AttemptModel {
@@ -1049,11 +1067,13 @@ async fn publication_fences_attachment_changes_through_the_runtime_reply() {
             emitted: Default::default(),
         };
         let h = ConnectedWorkerHarness::start_prepared_layers(model, None, |r| r, |_| {}, {
+            let database = database.clone();
             let registry = registry.clone();
             let probes = probes.clone();
             move |router| {
                 router.layer(axum::middleware::from_fn(
                     move |req: axum::extract::Request, next: axum::middleware::Next| {
+                        let database = database.clone();
                         let registry = registry.clone();
                         let probes = probes.clone();
                         async move {
@@ -1072,8 +1092,33 @@ async fn publication_fences_attachment_changes_through_the_runtime_reply() {
                                     .collect::<Vec<_>>();
                                 probes.lock().unwrap().push((path.clone(), held));
                             }
-                            if lose_reply && path == PUBLISH {
-                                return StatusCode::BAD_GATEWAY.into_response();
+                            if path == OBSERVE && reply.status().is_success()
+                                && let Some(database) = database.get()
+                            {
+                                // Replace the connection after observing the approved target,
+                                // before the Backend can sign the publication request.
+                                let (parts, body) = reply.into_parts();
+                                let bytes = axum::body::to_bytes(body, 65536).await.unwrap();
+                                let observed: Value = serde_json::from_slice(&bytes).unwrap();
+                                if observed["selector"].as_str().unwrap().ends_with(FULL_TARGET) {
+                                    let db = rusqlite::Connection::open(database).unwrap();
+                                    db.execute("UPDATE workspace_runtime_bindings
+                                        SET binding_id='private-replacement:' || binding_id
+                                        WHERE workspace_id=?1 AND binding_id NOT LIKE 'private-replacement:%'
+                                        AND (SELECT count(*) FROM merge_request_thread_events WHERE kind='review')=2
+                                        AND (SELECT kind FROM merge_request_thread_events ORDER BY sequence DESC LIMIT 1)='review'", [TEST_WORKSPACE_ID]).unwrap();
+                                }
+                                return axum::response::Response::from_parts(parts, axum::body::Body::from(bytes));
+                            }
+                            if path == PUBLISH {
+                                match fault {
+                                    Fault::LostReply => return StatusCode::BAD_GATEWAY.into_response(),
+                                    Fault::RemoteError => return (StatusCode::BAD_GATEWAY, axum::Json(json!({"error": {
+                                        "code": "workspace_runtime_authorization_stale",
+                                        "message": "private-remote-detail"
+                                    }}))).into_response(),
+                                    _ => {}
+                                }
                             }
                             reply
                         }
@@ -1083,6 +1128,17 @@ async fn publication_fences_attachment_changes_through_the_runtime_reply() {
         })
         .await;
         assert!(registry.set(h.api.workdir_session_locks.clone()).is_ok());
+        if fault == Fault::StaleBinding {
+            let _ = merge_request_store(&h.api, TEST_WORKSPACE_ID).unwrap();
+            database.set(h.api.config.database_path.clone()).unwrap();
+            // Restore the fixture for the signed Show following submission.
+            rusqlite::Connection::open(database.get().unwrap()).unwrap().execute_batch(
+                "CREATE TRIGGER restore_binding AFTER INSERT ON merge_request_thread_events
+                    WHEN NEW.kind='comment' BEGIN
+                    UPDATE workspace_runtime_bindings SET binding_id=substr(binding_id, length('private-replacement:')+1)
+                    WHERE binding_id LIKE 'private-replacement:%'; END;"
+            ).unwrap();
+        }
         let fixture = launch_fixture(&h, reject, None).await;
         let shown = tokio::time::timeout(LIMIT, completion.recv())
             .await
@@ -1095,6 +1151,14 @@ async fn publication_fences_attachment_changes_through_the_runtime_reply() {
             owner["worker_id"].as_str().unwrap(),
         );
         let probes = probes.lock().unwrap();
+        assert_eq!(events_of(&shown, "review").len(), 2);
+        assert!(!shown.to_string().contains("private-remote-detail"));
+        assert!(!shown.to_string().contains("private-replacement"));
+        if fault == Fault::StaleBinding {
+            assert_eq!(shown["target"]["ref"], fixture.baseline);
+            assert!(!probes.iter().any(|(path, _)| path == PUBLISH));
+            continue;
+        }
         assert_eq!(probes.iter().filter(|(path, _)| path == PUBLISH).count(), 1);
         let index = probes.iter().position(|(path, _)| path == PUBLISH).unwrap();
         // The last provider read before publication is the target observation
@@ -1107,7 +1171,7 @@ async fn publication_fences_attachment_changes_through_the_runtime_reply() {
                 .try_lock_owned()
                 .is_ok()
         );
-        if lose_reply {
+        if matches!(fault, Fault::LostReply | Fault::RemoteError) {
             assert_eq!(shown["target"]["ref"], fixture.source);
             assert!(events_of(&shown, "merge").is_empty());
         }
