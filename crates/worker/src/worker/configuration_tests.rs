@@ -357,7 +357,6 @@ impl LlmClient for OnRequestClient {
 #[tokio::test]
 async fn main_model_switch_waits_for_explicit_run_and_commits_before_http_and_restore() {
     use axum::{Json, Router, extract::State, routing::post};
-    use protocol::ConfigChoice;
     let root = tempfile::tempdir().unwrap();
     let store = session_store::CombinedStore::new(
         session_store::FsStore::new(root.path().join("sessions")).unwrap(),
@@ -389,8 +388,9 @@ async fn main_model_switch_waits_for_explicit_run_and_commits_before_http_and_re
     let server_state = (store.clone(), session, segment, requests.clone());
     let app=Router::new().route("/v1/chat/completions",post(|State((store,session,segment,calls)):State<(session_store::CombinedStore<session_store::FsStore,session_store::FsWorkerStore>,SessionId,SegmentId,Arc<AtomicU64>)>,Json(body):Json<serde_json::Value>|async move {
         let entries=store.read_all(session,segment).unwrap();
-        assert!(entries.iter().any(|entry|matches!(entry,LogEntry::Extension {domain,payload,..} if domain==crate::configuration::APPLIED_DOMAIN && payload["key"]=="core.model" && payload["value"]=="fixture/new")));
+        assert!(entries.iter().any(|entry|matches!(entry,LogEntry::Extension {domain,payload,..} if domain==crate::configuration::APPLIED_DOMAIN && payload["key"]=="core.model" && payload["value"]==json!({"ref":"fixture/new","reasoning":"high"}))));
         assert_eq!(body["model"],"fixture-new");
+        assert_eq!(body["reasoning_effort"],"high");
         calls.fetch_add(1,AtomicOrdering::SeqCst);
         ([ ("content-type","text/event-stream") ],concat!(
             "data: {\"id\":\"response-1\",\"object\":\"chat.completion.chunk\",\"created\":0,\"model\":\"fixture-new\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"done\"}}]}\n\n",
@@ -403,26 +403,26 @@ async fn main_model_switch_waits_for_explicit_run_and_commits_before_http_and_re
     let new_model = manifest::ModelManifest {
         scheme: Some(manifest::SchemeKind::OpenaiChat),
         model_id: Some("fixture-new".into()),
+        capability: Some(manifest::ModelCapability {
+            reasoning: Some(agen::llm_client::capability::ReasoningSupport::Effort),
+            ..manifest::ModelCapability::minimal()
+        }),
         base_url: Some(format!("http://{address}")),
         auth: Some(manifest::AuthRef::None),
         context_window: Some(20000),
         ..Default::default()
     };
     worker
-        .register_config_owner(MainModelOwner {
-            initial: "initial".into(),
-            initial_model: worker.manifest.model.clone(),
-            models: std::collections::BTreeMap::from([("fixture/new".into(), new_model)]),
-            choices: vec![ConfigChoice {
-                label: "fixture/new".into(),
-                value: json!("fixture/new"),
-            }],
-        })
+        .register_config_owner(MainModelOwner::new(
+            "initial".into(),
+            worker.manifest.model.clone(),
+            BTreeMap::from([("fixture/new".into(), new_model)]),
+        ))
         .unwrap();
     let config = worker.config_handle();
     hook.set(Box::new(move ||{
-        let event=config.handle(&Method::ConfigSet {request_id:"while-running".into(),key:"core.model".into(),expected_state_sequence:0,value:json!("fixture/new")}).unwrap();
-        assert!(matches!(event,Event::ConfigResult {result:ConfigResponse::Value {state},..} if state.effective=="initial" && state.pending==Some(json!("fixture/new"))));
+        let event=config.handle(&Method::ConfigSet {request_id:"while-running".into(),key:"core.model".into(),expected_state_sequence:0,value:json!({"ref":"fixture/new","reasoning":"high"})}).unwrap();
+        assert!(matches!(event,Event::ConfigResult {result:ConfigResponse::Value {state},..} if state.effective==json!({"ref":"initial","reasoning":null}) && state.pending==Some(json!({"ref":"fixture/new","reasoning":"high"}))));
     }) as Box<dyn Fn()+Send+Sync>).ok().unwrap();
     worker.run_text("first old-client run").await.unwrap();
     assert_eq!(requests.load(AtomicOrdering::SeqCst), 0);
@@ -460,7 +460,13 @@ async fn main_model_switch_waits_for_explicit_run_and_commits_before_http_and_re
     );
     assert_eq!(
         restored.configuration.journal.lock().unwrap().states["core.model"].effective,
-        json!("fixture/new")
+        json!({"ref":"fixture/new","reasoning":"high"})
+    );
+    assert_eq!(
+        crate::controller::build_greeting(&restored).reasoning,
+        Some(protocol::ReasoningConfig::Effort {
+            effort: "high".into()
+        })
     );
     restored.run_text("restored pinned client").await.unwrap();
     assert_eq!(requests.load(AtomicOrdering::SeqCst), 2);
@@ -910,4 +916,652 @@ async fn controller_preparation_failure_publishes_durable_authoritative_state_wi
         .unwrap()
         .unwrap();
     task.await.unwrap();
+}
+
+fn select_model(id: &str, sequence: u64, value: Value) -> Method {
+    Method::ConfigSet {
+        request_id: id.into(),
+        key: "core.model".into(),
+        expected_state_sequence: sequence,
+        value,
+    }
+}
+fn model_state<St: Store + Clone + 'static>(
+    worker: &Worker<Box<dyn LlmClient>, St>,
+) -> protocol::ConfigState {
+    let ConfigResponse::Value { state } = response(
+        worker,
+        Method::ConfigGet {
+            request_id: "read".into(),
+            key: "core.model".into(),
+        },
+    ) else {
+        panic!("missing core.model")
+    };
+    state
+}
+
+// Production owner, Session checkpoint and credential preparation. No provider
+// request is needed to observe the commit and retry boundaries.
+#[tokio::test]
+async fn effort_change_validates_both_fields_and_retries_failed_application_as_one_pair() {
+    let root = tempfile::tempdir().unwrap();
+    let store = session_store::FsStore::new(root.path()).unwrap();
+    let mut worker = make_worker(store.clone()).await;
+    let key = root.path().join("not-yet-present");
+    let mut model = worker.manifest.model.clone();
+    model.capability = Some(manifest::ModelCapability {
+        reasoning: Some(agen::llm_client::capability::ReasoningSupport::Effort),
+        ..manifest::ModelCapability::minimal()
+    });
+    model.auth = Some(manifest::AuthRef::ApiKey {
+        file: Some(key.clone()),
+    });
+    worker
+        .register_config_owner(MainModelOwner::new(
+            "initial".into(),
+            model,
+            BTreeMap::new(),
+        ))
+        .unwrap();
+    let initial = model_state(&worker);
+    for invalid in [
+        json!(["initial", "high"]),
+        json!({"ref":"initial"}),
+        json!({"ref":"initial","reasoning":-1}),
+        json!({"ref":"initial","reasoning":"xhigh"}),
+        json!({"ref":"other","reasoning":null}),
+        json!({"ref":"initial","reasoning":null,"auth":{}}),
+    ] {
+        assert!(matches!(
+            response(&worker, select_model("invalid", 0, invalid)),
+            ConfigResponse::Rejected {
+                code: ConfigErrorCode::InvalidValue,
+                ..
+            }
+        ));
+    }
+    assert_eq!(initial, model_state(&worker));
+    let selected = json!({"ref":"initial","reasoning":"high"});
+    let accepted = response(&worker, select_model("select", 0, selected.clone()));
+    assert!(matches!(
+        response(&worker, select_model("stale", 0, json!("initial"))),
+        ConfigResponse::Rejected {
+            code: ConfigErrorCode::Conflict,
+            ..
+        }
+    ));
+    assert!(worker.apply_pending_configuration().is_err());
+    let failed = model_state(&worker);
+    assert!(failed.failure.is_some());
+    assert_eq!(failed.state_sequence, 1);
+    assert_eq!(failed.effective, initial.effective);
+    assert_eq!(failed.pending, Some(selected.clone()));
+    assert_eq!(worker.engine().request_config().reasoning, None);
+    assert_eq!(crate::controller::build_greeting(&worker).reasoning, None);
+    assert_eq!(
+        response(&worker, select_model("select", 0, selected.clone())),
+        accepted
+    );
+    std::fs::write(key, "fixture-key").unwrap();
+    worker.apply_pending_configuration().unwrap();
+    let applied = model_state(&worker);
+    assert_eq!(applied.state_sequence, 2);
+    assert_eq!(applied.effective, selected);
+    assert_eq!(applied.pending, None);
+    assert_eq!(applied.failure, None);
+    assert_eq!(json!(worker.engine().request_config().reasoning), "high");
+    assert_eq!(
+        crate::controller::build_greeting(&worker).reasoning,
+        Some(protocol::ReasoningConfig::Effort {
+            effort: "high".into()
+        })
+    );
+    let entries = store
+        .read_all(worker.session_id(), worker.segment_id())
+        .unwrap();
+    let config = crate::configuration::SharedConfiguration::restore(&entries).unwrap();
+    assert_eq!(config.journal.lock().unwrap().states["core.model"], applied);
+}
+
+#[tokio::test]
+async fn legacy_checkpoint_reopens_with_engine_effort_and_migrates_pending_before_cas() {
+    let root = tempfile::tempdir().unwrap();
+    let store = session_store::CombinedStore::new(
+        session_store::FsStore::new(root.path().join("sessions")).unwrap(),
+        session_store::FsWorkerStore::new(root.path().join("workers")).unwrap(),
+    );
+    let worker = make_worker(store.clone()).await;
+    let (session, segment) = (worker.session_id(), worker.segment_id());
+    drop(worker);
+    let mut original = manifest();
+    original.worker.name = format!("legacy-{}", session);
+    let mut pinned = original.model.clone();
+    pinned.capability = Some(manifest::ModelCapability {
+        reasoning: Some(agen::llm_client::capability::ReasoningSupport::Effort),
+        ..manifest::ModelCapability::minimal()
+    });
+    original.model.reasoning = Some(manifest::ReasoningControl::Effort(
+        manifest::ReasoningEffort::High,
+    ));
+    let mut legacy = crate::configuration::Journal::default();
+    legacy.states.insert(
+        "core.model".into(),
+        protocol::ConfigState {
+            key: "core.model".into(),
+            state_sequence: 9,
+            effective: json!("fixture/old"),
+            pending: Some(json!("codex-oauth/gpt-6-astra")),
+            failure: None,
+        },
+    );
+    legacy.recovery.insert("core.model".into(), json!(pinned));
+    store
+        .append(
+            session,
+            segment,
+            &LogEntry::Extension {
+                ts: 0,
+                domain: crate::configuration::DOMAIN.into(),
+                payload: json!(legacy),
+            },
+        )
+        .unwrap();
+    let mut restored = Worker::<Box<dyn LlmClient>, _>::restore_from_manifest_with_context(
+        session,
+        segment,
+        original,
+        store.clone(),
+        crate::PromptCatalogSource::builtins_only(),
+        WorkerWorkspaceContext::no_workspace(),
+        WorkerFilesystemAuthority::None,
+    )
+    .await
+    .unwrap();
+    let current = model_state(&restored);
+    assert_eq!(
+        current.effective,
+        json!({"ref":"fixture/old","reasoning":"high"})
+    );
+    assert_eq!(
+        current.pending,
+        Some(json!({"ref":"codex-oauth/gpt-6-astra","reasoning":"high"}))
+    );
+    assert_eq!(json!(restored.engine().request_config().reasoning), "high");
+    let ConfigResponse::Listed { settings } = response(
+        &restored,
+        Method::ConfigList {
+            request_id: "choices".into(),
+        },
+    ) else {
+        panic!()
+    };
+    let choices = &settings
+        .iter()
+        .find(|s| s.key == "core.model")
+        .unwrap()
+        .choices;
+    let metadata = |id: &str| {
+        choices
+            .iter()
+            .find(|c| c.value == id)
+            .unwrap()
+            .metadata
+            .clone()
+            .unwrap()
+    };
+    assert_eq!(
+        metadata("codex-oauth/gpt-6-astra")["efforts"],
+        json!(["low", "medium", "high", "xhigh", "max"])
+    );
+    assert_eq!(
+        metadata("anthropic/claude-sonnet-4-6"),
+        json!({"efforts":[],"budget_tokens":true})
+    );
+    response(
+        &restored,
+        select_model("incompatible", 9, json!("anthropic/claude-sonnet-4-6")),
+    );
+    assert_eq!(
+        model_state(&restored).pending,
+        Some(json!({"ref":"anthropic/claude-sonnet-4-6","reasoning":null}))
+    );
+    let budget = json!({"ref":"anthropic/claude-sonnet-4-6","reasoning":4096});
+    response(&restored, select_model("budget", 10, budget.clone()));
+    assert_eq!(model_state(&restored).pending, Some(budget));
+    let cleared = json!({"ref":"fixture/old","reasoning":null});
+    response(&restored, select_model("clear", 11, cleared.clone()));
+    restored.apply_pending_configuration().unwrap();
+    drop(restored);
+    let mut stale = manifest();
+    stale.worker.name = format!("legacy-{}", session);
+    stale.model.reasoning = Some(manifest::ReasoningControl::BudgetTokens(42));
+    let reopened = Worker::<Box<dyn LlmClient>, _>::restore_from_manifest_with_context(
+        session,
+        segment,
+        stale,
+        store,
+        crate::PromptCatalogSource::builtins_only(),
+        WorkerWorkspaceContext::no_workspace(),
+        WorkerFilesystemAuthority::None,
+    )
+    .await
+    .unwrap();
+    assert_eq!(model_state(&reopened).effective, cleared);
+    assert_eq!(reopened.engine().request_config().reasoning, None);
+    assert_eq!(crate::controller::build_greeting(&reopened).reasoning, None);
+}
+
+// Reopen a real Session with provider-bound history. A same-endpoint edit
+// keeps that client; even a compatible target must not inherit opaque items.
+#[tokio::test]
+async fn opaque_history_allows_effort_edit_and_reopen_but_not_client_transfer() {
+    let root = tempfile::tempdir().unwrap();
+    let store = session_store::CombinedStore::new(
+        session_store::FsStore::new(root.path().join("sessions")).unwrap(),
+        session_store::FsWorkerStore::new(root.path().join("workers")).unwrap(),
+    );
+    let worker = make_worker(store.clone()).await;
+    let (session, segment) = (worker.session_id(), worker.segment_id());
+    drop(worker);
+    let opaque = Item::reasoning("").with_encrypted_content("opaque");
+    store
+        .append(
+            session,
+            segment,
+            &LogEntry::AnnotatedAssistantItem {
+                ts: 1,
+                entry: to_logged_history_entry(&HistoryEntry::new(
+                    opaque.clone(),
+                    SessionHistoryMetadata::legacy_unknown(),
+                )),
+            },
+        )
+        .unwrap();
+    let mut original = manifest();
+    original.worker.name = format!("opaque-{session}");
+    original.model.scheme = Some(manifest::SchemeKind::OpenaiResponses);
+    original.model.capability = Some(manifest::ModelCapability {
+        reasoning: Some(agen::llm_client::capability::ReasoningSupport::Effort),
+        ..manifest::ModelCapability::minimal()
+    });
+    original.model.reasoning = Some(manifest::ReasoningControl::Effort(
+        manifest::ReasoningEffort::High,
+    ));
+    let reopen = || {
+        Worker::<Box<dyn LlmClient>, _>::restore_from_manifest_with_context(
+            session,
+            segment,
+            original.clone(),
+            store.clone(),
+            crate::PromptCatalogSource::builtins_only(),
+            WorkerWorkspaceContext::no_workspace(),
+            WorkerFilesystemAuthority::None,
+        )
+    };
+    let mut worker = reopen().await.unwrap();
+    let edit = json!({"ref":"initial","reasoning":"medium"});
+    response(&worker, select_model("edit", 0, edit.clone()));
+    worker.apply_pending_configuration().unwrap();
+    assert_eq!(model_state(&worker).effective, edit);
+    assert_eq!(json!(worker.engine().request_config().reasoning), "medium");
+    drop(worker);
+    let mut worker = reopen().await.unwrap();
+    assert_eq!(model_state(&worker).effective, edit);
+    assert_eq!(json!(worker.engine().request_config().reasoning), "medium");
+    assert_eq!(
+        crate::controller::build_greeting(&worker).reasoning,
+        Some(protocol::ReasoningConfig::Effort {
+            effort: "medium".into()
+        })
+    );
+    assert!(worker.history().contains(&opaque));
+    response(
+        &worker,
+        select_model("transfer", 2, json!("ollama-local/llama3.3")),
+    );
+    assert!(worker.apply_pending_configuration().is_err());
+    let failed = model_state(&worker);
+    assert!(
+        failed
+            .failure
+            .unwrap()
+            .contains("opaque or signed reasoning")
+    );
+    assert_eq!(failed.effective, edit);
+    assert_eq!(json!(worker.engine().request_config().reasoning), "medium");
+}
+
+// Drive actual metadata activation twice without any intervening config_set.
+// Old checkpoints could contain a bare reference with no recovery snapshot.
+#[tokio::test]
+async fn catalog_overrides_and_public_reference_survive_repeated_metadata_restore() {
+    use session_store::WorkerMetadataStore;
+    for legacy in [false, true] {
+        let root = tempfile::tempdir().unwrap();
+        let store = session_store::CombinedStore::new(
+            session_store::FsStore::new(root.path().join("sessions")).unwrap(),
+            session_store::FsWorkerStore::new(root.path().join("workers")).unwrap(),
+        );
+        let mut original = manifest();
+        original.profile = Some(manifest::ProfileManifestSnapshot {
+            source: manifest::ProfileSource::Path {
+                path: root.path().join("profile.toml"),
+            },
+            profile: None,
+        });
+        original.engine.instruction = manifest::defaults::DEFAULT_INSTRUCTION.into();
+        original.worker.name = format!("reopen-{}", session_store::new_session_id());
+        let reference = "ollama-local/llama3.3";
+        original.model = manifest::ModelManifest {
+            ref_: Some(reference.into()),
+            scheme: Some(manifest::SchemeKind::OpenaiChat),
+            capability: Some(manifest::ModelCapability {
+                reasoning: Some(agen::llm_client::capability::ReasoningSupport::Effort),
+                ..manifest::ModelCapability::minimal()
+            }),
+            reasoning: Some(manifest::ReasoningControl::Effort(
+                manifest::ReasoningEffort::High,
+            )),
+            ..Default::default()
+        };
+        let mut worker = Worker::<Box<dyn LlmClient>, _>::from_manifest_with_context(
+            original.clone(),
+            store.clone(),
+            crate::PromptCatalogSource::builtins_only(),
+            WorkerWorkspaceContext::no_workspace(),
+            WorkerFilesystemAuthority::None,
+        )
+        .await
+        .unwrap();
+        worker.materialize_durable_session_head().await.unwrap();
+        let (session, segment) = (worker.session_id(), worker.segment_id());
+        let mut expected = model_state(&worker);
+        assert_eq!(
+            expected.effective,
+            json!({"ref":reference,"reasoning":"high"})
+        );
+        drop(worker);
+        if legacy {
+            let mut journal = crate::configuration::Journal::default();
+            expected.state_sequence = 7;
+            expected.pending = Some(json!({"ref":"codex-oauth/gpt-6-astra","reasoning":"high"}));
+            journal.states.insert(
+                "core.model".into(),
+                protocol::ConfigState {
+                    effective: json!(reference),
+                    pending: Some(json!("codex-oauth/gpt-6-astra")),
+                    ..expected.clone()
+                },
+            );
+            let mut entries = store.read_all(session, segment).unwrap();
+            entries.retain(|entry| !matches!(entry,LogEntry::Extension{domain,..} if domain==crate::configuration::DOMAIN));
+            entries.push(LogEntry::Extension {
+                ts: 1,
+                domain: crate::configuration::DOMAIN.into(),
+                payload: json!(journal),
+            });
+            store.create_segment(session, segment, &entries).unwrap();
+            store
+                .update_by_name(&original.worker.name, |metadata| {
+                    metadata.resolved_manifest_snapshot =
+                        Some(manifest::write_persisted_worker_manifest_snapshot(&original).unwrap())
+                })
+                .unwrap();
+        }
+        for attempt in 1..=2 {
+            let mut worker =
+                Worker::<Box<dyn LlmClient>, _>::restore_from_worker_metadata_with_context(
+                    &original.worker.name,
+                    manifest(),
+                    store.clone(),
+                    crate::PromptCatalogSource::builtins_only(),
+                    WorkerWorkspaceContext::no_workspace(),
+                    WorkerFilesystemAuthority::None,
+                )
+                .await
+                .unwrap();
+            assert_eq!(model_state(&worker), expected);
+            let ConfigResponse::Listed { settings } = response(
+                &worker,
+                Method::ConfigList {
+                    request_id: "list".into(),
+                },
+            ) else {
+                panic!()
+            };
+            let choice = settings
+                .iter()
+                .find(|s| s.key == "core.model")
+                .unwrap()
+                .choices
+                .iter()
+                .find(|c| c.value == reference)
+                .unwrap();
+            assert_eq!(
+                choice.metadata.as_ref().unwrap()["efforts"],
+                json!(["low", "medium", "high"])
+            );
+            let entries = store.read_all(session, segment).unwrap();
+            assert_eq!(entries.iter().filter(|entry|matches!(entry,LogEntry::Extension{domain,..} if domain==crate::configuration::DOMAIN)).count(),if legacy {2} else {1});
+            if attempt == 2 {
+                let edit = json!({"ref":reference,"reasoning":"medium"});
+                response(
+                    &worker,
+                    select_model("edit", expected.state_sequence, edit.clone()),
+                );
+                worker.apply_pending_configuration().unwrap();
+                assert_eq!(model_state(&worker).effective, edit);
+                assert_eq!(json!(worker.engine().request_config().reasoning), "medium");
+            }
+        }
+    }
+}
+
+// Only the HTTP provider is replaced. Capture the parent-visible service snapshot
+// while the real compactor is waiting for its first response, before teardown.
+#[tokio::test]
+async fn compaction_model_and_effort_match_internal_greeting_and_http_request() {
+    use axum::{Json, Router, http::StatusCode, response::IntoResponse, routing::post};
+    use manifest::ReasoningEffort::{High, Medium};
+
+    for (explicit, expected_model, expected_effort) in
+        [(false, "main", "high"), (true, "summary", "medium")]
+    {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let model = |id: &str, effort| manifest::ModelManifest {
+            model_id: Some(id.into()),
+            base_url: Some(format!("http://{address}")),
+            capability: Some(manifest::ModelCapability {
+                reasoning: Some(agen::llm_client::capability::ReasoningSupport::Effort),
+                ..manifest::ModelCapability::minimal()
+            }),
+            reasoning: Some(manifest::ReasoningControl::Effort(effort)),
+            ..manifest().model
+        };
+        let mut config = manifest();
+        config.engine.instruction = manifest::defaults::DEFAULT_INSTRUCTION.into();
+        config.model = model("main", High);
+        config.compaction = Some(manifest::CompactionConfig {
+            model: explicit.then(|| model("summary", Medium)),
+            ..Default::default()
+        });
+        let root = tempfile::tempdir().unwrap();
+        let mut worker = Worker::<Box<dyn LlmClient>, _>::from_manifest_with_context(
+            config,
+            session_store::CombinedStore::new(
+                session_store::FsStore::new(root.path().join("sessions")).unwrap(),
+                session_store::FsWorkerStore::new(root.path().join("workers")).unwrap(),
+            ),
+            crate::PromptCatalogSource::builtins_only(),
+            WorkerWorkspaceContext::no_workspace(),
+            WorkerFilesystemAuthority::None,
+        )
+        .await
+        .unwrap();
+        worker.install_compaction_feature().unwrap();
+        worker.attach_working_event_tx(tokio::sync::broadcast::channel(32).0);
+        worker.materialize_durable_session_head().await.unwrap();
+        let registry = worker.internal_worker_registry.clone().unwrap();
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let app = Router::new().route("/v1/chat/completions", post(move |Json(body): Json<serde_json::Value>| {
+            let snapshots = registry.internal_worker_snapshots();
+            let compacting = !snapshots.is_empty();
+            tx.send((body, snapshots)).unwrap();
+            async move {
+                if compacting {
+                    return StatusCode::BAD_REQUEST.into_response();
+                }
+                ([ ("content-type", "text/event-stream") ], concat!(
+                    "data: {\"id\":\"r\",\"object\":\"chat.completion.chunk\",\"created\":0,\"model\":\"main\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"ok\"},\"finish_reason\":\"stop\"}]}\n\n",
+                    "data: [DONE]\n\n")).into_response()
+            }
+        }));
+        tokio::select! {
+            result = axum::serve(listener, app) => panic!("provider stopped: {result:?}"),
+            _ = tokio::time::sleep(std::time::Duration::from_secs(15)) => panic!("compaction timed out"),
+            _ = async {
+                worker.run_text("summarize this").await.unwrap();
+                let (parent, _) = rx.try_recv().unwrap();
+                assert_eq!(parent["model"], "main");
+                assert_eq!(parent["reasoning_effort"], "high");
+                worker.compact(0).await.unwrap_err();
+            } => {}
+        }
+        let (request, snapshots) = rx.try_recv().unwrap();
+        let [snapshot] = snapshots.as_slice() else {
+            panic!("expected one compaction service")
+        };
+        let greeting = snapshot.greeting.as_ref().unwrap();
+        assert_eq!(greeting.model, expected_model);
+        assert_eq!(
+            greeting.reasoning,
+            Some(protocol::ReasoningConfig::Effort {
+                effort: expected_effort.into()
+            })
+        );
+        assert_eq!(request["model"], expected_model);
+        assert_eq!(request["reasoning_effort"], expected_effort);
+    }
+}
+
+// Switching away replaces the effective pin. A pending return must still use
+// the Profile endpoint and constraints, even across metadata-based restart.
+#[tokio::test]
+async fn pending_return_to_profile_preserves_overrides_across_restart() {
+    use axum::{Json, Router, routing::post};
+    for restart in [false, true] {
+        let root = tempfile::tempdir().unwrap();
+        let store = session_store::CombinedStore::new(
+            session_store::FsStore::new(root.path().join("sessions")).unwrap(),
+            session_store::FsWorkerStore::new(root.path().join("workers")).unwrap(),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let reference = "ollama-local/llama3.3";
+        let mut profile = manifest();
+        profile.profile = Some(manifest::ProfileManifestSnapshot {
+            source: manifest::ProfileSource::Path {
+                path: root.path().join("profile.toml"),
+            },
+            profile: None,
+        });
+        profile.worker.name = format!("return-{}", session_store::new_session_id());
+        profile.engine.instruction = manifest::defaults::DEFAULT_INSTRUCTION.into();
+        profile.model = manifest::ModelManifest {
+            ref_: Some(reference.into()),
+            model_id: Some("special-a".into()),
+            base_url: Some(url.clone()),
+            capability: Some(manifest::ModelCapability {
+                reasoning: Some(agen::llm_client::capability::ReasoningSupport::Effort),
+                ..manifest::ModelCapability::minimal()
+            }),
+            reasoning: Some(manifest::ReasoningControl::Effort(
+                manifest::ReasoningEffort::High,
+            )),
+            ..manifest().model
+        };
+        let name = profile.worker.name.clone();
+        let mut worker = Worker::<Box<dyn LlmClient>, _>::from_manifest_with_context(
+            profile,
+            store.clone(),
+            crate::PromptCatalogSource::builtins_only(),
+            WorkerWorkspaceContext::no_workspace(),
+            WorkerFilesystemAuthority::None,
+        )
+        .await
+        .unwrap();
+        worker.materialize_durable_session_head().await.unwrap();
+        let away = json!({"ref":"ollama-local/qwen3-coder","reasoning":null});
+        let back = json!({"ref":reference,"reasoning":"high"});
+        response(&worker, select_model("away", 0, away.clone()));
+        worker.apply_pending_configuration().unwrap();
+        response(&worker, select_model("back", 2, back.clone()));
+        if restart {
+            drop(worker);
+            worker = Worker::<Box<dyn LlmClient>, _>::restore_from_worker_metadata_with_context(
+                &name,
+                manifest(),
+                store.clone(),
+                crate::PromptCatalogSource::builtins_only(),
+                WorkerWorkspaceContext::no_workspace(),
+                WorkerFilesystemAuthority::None,
+            )
+            .await
+            .unwrap();
+        }
+        let state = model_state(&worker);
+        assert_eq!(state.state_sequence, 3);
+        assert_eq!(state.effective, away);
+        assert_eq!(state.pending, Some(back.clone()));
+        let ConfigResponse::Listed { settings } = response(
+            &worker,
+            Method::ConfigList {
+                request_id: "choices".into(),
+            },
+        ) else {
+            panic!()
+        };
+        let choice = settings
+            .iter()
+            .find(|s| s.key == "core.model")
+            .unwrap()
+            .choices
+            .iter()
+            .find(|c| c.value == reference)
+            .unwrap();
+        assert_eq!(
+            choice.metadata.as_ref().unwrap()["efforts"],
+            json!(["low", "medium", "high"])
+        );
+        worker.apply_pending_configuration().unwrap();
+        assert_eq!(model_state(&worker).state_sequence, 4);
+        assert_eq!(model_state(&worker).effective, back);
+        assert_eq!(
+            worker.manifest.model.base_url.as_deref(),
+            Some(url.as_str())
+        );
+        let greeting = crate::controller::build_greeting(&worker);
+        assert_eq!(greeting.model, "special-a");
+        assert_eq!(
+            greeting.reasoning,
+            Some(protocol::ReasoningConfig::Effort {
+                effort: "high".into()
+            })
+        );
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let app = Router::new().route("/v1/chat/completions",post(move |Json(body): Json<Value>| {
+            tx.send(body).unwrap();
+            async { ([ ("content-type","text/event-stream") ], "data: {\"id\":\"r\",\"object\":\"chat.completion.chunk\",\"created\":0,\"model\":\"special-a\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"ok\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n") }
+        }));
+        tokio::select! {
+            result = axum::serve(listener, app) => panic!("provider stopped: {result:?}"),
+            _ = tokio::time::sleep(std::time::Duration::from_secs(15)) => panic!("request timed out"),
+            result = worker.run_text("after return") => { result.unwrap(); }
+        }
+        let body = rx.try_recv().unwrap();
+        assert_eq!(body["model"], "special-a");
+        assert_eq!(body["reasoning_effort"], "high");
+    }
 }

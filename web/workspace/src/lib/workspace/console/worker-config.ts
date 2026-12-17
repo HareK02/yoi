@@ -76,14 +76,43 @@ export class WorkerConfigClient {
   }
 }
 
+type ModelValue = string | { ref: string; reasoning: string | number | null };
+type ModelState = ConfigState & {
+  effective: ModelValue;
+  pending: ModelValue | null;
+};
+
+function isModelValue(value: unknown): value is ModelValue {
+  if (typeof value === "string") return true;
+  if (
+    !value || typeof value !== "object" || !("ref" in value) ||
+    typeof value.ref !== "string" || !("reasoning" in value)
+  ) return false;
+  const { reasoning } = value;
+  return reasoning === null || typeof reasoning === "string" ||
+    Number.isSafeInteger(reasoning);
+}
+
+function isModelState(state: ConfigState): state is ModelState {
+  return state.key === MODEL_CONFIG_KEY &&
+    Number.isSafeInteger(state.state_sequence) && state.state_sequence >= 0 &&
+    isModelValue(state.effective) &&
+    (state.pending === null || isModelValue(state.pending));
+}
+
 export type ModelSettingsSnapshot = {
   descriptor: ConfigDescriptor | null;
-  current: ConfigState | null;
+  current: ModelState | null;
   busy: boolean;
   ready: boolean;
   requested: string | null;
   error: string | null;
 };
+
+export function selectedModelRef({ requested, current }: ModelSettingsSnapshot): string {
+  const value = requested ?? current?.pending ?? current?.effective;
+  return typeof value === "string" ? value : value?.ref ?? "";
+}
 
 export function configValueLabel(value: unknown): string {
   return typeof value === "string" ? value : JSON.stringify(value) ?? "Unknown";
@@ -102,6 +131,7 @@ export class WorkerModelSettings {
   #operation: Promise<void> | null = null;
   #generation = 0;
   #refreshRequested = false;
+  #acceptedSequence = 0;
 
   constructor(
     readonly client: WorkerConfigClient,
@@ -122,6 +152,7 @@ export class WorkerModelSettings {
     this.client.disconnect();
     this.#operation = null;
     this.#refreshRequested = false;
+    if (clear) this.#acceptedSequence = 0;
     this.#update({
       ...(clear ? { descriptor: null, current: null } : {}),
       busy: false,
@@ -195,13 +226,13 @@ export class WorkerModelSettings {
       if (result.kind === "rejected") {
         throw new Error(`${result.code}: ${result.message}`);
       }
-      if (result.kind !== "value") {
+      if (result.kind !== "value" || !isModelState(result.state)) {
         throw new Error(
           "Unexpected configuration response. Refresh model settings.",
         );
       }
-      // A ConfigSet retry receipt is the ORIGINAL acceptance, not a fresh read.
-      // Reconcile even a successful receipt before releasing Submit/continue.
+      // 受領結果は再送時に古い場合がある。下限だけを保持し、現在値は Get で確認する。
+      this.#acceptedSequence = result.state.state_sequence;
       const fresh = await this.client.request({
         method: "config_get",
         params: { request_id: crypto.randomUUID(), key: MODEL_CONFIG_KEY },
@@ -229,18 +260,15 @@ export class WorkerModelSettings {
   }
 
   #acceptState(state: ConfigState, descriptor: ConfigDescriptor): void {
-    if (
-      state.key !== MODEL_CONFIG_KEY || !Number.isSafeInteger(state.state_sequence) ||
-      state.state_sequence < 0 || typeof state.effective !== "string" ||
-      (state.pending !== null && typeof state.pending !== "string")
-    ) {
+    if (!isModelState(state)) {
       throw new Error(
         "Unsupported model state or state sequence. Refresh model settings before sending or continuing.",
       );
     }
     // A delayed older reply must not move a known state sequence backwards.
     if (
-      this.#snapshot.current && state.state_sequence < this.#snapshot.current.state_sequence
+      state.state_sequence < this.#acceptedSequence ||
+      state.state_sequence < (this.#snapshot.current?.state_sequence ?? 0)
     ) {
       throw new Error(
         "Stale model state. Refresh model settings before sending or continuing.",

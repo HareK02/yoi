@@ -26,45 +26,73 @@ use crate::{
 /// semantics. This type does not imply implicit discovery or merging of user/project
 /// Manifest files during normal startup.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
+#[serde(try_from = "WorkerManifestConfigInput")]
 pub struct WorkerManifestConfig {
-    #[serde(default)]
     pub worker: WorkerMetaConfig,
     /// Partial and final `[model]` sections share [`ModelManifest`]. All fields
     /// are optional to support both ref and inline forms, so cascade layers and
     /// final manifests need no separate types.
-    #[serde(default)]
     pub model: ModelManifest,
-    #[serde(default)]
     pub engine: EngineManifestConfig,
-    #[serde(default)]
     pub scope: ScopeConfig,
     /// Scope that may be subdelegated to spawned child Workers. Defaults empty.
-    #[serde(default)]
     pub delegation_scope: ScopeConfig,
-    #[serde(default)]
     pub session: Option<SessionConfigPartial>,
     /// Built-in feature/tool-surface enablement. Absent tool flags resolve
     /// disabled after cascade merge except filesystem/Bash; the read-only WIP
     /// workdir catalog defaults enabled without granting authority.
-    #[serde(default)]
     pub feature: FeatureConfigPartial,
     /// Explicit Model Context Protocol provider declarations. Config parsing
     /// never starts a local MCP subprocess.
-    #[serde(default)]
     pub mcp: McpConfig,
     /// Omission retains the lower layer; an explicit section replaces the entire
     /// selection list, including an empty list. Never unions Plugin grants.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub plugins: Option<crate::PluginProfileConfig>,
-    #[serde(default)]
     pub compaction: Option<CompactionConfigPartial>,
     /// First-class web tool opt-in. See [`WebConfig`].
-    #[serde(default)]
     pub web: Option<WebConfig>,
     /// External Agent Skills directories. See [`crate::SkillsConfig`].
-    #[serde(default)]
     pub skills: Option<SkillsConfig>,
+}
+
+#[derive(Default, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+struct WorkerManifestConfigInput {
+    worker: WorkerMetaConfig,
+    model: ModelManifest,
+    engine: crate::EngineInput<EngineManifestConfig>,
+    scope: ScopeConfig,
+    delegation_scope: ScopeConfig,
+    session: Option<SessionConfigPartial>,
+    feature: FeatureConfigPartial,
+    mcp: McpConfig,
+    plugins: Option<crate::PluginProfileConfig>,
+    compaction: Option<CompactionConfigPartial>,
+    web: Option<WebConfig>,
+    skills: Option<SkillsConfig>,
+}
+
+impl TryFrom<WorkerManifestConfigInput> for WorkerManifestConfig {
+    type Error = &'static str;
+
+    fn try_from(input: WorkerManifestConfigInput) -> Result<Self, Self::Error> {
+        let (model, engine) = input.engine.into_parts(input.model)?;
+        Ok(Self {
+            worker: input.worker,
+            model,
+            engine,
+            scope: input.scope,
+            delegation_scope: input.delegation_scope,
+            session: input.session,
+            feature: input.feature,
+            mcp: input.mcp,
+            plugins: input.plugins,
+            compaction: input.compaction,
+            web: input.web,
+            skills: input.skills,
+        })
+    }
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -608,8 +636,6 @@ pub struct EngineManifestConfig {
     #[serde(default)]
     pub stop_sequences: Option<Vec<String>>,
     #[serde(default)]
-    pub reasoning: Option<ReasoningControl>,
-    #[serde(default)]
     pub tool_call_dispatch: Option<crate::ToolCallDispatchMode>,
     #[serde(default)]
     pub tool_output: ToolOutputLimitsPartial,
@@ -944,7 +970,6 @@ impl EngineManifestConfig {
             top_p: upper.top_p.or(self.top_p),
             top_k: upper.top_k.or(self.top_k),
             stop_sequences: upper.stop_sequences.or(self.stop_sequences),
-            reasoning: upper.reasoning.or(self.reasoning),
             tool_call_dispatch: upper.tool_call_dispatch.or(self.tool_call_dispatch),
             tool_output: self.tool_output.merge(upper.tool_output),
             file_upload: self.file_upload.merge(upper.file_upload),
@@ -1238,7 +1263,6 @@ impl TryFrom<WorkerManifestConfig> for WorkerManifest {
             top_p: cfg.engine.top_p,
             top_k: cfg.engine.top_k,
             stop_sequences: cfg.engine.stop_sequences.unwrap_or_default(),
-            reasoning: cfg.engine.reasoning,
             tool_call_dispatch: cfg.engine.tool_call_dispatch.unwrap_or_default(),
             tool_output: ToolOutputLimits {
                 default_max_bytes: cfg
@@ -1768,28 +1792,33 @@ mod tests {
     }
 
     #[test]
-    fn merge_worker_reasoning_upper_wins() {
-        let lower = WorkerManifestConfig {
-            engine: EngineManifestConfig {
-                reasoning: Some(ReasoningControl::Effort(ReasoningEffort::Low)),
-                ..Default::default()
-            },
-            ..Default::default()
-        };
-        let upper = WorkerManifestConfig {
-            engine: EngineManifestConfig {
-                reasoning: Some(ReasoningControl::BudgetTokens(4096)),
-                ..Default::default()
-            },
-            ..Default::default()
-        };
+    fn merge_normalizes_legacy_reasoning_before_applying_layer_precedence() {
+        for (lower_key, upper_key) in [("engine", "model"), ("model", "engine")] {
+            let lower = WorkerManifestConfig::from_toml(&format!(
+                "model.ref = 'provider/model'\n{lower_key}.reasoning = 'low'"
+            ))
+            .unwrap();
+            let inherited = lower.merge(WorkerManifestConfig::default());
+            assert_eq!(
+                inherited.model.reasoning,
+                Some(ReasoningControl::Effort(ReasoningEffort::Low))
+            );
+            let source = format!("{upper_key}.reasoning = 4096");
+            let upper = WorkerManifestConfig::from_toml(&source).unwrap();
+            let merged = inherited.merge(upper);
+            assert_eq!(merged.model.ref_.as_deref(), Some("provider/model"));
+            let serialized = serde_json::to_value(merged).unwrap();
+            assert_eq!(serialized["model"]["reasoning"], 4096);
+            assert!(serialized["engine"].get("reasoning").is_none());
+        }
+    }
 
-        let merged = lower.merge(upper);
-
-        assert_eq!(
-            merged.engine.reasoning,
-            Some(ReasoningControl::BudgetTokens(4096))
-        );
+    #[test]
+    fn partial_manifest_rejects_both_reasoning_keys_in_one_layer() {
+        let source = "model.reasoning = 'high'\nengine.reasoning = 4096";
+        let error = WorkerManifestConfig::from_toml(source).unwrap_err();
+        assert!(error.to_string().contains("model.reasoning"));
+        assert!(error.to_string().contains("engine.reasoning"));
     }
 
     #[test]
@@ -2149,13 +2178,13 @@ extract_worker_max_turns = 2
     fn from_toml_accepts_worker_reasoning_string_or_integer() {
         let effort = WorkerManifestConfig::from_toml(
             r#"
-[engine]
+[model]
 reasoning = "xhigh"
 "#,
         )
         .unwrap();
         assert_eq!(
-            effort.engine.reasoning,
+            effort.model.reasoning,
             Some(ReasoningControl::Effort(ReasoningEffort::XHigh))
         );
 
@@ -2167,7 +2196,7 @@ reasoning = -1
         )
         .unwrap();
         assert_eq!(
-            budget.engine.reasoning,
+            budget.model.reasoning,
             Some(ReasoningControl::BudgetTokens(-1))
         );
     }

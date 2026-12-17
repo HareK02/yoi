@@ -216,6 +216,14 @@ mod tests {
     }
 
     #[test]
+    fn authoring_offers_selected_reasoning_on_model_only() {
+        let model = source(crate::ModelManifest::config_schema());
+        let engine = source(crate::EngineManifestConfig::config_schema());
+        assert!(model.contains("reasoning = Unknown"));
+        assert!(!engine.contains("reasoning ="));
+    }
+
+    #[test]
     fn generated_profile_source_is_deterministic_and_has_no_removed_permissions() {
         let first = crate::profile_authoring_schema_source();
         assert_eq!(first, crate::profile_authoring_schema_source());

@@ -26,7 +26,7 @@
     } from "#lib/workspace/console/composer-command.ts";
     import { FileCompletions } from "#lib/workspace/console/file-completions.ts";
     import {
-        WorkerConfigClient, WorkerModelSettings, configValueLabel,
+        WorkerConfigClient, WorkerModelSettings, configValueLabel, selectedModelRef,
         type ModelSettingsSnapshot,
     } from "#lib/workspace/console/worker-config.ts";
     import WorkerRunStatus from "#lib/workspace/console/WorkerRunStatus.svelte";
@@ -215,7 +215,7 @@
     let modelConfig = $state.raw<ModelSettingsSnapshot>(modelSettings.snapshot());
     let configRunWaiting = $state(false);
     const modelChoices = $derived(modelConfig.descriptor?.choices.filter(choice => typeof choice.value === "string") ?? []);
-    const selectedModel = $derived(modelConfig.requested ?? modelConfig.current?.pending ?? modelConfig.current?.effective ?? "");
+    const selectedModel = $derived(selectedModelRef(modelConfig));
 
     async function beforeModelRun(): Promise<boolean> {
         if (configRunWaiting) return false;

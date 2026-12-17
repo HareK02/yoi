@@ -49,7 +49,11 @@ export type AlertSource = "worker" | "engine" | "compactor" | "agents_md";
 
 export type ConfigApplyAt = "immediate" | "run_boundary";
 
-export type ConfigChoice = { label: string, value: unknown, };
+export type ConfigChoice = { label: string, value: unknown,
+/**
+ * Owner-defined public constraints on this choice (not part of its value).
+ */
+metadata?: unknown, };
 
 export type ConfigDescriptor = { key: string, owner: string, value_schema: unknown, writable: boolean, apply_at: ConfigApplyAt, choices: Array<ConfigChoice>, };
 

@@ -451,7 +451,14 @@ Deno.test('generated validator accepts common config results, unsolicited state 
   for (const request_id of ['request-1', '']) {
     for (const result of [
       { kind: 'listed', settings: [{ key: 'feature.fixture.enabled', owner: 'feature.fixture', value_schema: { type: 'boolean' }, writable: true, apply_at: 'immediate', choices: [{ label: 'Enabled', value: true }] }] },
+      { kind: 'listed', settings: [{
+        key: 'core.model', owner: 'core', value_schema: {}, writable: true, apply_at: 'run_boundary',
+        choices: [{ label: 'First', value: 'catalog/first', metadata: { efforts: ['low', 'high'], budget_tokens: false } }],
+      }] },
       { kind: 'value', state },
+      { kind: 'value', state: {
+        ...state, effective: { ref: 'catalog/first', reasoning: null }, pending: { ref: 'catalog/first', reasoning: 'high' },
+      } },
       { kind: 'value', state: { ...state, state_sequence: 4, pending: null, failure: 'Preparation failed' } },
       { kind: 'rejected', code: 'conflict', message: 'Refresh state' },
     ]) {
@@ -463,6 +470,7 @@ Deno.test('generated validator accepts common config results, unsolicited state 
   }
   for (const entry of [
     { kind: 'config_applied', key: 'core.model', previous: 'catalog/first', value: 'catalog/second' },
+    { kind: 'config_applied', key: 'core.model', previous: { ref: 'catalog/first', reasoning: null }, value: { ref: 'catalog/first', reasoning: 1024 } },
     { kind: 'config_applied', key: 'feature.fixture.enabled', previous: false, value: { count: 2 } },
     { kind: 'run_resumed', source: 'notification', active_run_turn_count: 1 },
   ]) {

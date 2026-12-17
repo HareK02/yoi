@@ -25,7 +25,7 @@
 
 use std::path::{Path, PathBuf};
 
-use crate::{AuthRef, ModelManifest, SchemeKind};
+use crate::{AuthRef, ModelManifest, ReasoningControl, SchemeKind};
 use agen::llm_client::capability::ModelCapability;
 use serde::{Deserialize, Serialize};
 
@@ -146,6 +146,7 @@ pub struct ModelConfig {
     pub model_id: String,
     pub auth: AuthRef,
     pub capability: Option<ModelCapability>,
+    pub reasoning: Option<ReasoningControl>,
     /// Effective context window after backend maximum clamping.
     pub context_window: u64,
     /// Backend maximum that constrained `context_window`, when known.
@@ -339,6 +340,7 @@ pub fn resolve_with_catalogs(
             model_id,
             auth,
             capability,
+            reasoning: manifest.reasoning.clone(),
             context_window,
             max_context_window,
         })
@@ -362,6 +364,7 @@ pub fn resolve_with_catalogs(
             model_id,
             auth,
             capability: manifest.capability.clone(),
+            reasoning: manifest.reasoning.clone(),
             context_window: clamp_context_window(desired_context_window, max_context_window),
             max_context_window,
         })
@@ -522,6 +525,7 @@ mod tests {
         let manifest = ModelManifest {
             scheme: Some(SchemeKind::Anthropic),
             model_id: Some("claude-sonnet-4-6".into()),
+            reasoning: Some(ReasoningControl::BudgetTokens(4096)),
             auth: Some(AuthRef::ApiKey {
                 file: Some(PathBuf::from("/tmp/sk")),
             }),
@@ -531,6 +535,7 @@ mod tests {
         assert_eq!(cfg.scheme, SchemeKind::Anthropic);
         assert_eq!(cfg.model_id, "claude-sonnet-4-6");
         assert!(cfg.capability.is_none(), "no catalog hit for inline-only");
+        assert_eq!(cfg.reasoning, Some(ReasoningControl::BudgetTokens(4096)));
         assert_eq!(cfg.context_window, DEFAULT_CONTEXT_WINDOW);
     }
 
