@@ -13,6 +13,7 @@ async fn conversation_only_policy_exposes_but_refuses_coder_delegation() {
         overlap: Arc::new(tokio::sync::Barrier::new(1)),
         seen: Default::default(),
         stop_boundary: Arc::new(EvaluationStopBoundary {
+            dropped: Default::default(),
             ticket: Mutex::new(None),
             entered: tokio::sync::Notify::new(),
             release: tokio::sync::Semaphore::new(0),

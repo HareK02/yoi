@@ -6,6 +6,7 @@
 use super::*;
 #[path = "subject_ticket_conversation_policy_tests.rs"]
 mod conversation_policy;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 const NORMAL: &str = "ordinary-subject-work:";
@@ -26,6 +27,7 @@ struct NormalModel {
 // final model response so this scenario explicitly exercises Stop on an active
 // body, without racing its EndTurn or relying on an incidental Idle interval.
 struct EvaluationStopBoundary {
+    dropped: AtomicBool,
     ticket: Mutex<Option<String>>,
     entered: tokio::sync::Notify,
     release: tokio::sync::Semaphore,
@@ -408,6 +410,13 @@ impl NormalModel {
             let hold =
                 !recover && self.stop_boundary.ticket.lock().unwrap().as_deref() == Some(ticket);
             if hold {
+                struct HeldEvaluation<'a>(&'a EvaluationStopBoundary);
+                impl Drop for HeldEvaluation<'_> {
+                    fn drop(&mut self) {
+                        self.0.dropped.store(true, Ordering::Release);
+                    }
+                }
+                let _held = HeldEvaluation(&self.stop_boundary);
                 self.stop_boundary.entered.notify_one();
                 // Real Stop cancels this model future; RAII releases it on failure.
                 let _release = self.stop_boundary.release.acquire().await;
@@ -567,6 +576,7 @@ async fn ordinary_two_subjects_builtin_coders_edit_validate_save_evaluate_and_tr
     let (edited, mut edits) = tokio::sync::mpsc::channel(4);
     let (evaluated, mut evaluations) = tokio::sync::mpsc::channel(8);
     let stop_boundary = Arc::new(EvaluationStopBoundary {
+        dropped: Default::default(),
         ticket: Mutex::new(None),
         entered: tokio::sync::Notify::new(),
         release: tokio::sync::Semaphore::new(0),
@@ -874,6 +884,8 @@ async fn ordinary_two_subjects_builtin_coders_edit_validate_save_evaluate_and_tr
         held.state_sequence,
         "the held model turn must keep this GET/Stop schedule stable"
     );
+    assert_eq!(observed["current"], cases[0].3["current"]);
+    assert!(!stop_boundary.dropped.load(Ordering::Acquire));
     let stop = json!({"request_id":"ordinary-stop","expected_current":observed["current"],
         "expected_observation_token":observed["observation"]["worker"]["restore_observation_token"]});
     let stopped = ok(
@@ -883,7 +895,27 @@ async fn ordinary_two_subjects_builtin_coders_edit_validate_save_evaluate_and_tr
         stop.clone(),
     )
     .await;
-    assert_eq!(stopped["disposition"], "accepted", "{stopped}");
+    let dropped = stop_boundary.dropped.load(Ordering::Acquire);
+    let termination = h.runtime.execution_termination(&worker).unwrap();
+    assert_eq!(
+        stopped["disposition"],
+        "accepted",
+        "{stopped}; evaluation dropped={dropped}, termination retained={}",
+        termination.is_some()
+    );
+    assert!(
+        dropped,
+        "Stop must cancel the held evaluation before replying"
+    );
+    assert_eq!(stopped["body"]["current"], observed["current"]);
+    let proof = termination.expect("actual shutdown of the held Controller");
+    assert_eq!(proof.worker_ref, worker);
+    assert_eq!(
+        proof.scope,
+        worker_runtime::execution::WorkerExecutionTerminationScope::Controller
+    );
+    assert!(proof.shutdown_command_id.is_some());
+    assert!(proof.feature_failures.is_empty());
     let outcome = ok(
         &h,
         "POST",
