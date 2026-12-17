@@ -877,6 +877,7 @@ mod tests {
 
     #[derive(Debug)]
     struct SurfaceWorkspaceClient {
+        seal: tempfile::TempDir,
         conflict_count: usize,
         allowed_operations: Mutex<Vec<&'static str>>,
         input_token_budget: usize,
@@ -898,6 +899,7 @@ mod tests {
     impl SurfaceWorkspaceClient {
         fn new(conflict_count: usize) -> Self {
             Self {
+                seal: tempfile::tempdir().unwrap(),
                 conflict_count,
                 allowed_operations: Mutex::new(vec![
                     "memory.surface.prepare",
@@ -975,22 +977,20 @@ mod tests {
                         || !self.failure_reasons.lock().unwrap().is_empty(),
                     "result must follow publication or recorded failure"
                 );
-                self.job_results
-                    .lock()
-                    .unwrap()
-                    .push(serde_json::from_str(request.body.as_deref().unwrap()).unwrap());
-                return self
-                    .result_responses
-                    .lock()
-                    .unwrap()
-                    .pop_front()
-                    .unwrap_or_else(|| {
-                        Ok(WorkspaceResponse {
-                            content_type: None,
-                            status: 200,
-                            body: "{\"replayed\":false}".into(),
-                        })
-                    });
+                let mut results = self.job_results.lock().unwrap();
+                if let Some(body) = request.body {
+                    results.push(serde_json::from_str(&body).unwrap());
+                } else {
+                    assert_eq!(request.method, crate::worker::WorkspaceRequestMethod::Get);
+                }
+                let latest = results.last().unwrap();
+                let mut response = self.result_responses.lock().unwrap().pop_front().unwrap_or_else(|| Ok(WorkspaceResponse {
+                    content_type: Some("application/json".into()), status: 200, body: serde_json::json!({"outcome":"accepted","identity":latest["expected"]}).to_string(),
+                }))?;
+                if response.status == 422 {
+                    response.body = serde_json::json!({"outcome":"correctable", "identity":latest["expected"], "dispatch_id":latest["dispatch_id"], "rebuild_surface":response.body == "rebuild"}).to_string();
+                }
+                return Ok(response);
             }
             let request: server_api::SubjektivMemoryBackendRequest =
                 serde_json::from_str(request.body.as_deref().unwrap_or_default())
@@ -1739,7 +1739,7 @@ permission = "write"
         assert!(error.to_string().contains("input budget"));
     }
     #[tokio::test]
-    async fn job_result_waits_for_surface_and_retries_the_exact_outcome() {
+    async fn job_result_waits_for_surface_and_checks_receipt_without_regeneration() {
         for failed in [false, true] {
             let workspace = Arc::new(if failed {
                 SurfaceWorkspaceClient::with_input_token_budget(1)
@@ -1754,8 +1754,9 @@ permission = "write"
             let mut hooks = crate::hook::HookRegistryBuilder::default();
             FeatureRegistryBuilder::new()
                 .with_module(
-                    crate::feature::builtin::backend_job_result::BackendJobResultFeature::new(
+                    crate::feature::builtin::backend_job_result::fixture(
                         workspace.clone(),
+                        workspace.seal.path(),
                     )
                     .with_surface(lifecycle),
                 )
@@ -1768,8 +1769,7 @@ permission = "write"
                     .unwrap();
             }
             let results = workspace.job_results.lock().unwrap();
-            assert_eq!(results.len(), 2);
-            assert_eq!(results[0], results[1]);
+            assert_eq!(results.len(), 1);
             assert_eq!(
                 results[0]["result"]["surface"]["availability"],
                 if failed { "failed" } else { "ready" }
@@ -1822,8 +1822,9 @@ permission = "write"
         let mut hooks = crate::hook::HookRegistryBuilder::default();
         FeatureRegistryBuilder::new()
             .with_module(
-                crate::feature::builtin::backend_job_result::BackendJobResultFeature::new(
+                crate::feature::builtin::backend_job_result::fixture(
                     workspace.clone(),
+                    workspace.seal.path(),
                 )
                 .with_surface(lifecycle),
             )
@@ -1861,8 +1862,9 @@ permission = "write"
         let mut hooks = crate::hook::HookRegistryBuilder::default();
         FeatureRegistryBuilder::new()
             .with_module(
-                crate::feature::builtin::backend_job_result::BackendJobResultFeature::new(
+                crate::feature::builtin::backend_job_result::fixture(
                     workspace.clone(),
+                    workspace.seal.path(),
                 )
                 .with_surface(SubjektivSurfaceLifecycleFeature { task }),
             )
@@ -1898,8 +1900,9 @@ permission = "write"
         let mut hooks = crate::hook::HookRegistryBuilder::default();
         FeatureRegistryBuilder::new()
             .with_module(
-                crate::feature::builtin::backend_job_result::BackendJobResultFeature::new(
+                crate::feature::builtin::backend_job_result::fixture(
                     workspace.clone(),
+                    workspace.seal.path(),
                 )
                 .with_surface(SubjektivSurfaceLifecycleFeature {
                     task: test_task(workspace, Arc::new(AtomicUsize::new(0))),
@@ -1915,22 +1918,22 @@ permission = "write"
 
     fn rejection(status: u16) -> Result<WorkspaceResponse, WorkspaceClientError> {
         Ok(WorkspaceResponse {
-            content_type: None,
+            content_type: Some("application/json".into()),
             status,
-            body: "explicit rejection before acceptance".into(),
+            body: String::new(),
         })
     }
 
     #[tokio::test]
     async fn job_result_definitive_rejection_allows_correction_and_reuses_current_ready_surface() {
-        for status in [400, 403, 422] {
+        {
             let workspace = Arc::new(SurfaceWorkspaceClient::new(0));
             *workspace.current_fingerprint.lock().unwrap() = Some("memory-set-1".into());
             workspace
                 .result_responses
                 .lock()
                 .unwrap()
-                .push_back(rejection(status));
+                .push_back(rejection(422));
             let tool = job_result_tool(workspace.clone());
             assert!(
                 tool.execute(WRONG_RESULT, agen::tool::ToolExecutionContext::direct())
@@ -1972,14 +1975,22 @@ permission = "write"
 
     #[tokio::test]
     async fn job_result_rejection_rebuilds_conflicting_or_stale_surfaces() {
-        for status in [400, 409] {
+        for rebuild in [false, true] {
             let workspace = Arc::new(SurfaceWorkspaceClient::new(0));
             *workspace.current_fingerprint.lock().unwrap() = Some("memory-set-1".into());
             workspace
                 .result_responses
                 .lock()
                 .unwrap()
-                .push_back(rejection(status));
+                .push_back(Ok(WorkspaceResponse {
+                    status: 422,
+                    content_type: Some("application/json".into()),
+                    body: if rebuild {
+                        "rebuild".into()
+                    } else {
+                        String::new()
+                    },
+                }));
             let tool = job_result_tool(workspace.clone());
             assert!(
                 tool.execute(CORRECT_RESULT, agen::tool::ToolExecutionContext::direct())
@@ -2048,9 +2059,7 @@ permission = "write"
                 .await
                 .unwrap();
             let results = workspace.job_results.lock().unwrap();
-            assert_eq!(results.len(), 3);
-            assert_eq!(results[0], results[1]);
-            assert_eq!(results[1], results[2]);
+            assert_eq!(results.len(), 1);
             assert_eq!(workspace.prepare_calls.load(Ordering::SeqCst), 1);
             assert_eq!(workspace.publish_calls.load(Ordering::SeqCst), 1);
         }

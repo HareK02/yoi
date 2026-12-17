@@ -571,6 +571,9 @@ impl RuntimeOwnedWorkspaceClient {
             .send_text(
                 if exact_target {
                     TextPolicy::Ticket
+                } else if request.path.ends_with("/workers/self/backend-job-result") {
+                    // Both sealed submission and receipt lookup are single-attempt.
+                    TextPolicy::SingleAttempt
                 } else {
                     TextPolicy::Ordinary
                 },
@@ -786,7 +789,7 @@ impl WorkspaceClient for RuntimeOwnedWorkspaceClient {
         use RuntimeWorkspaceRequestError as R;
         use worker::ReviewDispatchError as E;
         let response = self
-            .send_text(TextPolicy::SingleUseReview, request, self.request_timeout)
+            .send_text(TextPolicy::SingleAttempt, request, self.request_timeout)
             .map_err(|error| match error {
                 R::InvalidRequest(_) | R::Sign(_) => E::Preparation,
                 R::ResponseTooLarge { .. } => E::TooLarge,
@@ -1701,6 +1704,25 @@ mod tests {
             }).unwrap_err();
             server.join().unwrap();
             assert_eq!(error.to_string(), "workspace request failed: Workspace binary response exceeded limit");
+        }
+    }
+
+    #[cfg(feature = "http-server")]
+    #[test]
+    fn backend_job_redirect_never_forwards_submission_or_receipt_query() {
+        let identity = RuntimeIdentityMaterial::generate("runtime-a").unwrap();
+        let path = "/api/w/workspace-a/workers/self/backend-job-result";
+        for request in [
+            WorkspaceRequest::json(WorkspaceRequestMethod::Post, path, "{}"),
+            WorkspaceRequest::get(path),
+        ] {
+            let (url, server) = binary_loopback(b"HTTP/1.1 307 Temporary Redirect\r\nLocation: http://127.0.0.1:1/private\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_vec());
+            let client =
+                RuntimeOwnedWorkspaceClient::new("workspace-a", url, "runtime-a", "worker-a")
+                    .with_runtime_request_source(&identity, "server-a");
+            let result = client.execute(request).unwrap();
+            server.join().unwrap();
+            assert_eq!(result.status, 307);
         }
     }
 

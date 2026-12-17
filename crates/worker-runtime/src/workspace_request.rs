@@ -61,7 +61,7 @@ pub(crate) struct RuntimeWorkspaceRequest {
 
 pub(crate) enum TextPolicy {
     Ordinary,
-    SingleUseReview,
+    SingleAttempt,
     Ticket,
 }
 
@@ -367,12 +367,12 @@ impl RuntimeWorkspaceRequestClient {
         let diagnostics = tracing::dispatcher::get_default(Clone::clone);
         std::thread::spawn(move || {
             let _diagnostics = tracing::dispatcher::set_default(&diagnostics);
-            // Ticket and review requests are bound to one destination. Do not
+            // Ticket, Job and review requests are bound to one destination. Do not
             // follow redirects or replay a write on transport failure.
             let builder = reqwest::blocking::Client::builder();
             let builder = match policy {
                 TextPolicy::Ordinary => builder,
-                TextPolicy::SingleUseReview | TextPolicy::Ticket => builder
+                TextPolicy::SingleAttempt | TextPolicy::Ticket => builder
                     .redirect(reqwest::redirect::Policy::none())
                     .retry(reqwest::retry::never()),
             };
