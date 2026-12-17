@@ -74,6 +74,7 @@
   const repeatsCase = $derived(caseOperation !== null && threadBody.trim() === caseOperation.request.explanation.trim());
   let caseSaved = $state(false);
   let caseComment = $state<string | null>(null);
+  let caseError = $state<string | null>(null);
   let commentError = $state<string | null>(null);
   const conversation = createTicketConversationClient();
   let candidates = $state<ConversationCandidate[]>([]);
@@ -113,6 +114,7 @@
     editTitle = updatedTicket.title;
     editing = false;
     caseComment = null;
+    caseError = null;
     commentError = null;
     closureReason = "unknown";
     otherClosureReason = "";
@@ -264,6 +266,7 @@
     busy = "case";
     const firstAttempt = caseOperation === null;
     caseOperation = operation;
+    caseError = null;
     commentError = null;
     caseSaved = false;
     commentSaved = false;
@@ -292,7 +295,7 @@
       if (generation !== routeGeneration) return;
       pushWorkspaceAlert("error", error instanceof HttpResponseError ? error.message :
         caseSaved ? "Case change saved but refresh failed." : "Case change could not be confirmed.");
-      commentError = caseSaved
+      caseError = caseSaved
         ? "Comment and case change saved, but the timeline could not be refreshed. Refresh the thread."
         : ticketMutationError(error);
     } finally {
@@ -304,6 +307,8 @@
     const generation = routeGeneration;
     await refreshTicket();
     if (generation !== routeGeneration) return;
+    if (!caseOperation) caseError = null;
+    if (commentOperation) return;
     commentError = errorMessage;
     errorMessage = null;
   }
@@ -318,11 +323,11 @@
       if (generation !== routeGeneration) return;
       if (updated.id !== attempt.ticketId) throw new Error("The response belongs to another Ticket.");
       applyTicket(updated);
-      if (caseOperation) commentError = "The latest Ticket history does not confirm this case change. The original request is retained.";
+      if (caseOperation) caseError = "The latest Ticket history does not confirm this case change. The original request is retained.";
     } catch (error) {
       if (generation !== routeGeneration) return;
       pushWorkspaceAlert("error", error instanceof HttpResponseError ? error.message : "Could not refresh the Ticket.");
-      commentError = ticketMutationError(error);
+      caseError = ticketMutationError(error);
     } finally {
       if (generation === routeGeneration) busy = null;
     }
@@ -334,7 +339,7 @@
     if (attempt.rejected && records.length === 0) {
       caseOperation = null;
       caseComment = null;
-      if (!commentOperation) commentError = "The case change was rejected. Review the refreshed Ticket and edit your draft before submitting a new decision.";
+      caseError = "The case change was rejected. Review the refreshed Ticket and edit your draft before submitting a new decision.";
       return;
     }
     const record = records[0];
@@ -346,7 +351,7 @@
     caseOperation = null;
     caseComment = null;
     caseSaved = true;
-    if (!commentOperation) commentError = null;
+    caseError = null;
   }
 
   function closureReasonLabel(reason: TicketClosureReason): string {
@@ -410,6 +415,7 @@
     const path = ticketPath;
     busy = "thread";
     commentOperation = operation;
+    if (!caseOperation) caseError = null;
     commentError = null;
     commentSaved = false;
     caseSaved = false;
@@ -541,20 +547,21 @@
             <button class="workspace-secondary-button" type="button" disabled={busy !== null} onclick={() => commentOperation && void runComment(commentOperation)}>Retry exact comment</button>
           {/if}
           {#if commentSaved}<p role="status">Comment saved. Notification delivery and replies are separate.</p>{/if}
-          {#if commentError}
+          {#if caseError || commentError}
             <div class="workspace-callout is-error" role="alert">
-              <p>{commentError}</p>
+              {#if caseError}<p>Case: {caseError}</p>{/if}
+              {#if commentError}<p>{caseError ? `Comment: ${commentError}` : commentError}</p>{/if}
               {#if !caseOperation}<button type="button" class="workspace-secondary-button" disabled={busy !== null} onclick={refreshCommentThread}>Refresh thread</button>{/if}
             </div>
           {/if}
           {#if caseSaved}<p role="status">Comment and case change saved.</p>{/if}
           {#if caseOperation?.rejected}
-            <button type="button" class="workspace-secondary-button" disabled={busy !== null || commentOperation !== null} onclick={reconcileCase}>Refresh Ticket and edit draft</button>
+            <button type="button" class="workspace-secondary-button" disabled={busy !== null} onclick={reconcileCase}>Refresh Ticket and edit draft</button>
           {:else if caseOperation}
-            <p role="status">The comment and case change may already be saved. Refresh to check the original decision. You can write a different comment.</p>
+            <p role="status">The comment and case change may already be saved. Refresh to check the original decision.{#if !commentOperation} You can write a different comment.{/if}</p>
             <div class="ticket-comment-actions">
               <button type="button" class="workspace-secondary-button" disabled={busy !== null || commentOperation !== null} onclick={() => caseOperation && void runCaseDecision(caseOperation)}>Retry exact case decision</button>
-              <button type="button" class="workspace-secondary-button" disabled={busy !== null || commentOperation !== null} onclick={reconcileCase}>Refresh and reconcile case</button>
+              <button type="button" class="workspace-secondary-button" disabled={busy !== null} onclick={reconcileCase}>Refresh and reconcile case</button>
             </div>
           {/if}
           <div class="ticket-comment-actions">

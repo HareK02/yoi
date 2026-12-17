@@ -398,3 +398,50 @@ test("ordinary comment and refresh remain available without resending a lost cas
   await waitFor(() => expect(view.composer.getByText("Comment and case change saved.")).toBeTruthy());
   expect(paths).toEqual([casePath, `${detailPath}/conversation-comments`, detailPath]);
 });
+
+test.each([false, true])("case reads stay independent of a lost comment (initial rejection: %s)", async rejected => {
+  const ticket = initial();
+  const writes: string[] = [];
+  let reads = 0;
+  let key = "";
+  installFetch((path, init) => {
+    if (path.endsWith("/ticket-tags")) return Response.json([]);
+    if (init?.method === "POST") {
+      writes.push(path);
+      if (path === casePath) {
+        key = JSON.parse(String(init.body)).operation_key;
+        if (rejected) return Response.json({ error: "Conflict", message: "PRIVATE", diagnostics: [
+          { code: "ticket_conflict", severity: "error", message: "PRIVATE" },
+        ] }, { status: 409 });
+      }
+      throw new TypeError("lost");
+    }
+    expect(path).toBe(detailPath);
+    if (++reads === 1) return new Response(null, { status: 403 });
+    if (rejected || reads === 2) return Response.json(ticket);
+    const entry = { operation_key: key, action: { action: "close", reason: "unknown" },
+      explanation: "Decision", at: "2026-10-13T00:00:00Z", author: "User", previous_closure_operation_key: null, references: [] };
+    return Response.json({ ...closed(ticket, "Decision"), closure_history: [entry], closure_operation_key: key });
+  });
+  const view = mount(ticket);
+  const button = (name: string) => view.composer.getByRole("button", { name });
+  const refresh = rejected ? "Refresh Ticket and edit draft" : "Refresh and reconcile case";
+  await typeComment(view, "Decision");
+  await fireEvent.click(button("Comment and close"));
+  await waitFor(() => expect(button(refresh)).toHaveProperty("disabled", false));
+  await typeComment(view, "Separate comment");
+  await fireEvent.click(button("Add comment"));
+  await waitFor(() => expect(button("Retry exact comment")).toHaveProperty("disabled", false));
+  const expected = ["403", ...(rejected ? ["case change was rejected"] : ["Ticket history does not confirm", "Comment and case change saved."])];
+  for (const message of expected) {
+    expect(button(refresh)).toHaveProperty("disabled", false);
+    await fireEvent.click(button(refresh));
+    await waitFor(() => expect(view.form.textContent).toContain(message));
+    expect(view.form.textContent).toContain("Workspace API request could not be completed");
+    expect(view.composer.getByRole("textbox", { name: "Comment" })).toHaveProperty("value", "Separate comment");
+    expect(button("Retry exact comment")).toHaveProperty("disabled", false);
+  }
+  expect(view.composer.queryByRole("button", { name: refresh })).toBeNull();
+  expect(reads).toBe(expected.length);
+  expect(writes).toEqual([casePath, `${detailPath}/conversation-comments`]);
+});
