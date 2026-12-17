@@ -52,7 +52,8 @@
   let pendingRemoval = $state.raw<Registration | null>(null);
   const removalLocked = $derived(pendingRemoval !== null && matchesRegistration(pendingRemoval, data.runtimeDetail));
   let hiddenDetail = $state.raw<PageData | null>(null);
-  const unavailable = $derived(hiddenDetail === data);
+  // 表示中の通知の有無とは独立に、取得開始時の認証が失効した遅着詳細を除外する。
+  const unavailable = $derived(hiddenDetail === data || !sameSession(data));
   const title = $derived(unavailable ? 'Runtime' : data.runtimeDetail?.runtime.label ?? data.runtimeId);
   let disposed = false;
   onDestroy(() => { disposed = true; });
@@ -71,12 +72,22 @@
   let connectionError = $state<string | null>(null);
   let fingerprintGeneration = 0;
   const routeFence = new RuntimeTrustRouteFence();
-  let routeGeneration = 0;
+  let previous: PageData | undefined;
 
-  $effect(() => {
-    const nextGeneration = routeFence.enter(data.runtimeId);
-    if (nextGeneration === routeGeneration) return;
-    routeGeneration = nextGeneration;
+  // query遷移や設定保存後も同じcomponentが残る。編集中の値を次の表示へ
+  // 引き継ぐのは、本人・認証参照・登録・管理権限が連続している間だけ。
+  $effect.pre(() => {
+    const from = previous;
+    previous = data;
+    routeFence.enter(data.runtimeId);
+    const sameTarget = from && from.workspaceId === data.workspaceId && from.runtimeId === data.runtimeId;
+    const continuing = sameTarget && sameSession(from) && sameSession(data);
+    const binding = from?.runtimeDetail?.runtime.management.binding?.binding_id;
+    if (continuing && binding && from.runtimeDetail?.trust_key.binding_id === binding &&
+        data.workspace.permissions.manage_runtimes &&
+        matchesRegistration({ workspaceId: from.workspaceId, runtimeId: from.runtimeId, binding }, data.runtimeDetail)) return;
+    if (!sameTarget) busyAction = null;
+    if (!continuing) successMessage = null;
     fingerprintGeneration += 1;
     connectionResult = null;
     connectionError = null;
@@ -85,10 +96,8 @@
     publicKey = '';
     draft = null;
     deleteRuntimeConfirmation = '';
-    busyAction = null;
     fieldError = null;
     requestError = null;
-    successMessage = null;
     replacementFingerprint = null;
     replacementFingerprintError = null;
   });
@@ -231,7 +240,6 @@
       reportDetail('Your session changed. Reload the page.');
       return;
     }
-    if (draft && (!workspace.permissions.manage_runtimes || !matchesRegistration(draft, detail))) draft = null;
     data = { ...source, workspace, runtimeDetail: detail, runtimeDetailError: null };
   }
 
@@ -435,11 +443,12 @@
     // 通知はrouteの再取得・離脱時に破棄し、同一画面での詳細差替えでは残す。
     const source = routeData;
     const unsubscribe = browserSession.subscribe(() => {
-      if (detailAlert && !sameSession(source)) {
+      if (!sameSession(source) && (detailAlert || browserSession.verifiedGeneration !== null)) {
         clearDetailAlert();
         hiddenDetail = untrack(() => data);
       }
     });
+    if (!sameSession(source)) reportDetail('Your session changed. Reload the page.');
     return () => { unsubscribe(); clearDetailAlert(); };
   });
 
@@ -508,18 +517,19 @@
       revealedPublicKey = null;
       return;
     }
-    if (busyAction !== null) return;
+    if (busyAction !== null || !currentResult(data)) return;
+    const source = data;
     const operation = routeFence.capture(data.runtimeId);
     busyAction = 'reveal';
     requestError = null;
     successMessage = null;
     try {
       const response = await revealRuntimeTrustKey(data.workspaceId, operation.runtimeId);
-      if (!isCurrentRoute(operation)) return;
+      if (!currentResult(source)) return;
       revealedPublicKey = response.public_key;
       showPublicKey = true;
     } catch (error) {
-      if (!isCurrentRoute(operation)) return;
+      if (!currentResult(source)) return;
       requestError = error instanceof Error ? error.message : 'Public key reveal failed.';
     } finally {
       if (isCurrentRoute(operation)) busyAction = null;
@@ -527,19 +537,20 @@
   }
 
   async function copyPublicKey(): Promise<void> {
-    if (busyAction !== null) return;
+    if (busyAction !== null || !currentResult(data)) return;
+    const source = data;
     const operation = routeFence.capture(data.runtimeId);
     busyAction = 'copy';
     requestError = null;
     successMessage = null;
     try {
       const response = await revealRuntimeTrustKey(data.workspaceId, operation.runtimeId);
-      if (!isCurrentRoute(operation)) return;
+      if (!currentResult(source)) return;
       await navigator.clipboard.writeText(response.public_key);
-      if (!isCurrentRoute(operation)) return;
+      if (!currentResult(source)) return;
       successMessage = 'Public key copied.';
     } catch (error) {
-      if (!isCurrentRoute(operation)) return;
+      if (!currentResult(source)) return;
       requestError = error instanceof Error
         ? error.message
         : 'The browser could not copy the public key.';

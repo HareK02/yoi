@@ -64,15 +64,23 @@ Deno.test("Runtime trust distinguishes conflict and fresh reads", async () => {
         ["binding-mismatch", 390, "dark"],
         ["whoami-change", 768, "dark"],
         ["navigate", 768, "light"],
+        ["settings-binding", 768, "dark"],
+        ["settings-late", 390, "light"],
+        ["query-reference", 1440, "light"],
       ] as const
     ) {
       const late = scenario === "late-replace" || scenario === "late-revoke";
+      const query = scenario === "query-reference";
+      const saveRefresh = scenario === "settings-binding" ||
+        scenario === "settings-late";
       if (
         before &&
-        (scenario.startsWith("before-") || scenario === "after-change" ||
+        (query || saveRefresh || scenario.startsWith("before-") ||
+          scenario === "after-change" ||
           scenario === "binding-mismatch")
       ) continue;
-      const settings = scenario === "settings" || scenario === "edit-change";
+      const settings = saveRefresh || query || scenario === "settings" ||
+        scenario === "edit-change";
       const context = await browser.newContext({
         viewport: { width, height: 900 },
         colorScheme: theme,
@@ -116,7 +124,8 @@ Deno.test("Runtime trust distinguishes conflict and fresh reads", async () => {
       const replace = scenario === "replace" || scenario === "success" ||
         scenario === "wrong" || scenario === "late-replace" ||
         scenario === "before-replace";
-      const normal = scenario === "replace" || scenario === "revoke" ||
+      const normal = saveRefresh || scenario === "replace" ||
+        scenario === "revoke" ||
         scenario === "settings";
       const gets: string[] = [];
       let reads = 0;
@@ -142,7 +151,7 @@ Deno.test("Runtime trust distinguishes conflict and fresh reads", async () => {
         if (changed && url.pathname.endsWith("/whoami")) {
           checked = true;
           const json = await (await route.fetch()).json();
-          if (scenario !== "reference-change") {
+          if (!query && scenario !== "reference-change") {
             Object.assign(json.actor, { user_id: "b", account_id: "b" });
           }
           json.authentication_reference = "second-session";
@@ -170,7 +179,15 @@ Deno.test("Runtime trust distinguishes conflict and fresh reads", async () => {
         }
         const json = detail();
         if (++reads > 1) {
-          if (!normal) await hold.promise;
+          if (scenario === "settings-late" || (!normal && !query)) {
+            await hold.promise;
+          }
+          if (scenario === "settings-binding") {
+            json.runtime.management.binding.binding_id =
+              json.trust_key
+                .binding_id =
+                "successor";
+          }
           if (
             scenario === "failure" &&
             reads === 2
@@ -237,7 +254,7 @@ Deno.test("Runtime trust distinguishes conflict and fresh reads", async () => {
           await button("Edit Runtime").click();
           await page.getByLabel("Label", { exact: true }).fill("Edited");
         }
-        if (replace) {
+        if (replace || query || scenario === "settings-binding") {
           await page.getByLabel("Runtime public key", { exact: true }).fill(
             `yoi-ed25519-pub:v1:${"A".repeat(43)}`,
           );
@@ -248,6 +265,32 @@ Deno.test("Runtime trust distinguishes conflict and fresh reads", async () => {
           await button("Revoke trust").waitFor();
           await switchAccount();
         }
+        const assertCleared = async () => {
+          await has("SHA256:new");
+          assertEquals(await page.locator("textarea").inputValue(), "");
+          assertEquals(await button("Save Runtime settings").count(), 0);
+          assert(!(await region.innerText()).includes("sha256:66687"));
+        };
+        if (query) {
+          changed = true;
+          await region.locator("a").first().evaluate(
+            (link: HTMLAnchorElement) => {
+              link.href = location.pathname + "?view=detail";
+              link.click();
+            },
+          );
+          await has("Second account");
+          assert(checked);
+          await assertCleared();
+          await capture("fresh");
+          assertEquals(writes, []);
+          continue;
+        }
+        const delayed = scenario === "settings-late"
+          ? page.waitForRequest((r) =>
+            r.method() === "GET" && r.url().endsWith("/runtimes/arcadia")
+          )
+          : null;
         const writing = unsent
           ? null
           : page.waitForRequest((r) =>
@@ -291,7 +334,15 @@ Deno.test("Runtime trust distinguishes conflict and fresh reads", async () => {
           await hidden();
           await capture("session-changed");
           assertEquals(reads, 1);
+        } else if (delayed) {
+          await delayed;
+          await switchAccount();
+          hold.resolve();
+          await notice("Reload the page");
+          await hidden();
+          await capture("retired");
         } else if (normal) {
+          if (scenario === "settings-binding") await assertCleared();
           await has("SHA256:new");
           await has(
             settings
