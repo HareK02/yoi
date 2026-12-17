@@ -41,8 +41,13 @@ pub enum WorkdirReadFailure {
     Provider,
 }
 
-impl From<workdir::WorkdirError> for WorkdirReadFailure {
-    fn from(error: workdir::WorkdirError) -> Self {
+impl From<tools::view_image::BoundedReadError> for WorkdirReadFailure {
+    fn from(error: tools::view_image::BoundedReadError) -> Self {
+        use tools::view_image::BoundedReadError;
+        let error = match error {
+            BoundedReadError::SourceChanged => return Self::Changed,
+            BoundedReadError::Workdir(error) => error,
+        };
         use workdir::{WorkdirError as Error, WorkdirFailureReason as Reason};
         if error.denial_reason().is_some() || error.host_authorization().is_some() {
             return Self::Inaccessible;
@@ -51,7 +56,6 @@ impl From<workdir::WorkdirError> for WorkdirReadFailure {
         match (error.classification_source(), error.failure_reason()) {
             (Error::InvalidArgument(_), Some(Reason::ReadLimitExceeded)) => Self::Limit,
             (Error::Transport(_), Some(Reason::OperationResultMismatch)) => Self::InvalidResponse,
-            (Error::Conflict(_), _) => Self::Changed,
             (
                 Error::Transport(_)
                 | Error::Unavailable(_)

@@ -395,7 +395,7 @@ impl DriveFeature {
                 }
                 let path = WorkdirPath::new(&args.path)
                     .map_err(|_| DriveError::WorkdirRead(WorkdirReadFailure::InvalidPath))?;
-                let bytes = tools::view_image::read_workdir_bytes(
+                let bytes = tools::view_image::read_workdir_bytes_checked(
                     selected.session.as_ref(),
                     path,
                     DRIVE_FILE_MAX_BYTES as usize,

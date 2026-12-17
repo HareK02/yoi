@@ -11,6 +11,7 @@ const PRIVATE: &str = "private-source";
 #[derive(Debug, Clone, Copy)]
 enum Fault {
     None,
+    Exclusive,
     Changed,
     WrongPath,
     Unavailable,
@@ -39,6 +40,7 @@ impl WorkdirSession for Source {
         let mut chunk = self.local.read_bytes(request).await?;
         if chunk.offset > 0 {
             match self.fault {
+                Fault::Exclusive => panic!("exclusive reservation must fence provider access"),
                 Fault::None => (),
                 Fault::Changed => chunk.content_hash[0] ^= 1,
                 Fault::WrongPath => chunk.path = WorkdirPath::new("private-other").unwrap(),
@@ -111,6 +113,16 @@ async fn save(client: Arc<Client>, dir: &TempDir, path: &str, fault: Fault) -> T
             Arc::new(Source { local, fault }),
         )
         .unwrap();
+    let _lease = if matches!(fault, Fault::Exclusive) {
+        Some(
+            router
+                .reserve_exclusive(&WorkdirAttachmentAlias::new("source").unwrap())
+                .await
+                .unwrap(),
+        )
+    } else {
+        None
+    };
     let feature = DriveFeature::new(client, router);
     let (_, definition) = feature
         .tools()
@@ -138,6 +150,7 @@ async fn interrupted_source_reads_disclose_only_safe_causes_and_never_dispatch()
     for (path, fault, reason) in [
         ("private-denied", Fault::None, "source_inaccessible"),
         ("private-missing", Fault::None, "source_inaccessible"),
+        (PRIVATE, Fault::Exclusive, "source_inaccessible"),
         (PRIVATE, Fault::Changed, "source_changed"),
         (PRIVATE, Fault::WrongPath, "source_invalid_response"),
         (PRIVATE, Fault::Unavailable, "source_provider_failure"),
@@ -167,6 +180,7 @@ async fn interrupted_source_reads_disclose_only_safe_causes_and_never_dispatch()
         }
     }
     assert_eq!(inaccessible[0], inaccessible[1]);
+    assert_eq!(inaccessible[0], inaccessible[2]);
     let state = client.0.lock().unwrap();
     assert!(state.requests.is_empty() && state.authorizations.is_empty());
     assert!(state.uploads.is_empty());

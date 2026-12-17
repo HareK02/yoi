@@ -192,7 +192,7 @@ impl DriveClientFailureReason {
             Self::SourceInaccessible => "the Workdir source could not be accessed for reading",
             Self::SourceInvalidPath => "the Workdir source requires a logical relative path",
             Self::SourceReadLimit => "the Workdir source exceeds the 16 MiB upload limit",
-            Self::SourceChanged => "the Workdir source changed during the read",
+            Self::SourceChanged => "the Workdir source size or hash changed between read chunks",
             Self::SourceInvalidResponse => "the Workdir provider returned inconsistent read data",
             Self::SourceProviderFailure => {
                 "the Workdir provider could not complete the source read"
