@@ -930,10 +930,73 @@ mod tests {
     fn ticket_list_distinguishes_closed_rejections_without_echoing_received_text() {
         let auth = r#"{"error":"Unauthorized","message":"authentication required"}"#;
         let host = r#"{"error":"Unauthorized","message":"private","authorization":{"classification":"denied","reason":"replay","verification":"request_verified","request_ref":"01968f08-2122-7000-8000-000000000001"}}"#;
+        let contradictory = host.replace("replay", "invalid_signature");
+        let signature = contradictory.replace("request_verified", "unverified");
+        let expired = host
+            .replace("replay", "expired")
+            .replace("request_verified", "signature_verified");
+        let denied = host
+            .replace("Unauthorized", "Host authorization failed")
+            .replace("replay", "host_authorization_denied");
         let inconsistent = host.replace("request_verified", "unverified");
         let json = "application/json; charset=utf-8";
         for (status, media, body, expected) in [
             ("401 Unauthorized", json, auth, "yoi login"),
+            (
+                "401 Unauthorized",
+                "application/json; charset=utf-8, text/html",
+                auth,
+                "unsupported",
+            ),
+            (
+                "401 Unauthorized",
+                "application/json; charset=",
+                auth,
+                "unsupported",
+            ),
+            (
+                "401 Unauthorized",
+                json,
+                r#"[null,null,"Unauthorized","authentication required",[],null]"#,
+                "malformed",
+            ),
+            (
+                "403 Forbidden",
+                json,
+                r#"[null,null,"Forbidden","Workspace membership required",[],null]"#,
+                "malformed",
+            ),
+            (
+                "401 Unauthorized",
+                json,
+                r#"{"error":"Unauthorized","message":"private","authorization":["denied","replay","request_verified","01968f08-2122-7000-8000-000000000001"]}"#,
+                "malformed",
+            ),
+            (
+                "401 Unauthorized",
+                json,
+                contradictory.as_str(),
+                "cause unverified",
+            ),
+            (
+                "401 Unauthorized",
+                json,
+                signature.as_str(),
+                "invalid_signature (unverified)",
+            ),
+            (
+                "401 Unauthorized",
+                json,
+                expired.as_str(),
+                "expired (signature_verified)",
+            ),
+            (
+                "403 Forbidden",
+                json,
+                denied.as_str(),
+                "host_authorization_denied (request_verified)",
+            ),
+            ("403 Forbidden", json, host, "cause unverified"),
             (
                 "401 Unauthorized",
                 json,
@@ -992,6 +1055,9 @@ mod tests {
             handle.join().unwrap();
             assert!(text.contains(&status[..3]) && text.contains(expected));
             assert_eq!(text.contains("login"), expected == "yoi login");
+            if matches!(expected, "cause unverified" | "malformed") {
+                assert!(!text.contains("01968f08") && !text.contains("request_verified"));
+            }
             assert!(!text.contains("private") && !text.contains("SQLite"));
         }
     }

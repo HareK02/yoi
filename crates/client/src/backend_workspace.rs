@@ -14,7 +14,7 @@ use server_api::{
 use std::fmt;
 
 mod access_error;
-pub(crate) use access_error::{display_repository, display_worker_create};
+pub(crate) use access_error::{check_access_error, display_repository, display_worker_create};
 
 const DEFAULT_WORKSPACE_LIMIT: usize = 200;
 
@@ -131,7 +131,9 @@ pub(crate) fn server_api_client(
         .authorizer(ServerBearerAuthorizer::new(backend))
         .response_body_limit(SERVER_RESPONSE_LIMIT)
         .build()
-        .map(|client| client.check_error_media_for(&[401, 403]))
+        .map(|client| {
+            client.with_error_response_check(crate::backend_workspace::check_access_error)
+        })
         .map_err(|error| BackendWorkspaceClientError::InvalidTarget(error.to_string()))
 }
 

@@ -347,7 +347,9 @@ fn runtime_server_api_client(
         })
         .response_body_limit(WORKER_SESSION_RESPONSE_LIMIT)
         .build()
-        .map(|client| client.check_error_media_for(&[401, 403]))
+        .map(|client| {
+            client.with_error_response_check(crate::backend_workspace::check_access_error)
+        })
         .map_err(|error| BackendRuntimeClientError::Protocol(error.to_string()))
 }
 

@@ -498,6 +498,10 @@ pub trait HttpClientError: Sized {
     fn decode_error(response: &ReceivedResponse) -> Result<Self, ClientFailure>;
 }
 
+/// Per-client validation before the route's error codec. The media list includes JSON
+/// and any additional error media types declared by this operation.
+pub type ErrorResponseCheck = fn(&ReceivedResponse, &[&str]) -> Result<(), ClientFailure>;
+
 /// Response received under the configured byte limit. Its content is always redacted in Debug.
 pub struct ReceivedResponse {
     status: StatusCode,
@@ -535,25 +539,6 @@ impl ReceivedResponse {
                 status: self.status.as_u16(),
                 name,
             })
-    }
-
-    pub fn require_error_media(&self, declared: &[&str]) -> Result<(), ClientFailure> {
-        let media = self
-            .content_type()?
-            .split(';')
-            .next()
-            .unwrap_or_default()
-            .trim();
-        if declared
-            .iter()
-            .any(|value| media.eq_ignore_ascii_case(value))
-        {
-            Ok(())
-        } else {
-            Err(ClientFailure::UnsupportedErrorResponse {
-                status: self.status.as_u16(),
-            })
-        }
     }
 
     /// Decode without promoting received data to a public projection or execution result.

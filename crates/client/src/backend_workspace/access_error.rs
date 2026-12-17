@@ -8,6 +8,115 @@ use server_api::{
 use std::fmt;
 use workdir::authorization::HostAuthorizationClassification;
 
+// The production JSON producers send UTF-8, optionally labelled as such.
+// Do not discard a second media value, an ambiguous charset or trailing junk.
+fn declared_media(content_type: &str, declared: &[&str]) -> bool {
+    let mut parts = content_type.split(';').map(str::trim_ascii);
+    let media = parts.next().unwrap_or_default();
+    if !declared
+        .iter()
+        .any(|value| media.eq_ignore_ascii_case(value))
+    {
+        return false;
+    }
+    match (parts.next(), parts.next()) {
+        (None, None) => true,
+        (Some(parameter), None) => {
+            parameter.eq_ignore_ascii_case("charset=utf-8")
+                || parameter.eq_ignore_ascii_case("charset=\"utf-8\"")
+        }
+        _ => false,
+    }
+}
+
+// Serde also accepts positional sequences for named structs. Verify object
+// shapes without replacing the domain decoder (including its duplicate checks)
+// or building a second tree containing arbitrary response text.
+#[derive(serde::Deserialize)]
+struct ErrorShape {
+    #[serde(rename = "authorization")]
+    _authorization: Option<std::collections::BTreeMap<String, serde::de::IgnoredAny>>,
+    #[serde(rename = "yoi_failure")]
+    _failure: Option<std::collections::BTreeMap<String, serde::de::IgnoredAny>>,
+    #[serde(rename = "yoi_startup")]
+    _startup: Option<std::collections::BTreeMap<String, serde::de::IgnoredAny>>,
+}
+
+pub(crate) fn check_access_error(
+    response: &server_api::client_support::ReceivedResponse,
+    declared: &[&str],
+) -> Result<(), server_api::client_support::ClientFailure> {
+    use server_api::client_support::ClientFailure;
+    let status = response.status().as_u16();
+    if !matches!(status, 401 | 403) {
+        return Ok(());
+    }
+    if !declared_media(response.content_type()?, declared) {
+        return Err(ClientFailure::UnsupportedErrorResponse { status });
+    }
+    let bytes = response.body();
+    if !bytes.trim_ascii_start().starts_with(b"{")
+        || serde_json::from_slice::<ErrorShape>(bytes).is_err()
+    {
+        return Err(ClientFailure::ErrorResponseDecode { status });
+    }
+    Ok(())
+}
+
+// RuntimeRequestProofError advances through these stages in runtime_request;
+// only the subsequent operation check can emit the separate 403 Host denial.
+fn public_host_denial(
+    status: u16,
+    code: &str,
+    host: workdir::authorization::HostAuthorizationFailure,
+) -> bool {
+    use workdir::authorization::{
+        HostAuthorizationReason as R, HostAuthorizationVerification as V,
+    };
+    if host.classification != HostAuthorizationClassification::Denied
+        || !host.is_consistent()
+        || host.request_ref.is_none()
+    {
+        return false;
+    }
+    match (status, code, host.verification) {
+        (401, "Unauthorized", V::Unverified) => matches!(
+            host.reason,
+            R::Invalid
+                | R::InvalidFormat
+                | R::InvalidEncoding
+                | R::MalformedClaims
+                | R::InvalidRuntimePublicKey
+                | R::InvalidSignature
+                | R::RuntimeTrustMissingOrRevoked
+        ),
+        (401, "Unauthorized", V::SignatureVerified) => matches!(
+            host.reason,
+            R::IssuerMismatch
+                | R::AudienceMismatch
+                | R::WorkspaceMismatch
+                | R::WorkerMismatch
+                | R::PermissionMismatch
+                | R::MethodMismatch
+                | R::PathMismatch
+                | R::BodyDigestMismatch
+                | R::IssuedInFuture
+                | R::Expired
+        ),
+        (401, "Unauthorized", V::RequestVerified) => matches!(
+            host.reason,
+            R::Replay
+                | R::VerificationTimeOutOfRange
+                | R::WorkerCatalogMembership
+                | R::WorkerSingletonAuthorityDenied
+        ),
+        (403, "Host authorization failed", V::Unverified | V::RequestVerified) => {
+            host.reason == R::HostDenied
+        }
+        _ => false,
+    }
+}
+
 // The outer Workspace dispatcher sends fixed JSON rejections, not a typed
 // credential verdict. Match only complete known tuples, never substrings. A
 // wording change must lose the hint rather than print received prose.
@@ -72,12 +181,7 @@ fn repository_reason(
         return f.write_str(UNKNOWN);
     }
     if let Some(host) = error.authorization {
-        if !matches!(
-            (status, error.error.as_str()),
-            (401, "Unauthorized") | (403, "Host authorization failed")
-        ) || host.classification != HostAuthorizationClassification::Denied
-            || !host.is_consistent()
-        {
+        if !public_host_denial(status, &error.error, host) {
             return f.write_str(UNKNOWN);
         }
         write!(
