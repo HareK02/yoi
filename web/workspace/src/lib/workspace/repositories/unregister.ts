@@ -10,52 +10,26 @@ export type PendingUnregister = {
   request: UnregisterWorkspaceRepositoryRequest;
 };
 
-export type UnregisterOutcome =
-  | UnregisterWorkspaceRepositoryResponse["outcome"]
-  | "denied"
-  | "rejected";
-type LocalRecord = PendingUnregister & { observed?: UnregisterOutcome };
-
-export type UnregisterStorage = Pick<
-  Storage,
-  "getItem" | "setItem" | "removeItem"
->;
 const storageKey = (workspaceId: string) =>
   `yoi.repository-unregister.v1:${workspaceId}`;
 
-// 先行操作の上書きや別世代の清掃を避ける。storage は照会結果でも送信許可でもない。
-export function savePendingUnregister(
-  storage: UnregisterStorage,
-  operation: PendingUnregister,
-): void {
+// 再読込に備えた既存の1枠だけを使う。別の操作を上書きせず、例外を送信や結果に伝えない。
+export function savePendingUnregister(operation: PendingUnregister): void {
   const key = storageKey(operation.workspaceId);
-  if (storage.getItem(key) !== null) throw new Error();
-  storage.setItem(key, JSON.stringify(operation));
-  if (storage.getItem(key) !== JSON.stringify(operation)) throw new Error();
+  try {
+    if (sessionStorage.getItem(key) === null) {
+      sessionStorage.setItem(key, JSON.stringify(operation));
+    }
+  } catch { /* この画面内の重複防止はstorageに依存しない。 */ }
 }
 
-// 清掃不能・遷移中の再入に備え、元要求に表示用の分類だけを書き添える。
-export function recordUnregisterOutcome(
-  storage: UnregisterStorage,
-  operation: PendingUnregister,
-  observed: UnregisterOutcome,
-): void {
+export function clearPendingUnregister(operation: PendingUnregister): void {
   const key = storageKey(operation.workspaceId);
-  if (storage.getItem(key) !== JSON.stringify(operation)) throw new Error();
-  storage.setItem(key, JSON.stringify({ ...operation, observed }));
-}
-
-export function clearPendingUnregister(
-  storage: UnregisterStorage,
-  operation: PendingUnregister,
-  observed: UnregisterOutcome,
-): void {
-  const key = storageKey(operation.workspaceId);
-  if (storage.getItem(key) !== JSON.stringify({ ...operation, observed })) {
-    throw new Error();
-  }
-  storage.removeItem(key);
-  if (storage.getItem(key) !== null) throw new Error();
+  try {
+    if (sessionStorage.getItem(key) === JSON.stringify(operation)) {
+      sessionStorage.removeItem(key);
+    }
+  } catch { /* 一致した応答を清掃失敗で覆さない。 */ }
 }
 
 export function validUnregisterId(value: unknown): value is string {
@@ -63,35 +37,30 @@ export function validUnregisterId(value: unknown): value is string {
     new TextEncoder().encode(value).length <= 128 && !/\p{Cc}/u.test(value);
 }
 
-export function loadPendingUnregister(
-  storage: UnregisterStorage,
-  workspaceId: string,
-): LocalRecord | null {
-  const saved = storage.getItem(storageKey(workspaceId));
-  if (saved === null) return null;
-  if (saved.length > 4096) throw new Error();
-  const value = JSON.parse(saved);
-  if (
-    !value || value.workspaceId !== workspaceId ||
-    typeof value.repositoryKey !== "string" ||
-    !/^[a-z0-9](?:[a-z0-9-]{0,62}[a-z0-9])?$/.test(value.repositoryKey) ||
-    !validUnregisterId(value.request?.expected_registration_id) ||
-    !validUnregisterId(value.request?.operation_key) ||
-    (value.observed !== undefined &&
-      !["denied", "rejected", "blocked", "conflict", "unregistered"].includes(
-        value.observed,
-      )) ||
-    Object.keys(value).some((k) =>
-      !["workspaceId", "repositoryKey", "request", "observed"].includes(k)
-    ) ||
-    Object.keys(value.request).sort().join() !==
-      "expected_registration_id,operation_key"
-  ) {
-    throw new Error(
-      "Saved unregister request is invalid. Do not submit a new request; reconcile the earlier operation with your Workspace administrator.",
-    );
-  }
-  return value;
+// 旧版の結果付き記録は保留ではない。保存値から表示・送信要求を復元しない。
+export function savedUnregisterTarget(workspaceId: string): string | null {
+  try {
+    const raw = sessionStorage.getItem(storageKey(workspaceId));
+    if (!raw || raw.length > 4096) return null;
+    const value = JSON.parse(raw);
+    if (
+      value?.workspaceId === workspaceId &&
+      typeof value.repositoryKey === "string" &&
+      value.observed === undefined &&
+      validUnregisterId(value.request?.operation_key) &&
+      validUnregisterId(value.request.expected_registration_id)
+    ) {
+      return unregisterTarget(
+        value.repositoryKey,
+        value.request.expected_registration_id,
+      );
+    }
+  } catch { /* 読めない記録は対象を特定できない。 */ }
+  return null;
+}
+
+export function unregisterTarget(key: string, registration: string): string {
+  return JSON.stringify([key, registration]);
 }
 
 const blockerActions: Record<RepositoryUnregisterBlocker, string> = {
@@ -112,22 +81,6 @@ export function unregisterBlockerAction(
   blocker: RepositoryUnregisterBlocker,
 ): string {
   return blockerActions[blocker];
-}
-
-const completionNotices = new Map<string, string>();
-
-// A one-shot SPA handoff from a confirmed matching receipt, never URL/query
-// content or an inferred absence in the list. The list itself is reloaded.
-export function recordUnregisteredNotice(
-  workspaceId: string,
-  repositoryKey: string,
-): void {
-  completionNotices.set(workspaceId, repositoryKey);
-}
-export function takeUnregisteredNotice(workspaceId: string): string | null {
-  const key = completionNotices.get(workspaceId) ?? null;
-  completionNotices.delete(workspaceId);
-  return key;
 }
 
 export function unregisterResponseMatches(
