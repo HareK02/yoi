@@ -12,7 +12,6 @@ use manifest::plugin::{
     read_plugin_directory, read_plugin_package_file, write_plugin_package_file,
 };
 use serde::Serialize;
-use sha2::{Digest, Sha256};
 
 type Result<T> = std::result::Result<T, Box<dyn Error>>;
 
@@ -493,12 +492,8 @@ fn build_new_report(
     write: impl FnMut(&Path, &[u8]) -> io::Result<()>,
 ) -> Result<NewReport> {
     let (template_name, resources) = embedded_template_resources(template)?;
-    // Pin the comparison to this invocation's embedded bytes. Do not reopen
-    // arbitrary destination entries (including links) to diagnose a write.
-    let mut plan = Vec::new();
     for resource in resources {
-        let path = resource.path;
-        if path.split('/').any(|part| {
+        if resource.path.split('/').any(|part| {
             part.is_empty()
                 || matches!(part, "." | "..")
                 || !part
@@ -507,30 +502,38 @@ fn build_new_report(
         }) {
             return Err("unsafe embedded plugin template path".into());
         }
-        plan.push(ResourceReport {
-            path,
-            contents: resource.contents,
-            expected_bytes: resource.contents.len(),
-            expected_sha256: Sha256::digest(resource.contents)
-                .iter()
-                .map(|b| format!("{b:02x}"))
-                .collect(),
-            status: WriteStatus::NotStarted,
-        });
     }
-    let failure = materialize_template(destination, &mut plan, write).err();
-    let files = plan
+    let failure = materialize_template(destination, resources, write).err();
+    let created_count = failure
+        .as_ref()
+        .map_or(resources.len(), |f| f.created_count);
+    let files = resources[..created_count]
         .iter()
-        .filter(|entry| entry.status == WriteStatus::Created)
         .map(|entry| entry.path)
         .collect();
+    // Derive the failure report from this invocation's progress, without reopening output files.
+    let diagnostics = failure.as_ref().map_or_else(Vec::new, |failure| {
+        resources
+            .iter()
+            .enumerate()
+            .map(|(index, resource)| ResourceReport {
+                path: resource.path,
+                status: if index < created_count {
+                    WriteStatus::Created
+                } else if index == created_count && failure.stage == NewStage::Write {
+                    WriteStatus::WriteUnknown
+                } else {
+                    WriteStatus::NotStarted
+                },
+            })
+            .collect()
+    });
     Ok(NewReport {
         command: "new",
         template: template_name,
         files,
-        resources: plan,
+        resources: diagnostics,
         safety: AuthoringSafetyReport::default(),
-        reconciliation: "At the original destination, compare each listed regular file read-only by byte length and SHA-256, only within current permissions. Do not follow links, regenerate, overwrite or delete. Leave inaccessible or unsafe entries unknown. Current matches do not prove who wrote them; write_unknown may include partial writes.",
         next_steps: if failure.is_none() {
             new_next_steps(template_name)
         } else {
@@ -576,9 +579,10 @@ fn embedded_template_resources(
 
 fn prepare_destination(destination: &Path) -> std::result::Result<(), NewFailure> {
     let reject = |reason| NewFailure {
-        stage: "destination_check",
+        stage: NewStage::DestinationCheck,
         path: None,
         reason,
+        created_count: 0,
     };
     let check_error = |error: io::Error| reject(error.kind().to_string());
     if destination.as_os_str().is_empty() {
@@ -588,9 +592,10 @@ fn prepare_destination(destination: &Path) -> std::result::Result<(), NewFailure
         Ok(metadata) => metadata,
         Err(error) if error.kind() == io::ErrorKind::NotFound => {
             fs::create_dir_all(destination).map_err(|error| NewFailure {
-                stage: "create_destination",
+                stage: NewStage::CreateDestination,
                 path: None,
                 reason: error.kind().to_string(),
+                created_count: 0,
             })?;
             // Successful creation can resolve to an existing directory (e.g. missing/..).
             fs::symlink_metadata(destination).map_err(check_error)?
@@ -617,24 +622,23 @@ fn write_resource(path: &Path, contents: &[u8]) -> io::Result<()> {
 
 fn materialize_template(
     destination: &Path,
-    plan: &mut [ResourceReport],
+    resources: &[PluginTemplateResource],
     mut write: impl FnMut(&Path, &[u8]) -> io::Result<()>,
 ) -> std::result::Result<(), NewFailure> {
     prepare_destination(destination)?;
-    for entry in plan {
+    for (index, entry) in resources.iter().enumerate() {
         let path = destination.join(entry.path);
         let failure = |stage, error: io::Error| NewFailure {
             stage,
             path: Some(entry.path),
             reason: error.kind().to_string(),
+            created_count: index,
         };
         if let Some(parent) = path.parent() {
-            fs::create_dir_all(parent).map_err(|e| failure("create_parent", e))?;
+            fs::create_dir_all(parent).map_err(|e| failure(NewStage::CreateParent, e))?;
         }
         // An I/O error after opening the file may leave any prefix behind.
-        entry.status = WriteStatus::WriteUnknown;
-        write(&path, entry.contents.as_bytes()).map_err(|e| failure("write", e))?;
-        entry.status = WriteStatus::Created;
+        write(&path, entry.contents.as_bytes()).map_err(|e| failure(NewStage::Write, e))?;
     }
     Ok(())
 }
@@ -740,27 +744,16 @@ fn render_new_human(report: &NewReport) -> Result<String> {
             out,
             "plugin template {} failed at {} {}: {}",
             report.template,
-            failure.stage,
+            <&str>::from(failure.stage),
             failure.path.unwrap_or("(destination)"),
             failure.reason
         )?;
-    } else {
-        writeln!(out, "created plugin template {}", report.template)?;
-    }
-    for entry in &report.resources {
-        writeln!(
-            out,
-            "  - {} {} expected_bytes={} expected_sha256={}",
-            entry.path,
-            <&str>::from(entry.status),
-            entry.expected_bytes,
-            entry.expected_sha256
-        )?;
-    }
-    writeln!(out, "{}", report.reconciliation)?;
-    if report.failure.is_some() {
+        for entry in &report.resources {
+            writeln!(out, "  - {} {}", entry.path, <&str>::from(entry.status))?;
+        }
         return Ok(out);
     }
+    writeln!(out, "created plugin template {}", report.template)?;
     writeln!(
         out,
         "safety: no network; embedded template only; no secrets generated"
@@ -887,27 +880,45 @@ struct NewReport {
     command: &'static str,
     template: &'static str,
     files: Vec<&'static str>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
     resources: Vec<ResourceReport>,
     failure: Option<NewFailure>,
-    reconciliation: &'static str,
     safety: AuthoringSafetyReport,
     next_steps: Vec<String>,
 }
 
 #[derive(Serialize)]
 struct NewFailure {
-    stage: &'static str,
+    stage: NewStage,
     path: Option<&'static str>,
     reason: String,
+    #[serde(skip)]
+    created_count: usize,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Serialize)]
+#[serde(into = "&'static str")]
+enum NewStage {
+    DestinationCheck,
+    CreateDestination,
+    CreateParent,
+    Write,
+}
+
+impl From<NewStage> for &'static str {
+    fn from(stage: NewStage) -> Self {
+        match stage {
+            NewStage::DestinationCheck => "destination_check",
+            NewStage::CreateDestination => "create_destination",
+            NewStage::CreateParent => "create_parent",
+            NewStage::Write => "write",
+        }
+    }
 }
 
 #[derive(Serialize)]
 struct ResourceReport {
-    #[serde(skip)]
-    contents: &'static str,
     path: &'static str,
-    expected_bytes: usize,
-    expected_sha256: String,
     status: WriteStatus,
 }
 
@@ -1656,7 +1667,7 @@ mod tests {
     fn empty_destination_cannot_default_to_the_working_directory() {
         // Exercise only preflight: even a regression must not write in the test process cwd.
         let failure = prepare_destination(Path::new("")).unwrap_err();
-        assert_eq!(failure.stage, "destination_check");
+        assert_eq!(failure.stage, NewStage::DestinationCheck);
     }
 
     #[test]
@@ -1667,7 +1678,7 @@ mod tests {
             fs::write(&marker, "preserve").unwrap();
             let destination = dir.path().join("missing/..");
             let report = build_new_report(template, &destination, write_resource).unwrap();
-            assert_eq!(report.failure.unwrap().stage, "destination_check");
+            assert_eq!(report.failure.unwrap().stage, NewStage::DestinationCheck);
             for entry in report.resources {
                 assert!(entry.status == WriteStatus::NotStarted);
                 assert!(!dir.path().join(entry.path).try_exists().unwrap());
@@ -1728,7 +1739,8 @@ mod tests {
                 for text in [&human, &output] {
                     assert!(!text.contains(dir.path().to_str().unwrap()));
                     assert!(!text.contains("private detail"));
-                    assert!(text.contains("read-only"));
+                    assert!(!text.contains("expected_sha256"));
+                    assert!(!text.contains("compare each listed regular file"));
                     assert!(!text.contains("cargo build"));
                 }
                 let json: serde_json::Value = serde_json::from_str(&output).unwrap();
@@ -1743,11 +1755,11 @@ mod tests {
                         _ => "not_started",
                     };
                     let entry = &json["resources"][index];
-                    assert_eq!(entry["status"], status);
-                    assert_eq!(entry["path"], resource.path);
+                    assert_eq!(
+                        *entry,
+                        serde_json::json!({"path": resource.path, "status": status})
+                    );
                     assert!(human.contains(&format!("{} {status}", resource.path)));
-                    assert!(human.contains(entry["expected_sha256"].as_str().unwrap()));
-                    assert_eq!(entry["expected_bytes"], resource.contents.len());
                     let file = dir.path().join(resource.path);
                     match index {
                         0 => assert_eq!(fs::read(file).unwrap(), resource.contents.as_bytes()),
@@ -1758,6 +1770,27 @@ mod tests {
                     }
                 }
             }
+        }
+    }
+
+    #[test]
+    fn file_created_after_preflight_is_not_overwritten() {
+        for template in ["rust-component-tool", "rust-component-https-tool"] {
+            let dir = tempdir().unwrap();
+            let (_, resources) = embedded_template_resources(template).unwrap();
+            let occupied = dir.path().join(resources[1].path);
+            let report = build_new_report(template, dir.path(), |path, bytes| {
+                if path == occupied {
+                    write_resource(path, b"concurrent file")?;
+                }
+                write_resource(path, bytes)
+            })
+            .unwrap();
+            let failure = report.failure.unwrap();
+            assert_eq!(failure.stage, NewStage::Write);
+            assert_eq!(failure.path, Some(resources[1].path));
+            assert_eq!(report.files, [resources[0].path]);
+            assert_eq!(fs::read(occupied).unwrap(), b"concurrent file");
         }
     }
 
@@ -1785,13 +1818,11 @@ mod tests {
             let report: serde_json::Value = serde_json::from_str(&rendered).unwrap();
             assert_eq!(report["template"], template);
             assert!(report["failure"].is_null());
-            assert!(
-                report["resources"]
-                    .as_array()
-                    .unwrap()
-                    .iter()
-                    .all(|entry| entry["status"] == "created")
-            );
+            assert!(report.get("resources").is_none());
+            assert!(report.get("reconciliation").is_none());
+            let (_, resources) = embedded_template_resources(template).unwrap();
+            let paths: Vec<_> = resources.iter().map(|r| r.path).collect();
+            assert_eq!(report["files"], serde_json::json!(paths));
             assert!(destination.join("plugin.toml").is_file());
             assert!(destination.join("src/lib.rs").is_file());
             assert!(!destination.join("plugin.component.wasm").exists());

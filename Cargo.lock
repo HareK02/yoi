@@ -7561,7 +7561,6 @@ dependencies = [
  "server-api",
  "session-analytics",
  "session-store",
- "sha2 0.11.0",
  "standalone",
  "tempfile",
  "ticket",
