@@ -106,6 +106,13 @@
           canonicalSshHostname(observation.hostname) !== endpoint.hostname) {
           return { kind: 'unknown', explanation: 'Response did not match the connection test.' };
         }
+        const keys = observation.candidates.map(candidate => candidate.host_key.trim());
+        if (keys.length === 0 || new Set(keys).size !== keys.length ||
+          observation.expected_host_key_fingerprint?.trim() === '' ||
+          observation.candidates.some(candidate => !candidate.algorithm.trim() ||
+            !candidate.host_key.trim() || !candidate.fingerprint.trim())) {
+          return { kind: 'unknown', explanation: 'Response does not identify usable, distinct SSH host key candidates.' };
+        }
         if (observation.trust_state === 'verified' && !observation.candidates.some(candidate =>
           candidate.fingerprint === observation.expected_host_key_fingerprint)) {
           return { kind: 'unknown', explanation: 'Response does not identify a matching observed key.' };

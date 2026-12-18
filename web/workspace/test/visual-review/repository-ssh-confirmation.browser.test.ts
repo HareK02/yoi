@@ -1,7 +1,10 @@
 /// <reference lib="dom" />
 import { assert, assertEquals } from "jsr:@std/assert@1.0.19";
 import { chromium } from "npm:playwright@1.59.1";
-import type { RepositorySshHostTrustConfirmation } from "../../src/lib/generated/repository-api.ts";
+import type {
+  RepositorySshConnectionProbeResponse,
+  RepositorySshHostTrustConfirmation,
+} from "../../src/lib/generated/repository-api.ts";
 
 // Built SvelteKit page in Chromium; every API response comes from this
 // loopback fixture. No real authentication, ssh-keyscan, or persistence.
@@ -35,12 +38,13 @@ Deno.test("Repository SSH confirmation displays only its current matched receipt
   const when = "2026-01-01T00:00:00Z";
   let permitted = true;
   let observedVerified = false;
-  let otherEndpoint: { hostname?: string; port?: number } = {};
+  let probeOverride: Partial<RepositorySshConnectionProbeResponse> = {};
   let mode:
     | "match"
     | "reject"
     | "denied"
     | "bad403"
+    | "unrelated"
     | "bare409"
     | "broken"
     | "oversized"
@@ -202,10 +206,10 @@ Deno.test("Repository SSH confirmation displays only its current matched receipt
         probes++;
         return Response.json({
           ...common,
-          ...otherEndpoint,
           trust_state: observedVerified ? "verified" : "untrusted",
           expected_host_key_fingerprint: observedVerified ? candidates[0].fingerprint : null,
           candidates,
+          ...probeOverride,
         });
       }
       if (req.method !== "PUT") return new Response(null, { status: 405 });
@@ -235,6 +239,15 @@ Deno.test("Repository SSH confirmation displays only its current matched receipt
           message: marker,
           diagnostics: [
             { code: "repository_ssh_manage_secrets_denied", message: marker, severity: "error" },
+          ],
+        }, { status: 403 });
+      }
+      if (mode === "unrelated") {
+        return Response.json({
+          error: "Forbidden",
+          message: marker,
+          diagnostics: [
+            { code: "ticket_post_projection_unavailable", message: marker, severity: "error" },
           ],
         }, { status: 403 });
       }
@@ -409,6 +422,11 @@ Deno.test("Repository SSH confirmation displays only its current matched receipt
           ["cut", "could not be read completely", "workspace_id"],
           ["lost", "No response was received", "workspace_id"],
           ["bad403", "save outcome is unknown", "workspace_id"],
+          [
+            "unrelated",
+            "HTTP 403: the reason for this SSH operation could not be confirmed",
+            "workspace_id",
+          ],
           ["bare409", "save outcome is unknown", "workspace_id"],
           ["denied", "Current Workspace permission", "workspace_id"],
           ["reject", "confirmation was rejected", "workspace_id"],
@@ -429,6 +447,15 @@ Deno.test("Repository SSH confirmation displays only its current matched receipt
           0,
         );
         assertEquals(await confirm.count(), 0);
+        if (kind === "unrelated") {
+          await shown("save outcome is unknown");
+          await capture("after-unrelated-diagnostic");
+          assertEquals(
+            await section.getByText("The edit transaction succeeded", { exact: false }).count(),
+            0,
+          );
+          assertEquals(await section.getByText("Ticket detail", { exact: false }).count(), 0);
+        }
         if (kind === "denied") {
           await shown("confirmation was rejected");
           assertEquals(
@@ -451,7 +478,7 @@ Deno.test("Repository SSH confirmation displays only its current matched receipt
       const beforeInspection = puts;
       observedVerified = true;
       for (const endpoint of [{ hostname: "other.example.test" }, { port: 2222 }]) {
-        otherEndpoint = endpoint;
+        probeOverride = endpoint;
         await check.click();
         await shown("Response did not match the connection test.");
         assertEquals(await section.getByRole("radio").count(), 0);
@@ -463,12 +490,45 @@ Deno.test("Repository SSH confirmation displays only its current matched receipt
           0,
         );
       }
-      otherEndpoint = { hostname: "REPO.example.test." };
+      probeOverride = { hostname: "REPO.example.test." };
       await check.click();
       await shown("does not confirm a previous save request");
       assertEquals(puts, beforeInspection);
       observedVerified = false;
-      otherEndpoint = {};
+      const invalidObservations = [
+        {
+          trust_state: "verified",
+          expected_host_key_fingerprint: "",
+          candidates: [{ algorithm: "", host_key: "", fingerprint: "" }],
+        },
+        {
+          trust_state: "verified",
+          expected_host_key_fingerprint: " ",
+          candidates: [{ ...candidates[0], fingerprint: " " }],
+        },
+        { candidates: [{ ...candidates[0], algorithm: " " }] },
+        { candidates: [{ ...candidates[0], host_key: " " }] },
+        { candidates: [candidates[0], { ...candidates[1], host_key: candidates[0].host_key }] },
+      ] satisfies Partial<RepositorySshConnectionProbeResponse>[];
+      const beforeInvalid = [probes, puts];
+      for (const invalid of invalidObservations) {
+        probeOverride = invalid;
+        await check.click();
+        await shown("Response does not identify usable, distinct SSH host key candidates.");
+        if (invalid === invalidObservations[0]) await capture("after-invalid-candidates");
+        assertEquals(await section.getByRole("radio").count(), 0);
+        assertEquals(await confirm.count(), 0);
+        assertEquals(
+          await section.getByText("does not confirm a previous save request", { exact: false })
+            .count(),
+          0,
+        );
+      }
+      assertEquals([probes, puts], [
+        beforeInvalid[0] + invalidObservations.length,
+        beforeInvalid[1],
+      ]);
+      probeOverride = {};
       for (const change of ["runtime", "navigation", "permission"]) {
         hold = Promise.withResolvers();
         entered = Promise.withResolvers();

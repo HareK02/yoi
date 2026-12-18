@@ -123,15 +123,19 @@ export async function requestSshConnection<T>(
   if (!response.ok) {
     const failure = await receiveHttpFailure(response, RESPONSE_LIMIT);
     const code = failure.kind === "diagnostic" ? failure.code : null;
+    const kind = code === "repository_ssh_manage_secrets_denied"
+      ? "denied"
+      : code === "repository_ssh_host_key_not_observed" ||
+          code === "repository_ssh_connection_test_not_applicable" ||
+          code === "repository_ssh_host_key_changed"
+      ? "rejected"
+      : "unknown";
     return {
-      kind: code === "repository_ssh_manage_secrets_denied"
-        ? "denied"
-        : code === "repository_ssh_host_key_not_observed" ||
-            code === "repository_ssh_connection_test_not_applicable" ||
-            code === "repository_ssh_host_key_changed"
-        ? "rejected"
-        : "unknown",
-      explanation: describeHttpFailure(failure, "SSH connection"),
+      kind,
+      explanation: kind === "unknown" &&
+          (failure.kind === "diagnostic" || failure.kind === "problem")
+        ? `HTTP ${failure.status}: the reason for this SSH operation could not be confirmed.`
+        : describeHttpFailure(failure, "SSH connection"),
     };
   }
   if (
