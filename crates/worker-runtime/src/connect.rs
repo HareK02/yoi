@@ -501,6 +501,16 @@ fn describe(enrollment: &RuntimeEnrollment, output: &mut impl Write) -> Result<(
                     output,
                     "Approved binding is no longer current/active. NOT connected; use Workspace settings to resolve replacement or revocation explicitly."
                 )?;
+            } else if enrollment.connection_test.as_ref().is_some_and(|test| {
+                test.workspace_id != enrollment.intent.workspace_id
+                    || test.runtime_id != enrollment.intent.public_bundle.identity_id
+                    || enrollment.binding_id.as_deref() != Some(test.binding_id.as_str())
+            }) {
+                // A valid receipt does not make an observation of another target valid.
+                writeln!(
+                    output,
+                    "Connection observation does not match the approved binding. Connection is NOT confirmed."
+                )?;
             } else {
                 match enrollment
                     .connection_test
@@ -531,6 +541,7 @@ mod tests {
     use super::*;
     use axum::{
         Json, Router,
+        http::Uri,
         response::IntoResponse,
         routing::{get, post},
     };
@@ -555,6 +566,12 @@ mod tests {
     }
     impl Server {
         async fn start() -> Self {
+            Self::with_status_reply(|receipt| receipt).await
+        }
+
+        async fn with_status_reply(
+            reply: impl Fn(RuntimeEnrollment) -> RuntimeEnrollment + Send + Sync + 'static,
+        ) -> Self {
             let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
             let url = format!("http://{}", listener.local_addr().unwrap());
             let key = RuntimeIdentityMaterial::generate("workspace-key").unwrap();
@@ -576,9 +593,11 @@ mod tests {
             let b = bundle.clone();
             let lose_next_response = Arc::new(AtomicBool::new(false));
             let loss = lose_next_response.clone();
-            let handler = move |Json(proof): Json<SignedRuntimeEnrollmentRequest>| {
+            let reply = Arc::new(reply);
+            let handler = move |uri: Uri, Json(proof): Json<SignedRuntimeEnrollmentRequest>| {
                 let state = state.clone();
                 let loss = loss.clone();
+                let reply = reply.clone();
                 async move {
                     let bytes = worker_runtime::auth::decode_public_key(
                         &proof.intent.public_bundle.public_key,
@@ -605,7 +624,7 @@ mod tests {
                             stream,
                         ));
                     }
-                    Json(RuntimeEnrollment {
+                    let receipt = RuntimeEnrollment {
                         enrollment_id: runtime_enrollment_id(&proof.intent),
                         intent: proof.intent,
                         state: RuntimeEnrollmentState::Pending,
@@ -613,8 +632,13 @@ mod tests {
                         binding_current: false,
                         connection_test: None,
                         follow_up: None,
-                    })
-                    .into_response()
+                    };
+                    let receipt = if uri.path().ends_with("/status") {
+                        reply(receipt)
+                    } else {
+                        receipt
+                    };
+                    Json(receipt).into_response()
                 }
             };
             let router = Router::new()
@@ -660,6 +684,104 @@ mod tests {
                     ..ProcessConfig::default().unwrap()
                 },
             }
+        }
+    }
+
+    async fn saved_enrollment_status(
+        reply: impl Fn(RuntimeEnrollment) -> RuntimeEnrollment + Send + Sync + 'static,
+    ) -> String {
+        let server = Server::with_status_reply(reply).await;
+        let temp = tempfile::tempdir().unwrap();
+        let options = server.options(&temp, false);
+        let path = receipt_path(&options.config, "workspace-1");
+        let auth = runtime_auth_path(&options.config);
+        execute(options, &mut &b"y\n"[..], &mut Vec::new())
+            .await
+            .unwrap();
+        let saved_receipt = std::fs::read(&path).unwrap();
+        let saved_auth = std::fs::read(&auth).unwrap();
+        let mut output = Vec::new();
+        // Ok means the matching receipt was processed, not that a ping succeeded.
+        execute(server.options(&temp, true), &mut &b""[..], &mut output)
+            .await
+            .unwrap();
+        let requests = server.requests.lock().unwrap();
+        assert_eq!(requests.len(), 2);
+        assert_eq!(requests[0].intent, requests[1].intent);
+        assert_eq!(std::fs::read(path).unwrap(), saved_receipt);
+        assert_eq!(std::fs::read(auth).unwrap(), saved_auth);
+        String::from_utf8(output).unwrap()
+    }
+
+    #[tokio::test]
+    async fn status_only_reports_a_compatible_ping_for_its_approved_binding() {
+        // Only the observation changes; the saved application, decision and binding receipt agree.
+        for (workspace, runtime, binding) in [
+            (None, None, None),
+            (Some("other-workspace"), None, None),
+            (None, Some("other-runtime"), None),
+            (None, None, Some("successor-binding")),
+        ] {
+            let matches = workspace.is_none() && runtime.is_none() && binding.is_none();
+            let output = saved_enrollment_status(move |mut receipt| {
+                receipt.state = RuntimeEnrollmentState::Approved;
+                receipt.binding_id = Some("original-binding".into());
+                receipt.binding_current = true;
+                receipt.connection_test = Some(server_api::RuntimeConnectionTestResponse {
+                    workspace_id: workspace
+                        .map(str::to_owned)
+                        .unwrap_or_else(|| receipt.intent.workspace_id.clone()),
+                    runtime_id: runtime
+                        .map(str::to_owned)
+                        .unwrap_or_else(|| receipt.intent.public_bundle.identity_id.clone()),
+                    binding_id: binding.unwrap_or("original-binding").into(),
+                    checked_at: receipt.intent.requested_at.clone(),
+                    status: RuntimeConnectionTestStatus::Compatible,
+                    failure_kind: None,
+                    expected_protocol_version: 1,
+                    actual_protocol_version: Some(1),
+                    diagnostics: Vec::new(),
+                });
+                receipt
+            })
+            .await;
+            assert!(output.contains("Request approved by Workspace owner."));
+            assert_eq!(output.contains("compatible signed ping observed"), matches);
+            assert_eq!(output.contains("Connection is NOT confirmed"), !matches);
+            for foreign in [workspace, runtime, binding].into_iter().flatten() {
+                assert!(!output.contains(foreign));
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn status_preserves_approval_when_follow_up_failed() {
+        for (failure, message) in [
+            (
+                RuntimeEnrollmentFollowUp::BindingObservationUnavailable,
+                "Current binding could not be confirmed.",
+            ),
+            (
+                RuntimeEnrollmentFollowUp::LocalRegistrationFailed,
+                "Local registration did not finish.",
+            ),
+            (
+                RuntimeEnrollmentFollowUp::ConnectionObservationUnavailable,
+                "Connection observation could not be completed.",
+            ),
+        ] {
+            let output = saved_enrollment_status(move |mut receipt| {
+                receipt.state = RuntimeEnrollmentState::Approved;
+                receipt.binding_id = Some("original-binding".into());
+                receipt.binding_current = true;
+                receipt.follow_up = Some(failure);
+                receipt
+            })
+            .await;
+            assert!(output.contains("Request approved by Workspace owner."));
+            assert!(output.contains(message));
+            assert!(output.contains("Connection is NOT confirmed"));
+            assert!(!output.contains("compatible signed ping observed"));
         }
     }
 
