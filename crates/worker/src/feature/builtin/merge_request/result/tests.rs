@@ -2,7 +2,7 @@
 //! validation and domain dispatch; only Workspace HTTP is scripted. They do not assert Backend
 //! transactions or persistence. Unit cases pin the explicit response-field selection boundary.
 
-use super::super::tests::{RecordingWorkspaceClient, response};
+use super::super::tests::{RecordingWorkspaceClient, open_data, read_data, response};
 use super::*;
 use crate::wip::{WipRuntime, install_wip_mode_with_mounts};
 use agen::Engine;
@@ -216,18 +216,21 @@ async fn inspect_open_entry_read_and_linked_ticket_use_published_contract_withou
         "related_workers":{"workspace_id":"ws","ticket_id":"T-1","items":[],"next_cursor":null},
         "initial_post":{"sequence":0,"event_ref":"initial","is_initial":true,"kind":"comment","body":"Requirements","body_truncated":false,"body_digest":"a".repeat(64),"editable":true,"author":null,"at":null,"edited_at":null,"edited_by":null},
         "closure_operation_key":null,"current_closure":null,"closure_history":[],
-        "tags":[],"implementation_reports":[],"merge_requests":[],
-        "related_workers":{"workspace_id":"workspace","ticket_id":"T-1","items":[],"next_cursor":null}});
-        let page = json!({"merge_request_id":"MR-1", "ticket_ids":["T-1"], "linked_tickets":[{"ticket_id":"T-1","key":"T-1"}],
-        "thread":[{"kind":"review_requested", "subject_ref":"sha-1", "ticket_merge_request_subjects":[
-            {"merge_request_id":"MR-1","subject_ref":"sha-1"}, {"merge_request_id":"MR-2","subject_ref":"sha-2"}]}]});
+        "tags":[],"implementation_reports":[],"merge_requests":[]});
+        let page = read_data(
+            "detail",
+            json!({"ticket_ids":["T-1"], "linked_tickets":[{"ticket_id":"T-1","key":"T-1"}],
+        "thread":[{"kind":"review_requested", "subject_ref":"sha-1", "ticket_content_digest":"digest",
+            "event_id":"review-request-1", "sequence":8, "created_at":"2026-12-11T00:00:00Z",
+            "requested_by":{"runtime_id":"runtime-1","worker_id":"worker-1"},
+            "reviewer":{"runtime_id":"runtime-1","worker_id":"reviewer-1"}, "ticket_merge_request_subjects":[
+            {"merge_request_id":"MR-1","subject_ref":"sha-1"}, {"merge_request_id":"MR-2","subject_ref":"sha-2"}]}]}),
+        );
         let client = Arc::new(RecordingWorkspaceClient::new(vec![
-            response(json!({"merge_request_id":"MR-1", "ticket_ids":["T-1"]})),
+            response(open_data(json!({"ticket_ids":["T-1"]}))),
             response(page.clone()),
             response(detail),
-            response(
-                json!({"merge_request_id":"MR-1","summary":{"readiness":{"ready":false,"review":null}}}),
-            ),
+            response(read_data("summary", json!({}))),
         ]));
         let model = Model::new(registry_with_order(client.clone(), true, ticket_first));
         let runtime = &model.runtime;
@@ -316,7 +319,7 @@ async fn inspect_open_entry_read_and_linked_ticket_use_published_contract_withou
 async fn selected_denied_or_deleted_entry_never_retries_successful_open() {
     for status in [403, 404] {
         let client = Arc::new(RecordingWorkspaceClient::new(vec![
-            response(json!({"merge_request_id":"MR-1","ticket_ids":["T-1"]})),
+            response(open_data(json!({"ticket_ids":["T-1"]}))),
             crate::worker::WorkspaceResponse {
                 content_type: None,
                 status,
@@ -358,9 +361,9 @@ async fn selected_denied_or_deleted_entry_never_retries_successful_open() {
 
 #[tokio::test]
 async fn unpublished_ticket_reference_omits_entry_but_open_remains_successful() {
-    let client = Arc::new(RecordingWorkspaceClient::new(vec![response(
-        json!({"merge_request_id":"MR-1","ticket_ids":["T-1"]}),
-    )]));
+    let client = Arc::new(RecordingWorkspaceClient::new(vec![response(open_data(
+        json!({"ticket_ids":["T-1"]}),
+    ))]));
     let runtime =
         WipRuntime::from_mounts(registry(client.clone(), false), "unpublished-result".into())
             .unwrap();
@@ -373,9 +376,11 @@ async fn unpublished_ticket_reference_omits_entry_but_open_remains_successful() 
 
 #[tokio::test]
 async fn successful_open_with_unroutable_response_identity_is_unknown_without_retry() {
-    let client = Arc::new(RecordingWorkspaceClient::new(vec![response(json!({
-        "merge_request_id":"not/a/route", "ticket_ids":["T-1"]
-    }))]));
+    let client = Arc::new(RecordingWorkspaceClient::new(vec![response(open_data(
+        json!({
+            "merge_request_id":"not/a/route", "ticket_ids":["T-1"]
+        }),
+    ))]));
     let model = Model::new(registry(client.clone(), true));
     let collection = model.inspect(&json!("/changes")).await;
     let failure = model.invoke(&collection, "open", json!({"ticket":"/cases/T-1", "repository":{"key":"main","source":"work","target":"develop"}})).await.unwrap_err();
@@ -411,7 +416,16 @@ async fn malformed_domain_response_after_open_is_unknown_without_replaying_mutat
 
 #[test]
 fn shared_domain_value_and_ordinary_tool_boundary_preserve_the_same_response_data() {
-    let data = json!({"merge_request_id":"MR-1","ticket_ids":["T-1"],"body":"Do not infer /cases/T-9", "thread":[{"kind":"review", "ticket_merge_request_subjects":[{"merge_request_id":"MR-2","subject_ref":"source-id"}]}]});
+    let data = read_data(
+        "detail",
+        json!({"ticket_ids":["T-1"], "thread":[{
+            "kind":"review", "event_id":"review-1", "sequence":2, "created_at":"2026-12-11T00:00:00Z",
+            "request_event_id":"review-request-1", "subject_ref":"source-1", "ticket_content_digest":"digest",
+            "decision":"approve", "body":"Do not infer /cases/T-9", "findings":[],
+            "reviewer":{"runtime_id":"runtime-1","worker_id":"reviewer-1"},
+            "ticket_merge_request_subjects":[{"merge_request_id":"MR-2","subject_ref":"source-id"}]
+        }]}),
+    );
     let client = Arc::new(RecordingWorkspaceClient::new(vec![
         response(data.clone()),
         response(data.clone()),

@@ -39080,6 +39080,16 @@ impl From<Error> for ApiError {
                 severity: HostDiagnosticSeverity::Error,
                 message: cause.to_string(),
             }],
+            Error::WorkerRetentionRemovalConflict => vec![RuntimeDiagnostic {
+                command: None,
+                session: None,
+                workdir: None,
+                control: None,
+                startup: None,
+                code: "workspace_worker_retention_removal_conflict".into(),
+                severity: HostDiagnosticSeverity::Error,
+                message: error.to_string(),
+            }],
             Error::DbCapacityExceeded
             | Error::DbExecutorUnavailable
             | Error::DbOperationOutcomeUnknown => vec![RuntimeDiagnostic {
@@ -39573,6 +39583,7 @@ fn api_error_status(error: &Error) -> StatusCode {
         | Error::RepositoryConflict(_)
         | Error::SubjectBodySuperseded
         | Error::WorkerLifecycleObservationStale
+        | Error::WorkerRetentionRemovalConflict
         | Error::RestoreObservationConflict => StatusCode::CONFLICT,
         Error::WorkerSourceIdentity(_) => StatusCode::BAD_REQUEST,
         Error::InvalidInput(message)
