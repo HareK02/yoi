@@ -103,7 +103,7 @@
     }
   });
   // 表示中の通知の有無とは独立に、取得開始時の認証が失効した遅着詳細を除外する。
-  const authorityUnavailable = $derived(accessDenial !== null || ownerVisit?.denied === true || incoming.runtimeDetailDenied || hiddenDetail === data || !sameSession(data) || inconsistent);
+  const authorityUnavailable = $derived(accessDenial !== null || ownerVisit?.detailDenied === true || incoming.runtimeDetailDenied || hiddenDetail === data || !sameSession(data) || inconsistent);
   const unavailable = $derived(authorityUnavailable || (trustReceipt !== null && !trustObservation));
   const manageAllowed = $derived(ownerVisit !== null && management.ready && !accessDenial && !incoming.runtimeDetailDenied && incoming.workspace.permissions.manage_runtimes && data.workspace.permissions.manage_runtimes);
   const showTrustReceipt = $derived(trustReceipt !== null && !authorityUnavailable && manageAllowed);
@@ -234,7 +234,7 @@
   }
 
   function currentResult(source: PageData): boolean {
-    if (disposed || source !== data || accessDenial || ownerVisit?.denied || incoming.runtimeDetailDenied) return false;
+    if (disposed || source !== data || accessDenial || ownerVisit?.detailDenied || incoming.runtimeDetailDenied) return false;
     if (sameSession(source)) return true;
     hiddenDetail = source;
     reportDetail('Your session changed. Reload the page.');
@@ -299,7 +299,7 @@
     else return false;
     if (currentOperation(source, operation)) {
       denied = { scope: scopeOf(source), message };
-      ownerVisit?.deny();
+      ownerVisit?.deny({ detail: true });
     }
     return true;
   }

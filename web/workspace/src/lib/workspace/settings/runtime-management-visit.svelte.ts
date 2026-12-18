@@ -48,11 +48,13 @@ export class RuntimeManagementVisit {
   registrations = $state.raw(new Map<string, RegistrationReceipt>());
   enrollments = enrollmentReceipts();
   denied = $state(false);
+  detailDenied = $state(false);
 
   constructor(readonly session: string, readonly workspaceId: string, readonly runtimeId?: string) {}
 
-  deny() {
+  deny({ detail = false } = {}) {
     this.denied = true;
+    if (detail) this.detailDenied = true;
     this.trust = null;
     this.registrations = new Map();
     this.enrollments.clear();
@@ -94,7 +96,7 @@ export function provideRuntimeManagementScope(readAccess: () => RuntimeManagemen
     const read = page.data?.deferredRuntimeManagementDenial as Promise<boolean> | undefined;
     void read?.then((denied) => {
       if (denied && visit === owner && runtimeManagementSession() === owner.session &&
-        read === page.data?.deferredRuntimeManagementDenial) owner.deny();
+        read === page.data?.deferredRuntimeManagementDenial) owner.deny({ detail: !!owner.runtimeId });
     });
   });
 
@@ -102,7 +104,8 @@ export function provideRuntimeManagementScope(readAccess: () => RuntimeManagemen
     get visit() { return visit?.session === runtimeManagementSession() ? visit : null; },
     get ready() {
       return verified !== null && verified.visit === visit && verified.read === readAccess() &&
-        !verified.visit.denied && verified.visit.session === runtimeManagementSession() && !navigating?.to;
+        !verified.visit.denied && verified.visit.session === runtimeManagementSession() &&
+        (!navigating?.to || navigating.to.url.pathname === path);
     },
   });
 }
