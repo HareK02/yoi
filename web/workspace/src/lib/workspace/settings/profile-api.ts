@@ -14,7 +14,10 @@ import type {
   WorkspaceSigningIdentityState,
 } from "#lib/generated/legacy-server-api.ts";
 import { readBoundedJson, workspaceApiPath } from "#lib/workspace/api/http.ts";
-import { receiveHttpFailure } from "#lib/workspace/api/http-failure.ts";
+import {
+  describeHttpFailure,
+  receiveHttpFailure,
+} from "#lib/workspace/api/http-failure.ts";
 import { parseUnambiguousJson } from "#lib/workspace/failure/receive.ts";
 import {
   discardBody,
@@ -505,10 +508,24 @@ async function parseResponse<T>(
   return parser(await readBoundedJson(response, MAX_PROFILE_RESPONSE_BYTES));
 }
 
+async function parseWorkspaceMetadataResponse<T>(
+  response: Response,
+  parse: (value: unknown) => T,
+): Promise<T> {
+  if (!response.ok) {
+    const failure = await receiveHttpFailure(response, MAX_PROFILE_ERROR_BYTES);
+    throw new ProfileApiError(
+      describeHttpFailure(failure, "Workspace settings"),
+      failure.status,
+    );
+  }
+  return parse(await readBoundedJson(response, MAX_PROFILE_RESPONSE_BYTES));
+}
+
 export async function fetchWorkspaceMetadata(
   workspaceId: string,
 ): Promise<WorkspaceMetadataSettingsResponse> {
-  return await parseResponse(
+  return await parseWorkspaceMetadataResponse(
     await fetch(`/api/w/${encodeURIComponent(workspaceId)}/settings`),
     parseWorkspaceMetadataSettingsResponse,
   );
@@ -518,7 +535,7 @@ export async function updateWorkspaceMetadata(
   workspaceId: string,
   request: UpdateWorkspaceMetadataRequest,
 ): Promise<WorkspaceMetadataMutationResponse> {
-  return await parseResponse(
+  return await parseWorkspaceMetadataResponse(
     await fetch(
       `/api/w/${encodeURIComponent(workspaceId)}/settings`,
       {
@@ -531,36 +548,44 @@ export async function updateWorkspaceMetadata(
   );
 }
 
+async function readSigningIdentity(
+  response: Response,
+  workspaceId: string,
+): Promise<WorkspaceSigningIdentityResponse> {
+  if (
+    response.status !== 200 ||
+    response.headers.get("content-type")?.split(";")[0]?.trim()
+        .toLowerCase() !== "application/json"
+  ) {
+    await discardBody(response.body);
+    throw new ProfileApiError(
+      "Workspace signing identity returned an invalid response.",
+      response.ok ? 502 : response.status,
+    );
+  }
+  const result = parseWorkspaceSigningIdentityResponse(
+    parseUnambiguousJson(
+      await readBoundedText(response, MAX_PROFILE_RESPONSE_BYTES),
+    ),
+  );
+  if (result.identity.workspace_id !== workspaceId) {
+    throw new ProfileApiError(
+      "Workspace signing identity does not match the requested Workspace.",
+      502,
+    );
+  }
+  return result;
+}
+
 export async function fetchWorkspaceSigningIdentity(
   workspaceId: string,
 ): Promise<WorkspaceSigningIdentityResponse> {
-  return await parseResponse(
-    await fetch(
-      `/api/w/${encodeURIComponent(workspaceId)}/settings/signing-identity`,
-    ),
-    parseWorkspaceSigningIdentityResponse,
-  );
-}
-
-function postWorkspaceSigningIdentity(
-  workspaceId: string,
-  redirect?: RequestRedirect,
-): Promise<Response> {
-  return fetch(
-    workspaceApiPath(workspaceId, "/settings/signing-identity/provision"),
-    {
-      method: "POST",
-      redirect,
-    },
-  );
-}
-
-export async function provisionWorkspaceSigningIdentity(
-  workspaceId: string,
-): Promise<WorkspaceSigningIdentityResponse> {
-  return await parseResponse(
-    await postWorkspaceSigningIdentity(workspaceId),
-    parseWorkspaceSigningIdentityResponse,
+  return await readSigningIdentity(
+    await fetch(workspaceApiPath(workspaceId, "/settings/signing-identity"), {
+      redirect: "error",
+      cache: "no-store",
+    }),
+    workspaceId,
   );
 }
 
@@ -568,12 +593,19 @@ export function isSigningAccessDenial(status?: number): boolean {
   return status === 401 || status === 403 || status === 404;
 }
 
+export type SigningProvisionResult =
+  | { kind: "provisioned"; identity: WorkspaceSigningIdentityResponse }
+  | { kind: "denied" | "unknown" };
+
 /** Only the original provisioning response can confirm its outcome. */
-export async function provisionSigningIdentityForRuntimeSettings(
+export async function provisionWorkspaceSigningIdentity(
   workspaceId: string,
-): Promise<"provisioned" | "denied" | "unknown"> {
+): Promise<SigningProvisionResult> {
   try {
-    const response = await postWorkspaceSigningIdentity(workspaceId, "error");
+    const response = await fetch(
+      workspaceApiPath(workspaceId, "/settings/signing-identity/provision"),
+      { method: "POST", redirect: "error" },
+    );
     if (!response.ok) {
       const failure = await receiveHttpFailure(
         response,
@@ -581,29 +613,25 @@ export async function provisionSigningIdentityForRuntimeSettings(
       );
       // The current signing endpoint's canonical Forbidden response is a
       // pre-provision permission refusal. A bare or malformed 403 is not.
-      return failure.status === 403 && failure.kind === "legacy_status"
-        ? "denied"
-        : "unknown";
+      return {
+        kind: failure.status === 403 && failure.kind === "legacy_status"
+          ? "denied"
+          : "unknown",
+      };
     }
-    if (
-      response.status !== 200 ||
-      response.headers.get("content-type")?.split(";")[0]?.trim()
-          .toLowerCase() !== "application/json"
-    ) {
-      await discardBody(response.body);
-      return "unknown";
-    }
-    const { identity } = parseWorkspaceSigningIdentityResponse(
-      parseUnambiguousJson(
-        await readBoundedText(response, MAX_PROFILE_RESPONSE_BYTES),
-      ),
-    );
-    return identity.workspace_id === workspaceId && identity.state === "active"
-      ? "provisioned"
-      : "unknown";
+    const result = await readSigningIdentity(response, workspaceId);
+    return result.identity.state === "active"
+      ? { kind: "provisioned", identity: result }
+      : { kind: "unknown" };
   } catch {
-    return "unknown";
+    return { kind: "unknown" };
   }
+}
+
+export async function provisionSigningIdentityForRuntimeSettings(
+  workspaceId: string,
+): Promise<SigningProvisionResult["kind"]> {
+  return (await provisionWorkspaceSigningIdentity(workspaceId)).kind;
 }
 
 export async function fetchProfileSettings(
