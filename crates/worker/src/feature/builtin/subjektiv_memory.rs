@@ -1034,7 +1034,7 @@ mod tests {
                 return Ok(response);
             }
             Ok(WorkspaceResponse {
-                content_type: None,
+                content_type: Some("application/json".into()),
                 status: 409,
                 body: serde_json::to_string(&server_api::RepositoryApiError::new(
                     409,

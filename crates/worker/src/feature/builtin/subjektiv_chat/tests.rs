@@ -88,10 +88,21 @@ impl WorkspaceClient for ChatBackendFixture {
         }
         let status = self.status.load(Ordering::SeqCst);
         if status != 200 {
+            let (reason, diagnostics) = match status {
+                403 => ("Forbidden", vec![]),
+                409 => (
+                    "Conflict",
+                    vec![serde_json::json!({
+                        "code":"chat_user_input_changed", "severity":"error", "message":"synthetic private detail"
+                    })],
+                ),
+                500 => ("Internal Server Error", vec![]),
+                _ => panic!("unsupported fixture status"),
+            };
             return Ok(WorkspaceResponse {
-                content_type: None,
+                content_type: Some("application/json".into()),
                 status,
-                body: serde_json::json!({"message":"Backend rejected chat operation"}).to_string(),
+                body: serde_json::json!({"error":reason,"message":"synthetic private detail","diagnostics":diagnostics}).to_string(),
             });
         }
         let input: ChatWorkerRequest =
@@ -379,10 +390,13 @@ async fn backend_rejection_conflict_and_unknown_acceptance_never_report_sent_or_
             .err()
             .unwrap();
         if status == 409 {
-            assert!(matches!(error, ToolError::StructuredConflict { .. }));
+            assert!(
+                matches!(&error, ToolError::StructuredConflict { code, .. } if code == "chat_user_input_changed")
+            );
         } else {
             assert!(matches!(error, ToolError::ExecutionFailed(_)));
         }
+        assert!(!error.to_string().contains("synthetic private detail"));
         assert_eq!(client.chat_requests().len(), 1);
     }
     let client = Arc::new(ChatBackendFixture::default());
@@ -393,7 +407,7 @@ async fn backend_rejection_conflict_and_unknown_acceptance_never_report_sent_or_
             .err()
             .unwrap()
             .to_string()
-            .contains("acceptance unknown")
+            .contains("No outcome confirmed")
     );
     assert_eq!(client.chat_requests().len(), 1);
 }

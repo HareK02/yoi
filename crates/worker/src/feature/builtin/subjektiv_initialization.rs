@@ -407,6 +407,7 @@ fn verify_backend_connection(
                 WorkspaceClientError::AuthorizationRejected { .. }
                 | WorkspaceClientError::AuthorizationFailed(_) => "authorization_rejected",
                 WorkspaceClientError::ResponseTooLarge { .. }
+                | WorkspaceClientError::Http(_)
                 | WorkspaceClientError::InvalidResponseEncoding { .. }
                 | WorkspaceClientError::ResponseInterrupted { .. }
                 | WorkspaceClientError::Request(_) => "request",

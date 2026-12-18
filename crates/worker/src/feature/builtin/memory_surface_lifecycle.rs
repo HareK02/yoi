@@ -788,6 +788,9 @@ fn safe_host_diagnostic(stage: &'static str, error: &SubjektivHostError) -> Stri
         SubjektivHostError::Conflict { .. } => "conflict",
         SubjektivHostError::InvalidArgument(_) => "invalid_argument",
         SubjektivHostError::PermissionDenied(_) => "permission_denied",
+        SubjektivHostError::OperationPreflight { .. } => "authorization_preflight",
+        SubjektivHostError::OperationResponse { reason, .. } => reason,
+        SubjektivHostError::OperationHttp(_) => "response_observation",
         SubjektivHostError::Unavailable(_) => "unavailable",
     };
     format!("stage={stage} category={category}")

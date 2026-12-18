@@ -191,6 +191,7 @@ impl WorkspaceConfigBackend {
                     WorkspaceClientError::Unavailable(_) => Cause::TransportUnavailable,
                     WorkspaceClientError::InvalidPath(_) => Cause::InvalidPath,
                     WorkspaceClientError::ResponseTooLarge { .. }
+                    | WorkspaceClientError::Http(_)
                     | WorkspaceClientError::InvalidResponseEncoding { .. }
                     | WorkspaceClientError::ResponseInterrupted { .. }
                     | WorkspaceClientError::Request(_) => Cause::Communication,

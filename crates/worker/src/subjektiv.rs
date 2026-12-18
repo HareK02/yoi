@@ -24,7 +24,11 @@ use memory::subject::{
 };
 use server_api::*;
 
-use crate::{WorkspaceClient, WorkspaceRequest, WorkspaceRequestMethod, WorkspaceServerOperation};
+use crate::{
+    WorkspaceClient, WorkspaceClientError, WorkspaceRequest, WorkspaceRequestMethod,
+    WorkspaceResponse, WorkspaceServerOperation,
+};
+use server_api::client_support::{ClientFailure, DecodeKind};
 
 impl<C: agen::llm_client::client::LlmClient + 'static, St: session_store::Store>
     crate::Worker<C, St>
@@ -72,6 +76,14 @@ pub enum SubjektivHostError {
         #[source]
         source: Option<Box<dyn std::error::Error + Send + Sync>>,
     },
+    #[error("Subjektiv authorization preflight failed ({reason}); the operation was not sent.")]
+    OperationPreflight { reason: &'static str },
+    #[error(
+        "Subjektiv operation response: HTTP {status}, {reason}. No successful outcome confirmed."
+    )]
+    OperationResponse { status: u16, reason: &'static str },
+    #[error("Subjektiv operation observation failed: {0}. No outcome confirmed.")]
+    OperationHttp(ClientFailure),
     #[error("{message}")]
     Conflict { code: String, message: String },
     #[error("{0}")]
@@ -129,6 +141,9 @@ impl From<SubjektivHostError> for ToolError {
                 Self::ExecutionFailed(format!("Subjektiv operation permission denied: {message}"))
             }
             SubjektivHostError::Unavailable(message) => Self::ExecutionFailed(message),
+            SubjektivHostError::OperationPreflight { .. }
+            | SubjektivHostError::OperationResponse { .. }
+            | SubjektivHostError::OperationHttp(_) => Self::ExecutionFailed(error.to_string()),
             SubjektivHostError::SessionRegistration { cause, .. } => {
                 Self::ExecutionFailed(cause.to_string())
             }
@@ -284,6 +299,51 @@ impl BackendSubjektivHost {
         })))
     }
 
+    fn execute_conversation_or_memory<T: serde::de::DeserializeOwned>(
+        &self,
+        name: &str,
+        operation: WorkspaceServerOperation,
+    ) -> Result<T, SubjektivHostError> {
+        self.client
+            .authorize_subject_operation(name)
+            .map_err(|error| match error {
+                error if error.is_authorization_denial() => SubjektivHostError::PermissionDenied(
+                    "authorization preflight denied; the operation was not sent".into(),
+                ),
+                WorkspaceClientError::AuthorizationFailed(diagnostic) => {
+                    SubjektivHostError::OperationPreflight {
+                        reason: diagnostic.reason.as_str(),
+                    }
+                }
+                _ => SubjektivHostError::OperationPreflight {
+                    reason: "authorization not established",
+                },
+            })?;
+        let conversation = matches!(&operation, WorkspaceServerOperation::ChatWorker(_));
+        let response = self
+            .client
+            .execute_server_operation(operation)
+            .map_err(|error| {
+                use ClientFailure as F;
+                SubjektivHostError::OperationHttp(match error {
+                    WorkspaceClientError::Http(failure) => failure,
+                    WorkspaceClientError::ResponseInterrupted { status } => {
+                        F::BodyTransport { status }
+                    }
+                    WorkspaceClientError::InvalidResponseEncoding { status } => F::Decode {
+                        status,
+                        kind: if status == 200 {
+                            DecodeKind::Success
+                        } else {
+                            DecodeKind::PublicError
+                        },
+                    },
+                    _ => F::Transport,
+                })
+            })?;
+        decode_conversation_or_memory(response, conversation)
+    }
+
     fn execute<T: serde::de::DeserializeOwned>(
         &self,
         operation: WorkspaceServerOperation,
@@ -321,6 +381,7 @@ pub(crate) fn record_backend_session(
                 | crate::WorkspaceClientError::InvalidResponseEncoding { .. }
                 | crate::WorkspaceClientError::ResponseInterrupted { .. }
                 | crate::WorkspaceClientError::Request(_)
+                | crate::WorkspaceClientError::Http(_)
                 | crate::WorkspaceClientError::AuthorizationRejected { .. }
                 | crate::WorkspaceClientError::AuthorizationFailed(_) => {
                     SessionRegistrationCause::outcome_unknown()
@@ -378,6 +439,107 @@ pub(crate) fn validate_session_registration(
         });
     }
     Ok(output)
+}
+
+// Public reason codes are interpreted only in the endpoint family and HTTP
+// envelope that publish them. Neither error text nor a received status proves
+// a write was applied (or not applied). Never redistribute the message or IDs.
+fn decode_conversation_or_memory<T: serde::de::DeserializeOwned>(
+    response: WorkspaceResponse,
+    conversation: bool,
+) -> Result<T, SubjektivHostError> {
+    use ClientFailure as F;
+    let status = response.status;
+    let observation = SubjektivHostError::OperationHttp;
+    if status == 200 {
+        return serde_json::from_str(&response.body).map_err(|_| {
+            observation(F::Decode {
+                status,
+                kind: DecodeKind::Success,
+            })
+        });
+    }
+    if !(400..=599).contains(&status) {
+        return Err(observation(F::UnexpectedStatus {
+            expected: 200,
+            actual: status,
+        }));
+    }
+    let invalid = || observation(F::ErrorResponseDecode { status });
+    if !response.content_type.as_deref().is_some_and(|media| {
+        media
+            .split(';')
+            .next()
+            .is_some_and(|kind| kind.trim().eq_ignore_ascii_case("application/json"))
+    }) {
+        return Err(invalid());
+    }
+    let error: RepositoryApiError = serde_json::from_str(&response.body).map_err(|_| invalid())?;
+    let unsupported = || observation(F::UnsupportedErrorResponse { status });
+    if let Some(diagnostic) = error.authorization {
+        use workdir::authorization::HostAuthorizationClassification as C;
+        // The proof diagnostic is separately scoped. Preserve only the safe
+        // public class; do not expose its verification details or reference.
+        let reason = match (status, diagnostic.classification) {
+            (401 | 403, C::Denied) => "permission_denied",
+            (503, C::Unavailable) => "authorization_unavailable",
+            (500, C::RequestFailed) => "authorization_request_failed",
+            _ => return Err(unsupported()),
+        };
+        if !diagnostic.is_consistent() {
+            return Err(invalid());
+        }
+        return Err(SubjektivHostError::OperationResponse { status, reason });
+    }
+    let reason = match (status, error.error.as_str()) {
+        (400, "Bad Request") => "invalid_request",
+        (401, "Unauthorized") => "authentication_required",
+        (403, "Forbidden") => "permission_denied",
+        (404, "Not Found") => "not_found_or_not_accessible",
+        (409, "Conflict") => "conflict",
+        (422, "Unprocessable Entity") => "invalid_request",
+        (500, "Internal Server Error") => "server_error",
+        (502, "Bad Gateway") => "bad_gateway",
+        (503, "Service Unavailable") => "service_unavailable",
+        (504, "Gateway Timeout") => "gateway_timeout",
+        _ => return Err(unsupported()),
+    };
+    if reason == "conflict" && !error.diagnostics.is_empty() {
+        let [diagnostic] = error.diagnostics.as_slice() else {
+            return Err(unsupported());
+        };
+        if !matches!(diagnostic.severity, DiagnosticSeverity::Error) {
+            return Err(unsupported());
+        }
+        let (code, explanation) = match (conversation, diagnostic.code.as_str()) {
+            (true, "chat_operation_conflict") => (
+                "chat_operation_conflict",
+                "The Conversation operation reference has different input.",
+            ),
+            (true, "chat_user_input_changed") => (
+                "chat_user_input_changed",
+                "Conversation input changed before publication.",
+            ),
+            (false, "stale_cursor") => (
+                "stale_cursor",
+                "Memory changed since this cursor was issued.",
+            ),
+            (false, "change_conflict") => (
+                "change_conflict",
+                "The Memory change conflicts with current state.",
+            ),
+            (false, "candidate_decision_conflict") => (
+                "candidate_decision_conflict",
+                "The Memory candidate decision conflicts with current state.",
+            ),
+            _ => return Err(unsupported()),
+        };
+        return Err(SubjektivHostError::Conflict {
+            code: code.into(),
+            message: explanation.into(),
+        });
+    }
+    Err(SubjektivHostError::OperationResponse { status, reason })
 }
 
 fn decode_consolidation(
@@ -556,45 +718,25 @@ impl SubjektivHost for BackendSubjektivHost {
     }
     fn chat(
         &self,
-        context: &SubjektivHostContext,
+        _context: &SubjektivHostContext,
         operation: ChatWorkerOperation,
     ) -> Result<ChatWorkerResponse, SubjektivHostError> {
-        self.authorize_operation(context, chat_operation_name(&operation))?;
         // Backend revalidates current singleton ownership and conversation access
         // at the read/write boundary; this preflight cannot replace those checks.
-        self.execute(WorkspaceServerOperation::ChatWorker(ChatWorkerRequest {
-            operation,
-        }))
+        self.execute_conversation_or_memory(
+            chat_operation_name(&operation),
+            WorkspaceServerOperation::ChatWorker(ChatWorkerRequest { operation }),
+        )
     }
     fn memory(
         &self,
-        context: &SubjektivHostContext,
+        _context: &SubjektivHostContext,
         operation: SubjektivMemoryBackendOperation,
     ) -> Result<SubjektivMemoryBackendResponse, SubjektivHostError> {
-        self.authorize_operation(
-            context,
+        self.execute_conversation_or_memory(
             crate::feature::builtin::memory::subject_memory_operation_name(&operation),
-        )?;
-        // Preserve the bounded resident-context request timeout.
-        if matches!(
-            operation,
-            SubjektivMemoryBackendOperation::ResidentContext(_)
-        ) {
-            let request = WorkspaceRequest::json(
-                WorkspaceRequestMethod::Post,
-                format!("/api/w/{}/subjektiv/memory", self.workspace_id),
-                serde_json::to_string(&SubjektivMemoryBackendRequest { operation })
-                    .map_err(|error| SubjektivHostError::Unavailable(error.to_string()))?,
-            );
-            return decode(
-                self.client
-                    .execute_with_timeout(request, Duration::from_secs(5))
-                    .map_err(|error| SubjektivHostError::Unavailable(error.to_string()))?,
-            );
-        }
-        self.execute(WorkspaceServerOperation::SubjektivMemory(
-            SubjektivMemoryBackendRequest { operation },
-        ))
+            WorkspaceServerOperation::SubjektivMemory(SubjektivMemoryBackendRequest { operation }),
+        )
     }
     fn session(
         &self,
@@ -975,6 +1117,43 @@ mod tests {
     use session_store::{CombinedStore, FsStore, FsWorkerStore, WorkerMetadataStore};
     use std::pin::Pin;
     use std::sync::Mutex;
+
+    #[test]
+    fn conversation_memory_response_does_not_infer_a_reason_from_status_or_prose() {
+        let response = || WorkspaceResponse {
+            status: 403,
+            content_type: Some("text/html".into()),
+            body: "synthetic body canary".into(),
+        };
+        // Same legacy projection formerly used by Conversation and Memory.
+        let before = decode::<serde_json::Value>(response()).unwrap_err();
+        assert!(
+            matches!(&before, SubjektivHostError::PermissionDenied(message) if message == "synthetic body canary")
+        );
+        let after =
+            decode_conversation_or_memory::<serde_json::Value>(response(), true).unwrap_err();
+        assert!(matches!(
+            after,
+            SubjektivHostError::OperationHttp(ClientFailure::ErrorResponseDecode { status: 403 })
+        ));
+        assert!(!format!("{after:?} {after}").contains("synthetic body canary"));
+        let reply = || WorkspaceResponse {
+            status: 409,
+            content_type: Some("application/json".into()),
+            body: r#"{"error":"Conflict","message":"stale_cursor: synthetic body canary"}"#.into(),
+        };
+        assert!(matches!(
+            decode::<serde_json::Value>(reply()),
+            Err(SubjektivHostError::Conflict { .. })
+        ));
+        assert!(matches!(
+            decode_conversation_or_memory::<serde_json::Value>(reply(), false),
+            Err(SubjektivHostError::OperationResponse {
+                status: 409,
+                reason: "conflict"
+            })
+        ));
+    }
 
     #[test]
     fn consolidation_removal_lookup_is_an_observation_not_invalid_argument() {

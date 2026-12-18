@@ -948,7 +948,7 @@ mod tests {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = listener.local_addr().unwrap();
         let body = serde_json::json!({
-            "error": "request rejected",
+            "error": if status == 403 { "Forbidden" } else { "Conflict" },
             "message": format!("{code}: retry after reread"),
             "diagnostics": [{
                 "code": code,
@@ -1453,8 +1453,9 @@ permission = "write"
             if status == 403 {
                 let error =
                     result.expect_err("provider permission denial is not a retryable conflict");
-                assert!(error.to_string().contains("permission denied"));
-                assert!(error.to_string().contains(code));
+                assert!(error.to_string().contains("permission_denied"));
+                assert!(!error.to_string().contains(code));
+                assert!(!error.to_string().contains("retry after reread"));
                 continue;
             }
             let output = result.expect("typed conflicts are model-visible retry output");
