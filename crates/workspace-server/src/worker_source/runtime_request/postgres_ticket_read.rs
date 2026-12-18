@@ -1,5 +1,5 @@
 //! Authorized read of Ticket-owned facts and graph from the shared PostgreSQL
-//! catalog. MR, Worker and conversation authorities are not part of this read.
+//! catalog. MR, live Worker and conversation authorities are not part of this read.
 
 use std::collections::{BTreeMap, HashMap};
 
@@ -36,6 +36,7 @@ pub(crate) struct TicketCore {
     pub(crate) parent_link: TicketParentLink,
     pub(crate) tags: Vec<WorkspaceTag>,
     pub(crate) artifacts: Vec<String>,
+    pub(crate) related_workers: server_api::TicketRelatedWorkersResponse,
     relation_facts: Vec<RelationFact>,
     missing_repository: Option<String>,
 }
@@ -102,6 +103,9 @@ pub(crate) struct StoredEvent {
     pub(crate) references: Vec<TicketReference>,
 }
 
+// Match the unparameterized Worker participation page in SQLite Ticket detail.
+const DETAIL_RELATED_WORKERS_LIMIT: i64 = 50;
+
 impl PostgresCatalog {
     pub(crate) async fn read_ticket_core(
         &self,
@@ -118,7 +122,7 @@ impl PostgresCatalog {
                 let row = tx
                     .query_opt(
                         include_str!("postgres_ticket_read.sql"),
-                        &[&workspace, &reference],
+                        &[&workspace, &reference, &DETAIL_RELATED_WORKERS_LIMIT],
                     )
                     .await
                     .map_err(unavailable)?

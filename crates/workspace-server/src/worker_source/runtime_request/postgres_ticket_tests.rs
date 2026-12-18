@@ -549,3 +549,78 @@ async fn ticket_graph_reopens_from_forward_relations_parent_observation_and_acti
     ));
     pg.stop();
 }
+
+#[tokio::test]
+#[ignore = "requires the pinned PostgreSQL 17 distribution; run via nix shell .#postgresql-test"]
+async fn ticket_worker_evidence_is_bounded_and_does_not_depend_on_liveness() {
+    let mut pg = PgFixture::start().await;
+    let config = pg.config();
+    let catalog = catalog(&config).await;
+    let db = connect(&config).await;
+    let actor = seed(&db.client).await;
+    let a = catalog
+        .create_ticket(A, &actor, NewTicket::new("Has participation"))
+        .await
+        .unwrap();
+    let b = catalog
+        .create_ticket(B, &actor, NewTicket::new("No participation"))
+        .await
+        .unwrap();
+    db.client
+        .execute(
+            "INSERT INTO typed_ticket_related_workers
+          (workspace_id,record_id,ticket_id,runtime_id,worker_id,actor,at,provenance_json)
+         SELECT $1,'record-' || lpad(n::text, 3, '0'),$2,'r',CASE WHEN n=1 THEN 'w' ELSE 'gone' END,
+                'fixture',$3,'{\"kind\":\"historical\"}' FROM generate_series(1,51) n",
+            &[&A, &a.id, &AT],
+        )
+        .await
+        .unwrap();
+    db.client
+        .batch_execute(
+            "INSERT INTO workspace_resource_keys VALUES
+         ('ticket-a','worker','72:77',1,'W-1','1'),
+         ('ticket-b','worker','72:676F6E65',1,'W-2','1')",
+        )
+        .await
+        .unwrap();
+    let result = catalog
+        .read_ticket_core(A, &actor, &a.id)
+        .await
+        .unwrap()
+        .related_workers;
+    assert_eq!(result.items.len(), 50);
+    assert_eq!(result.items[0].record.record_id, "record-001");
+    assert_eq!(result.items[0].worker_resource_key.as_deref(), Some("W-1"));
+    assert_eq!(result.items[1].record.worker_id, "gone");
+    assert!(result.items[1].worker_resource_key.is_none());
+    assert!(matches!(
+        result.items[1].record.provenance,
+        ticket::TicketRelatedWorkerProvenance::Historical
+    ));
+    let cursor: serde_json::Value =
+        serde_json::from_str(result.next_cursor.as_deref().unwrap()).unwrap();
+    assert_eq!(
+        cursor,
+        serde_json::json!({"workspace_id": A, "ticket_id": a.id, "after_record_id": "record-050"})
+    );
+    let empty = catalog
+        .read_ticket_core(B, &actor, &b.id)
+        .await
+        .unwrap()
+        .related_workers;
+    assert!(empty.items.is_empty());
+    assert!(empty.next_cursor.is_none());
+
+    db.client
+        .batch_execute(
+            "ALTER TABLE typed_ticket_related_workers RENAME TO unavailable_worker_evidence",
+        )
+        .await
+        .unwrap();
+    assert!(matches!(
+        catalog.read_ticket_core(A, &actor, "T-1").await,
+        Err(Error::DbExecutorUnavailable)
+    ));
+    pg.stop();
+}

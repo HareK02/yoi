@@ -30,6 +30,10 @@ WITH candidates AS (
     SELECT link.parent_ticket_id, link.last_operation_key
     FROM selected t JOIN typed_ticket_parent_links link
       ON link.workspace_id=$1 AND link.ticket_id=t.ticket_id
+), worker_page AS (
+    SELECT r.* FROM selected t JOIN typed_ticket_related_workers r
+      ON r.workspace_id=$1 AND r.ticket_id=t.ticket_id
+    ORDER BY r.record_id LIMIT ($3::bigint + 1)
 )
 SELECT jsonb_build_object(
     'id', t.ticket_id,
@@ -55,6 +59,20 @@ SELECT jsonb_build_object(
             ORDER BY tag.tag_id)
         FROM typed_ticket_tags x JOIN workspace_tags tag USING (workspace_id,tag_id)
         WHERE x.workspace_id=$1 AND x.ticket_id=t.ticket_id AND NOT tag.deleted), '[]'::jsonb),
+    'related_workers', jsonb_build_object('workspace_id',$1::text,'ticket_id',t.ticket_id,
+        'items', COALESCE((SELECT jsonb_agg(jsonb_build_object(
+            'workspace_id', r.workspace_id, 'ticket_id', r.ticket_id, 'record_id', r.record_id,
+            'runtime_id', r.runtime_id, 'worker_id', r.worker_id, 'actor',r.actor, 'at',r.at,
+            'provenance', r.provenance_json::jsonb, 'worker_resource_key', k.resource_key) ORDER BY r.record_id)
+            FROM (SELECT * FROM worker_page ORDER BY record_id LIMIT $3) r
+            LEFT JOIN workspace_resource_keys k ON k.workspace_id=r.workspace_id AND k.resource_kind='worker'
+            -- Same retained identity encoding as store::worker_resource_id.
+            AND k.resource_id=upper(encode(convert_to(r.runtime_id,'UTF8'),'hex')) || ':'
+                           || upper(encode(convert_to(r.worker_id,'UTF8'),'hex'))), '[]'::jsonb),
+        'next_cursor', CASE WHEN (SELECT count(*) FROM worker_page)>$3 THEN (
+            SELECT jsonb_build_object('workspace_id',$1::text,'ticket_id',t.ticket_id,
+                'after_record_id',record_id)::text FROM worker_page ORDER BY record_id OFFSET ($3-1) LIMIT 1
+        ) ELSE NULL END),
     'artifacts', COALESCE((SELECT jsonb_agg(relative_path ORDER BY relative_path) FROM typed_ticket_artifacts
         WHERE workspace_id=$1 AND ticket_id=t.ticket_id), '[]'::jsonb),
     'parent_link', jsonb_build_object('ticket_id',t.ticket_id,

@@ -200,3 +200,36 @@ CREATE TABLE typed_ticket_artifacts (
     PRIMARY KEY (workspace_id, ticket_id, relative_path),
     FOREIGN KEY (workspace_id, ticket_id) REFERENCES typed_tickets ON DELETE CASCADE
 );
+
+-- Retained participation (and its immutable operation receipt) does not
+-- depend on a Worker registry row or a live Runtime.
+CREATE TABLE typed_ticket_related_workers (
+    workspace_id TEXT NOT NULL,
+    record_id TEXT COLLATE "C" NOT NULL,
+    ticket_id TEXT COLLATE "C" NOT NULL,
+    runtime_id TEXT NOT NULL,
+    worker_id TEXT NOT NULL,
+    actor TEXT NOT NULL,
+    at TEXT NOT NULL,
+    provenance_json TEXT NOT NULL CHECK (jsonb_typeof(provenance_json::jsonb) = 'object'),
+    operation_key TEXT,
+    input_json TEXT,
+    source_context_json TEXT,
+    PRIMARY KEY (workspace_id, record_id),
+    UNIQUE (workspace_id, operation_key),
+    FOREIGN KEY (workspace_id, ticket_id) REFERENCES typed_tickets,
+    CHECK ((operation_key IS NULL AND input_json IS NULL AND source_context_json IS NULL
+        AND provenance_json::jsonb = '{"kind":"historical"}'::jsonb)
+      OR (operation_key IS NOT NULL AND input_json IS NOT NULL AND source_context_json IS NOT NULL
+        AND jsonb_typeof(input_json::jsonb) IS NOT NULL AND jsonb_typeof(source_context_json::jsonb) IS NOT NULL
+        AND COALESCE(provenance_json::jsonb->>'kind' = 'added'
+            AND provenance_json::jsonb->>'operation_key' = operation_key, FALSE)))
+);
+CREATE INDEX typed_ticket_related_workers_page ON typed_ticket_related_workers(workspace_id,ticket_id,record_id);
+CREATE FUNCTION reject_related_worker_mutation() RETURNS trigger LANGUAGE plpgsql AS $$
+BEGIN
+    RAISE EXCEPTION 'Ticket related Worker evidence is immutable';
+END;
+$$;
+CREATE TRIGGER typed_ticket_related_workers_immutable BEFORE UPDATE OR DELETE ON typed_ticket_related_workers
+FOR EACH ROW EXECUTE FUNCTION reject_related_worker_mutation();
