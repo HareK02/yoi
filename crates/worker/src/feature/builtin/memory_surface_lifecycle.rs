@@ -373,10 +373,17 @@ impl SubjektivSurfaceLifecycleTask {
                         "memory_fingerprint": output.built_from_memory_fingerprint, "snapshot_id": output.snapshot_id,
                     }));
                 }
-                Err(SubjektivHostError::Conflict { .. })
-                    if attempt + 1 < MAX_GENERATION_ATTEMPTS =>
+                Err(SubjektivHostError::Conflict { code, .. })
+                    if code == "change_conflict" && attempt + 1 < MAX_GENERATION_ATTEMPTS =>
                 {
                     continue;
+                }
+                Err(
+                    error @ (SubjektivHostError::OperationHttp(_)
+                    | SubjektivHostError::OperationResponseMismatch),
+                ) => {
+                    // An unconfirmed publication is not a failed generation.
+                    return Err(surface_hook_error(error));
                 }
                 Err(error) => {
                     tracing::warn!(%error, "subject Memory surface publication failed");
@@ -1338,7 +1345,7 @@ permission = "write"
     }
 
     #[tokio::test]
-    async fn actual_publication_errors_do_not_persist_workspace_messages() {
+    async fn unconfirmed_publication_does_not_record_a_failure_or_expose_workspace_messages() {
         for response in [
             Ok(WorkspaceResponse {
                 content_type: None,
@@ -1351,17 +1358,15 @@ permission = "write"
         ] {
             let workspace = Arc::new(SurfaceWorkspaceClient::new(0));
             *workspace.publish_response.lock().unwrap() = Some(response);
-            *workspace.failure_status.lock().unwrap() = "failed_confirmed".into();
             let outcome = test_task(workspace.clone(), Arc::new(AtomicUsize::new(0)))
                 .generate(None, BackgroundTaskCancellation::default(), None)
                 .await
-                .unwrap();
-            assert_eq!(outcome["reason_code"], "publish_failed");
-            let details = workspace.failure_details.lock().unwrap();
-            let detail = details[0].as_deref().unwrap();
-            assert!(detail.starts_with("stage=publish category="));
-            assert!(!detail.contains("sentinel"));
-            assert!(!detail.contains("https://"));
+                .unwrap_err();
+            let detail = outcome.to_string();
+            assert!(detail.contains("No outcome confirmed"));
+            assert!(!detail.contains(SECRET_URL));
+            assert!(!detail.contains(SECRET_INPUT));
+            assert!(workspace.failure_details.lock().unwrap().is_empty());
         }
     }
 
@@ -1683,6 +1688,32 @@ permission = "write"
         assert_eq!(workspace.publish_calls.load(Ordering::SeqCst), 2);
         assert!(workspace.failure_reasons.lock().unwrap().is_empty());
         assert_eq!(editor_calls.load(Ordering::SeqCst), 4);
+    }
+
+    #[tokio::test]
+    async fn conflict_from_a_different_operation_cannot_rebuild_or_fail_a_surface() {
+        for code in ["stale_cursor", "candidate_decision_conflict"] {
+            let workspace = Arc::new(SurfaceWorkspaceClient::new(0));
+            *workspace.publish_response.lock().unwrap() = Some(Ok(WorkspaceResponse {
+                status: 409,
+                content_type: Some("application/json".into()),
+                body: serde_json::json!({
+                    "error": "Conflict", "message": "synthetic-canary",
+                    "diagnostics": [{"severity": "error", "code": code, "message": "synthetic-canary"}],
+                }).to_string(),
+            }));
+            let editor_calls = Arc::new(AtomicUsize::new(0));
+            let error = test_task(workspace.clone(), editor_calls.clone())
+                .generate(None, BackgroundTaskCancellation::default(), None)
+                .await
+                .unwrap_err();
+            assert!(error.to_string().contains("No outcome confirmed"));
+            assert!(!error.to_string().contains("synthetic-canary"));
+            assert_eq!(workspace.prepare_calls.load(Ordering::SeqCst), 1);
+            assert_eq!(workspace.publish_calls.load(Ordering::SeqCst), 1);
+            assert_eq!(editor_calls.load(Ordering::SeqCst), 2);
+            assert!(workspace.failure_reasons.lock().unwrap().is_empty());
+        }
     }
 
     #[tokio::test]

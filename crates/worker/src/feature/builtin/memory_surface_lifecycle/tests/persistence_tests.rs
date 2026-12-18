@@ -413,16 +413,20 @@ async fn committed_publish_response_loss_and_late_cancel_do_not_confirm_failure_
             .generate(None, cancellation.clone(), None)
             .await;
         assert!(
-            outcome.is_err(),
-            "lost response plus rejected failure is not a confirmed outcome"
+            outcome
+                .unwrap_err()
+                .to_string()
+                .contains("No outcome confirmed")
         );
         assert_eq!(cancellation.is_cancelled(), cancel_after_commit);
         assert_eq!(calls.load(Ordering::SeqCst), 2);
-        // FailSurface runs its real protected-ready check, returning conflict rather
-        // than a fabricated failed_confirmed response to the lifecycle.
-        assert_eq!(
-            *fixture.workspace.failure_statuses.lock().unwrap(),
-            vec![409]
+        assert!(
+            fixture
+                .workspace
+                .failure_statuses
+                .lock()
+                .unwrap()
+                .is_empty()
         );
         let (generation_id, published) =
             fixture.workspace.published.lock().unwrap().clone().unwrap();

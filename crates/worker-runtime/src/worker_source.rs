@@ -612,6 +612,17 @@ impl RuntimeOwnedWorkspaceClient {
                     .block_on(core.send(reqwest::Method::POST, url, headers, Some(body)))
                     .map_err(WorkspaceClientError::Http)?;
                 let status = response.status().as_u16();
+                if status != 200 && !(400..=599).contains(&status) {
+                    return Err(WorkspaceClientError::Http(F::UnexpectedStatus {
+                        expected: 200,
+                        actual: status,
+                    }));
+                }
+                let content_type = response
+                    .content_type()
+                    .map_err(WorkspaceClientError::Http)?;
+                worker::subjektiv::validate_operation_response_media(status, Some(content_type))
+                    .map_err(WorkspaceClientError::Http)?;
                 let body = std::str::from_utf8(response.body())
                     .map_err(|_| {
                         WorkspaceClientError::Http(F::Decode {
@@ -626,7 +637,7 @@ impl RuntimeOwnedWorkspaceClient {
                     .to_owned();
                 Ok(WorkspaceResponse {
                     status,
-                    content_type: response.content_type().ok().map(str::to_owned),
+                    content_type: Some(content_type.to_owned()),
                     body,
                 })
             })
@@ -1780,30 +1791,37 @@ mod tests {
         }}).to_string()
         };
         let valid = sent("original");
-        let no_media = format!(
-            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{valid}",
-            valid.len()
-        )
-        .into_bytes();
+        let no_media = |status, body: &str| {
+            format!("HTTP/1.1 {status} Fixture\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).into_bytes()
+        };
+        let forbidden = r#"{"error":"Forbidden","message":"private-canary"}"#;
+        let mut bad_header = reply(200, "application/x-private-canary", &valid);
+        let marker = bad_header.windows(3).position(|w| w == b"x-p").unwrap();
+        bad_header[marker] = 0xff;
         for (conversation, wire, expected) in [
             (true, redirect(307), "redirect-307"),
             (true, redirect(308), "redirect-308"),
             (false, redirect(307), "redirect-307"),
             (false, redirect(308), "redirect-308"),
             (true, reply(200, "application/json; charset=utf-8", &valid), "success"),
-            (true, reply(200, "text/html", &valid), "invalid-success"),
-            (true, no_media, "invalid-success"),
-            (true, reply(200, "application/json\r\nContent-Type: application/json", &valid), "invalid-success"),
-            (true, reply(200, "application/json; charset=", &valid), "invalid-success"),
+            (true, reply(200, "application/x-private-canary", &valid), "invalid-media"),
+            (true, no_media(200, &valid), "missing-media"),
+            (true, reply(200, "application/json\r\nContent-Type: application/x-private-canary", &valid), "duplicate-media"),
+            (true, reply(200, "application/json; charset=", &valid), "invalid-media"),
+            (true, bad_header, "invalid-media"),
+            (true, reply(200, "application/json", "private-canary"), "invalid-success"),
             (true, reply(200, "application/json", &sent("another-operation")), "mismatch"),
             (false, reply(200, "application/json", r#"{"result":"receipt_status","data":{"receipt_id":"private-canary","status":"staged"}}"#), "mismatch"),
             (true, conflict("chat_operation_conflict"), "chat_operation_conflict"),
             (true, conflict("chat_user_input_changed"), "chat_user_input_changed"),
             (false, conflict("stale_cursor"), "stale_cursor"),
-            (false, conflict("change_conflict"), "change_conflict"),
+            (false, conflict("change_conflict"), "wrong-operation-conflict"),
             (false, reply(200, "application/json", r#"{"result":"query","data":{"items":[],"has_more":false}}"#), "success"),
-            (true, reply(403, "application/json", r#"{"error":"Forbidden","message":"private-canary"}"#), "denied"),
-            (true, reply(403, "text/html", "private-canary"), "invalid"),
+            (true, reply(403, "application/json", forbidden), "denied"),
+            (true, reply(403, "text/html", forbidden), "invalid-error-media"),
+            (true, no_media(403, forbidden), "missing-error-media"),
+            (true, reply(403, "application/json\r\nContent-Type: text/html", forbidden), "duplicate-error-media"),
+            (true, reply(403, "application/json", "private-canary"), "invalid"),
             (true, reply(403, "application/json", r#"{"error":"Future reason","message":"private-canary"}"#), "unsupported"),
             (false, {
                     let mut bytes = b"HTTP/1.1 409 Fixture\r\nContent-Type: application/json\r\nContent-Length: 8388609\r\n\r\n".to_vec();
@@ -1861,7 +1879,7 @@ mod tests {
                 }}).map(|_| ())
             } else {
                 host.memory(&context, SubjektivMemoryBackendOperation::Query(SubjektivMemoryQueryRequest {
-                    query: None, kinds: None, states: None, limit: Some(1), cursor: None,
+                    query: None, kinds: None, states: None, limit: Some(1), cursor: Some("cursor-fixture".into()),
                 })).map(|_| ())
             };
             match (expected, result) {
@@ -1869,13 +1887,20 @@ mod tests {
                 ("redirect-307", Err(H::OperationHttp(F::UnexpectedStatus { expected: 200, actual: 307 }))) => {},
                 ("redirect-308", Err(H::OperationHttp(F::UnexpectedStatus { expected: 200, actual: 308 }))) => {},
                 ("invalid-success", Err(error @ H::OperationHttp(F::Decode { status: 200, kind: server_api::client_support::DecodeKind::Success })))
+                | ("missing-media", Err(error @ H::OperationHttp(F::MissingResponseHeader { status: 200, name: "content-type" })))
+                | ("missing-error-media", Err(error @ H::OperationHttp(F::MissingResponseHeader { status: 403, name: "content-type" })))
+                | ("duplicate-media", Err(error @ H::OperationHttp(F::DuplicateResponseHeader { status: 200, name: "content-type" })))
+                | ("duplicate-error-media", Err(error @ H::OperationHttp(F::DuplicateResponseHeader { status: 403, name: "content-type" })))
+                | ("invalid-media", Err(error @ H::OperationHttp(F::InvalidResponseHeader { status: 200, name: "content-type" })))
+                | ("invalid-error-media", Err(error @ H::OperationHttp(F::InvalidResponseHeader { status: 403, name: "content-type" })))
+                | ("invalid", Err(error @ H::OperationHttp(F::ErrorResponseDecode { status: 403 })))
+                | ("wrong-operation-conflict", Err(error @ H::OperationHttp(F::UnsupportedErrorResponse { status: 409 })))
                 | ("mismatch", Err(error @ H::OperationResponseMismatch)) => {
                     let tool = agen::tool::ToolError::from(error);
                     assert!(tool.to_string().contains("No outcome confirmed"));
                     assert!(!format!("{tool:?} {tool}").contains("private-canary"));
                 },
                 ("denied", Err(H::OperationResponse { status: 403, reason: "permission_denied" })) => {},
-                ("invalid", Err(H::OperationHttp(F::ErrorResponseDecode { status: 403 }))) => {},
                 ("unsupported", Err(H::OperationHttp(F::UnsupportedErrorResponse { status: 403 }))) => {},
                 ("budget", Err(H::OperationHttp(F::ResponseTooLarge { status: 409, limit: 8388608 }))) => {},
                 ("interrupted", Err(H::OperationHttp(F::BodyTransport { status: 200 }))) => {},

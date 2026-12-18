@@ -327,7 +327,7 @@ impl BackendSubjektivHost {
                     reason: "authorization not established",
                 },
             })?;
-        let conversation = matches!(&operation, WorkspaceServerOperation::ChatWorker(_));
+        let conflict_scope = OperationConflictScope::from_operation(&operation);
         let response = self
             .client
             .execute_server_operation(operation)
@@ -349,7 +349,7 @@ impl BackendSubjektivHost {
                     _ => F::Transport,
                 })
             })?;
-        let value = decode_conversation_or_memory(response, conversation)?;
+        let value = decode_conversation_or_memory(response, conflict_scope)?;
         if !matches_request(&value) {
             return Err(SubjektivHostError::OperationResponseMismatch);
         }
@@ -453,12 +453,75 @@ pub(crate) fn validate_session_registration(
     Ok(output)
 }
 
-// Public reason codes are interpreted only in the endpoint family and HTTP
-// envelope that publish them. Neither error text nor a received status proves
-// a write was applied (or not applied). Never redistribute the message or IDs.
+enum OperationConflictScope {
+    None,
+    ChatSend,
+    MemoryCursor,
+    MemoryChange,
+    MemoryDecision,
+}
+
+impl OperationConflictScope {
+    fn from_operation(operation: &WorkspaceServerOperation) -> Self {
+        use SubjektivMemoryBackendOperation as M;
+        match operation {
+            WorkspaceServerOperation::ChatWorker(ChatWorkerRequest {
+                operation: ChatWorkerOperation::Send { .. },
+            }) => Self::ChatSend,
+            WorkspaceServerOperation::SubjektivMemory(request) => match &request.operation {
+                M::Query(input) if input.cursor.is_some() => Self::MemoryCursor,
+                M::ValidateProposal(_) | M::PublishSurface(_) | M::FailSurface(_) => {
+                    Self::MemoryChange
+                }
+                M::DecideCandidate(_) => Self::MemoryDecision,
+                _ => Self::None,
+            },
+            _ => Self::None,
+        }
+    }
+}
+
+/// Validate the Conversation/Memory JSON envelope before decoding its body.
+pub fn validate_operation_response_media(
+    status: u16,
+    media: Option<&str>,
+) -> Result<(), ClientFailure> {
+    use ClientFailure as F;
+    // Both envelopes require a single JSON media type with optional UTF-8.
+    // The HTTP transport preserves missing/duplicate/invalid header failures;
+    // clients returning a WorkspaceResponse must also declare the codec.
+    let media = media.ok_or(F::MissingResponseHeader {
+        status,
+        name: "content-type",
+    })?;
+    let (kind, parameter) = match media.split_once(';') {
+        Some((kind, parameter)) => (kind, Some(parameter)),
+        None => (media, None),
+    };
+    if !kind.trim().eq_ignore_ascii_case("application/json")
+        || !parameter.is_none_or(|parameter| {
+            parameter.split_once('=').is_some_and(|(key, value)| {
+                key.trim().eq_ignore_ascii_case("charset")
+                    && ["utf-8", "\"utf-8\""]
+                        .iter()
+                        .any(|utf8| value.trim().eq_ignore_ascii_case(utf8))
+            })
+        })
+    {
+        return Err(F::InvalidResponseHeader {
+            status,
+            name: "content-type",
+        });
+    }
+    Ok(())
+}
+
+// Public reason codes are interpreted only for operations and HTTP envelopes
+// that publish them. Neither error text nor status alone proves a write was
+// applied (or not applied). Never redistribute the message or IDs.
 fn decode_conversation_or_memory<T: serde::de::DeserializeOwned>(
     response: WorkspaceResponse,
-    conversation: bool,
+    conflict_scope: OperationConflictScope,
 ) -> Result<T, SubjektivHostError> {
     use ClientFailure as F;
     let status = response.status;
@@ -479,25 +542,8 @@ fn decode_conversation_or_memory<T: serde::de::DeserializeOwned>(
             F::ErrorResponseDecode { status }
         })
     };
-    // Both envelopes are JSON. Absent or ambiguous Content-Type was left
-    // unset by the transport; even a valid JSON body cannot replace it.
-    if !response.content_type.as_deref().is_some_and(|media| {
-        let (kind, parameter) = match media.split_once(';') {
-            Some((kind, parameter)) => (kind, Some(parameter)),
-            None => (media, None),
-        };
-        kind.trim().eq_ignore_ascii_case("application/json")
-            && parameter.is_none_or(|parameter| {
-                parameter.split_once('=').is_some_and(|(key, value)| {
-                    key.trim().eq_ignore_ascii_case("charset")
-                        && ["utf-8", "\"utf-8\""]
-                            .iter()
-                            .any(|utf8| value.trim().eq_ignore_ascii_case(utf8))
-                })
-            })
-    }) {
-        return Err(invalid());
-    }
+    validate_operation_response_media(status, response.content_type.as_deref())
+        .map_err(observation)?;
     if status == 200 {
         return serde_json::from_str(&response.body).map_err(|_| invalid());
     }
@@ -538,24 +584,25 @@ fn decode_conversation_or_memory<T: serde::de::DeserializeOwned>(
         if !matches!(diagnostic.severity, DiagnosticSeverity::Error) {
             return Err(unsupported());
         }
-        let (code, explanation) = match (conversation, diagnostic.code.as_str()) {
-            (true, "chat_operation_conflict") => (
+        use OperationConflictScope as S;
+        let (code, explanation) = match (conflict_scope, diagnostic.code.as_str()) {
+            (S::ChatSend, "chat_operation_conflict") => (
                 "chat_operation_conflict",
                 "The Conversation operation reference has different input.",
             ),
-            (true, "chat_user_input_changed") => (
+            (S::ChatSend, "chat_user_input_changed") => (
                 "chat_user_input_changed",
                 "Conversation input changed before publication.",
             ),
-            (false, "stale_cursor") => (
+            (S::MemoryCursor, "stale_cursor") => (
                 "stale_cursor",
                 "Memory changed since this cursor was issued.",
             ),
-            (false, "change_conflict") => (
+            (S::MemoryChange | S::MemoryDecision, "change_conflict") => (
                 "change_conflict",
                 "The Memory change conflicts with current state.",
             ),
-            (false, "candidate_decision_conflict") => (
+            (S::MemoryDecision, "candidate_decision_conflict") => (
                 "candidate_decision_conflict",
                 "The Memory candidate decision conflicts with current state.",
             ),
@@ -1348,11 +1395,17 @@ mod tests {
         assert!(
             matches!(&before, SubjektivHostError::PermissionDenied(message) if message == "synthetic body canary")
         );
-        let after =
-            decode_conversation_or_memory::<serde_json::Value>(response(), true).unwrap_err();
+        let after = decode_conversation_or_memory::<serde_json::Value>(
+            response(),
+            OperationConflictScope::ChatSend,
+        )
+        .unwrap_err();
         assert!(matches!(
             after,
-            SubjektivHostError::OperationHttp(ClientFailure::ErrorResponseDecode { status: 403 })
+            SubjektivHostError::OperationHttp(ClientFailure::InvalidResponseHeader {
+                status: 403,
+                name: "content-type"
+            })
         ));
         assert!(!format!("{after:?} {after}").contains("synthetic body canary"));
         let reply = || WorkspaceResponse {
@@ -1365,7 +1418,10 @@ mod tests {
             Err(SubjektivHostError::Conflict { .. })
         ));
         assert!(matches!(
-            decode_conversation_or_memory::<serde_json::Value>(reply(), false),
+            decode_conversation_or_memory::<serde_json::Value>(
+                reply(),
+                OperationConflictScope::MemoryCursor
+            ),
             Err(SubjektivHostError::OperationResponse {
                 status: 409,
                 reason: "conflict"
