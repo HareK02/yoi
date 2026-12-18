@@ -1757,7 +1757,7 @@ permission = "write"
             ),
             (503, wrong_status, "contract was unsupported"),
             (409, mixed_review, "contract was unsupported"),
-            (409, mixed_failure, "JSON was malformed"),
+            (409, mixed_failure, "contract was unsupported"),
         ] {
             let workspace = Arc::new(SurfaceWorkspaceClient::new(0));
             *workspace.publish_response.lock().unwrap() = Some(Ok(WorkspaceResponse {

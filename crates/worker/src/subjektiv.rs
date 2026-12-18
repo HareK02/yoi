@@ -597,10 +597,8 @@ fn decode_conversation_or_memory<T: serde::de::DeserializeOwned>(
             && diagnostic.code == "subject_scope_mismatch"
             && !matches!(conflict_scope, S::None | S::ChatSend)
         {
-            return Err(SubjektivHostError::OperationResponse {
-                status,
-                reason: "subject_scope_mismatch",
-            });
+            // Keep the route denial without revealing an out-of-scope target.
+            return Err(SubjektivHostError::OperationResponse { status, reason });
         }
         if status != 409 {
             return Err(unsupported());
