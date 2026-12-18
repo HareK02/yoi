@@ -22,8 +22,8 @@ use yoi_workspace_server::auth::token_hash;
 
 const WAIT: Duration = Duration::from_secs(12);
 const CATALOG_ID: &str = "45459a6e-4424-47c6-a0a5-3b90c5af975e";
-const CURRENT_CATALOG_VERSION: i32 = 2;
-const UNKNOWN_CATALOG_VERSION: i32 = 3;
+const CURRENT_CATALOG_VERSION: i32 = 3;
+const UNKNOWN_CATALOG_VERSION: i32 = 4;
 const ACCESS: &str = "/api/hosting/access";
 const WORKSPACES: &str = "/api/workspaces";
 
@@ -782,6 +782,188 @@ async fn product_preserves_setup_v1_admin_and_reopens_catalog() {
     );
     assert!(last_used(&db, &hash).await.is_some());
     existing.shutdown().unwrap();
+    drop(db);
+    driver.abort();
+    pg.stop();
+    product.finish();
+}
+
+// Exercise the canonical create route under the actual catalog binary. The
+// restart assertion observes the committed source in PG; it does not stand in
+// for HTTP GET/show, whose wider detail authority is not mounted yet.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn product_ticket_create_commits_under_workspace_authority_without_shared_sqlite() {
+    let mut pg = PgFixture::start().await;
+    let pg_config = pg.config();
+    let (db, connection) = pg_config.connect(NoTls).await.unwrap();
+    let driver = tokio::spawn(connection);
+    let product = Product::new();
+    let config = product.config("catalog.toml", &pg_config, CATALOG_ID);
+    let http = Client::builder().timeout(WAIT).no_proxy().build().unwrap();
+    let first = product.serve(&config, true);
+    let url = ready(&first, &http).await;
+    let owner = product.hosting_admin(&config, "ticket-owner");
+    let member = product.hosting_admin(&config, "ticket-member");
+    let owner_token = owner["access_token"].as_str().unwrap();
+    let member_token = member["access_token"].as_str().unwrap();
+    let member_account = member["user"]["account_id"].as_str().unwrap();
+    let member_user = member["user"]["user_id"].as_str().unwrap();
+    let mut workspaces = Vec::new();
+    for (name, repository_key) in [("Ticket A", "fixture"), ("Ticket B", "other")] {
+        let created = workspace_json(
+            http.post(format!("{url}{WORKSPACES}"))
+                .bearer_auth(owner_token)
+                .json(&json!({
+                    "operation_key": format!("create-{name}"), "display_name": name,
+                    "repository": {"repository_key":repository_key, "uri":"https://example.invalid/ticket.git"}
+                })),
+            StatusCode::CREATED,
+        ).await;
+        workspaces.push(
+            created["workspace"]["workspace_id"]
+                .as_str()
+                .unwrap()
+                .to_owned(),
+        );
+    }
+    let [a, b] = workspaces.as_slice() else {
+        unreachable!()
+    };
+    db.execute(
+        "INSERT INTO yoi_catalog.workspace_members (workspace_id,account_id,membership_key)
+         VALUES ($1,$2,'ticket-member-a')",
+        &[a, &member_account],
+    )
+    .await
+    .unwrap();
+    let request = json!({
+        "title":"Committed Ticket", "body":"First post", "kind":"task", "priority":"P2",
+        "labels":["fixture"], "risk_flags":[], "author":"untrusted client author",
+        "workflow_state":"closed",
+        "targets":[{"repository_key":"fixture", "access":"read_write"}]
+    });
+    let post = |workspace: &str| {
+        http.post(format!("{url}/api/w/{workspace}/tickets"))
+            .json(&request)
+    };
+    assert_eq!(
+        post(a).send().await.unwrap().status(),
+        StatusCode::UNAUTHORIZED
+    );
+    assert_eq!(
+        post(b)
+            .bearer_auth(member_token)
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::FORBIDDEN
+    );
+    assert_eq!(
+        post(a)
+            .bearer_auth(member_token)
+            .header("x-yoi-worker-id", "unverified")
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::FORBIDDEN
+    );
+
+    db.batch_execute(
+        "ALTER TABLE yoi_catalog.workspace_members RENAME TO fixture_members_unavailable",
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        post(a)
+            .bearer_auth(member_token)
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::SERVICE_UNAVAILABLE
+    );
+    db.batch_execute(
+        "ALTER TABLE yoi_catalog.fixture_members_unavailable RENAME TO workspace_members",
+    )
+    .await
+    .unwrap();
+
+    let first_a = workspace_json(post(a).bearer_auth(member_token), StatusCode::OK).await;
+    assert_eq!(
+        post(b)
+            .bearer_auth(owner_token)
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::NOT_FOUND
+    );
+    let mut in_b = request.clone();
+    in_b["targets"][0]["repository_key"] = json!("other");
+    let first_b = workspace_json(
+        http.post(format!("{url}/api/w/{b}/tickets"))
+            .bearer_auth(owner_token)
+            .json(&in_b),
+        StatusCode::OK,
+    )
+    .await;
+    assert_eq!(first_a["resource_key"], "T-1");
+    assert_eq!(first_b["resource_key"], "T-1");
+    assert_eq!(first_a["status"], "Closed");
+    first.shutdown().unwrap();
+
+    let restarted = product.serve(&config, false);
+    let url = ready(&restarted, &http).await;
+    let id = first_a["id"].as_str().unwrap();
+    let row = db.query_one(
+        "SELECT t.workflow_state,e.body,e.event_ref,e.author,o.content_digest,h.operation_key,x.repository_key,x.ref_selector
+         FROM yoi_catalog.typed_tickets t
+         JOIN yoi_catalog.typed_ticket_events e USING (workspace_id,ticket_id)
+         JOIN yoi_catalog.typed_ticket_case_history h USING (workspace_id,ticket_id)
+         JOIN yoi_catalog.typed_ticket_targets x USING (workspace_id,ticket_id)
+         JOIN yoi_catalog.typed_ticket_service_outbox o USING (workspace_id,ticket_id)
+         WHERE t.workspace_id=$1 AND t.ticket_id=$2 AND e.event_index=-1 AND o.domain_event_ref=e.event_ref",
+        &[a,&id],
+    ).await.unwrap();
+    assert_eq!(row.get::<_, &str>(0), "closed");
+    assert_eq!(row.get::<_, &str>(1), "First post");
+    assert_eq!(row.get::<_, &str>(2), format!("{id}:-1"));
+    assert_eq!(
+        row.get::<_, &str>(3),
+        format!("workspace-user:{}", json!([member_account, member_user]))
+    );
+    assert_eq!(row.get::<_, &str>(4).len(), 64);
+    assert_eq!(row.get::<_, &str>(5), format!("create-closed:{id}"));
+    assert_eq!(row.get::<_, &str>(6), "fixture");
+    assert_eq!(row.get::<_, Option<String>>(7), None);
+
+    db.execute(
+        "DELETE FROM yoi_catalog.workspace_members WHERE workspace_id=$1 AND account_id=$2",
+        &[a, &member_account],
+    )
+    .await
+    .unwrap();
+    let endpoint = format!("{url}/api/w/{a}/tickets");
+    assert_eq!(
+        http.post(&endpoint)
+            .json(&request)
+            .bearer_auth(member_token)
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::FORBIDDEN
+    );
+    let next = workspace_json(
+        http.post(endpoint).json(&request).bearer_auth(owner_token),
+        StatusCode::OK,
+    )
+    .await;
+    assert_eq!(next["resource_key"], "T-2");
+
+    restarted.shutdown().unwrap();
     drop(db);
     driver.abort();
     pg.stop();

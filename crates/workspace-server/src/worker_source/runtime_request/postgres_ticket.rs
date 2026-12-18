@@ -1,0 +1,251 @@
+//! PostgreSQL boundary for the canonical Ticket creation operation. Read-side
+//! detail and downstream delivery are not mounted by this storage slice.
+
+use std::collections::HashSet;
+
+use project_record::{
+    MAX_COLLISION_PROBES, allocate_record_id, encode_unix_epoch_millis, unix_epoch_millis_now,
+};
+use server_api::RequestActor;
+use ticket::{
+    INITIAL_CLOSED_FINGERPRINT, NewTicket, TicketCreation, TicketError, TicketRef, TicketTarget,
+    ticket_content_digest, validate_new_ticket,
+};
+use tokio_postgres::Transaction;
+use uuid::Uuid;
+
+use super::{
+    catalog::PostgresCatalog,
+    membership::{workspace_access_in_transaction, workspace_deleting_owner_in_transaction},
+    unavailable,
+};
+use crate::{Error, Result};
+
+impl PostgresCatalog {
+    pub(crate) async fn create_ticket(
+        &self,
+        workspace: &str,
+        actor: &RequestActor,
+        input: NewTicket,
+    ) -> Result<TicketRef> {
+        self.pool()
+            .transact(async |tx| {
+                require_workspace_access(tx, workspace, actor).await?;
+                validate_targets(tx, workspace, &input.targets).await?;
+                validate_new_ticket(&input)?;
+                insert_creation(tx, workspace, actor, input).await
+            })
+            .await
+    }
+}
+
+async fn require_workspace_access(
+    tx: &Transaction<'_>,
+    workspace: &str,
+    actor: &RequestActor,
+) -> Result<()> {
+    if workspace_access_in_transaction(tx, workspace, &actor.account_id).await? {
+        return Ok(());
+    }
+    if workspace_deleting_owner_in_transaction(tx, workspace, &actor.account_id, &actor.user_id)
+        .await?
+    {
+        return Err(TicketError::Conflict(
+            "Workspace is deleting and no longer accepts requests".into(),
+        )
+        .into());
+    }
+    Err(Error::WorkspacePermissionDenied(
+        "Workspace membership required".into(),
+    ))
+}
+
+async fn validate_targets(
+    tx: &Transaction<'_>,
+    workspace: &str,
+    targets: &[TicketTarget],
+) -> Result<()> {
+    let mut seen = HashSet::new();
+    for target in targets {
+        let key = &target.repository_key;
+        server_api::validate_repository_key(key)
+            .map_err(|error| Error::InvalidInput(format!("invalid Repository key: {error}")))?;
+        if tx.query_opt(
+            "SELECT repository_id FROM repositories WHERE workspace_id=$1 AND repository_key=$2 FOR SHARE",
+            &[&workspace, key],
+        ).await.map_err(unavailable)?.is_none() {
+            return Err(Error::UnknownRepository(key.clone()));
+        }
+        if !seen.insert(key) {
+            return Err(Error::InvalidInput(format!(
+                "Ticket target Repository `{key}` appears more than once"
+            )));
+        }
+    }
+    Ok(())
+}
+
+async fn insert_creation(
+    tx: &Transaction<'_>,
+    workspace: &str,
+    actor: &RequestActor,
+    input: NewTicket,
+) -> Result<TicketRef> {
+    // The counter row locks only this Workspace's Ticket allocators. Unlike a
+    // database sequence it rolls back with rejected creation. The held lock
+    // also covers the internal-ID existence probe below.
+    let sequence: i64 = tx.query_one(
+        "INSERT INTO workspace_resource_key_counters (workspace_id, resource_kind, next_sequence)
+         VALUES ($1, 'ticket', 2)
+         ON CONFLICT (workspace_id, resource_kind) DO UPDATE
+           SET next_sequence=workspace_resource_key_counters.next_sequence+1
+         RETURNING next_sequence-1",
+        &[&workspace],
+    ).await.map_err(unavailable)?.try_get(0).map_err(unavailable)?;
+    let resource_key = format!("T-{sequence}");
+    let id = allocate_ticket_id(tx, workspace).await?;
+    let now = chrono::Utc::now().format("%Y-%m-%dT%H:%M:%SZ").to_string();
+    // The canonical Server create path does not set a record-language override.
+    let creation = TicketCreation::prepare_validated(input, id.clone(), now.clone(), None);
+    let meta = &creation.ticket.meta;
+    let state = meta.workflow_state.as_str();
+    let status = meta.status.as_str();
+    tx.execute(
+        "INSERT INTO typed_tickets (workspace_id,ticket_id,slug,title,status,kind,priority,
+            created_by,created_at,updated_at,readiness,workflow_state,workflow_state_explicit,queued_by,queued_at)
+         VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$9,$10,$11,TRUE,$12,$13)",
+        &[&workspace,&id,&meta.slug,&meta.title,&status,&meta.kind,&meta.priority,
+            &meta.created_by,&now,&meta.readiness,&state,&meta.queued_by,&meta.queued_at],
+    ).await.map_err(unavailable)?;
+    tx.execute(
+        "INSERT INTO workspace_resource_keys (workspace_id,resource_kind,resource_id,sequence,resource_key,allocated_at)
+         VALUES ($1,'ticket',$2,$3,$4,$5)",
+        &[&workspace,&id,&sequence,&resource_key,&now],
+    ).await.map_err(unavailable)?;
+
+    let keys = meta
+        .targets
+        .iter()
+        .map(|target| target.repository_key.as_str())
+        .collect::<Vec<_>>();
+    let selectors = meta
+        .targets
+        .iter()
+        .map(|target| target.ref_selector.as_deref())
+        .collect::<Vec<_>>();
+    let access = meta
+        .targets
+        .iter()
+        .map(|target| target.access.as_str())
+        .collect::<Vec<_>>();
+    tx.execute(
+        "INSERT INTO typed_ticket_targets (workspace_id,ticket_id,ordinal,repository_key,ref_selector,access)
+         SELECT $1,$2,n-1,repository_key,selector,access
+         FROM unnest($3::text[], $4::text[], $5::text[]) WITH ORDINALITY AS t(repository_key,selector,access,n)",
+        &[&workspace,&id,&keys,&selectors,&access],
+    ).await.map_err(unavailable)?;
+    tx.execute(
+        "INSERT INTO typed_ticket_labels (workspace_id,ticket_id,ordinal,label)
+         SELECT $1,$2,n-1,label FROM unnest($3::text[]) WITH ORDINALITY AS t(label,n)",
+        &[&workspace, &id, &meta.labels],
+    )
+    .await
+    .map_err(unavailable)?;
+    tx.execute(
+        "INSERT INTO typed_ticket_risk_flags (workspace_id,ticket_id,ordinal,risk_flag)
+         SELECT $1,$2,n-1,flag FROM unnest($3::text[]) WITH ORDINALITY AS t(flag,n)",
+        &[&workspace, &id, &meta.risk_flags],
+    )
+    .await
+    .map_err(unavailable)?;
+
+    let initial = &creation.ticket.events[0];
+    let event_ref = format!("{id}:-1");
+    let body = initial.body.as_str();
+    tx.execute(
+        "INSERT INTO typed_ticket_events (workspace_id,ticket_id,event_index,event_ref,kind,author,at,body)
+         VALUES ($1,$2,-1,$3,'comment',$4,$5,$6)",
+        &[&workspace,&id,&event_ref,&initial.author,&now,&body],
+    ).await.map_err(unavailable)?;
+    tx.execute(
+        "INSERT INTO typed_ticket_event_attributes (workspace_id,ticket_id,event_index,key,value)
+         VALUES ($1,$2,-1,'source_account_id',$3),($1,$2,-1,'source_user_id',$4)",
+        &[&workspace, &id, &actor.account_id, &actor.user_id],
+    )
+    .await
+    .map_err(unavailable)?;
+
+    if let Some(entry) = &creation.initial_closure {
+        let judgment = serde_json::to_string(entry).map_err(|error| {
+            Error::Store(format!("cannot encode initial case judgment: {error}"))
+        })?;
+        tx.execute(
+            "INSERT INTO typed_ticket_case_history (workspace_id,ticket_id,ordinal,operation_key,request_fingerprint,judgment_json)
+             VALUES ($1,$2,0,$3,$4,$5)",
+            &[&workspace,&id,&entry.operation_key,&INITIAL_CLOSED_FINGERPRINT,&judgment],
+        ).await.map_err(unavailable)?;
+        tx.execute(
+            "INSERT INTO typed_ticket_case_metadata (workspace_id,ticket_id,closure_operation_key)
+             VALUES ($1,$2,$3)",
+            &[&workspace, &id, &entry.operation_key],
+        )
+        .await
+        .map_err(unavailable)?;
+    }
+    let digest = ticket_content_digest(&creation.ticket);
+    record_changed(tx, workspace, &id, &now, &event_ref, &digest).await?;
+    Ok(creation.reference(resource_key))
+}
+
+async fn allocate_ticket_id(tx: &Transaction<'_>, workspace: &str) -> Result<String> {
+    let conflict =
+        |error| TicketError::Conflict(format!("failed to allocate unique ticket id: {error}"));
+    let base = unix_epoch_millis_now().map_err(|error| {
+        TicketError::Conflict(format!("failed to read ticket id timestamp: {error}"))
+    })?;
+    let first = encode_unix_epoch_millis(base);
+    let last = encode_unix_epoch_millis(
+        base.checked_add(MAX_COLLISION_PROBES - 1)
+            .ok_or_else(|| conflict(project_record::RecordIdError::TimestampOverflow))?,
+    );
+    let existing = tx.query(
+        "SELECT ticket_id FROM typed_tickets WHERE workspace_id=$1 AND ticket_id BETWEEN $2 AND $3",
+        &[&workspace,&first,&last],
+    ).await.map_err(unavailable)?.into_iter().map(|row| row.try_get::<_, String>(0))
+        .collect::<std::result::Result<HashSet<_>, _>>().map_err(unavailable)?;
+    Ok(allocate_record_id(base, |candidate| existing.contains(candidate)).map_err(conflict)?)
+}
+
+async fn record_changed(
+    tx: &Transaction<'_>,
+    workspace: &str,
+    id: &str,
+    at: &str,
+    event_ref: &str,
+    digest: &str,
+) -> Result<()> {
+    // Consumers advance a Workspace-local cursor using sequence > cursor. Every
+    // PG producer (including future edit/delete writers) must acquire this same
+    // transaction lock *before* the identity allocation. A lower sequence in
+    // this workspace cannot become visible after a higher committed one. Other
+    // workspaces and other domains do not take this lock. Acquire it late, after
+    // domain locks, and let transaction end release it.
+    tx.query_one(
+        "SELECT pg_advisory_xact_lock(hashtextextended($1, 6073457817536718164))",
+        &[&workspace],
+    )
+    .await
+    .map_err(unavailable)?;
+    let event_id = Uuid::new_v4().simple().to_string();
+    tx.execute(
+        "INSERT INTO typed_ticket_service_outbox (event_id,workspace_id,ticket_id,event_type,occurred_at,
+            domain_event_ref,content_digest,correlation_id,causation_id)
+         VALUES ($1,$2,$3,'changed',$4,$5,$6,$1,$5)",
+        &[&event_id,&workspace,&id,&at,&event_ref,&digest],
+    ).await.map_err(unavailable)?;
+    Ok(())
+}
+
+#[cfg(test)]
+#[path = "postgres_ticket_tests.rs"]
+mod tests;

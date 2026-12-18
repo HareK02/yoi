@@ -1,0 +1,133 @@
+-- Shared Ticket creation facts. Installed only by the catalog owner transaction.
+CREATE TABLE typed_tickets (
+    workspace_id TEXT NOT NULL REFERENCES workspaces(workspace_id) ON DELETE CASCADE,
+    ticket_id TEXT COLLATE "C" NOT NULL,
+    slug TEXT NOT NULL,
+    title TEXT NOT NULL,
+    status TEXT NOT NULL,
+    kind TEXT NOT NULL,
+    priority TEXT NOT NULL,
+    created_by TEXT,
+    created_at TEXT,
+    updated_at TEXT,
+    readiness TEXT,
+    workflow_state TEXT NOT NULL CHECK (workflow_state IN ('open', 'closed')),
+    workflow_state_explicit BOOLEAN NOT NULL,
+    queued_by TEXT,
+    queued_at TEXT,
+    resolution TEXT,
+    PRIMARY KEY (workspace_id, ticket_id)
+);
+CREATE INDEX typed_tickets_workspace_slug ON typed_tickets(workspace_id, slug);
+
+CREATE TABLE workspace_resource_keys (
+    workspace_id TEXT NOT NULL REFERENCES workspaces(workspace_id) ON DELETE CASCADE,
+    resource_kind TEXT NOT NULL CHECK (resource_kind IN ('ticket', 'objective', 'worker')),
+    resource_id TEXT NOT NULL,
+    sequence BIGINT NOT NULL CHECK (sequence > 0),
+    resource_key TEXT NOT NULL,
+    allocated_at TEXT NOT NULL,
+    PRIMARY KEY (workspace_id, resource_kind, resource_id),
+    UNIQUE (workspace_id, resource_kind, sequence),
+    UNIQUE (workspace_id, resource_key)
+);
+
+CREATE TABLE typed_ticket_targets (
+    workspace_id TEXT NOT NULL,
+    ticket_id TEXT NOT NULL,
+    ordinal BIGINT NOT NULL,
+    repository_key TEXT NOT NULL,
+    ref_selector TEXT,
+    access TEXT NOT NULL CHECK (access IN ('read_only', 'read_write')),
+    PRIMARY KEY (workspace_id, ticket_id, ordinal),
+    UNIQUE (workspace_id, ticket_id, repository_key),
+    FOREIGN KEY (workspace_id, ticket_id) REFERENCES typed_tickets ON DELETE CASCADE
+);
+CREATE TABLE typed_ticket_labels (
+    workspace_id TEXT NOT NULL,
+    ticket_id TEXT NOT NULL,
+    ordinal BIGINT NOT NULL,
+    label TEXT NOT NULL,
+    PRIMARY KEY (workspace_id, ticket_id, ordinal),
+    FOREIGN KEY (workspace_id, ticket_id) REFERENCES typed_tickets ON DELETE CASCADE
+);
+CREATE TABLE typed_ticket_risk_flags (
+    workspace_id TEXT NOT NULL,
+    ticket_id TEXT NOT NULL,
+    ordinal BIGINT NOT NULL,
+    risk_flag TEXT NOT NULL,
+    PRIMARY KEY (workspace_id, ticket_id, ordinal),
+    FOREIGN KEY (workspace_id, ticket_id) REFERENCES typed_tickets ON DELETE CASCADE
+);
+CREATE TABLE typed_ticket_events (
+    workspace_id TEXT NOT NULL,
+    ticket_id TEXT NOT NULL,
+    event_index BIGINT NOT NULL,
+    event_ref TEXT NOT NULL,
+    kind TEXT NOT NULL,
+    author TEXT,
+    at TEXT,
+    status TEXT,
+    from_state TEXT,
+    to_state TEXT,
+    reason TEXT,
+    state_field TEXT,
+    heading TEXT,
+    body TEXT NOT NULL,
+    edited_at TEXT,
+    edited_by TEXT,
+    archived BOOLEAN NOT NULL DEFAULT FALSE,
+    PRIMARY KEY (workspace_id, ticket_id, event_index),
+    UNIQUE (workspace_id, ticket_id, event_ref),
+    FOREIGN KEY (workspace_id, ticket_id) REFERENCES typed_tickets ON DELETE CASCADE
+);
+CREATE TABLE typed_ticket_event_attributes (
+    workspace_id TEXT NOT NULL,
+    ticket_id TEXT NOT NULL,
+    event_index BIGINT NOT NULL,
+    key TEXT NOT NULL,
+    value TEXT NOT NULL,
+    PRIMARY KEY (workspace_id, ticket_id, event_index, key),
+    FOREIGN KEY (workspace_id, ticket_id, event_index) REFERENCES typed_ticket_events ON DELETE CASCADE
+);
+CREATE TABLE typed_ticket_case_metadata (
+    workspace_id TEXT NOT NULL,
+    ticket_id TEXT NOT NULL,
+    closure_operation_key TEXT,
+    PRIMARY KEY (workspace_id, ticket_id),
+    FOREIGN KEY (workspace_id, ticket_id) REFERENCES typed_tickets ON DELETE CASCADE
+);
+CREATE TABLE typed_ticket_case_history (
+    workspace_id TEXT NOT NULL,
+    ticket_id TEXT NOT NULL,
+    ordinal BIGINT NOT NULL,
+    operation_key TEXT NOT NULL,
+    request_fingerprint TEXT NOT NULL,
+    judgment_json TEXT NOT NULL,
+    PRIMARY KEY (workspace_id, ticket_id, operation_key),
+    UNIQUE (workspace_id, ticket_id, ordinal),
+    FOREIGN KEY (workspace_id, ticket_id) REFERENCES typed_tickets ON DELETE CASCADE
+);
+CREATE FUNCTION reject_ticket_case_history_mutation() RETURNS trigger LANGUAGE plpgsql AS $$
+BEGIN
+    RAISE EXCEPTION 'Ticket case history is immutable';
+END;
+$$;
+CREATE TRIGGER typed_ticket_case_history_immutable BEFORE UPDATE OR DELETE ON typed_ticket_case_history
+FOR EACH ROW EXECUTE FUNCTION reject_ticket_case_history_mutation();
+
+-- No Ticket FK: the source fact must survive deletion. CACHE 1 is part of the
+-- cursor guarantee together with the transactional, Workspace-local writer lock.
+CREATE TABLE typed_ticket_service_outbox (
+    sequence BIGINT GENERATED ALWAYS AS IDENTITY (CACHE 1) PRIMARY KEY,
+    event_id TEXT NOT NULL UNIQUE CHECK (length(event_id) = 32 AND event_id COLLATE "C" !~ '[^0-9a-f]'),
+    workspace_id TEXT NOT NULL CHECK (octet_length(workspace_id) BETWEEN 1 AND 256),
+    ticket_id TEXT NOT NULL CHECK (octet_length(ticket_id) BETWEEN 1 AND 256),
+    event_type TEXT NOT NULL CHECK (event_type IN ('changed', 'deleted')),
+    occurred_at TEXT NOT NULL CHECK (octet_length(occurred_at) BETWEEN 1 AND 64),
+    domain_event_ref TEXT NOT NULL CHECK (octet_length(domain_event_ref) BETWEEN 1 AND 512),
+    content_digest TEXT NOT NULL CHECK (length(content_digest) = 64 AND content_digest COLLATE "C" !~ '[^0-9a-f]'),
+    correlation_id TEXT NOT NULL CHECK (octet_length(correlation_id) BETWEEN 1 AND 512),
+    causation_id TEXT NOT NULL CHECK (octet_length(causation_id) BETWEEN 1 AND 512)
+);
+CREATE INDEX typed_ticket_service_outbox_workspace_sequence ON typed_ticket_service_outbox(workspace_id, sequence);

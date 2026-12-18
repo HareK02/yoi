@@ -17915,6 +17915,10 @@ fn authenticated_ticket_post_author(
     let actor = context.actor.as_ref().ok_or_else(|| {
         Error::WorkspacePermissionDenied("Ticket posts require an authenticated actor".into())
     })?;
+    ticket_user_author(actor)
+}
+
+fn ticket_user_author(actor: &RequestActor) -> Result<String> {
     let identity = serde_json::to_string(&(&actor.account_id, &actor.user_id))
         .map_err(|error| Error::Config(format!("failed to encode post actor: {error}")))?;
     Ok(format!("workspace-user:{identity}"))

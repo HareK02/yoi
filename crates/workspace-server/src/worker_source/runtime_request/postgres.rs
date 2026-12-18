@@ -15,6 +15,8 @@ pub(super) mod catalog;
 mod hosting_access;
 #[path = "postgres_membership.rs"]
 mod membership;
+#[path = "postgres_ticket.rs"]
+mod ticket_store;
 #[path = "postgres_workspace_bootstrap.rs"]
 mod workspace_bootstrap;
 

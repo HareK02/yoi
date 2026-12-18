@@ -228,6 +228,91 @@ impl WorkspaceCatalogRoutes {
     }
 }
 
+/// Mount only the supported ordinary Ticket operation. In particular, don't
+/// provide a successful GET/show with fabricated related-information fields.
+#[cfg(unix)]
+impl WorkspaceCatalogRoutes {
+    pub(super) fn postgres_ticket_routes(&self) -> Router {
+        use server_api::server_api_operations::TicketCreateRecord;
+        Router::new()
+            .route(
+                TicketCreateRecord::METADATA.path,
+                axum::routing::post(create_ticket),
+            )
+            .layer(middleware::from_fn_with_state(
+                self.clone(),
+                authenticate_ticket_create,
+            ))
+            .with_state(self.clone())
+    }
+}
+
+#[cfg(unix)]
+async fn authenticate_ticket_create(
+    State(routes): State<WorkspaceCatalogRoutes>,
+    mut request: Request,
+    next: Next,
+) -> Response {
+    let headers = request.headers();
+    // A Runtime proof selects a distinct authentication path. Until Worker
+    // grants are wired here, never let a proof or source hint select the human
+    // path, even if a valid human credential was also supplied.
+    if headers.contains_key(worker_runtime::auth::RUNTIME_REQUEST_SOURCE_PROOF_HEADER)
+        || headers.contains_key("x-yoi-runtime-id")
+        || headers.contains_key("x-yoi-worker-id")
+    {
+        return repository_api_rejection(
+            request.uri().path(),
+            StatusCode::FORBIDDEN,
+            "Runtime Ticket creation is not available on this PostgreSQL catalog",
+        );
+    }
+    let actor = match catalog_actor_for_request(&routes, request.headers(), request.method()).await
+    {
+        Ok(Some(actor)) => actor,
+        Ok(None) => {
+            return repository_api_rejection(
+                request.uri().path(),
+                StatusCode::UNAUTHORIZED,
+                "authentication required",
+            );
+        }
+        Err(rejection) => return *rejection,
+    };
+    request.extensions_mut().insert(TicketCreateActor(actor));
+    next.run(request).await
+}
+
+#[cfg(unix)]
+#[derive(Clone)]
+struct TicketCreateActor(RequestActor);
+
+#[cfg(unix)]
+async fn create_ticket(
+    State(routes): State<WorkspaceCatalogRoutes>,
+    axum::Extension(TicketCreateActor(actor)): axum::Extension<TicketCreateActor>,
+    AxumPath(ScopedWorkspacePath { workspace_id }): AxumPath<ScopedWorkspacePath>,
+    Json(server_api::CreateTicketRecordRequest(mut input)): Json<
+        server_api::CreateTicketRecordRequest,
+    >,
+) -> Response {
+    let WorkspaceCatalogRoutes::Postgres { store, .. } = routes else {
+        return server_error_response(Error::Config(
+            "PostgreSQL Ticket router has no PostgreSQL store".into(),
+        ));
+    };
+    input.author = match ticket_user_author(&actor) {
+        Ok(author) => Some(author),
+        Err(error) => return catalog_error_response(contract_error(error)),
+    };
+    match store.create_ticket(&workspace_id, &actor, input).await {
+        Ok(body) => {
+            api_macros::axum::json_response(StatusCode::OK, server_api::TicketRecordRef(body))
+        }
+        Err(error) => catalog_error_response(contract_error(error)),
+    }
+}
+
 fn contract_error(error: Error) -> server_api::RepositoryApiError {
     ApiError::from(error).into_repository_api_error()
 }
@@ -245,32 +330,41 @@ async fn authenticate_catalog(
     mut request: Request,
     next: Next,
 ) -> Response {
-    let actor = match catalog.actor(request.headers()).await {
-        Ok(actor) => actor,
-        Err(error) => return server_error_response(error),
+    match catalog_actor_for_request(&catalog, request.headers(), request.method()).await {
+        Ok(actor) => request.extensions_mut().insert(CatalogActor(actor)),
+        Err(rejection) => return *rejection,
     };
-    if request.method() == Method::POST
+    next.run(request).await
+}
+
+async fn catalog_actor_for_request(
+    catalog: &WorkspaceCatalogRoutes,
+    headers: &HeaderMap,
+    method: &Method,
+) -> std::result::Result<Option<RequestActor>, Box<Response>> {
+    let actor = catalog
+        .actor(headers)
+        .await
+        .map_err(|error| Box::new(server_error_response(error)))?;
+    if *method == Method::POST
         && actor
             .as_ref()
             .is_some_and(|actor| matches!(actor.auth_method, ActorAuthMethod::BrowserSession))
     {
-        let origin_allowed = match &catalog {
-            WorkspaceCatalogRoutes::Current(api) => {
-                allowed_request_origin(&api.template, request.headers())
-            }
+        let origin_allowed = match catalog {
+            WorkspaceCatalogRoutes::Current(api) => allowed_request_origin(&api.template, headers),
             // The isolated catalog has no configured browser origin. This is
             // the same denial as an empty product origin allowlist.
             #[cfg(unix)]
             WorkspaceCatalogRoutes::Postgres { .. } => false,
         };
         if !origin_allowed {
-            return forbidden_server_response(
+            return Err(Box::new(forbidden_server_response(
                 "cookie-authenticated mutations require the configured Browser origin",
-            );
+            )));
         }
     }
-    request.extensions_mut().insert(CatalogActor(actor));
-    next.run(request).await
+    Ok(actor)
 }
 
 async fn list_workspaces(

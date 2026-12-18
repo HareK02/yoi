@@ -13,7 +13,7 @@ mod hosting_bootstrap;
 #[path = "postgres_membership_tests.rs"]
 mod membership;
 #[path = "pg_fixture.rs"]
-mod pg_fixture;
+pub(super) mod pg_fixture;
 
 use std::time::{Duration, Instant};
 
@@ -343,7 +343,12 @@ async fn postgres_current_trust_and_replay_lifetime() {
 }
 
 // Observe the actual database wait, not a delay guessed to be long enough.
-async fn wait_for_blocker(observer: &Client, waiter: i32, blocker: i32, committing: bool) {
+pub(super) async fn wait_for_blocker(
+    observer: &Client,
+    waiter: i32,
+    blocker: i32,
+    committing: bool,
+) {
     timeout(LIMIT, async {
         loop {
             let row = observer

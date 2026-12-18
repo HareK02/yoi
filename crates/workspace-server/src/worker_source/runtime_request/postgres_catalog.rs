@@ -15,9 +15,10 @@ use crate::{
 };
 
 // Incompatible DDL changes require a new version and explicit migration.
-const VERSION: i32 = 2;
+const VERSION: i32 = 3;
 const STARTUP_SCHEMA: &str = include_str!("postgres_catalog_v1.sql");
 const WORKSPACE_BOOTSTRAP_SCHEMA: &str = include_str!("postgres_catalog_v2.sql");
+const TICKET_CREATION_SCHEMA: &str = include_str!("postgres_catalog_v3.sql");
 // Scope this lock to cooperative initialize/open, not normal updates.
 const CATALOG_LOCK: i64 = 0x596f69436174616c;
 
@@ -229,22 +230,26 @@ fn unsupported_version() -> Error {
 
 // The caller holds CATALOG_LOCK and commits the schema and version atomically.
 async fn migrate_catalog(tx: &Transaction<'_>, expected_id: &str) -> Result<()> {
-    match catalog_version(tx, expected_id).await? {
-        VERSION => Ok(()),
-        1 => {
-            tx.batch_execute(WORKSPACE_BOOTSTRAP_SCHEMA)
-                .await
-                .map_err(unavailable)?;
-            tx.execute(
-                "UPDATE yoi_catalog.catalog_identity SET schema_version = $1 WHERE singleton",
-                &[&VERSION],
-            )
+    let version = catalog_version(tx, expected_id).await?;
+    match version {
+        VERSION => return Ok(()),
+        1 => tx
+            .batch_execute(WORKSPACE_BOOTSTRAP_SCHEMA)
             .await
-            .map_err(unavailable)?;
-            Ok(())
-        }
-        _ => Err(unsupported_version()),
+            .map_err(unavailable)?,
+        2 => (),
+        _ => return Err(unsupported_version()),
     }
+    tx.batch_execute(TICKET_CREATION_SCHEMA)
+        .await
+        .map_err(unavailable)?;
+    tx.execute(
+        "UPDATE yoi_catalog.catalog_identity SET schema_version = $1 WHERE singleton",
+        &[&VERSION],
+    )
+    .await
+    .map_err(unavailable)?;
+    Ok(())
 }
 
 async fn catalog_version(tx: &impl GenericClient, expected_id: &str) -> Result<i32> {
@@ -316,6 +321,9 @@ async fn initialize_catalog(tx: &Transaction<'_>, catalog_id: &str) -> Result<()
         .await
         .map_err(unavailable)?;
     tx.batch_execute(WORKSPACE_BOOTSTRAP_SCHEMA)
+        .await
+        .map_err(unavailable)?;
+    tx.batch_execute(TICKET_CREATION_SCHEMA)
         .await
         .map_err(unavailable)?;
     tx.execute(

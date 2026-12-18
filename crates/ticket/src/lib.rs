@@ -857,6 +857,145 @@ impl NewTicket {
     }
 }
 
+/// Check the storage-independent contract before reserving a Ticket number.
+pub fn validate_new_ticket(input: &NewTicket) -> Result<()> {
+    if input.title.trim().is_empty() {
+        return Err(TicketError::Conflict(
+            "ticket title must not be empty".to_string(),
+        ));
+    }
+    validate_ticket_targets(&input.targets)
+}
+
+pub const INITIAL_CLOSED_FINGERPRINT: &str = "initial-closed-v9";
+
+/// Domain facts that both storage adapters persist in one transaction.
+pub struct TicketCreation {
+    pub ticket: Ticket,
+    pub initial_closure: Option<TicketCaseHistoryEntry>,
+}
+
+impl TicketCreation {
+    /// The caller has already validated the input and reserved a unique ID.
+    pub fn prepare_validated(
+        input: NewTicket,
+        id: String,
+        now: String,
+        record_language: Option<&str>,
+    ) -> Self {
+        let state = input.workflow_state.unwrap_or(TicketState::Open);
+        let status = if state == TicketState::Closed {
+            ExtensibleTicketStatus::Closed
+        } else {
+            ExtensibleTicketStatus::Open
+        };
+        let created_by = input
+            .author
+            .clone()
+            .filter(|author| !author.trim().is_empty());
+        let meta = TicketMeta {
+            id: id.clone(),
+            resource_key: None,
+            slug: input.slug.clone().unwrap_or_else(|| id.clone()),
+            title: input.title,
+            status,
+            kind: input.kind,
+            priority: input.priority,
+            labels: input.labels,
+            created_at: Some(now.clone()),
+            created_by: created_by.clone(),
+            updated_at: Some(now.clone()),
+            readiness: input.readiness,
+            risk_flags: input.risk_flags,
+            workflow_state: state,
+            workflow_state_explicit: true,
+            queued_by: input.queued_by,
+            queued_at: input.queued_at,
+            targets: input.targets,
+            raw: BTreeMap::new(),
+        };
+        let body = if input.body.as_str() == DEFAULT_TICKET_BODY {
+            MarkdownText::new(default_item_body(record_language))
+        } else {
+            input.body
+        };
+        let author = input
+            .author
+            .clone()
+            .unwrap_or_else(|| "SqliteTicketBackend".to_string());
+        let ticket = Ticket {
+            closure_operation_key: None,
+            current_closure: None,
+            case_history: Vec::new(),
+            legacy_workflow_snapshot: None,
+            tags: Vec::new(),
+            meta,
+            document: TicketDocument {
+                body: body.clone(),
+                raw_frontmatter: BTreeMap::new(),
+            },
+            events: vec![TicketEvent {
+                event_ref: String::new(),
+                is_initial: true,
+                edited_at: None,
+                edited_by: None,
+                kind: TicketEventKind::Comment,
+                author: created_by,
+                at: Some(now.clone()),
+                status: None,
+                from: None,
+                to: None,
+                reason: None,
+                state_field: None,
+                heading: None,
+                body,
+                references: Vec::new(),
+                attributes: BTreeMap::new(),
+            }],
+            artifacts: Vec::new(),
+            relations: TicketRelationView::default(),
+            resolution: None,
+        };
+        let initial_closure = (state == TicketState::Closed).then(|| TicketCaseHistoryEntry {
+            operation_key: format!("create-closed:{id}"),
+            previous_closure_operation_key: None,
+            action: TicketCaseAction::Close {
+                reason: TicketClosureReason::Unknown,
+            },
+            explanation: "Created as a closed case; no typed closure reason was supplied.".into(),
+            references: Vec::new(),
+            author,
+            at: now.clone(),
+        });
+        Self {
+            ticket,
+            initial_closure,
+        }
+    }
+
+    pub fn reference(&self, resource_key: String) -> TicketRef {
+        let id = self.ticket.meta.id.clone();
+        TicketRef {
+            id: id.clone(),
+            resource_key: Some(resource_key),
+            slug: id,
+            status: if self.ticket.meta.workflow_state == TicketState::Closed {
+                TicketStatus::Closed
+            } else {
+                TicketStatus::Open
+            },
+        }
+    }
+}
+
+fn default_item_body(record_language: Option<&str>) -> &'static str {
+    if is_japanese_record_language(record_language) {
+        "## 背景\n\n## 要件\n\n## 受け入れ条件\n"
+    } else {
+        DEFAULT_TICKET_BODY
+    }
+}
+
 #[derive(
     Debug,
     Clone,
@@ -2521,14 +2660,6 @@ impl SqliteTicketBackend {
         op(&conn)
     }
 
-    fn default_item_body(&self) -> &'static str {
-        if is_japanese_record_language(self.record_language()) {
-            "## 背景\n\n## 要件\n\n## 受け入れ条件\n"
-        } else {
-            DEFAULT_TICKET_BODY
-        }
-    }
-
     fn resolve_ticket_id(&self, conn: &Connection, id: TicketIdOrSlug) -> Result<String> {
         let matches =
             resolve_ticket_identity(conn, &self.workspace_id, id.as_query()).map_err(sqlite_err)?;
@@ -3240,12 +3371,7 @@ impl TicketBackend for SqliteTicketBackend {
 
     fn create_with_snapshot(&self, input: NewTicket) -> Result<(TicketRef, Ticket)> {
         self.with_write(|conn| {
-            if input.title.trim().is_empty() {
-                return Err(TicketError::Conflict(
-                    "ticket title must not be empty".to_string(),
-                ));
-            }
-            validate_ticket_targets(&input.targets)?;
+            validate_new_ticket(&input)?;
             let base_millis = unix_epoch_millis_now().map_err(|err| {
                 TicketError::Conflict(format!("failed to read ticket id timestamp: {err}"))
             })?;
@@ -3256,106 +3382,18 @@ impl TicketBackend for SqliteTicketBackend {
                 TicketError::Conflict(format!("failed to allocate unique ticket id: {err}"))
             })?;
             let now = now_utc();
-            let state = input.workflow_state.unwrap_or(TicketState::Open);
-            let status = if state == TicketState::Closed {
-                ExtensibleTicketStatus::Closed
-            } else {
-                ExtensibleTicketStatus::Open
-            };
-            let created_by = input
-                .author
-                .clone()
-                .filter(|author| !author.trim().is_empty());
-            let meta = TicketMeta {
-                id: id.clone(),
-                resource_key: None,
-                slug: input.slug.clone().unwrap_or_else(|| id.clone()),
-                title: input.title,
-                status,
-                kind: input.kind,
-                priority: input.priority,
-                labels: input.labels,
-                created_at: Some(now.clone()),
-                created_by: created_by.clone(),
-                updated_at: Some(now.clone()),
-                readiness: input.readiness,
-                risk_flags: input.risk_flags,
-                workflow_state: state,
-                workflow_state_explicit: true,
-                queued_by: input.queued_by,
-                queued_at: input.queued_at,
-                targets: input.targets,
-                raw: BTreeMap::new(),
-            };
-            let body = if input.body.as_str() == DEFAULT_TICKET_BODY {
-                MarkdownText::new(self.default_item_body())
-            } else {
-                input.body
-            };
-            let author = input
-                .author
-                .clone()
-                .unwrap_or_else(|| "SqliteTicketBackend".to_string());
-            let ticket = Ticket {
-                closure_operation_key: None,
-                current_closure: None,
-                case_history: Vec::new(),
-                legacy_workflow_snapshot: None,
-                tags: Vec::new(),
-                meta,
-                document: TicketDocument {
-                    body: body.clone(),
-                    raw_frontmatter: BTreeMap::new(),
-                },
-                events: vec![TicketEvent {
-                    event_ref: String::new(),
-                    is_initial: true,
-                    edited_at: None,
-                    edited_by: None,
-                    kind: TicketEventKind::Comment,
-                    author: created_by,
-                    at: Some(now.clone()),
-                    status: None,
-                    from: None,
-                    to: None,
-                    reason: None,
-                    state_field: None,
-                    heading: None,
-                    body,
-                    references: Vec::new(),
-                    attributes: BTreeMap::new(),
-                }],
-                artifacts: Vec::new(),
-                relations: TicketRelationView::default(),
-                resolution: None,
-            };
+            let creation = TicketCreation::prepare_validated(
+                input,
+                id.clone(),
+                now.clone(),
+                self.record_language(),
+            );
             let resource_key = Self::allocate_resource_key(conn, &self.workspace_id, &id, &now)?;
-            self.insert_ticket(conn, &ticket)?;
-            if state == TicketState::Closed {
-                let entry = TicketCaseHistoryEntry {
-                    operation_key: format!("create-closed:{id}"),
-                    previous_closure_operation_key: None,
-                    action: TicketCaseAction::Close {
-                        reason: TicketClosureReason::Unknown,
-                    },
-                    explanation: "Created as a closed case; no typed closure reason was supplied."
-                        .into(),
-                    references: Vec::new(),
-                    author,
-                    at: now.clone(),
-                };
-                self.insert_case_history(conn, &id, &entry, "initial-closed-v9")?;
+            self.insert_ticket(conn, &creation.ticket)?;
+            if let Some(entry) = &creation.initial_closure {
+                self.insert_case_history(conn, &id, entry, INITIAL_CLOSED_FINGERPRINT)?;
             }
-            let reference = TicketRef {
-                id: id.clone(),
-                resource_key: Some(resource_key),
-                slug: id.clone(),
-                status: if state == TicketState::Closed {
-                    TicketStatus::Closed
-                } else {
-                    TicketStatus::Open
-                },
-            };
+            let reference = creation.reference(resource_key);
             let persisted = self.load_ticket(conn, &id)?;
             Ok((reference, persisted))
         })

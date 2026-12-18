@@ -156,14 +156,14 @@ impl CatalogLaunch {
                         "PostgreSQL Workspace Runtime startup is not available".into(),
                     ));
                 }
+                let workspace_routes = WorkspaceCatalogRoutes::Postgres {
+                    store: postgres,
+                    signing_materials,
+                };
                 Ok((
-                    catalog_router(store, crate::config::DEFAULT_AUTH_COOKIE_NAME.into()).merge(
-                        WorkspaceCatalogRoutes::Postgres {
-                            store: postgres,
-                            signing_materials,
-                        }
-                        .router(),
-                    ),
+                    catalog_router(store, crate::config::DEFAULT_AUTH_COOKIE_NAME.into())
+                        .merge(workspace_routes.clone().router())
+                        .merge(workspace_routes.postgres_ticket_routes()),
                     None,
                 ))
             }

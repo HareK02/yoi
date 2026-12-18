@@ -36,18 +36,7 @@ impl PostgresProofStore {
     ) -> Result<bool> {
         self.0
             .transact(async |tx| {
-                tx.query_one(
-                    "SELECT EXISTS(SELECT 1 FROM workspaces w
-                JOIN accounts a ON a.account_id=w.owner_account_id AND a.kind='user'
-                JOIN users u ON u.account_id=a.account_id AND u.user_id=$3
-                WHERE w.workspace_id=$1 AND w.owner_account_id=$2 AND w.state='deleting'
-                AND NOT EXISTS(SELECT 1 FROM user_activations p WHERE p.user_id=u.user_id))",
-                    &[&workspace, &account, &user],
-                )
-                .await
-                .map_err(unavailable)?
-                .try_get(0)
-                .map_err(unavailable)
+                workspace_deleting_owner_in_transaction(tx, workspace, account, user).await
             })
             .await
     }
@@ -204,6 +193,27 @@ impl PostgresProofStore {
     }
 }
 
+/// Classifies a denial without granting access.
+pub(super) async fn workspace_deleting_owner_in_transaction(
+    tx: &Transaction<'_>,
+    workspace: &str,
+    account: &str,
+    user: &str,
+) -> Result<bool> {
+    tx.query_one(
+        "SELECT EXISTS(SELECT 1 FROM workspaces w
+                JOIN accounts a ON a.account_id=w.owner_account_id AND a.kind='user'
+                JOIN users u ON u.account_id=a.account_id AND u.user_id=$3
+                WHERE w.workspace_id=$1 AND w.owner_account_id=$2 AND w.state='deleting'
+                AND NOT EXISTS(SELECT 1 FROM user_activations p WHERE p.user_id=u.user_id))",
+        &[&workspace, &account, &user],
+    )
+    .await
+    .map_err(unavailable)?
+    .try_get(0)
+    .map_err(unavailable)
+}
+
 /// Lock authority before accessing protected data, with the same transaction
 /// holding those locks until commit. Use before locking feature-specific rows.
 pub(super) async fn workspace_access_in_transaction(
@@ -272,7 +282,11 @@ async fn lock_owned_workspace(
     Ok(())
 }
 
-pub(super) async fn lock_identities(tx: &Transaction<'_>, actor: &str, target: Option<&str>) -> Result<()> {
+pub(super) async fn lock_identities(
+    tx: &Transaction<'_>,
+    actor: &str,
+    target: Option<&str>,
+) -> Result<()> {
     // Match activation's account -> user order, including ordering multiple IDs.
     tx.query(
         "SELECT account_id FROM accounts WHERE account_id IN ($1,$2) ORDER BY account_id FOR SHARE",
