@@ -107,6 +107,7 @@ pub struct SubjectPermissionInterruption {
 }
 
 pub use runtime_api::control_failure;
+pub mod flow_source_failure;
 pub mod removal_lookup;
 
 pub type ServerApiError = runtime_api::RuntimeApiError;

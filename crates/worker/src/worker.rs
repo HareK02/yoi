@@ -7230,16 +7230,20 @@ impl<C: LlmClient + 'static, St: Store> Worker<C, St> {
             })
             .map_err(|error| WorkerError::FlowInput(error.to_string()))?;
         if !(200..300).contains(&response.status) {
-            let message = serde_json::from_str::<serde_json::Value>(&response.body)
-                .ok()
-                .and_then(|body| {
-                    body.get("error")
-                        .and_then(serde_json::Value::as_str)
-                        .map(ToOwned::to_owned)
-                })
-                .unwrap_or_else(|| "Workspace rejected Flow source resolution".to_string());
+            if let Some(reason) = serde_json::from_str::<server_api::RepositoryApiError>(
+                &response.body,
+            )
+            .ok()
+            .and_then(|error| {
+                server_api::flow_source_failure::FlowSourceFailureReason::from_resolve_response(
+                    response.status,
+                    &error,
+                )
+            }) {
+                return Err(WorkerError::FlowSourceResolution(reason));
+            }
             return Err(WorkerError::FlowInput(format!(
-                "{message} (HTTP {})",
+                "Workspace rejected Flow source resolution (HTTP {})",
                 response.status
             )));
         }
@@ -10911,6 +10915,9 @@ pub enum WorkerError {
 
     #[error("Flow input rejected: {0}")]
     FlowInput(String),
+
+    #[error("{0}")]
+    FlowSourceResolution(server_api::flow_source_failure::FlowSourceFailureReason),
 
     #[error(transparent)]
     Engine(#[from] EngineError),

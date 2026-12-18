@@ -15,6 +15,7 @@ mod content_history_tests;
 pub mod db_executor;
 pub mod external_workdir_connection_observations;
 pub mod feature_storage;
+pub mod flow_source_failure;
 pub mod grant_cleanup_operation;
 pub mod hosts;
 pub mod launch_policy;
@@ -116,6 +117,8 @@ pub enum Error {
     Yaml(#[from] serde_yaml::Error),
     #[error("invalid input: {0}")]
     InvalidInput(String),
+    #[error(transparent)]
+    FlowSource(#[from] flow_source_failure::FlowSourceFailure),
     #[error("invalid project record id `{0}`")]
     InvalidRecordId(String),
     #[error("{0}")]
