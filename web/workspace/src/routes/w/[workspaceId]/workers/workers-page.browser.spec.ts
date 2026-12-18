@@ -35,6 +35,7 @@ import {
   removalStoreProblem,
   removalWorkerId,
 } from "#lib/workspace/failure/runtime-control.test-fixtures.ts";
+import { parseWorkerListResponse } from "#lib/workspace/api/workers.ts";
 import WorkersPage from "./PageContent.svelte";
 
 const shared = vi.hoisted(() => ({
@@ -194,6 +195,61 @@ test("catalog updates preserve retention and workdirs, and stale page data never
   });
   expect(screen.getByText("Live catalog")).toBeTruthy();
   expect(screen.queryByText("Stale loader worker")).toBeNull();
+});
+
+test("incomplete Workdir observation is not an empty connection and retains verified links", async () => {
+  const store = catalog();
+  vi.stubGlobal("fetch", vi.fn(async () => Response.json(plan())));
+  render(WorkersPage, { data: data() });
+  const warning = {
+    severity: "warning",
+    code: "worker_workdir_observation_incomplete",
+    message: "Workdir information could not be fully verified.",
+  } as const;
+  const snapshot = parseWorkerListResponse({
+    workspace_id: "page-test",
+    limit: 10,
+    source: "fixture",
+    items: [
+      worker({ display_name: "Complete empty", workdir_attachments: undefined }),
+      worker({
+        worker_id: "other",
+        resource_key: "W-2",
+        display_name: "Unverified",
+        workdir_attachments: undefined,
+        diagnostics: [warning],
+      }),
+      worker({
+        worker_id: "partial",
+        resource_key: "W-3",
+        display_name: "Partial",
+        diagnostics: [warning],
+        workdir_attachments: [{
+          alias: "source",
+          effective_permissions: { read: true, write: false, command: false },
+          working_directory: {
+            working_directory_id: "dir-visible",
+            display_name: "Verified Workdir",
+            status: "active",
+            materializer_kind: "client_hosted_external",
+            source: {
+              kind: "external_grant",
+              grant_id: "grant-visible",
+              grant_permissions: { read: true, write: false, command: false },
+            },
+          },
+        }],
+      }),
+    ],
+  });
+  publish(store, snapshot.items);
+  const cell = async (name: RegExp) => (await screen.findByRole("row", { name }))
+    .querySelectorAll("td")[5].textContent?.trim();
+  expect(await cell(/Complete empty/)).toBe("—");
+  expect(await cell(/Unverified/)).toBe(warning.message);
+  const partial = await cell(/Partial/);
+  expect(partial).toContain("source: Verified Workdir");
+  expect(partial).toContain(warning.message);
 });
 
 test("catalog change invalidates Delete immediately and an older cleanup response cannot restore a stale action", async () => {

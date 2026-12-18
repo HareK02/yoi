@@ -101,7 +101,7 @@ fn grant_for_worker(
         .filter(|grant| !grant.revoked)
         .ok_or_else(|| fail(403, "access_denied"))
 }
-fn access_capabilities(access: Access) -> workdir::WorkdirSessionCapabilities {
+pub(super) fn access_capabilities(access: Access) -> workdir::WorkdirSessionCapabilities {
     match access {
         Access::ReadOnly => workdir::WorkdirSessionCapabilities::READ_ONLY,
         Access::ReadWrite => workdir::WorkdirSessionCapabilities::READ_WRITE,

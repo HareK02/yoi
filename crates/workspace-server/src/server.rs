@@ -26715,21 +26715,9 @@ async fn scoped_get_workspace_worker(
                 .ok_or_else(|| Error::UnknownWorker {
                     worker: worker_ref.clone(),
                 })?;
-            let links = api
-                .store
-                .list_worker_workdir_links(&api.config.workspace_id, &worker_ref)?;
-            let workdirs = api
-                .store
-                .list_workdir_registry(&api.config.workspace_id, 500)?;
             let observed = worker_summary_from_projection(&projection);
-            project_worker_registry_projection(
-                &api,
-                observed.as_ref(),
-                &projection.registry,
-                links,
-                &workdirs,
-            )
-            .map(Json)
+            project_worker_registry_projection(&api, observed.as_ref(), &projection.registry)
+                .map(Json)
         })
         .await
 }
@@ -34855,20 +34843,20 @@ async fn get_runtime_worker(
         .host()?
         .run(move || {
             let worker_ref = resolve_workspace_worker_reference(&api, &runtime_id, &worker_id)?;
+            let snapshot = worker_workdir_observation_snapshot(&api)?;
             let worker = api
                 .runtime
                 .worker(&worker_ref)
                 .map_err(|err| err.into_error())?;
-            let record = sync_worker_observation(&api, &worker)?;
-            let links = api
-                .store
-                .list_worker_workdir_links(&api.config.workspace_id, &record.worker)?;
-            let workdirs = api
-                .store
-                .list_workdir_registry(&api.config.workspace_id, 500)?;
+            let links = if worker.workdir_attachments.is_empty() {
+                Vec::new()
+            } else {
+                snapshot.list_worker_workdir_links(api.workspace_id(), &worker.worker)?
+            };
+            drop(snapshot);
+            let record = sync_worker_observation_with_connections(&api, &worker, &links)?;
             let updated_at = record.updated_at.clone();
-            let worker =
-                project_worker_registry_projection(&api, Some(&worker), &record, links, &workdirs)?;
+            let worker = project_worker_registry_projection(&api, Some(&worker), &record)?;
             Ok(Json(server_api::RuntimeWorkerShowResponse {
                 worker,
                 updated_at,
@@ -34926,19 +34914,7 @@ async fn project_worker_restore_response_owned(
                     .ok_or_else(|| Error::UnknownWorker {
                         worker: worker.worker.clone(),
                     })?;
-                let links = api
-                    .store
-                    .list_worker_workdir_links(&api.config.workspace_id, &record.worker)?;
-                let workdirs = api
-                    .store
-                    .list_workdir_registry(&api.config.workspace_id, 500)?;
-                match project_worker_registry_projection(
-                    &api,
-                    Some(worker),
-                    &record,
-                    links,
-                    &workdirs,
-                ) {
+                match project_worker_registry_projection(&api, Some(worker), &record) {
                     Ok(worker) => Some(worker),
                     Err(error) => {
                         result.diagnostics.push(RuntimeDiagnostic::new(
@@ -35001,6 +34977,7 @@ async fn list_runtime_workers(
         .host()?
         .run(move || {
             let limit = api.config.max_records.min(200);
+            let snapshot = worker_workdir_observation_snapshot(&api)?;
             let (runtime_workers, source) = match query.status {
                 Some(RuntimeWorkersStatusFilter::Stopped) => (
                     api.runtime
@@ -35015,7 +34992,7 @@ async fn list_runtime_workers(
                     "runtime_registry",
                 ),
             };
-            let items = project_observed_workspace_workers(&api, runtime_workers.items)?;
+            let items = project_observed_workspace_workers(&api, runtime_workers.items, snapshot)?;
             Ok(Json(server_api::RuntimeWorkerListResponse {
                 workspace_id: api.workspace_id().to_string(),
                 limit,
@@ -36430,11 +36407,12 @@ async fn list_host_workers(
         .host()?
         .run(move || {
             let limit = api.config.max_records.min(200);
+            let snapshot = worker_workdir_observation_snapshot(&api)?;
             let runtime_workers = api
                 .runtime
                 .list_workers_for_host(&host_id, limit)
                 .map_err(|err| err.into_error())?;
-            let items = project_observed_workspace_workers(&api, runtime_workers.items)?;
+            let items = project_observed_workspace_workers(&api, runtime_workers.items, snapshot)?;
             Ok(Json(server_api::HostWorkerListResponse {
                 workspace_id: api.workspace_id().to_string(),
                 limit,
@@ -36505,21 +36483,42 @@ fn project_workspace_worker_with_attachments(
     Ok(projected)
 }
 
+fn worker_workdir_observation_snapshot(api: &WorkspaceApi) -> Result<crate::SqliteWorkspaceStore> {
+    api.config_store
+        .worker_workdir_observation_snapshot(api.workspace_id())
+}
+
+fn take_worker_workdir_observation_connections(
+    api: &WorkspaceApi,
+    snapshot: crate::SqliteWorkspaceStore,
+    workers: &[InternalWorkerSummary],
+) -> Result<Vec<Vec<WorkerWorkdirLinkRecord>>> {
+    // Only returned Workers with attachments need a ledger lookup. Consume the
+    // independent snapshot so the sync below never holds a WAL read view open.
+    workers
+        .iter()
+        .map(|worker| {
+            if worker.workdir_attachments.is_empty() {
+                Ok(Vec::new())
+            } else {
+                snapshot.list_worker_workdir_links(api.workspace_id(), &worker.worker)
+            }
+        })
+        .collect()
+}
+
 fn project_observed_workspace_workers(
     api: &WorkspaceApi,
     workers: Vec<InternalWorkerSummary>,
+    snapshot: crate::SqliteWorkspaceStore,
 ) -> ApiResult<Vec<server_api::WorkerSummary>> {
-    let workdirs = api
-        .store
-        .list_workdir_registry(&api.config.workspace_id, 500)?;
+    let connections = take_worker_workdir_observation_connections(api, snapshot, &workers)?;
     workers
-        .into_iter()
-        .map(|worker| {
-            let record = sync_worker_observation(api, &worker)?;
-            let links = api
-                .store
-                .list_worker_workdir_links(&api.config.workspace_id, &record.worker)?;
-            project_worker_registry_projection(api, Some(&worker), &record, links, &workdirs)
+        .iter()
+        .zip(connections)
+        .map(|(worker, links)| {
+            let record = sync_worker_observation_with_connections(api, worker, &links)?;
+            project_worker_registry_projection(api, Some(worker), &record)
         })
         .collect()
 }
@@ -36529,21 +36528,13 @@ fn workers_response(api: WorkspaceApi) -> ApiResult<server_api::WorkerListRespon
     let projections = api
         .store
         .worker_registry_projection_snapshot(&api.config.workspace_id, limit)?;
-    let workdir_records = api
-        .store
-        .list_workdir_registry(&api.config.workspace_id, 500)?;
     let mut items = Vec::new();
     for projection in projections {
-        let links = api
-            .store
-            .list_worker_workdir_links(&api.config.workspace_id, &projection.registry.worker)?;
         let observed = worker_summary_from_projection(&projection);
         items.push(project_worker_registry_projection(
             &api,
             observed.as_ref(),
             &projection.registry,
-            links,
-            &workdir_records,
         )?);
     }
     Ok(server_api::WorkerListResponse {
@@ -37253,8 +37244,11 @@ fn available_working_directory_summaries(
     api: &WorkspaceApi,
 ) -> ApiResult<Vec<WorkingDirectorySummary>> {
     let limit = api.config.max_records.min(200);
-    for worker in api.runtime.list_workers(limit).items {
-        let _ = sync_worker_observation(api, &worker);
+    let snapshot = worker_workdir_observation_snapshot(api)?;
+    let workers = api.runtime.list_workers(limit).items;
+    let connections = take_worker_workdir_observation_connections(api, snapshot, &workers)?;
+    for (worker, links) in workers.iter().zip(connections) {
+        let _ = sync_worker_observation_with_connections(api, worker, &links);
     }
     let records = api
         .store
@@ -37486,59 +37480,122 @@ fn project_worker_registry_projection(
     api: &WorkspaceApi,
     live: Option<&InternalWorkerSummary>,
     record: &WorkerRegistryRecord,
-    links: Vec<WorkerWorkdirLinkRecord>,
-    workdirs: &[WorkdirRegistryRecord],
 ) -> ApiResult<server_api::WorkerSummary> {
     let mut summary = merge_worker_registry_summary(live, record);
-    let mut workdir_attachments = Vec::with_capacity(links.len());
-    for link in links {
-        let Some(workdir) = workdirs
-            .iter()
-            .find(|workdir| workdir.workdir_id == link.workdir_id)
-        else {
-            continue;
-        };
-        if let WorkdirRegistrySource::WorkspaceConfig { grant_id } = &workdir.source {
-            if !workspace_config::granted_to(api, &record.worker, grant_id) {
-                continue;
+    let mut workdir_attachments = Vec::new();
+    let mut incomplete = false;
+    match api
+        .store
+        .worker_workdir_projection_rows(api.workspace_id(), &record.worker)
+    {
+        Ok(rows) => {
+            for row in rows {
+                match project_worker_workdir_attachment(api, record, row) {
+                    Ok(Some(attachment)) => workdir_attachments.push(attachment),
+                    Ok(None) => {} // Known non-disclosure is not an observation failure.
+                    Err(_) => incomplete = true,
+                }
             }
-            let grant = api
-                .store
-                .get_workspace_config_grant(&api.config.workspace_id, grant_id)?
-                .ok_or_else(|| {
-                    Error::WorkspacePermissionDenied("Workspace config grant unavailable".into())
-                })?;
-            workdir_attachments.push(server_api::WorkerWorkdirAttachmentSummary {
-                alias: link.alias,
-                effective_permissions: workdir_permission_summary(
-                    effective_worker_workdir_capabilities(
-                        api,
-                        &record.worker,
-                        workdir,
-                        link.capabilities,
-                    )?,
-                ),
-                working_directory: workspace_config::summary(&grant, workdir),
-            });
-            continue;
         }
-        let capabilities = link
-            .capabilities
-            .intersection(worker_workdir_source_capabilities(
-                api,
-                &record.worker,
-                workdir,
-            )?);
-        let effective_permissions = workdir_permission_summary(capabilities);
-        workdir_attachments.push(server_api::WorkerWorkdirAttachmentSummary {
-            alias: workdir::WorkdirAttachmentAlias::new(link.alias)
-                .expect("persisted attachment aliases are validated on write")
-                .to_string(),
-            effective_permissions,
-            working_directory: projected_workdir_summary_from_record(api, workdir)?.into(),
-        });
+        Err(_) => incomplete = true,
+    }
+    if incomplete {
+        // Never include the identity of a Workdir whose visibility could not be verified.
+        summary.diagnostics.push(RuntimeDiagnostic::new(
+            "worker_workdir_observation_incomplete",
+            "warning",
+            "Workdir information could not be fully verified.",
+        ));
     }
     project_workspace_worker_with_attachments(api, summary, workdir_attachments)
+}
+
+fn project_worker_workdir_attachment(
+    api: &WorkspaceApi,
+    record: &WorkerRegistryRecord,
+    row: crate::store::WorkerWorkdirProjectionRow,
+) -> Result<Option<server_api::WorkerWorkdirAttachmentSummary>> {
+    let workdir = row
+        .workdir
+        .ok_or_else(|| Error::Store("Linked Workdir record is unavailable".into()))?;
+    // Use the same observed link for occupancy, not a second lookup that could
+    // observe a replacement Worker after a detach/reconnect.
+    let occupied = |mut directory: WorkingDirectorySummary| {
+        directory.occupied_by = Some(WorkingDirectoryOccupancy {
+            runtime_id: record.worker.runtime_id.clone(),
+            worker_id: record.worker.worker_id.clone(),
+            display_name: record.display_name.clone(),
+            linked_at: row.linked_at,
+        });
+        directory.into()
+    };
+    let (source_capabilities, working_directory) = match &workdir.source {
+        WorkdirRegistrySource::WorkspaceConfig { grant_id } => {
+            let Some(grant) = api
+                .store
+                .current_workspace_config_grant(api.workspace_id(), &record.worker)?
+                .filter(|grant| {
+                    &grant.grant_id == grant_id && grant.working_directory_id == workdir.workdir_id
+                })
+            else {
+                return Ok(None);
+            };
+            (
+                workspace_config::access_capabilities(grant.access),
+                workspace_config::summary(&grant, &workdir),
+            )
+        }
+        WorkdirRegistrySource::ExternalGrant { grant_id } => {
+            let Some(grant) = api
+                .store
+                .get_external_workdir_grant(api.workspace_id(), grant_id)?
+                .filter(|grant| {
+                    !matches!(grant.status.as_str(), "revoked" | "expired")
+                        && grant.workdir_id == workdir.workdir_id
+                })
+            else {
+                return Ok(None);
+            };
+            if external_workdir_grant_is_expired(&grant)? {
+                return Ok(None);
+            }
+            let permissions = external_workdir_permissions(&grant.permissions)?;
+            let directory = workdir_summary_from_record(
+                &workdir,
+                None,
+                Some(workdir::workspace::WorkdirPermissionSummary {
+                    read: permissions.read,
+                    write: permissions.write,
+                    command: permissions.command,
+                }),
+            );
+            (
+                external_workdir_capabilities(&grant.permissions)?,
+                occupied(directory),
+            )
+        }
+        WorkdirRegistrySource::Repository { repository_id, .. } => {
+            let repository = api
+                .store
+                .get_repository(api.workspace_id(), repository_id)?
+                .ok_or_else(|| Error::UnknownRepository(repository_id.clone()))?;
+            let directory =
+                workdir_summary_from_record(&workdir, Some(&repository.repository_key), None);
+            (
+                workdir::WorkdirSessionCapabilities::ALL,
+                occupied(directory),
+            )
+        }
+    };
+    Ok(Some(server_api::WorkerWorkdirAttachmentSummary {
+        alias: workdir::WorkdirAttachmentAlias::new(row.alias)
+            .map_err(|_| Error::Store("Invalid linked Workdir alias".into()))?
+            .to_string(),
+        effective_permissions: workdir_permission_summary(
+            row.capabilities.intersection(source_capabilities),
+        ),
+        working_directory,
+    }))
 }
 
 fn merge_worker_registry_summary(
@@ -37556,9 +37613,18 @@ fn merge_worker_registry_summary(
     summary
 }
 
+// A summary without a pre-observation generation can only import new links.
 fn sync_worker_observation(
     api: &WorkspaceApi,
     worker: &InternalWorkerSummary,
+) -> ApiResult<WorkerRegistryRecord> {
+    sync_worker_observation_with_connections(api, worker, &[])
+}
+
+fn sync_worker_observation_with_connections(
+    api: &WorkspaceApi,
+    worker: &InternalWorkerSummary,
+    observed_links: &[WorkerWorkdirLinkRecord],
 ) -> ApiResult<WorkerRegistryRecord> {
     let record = record_worker_summary(
         api,
@@ -37571,25 +37637,16 @@ fn sync_worker_observation(
         let working_directory = &attachment.working_directory.summary;
         let workdir_record =
             workdir_record_from_summary(api, worker.worker.runtime_id.as_str(), working_directory);
-        api.store.upsert_workdir_registry(&workdir_record)?;
-        let links = api
-            .store
-            .list_worker_workdir_links(&api.config.workspace_id, &record.worker)?;
-        if !links.iter().any(|link| {
-            link.unlinked_at.is_none()
-                && link.alias == attachment.alias.as_str()
-                && link.workdir_id == working_directory.working_directory_id
-        }) {
-            let capabilities =
-                worker_workdir_source_capabilities(api, &record.worker, &workdir_record)?;
-            link_worker_to_workdir(
-                api,
-                &record,
-                attachment.alias.as_str(),
-                &working_directory.working_directory_id,
-                capabilities,
-                None,
-            )?;
+        let connection = observed_links.iter().find(|link| {
+            link.alias == attachment.alias.as_str() && link.workdir_id == workdir_record.workdir_id
+        });
+        if api.store.sync_worker_repository_workdir(
+            &workdir_record,
+            &record.worker,
+            &attachment.alias,
+            connection.map(|link| link.connection_id.as_str()),
+        )? {
+            api.worker_projection.refresh(&record.worker)?;
         }
     }
     Ok(record)
@@ -45739,14 +45796,7 @@ mod tests {
         };
         api.store.attach_worker_workdir(&link).unwrap();
 
-        let projected = project_worker_registry_projection(
-            &api,
-            None,
-            &worker,
-            vec![link],
-            std::slice::from_ref(&workdir),
-        )
-        .unwrap();
+        let projected = project_worker_registry_projection(&api, None, &worker).unwrap();
 
         assert_eq!(projected.state, "missing");
         let working_directory = &projected.workdir_attachments[0].working_directory;
@@ -45778,13 +45828,436 @@ mod tests {
         assert!(!serialized.contains("materialized_path"));
     }
 
+    // SQLite registry, actual Worker list/detail projection and the observation sync
+    // are connected. Runtime observations here are synthetic, not live GETs.
+    #[tokio::test]
+    async fn worker_workdir_projection_ignores_workspace_inventory_order_and_observes_sync() {
+        let dir = tempfile::tempdir().unwrap();
+        let api = test_api(dir.path()).await;
+        let worker = WorkerRegistryRecord {
+            workspace_id: TEST_WORKSPACE_ID.into(),
+            worker: RuntimeWorkerRef::new(EMBEDDED_WORKER_RUNTIME_ID, Uuid::now_v7().to_string()),
+            display_name: "Boundary Worker".into(),
+            profile: None,
+            retention_state: "normal".into(),
+            transcript_ref: None,
+            session_ref: None,
+            summary_ref: None,
+            diagnostics_ref: None,
+            created_at: "1".into(),
+            updated_at: "2".into(),
+        };
+        api.store.upsert_worker_registry(&worker).unwrap();
+        let key = api
+            .store
+            .worker_resource_key(TEST_WORKSPACE_ID, &worker.worker)
+            .unwrap()
+            .unwrap();
+        let list = || {
+            workers_response(api.clone())
+                .unwrap()
+                .items
+                .into_iter()
+                .find(|item| item.resource_key == key)
+                .unwrap()
+        };
+        let complete = |summary: &server_api::WorkerSummary| {
+            assert!(
+                !summary
+                    .diagnostics
+                    .iter()
+                    .any(|d| d.code == "worker_workdir_observation_incomplete")
+            );
+        };
+        let empty = list();
+        assert!(empty.workdir_attachments.is_empty());
+        complete(&empty);
+
+        seed_cleanup_workdir_for_runtime(
+            &api,
+            "older",
+            EMBEDDED_WORKER_RUNTIME_ID,
+            "present",
+            "clean",
+        );
+        let mut older = api
+            .store
+            .get_workdir_registry(TEST_WORKSPACE_ID, "older")
+            .unwrap()
+            .unwrap();
+        older.updated_at = "0000".into();
+        older.current_ref = Some("before-sync".into());
+        api.store.upsert_workdir_registry(&older).unwrap();
+        let add_workdir = |id: &str, timestamp: &str| {
+            api.store
+                .upsert_workdir_registry(&WorkdirRegistryRecord {
+                    workdir_id: id.into(),
+                    updated_at: timestamp.into(),
+                    ..older.clone()
+                })
+                .unwrap();
+        };
+        add_workdir("newer", "0999");
+        let attach = |id: &str| {
+            api.store
+                .attach_worker_workdir(&WorkerWorkdirLinkRecord {
+                    workspace_id: TEST_WORKSPACE_ID.into(),
+                    worker: worker.worker.clone(),
+                    workdir_id: id.into(),
+                    alias: id.into(),
+                    connection_id: String::new(),
+                    capabilities: workdir::WorkdirSessionCapabilities::ALL,
+                    linked_at: "4".into(),
+                    unlinked_at: None,
+                })
+                .unwrap()
+        };
+        let old_link = attach("older");
+        attach("newer");
+        let aliases = |summary: &server_api::WorkerSummary| {
+            summary
+                .workdir_attachments
+                .iter()
+                .map(|a| a.alias.clone())
+                .collect::<HashSet<_>>()
+        };
+        let expected = HashSet::from(["older".to_string(), "newer".to_string()]);
+        for i in 1..=498 {
+            add_workdir(&format!("unlinked-{i}"), &format!("{i:04}"));
+        }
+        assert_eq!(aliases(&list()), expected);
+        add_workdir("overflow", "0500");
+        assert_eq!(aliases(&list()), expected);
+        let catalog = WorkspaceServerApi::new(api.config.clone(), api.store.clone());
+        catalog
+            .apis
+            .lock()
+            .await
+            .insert(TEST_WORKSPACE_ID.into(), api.clone());
+        catalog
+            .routers
+            .lock()
+            .await
+            .insert(TEST_WORKSPACE_ID.into(), build_inner_router(api.clone()));
+        let app = workspace_server_router(catalog);
+        let owner = seed_test_owner_api_token(&api, "workdir-projection-owner");
+        let stranger = seed_test_api_token(api.store.as_ref(), "workdir-projection-stranger");
+        let list_uri = format!("/api/w/{TEST_WORKSPACE_ID}/workers");
+        let detail_uri = format!("{list_uri}/{key}");
+        let body =
+            request_json_authenticated(app.clone(), "GET", &list_uri, None, &owner, StatusCode::OK)
+                .await;
+        let http_list: server_api::WorkerListResponse = serde_json::from_value(body).unwrap();
+        assert_eq!(
+            aliases(
+                http_list
+                    .items
+                    .iter()
+                    .find(|item| item.resource_key == key)
+                    .unwrap()
+            ),
+            expected
+        );
+        let detail: server_api::WorkerSummary = serde_json::from_value(
+            request_json_authenticated(
+                app.clone(),
+                "GET",
+                &detail_uri,
+                None,
+                &owner,
+                StatusCode::OK,
+            )
+            .await,
+        )
+        .unwrap();
+        for uri in [&list_uri, &detail_uri] {
+            let denied = request_json_authenticated(
+                app.clone(),
+                "GET",
+                uri,
+                None,
+                &stranger,
+                StatusCode::FORBIDDEN,
+            )
+            .await;
+            assert!(!denied.to_string().contains("\"older\""));
+        }
+        assert_eq!(aliases(&detail), expected);
+        complete(&detail);
+        add_workdir("older", "1000");
+        assert_eq!(aliases(&list()), expected);
+
+        // Shrink below 500 so stale fields/additions are independent of truncation.
+        for i in 1..=498 {
+            api.store
+                .delete_workdir_registry(TEST_WORKSPACE_ID, &format!("unlinked-{i}"))
+                .unwrap();
+        }
+        let observe = |entries: &[&WorkdirRegistryRecord]| {
+            let mut live = worker_summary_from_registry(&worker);
+            live.workdir_attachments = entries
+                .iter()
+                .map(
+                    |entry| worker_runtime::catalog::WorkingDirectoryAttachmentStatus {
+                        alias: workdir::WorkdirAttachmentAlias::new(entry.workdir_id.as_str())
+                            .unwrap(),
+                        working_directory: worker_runtime::catalog::WorkingDirectoryStatus {
+                            summary: runtime_workdir_summary_from_record(entry),
+                        },
+                    },
+                )
+                .collect();
+            live
+        };
+        let load = |id: &str| {
+            api.store
+                .get_workdir_registry(TEST_WORKSPACE_ID, id)
+                .unwrap()
+                .unwrap()
+        };
+        let mut stale = load("older");
+        stale.observed_at_epoch_seconds = Some(100);
+        api.store.upsert_workdir_registry(&stale).unwrap();
+        let stale_introduced = WorkdirRegistryRecord {
+            workdir_id: "introduced".into(),
+            ..stale.clone()
+        };
+        let live = observe(&[&stale, &stale_introduced]);
+        let snapshot = worker_workdir_observation_snapshot(&api).unwrap();
+
+        // A newer inventory observation commits after the Worker read starts.
+        // Retaining it must not prevent first import of an unlinked attachment.
+        let latest = WorkdirRegistryRecord {
+            current_ref: Some("inventory-ref".into()),
+            current_tree: Some("inventory-tree".into()),
+            cleanliness: "dirty".into(),
+            observed_at_epoch_seconds: Some(200),
+            ..stale.clone()
+        };
+        let latest_introduced = WorkdirRegistryRecord {
+            workdir_id: "introduced".into(),
+            ..latest.clone()
+        };
+        for row in [&latest, &latest_introduced] {
+            api.store.upsert_workdir_registry(row).unwrap();
+        }
+        let project = |live, snapshot| {
+            project_observed_workspace_workers(&api, vec![live], snapshot)
+                .unwrap()
+                .remove(0)
+        };
+        let assert_projected = |summary: &server_api::WorkerSummary,
+                                expected: &WorkdirRegistryRecord| {
+            let shown = &summary
+                .workdir_attachments
+                .iter()
+                .find(|entry| entry.alias == expected.workdir_id)
+                .unwrap()
+                .working_directory;
+            assert_eq!(shown.current_ref, expected.current_ref);
+            assert_eq!(shown.current_tree, expected.current_tree);
+            assert_eq!(
+                shown.cleanliness.as_deref(),
+                Some(expected.cleanliness.as_str())
+            );
+            assert_eq!(
+                shown.observed_at_epoch_seconds,
+                expected.observed_at_epoch_seconds
+            );
+        };
+        let projected = project(live, snapshot);
+        assert_eq!(
+            aliases(&projected),
+            HashSet::from(["older".into(), "newer".into(), "introduced".into()])
+        );
+        for row in [&latest, &latest_introduced] {
+            assert_eq!(load(&row.workdir_id), *row);
+            assert_projected(&projected, row);
+        }
+        complete(&projected);
+
+        // Same-second and untimed reports cannot independently establish freshness.
+        for time in [Some(200), None] {
+            stale.observed_at_epoch_seconds = time;
+            let snapshot = worker_workdir_observation_snapshot(&api).unwrap();
+            let projected = project(observe(&[&stale]), snapshot);
+            assert_eq!(load("older"), latest);
+            assert_projected(&projected, &latest);
+        }
+        let fresh = WorkdirRegistryRecord {
+            current_ref: Some("after-sync".into()),
+            current_tree: Some("after-sync-tree".into()),
+            cleanliness: "clean".into(),
+            observed_at_epoch_seconds: Some(300),
+            ..latest
+        };
+        let snapshot = worker_workdir_observation_snapshot(&api).unwrap();
+        let projected = project(observe(&[&fresh]), snapshot);
+        assert_projected(&projected, &fresh);
+        assert_eq!(load("older").current_ref, fresh.current_ref);
+        assert_eq!(load("older").current_tree, fresh.current_tree);
+        assert_eq!(load("older").cleanliness, fresh.cleanliness);
+        assert_eq!(load("older").observed_at_epoch_seconds, Some(300));
+        complete(&projected);
+        api.store
+            .detach_worker_workdir_connection(
+                TEST_WORKSPACE_ID,
+                &worker.worker,
+                "older",
+                &old_link.connection_id,
+                "5",
+            )
+            .unwrap();
+        assert_eq!(
+            aliases(&list()),
+            HashSet::from(["newer".into(), "introduced".into()])
+        );
+    }
+
+    #[tokio::test]
+    async fn worker_workdir_projection_fences_delayed_attachment_observations() {
+        let dir = tempfile::tempdir().unwrap();
+        let api = test_api(dir.path()).await;
+        let workspace = api.workspace_id();
+        let worker = WorkerRegistryRecord {
+            workspace_id: workspace.into(),
+            worker: RuntimeWorkerRef::new(EMBEDDED_WORKER_RUNTIME_ID, Uuid::now_v7().to_string()),
+            display_name: "Observation Worker".into(),
+            profile: None,
+            retention_state: "normal".into(),
+            transcript_ref: None,
+            session_ref: None,
+            summary_ref: None,
+            diagnostics_ref: None,
+            created_at: "1".into(),
+            updated_at: "2".into(),
+        };
+        api.store.upsert_worker_registry(&worker).unwrap();
+        for id in ["released", "reconnected"] {
+            seed_cleanup_workdir_for_runtime(
+                &api,
+                id,
+                EMBEDDED_WORKER_RUNTIME_ID,
+                "present",
+                "clean",
+            );
+        }
+        let load = |id| {
+            api.store
+                .get_workdir_registry(workspace, id)
+                .unwrap()
+                .unwrap()
+        };
+        let attach = |id: &str| {
+            api.store
+                .attach_worker_workdir(&WorkerWorkdirLinkRecord {
+                    workspace_id: workspace.into(),
+                    worker: worker.worker.clone(),
+                    workdir_id: id.into(),
+                    alias: id.into(),
+                    connection_id: String::new(),
+                    capabilities: workdir::WorkdirSessionCapabilities::READ_ONLY,
+                    linked_at: "3".into(),
+                    unlinked_at: None,
+                })
+                .unwrap()
+        };
+        let released = attach("released");
+        let earlier = attach("reconnected");
+        let released_attributes = load("released");
+        let snapshot = worker_workdir_observation_snapshot(&api).unwrap();
+        let mut delayed = worker_summary_from_registry(&worker);
+        for id in ["released", "reconnected", "introduced"] {
+            let mut summary = runtime_workdir_summary_from_record(&released_attributes);
+            summary.working_directory_id = id.into();
+            summary.display_name = Some("Runtime report".into());
+            summary.current_ref = Some("reported-ref".into());
+            summary.cleanliness = Some("dirty".into());
+            delayed.workdir_attachments.push(
+                worker_runtime::catalog::WorkingDirectoryAttachmentStatus {
+                    alias: workdir::WorkdirAttachmentAlias::new(id).unwrap(),
+                    working_directory: worker_runtime::catalog::WorkingDirectoryStatus { summary },
+                },
+            );
+        }
+        assert!(
+            api.store
+                .get_workdir_registry(workspace, "introduced")
+                .unwrap()
+                .is_none()
+        );
+        for link in [&released, &earlier] {
+            api.store
+                .detach_worker_workdir_connection(
+                    workspace,
+                    &worker.worker,
+                    &link.alias,
+                    &link.connection_id,
+                    "4",
+                )
+                .unwrap();
+        }
+        let successor = attach("reconnected");
+        assert_ne!(successor.connection_id, earlier.connection_id);
+        let mut successor_attributes = load("reconnected");
+        successor_attributes.display_name = Some("Successor".into());
+        successor_attributes.current_ref = Some("successor-ref".into());
+        api.store
+            .upsert_workdir_registry(&successor_attributes)
+            .unwrap();
+
+        let result = project_observed_workspace_workers(&api, vec![delayed], snapshot)
+            .unwrap()
+            .remove(0);
+        let link_for = |alias: &str| {
+            api.store
+                .list_worker_workdir_links(workspace, &worker.worker)
+                .unwrap()
+                .into_iter()
+                .find(|link| link.alias == alias && link.unlinked_at.is_none())
+        };
+        assert!(link_for("released").is_none());
+        assert_eq!(load("released"), released_attributes);
+        assert_eq!(link_for("reconnected"), Some(successor));
+        assert_eq!(load("reconnected"), successor_attributes);
+        assert!(link_for("introduced").is_some());
+        let mut projected = result
+            .workdir_attachments
+            .into_iter()
+            .map(|a| (a.alias.clone(), a))
+            .collect::<HashMap<_, _>>();
+        assert_eq!(projected.len(), 2);
+        let active = projected.remove("reconnected").unwrap();
+        assert_eq!(
+            active.working_directory.current_ref.as_deref(),
+            Some("successor-ref")
+        );
+        assert!(active.effective_permissions.read);
+        assert!(!active.effective_permissions.write && !active.effective_permissions.command);
+        assert_eq!(
+            projected
+                .remove("introduced")
+                .unwrap()
+                .working_directory
+                .current_ref
+                .as_deref(),
+            Some("reported-ref")
+        );
+        assert!(
+            !result
+                .diagnostics
+                .iter()
+                .any(|d| d.code == "worker_workdir_observation_incomplete")
+        );
+    }
+
     #[tokio::test]
     async fn paused_worker_projection_preserves_external_workdir_source() {
         let dir = tempfile::tempdir().unwrap();
         let api = test_api(dir.path()).await;
         let worker = WorkerRegistryRecord {
             workspace_id: TEST_WORKSPACE_ID.to_string(),
-            worker: RuntimeWorkerRef::new(EMBEDDED_WORKER_RUNTIME_ID, "paused-worker"),
+            worker: RuntimeWorkerRef::new(EMBEDDED_WORKER_RUNTIME_ID, Uuid::now_v7().to_string()),
             display_name: "Paused Worker".to_string(),
             profile: Some("builtin:coder".to_string()),
             retention_state: "normal".to_string(),
@@ -45840,7 +46313,7 @@ mod tests {
             worker: worker.worker.clone(),
             workdir_id: workdir.workdir_id.clone(),
             alias: "attachment".to_string(),
-            capabilities: workdir::WorkdirSessionCapabilities::READ_ONLY,
+            capabilities: workdir::WorkdirSessionCapabilities::ALL,
             linked_at: "4".to_string(),
             unlinked_at: None,
         };
@@ -45851,8 +46324,10 @@ mod tests {
                 &protocol::subscription::SubscriptionWorker {
                     lifecycle: Some(protocol::WorkerLifecycleState::Active),
                     restore_observation_token: None,
-                    worker_id: protocol::subscription::SubscriptionWorkerId::new("paused-worker")
-                        .unwrap(),
+                    worker_id: protocol::subscription::SubscriptionWorkerId::new(
+                        &worker.worker.worker_id,
+                    )
+                    .unwrap(),
                     runtime_id: Some(EMBEDDED_WORKER_RUNTIME_ID.to_string()),
                     resource_key: None,
                     availability: protocol::subscription::SubscriptionWorkerAvailability::Observed,
@@ -45873,7 +46348,7 @@ mod tests {
         let projected = workers
             .items
             .iter()
-            .find(|worker| worker.worker_id == "paused-worker")
+            .find(|item| item.worker_id == worker.worker.worker_id)
             .unwrap();
 
         assert_eq!(projected.state, "paused");
@@ -45890,6 +46365,101 @@ mod tests {
             server_api::WorkingDirectoryMaterializerKind::ClientHostedExternal
         );
         assert!(attachment.working_directory.cleanup_target.is_none());
+        assert_eq!(
+            attachment.effective_permissions,
+            server_api::ExternalWorkdirPermissions::READ
+        );
+        // A stale provider generation cannot revoke the current grant.
+        for (generation, visible) in [(2, true), (1, false)] {
+            assert_eq!(
+                api.store
+                    .update_external_workdir_grant_state(
+                        TEST_WORKSPACE_ID,
+                        &grant.grant_id,
+                        &grant.provider_instance_id,
+                        generation,
+                        "revoked",
+                        "2000-01-01T00:00:00Z",
+                    )
+                    .unwrap(),
+                !visible
+            );
+            let summary = project_worker_registry_projection(&api, None, &worker).unwrap();
+            assert_eq!(summary.workdir_attachments.len(), usize::from(visible));
+            let body = serde_json::to_string(&summary).unwrap();
+            assert_eq!(body.contains(&grant.workdir_id), visible);
+            assert!(!body.contains("worker_workdir_observation_incomplete"));
+        }
+        seed_cleanup_workdir_for_runtime(
+            &api,
+            "runtime-repo-fixture",
+            EMBEDDED_WORKER_RUNTIME_ID,
+            "present",
+            "clean",
+        );
+        let repo = api
+            .store
+            .get_workdir_registry(TEST_WORKSPACE_ID, "runtime-repo-fixture")
+            .unwrap()
+            .unwrap();
+        let mut reported = runtime_workdir_summary_from_record(&repo);
+        reported.working_directory_id = workdir.workdir_id.clone();
+        let mut live = worker_summary_from_registry(&worker);
+        live.workdir_attachments
+            .push(WorkingDirectoryAttachmentStatus {
+                alias: workdir::WorkdirAttachmentAlias::new("attachment").unwrap(),
+                working_directory: worker_runtime::catalog::WorkingDirectoryStatus {
+                    summary: reported,
+                },
+            });
+        let snapshot = worker_workdir_observation_snapshot(&api).unwrap();
+        let projected = project_observed_workspace_workers(&api, vec![live], snapshot)
+            .unwrap()
+            .remove(0);
+        assert!(projected.workdir_attachments.is_empty());
+        assert!(matches!(
+            api.store
+                .get_workdir_registry(TEST_WORKSPACE_ID, &workdir.workdir_id)
+                .unwrap()
+                .unwrap()
+                .source,
+            WorkdirRegistrySource::ExternalGrant { .. }
+        ));
+
+        // A retained legacy permission that the current grant decoder cannot
+        // verify is different from known non-disclosure; no attachment data escapes.
+        let legacy = ExternalWorkdirGrantRecord {
+            grant_id: "legacy-grant-secret".into(),
+            workdir_id: "legacy-workdir-secret".into(),
+            provider_instance_id: "legacy-provider-secret".into(),
+            session_credential_digest: Some(crate::auth::token_hash(&"b".repeat(64))),
+            permissions: "read_command".into(),
+            ..grant
+        };
+        api.store
+            .create_external_workdir_grant(
+                &legacy,
+                &WorkdirRegistryRecord {
+                    workdir_id: legacy.workdir_id.clone(),
+                    source: WorkdirRegistrySource::ExternalGrant {
+                        grant_id: legacy.grant_id.clone(),
+                    },
+                    ..workdir
+                },
+            )
+            .unwrap();
+        api.store
+            .attach_worker_workdir(&WorkerWorkdirLinkRecord {
+                workdir_id: legacy.workdir_id,
+                alias: "legacy-alias-secret".into(),
+                ..link
+            })
+            .unwrap();
+        let summary = project_worker_registry_projection(&api, None, &worker).unwrap();
+        assert!(summary.workdir_attachments.is_empty());
+        let body = serde_json::to_string(&summary).unwrap();
+        assert!(body.contains("worker_workdir_observation_incomplete"));
+        assert!(!body.contains("legacy-"));
     }
 
     #[tokio::test]
