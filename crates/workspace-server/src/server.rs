@@ -45993,39 +45993,111 @@ mod tests {
                 .delete_workdir_registry(TEST_WORKSPACE_ID, &format!("unlinked-{i}"))
                 .unwrap();
         }
-        let mut live = worker_summary_from_registry(&worker);
-        let mut updated = runtime_workdir_summary_from_record(&older);
-        updated.current_ref = Some("after-sync".into());
-        let mut introduced = updated.clone();
-        introduced.working_directory_id = "introduced".into();
-        live.workdir_attachments = [("older", updated), ("introduced", introduced)]
-            .into_iter()
-            .map(
-                |(alias, summary)| worker_runtime::catalog::WorkingDirectoryAttachmentStatus {
-                    alias: workdir::WorkdirAttachmentAlias::new(alias).unwrap(),
-                    working_directory: worker_runtime::catalog::WorkingDirectoryStatus { summary },
-                },
-            )
-            .collect();
+        let observe = |entries: &[&WorkdirRegistryRecord]| {
+            let mut live = worker_summary_from_registry(&worker);
+            live.workdir_attachments = entries
+                .iter()
+                .map(
+                    |entry| worker_runtime::catalog::WorkingDirectoryAttachmentStatus {
+                        alias: workdir::WorkdirAttachmentAlias::new(entry.workdir_id.as_str())
+                            .unwrap(),
+                        working_directory: worker_runtime::catalog::WorkingDirectoryStatus {
+                            summary: runtime_workdir_summary_from_record(entry),
+                        },
+                    },
+                )
+                .collect();
+            live
+        };
+        let load = |id: &str| {
+            api.store
+                .get_workdir_registry(TEST_WORKSPACE_ID, id)
+                .unwrap()
+                .unwrap()
+        };
+        let mut stale = load("older");
+        stale.observed_at_epoch_seconds = Some(100);
+        api.store.upsert_workdir_registry(&stale).unwrap();
+        let stale_introduced = WorkdirRegistryRecord {
+            workdir_id: "introduced".into(),
+            ..stale.clone()
+        };
+        let live = observe(&[&stale, &stale_introduced]);
         let snapshot = worker_workdir_observation_snapshot(&api).unwrap();
-        let projected = project_observed_workspace_workers(&api, vec![live], snapshot)
-            .unwrap()
-            .remove(0);
+
+        // A newer inventory observation commits after the Worker read starts.
+        // Retaining it must not prevent first import of an unlinked attachment.
+        let latest = WorkdirRegistryRecord {
+            current_ref: Some("inventory-ref".into()),
+            current_tree: Some("inventory-tree".into()),
+            cleanliness: "dirty".into(),
+            observed_at_epoch_seconds: Some(200),
+            ..stale.clone()
+        };
+        let latest_introduced = WorkdirRegistryRecord {
+            workdir_id: "introduced".into(),
+            ..latest.clone()
+        };
+        for row in [&latest, &latest_introduced] {
+            api.store.upsert_workdir_registry(row).unwrap();
+        }
+        let project = |live, snapshot| {
+            project_observed_workspace_workers(&api, vec![live], snapshot)
+                .unwrap()
+                .remove(0)
+        };
+        let assert_projected = |summary: &server_api::WorkerSummary,
+                                expected: &WorkdirRegistryRecord| {
+            let shown = &summary
+                .workdir_attachments
+                .iter()
+                .find(|entry| entry.alias == expected.workdir_id)
+                .unwrap()
+                .working_directory;
+            assert_eq!(shown.current_ref, expected.current_ref);
+            assert_eq!(shown.current_tree, expected.current_tree);
+            assert_eq!(
+                shown.cleanliness.as_deref(),
+                Some(expected.cleanliness.as_str())
+            );
+            assert_eq!(
+                shown.observed_at_epoch_seconds,
+                expected.observed_at_epoch_seconds
+            );
+        };
+        let projected = project(live, snapshot);
         assert_eq!(
             aliases(&projected),
             HashSet::from(["older".into(), "newer".into(), "introduced".into()])
         );
-        assert_eq!(
-            projected
-                .workdir_attachments
-                .iter()
-                .find(|entry| entry.alias == "older")
-                .unwrap()
-                .working_directory
-                .current_ref
-                .as_deref(),
-            Some("after-sync")
-        );
+        for row in [&latest, &latest_introduced] {
+            assert_eq!(load(&row.workdir_id), *row);
+            assert_projected(&projected, row);
+        }
+        complete(&projected);
+
+        // Same-second and untimed reports cannot independently establish freshness.
+        for time in [Some(200), None] {
+            stale.observed_at_epoch_seconds = time;
+            let snapshot = worker_workdir_observation_snapshot(&api).unwrap();
+            let projected = project(observe(&[&stale]), snapshot);
+            assert_eq!(load("older"), latest);
+            assert_projected(&projected, &latest);
+        }
+        let fresh = WorkdirRegistryRecord {
+            current_ref: Some("after-sync".into()),
+            current_tree: Some("after-sync-tree".into()),
+            cleanliness: "clean".into(),
+            observed_at_epoch_seconds: Some(300),
+            ..latest
+        };
+        let snapshot = worker_workdir_observation_snapshot(&api).unwrap();
+        let projected = project(observe(&[&fresh]), snapshot);
+        assert_projected(&projected, &fresh);
+        assert_eq!(load("older").current_ref, fresh.current_ref);
+        assert_eq!(load("older").current_tree, fresh.current_tree);
+        assert_eq!(load("older").cleanliness, fresh.cleanliness);
+        assert_eq!(load("older").observed_at_epoch_seconds, Some(300));
         complete(&projected);
         api.store
             .detach_worker_workdir_connection(

@@ -5257,6 +5257,9 @@ impl SqliteWorkspaceStore {
         record: &WorkdirRegistryRecord,
         sync_worker_repository: bool,
     ) -> Result<bool> {
+        // Cached Worker attachment summaries cannot displace a timed Workdir
+        // observation without a strictly newer timestamp. Equal seconds do not
+        // establish an order, and an untimed report cannot establish freshness.
         let changed = conn.execute(
                 r#"INSERT INTO workdir_registry (
                     workspace_id, workdir_id, display_name, source_kind, runtime_id, repository_id,
@@ -5283,7 +5286,9 @@ impl SqliteWorkspaceStore {
                     WHERE (workdir_registry.source_kind != 'workspace_config' OR (excluded.source_kind = 'workspace_config' AND workdir_registry.workspace_config_grant_id = excluded.workspace_config_grant_id))
                       AND (NOT ?20 OR (workdir_registry.source_kind = 'repository'
                           AND workdir_registry.runtime_id = excluded.runtime_id
-                          AND workdir_registry.repository_id = excluded.repository_id))"#,
+                          AND workdir_registry.repository_id = excluded.repository_id
+                          AND (workdir_registry.observed_at_epoch_seconds IS NULL
+                               OR excluded.observed_at_epoch_seconds > workdir_registry.observed_at_epoch_seconds)))"#,
                 params![
                     record.workspace_id,
                     record.workdir_id,
@@ -9767,8 +9772,16 @@ impl ControlPlaneStore for SqliteWorkspaceStore {
         alias: &workdir::WorkdirAttachmentAlias,
         observed_connection: Option<&str>,
     ) -> Result<bool> {
-        if !matches!(&record.source, WorkdirRegistrySource::Repository { runtime_id, .. } if runtime_id == &worker.runtime_id)
-        {
+        let WorkdirRegistrySource::Repository {
+            runtime_id,
+            repository_id,
+        } = &record.source
+        else {
+            return Err(Error::InvalidInput(
+                "Worker observation must be a repository Workdir".into(),
+            ));
+        };
+        if runtime_id != &worker.runtime_id {
             return Err(Error::InvalidInput(
                 "Worker observation must be a repository Workdir of that Runtime".into(),
             ));
@@ -9806,8 +9819,22 @@ impl ControlPlaneStore for SqliteWorkspaceStore {
                 params![record.workspace_id, worker.runtime_id, worker.worker_id, record.workdir_id, alias.as_str()],
                 |row| row.get(0),
             )?;
-            if blocked || !Self::write_workdir_registry_on(tx, record, true)? {
+            if blocked {
                 return Ok(false);
+            }
+            if !Self::write_workdir_registry_on(tx, record, true)? {
+                // Retaining fresher attributes is not a reason to reject a first
+                // link; a mismatch in the registry's owning source still is.
+                let same_source: bool = tx.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM workdir_registry
+                       WHERE workspace_id=?1 AND workdir_id=?2 AND source_kind='repository'
+                         AND runtime_id=?3 AND repository_id=?4)",
+                    params![record.workspace_id, record.workdir_id, runtime_id, repository_id],
+                    |row| row.get(0),
+                )?;
+                if !same_source {
+                    return Ok(false);
+                }
             }
             managed_workdirs::require_managed_workdir_admission_on(
                 tx, &record.workspace_id, Some(worker), &[record.workdir_id.as_str()], None,
