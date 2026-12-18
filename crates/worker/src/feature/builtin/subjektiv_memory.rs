@@ -992,7 +992,7 @@ mod tests {
                 ));
             };
             Ok(WorkspaceResponse {
-                content_type: None,
+                content_type: Some("application/json".into()),
                 status: 200,
                 body: serde_json::to_string(&SubjektivMemoryBackendResponse::ReceiptStatus(
                     server_api::SubjektivMemoryReceiptStatusResponse {
@@ -1085,7 +1085,7 @@ mod tests {
                 SubjektivMemoryBackendOperation::Read(_)
             ));
             Ok(WorkspaceResponse {
-                content_type: None,
+                content_type: Some("application/json".into()),
                 status: 200,
                 body: serde_json::to_string(&SubjektivMemoryBackendResponse::Read(self.0.clone()))
                     .unwrap(),
@@ -1174,7 +1174,7 @@ mod tests {
                 other => panic!("unexpected test operation: {other:?}"),
             };
             Ok(WorkspaceResponse {
-                content_type: None,
+                content_type: Some("application/json".into()),
                 status: 200,
                 body: serde_json::to_string(&response).unwrap(),
             })

@@ -912,7 +912,7 @@ mod tests {
             }
             let behavior_md = self.behavior.lock().unwrap().clone();
             Ok(WorkspaceResponse {
-                content_type: None,
+                content_type: Some("application/json".into()),
                 status: 200,
                 body: serde_json::to_string(
                     &server_api::SubjektivMemoryBackendResponse::ResidentContext(

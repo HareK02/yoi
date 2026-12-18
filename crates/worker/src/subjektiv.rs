@@ -84,6 +84,10 @@ pub enum SubjektivHostError {
     OperationResponse { status: u16, reason: &'static str },
     #[error("Subjektiv operation observation failed: {0}. No outcome confirmed.")]
     OperationHttp(ClientFailure),
+    #[error(
+        "Subjektiv HTTP 200 response did not match the original operation. No outcome confirmed."
+    )]
+    OperationResponseMismatch,
     #[error("{message}")]
     Conflict { code: String, message: String },
     #[error("{0}")]
@@ -143,7 +147,10 @@ impl From<SubjektivHostError> for ToolError {
             SubjektivHostError::Unavailable(message) => Self::ExecutionFailed(message),
             SubjektivHostError::OperationPreflight { .. }
             | SubjektivHostError::OperationResponse { .. }
-            | SubjektivHostError::OperationHttp(_) => Self::ExecutionFailed(error.to_string()),
+            | SubjektivHostError::OperationHttp(_)
+            | SubjektivHostError::OperationResponseMismatch => {
+                Self::ExecutionFailed(error.to_string())
+            }
             SubjektivHostError::SessionRegistration { cause, .. } => {
                 Self::ExecutionFailed(cause.to_string())
             }
@@ -303,6 +310,7 @@ impl BackendSubjektivHost {
         &self,
         name: &str,
         operation: WorkspaceServerOperation,
+        matches_request: impl FnOnce(&T) -> bool,
     ) -> Result<T, SubjektivHostError> {
         self.client
             .authorize_subject_operation(name)
@@ -341,7 +349,11 @@ impl BackendSubjektivHost {
                     _ => F::Transport,
                 })
             })?;
-        decode_conversation_or_memory(response, conversation)
+        let value = decode_conversation_or_memory(response, conversation)?;
+        if !matches_request(&value) {
+            return Err(SubjektivHostError::OperationResponseMismatch);
+        }
+        Ok(value)
     }
 
     fn execute<T: serde::de::DeserializeOwned>(
@@ -451,28 +463,43 @@ fn decode_conversation_or_memory<T: serde::de::DeserializeOwned>(
     use ClientFailure as F;
     let status = response.status;
     let observation = SubjektivHostError::OperationHttp;
-    if status == 200 {
-        return serde_json::from_str(&response.body).map_err(|_| {
-            observation(F::Decode {
-                status,
-                kind: DecodeKind::Success,
-            })
-        });
-    }
-    if !(400..=599).contains(&status) {
+    if status != 200 && !(400..=599).contains(&status) {
         return Err(observation(F::UnexpectedStatus {
             expected: 200,
             actual: status,
         }));
     }
-    let invalid = || observation(F::ErrorResponseDecode { status });
+    let invalid = || {
+        observation(if status == 200 {
+            F::Decode {
+                status,
+                kind: DecodeKind::Success,
+            }
+        } else {
+            F::ErrorResponseDecode { status }
+        })
+    };
+    // Both envelopes are JSON. Absent or ambiguous Content-Type was left
+    // unset by the transport; even a valid JSON body cannot replace it.
     if !response.content_type.as_deref().is_some_and(|media| {
-        media
-            .split(';')
-            .next()
-            .is_some_and(|kind| kind.trim().eq_ignore_ascii_case("application/json"))
+        let (kind, parameter) = match media.split_once(';') {
+            Some((kind, parameter)) => (kind, Some(parameter)),
+            None => (media, None),
+        };
+        kind.trim().eq_ignore_ascii_case("application/json")
+            && parameter.is_none_or(|parameter| {
+                parameter.split_once('=').is_some_and(|(key, value)| {
+                    key.trim().eq_ignore_ascii_case("charset")
+                        && ["utf-8", "\"utf-8\""]
+                            .iter()
+                            .any(|utf8| value.trim().eq_ignore_ascii_case(utf8))
+                })
+            })
     }) {
         return Err(invalid());
+    }
+    if status == 200 {
+        return serde_json::from_str(&response.body).map_err(|_| invalid());
     }
     let error: RepositoryApiError = serde_json::from_str(&response.body).map_err(|_| invalid())?;
     let unsupported = || observation(F::UnsupportedErrorResponse { status });
@@ -602,6 +629,78 @@ fn decode<T: serde::de::DeserializeOwned>(
     })
 }
 
+// Keep only the existing response binding fields, not a second copy of model
+// input, candidate evidence, or the surface being published.
+enum MemoryResponseBinding {
+    ResidentSummary,
+    ResidentContext,
+    Query,
+    Read(String, Option<String>),
+    ListChanges(String),
+    ValidateProposal(String, String, SubjektivMemoryChangeIntent),
+    ReceiptStatus(String),
+    StageExplicit(String),
+    ListCandidates,
+    ReadCandidate(String),
+    DecideCandidate(String, String),
+    PrepareSurface,
+    PublishSurface,
+    FailSurface,
+}
+
+impl MemoryResponseBinding {
+    fn from_operation(operation: &SubjektivMemoryBackendOperation) -> Self {
+        use SubjektivMemoryBackendOperation as O;
+        match operation {
+            O::ResidentSummary(_) => Self::ResidentSummary,
+            O::ResidentContext(_) => Self::ResidentContext,
+            O::Query(_) => Self::Query,
+            O::Read(r) => Self::Read(r.memory_id.clone(), r.change_id.clone()),
+            O::ListChanges(r) => Self::ListChanges(r.memory_id.clone()),
+            O::ValidateProposal(r) => {
+                Self::ValidateProposal(r.memory_id.clone(), r.expected_change_id.clone(), r.intent)
+            }
+            O::ReceiptStatus(r) => Self::ReceiptStatus(r.receipt_id.clone()),
+            O::StageExplicit(r) => Self::StageExplicit(r.receipt_id.clone()),
+            O::ListCandidates(_) => Self::ListCandidates,
+            O::ReadCandidate(r) => Self::ReadCandidate(r.candidate_id.clone()),
+            O::DecideCandidate(r) => {
+                Self::DecideCandidate(r.request_id.clone(), r.candidate_id.clone())
+            }
+            O::PrepareSurface(_) => Self::PrepareSurface,
+            O::PublishSurface(_) => Self::PublishSurface,
+            O::FailSurface(_) => Self::FailSurface,
+        }
+    }
+
+    fn matches(&self, response: &SubjektivMemoryBackendResponse) -> bool {
+        use SubjektivMemoryBackendResponse as R;
+        match (self, response) {
+            (Self::ResidentSummary, R::ResidentSummary(_))
+            | (Self::ResidentContext, R::ResidentContext(_))
+            | (Self::Query, R::Query(_))
+            | (Self::ListCandidates, R::Candidates(_))
+            | (Self::PrepareSurface, R::SurfacePrepared(_))
+            | (Self::PublishSurface, R::SurfacePublished(_))
+            | (Self::FailSurface, R::SurfaceFailed(_)) => true,
+            (Self::Read(memory, change), R::Read(r)) => {
+                r.memory_id == *memory && change.as_ref().is_none_or(|id| r.change_id == *id)
+            }
+            (Self::ListChanges(memory), R::ListChanges(r)) => r.memory_id == *memory,
+            (Self::ValidateProposal(memory, change, intent), R::ProposalValidated(r)) => {
+                r.memory_id == *memory && r.current_change_id == *change && r.intent == *intent
+            }
+            (Self::ReceiptStatus(receipt), R::ReceiptStatus(r)) => r.receipt_id == *receipt,
+            (Self::StageExplicit(receipt), R::Staged(r)) => r.receipt_id == *receipt,
+            (Self::ReadCandidate(candidate), R::Candidate(r)) => r.candidate_id == *candidate,
+            (Self::DecideCandidate(request, candidate), R::CandidateDecided(r)) => {
+                r.request_id == *request && r.candidate_id == *candidate
+            }
+            _ => false,
+        }
+    }
+}
+
 impl SubjektivHost for BackendSubjektivHost {
     fn authorize_operation(
         &self,
@@ -723,9 +822,33 @@ impl SubjektivHost for BackendSubjektivHost {
     ) -> Result<ChatWorkerResponse, SubjektivHostError> {
         // Backend revalidates current singleton ownership and conversation access
         // at the read/write boundary; this preflight cannot replace those checks.
+        let (conversation, operation_id) = match &operation {
+            ChatWorkerOperation::Read {
+                conversation_id, ..
+            } => (conversation_id.clone(), None),
+            ChatWorkerOperation::Send { request } => (
+                request.conversation_id.clone(),
+                Some(request.operation_id.clone()),
+            ),
+        };
         self.execute_conversation_or_memory(
             chat_operation_name(&operation),
             WorkspaceServerOperation::ChatWorker(ChatWorkerRequest { operation }),
+            |response| match (operation_id, response) {
+                (None, ChatWorkerResponse::Messages { page }) => {
+                    page.conversation.id == conversation
+                        && page
+                            .messages
+                            .iter()
+                            .all(|message| message.conversation_id == conversation)
+                }
+                (Some(id), ChatWorkerResponse::Sent { message }) => {
+                    message.conversation_id == conversation
+                        && message.operation_id == id
+                        && matches!(message.sender, ChatMessageSender::Subject { .. })
+                }
+                _ => false,
+            },
         )
     }
     fn memory(
@@ -733,9 +856,11 @@ impl SubjektivHost for BackendSubjektivHost {
         _context: &SubjektivHostContext,
         operation: SubjektivMemoryBackendOperation,
     ) -> Result<SubjektivMemoryBackendResponse, SubjektivHostError> {
+        let expected = MemoryResponseBinding::from_operation(&operation);
         self.execute_conversation_or_memory(
             crate::feature::builtin::memory::subject_memory_operation_name(&operation),
             WorkspaceServerOperation::SubjektivMemory(SubjektivMemoryBackendRequest { operation }),
+            |response| expected.matches(response),
         )
     }
     fn session(

@@ -134,7 +134,7 @@ impl WorkspaceClient for ChatBackendFixture {
             },
         };
         Ok(WorkspaceResponse {
-            content_type: None,
+            content_type: Some("application/json".into()),
             status: 200,
             body: serde_json::to_string(&response).unwrap(),
         })
@@ -465,7 +465,7 @@ async fn unexpected_response_variants_and_oversized_reads_fail_closed() {
             .err()
             .unwrap()
             .to_string()
-            .contains("unexpected chat")
+            .contains("did not match the original operation")
     );
     client
         .page_text_bytes

@@ -90,6 +90,7 @@ impl JournalCompactionFailure {
             | SubjektivHostError::OperationPreflight { .. }
             | SubjektivHostError::OperationResponse { .. }
             | SubjektivHostError::OperationHttp(_)
+            | SubjektivHostError::OperationResponseMismatch
             | SubjektivHostError::SessionRegistration { .. } => Self::SnapshotUnavailable,
         }
     }

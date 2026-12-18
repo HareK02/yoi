@@ -791,6 +791,7 @@ fn safe_host_diagnostic(stage: &'static str, error: &SubjektivHostError) -> Stri
         SubjektivHostError::OperationPreflight { .. } => "authorization_preflight",
         SubjektivHostError::OperationResponse { reason, .. } => reason,
         SubjektivHostError::OperationHttp(_) => "response_observation",
+        SubjektivHostError::OperationResponseMismatch => "response_mismatch",
         SubjektivHostError::Unavailable(_) => "unavailable",
     };
     format!("stage={stage} category={category}")
@@ -943,7 +944,7 @@ mod tests {
 
         fn response(value: server_api::SubjektivMemoryBackendResponse) -> WorkspaceResponse {
             WorkspaceResponse {
-                content_type: None,
+                content_type: Some("application/json".into()),
                 status: 200,
                 body: serde_json::to_string(&value).unwrap(),
             }
@@ -1021,9 +1022,9 @@ mod tests {
                     }
                     if call <= self.conflict_count {
                         return Ok(WorkspaceResponse {
-                            content_type: None,
+                            content_type: Some("application/json".into()),
                             status: 409,
-                            body: "store generation moved".into(),
+                            body: r#"{"error":"Conflict","message":"surface generation moved","diagnostics":[{"code":"change_conflict","severity":"error","message":"surface generation moved"}]}"#.into(),
                         });
                     }
                     Ok(Self::response(

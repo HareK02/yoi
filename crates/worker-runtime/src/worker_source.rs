@@ -578,15 +578,23 @@ impl RuntimeOwnedWorkspaceClient {
             .map(str::to_owned)
             .collect::<Vec<_>>();
         let headers = reqwest::header::HeaderMap::new();
+        let client = reqwest::Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
+            .retry(reqwest::retry::never())
+            .build()
+            .map_err(|_| WorkspaceClientError::Http(F::RequestEncoding))?;
         let core = self
             .request_client
-            .server_api_core(
+            .server_api_builder(
                 WORKSPACE_REQUEST_PERMISSION,
                 Some(self.worker_id.clone()),
                 headers.clone(),
                 timeout,
                 8 * 1024 * 1024,
             )
+            .map_err(|_| WorkspaceClientError::Http(F::RequestEncoding))?
+            .client(client)
+            .build()
             .map_err(|_| WorkspaceClientError::Http(F::RequestEncoding))?;
         let url = core
             .endpoint(&segments)
@@ -1759,7 +1767,36 @@ mod tests {
             worker_id: "worker-a".into(),
             session_id: "session-a".into(),
         };
+        let destination = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        destination.set_nonblocking(true).unwrap();
+        let redirect = |status| {
+            format!("HTTP/1.1 {status} Fixture\r\nLocation: http://{}/sink\r\nContent-Length: 0\r\nConnection: close\r\n\r\n", destination.local_addr().unwrap()).into_bytes()
+        };
+        let sent = |id| {
+            serde_json::json!({"kind":"sent","message":{
+            "id":"message-fixture","created_at":null,"conversation_id":"conversation-a","sequence":1,
+            "sender":{"kind":"subject","subject_id":"subject-a"},"text":"private-canary",
+            "reply_to":null,"work_ref":null,"operation_id":id,"last_user_message_id":null
+        }}).to_string()
+        };
+        let valid = sent("original");
+        let no_media = format!(
+            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{valid}",
+            valid.len()
+        )
+        .into_bytes();
         for (conversation, wire, expected) in [
+            (true, redirect(307), "redirect-307"),
+            (true, redirect(308), "redirect-308"),
+            (false, redirect(307), "redirect-307"),
+            (false, redirect(308), "redirect-308"),
+            (true, reply(200, "application/json; charset=utf-8", &valid), "success"),
+            (true, reply(200, "text/html", &valid), "invalid-success"),
+            (true, no_media, "invalid-success"),
+            (true, reply(200, "application/json\r\nContent-Type: application/json", &valid), "invalid-success"),
+            (true, reply(200, "application/json; charset=", &valid), "invalid-success"),
+            (true, reply(200, "application/json", &sent("another-operation")), "mismatch"),
+            (false, reply(200, "application/json", r#"{"result":"receipt_status","data":{"receipt_id":"private-canary","status":"staged"}}"#), "mismatch"),
             (true, conflict("chat_operation_conflict"), "chat_operation_conflict"),
             (true, conflict("chat_user_input_changed"), "chat_user_input_changed"),
             (false, conflict("stale_cursor"), "stale_cursor"),
@@ -1829,6 +1866,14 @@ mod tests {
             };
             match (expected, result) {
                 ("success", Ok(())) => {},
+                ("redirect-307", Err(H::OperationHttp(F::UnexpectedStatus { expected: 200, actual: 307 }))) => {},
+                ("redirect-308", Err(H::OperationHttp(F::UnexpectedStatus { expected: 200, actual: 308 }))) => {},
+                ("invalid-success", Err(error @ H::OperationHttp(F::Decode { status: 200, kind: server_api::client_support::DecodeKind::Success })))
+                | ("mismatch", Err(error @ H::OperationResponseMismatch)) => {
+                    let tool = agen::tool::ToolError::from(error);
+                    assert!(tool.to_string().contains("No outcome confirmed"));
+                    assert!(!format!("{tool:?} {tool}").contains("private-canary"));
+                },
                 ("denied", Err(H::OperationResponse { status: 403, reason: "permission_denied" })) => {},
                 ("invalid", Err(H::OperationHttp(F::ErrorResponseDecode { status: 403 }))) => {},
                 ("unsupported", Err(H::OperationHttp(F::UnsupportedErrorResponse { status: 403 }))) => {},
@@ -1850,6 +1895,7 @@ mod tests {
             if conversation {
                 assert_eq!(serde_json::from_slice::<serde_json::Value>(&operation.1).unwrap()["operation"]["request"]["operation_id"], "original");
             }
+            assert_eq!(destination.accept().unwrap_err().kind(), std::io::ErrorKind::WouldBlock);
             listener.set_nonblocking(true).unwrap();
             assert_eq!(listener.accept().unwrap_err().kind(), std::io::ErrorKind::WouldBlock);
         }

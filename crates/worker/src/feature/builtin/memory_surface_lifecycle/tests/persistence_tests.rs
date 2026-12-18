@@ -180,7 +180,7 @@ impl WorkspaceClient for SqliteWorkspace {
                     self.failure_statuses.lock().unwrap().push(200);
                 }
                 Ok(WorkspaceResponse {
-                    content_type: None,
+                    content_type: Some("application/json".into()),
                     status: 200,
                     body: serde_json::to_string(&response).unwrap(),
                 })
