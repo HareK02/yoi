@@ -409,17 +409,45 @@ pub(super) fn project_post(
     ticket_id: &str,
     post: &mut server_api::TicketEventDetail,
 ) {
-    post.attributes.remove("notification_source_event_ids");
-    let label = |principal: &TicketConversationPrincipal| -> String {
+    project_post_labels(api.workspace_id(), ticket_id, post, |principal| {
+        recipient(api, ticket_id, principal).ok()?;
         candidate(api, principal.clone())
+            .ok()
             .map(|item| match item {
                 TicketConversationCandidate::User { display_name, .. }
                 | TicketConversationCandidate::Subject { display_name, .. } => display_name,
             })
-            .unwrap_or_else(|_| match principal {
-                TicketConversationPrincipal::User { .. } => "Unavailable User".into(),
-                TicketConversationPrincipal::Subject { .. } => "Unavailable Subject".into(),
-            })
+    });
+}
+
+pub(crate) fn post_principals(
+    post: &server_api::TicketEventDetail,
+) -> impl Iterator<Item = TicketConversationPrincipal> {
+    let author = post
+        .attributes
+        .get("conversation_author")
+        .and_then(|value| serde_json::from_str(value).ok());
+    let mentions = post
+        .attributes
+        .get("mentions")
+        .and_then(|value| serde_json::from_str::<Vec<TicketConversationPrincipal>>(value).ok());
+    author.into_iter().chain(mentions.into_iter().flatten())
+}
+
+/// Render already authorized post facts. The label authority decides whether a
+/// current name is visible; loss of that name never suppresses the saved post.
+pub(crate) fn project_post_labels(
+    workspace_id: &str,
+    ticket_id: &str,
+    post: &mut server_api::TicketEventDetail,
+    mut visible_label: impl FnMut(&TicketConversationPrincipal) -> Option<String>,
+) {
+    post.attributes.remove("notification_source_event_ids");
+    let mut label = |principal: &TicketConversationPrincipal| -> String {
+        visible_label(principal).unwrap_or_else(|| match principal {
+            TicketConversationPrincipal::User { .. } => "Unavailable User".into(),
+            TicketConversationPrincipal::Subject { .. } => "Unavailable Subject".into(),
+        })
     };
     if let Some(principal) = post
         .attributes
@@ -437,7 +465,7 @@ pub(super) fn project_post(
             .iter()
             .map(|principal| {
                 ticket_conversation_delivery::source_event_id(
-                    api.workspace_id(),
+                    workspace_id,
                     ticket_id,
                     &post.event_ref,
                     principal,

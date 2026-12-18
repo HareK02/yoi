@@ -1,5 +1,4 @@
-//! PostgreSQL boundary for the canonical Ticket creation operation. Read-side
-//! detail and downstream delivery are not mounted by this storage slice.
+//! PostgreSQL boundary for canonical Ticket creation and detail reads.
 
 use std::collections::HashSet;
 
@@ -22,10 +21,6 @@ use super::{
 use crate::{Error, Result};
 
 #[path = "postgres_ticket_read.rs"]
-#[allow(
-    dead_code,
-    reason = "browser detail requires the related authorities in addition to Ticket core"
-)]
 mod read;
 
 impl PostgresCatalog {

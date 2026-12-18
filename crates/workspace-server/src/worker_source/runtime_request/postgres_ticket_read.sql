@@ -52,6 +52,10 @@ SELECT jsonb_build_object(
     'events', COALESCE((SELECT jsonb_agg(fact ORDER BY event_index) FROM events WHERE event_index>=0), '[]'::jsonb),
     'closure_operation_key', (SELECT closure_operation_key FROM typed_ticket_case_metadata
         WHERE workspace_id=$1 AND ticket_id=t.ticket_id),
+    'legacy_handoff', (SELECT snapshot_json::jsonb FROM typed_ticket_legacy_workflow_snapshot
+        WHERE workspace_id=$1 AND ticket_id=t.ticket_id),
+    'migration_origin', (SELECT to_jsonb(o) - 'workspace_id' - 'ticket_id' FROM ticket_objective_origins o
+        WHERE o.workspace_id=$1 AND o.ticket_id=t.ticket_id),
     'case_history', COALESCE((SELECT jsonb_agg(judgment_json::jsonb ORDER BY ordinal)
         FROM typed_ticket_case_history WHERE workspace_id=$1 AND ticket_id=t.ticket_id), '[]'::jsonb),
     'tags', COALESCE((SELECT jsonb_agg(jsonb_build_object('workspace_id',tag.workspace_id,
@@ -73,6 +77,21 @@ SELECT jsonb_build_object(
             SELECT jsonb_build_object('workspace_id',$1::text,'ticket_id',t.ticket_id,
                 'after_record_id',record_id)::text FROM worker_page ORDER BY record_id OFFSET ($3-1) LIMIT 1
         ) ELSE NULL END),
+    'merge_requests', COALESCE((SELECT jsonb_agg(jsonb_build_object(
+        'repository_key',r.repository_key,
+        'request', (to_jsonb(m) - 'lifecycle') || jsonb_build_object('state', m.lifecycle::jsonb, 'ticket_ids', (
+            SELECT jsonb_agg(l.ticket_id ORDER BY l.ticket_id) FROM merge_request_ticket_relations l
+            WHERE l.workspace_id=m.workspace_id AND l.merge_request_id=m.merge_request_id
+        )),
+        'thread', COALESCE((SELECT jsonb_agg(jsonb_build_object('kind',e.kind,'payload',e.payload_json,
+            'sequence',e.sequence) ORDER BY e.sequence) FROM merge_request_thread_events e
+            WHERE e.workspace_id=m.workspace_id AND e.merge_request_id=m.merge_request_id), '[]'::jsonb)
+        ) ORDER BY m.updated_at COLLATE "C" DESC,m.merge_request_id)
+        FROM (SELECT mr.* FROM merge_request_ticket_relations l JOIN merge_requests mr USING (workspace_id,merge_request_id)
+              WHERE l.workspace_id=$1 AND l.ticket_id=t.ticket_id
+              ORDER BY mr.updated_at COLLATE "C" DESC,mr.merge_request_id LIMIT 100) m
+        LEFT JOIN repositories r ON r.workspace_id=m.workspace_id AND r.repository_id=m.repository_id
+    ), '[]'::jsonb),
     'artifacts', COALESCE((SELECT jsonb_agg(relative_path ORDER BY relative_path) FROM typed_ticket_artifacts
         WHERE workspace_id=$1 AND ticket_id=t.ticket_id), '[]'::jsonb),
     'parent_link', jsonb_build_object('ticket_id',t.ticket_id,

@@ -939,12 +939,252 @@ async fn product_ticket_create_commits_under_workspace_authority_without_shared_
     assert_eq!(row.get::<_, &str>(6), "fixture");
     assert_eq!(row.get::<_, Option<String>>(7), None);
 
+    let endpoint_detail = format!("{url}/api/w/{a}/tickets/T-1");
+    let before = workspace_json(
+        http.get(&endpoint_detail).bearer_auth(member_token),
+        StatusCode::OK,
+    )
+    .await;
+    assert_eq!(before["id"], id);
+    assert_eq!(before["record_source"], "postgres_yoi_ticket");
+    assert_eq!(before["content_digest"], row.get::<_, &str>(4));
+    assert_eq!(before["initial_post"]["body"], "First post");
+    assert_eq!(before["initial_post"]["event_ref"], row.get::<_, &str>(2));
+    assert_eq!(before["initial_post"]["editable"], true);
+    assert_eq!(
+        before["current_closure"]["operation_key"],
+        row.get::<_, &str>(5)
+    );
+    assert_eq!(before["events"], json!([]));
+    assert_eq!(before["merge_requests"], json!([]));
+    assert_eq!(before["related_workers"]["items"], json!([]));
+
+    // Seed existing source rows only: the PG slice does not offer publication,
+    // conversation writes or Worker execution as part of the read contract.
+    let author = json!({"kind":"user", "account_id":member_account}).to_string();
+    let current_name = "Current conversation member name";
+    db.execute(
+        "UPDATE yoi_catalog.accounts SET display_name=$2 WHERE account_id=$1",
+        &[&member_account, &current_name],
+    )
+    .await
+    .unwrap();
+    db.execute("INSERT INTO yoi_catalog.typed_ticket_events
+                   (workspace_id,ticket_id,event_index,event_ref,kind,author,body,edited_by)
+                VALUES ($1,$2,0,$2||':0','comment','user:'||$3,'Saved discussion',NULL),
+                       ($1,$2,1,$2||':1','implementation_report','worker:r/w','Saved report','worker:r/gone')",
+        &[a,&id,&member_account]).await.unwrap();
+    db.execute(
+        "INSERT INTO yoi_catalog.typed_ticket_event_attributes
+                   (workspace_id,ticket_id,event_index,key,value)
+                VALUES ($1,$2,0,'conversation_author',$3),
+                       ($1,$2,0,'conversation_comment_input','private fixture input')",
+        &[a, &id, &author],
+    )
+    .await
+    .unwrap();
+    db.execute("INSERT INTO yoi_catalog.typed_ticket_event_references
+                   (workspace_id,ticket_id,event_index,ordinal,kind,target)
+                VALUES ($1,$2,0,0,'mention_user',$3), ($1,$2,0,1,'mention_subject','missing-subject'),
+                       ($1,$2,0,2,'reply_to',$2||':-1')", &[a,&id,&member_account]).await.unwrap();
+    db.execute(
+        "INSERT INTO yoi_catalog.workspace_resource_keys VALUES
+                   ($1,'worker','72:77',1,'W-1','1'), ($2,'worker','72:676F6E65',1,'W-1','1')",
+        &[a, b],
+    )
+    .await
+    .unwrap();
+    db.execute("INSERT INTO yoi_catalog.typed_ticket_related_workers
+                   (workspace_id,record_id,ticket_id,runtime_id,worker_id,actor,at,provenance_json)
+                VALUES ($1,'retained-worker',$2,'r','w','worker:r/w','2026-01-01T00:00:00Z','{\"kind\":\"historical\"}')",
+        &[a,&id]).await.unwrap();
+    let date = "2026-01-01T00:00:00Z";
+    db.execute("INSERT INTO yoi_catalog.merge_requests
+                   (workspace_id,merge_request_id,repository_id,selector_from,selector_to,created_at,updated_at,lifecycle)
+                SELECT $1,'fixture-mr',repository_id,'refs/heads/fixture','refs/heads/main',$2,$2,'{\"kind\":\"implementation\"}'
+                FROM yoi_catalog.repositories WHERE workspace_id=$1 AND repository_key='fixture'", &[a,&date]).await.unwrap();
+    db.execute(
+        "INSERT INTO yoi_catalog.merge_request_ticket_relations
+                   VALUES ($1,'fixture-mr',$2,'implements',$3)",
+        &[a, &id, &date],
+    )
+    .await
+    .unwrap();
+    let source = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+    let worker = json!({"runtime_id":"r", "worker_id":"w"});
+    let reviewer = json!({"runtime_id":"r", "worker_id":"reviewer"});
+    let review_request = json!({"event_id":"review-request", "sequence":1, "subject_ref":source,
+        "ticket_content_digest":before["content_digest"], "reviewer":reviewer, "requested_by":worker, "created_at":date});
+    let review = json!({"event_id":"review", "sequence":2, "request_event_id":"review-request", "subject_ref":source,
+        "ticket_content_digest":before["content_digest"], "reviewer":reviewer, "decision":"approve", "body":"Saved approval",
+        "findings":[], "created_at":date});
+    for (event_id, sequence, kind, payload) in [
+        (
+            "review-request",
+            1_i64,
+            "review_requested",
+            review_request.to_string(),
+        ),
+        ("review", 2_i64, "review", review.to_string()),
+    ] {
+        db.execute("INSERT INTO yoi_catalog.merge_request_thread_events
+                       (workspace_id,merge_request_id,event_id,sequence,kind,payload_json,created_at)
+                    VALUES ($1,'fixture-mr',$2,$3,$4,$5,$6)", &[a,&event_id,&sequence,&kind,&payload,&date]).await.unwrap();
+    }
+    let show = format!("{endpoint_detail}/show");
+    let recent = workspace_json(
+        http.post(&show)
+            .bearer_auth(owner_token)
+            .json(&json!({"event_limit":1})),
+        StatusCode::OK,
+    )
+    .await;
+    assert_eq!(recent["event_count"], 2);
+    assert_eq!(recent["events"][0]["body"], "Saved report");
+    assert_eq!(recent["events"][0]["author"], "worker:r/w");
+    assert_eq!(recent["events"][0]["author_worker_key"], "W-1");
+    assert_eq!(recent["events"][0]["edited_by"], "worker:r/gone");
+    assert!(recent["events"][0]["edited_by_worker_key"].is_null());
+    assert_eq!(
+        recent["related_workers"]["items"][0]["worker_resource_key"],
+        "W-1"
+    );
+    assert_eq!(
+        recent["implementation_reports"][0]["event_ref"],
+        recent["events"][0]["event_ref"]
+    );
+    assert_eq!(recent["merge_request"]["review_subject_ref"], source);
+    assert_eq!(recent["merge_request"]["review_status"], "unknown");
+    assert_eq!(
+        recent["merge_request"]["source_ref_observation"]["code"],
+        "source_ref_runtime_unavailable"
+    );
+    assert!(recent["merge_request"]["current_subject_ref"].is_null());
+    assert_eq!(recent["evidence"]["approved_current_subject"], false);
+    let prior_page = json!({"event_cursor": recent["event_page"]["next_cursor"], "event_limit":1});
+    let prior = workspace_json(
+        http.post(&show).bearer_auth(owner_token).json(&prior_page),
+        StatusCode::OK,
+    )
+    .await;
+    assert_eq!(prior["events"][0]["author"], current_name);
+    assert_eq!(prior["events"][0]["body"], "Saved discussion");
+    let mentions: Value = serde_json::from_str(
+        prior["events"][0]["attributes"]["mentions"]
+            .as_str()
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(mentions[0]["account_id"], member_account);
+    assert_eq!(mentions[0]["display_name"], current_name);
+    assert_eq!(mentions[1]["subject_id"], "missing-subject");
+    assert_eq!(mentions[1]["display_name"], "Unavailable Subject");
+    assert_eq!(
+        prior["events"][0]["attributes"]["reply_to"],
+        before["initial_post"]["event_ref"]
+    );
+    assert!(
+        prior["events"][0]["attributes"]
+            .get("conversation_comment_input")
+            .is_none()
+    );
+
+    // A completed MR is anchored to its retained merge result, not a Runtime.
+    // A later revoke invalidates the approval without erasing the saved result.
+    let merge = json!({"event_id":"merge", "sequence":3, "operation_id":"fixture-merge",
+        "approval_event_id":"review", "approved_source_ref":source,
+        "target_ref_before":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb", "target_ref_after":source,
+        "strategy":"fast_forward", "resolution":"none", "merged_by":worker, "created_at":date})
+    .to_string();
+    db.execute(
+        "INSERT INTO yoi_catalog.merge_request_thread_events
+                   (workspace_id,merge_request_id,event_id,sequence,kind,payload_json,created_at)
+                VALUES ($1,'fixture-mr','merge',3,'merge',$2,$3)",
+        &[a, &merge, &date],
+    )
+    .await
+    .unwrap();
+    db.execute("UPDATE yoi_catalog.merge_requests SET lifecycle=$2 WHERE workspace_id=$1 AND merge_request_id='fixture-mr'",
+        &[a,&r#"{"kind":"completed","completion":{"kind":"published","started_by":"fixture","merge_event_id":"merge"}}"#]).await.unwrap();
+    let integrated = workspace_json(
+        http.get(&endpoint_detail).bearer_auth(owner_token),
+        StatusCode::OK,
+    )
+    .await;
+    assert_eq!(
+        integrated["merge_request"]["source_ref_observation"]["status"],
+        "not_required"
+    );
+    assert_eq!(integrated["merge_request"]["current_subject_ref"], source);
+    assert_eq!(integrated["merge_request"]["review_status"], "approved");
+    assert_eq!(
+        integrated["merge_request"]["review_excerpt"],
+        "Saved approval"
+    );
+    let revoked = json!({"event_id":"revoked", "sequence":4, "review_event_id":"review", "subject_ref":source,
+        "reason":"Fixture revoked", "revoked_by":reviewer, "created_at":date}).to_string();
+    db.execute(
+        "INSERT INTO yoi_catalog.merge_request_thread_events
+                   (workspace_id,merge_request_id,event_id,sequence,kind,payload_json,created_at)
+                VALUES ($1,'fixture-mr','revoked',4,'review_revoked',$2,$3)",
+        &[a, &revoked, &date],
+    )
+    .await
+    .unwrap();
+    let invalid = workspace_json(
+        http.get(&endpoint_detail).bearer_auth(owner_token),
+        StatusCode::OK,
+    )
+    .await;
+    assert_eq!(invalid["merge_request"]["current_subject_ref"], source);
+    assert_eq!(invalid["merge_request"]["review_status"], "unknown");
+    assert!(invalid["merge_request"]["integration_evidence_error"].is_string());
+    assert_eq!(invalid["evidence"]["approved_current_subject"], false);
+
+    db.batch_execute(
+        "ALTER TABLE yoi_catalog.merge_request_thread_events RENAME TO fixture_mr_unavailable",
+    )
+    .await
+    .unwrap();
+    let failure = workspace_json(
+        http.get(&endpoint_detail).bearer_auth(owner_token),
+        StatusCode::SERVICE_UNAVAILABLE,
+    )
+    .await;
+    assert!(failure.get("merge_requests").is_none());
+    assert!(!failure.to_string().contains("Saved discussion"));
+    db.batch_execute(
+        "ALTER TABLE yoi_catalog.fixture_mr_unavailable RENAME TO merge_request_thread_events",
+    )
+    .await
+    .unwrap();
+
     db.execute(
         "DELETE FROM yoi_catalog.workspace_members WHERE workspace_id=$1 AND account_id=$2",
         &[a, &member_account],
     )
     .await
     .unwrap();
+    let denied = workspace_json(
+        http.post(&show).bearer_auth(member_token).json(&json!({})),
+        StatusCode::FORBIDDEN,
+    )
+    .await;
+    assert!(!denied.to_string().contains("Saved discussion"));
+    assert!(denied.get("related_workers").is_none());
+    let retained = workspace_json(
+        http.get(&endpoint_detail).bearer_auth(owner_token),
+        StatusCode::OK,
+    )
+    .await;
+    assert_eq!(retained["initial_post"]["body"], "First post");
+    assert_eq!(retained["events"][0]["body"], "Saved discussion");
+    assert_eq!(retained["events"][0]["author"], "Unavailable User");
+    assert_eq!(
+        retained["events"][0]["event_ref"],
+        prior["events"][0]["event_ref"]
+    );
+    assert_eq!(retained["merge_request"]["review_subject_ref"], source);
     let endpoint = format!("{url}/api/w/{a}/tickets");
     assert_eq!(
         http.post(&endpoint)

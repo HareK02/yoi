@@ -42,10 +42,10 @@ mod session_registration;
 mod subject_authorization;
 mod subject_permission_policy;
 pub(crate) mod subjektiv_worker_initialization;
-mod ticket_conversation;
+pub(crate) mod ticket_conversation;
 #[path = "ticket_conversation_delivery.rs"]
 mod ticket_conversation_delivery;
-mod ticket_post_edit;
+pub(crate) mod ticket_post_edit;
 mod ticket_related_workers;
 mod ticket_user_mentions;
 mod user_notifications;

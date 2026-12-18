@@ -726,6 +726,33 @@ pub struct TicketCaseHistoryEntry {
     pub at: String,
 }
 
+/// Project the current closure without treating historical judgments as current
+/// on a reopened Ticket.
+pub fn current_ticket_closure(
+    state: TicketState,
+    case_history: &[TicketCaseHistoryEntry],
+) -> Option<TicketClosureJudgment> {
+    if state != TicketState::Closed {
+        return None;
+    }
+    case_history
+        .iter()
+        .rev()
+        .find_map(|entry| match &entry.action {
+            TicketCaseAction::Close { reason } | TicketCaseAction::CorrectClosure { reason } => {
+                Some(TicketClosureJudgment {
+                    operation_key: entry.operation_key.clone(),
+                    reason: reason.clone(),
+                    explanation: entry.explanation.clone(),
+                    references: entry.references.clone(),
+                    author: entry.author.clone(),
+                    at: entry.at.clone(),
+                })
+            }
+            TicketCaseAction::Reopen => None,
+        })
+}
+
 /// Original migration snapshot for downstream routing/tracking handoff only.
 /// This is not a second current state authority.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
@@ -742,7 +769,7 @@ pub struct TicketLegacyWorkflowSnapshot {
 /// Comments, timestamps, case judgments, classification tags, and event order are not requirements.
 /// Restoring identical content restores its digest; state CAS and operation receipts remain necessary.
 pub fn ticket_content_digest(ticket: &Ticket) -> String {
-    content_digest(
+    ticket_content_digest_for_parts(
         &ticket.meta.id,
         &ticket.meta.title,
         ticket.document.body.as_str(),
@@ -750,7 +777,13 @@ pub fn ticket_content_digest(ticket: &Ticket) -> String {
     )
 }
 
-fn content_digest(id: &str, title: &str, body: &str, targets: &[TicketTarget]) -> String {
+/// Compute the requirement digest from the canonical stored parts.
+pub fn ticket_content_digest_for_parts(
+    id: &str,
+    title: &str,
+    body: &str,
+    targets: &[TicketTarget],
+) -> String {
     let mut digest = Sha256::new();
     digest.update(b"ticket.content.sha256.v1\0");
     digest.update(
@@ -799,7 +832,9 @@ pub fn sqlite_ticket_content_digest(
         .map_err(sqlite_err)?
         .collect::<std::result::Result<Vec<_>, _>>()
         .map_err(sqlite_err)?;
-    Ok(Some(content_digest(ticket_id, &title, &body, &targets)))
+    Ok(Some(ticket_content_digest_for_parts(
+        ticket_id, &title, &body, &targets,
+    )))
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
@@ -2972,25 +3007,7 @@ impl SqliteTicketBackend {
         for row in rows {
             case_history.push(serde_json::from_str(&row.map_err(sqlite_err)?).map_err(sqlite_err)?);
         }
-        let current_closure = if meta.workflow_state == TicketState::Closed {
-            case_history
-                .iter()
-                .rev()
-                .find_map(|entry| match &entry.action {
-                    TicketCaseAction::Close { reason }
-                    | TicketCaseAction::CorrectClosure { reason } => Some(TicketClosureJudgment {
-                        operation_key: entry.operation_key.clone(),
-                        reason: reason.clone(),
-                        explanation: entry.explanation.clone(),
-                        references: entry.references.clone(),
-                        author: entry.author.clone(),
-                        at: entry.at.clone(),
-                    }),
-                    TicketCaseAction::Reopen => None,
-                })
-        } else {
-            None
-        };
+        let current_closure = current_ticket_closure(meta.workflow_state, &case_history);
         let legacy_json = conn.query_row("SELECT snapshot_json FROM typed_ticket_legacy_workflow_snapshot WHERE workspace_id = ?1 AND ticket_id = ?2", params![self.workspace_id, ticket_id], |row| row.get::<_, String>(0)).optional().map_err(sqlite_err)?;
         let legacy_workflow_snapshot = legacy_json
             .map(|json| serde_json::from_str(&json).map_err(sqlite_err))

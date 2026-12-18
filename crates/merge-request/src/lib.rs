@@ -206,6 +206,26 @@ impl MergeRequestThreadEvent {
             Self::WorkerAssigned(v) => v.sequence,
         }
     }
+    /// Decode the canonical stored event kind and payload used by both stores.
+    pub fn decode_stored(kind: &str, payload: &str) -> Result<Self, MergeRequestError> {
+        let mut event = match kind {
+            "review_requested" => Self::ReviewRequested(json(payload)?),
+            "review" => Self::Review(json(payload)?),
+            "review_revoked" => Self::ReviewRevoked(json(payload)?),
+            "review_cancelled" => Self::ReviewCancelled(json(payload)?),
+            "comment" => Self::Comment(json(payload)?),
+            "merge" => Self::Merge(json(payload)?),
+            "worker_assigned" => Self::WorkerAssigned(json(payload)?),
+            _ => {
+                return Err(MergeRequestError::Corrupt(format!(
+                    "unknown event `{kind}`"
+                )));
+            }
+        };
+        event.bound_bodies();
+        Ok(event)
+    }
+
     fn bound_bodies(&mut self) {
         match self {
             Self::Review(_) => {}
@@ -1857,20 +1877,7 @@ fn load_thread(
         )?
         .collect::<Result<Vec<_>, _>>()?;
     rows.into_iter()
-        .map(|(k, j)| {
-            let mut event = match k.as_str() {
-                "review_requested" => MergeRequestThreadEvent::ReviewRequested(json(&j)?),
-                "review" => MergeRequestThreadEvent::Review(json(&j)?),
-                "review_revoked" => MergeRequestThreadEvent::ReviewRevoked(json(&j)?),
-                "review_cancelled" => MergeRequestThreadEvent::ReviewCancelled(json(&j)?),
-                "comment" => MergeRequestThreadEvent::Comment(json(&j)?),
-                "merge" => MergeRequestThreadEvent::Merge(json(&j)?),
-                "worker_assigned" => MergeRequestThreadEvent::WorkerAssigned(json(&j)?),
-                _ => return Err(MergeRequestError::Corrupt(format!("unknown event `{k}`"))),
-            };
-            event.bound_bodies();
-            Ok(event)
-        })
+        .map(|(kind, payload)| MergeRequestThreadEvent::decode_stored(&kind, &payload))
         .collect()
 }
 fn json<T: for<'a> Deserialize<'a>>(v: &str) -> Result<T, MergeRequestError> {

@@ -1,4 +1,4 @@
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 use server_api::TicketEventDetail;
 use worker_runtime::identity::RuntimeWorkerRef;
@@ -13,21 +13,22 @@ fn worker_identity(identity: &str) -> Option<RuntimeWorkerRef> {
     Some(RuntimeWorkerRef::new(runtime, worker))
 }
 
-/// Enrich only the returned posts in one bounded lookup. Audit identities are never rewritten,
-/// and a retained key makes no claim about registry presence, readability or control authority.
-pub(crate) fn project_worker_keys<'a>(
-    store: &dyn ControlPlaneStore,
-    workspace_id: &str,
-    posts: impl IntoIterator<Item = &'a mut TicketEventDetail>,
-) -> Result<()> {
-    let posts = posts.into_iter().collect::<Vec<_>>();
-    let workers = posts
-        .iter()
+/// Only projected posts participate; author and editor remain audit identities.
+pub(crate) fn worker_identities<'a>(
+    posts: impl IntoIterator<Item = &'a TicketEventDetail>,
+) -> BTreeSet<RuntimeWorkerRef> {
+    posts
+        .into_iter()
         .flat_map(|post| [post.author.as_deref(), post.edited_by.as_deref()])
         .flatten()
         .filter_map(worker_identity)
-        .collect::<BTreeSet<_>>();
-    let keys = store.worker_resource_keys(workspace_id, &workers)?;
+        .collect()
+}
+
+pub(crate) fn apply_worker_keys<'a>(
+    posts: impl IntoIterator<Item = &'a mut TicketEventDetail>,
+    keys: &BTreeMap<RuntimeWorkerRef, String>,
+) {
     let key = |identity: Option<&str>| {
         identity
             .and_then(worker_identity)
@@ -37,6 +38,19 @@ pub(crate) fn project_worker_keys<'a>(
         post.author_worker_key = key(post.author.as_deref());
         post.edited_by_worker_key = key(post.edited_by.as_deref());
     }
+}
+
+/// Enrich only the returned posts in one bounded lookup. A retained key
+/// makes no claim about registry presence, readability or control authority.
+pub(crate) fn project_worker_keys<'a>(
+    store: &dyn ControlPlaneStore,
+    workspace_id: &str,
+    posts: impl IntoIterator<Item = &'a mut TicketEventDetail>,
+) -> Result<()> {
+    let posts = posts.into_iter().collect::<Vec<_>>();
+    let workers = worker_identities(posts.iter().map(|post| &**post));
+    let keys = store.worker_resource_keys(workspace_id, &workers)?;
+    apply_worker_keys(posts, &keys);
     Ok(())
 }
 

@@ -233,3 +233,65 @@ END;
 $$;
 CREATE TRIGGER typed_ticket_related_workers_immutable BEFORE UPDATE OR DELETE ON typed_ticket_related_workers
 FOR EACH ROW EXECUTE FUNCTION reject_related_worker_mutation();
+
+-- Canonical MR rows consumed by Ticket detail. Read only in this slice; no
+-- review grant, publication command, or replacement evidence store is created.
+CREATE TABLE merge_requests (
+    workspace_id TEXT NOT NULL,
+    merge_request_id TEXT COLLATE "C" NOT NULL,
+    repository_id TEXT NOT NULL,
+    selector_from TEXT,
+    selector_to TEXT NOT NULL,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL,
+    lifecycle TEXT NOT NULL DEFAULT '{"kind":"implementation"}',
+    PRIMARY KEY (workspace_id, merge_request_id),
+    FOREIGN KEY (workspace_id, repository_id) REFERENCES repositories (workspace_id, repository_id)
+);
+CREATE TABLE merge_request_ticket_relations (
+    workspace_id TEXT NOT NULL,
+    merge_request_id TEXT COLLATE "C" NOT NULL,
+    ticket_id TEXT COLLATE "C" NOT NULL,
+    relation_kind TEXT NOT NULL CHECK (relation_kind = 'implements'),
+    created_at TEXT NOT NULL,
+    PRIMARY KEY (workspace_id, merge_request_id, ticket_id),
+    FOREIGN KEY (workspace_id, merge_request_id) REFERENCES merge_requests ON DELETE CASCADE,
+    FOREIGN KEY (workspace_id, ticket_id) REFERENCES typed_tickets ON DELETE CASCADE
+);
+CREATE INDEX merge_request_ticket_relations_ticket ON merge_request_ticket_relations(workspace_id,ticket_id,merge_request_id);
+CREATE TABLE merge_request_thread_events (
+    workspace_id TEXT NOT NULL,
+    merge_request_id TEXT COLLATE "C" NOT NULL,
+    event_id TEXT NOT NULL,
+    sequence BIGINT NOT NULL CHECK (sequence > 0),
+    kind TEXT NOT NULL CHECK (kind IN ('review_requested','review','review_revoked','review_cancelled','comment','merge','worker_assigned')),
+    payload_json TEXT NOT NULL,
+    operation_id TEXT,
+    created_at TEXT NOT NULL,
+    PRIMARY KEY (workspace_id, merge_request_id, event_id),
+    UNIQUE (workspace_id, merge_request_id, sequence),
+    FOREIGN KEY (workspace_id, merge_request_id) REFERENCES merge_requests ON DELETE CASCADE
+);
+CREATE UNIQUE INDEX merge_request_merge_operations ON merge_request_thread_events(workspace_id,operation_id) WHERE operation_id IS NOT NULL;
+
+-- Imported legacy evidence remains separate from current Ticket state.
+CREATE TABLE typed_ticket_legacy_workflow_snapshot (
+    workspace_id TEXT NOT NULL,
+    ticket_id TEXT NOT NULL,
+    snapshot_json TEXT NOT NULL,
+    PRIMARY KEY (workspace_id,ticket_id),
+    FOREIGN KEY (workspace_id,ticket_id) REFERENCES typed_tickets ON DELETE CASCADE
+);
+CREATE TABLE ticket_objective_origins (
+    workspace_id TEXT NOT NULL REFERENCES workspaces ON DELETE RESTRICT,
+    objective_id TEXT NOT NULL,
+    ticket_id TEXT NOT NULL,
+    resource_key TEXT NOT NULL,
+    state TEXT NOT NULL,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL,
+    PRIMARY KEY (workspace_id,objective_id),
+    UNIQUE (workspace_id,ticket_id),
+    UNIQUE (workspace_id,resource_key),
+    FOREIGN KEY (workspace_id,ticket_id) REFERENCES typed_tickets ON DELETE RESTRICT
+);

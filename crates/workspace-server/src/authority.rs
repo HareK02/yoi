@@ -43,7 +43,7 @@ use crate::{Error, Result};
 #[path = "ticket_browse.rs"]
 mod ticket_browse;
 #[path = "ticket_post_identity.rs"]
-mod ticket_post_identity;
+pub(crate) mod ticket_post_identity;
 pub(crate) use ticket_post_identity::project_worker_keys as project_ticket_post_worker_keys;
 
 pub(crate) fn project_ticket_related_worker(
@@ -132,7 +132,7 @@ pub trait TicketSourceCommitResolver: Send + Sync {
     ) -> std::result::Result<String, server_api::MergeRequestRefDiagnostic>;
 }
 
-struct UnresolvedTicketSourceCommitResolver;
+pub(crate) struct UnresolvedTicketSourceCommitResolver;
 
 impl TicketSourceCommitResolver for UnresolvedTicketSourceCommitResolver {
     fn resolve_source_commit(
@@ -473,19 +473,9 @@ impl SqliteWorkspaceAuthority {
             .iter()
             .filter(|event| !event.is_initial)
             .collect::<Vec<_>>();
-        let event_limit = request
-            .event_limit
-            .unwrap_or(TICKET_EVENT_LIMIT)
-            .clamp(1, TICKET_EVENT_LIMIT);
-        let event_end = request
-            .event_cursor
-            .as_deref()
-            .map(|cursor| parse_offset_cursor(cursor, "event_cursor"))
-            .transpose()?
-            .unwrap_or(subsequent_events.len())
-            .min(subsequent_events.len());
-        let event_start = event_end.saturating_sub(event_limit);
-        let mut events = subsequent_events[event_start..event_end]
+        let (event_range, event_page) = ticket_event_page(request, subsequent_events.len())?;
+        let event_start = event_range.start;
+        let mut events = subsequent_events[event_range]
             .iter()
             .enumerate()
             .map(|(index, event)| ticket_event_detail(event_start + index, event))
@@ -538,39 +528,16 @@ impl SqliteWorkspaceAuthority {
         let merge_requests = requests
             .iter()
             .map(|request| {
-                // Integrated results never require observation of a mutable branch.
-                let observation = if request.state.is_open() {
-                    request.selector_from.as_deref().map_or_else(
-                        || {
-                            Err(server_api::MergeRequestRefDiagnostic {
-                                code: "source_ref_selector_missing".into(),
-                                message: "Open Merge Request has no source selector".into(),
-                            })
-                        },
-                        |selector| {
-                            self.source_commit_resolver.resolve_source_commit(
-                                id,
-                                &request.merge_request_id,
-                                &request.repository_id,
-                                selector,
-                            )
-                        },
-                    )
-                } else {
-                    Err(server_api::MergeRequestRefDiagnostic {
-                        code: "not_required".into(),
-                        message: String::new(),
-                    })
-                };
                 let repository_key = self
                     .store
                     .get_repository(&self.workspace_id, &request.repository_id)?
                     .map(|repository| repository.repository_key)
                     .ok_or_else(|| Error::UnknownRepository(request.repository_id.clone()))?;
-                Ok(merge_request_summary(
-                    request.clone(),
+                Ok(ticket_merge_request_summary(
+                    self.source_commit_resolver.as_ref(),
+                    id,
+                    request,
                     repository_key,
-                    observation,
                 ))
             })
             .collect::<Result<Vec<_>>>()?;
@@ -645,15 +612,7 @@ impl SqliteWorkspaceAuthority {
             body_truncated,
             event_count: subsequent_events.len(),
             events,
-            event_page: QueryPage {
-                limit: event_limit,
-                returned: event_end - event_start,
-                has_more: event_start > 0,
-                next_cursor: (event_start > 0).then(|| event_start.to_string()),
-                sort: "sequence_desc".to_string(),
-                source_limit: None,
-                source_truncated: false,
-            },
+            event_page,
             artifact_count: ticket.artifacts.len(),
             artifacts: ticket
                 .artifacts
@@ -925,6 +884,69 @@ pub(crate) fn ticket_post_body_digest(body: &str) -> String {
         .collect()
 }
 
+pub(crate) fn ticket_event_page(
+    request: TicketShowRequest,
+    count: usize,
+) -> Result<(std::ops::Range<usize>, QueryPage)> {
+    let limit = request
+        .event_limit
+        .unwrap_or(TICKET_EVENT_LIMIT)
+        .clamp(1, TICKET_EVENT_LIMIT);
+    let end = request
+        .event_cursor
+        .as_deref()
+        .map(|cursor| parse_offset_cursor(cursor, "event_cursor"))
+        .transpose()?
+        .unwrap_or(count)
+        .min(count);
+    let start = end.saturating_sub(limit);
+    Ok((
+        start..end,
+        QueryPage {
+            limit,
+            returned: end - start,
+            has_more: start > 0,
+            next_cursor: (start > 0).then(|| start.to_string()),
+            sort: "sequence_desc".into(),
+            source_limit: None,
+            source_truncated: false,
+        },
+    ))
+}
+
+pub(crate) fn ticket_merge_request_summary(
+    resolver: &dyn TicketSourceCommitResolver,
+    ticket_id: &str,
+    request: &MergeRequest,
+    repository_key: String,
+) -> TicketMergeRequestSummary {
+    // Completed evidence is anchored to the saved merge, not its former branch.
+    let observation = if request.state.is_open() {
+        request.selector_from.as_deref().map_or_else(
+            || {
+                Err(server_api::MergeRequestRefDiagnostic {
+                    code: "source_ref_selector_missing".into(),
+                    message: "Open Merge Request has no source selector".into(),
+                })
+            },
+            |selector| {
+                resolver.resolve_source_commit(
+                    ticket_id,
+                    &request.merge_request_id,
+                    &request.repository_id,
+                    selector,
+                )
+            },
+        )
+    } else {
+        Err(server_api::MergeRequestRefDiagnostic {
+            code: "not_required".into(),
+            message: String::new(),
+        })
+    };
+    merge_request_summary(request.clone(), repository_key, observation)
+}
+
 pub(crate) fn ticket_event_detail(sequence: usize, event: &TicketEvent) -> TicketEventDetail {
     let (body, body_truncated) = truncate_body(
         event.body.as_str(),
@@ -979,7 +1001,7 @@ pub(crate) fn ticket_event_detail(sequence: usize, event: &TicketEvent) -> Ticke
     }
 }
 
-fn ticket_evidence_event(sequence: usize, event: &TicketEvent) -> TicketEvidenceEvent {
+pub(crate) fn ticket_evidence_event(sequence: usize, event: &TicketEvent) -> TicketEvidenceEvent {
     TicketEvidenceEvent {
         event_ref: ticket_event_ref(sequence, event),
         sequence,
@@ -1119,7 +1141,7 @@ fn substantive_item_edit(event: &TicketEvent) -> bool {
         .any(|field| matches!(field, "title" | "body" | "target" | "targets"))
 }
 
-fn ticket_write_target_repository_keys(targets: &[ticket::TicketTarget]) -> Vec<&str> {
+pub(crate) fn ticket_write_target_repository_keys(targets: &[ticket::TicketTarget]) -> Vec<&str> {
     targets
         .iter()
         .filter(|target| target.access == ticket::TicketTargetAccess::ReadWrite)
@@ -1127,7 +1149,7 @@ fn ticket_write_target_repository_keys(targets: &[ticket::TicketTarget]) -> Vec<
         .collect()
 }
 
-fn ticket_requirement_approved(
+pub(crate) fn ticket_requirement_approved(
     requests: &[MergeRequest],
     summaries: &[TicketMergeRequestSummary],
     content_digest: &str,
@@ -1148,7 +1170,7 @@ fn ticket_requirement_approved(
     })
 }
 
-fn ticket_evidence_summary(
+pub(crate) fn ticket_evidence_summary(
     _ticket_write_repository_keys: &[&str],
     merge_requests: &[TicketMergeRequestSummary],
     requirement_approved: bool,

@@ -13889,7 +13889,7 @@ fn current_schema_version(conn: &Connection) -> Result<i64> {
     .map_err(Error::from)
 }
 
-fn worker_resource_id(worker: &RuntimeWorkerRef) -> String {
+pub(crate) fn worker_resource_id(worker: &RuntimeWorkerRef) -> String {
     fn encode(value: &str) -> String {
         value
             .as_bytes()

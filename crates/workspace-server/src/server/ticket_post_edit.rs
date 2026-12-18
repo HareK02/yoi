@@ -4,7 +4,7 @@
 use super::*;
 use ticket::TicketConversationPrincipal;
 
-pub(super) struct Editor {
+pub(crate) struct Editor {
     legacy: String,
     conversation: Option<String>,
 }
@@ -56,8 +56,12 @@ impl Editor {
             )
             .into());
         }
+        Ok(Self::for_authorized_user(actor)?)
+    }
+
+    pub(crate) fn for_authorized_user(actor: &RequestActor) -> Result<Self> {
         Ok(Self {
-            legacy: authenticated_ticket_post_author(context, None)?,
+            legacy: ticket_user_author(actor)?,
             conversation: Some(format!("user:{}", actor.account_id)),
         })
     }
@@ -110,7 +114,7 @@ impl Editor {
     }
 }
 
-pub(super) fn project<'a>(
+pub(crate) fn project<'a>(
     editor: Option<&Editor>,
     posts: impl Iterator<Item = &'a mut server_api::TicketEventDetail>,
 ) {

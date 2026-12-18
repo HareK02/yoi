@@ -236,12 +236,45 @@ pub(super) async fn workspace_access_in_transaction(
     can_access(tx, workspace, account).await
 }
 
+// Shared current human identity predicate. A lost name does not revoke the
+// reader's access to a saved post; both observations use the same policy.
+const VISIBLE_ACCOUNTS: &str = "FROM workspaces w JOIN accounts a ON a.kind='user'
+    WHERE w.workspace_id=$1 AND w.state='active' AND (w.owner_account_id=a.account_id OR EXISTS(
+      SELECT 1 FROM workspace_members m WHERE m.workspace_id=w.workspace_id AND m.account_id=a.account_id))
+    AND NOT EXISTS(SELECT 1 FROM users u JOIN user_activations p USING(user_id) WHERE u.account_id=a.account_id)";
+
 async fn can_access(tx: &Transaction<'_>, workspace: &str, account: &str) -> Result<bool> {
-    tx.query_one("SELECT EXISTS(SELECT 1 FROM workspaces w JOIN accounts a ON a.account_id=$2 AND a.kind='user'
-        WHERE w.workspace_id=$1 AND w.state='active' AND (w.owner_account_id=$2 OR EXISTS(
-          SELECT 1 FROM workspace_members m WHERE m.workspace_id=w.workspace_id AND m.account_id=$2))
-        AND NOT EXISTS(SELECT 1 FROM users u JOIN user_activations p USING(user_id) WHERE u.account_id=$2))",
-        &[&workspace,&account]).await.map_err(unavailable)?.try_get(0).map_err(unavailable)
+    tx.query_one(
+        &format!("SELECT EXISTS(SELECT 1 {VISIBLE_ACCOUNTS} AND a.account_id=$2)"),
+        &[&workspace, &account],
+    )
+    .await
+    .map_err(unavailable)?
+    .try_get(0)
+    .map_err(unavailable)
+}
+
+pub(super) async fn visible_account_labels(
+    tx: &Transaction<'_>,
+    workspace: &str,
+    accounts: &[String],
+) -> Result<std::collections::BTreeMap<String, String>> {
+    if accounts.is_empty() {
+        return Ok(Default::default());
+    }
+    tx.query(
+        &format!(
+            "SELECT a.account_id,COALESCE(NULLIF(a.display_name,''),a.handle)
+                      {VISIBLE_ACCOUNTS} AND a.account_id=ANY($2::text[])"
+        ),
+        &[&workspace, &accounts],
+    )
+    .await
+    .map_err(unavailable)?
+    .into_iter()
+    .map(|row| Ok((row.try_get(0)?, row.try_get(1)?)))
+    .collect::<std::result::Result<_, tokio_postgres::Error>>()
+    .map_err(unavailable)
 }
 
 fn owner_denied() -> Error {

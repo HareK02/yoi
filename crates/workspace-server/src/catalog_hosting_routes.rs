@@ -228,27 +228,28 @@ impl WorkspaceCatalogRoutes {
     }
 }
 
-/// Mount only the supported ordinary Ticket operation. In particular, don't
-/// provide a successful GET/show with fabricated related-information fields.
+/// Ordinary Ticket operations backed by the selected PostgreSQL catalog.
 #[cfg(unix)]
 impl WorkspaceCatalogRoutes {
     pub(super) fn postgres_ticket_routes(&self) -> Router {
-        use server_api::server_api_operations::TicketCreateRecord;
+        use server_api::server_api_operations::{TicketCreateRecord, TicketGet, TicketShow};
         Router::new()
             .route(
                 TicketCreateRecord::METADATA.path,
                 axum::routing::post(create_ticket),
             )
+            .route(TicketGet::METADATA.path, axum::routing::get(get_ticket))
+            .route(TicketShow::METADATA.path, axum::routing::post(show_ticket))
             .layer(middleware::from_fn_with_state(
                 self.clone(),
-                authenticate_ticket_create,
+                authenticate_ticket_request,
             ))
             .with_state(self.clone())
     }
 }
 
 #[cfg(unix)]
-async fn authenticate_ticket_create(
+async fn authenticate_ticket_request(
     State(routes): State<WorkspaceCatalogRoutes>,
     mut request: Request,
     next: Next,
@@ -264,7 +265,7 @@ async fn authenticate_ticket_create(
         return repository_api_rejection(
             request.uri().path(),
             StatusCode::FORBIDDEN,
-            "Runtime Ticket creation is not available on this PostgreSQL catalog",
+            "Runtime Ticket requests are not available on this PostgreSQL catalog",
         );
     }
     let actor = match catalog_actor_for_request(&routes, request.headers(), request.method()).await
@@ -279,18 +280,18 @@ async fn authenticate_ticket_create(
         }
         Err(rejection) => return *rejection,
     };
-    request.extensions_mut().insert(TicketCreateActor(actor));
+    request.extensions_mut().insert(CatalogTicketActor(actor));
     next.run(request).await
 }
 
 #[cfg(unix)]
 #[derive(Clone)]
-struct TicketCreateActor(RequestActor);
+struct CatalogTicketActor(RequestActor);
 
 #[cfg(unix)]
 async fn create_ticket(
     State(routes): State<WorkspaceCatalogRoutes>,
-    axum::Extension(TicketCreateActor(actor)): axum::Extension<TicketCreateActor>,
+    axum::Extension(CatalogTicketActor(actor)): axum::Extension<CatalogTicketActor>,
     AxumPath(ScopedWorkspacePath { workspace_id }): AxumPath<ScopedWorkspacePath>,
     Json(server_api::CreateTicketRecordRequest(mut input)): Json<
         server_api::CreateTicketRecordRequest,
@@ -389,5 +390,51 @@ async fn create_workspace(
             body,
         ),
         Err(error) => catalog_error_response(error),
+    }
+}
+
+#[cfg(unix)]
+async fn get_ticket(
+    State(routes): State<WorkspaceCatalogRoutes>,
+    axum::Extension(CatalogTicketActor(actor)): axum::Extension<CatalogTicketActor>,
+    AxumPath(path): AxumPath<ScopedRecordPath>,
+) -> Response {
+    ticket_detail(
+        routes,
+        actor,
+        path,
+        server_api::TicketShowRequest::default(),
+    )
+    .await
+}
+
+#[cfg(unix)]
+async fn show_ticket(
+    State(routes): State<WorkspaceCatalogRoutes>,
+    axum::Extension(CatalogTicketActor(actor)): axum::Extension<CatalogTicketActor>,
+    AxumPath(path): AxumPath<ScopedRecordPath>,
+    Json(request): Json<server_api::TicketShowRequest>,
+) -> Response {
+    ticket_detail(routes, actor, path, request).await
+}
+
+#[cfg(unix)]
+async fn ticket_detail(
+    routes: WorkspaceCatalogRoutes,
+    actor: RequestActor,
+    path: ScopedRecordPath,
+    request: server_api::TicketShowRequest,
+) -> Response {
+    let WorkspaceCatalogRoutes::Postgres { store, .. } = routes else {
+        return server_error_response(Error::Config(
+            "PostgreSQL Ticket router has no PostgreSQL store".into(),
+        ));
+    };
+    match store
+        .read_ticket_detail(&path.workspace_id, &actor, &path.id, request)
+        .await
+    {
+        Ok(detail) => api_macros::axum::json_response(StatusCode::OK, detail),
+        Err(error) => catalog_error_response(contract_error(error)),
     }
 }
