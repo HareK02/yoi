@@ -911,10 +911,56 @@ mod tests {
 
     pub(super) fn response(body: serde_json::Value) -> WorkspaceResponse {
         WorkspaceResponse {
-            content_type: None,
+            content_type: Some("application/json".into()),
             status: 200,
             body: body.to_string(),
         }
+    }
+
+    fn fixture_fields(base: &mut Value, overrides: Value) {
+        for (key, value) in overrides.as_object().expect("fixture overrides are fields") {
+            if base[key].is_object() && value.is_object() {
+                fixture_fields(&mut base[key], value.clone());
+            } else {
+                base[key] = value.clone();
+            }
+        }
+    }
+
+    pub(super) fn open_data(overrides: Value) -> Value {
+        let mut data = json!({
+            "workspace_id":"ws", "merge_request_id":"MR-1", "repository_key":"main",
+            "state":{"kind":"implementation"}, "selector_from":"work", "selector_to":"develop",
+            "ticket_ids":[], "created_at":"2026-12-11T00:00:00Z", "updated_at":"2026-12-11T00:00:00Z",
+            "thread":[]
+        });
+        fixture_fields(&mut data, overrides);
+        data
+    }
+
+    pub(super) fn read_data(view: &str, overrides: Value) -> Value {
+        let mut data = open_data(json!({}));
+        fixture_fields(
+            &mut data,
+            json!({
+                "source":{"status":"known", "ref":"source-1", "observed_at":"2026-12-11T00:00:00Z"},
+                "target":{"status":"known", "ref":"target-1", "observed_at":"2026-12-11T00:00:00Z"},
+                "linked_tickets":[], "view":view, "review_attempt":null, "worker_assignment":null,
+                "worker_resource_key":null,
+                "summary":{"review_status":"none", "review":null, "latest_review_subject_ref":null,
+                    "latest_event":null, "thread_event_count":0, "readiness":{"ready":false,"blockers":[]}},
+                "event_page":{"omitted":view == "summary", "has_more":false, "next_after":null, "limit":20}
+            }),
+        );
+        fixture_fields(&mut data, overrides);
+        data
+    }
+
+    pub(super) fn assignment_data(operation_id: &str, previous: Value, worker: Value) -> Value {
+        json!({"event_id":"assignment-event", "sequence":1, "operation_id":operation_id,
+            "previous_operation_id":previous, "worker":worker,
+            "assigned_by":{"runtime_id":"runtime-1", "worker_id":"worker-1"},
+            "created_at":"2026-12-11T00:00:00Z"})
     }
 
     pub(super) fn pending_review_observation_fixture() -> WorkspaceResponse {
@@ -1158,9 +1204,8 @@ mod tests {
 
     #[tokio::test]
     async fn show_reads_explicit_merge_request_resource() {
-        let client = Arc::new(RecordingWorkspaceClient::new(vec![response(
-            json!({"merge_request_id":"MR/1","state":"open"}),
-        )]));
+        let data = read_data("summary", json!({"merge_request_id":"MR/1"}));
+        let client = Arc::new(RecordingWorkspaceClient::new(vec![response(data.clone())]));
         let tool = MergeRequestTool {
             kind: Kind::Show,
             client: client.clone(),
@@ -1174,10 +1219,7 @@ mod tests {
             .await
             .expect("show should succeed");
 
-        assert_eq!(
-            output.content.as_deref(),
-            Some(r#"{"merge_request_id":"MR/1","state":"open"}"#)
-        );
+        assert_eq!(output.content.as_deref(), Some(data.to_string().as_str()));
         let requests = client.requests.lock().expect("request lock");
         assert_eq!(requests.len(), 1);
         assert_eq!(requests[0].method, WorkspaceRequestMethod::Get);
@@ -1189,10 +1231,10 @@ mod tests {
 
     #[tokio::test]
     async fn show_forwards_bounded_thread_pagination() {
-        let client = Arc::new(RecordingWorkspaceClient::new(vec![response(json!({
-            "merge_request_id": "MR-1",
-            "thread": []
-        }))]));
+        let client = Arc::new(RecordingWorkspaceClient::new(vec![response(read_data(
+            "detail",
+            json!({}),
+        ))]));
         let tool = MergeRequestTool {
             kind: Kind::Show,
             client: client.clone(),
@@ -1221,11 +1263,13 @@ mod tests {
 
     #[tokio::test]
     async fn native_read_forwards_explicit_projection_and_rejects_ambiguous_summary_paging() {
-        let client = Arc::new(RecordingWorkspaceClient::new(vec![response(json!({
-            "merge_request_id": "MR-1", "view": "detail", "thread": [],
-            "summary": {"review_status": "approved"},
-            "event_page": {"omitted": false, "has_more": true, "next_after": 9, "limit": 1}
-        }))]));
+        let client = Arc::new(RecordingWorkspaceClient::new(vec![response(read_data(
+            "detail",
+            json!({
+                "summary": {"review_status": "approved"},
+                "event_page": {"omitted": false, "has_more": true, "next_after": 9, "limit": 1}
+            }),
+        ))]));
         let tool = native_merge_request_tools(
             client.clone(),
             MergeRequestFeatureConfig {
@@ -1718,9 +1762,10 @@ mod tests {
 
     #[tokio::test]
     async fn native_merge_request_rechecks_authority_after_successful_tool_read() {
-        let client = Arc::new(RecordingWorkspaceClient::new(vec![response(
-            json!({"merge_request_id":"MR-1"}),
-        )]));
+        let client = Arc::new(RecordingWorkspaceClient::new(vec![response(read_data(
+            "summary",
+            json!({}),
+        ))]));
         MergeRequestTool {
             client: client.clone(),
             kind: Kind::Show,

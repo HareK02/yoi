@@ -24,13 +24,7 @@ pub(in super::super) enum Cause {
 
 impl Cause {
     fn public(response: &WorkspaceResponse) -> Self {
-        let json = response.content_type.as_deref().is_some_and(|media| {
-            media
-                .split(';')
-                .next()
-                .is_some_and(|value| value.trim().eq_ignore_ascii_case("application/json"))
-        });
-        if !json {
+        if !is_json(response) {
             return Self::Unrecognized;
         }
         let Ok(error) = serde_json::from_str::<server_api::RepositoryApiError>(&response.body)
@@ -82,6 +76,13 @@ impl Failure {
         Self::Response {
             kind,
             cause: Cause::Transport,
+        }
+    }
+
+    pub(super) fn invalid_success(kind: Kind) -> Self {
+        Self::Response {
+            kind,
+            cause: Cause::InvalidSuccess,
         }
     }
 
@@ -161,6 +162,18 @@ impl Failure {
     }
 }
 
+fn is_json(response: &WorkspaceResponse) -> bool {
+    response.content_type.as_deref().is_some_and(|media| {
+        media
+            .split(';')
+            .next()
+            .is_some_and(|value| value.trim().eq_ignore_ascii_case("application/json"))
+    })
+}
+
+/// Only a representation of the operation's existing public response can be a
+/// success. Re-project the public type; never pass an arbitrary received object
+/// (or the error from decoding it) on to a model-facing adapter.
 pub(super) fn decode(kind: Kind, response: WorkspaceResponse) -> Result<Value, Failure> {
     if !response.is_success() {
         return Err(Failure::Response {
@@ -168,11 +181,28 @@ pub(super) fn decode(kind: Kind, response: WorkspaceResponse) -> Result<Value, F
             cause: Cause::public(&response),
         });
     }
-    match serde_json::from_str::<Value>(&response.body) {
-        Ok(value) if value.is_object() && value.get("error").is_none() => Ok(value),
-        _ => Err(Failure::Response {
-            kind,
-            cause: Cause::InvalidSuccess,
-        }),
+    let invalid = || Failure::invalid_success(kind);
+    if response.status != 200 || !is_json(&response) || !response.body.trim_start().starts_with('{')
+    {
+        return Err(invalid());
     }
+    let body = &response.body;
+    use server_api::{
+        MergeEvent, MergeRequestCommentEvent, MergeRequestDetailResponse, MergeRequestListResponse,
+        MergeRequestWorkerAssignedEvent, PublicMergeRequest,
+    };
+    match kind {
+        Kind::Query => project::<MergeRequestListResponse>(body),
+        Kind::Show => project::<MergeRequestDetailResponse>(body),
+        Kind::Open => project::<PublicMergeRequest>(body),
+        Kind::WorkerSet => project::<MergeRequestWorkerAssignedEvent>(body),
+        Kind::Comment => project::<MergeRequestCommentEvent>(body),
+        Kind::Complete => project::<MergeEvent>(body),
+        Kind::Review => unreachable!("Reviewer receipts use the separate review contract"),
+    }
+    .ok_or_else(invalid)
+}
+
+fn project<T: serde::de::DeserializeOwned + serde::Serialize>(body: &str) -> Option<Value> {
+    serde_json::to_value(serde_json::from_str::<T>(body).ok()?).ok()
 }

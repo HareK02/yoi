@@ -1,7 +1,7 @@
 //! Tool/native ownership connection tests use the production contracts, WIP runtime and dispatcher.
 //! Only Workspace HTTP is replaced; Backend CAS persistence and authorization decisions are not mocked proofs.
 
-use super::super::tests::{RecordingWorkspaceClient, response};
+use super::super::tests::{RecordingWorkspaceClient, assignment_data, read_data, response};
 use super::tests::{arguments, roots, runtime};
 use super::*;
 use crate::worker::WorkspaceResponse;
@@ -96,7 +96,7 @@ async fn ownership_tool_and_native_preserve_assign_replace_release_and_exact_ret
         ),
         (json!("assign-previous"), Value::Null),
     ] {
-        let receipt = json!({"event_id":"event-1", "operation_id":"assign-1", "previous_operation_id":expected, "worker":worker});
+        let receipt = assignment_data("assign-1", expected.clone(), worker.clone());
         let client = Arc::new(RecordingWorkspaceClient::new(vec![
             response(receipt.clone());
             3
@@ -162,15 +162,16 @@ async fn ownership_tool_and_native_preserve_assign_replace_release_and_exact_ret
 
 #[tokio::test]
 async fn show_preserves_never_assigned_and_released_observations_without_mutation() {
-    for observation in [
-        json!({"worker_assignment":null}),
-        json!({"worker_assignment":{"operation_id":"release-1","worker":null}}),
+    for assignment in [
+        Value::Null,
+        assignment_data("release-1", json!("owner-1"), Value::Null),
     ] {
+        let observation = read_data("summary", json!({"worker_assignment":assignment}));
+        let mut encoded_observation = observation.clone();
+        encoded_observation["merge_request_id"] = json!("MR/1");
         let client = Arc::new(RecordingWorkspaceClient::new(vec![
-            response(
-                observation.clone()
-            );
-            2
+            response(encoded_observation.clone()),
+            response(observation.clone()),
         ]));
         let tool = MergeRequestTool {
             client: client.clone(),
@@ -185,7 +186,7 @@ async fn show_preserves_never_assigned_and_released_observations_without_mutatio
             .unwrap();
         assert_eq!(
             serde_json::from_str::<Value>(result.content.as_deref().unwrap()).unwrap(),
-            observation
+            encoded_observation
         );
         let runtime = runtime(client.clone());
         let output = runtime
@@ -503,14 +504,44 @@ async fn read_failure_and_completion_response_loss_have_different_outcomes() {
     ] {
         let mut input = native_args.clone();
         input["merge_request_id"] = json!("MR-1");
-        for responses in [
+        let mut cases = vec![
             vec![],
             vec![WorkspaceResponse {
                 status: 200,
-                content_type: None,
+                content_type: Some("application/json".into()),
                 body: "invalid JSON HTTP 404 fixture-private".into(),
             }],
-        ] {
+            vec![response(json!({"message":"fixture-private HTTP 403"}))],
+        ];
+        if kind == Kind::Show {
+            let other = response(read_data(
+                "summary",
+                json!({"merge_request_id":"fixture-private"}),
+            ));
+            let wrong_view = response(read_data("detail", json!({})));
+            let correct_shape = response(read_data("summary", json!({})));
+            cases.extend([
+                vec![other],
+                vec![wrong_view],
+                vec![WorkspaceResponse {
+                    status: 201,
+                    ..correct_shape.clone()
+                }],
+                vec![WorkspaceResponse {
+                    content_type: Some("text/html".into()),
+                    ..correct_shape
+                }],
+            ]);
+        } else {
+            for status in [307, 308] {
+                cases.push(vec![WorkspaceResponse {
+                    status,
+                    content_type: Some("text/html".into()),
+                    body: "fixture-private redirect".into(),
+                }]);
+            }
+        }
+        for responses in cases {
             // Record one data dispatch per adapter. A missing response models loss after admission,
             // not proof that a real Backend transaction committed.
             let tool_client = Arc::new(RecordingWorkspaceClient::new(responses.clone()));

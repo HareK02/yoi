@@ -349,7 +349,16 @@ pub(super) fn execute_value(
         Some(v) => WorkspaceRequest::json(method, path, v.to_string()),
         None => WorkspaceRequest::get(path),
     };
-    executor.send(kind, req)
+    let value = executor.send(kind, req)?;
+    if kind == Kind::Open
+        && (value["workspace_id"].as_str() != Some(ws)
+            || !value["merge_request_id"]
+                .as_str()
+                .is_some_and(is_merge_request_route_reference))
+    {
+        return Err(Failure::invalid_success(kind));
+    }
+    Ok(value)
 }
 
 struct Executor {
@@ -425,15 +434,13 @@ impl Executor {
                 merge_request_id: merge_request_id.into(),
             },
         )?;
-        let merge_request_id = encode_path_segment(merge_request_id);
-        let mut path = format!("/api/w/{workspace_id}/merge-requests/{merge_request_id}");
-        let mut query = vec![format!(
-            "view={}",
-            match view {
-                MergeRequestReadView::Summary => "summary",
-                MergeRequestReadView::Detail => "detail",
-            }
-        )];
+        let segment = encode_path_segment(merge_request_id);
+        let mut path = format!("/api/w/{workspace_id}/merge-requests/{segment}");
+        let requested_view = match view {
+            MergeRequestReadView::Summary => "summary",
+            MergeRequestReadView::Detail => "detail",
+        };
+        let mut query = vec![format!("view={requested_view}")];
         if let Some(after) = after {
             query.push(format!("after={after}"));
         }
@@ -444,6 +451,13 @@ impl Executor {
             path.push('?');
             path.push_str(&query.join("&"));
         }
-        self.send(Kind::Show, WorkspaceRequest::get(path))
+        let value = self.send(Kind::Show, WorkspaceRequest::get(path))?;
+        if value["workspace_id"].as_str() != Some(workspace_id)
+            || value["merge_request_id"].as_str() != Some(merge_request_id)
+            || value["view"].as_str() != Some(requested_view)
+        {
+            return Err(Failure::invalid_success(Kind::Show));
+        }
+        Ok(value)
     }
 }

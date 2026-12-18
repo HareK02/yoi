@@ -1,14 +1,14 @@
 //! Normal Tool and native adapters deliberately have different inputs but identical domain dispatch.
 
-use super::super::tests::{RecordingWorkspaceClient, response};
+use super::super::tests::{RecordingWorkspaceClient, open_data, response};
 use super::tests::{arguments, roots, runtime};
 use super::*;
 
 #[tokio::test]
 async fn tool_and_native_open_contracts_produce_the_same_authorized_domain_request() {
     let client = Arc::new(RecordingWorkspaceClient::new(vec![
-        response(json!({"merge_request_id":"MR-1"})),
-        response(json!({"merge_request_id":"MR-1"})),
+        response(open_data(json!({}))),
+        response(open_data(json!({}))),
     ]));
     let tool = MergeRequestTool {
         client: client.clone(),

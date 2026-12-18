@@ -564,6 +564,7 @@ impl RuntimeOwnedWorkspaceClient {
     ) -> Result<WorkspaceResponse, WorkspaceClientError> {
         let exact_target = exact_target || is_ticket_endpoint(&request.path);
         let job_result = request.path.ends_with("/workers/self/backend-job-result");
+        let merge_request_mutation = is_merge_request_mutation(request.method, &request.path);
         let authorization_request = request.path.split('?').next().is_some_and(|path| {
             path.ends_with("/authorization/check") || path.ends_with("/authorization/bound-check")
         });
@@ -572,8 +573,8 @@ impl RuntimeOwnedWorkspaceClient {
             .send_text(
                 if exact_target {
                     TextPolicy::Ticket
-                } else if job_result {
-                    // Both sealed submission and receipt lookup are single-attempt.
+                } else if job_result || merge_request_mutation {
+                    // Job results (including receipt lookup) and MR writes must not be replayed.
                     TextPolicy::SingleAttempt
                 } else {
                     TextPolicy::Ordinary
@@ -638,6 +639,31 @@ fn is_ticket_endpoint(path: &str) -> bool {
     rest.split('/')
         .nth(1)
         .is_some_and(|s| matches!(s, "tickets" | "ticket-tags"))
+}
+
+#[cfg(feature = "http-server")]
+fn is_merge_request_mutation(method: WorkspaceRequestMethod, path: &str) -> bool {
+    let path = path.split('?').next().unwrap_or_default();
+    let Some(rest) = path.strip_prefix("/api/w/") else {
+        return false;
+    };
+    let mut segments = rest.split('/');
+    let (Some(workspace), Some("merge-requests"), Some(id), Some(action), None) = (
+        segments.next(),
+        segments.next(),
+        segments.next(),
+        segments.next(),
+        segments.next(),
+    ) else {
+        return false;
+    };
+    !workspace.is_empty()
+        && !id.is_empty()
+        && matches!(
+            (method, action),
+            (WorkspaceRequestMethod::Post, "complete" | "comments")
+                | (WorkspaceRequestMethod::Put, "worker")
+        )
 }
 
 #[cfg(feature = "http-server")]
@@ -1183,10 +1209,18 @@ mod tests {
 
     #[cfg(feature = "http-server")]
     fn binary_loopback(response: Vec<u8>) -> (String, std::thread::JoinHandle<(String, Vec<u8>)>) {
-        use std::io::{Read, Write};
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let base_url = format!("http://{}", listener.local_addr().unwrap());
-        let server = std::thread::spawn(move || {
+        (base_url, serve_loopback_once(listener, response))
+    }
+
+    #[cfg(feature = "http-server")]
+    fn serve_loopback_once(
+        listener: std::net::TcpListener,
+        response: Vec<u8>,
+    ) -> std::thread::JoinHandle<(String, Vec<u8>)> {
+        use std::io::{Read, Write};
+        std::thread::spawn(move || {
             let (mut stream, _) = listener.accept().unwrap();
             stream
                 .set_read_timeout(Some(Duration::from_secs(5)))
@@ -1215,8 +1249,7 @@ mod tests {
             // Oversize-response tests may close the connection before all bytes are sent.
             let _ = stream.write_all(&response);
             (head, body)
-        });
-        (base_url, server)
+        })
     }
 
     #[cfg(feature = "http-server")]
@@ -1347,6 +1380,78 @@ mod tests {
             "/api/w/w/tickets/T-1/parent",
         ] {
             assert!(is_ticket_endpoint(path));
+        }
+    }
+
+    #[cfg(feature = "http-server")]
+    #[test]
+    fn merge_request_mutation_requires_exact_method_and_route() {
+        use WorkspaceRequestMethod::{Delete, Get, Patch, Post, Put};
+        for (path, expected) in [
+            ("/api/w/w/merge-requests/mr/complete", Some(Post)),
+            ("/api/w/w/merge-requests/mr/comments", Some(Post)),
+            ("/api/w/w/merge-requests/mr/worker", Some(Put)),
+            ("/api/w/w/merge-requests/mr", None),
+            ("/api/w/w/merge-requests/mr/reviews", None),
+            ("/api/w/w/tickets/T-1/merge-request", None),
+            ("/workspaces/w/merge-requests/mr/complete", None),
+            ("/api/w/w/other/merge-requests/mr/complete", None),
+            ("/api/w/w/merge-requests/mr/complete/extra", None),
+            ("/api/w//merge-requests/mr/complete", None),
+            ("/api/w/w/merge-requests//complete", None),
+        ] {
+            for method in [Get, Post, Put, Patch, Delete] {
+                assert_eq!(
+                    is_merge_request_mutation(method, path),
+                    expected == Some(method),
+                    "{method:?} {path}"
+                );
+            }
+        }
+    }
+
+    #[cfg(feature = "http-server")]
+    #[test]
+    fn merge_request_complete_preserves_redirect_without_forwarding() {
+        let identity = RuntimeIdentityMaterial::generate("runtime-a").unwrap();
+        let path = "/api/w/workspace-a/merge-requests/mr-a/complete";
+        let payload = r#"{"operation_id":"original"}"#;
+        for status in [307, 308] {
+            let origin = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            let trap = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            trap.set_nonblocking(true).unwrap();
+            let url = format!("http://{}", origin.local_addr().unwrap());
+            let response = format!(
+                "HTTP/1.1 {status} Redirect\r\nLocation: http://{}{path}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                trap.local_addr().unwrap()
+            );
+            let server = serve_loopback_once(origin.try_clone().unwrap(), response.into_bytes());
+            let client =
+                RuntimeOwnedWorkspaceClient::new("workspace-a", url, "runtime-a", "worker-a")
+                    .with_runtime_request_source(&identity, "server-a")
+                    .with_request_timeout(Some(Duration::from_secs(3)));
+            let reply = client.execute(WorkspaceRequest::json(
+                WorkspaceRequestMethod::Post,
+                path,
+                payload,
+            ));
+            assert!(
+                matches!(trap.accept(), Err(error) if error.kind() == std::io::ErrorKind::WouldBlock),
+                "Complete redirect was followed for {status}"
+            );
+            assert_eq!(reply.unwrap().status, status);
+            let (head, body) = server.join().unwrap();
+            assert_eq!(
+                head.lines().next().unwrap(),
+                format!("POST {path} HTTP/1.1")
+            );
+            assert_eq!(body, payload.as_bytes());
+            // The fixture closes the first connection. Any replay needs a second one.
+            origin.set_nonblocking(true).unwrap();
+            assert!(
+                matches!(origin.accept(), Err(error) if error.kind() == std::io::ErrorKind::WouldBlock),
+                "original Complete request was replayed for {status}"
+            );
         }
     }
 

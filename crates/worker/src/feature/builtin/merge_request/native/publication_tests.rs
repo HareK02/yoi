@@ -1,15 +1,31 @@
 //! Production Tool/native adapters with only the HTTP transport replaced.
-use super::super::tests::{RecordingWorkspaceClient, response};
+use super::super::tests::{RecordingWorkspaceClient, assignment_data, read_data, response};
 use super::tests::runtime;
 use super::*;
 
+fn merge_receipt() -> Value {
+    json!({"event_id":"merge-1", "sequence":1, "operation_id":"comment-1", "approval_event_id":"approval-1",
+        "approved_source_ref":"approved-source", "target_ref_before":"before", "target_ref_after":"approved-source",
+        "strategy":"fast_forward", "resolution":"none", "merged_by":{"runtime_id":"runtime-1","worker_id":"worker-1"},
+        "created_at":"2026-12-11T00:00:00Z"})
+}
+
 #[tokio::test]
-async fn show_tool_and_native_preserve_publications_in_summary_and_detail() {
+async fn show_tool_and_native_preserve_publication_evidence_in_summary_and_detail() {
     for view in ["summary", "detail"] {
-        let evidence = json!({
-            "worker_assignment":{"operation_id":"owner-1","worker":null},
-            "publications":[{"operation_id":"publication-1","outcome":{"kind":"unconfirmed"}}]
-        });
+        let mut evidence = read_data(
+            view,
+            json!({
+                "worker_assignment":assignment_data("owner-1", Value::Null, Value::Null),
+                "state":{"kind":"completed","completion":{"kind":"published","started_by":"approval-1","merge_event_id":"merge-1"}}
+            }),
+        );
+        if view == "detail" {
+            let mut event = merge_receipt();
+            event["kind"] = json!("merge");
+            evidence["thread"] = json!([event]);
+            evidence["summary"]["thread_event_count"] = json!(1);
+        }
         let client = Arc::new(RecordingWorkspaceClient::new(vec![
             response(
                 evidence.clone()
@@ -67,7 +83,9 @@ async fn show_tool_and_native_preserve_publications_in_summary_and_detail() {
 #[tokio::test]
 async fn comment_tool_native_dispatch_preserves_binding_and_replay_input() {
     let input = json!({"operation_id":"comment-1", "expected_owner_operation_id":"owner-1", "body":"Conflict resolved.\nTests passed."});
-    let receipt = json!({"operation_id":"comment-1", "event_id":"event-1"});
+    let receipt = json!({"operation_id":"comment-1", "event_id":"event-1", "sequence":1,
+        "owner_operation_id":"owner-1", "body":input["body"],
+        "author":{"runtime_id":"runtime-1","worker_id":"worker-1"}, "created_at":"2026-12-11T00:00:00Z"});
     let client = Arc::new(RecordingWorkspaceClient::new(vec![
         response(receipt.clone());
         3
@@ -182,7 +200,7 @@ async fn comment_unknown_transport_outcome_does_not_retry() {
 #[tokio::test]
 async fn complete_tool_native_dispatch_preserves_binding_and_replay_input() {
     let input = json!({"operation_id":"comment-1", "expected_owner_operation_id":"owner-1", "approval_event_id":"approval-1", "expected_source_ref":"approved-source"});
-    let receipt = json!({"operation_id":"comment-1", "event_id":"event-1"});
+    let receipt = merge_receipt();
     let client = Arc::new(RecordingWorkspaceClient::new(vec![
         response(receipt.clone());
         3

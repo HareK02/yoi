@@ -37,22 +37,30 @@ async fn mr_only_controller_reserves_ticket_coordinates_without_publishing_ticke
                         ticket_id: "T-42".into()
                     }
                 );
-                return Ok(WorkspaceResponse {
-                    content_type: None,
-                    status: if self.allowed.load(Ordering::SeqCst) {
-                        200
-                    } else {
-                        403
-                    },
-                    body: "{}".into(),
-                });
+                let allowed = self.allowed.load(Ordering::SeqCst);
+                return Ok(crate::worker::test_host_authorization_response(
+                    if allowed { 200 } else { 403 },
+                    serde_json::json!({"scope": check.resource}).to_string(),
+                ));
             }
             assert_eq!(request.path, "/api/w/workspace/tickets/T-42/merge-request");
             self.requests.lock().unwrap().push(request);
             Ok(WorkspaceResponse {
-                content_type: None,
+                content_type: Some("application/json".into()),
                 status: 200,
-                body: serde_json::json!({"merge_request_id":"MR-42"}).to_string(),
+                body: serde_json::to_string(&server_api::PublicMergeRequest {
+                    workspace_id: "workspace".into(),
+                    merge_request_id: "MR-42".into(),
+                    repository_key: "main".into(),
+                    state: server_api::MergeRequestState::Implementation {},
+                    selector_from: Some("work/T-42".into()),
+                    selector_to: "develop".into(),
+                    ticket_ids: vec!["T-42".into()],
+                    created_at: "2026-12-11T00:00:00Z".into(),
+                    updated_at: "2026-12-11T00:00:00Z".into(),
+                    thread: vec![],
+                })
+                .unwrap(),
             })
         }
     }
@@ -136,8 +144,8 @@ async fn mr_only_controller_reserves_ticket_coordinates_without_publishing_ticke
     assert!(signature.contains("ticket: entry"));
     let doc = signature
         .lines()
-        .filter_map(|line| line.trim().strip_prefix("/// "))
-        .map(|text| serde_json::from_str::<String>(text).unwrap())
+        .filter_map(|line| line.trim().strip_prefix("* "))
+        .filter_map(|text| serde_json::from_str::<String>(text).ok())
         .find(|text| text.starts_with("Ticket Entry: collection root "))
         .unwrap();
     let root: String = serde_json::from_str(
