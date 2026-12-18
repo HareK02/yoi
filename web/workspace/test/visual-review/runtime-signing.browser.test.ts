@@ -1,0 +1,291 @@
+/// <reference lib="dom" />
+import { assert, assertEquals } from "jsr:@std/assert@1.0.19";
+import { chromium } from "npm:playwright@1.59.1";
+import { identityFixture } from "../../src/lib/workspace/settings/identity.test-fixtures.ts";
+import { authenticatedFixtureResponse } from "../../../../tools/web-ux/browser-tests/authenticated_fixture.ts";
+
+const output = new URL("../../../../target/t1081/", import.meta.url).pathname;
+const build = Deno.env.get("T1081_BUILD") ?? new URL("../../build/", import.meta.url).pathname;
+const basePath = "/w/signing-a/settings/runtimes";
+const success = "Workspace identity provisioned.";
+const unknown = "Workspace identity provisioning outcome is unknown";
+const refreshFailed = "Runtime settings could not be refreshed";
+const denied = "Workspace identity provisioning was denied";
+
+Deno.test("Runtime signing results in the production Web shell (synthetic HTTP only)", async () => {
+  const before = Deno.args.includes("--before");
+  await Deno.mkdir(output, { recursive: true });
+  const server = Deno.serve({ hostname: "127.0.0.1", port: 0, onListen() {} }, async (request) => {
+    const path = new URL(request.url).pathname;
+    if (request.method !== "GET" || path.startsWith("/api/")) {
+      return new Response(null, { status: 404 });
+    }
+    const mime = path.endsWith(".js")
+      ? "text/javascript"
+      : path.endsWith(".css")
+      ? "text/css"
+      : "text/html";
+    const file = /^\/_app\/[a-z0-9_./-]+$/i.test(path) && !path.includes("..")
+      ? path
+      : "/index.html";
+    return new Response(await Deno.readFile(`${build}${file.slice(1)}`), {
+      headers: { "content-type": mime },
+    });
+  });
+  const origin = `http://127.0.0.1:${server.addr.port}`;
+  let browser: Awaited<ReturnType<typeof chromium.launch>> | undefined;
+  try {
+    browser = await chromium.launch({ executablePath: Deno.env.get("CHROME"), timeout: 5000 });
+    for (
+      const [scenario, width, colorScheme] of [
+        ["normal", 1440, "light"],
+        ["refresh", 390, "dark"],
+        ["lost", 768, "light"],
+        ["denied", 768, "dark"],
+        ["switch", 1440, "dark"],
+        ["navigation", 768, "light"],
+        ["revoked", 390, "light"],
+        ["identity-denied", 390, "dark"],
+        ["unverified", 390, "dark"],
+      ] as const
+    ) {
+      const context = await browser.newContext({
+        viewport: { width, height: 900 },
+        colorScheme,
+        serviceWorkers: "block",
+      });
+      context.setDefaultTimeout(4500);
+      const page = await context.newPage();
+      const writes: string[] = [];
+      const errors: string[] = [];
+      const reads: string[] = [];
+      page.on("pageerror", (error) => errors.push(error.name));
+      let provisioned = false;
+      let posted = false;
+      let recovered = false;
+      const post = Promise.withResolvers<void>();
+      const refresh = Promise.withResolvers<void>();
+      const refreshStarted = Promise.withResolvers<void>();
+      try {
+        await page.route("**/*", async (route) => {
+          const request = route.request();
+          const url = new URL(request.url());
+          if (url.origin !== origin) return route.abort();
+          if (!url.pathname.startsWith("/api/")) return route.continue();
+          const method = request.method();
+          const pathname = url.pathname;
+          const match = pathname.match(/^\/api\/w\/(signing-[ab])(\/.*)$/);
+          const [, workspaceId, path] = match ?? [];
+          if (method !== "GET") {
+            writes.push(`${method} ${pathname}`);
+            if (
+              method !== "POST" || workspaceId !== "signing-a" ||
+              path !== "/settings/signing-identity/provision" || writes.length !== 1 ||
+              request.postData() !== null
+            ) return route.abort();
+            posted = true;
+            if (scenario === "switch" || scenario === "navigation") await post.promise;
+            if (scenario === "denied") {
+              return route.fulfill({
+                status: 403,
+                json: { error: "Forbidden", message: "BODY_MUST_NOT_RENDER", diagnostics: [] },
+              });
+            }
+            if (scenario === "unverified") {
+              return route.fulfill({ status: 403, body: "BODY_MUST_NOT_RENDER" });
+            }
+            provisioned = true;
+            if (scenario === "lost") return route.abort();
+            return route.fulfill({ json: identityFixture(workspaceId) });
+          }
+          const auth = authenticatedFixtureResponse(new Request(request.url()));
+          if (auth) return route.fulfill({ json: await auth.json() });
+          if (pathname === "/api/workspaces") return route.fulfill({ json: [] });
+          const isA = workspaceId === "signing-a";
+          if (path === "/workspace") {
+            return route.fulfill({
+              json: {
+                workspace_id: workspaceId,
+                display_name: isA ? "Signing A" : "Signing B",
+                record_authority: "fixture",
+                schema_version: 1,
+                auth: { Passkey: { public_urls: [origin], cookie_name: "fixture" } },
+                permissions: {
+                  manage_runtimes: !(isA && posted && scenario === "revoked"),
+                  manage_repositories: false,
+                  manage_secrets: false,
+                  delete_workspace: false,
+                  delete_subjects: false,
+                },
+                extension_points: {
+                  store: "fixture",
+                  ...Object.fromEntries(
+                    ["event_stream", "host_worker_bridge", "companion_console"].map((
+                      key,
+                    ) => [key, { status: "ready", note: "fixture", diagnostics: [] }]),
+                  ),
+                },
+              },
+            });
+          }
+          if (path === "/repositories") {
+            return route.fulfill({
+              json: { workspace_id: workspaceId, items: [], source: "fixture", diagnostics: [] },
+            });
+          }
+          if (path === "/runtime-enrollments") return route.fulfill({ json: { items: [] } });
+          if (path === "/runtimes") {
+            reads.push(`${workspaceId}:runtimes`);
+            if (isA && provisioned && scenario === "refresh" && !recovered) {
+              refreshStarted.resolve();
+              await refresh.promise;
+              return route.fulfill({ status: 503, body: "BODY_MUST_NOT_RENDER" });
+            }
+            return route.fulfill({
+              json: {
+                workspace_id: workspaceId,
+                items: [],
+                limit: 100,
+                diagnostics: [],
+                source: "fixture",
+              },
+            });
+          }
+          if (path === "/settings/signing-identity") {
+            reads.push(`${workspaceId}:identity`);
+            if (isA && posted && scenario === "identity-denied") {
+              return route.fulfill({ status: 403, body: "BODY_MUST_NOT_RENDER" });
+            }
+            if (isA && provisioned && scenario === "refresh" && !recovered) {
+              return route.fulfill({ status: 503, body: "BODY_MUST_NOT_RENDER" });
+            }
+            return route.fulfill({ json: identityFixture(workspaceId, !isA || !provisioned) });
+          }
+          return route.fulfill({ status: 404, json: { error: "fixture route not enabled" } });
+        });
+        assert((await page.goto(`${origin}${basePath}`))?.ok());
+        await page.getByRole("button", { name: "Add Runtime" }).click();
+        await page.getByRole("button", { name: "Provision Workspace identity" }).click();
+        const result = (text: string) => page.getByText(text, { exact: false });
+        const visible = (text: string) => result(text).waitFor({ state: "visible" });
+        const absent = async (text: string) => assertEquals(await result(text).count(), 0);
+        if (scenario === "switch" || scenario === "navigation") {
+          const path = scenario === "switch" ? basePath.replace("signing-a", "signing-b") : "/";
+          // A real same-document SvelteKit link; no router mocks or application state changes.
+          await page.evaluate((path) => {
+            const link = document.createElement("a");
+            link.href = path;
+            document.body.append(link);
+            link.click();
+            link.remove();
+          }, path);
+          await page.waitForURL(`${origin}${path}`);
+          if (scenario === "switch") await visible("No Runtimes are visible.");
+          const readsBeforeResponse = [...reads];
+          const response = page.waitForResponse((response) =>
+            response.url().endsWith("/provision")
+          );
+          post.resolve();
+          await response;
+          await page.evaluate(() =>
+            new Promise<void>((done) =>
+              requestAnimationFrame(() => requestAnimationFrame(() => done()))
+            )
+          );
+          await absent(success);
+          await absent(unknown);
+          await absent("Copy Workspace public bundle");
+          if (!before) assertEquals(reads, readsBeforeResponse);
+        } else if (scenario === "normal") {
+          await visible(success);
+          await visible("Copy Workspace public bundle");
+          await visible("No Runtimes are visible.");
+          await absent(refreshFailed);
+          assertEquals(reads, [
+            "signing-a:runtimes",
+            "signing-a:identity",
+            "signing-a:runtimes",
+            "signing-a:identity",
+          ]);
+        } else if (scenario === "refresh") {
+          await Promise.race([
+            refreshStarted.promise,
+            page.getByText("Updating…", { exact: true }).waitFor(),
+          ]);
+          if (before) await absent(success);
+          else await visible(success);
+          if (!before) await absent("Provision Workspace identity");
+          refresh.resolve();
+          if (before) {
+            await page.getByRole("button", { name: "Register Runtime" }).waitFor();
+            await visible("Workspace API request failed with HTTP 503");
+            // The old handler waits for refresh, but settled route errors still report success.
+            await visible(success);
+            await absent(refreshFailed);
+          } else {
+            await visible(refreshFailed);
+            await visible(success);
+          }
+          await page.screenshot({
+            path: `${output}${before ? "before" : "after"}-refresh.png`,
+            fullPage: true,
+          });
+          recovered = true;
+          if (!before) {
+            await page.getByRole("button", { name: "Refresh Runtime settings" }).click();
+            await visible("Copy Workspace public bundle");
+            await visible(success);
+            await result(refreshFailed).waitFor({ state: "hidden" });
+            assertEquals(reads.length, 6);
+          }
+        } else if (scenario === "lost" || scenario === "unverified") {
+          if (before) {
+            await visible(scenario === "lost" ? "Failed to fetch" : "BODY_MUST_NOT_RENDER");
+            await absent(unknown);
+          } else {
+            await visible(unknown);
+            const beforeRead = reads.length;
+            if (scenario === "lost") {
+              await page.getByRole("button", { name: "Refresh Runtime settings" }).click();
+              await visible("Copy Workspace public bundle");
+              await visible(unknown);
+              await absent(success);
+              assertEquals(reads.length - beforeRead, 2);
+            }
+          }
+        } else if (scenario === "denied") {
+          await visible(before ? "BODY_MUST_NOT_RENDER" : denied);
+          await absent(success);
+          assertEquals(reads.length, 2);
+        } else if (scenario === "revoked") {
+          await page.getByRole("button", { name: "Add Runtime" }).waitFor({ state: "hidden" });
+          if (before) await visible(success);
+          else await absent(success);
+          await absent("Copy Workspace public bundle");
+        } else {
+          await visible("Workspace API request failed with HTTP 403");
+          if (before) await visible(success);
+          else await absent(success);
+          await absent("Copy Workspace public bundle");
+        }
+        if (!before) await absent("BODY_MUST_NOT_RENDER");
+        assertEquals(writes, ["POST /api/w/signing-a/settings/signing-identity/provision"]);
+        assertEquals(errors, []);
+        if (["normal", "lost"].includes(scenario)) {
+          await page.screenshot({
+            path: `${output}${before ? "before" : "after"}-${scenario}.png`,
+            fullPage: true,
+          });
+        }
+        console.log(`${before ? "baseline" : "candidate"} ${scenario}: assertions passed`);
+      } finally {
+        post.resolve();
+        refresh.resolve();
+        await context.close();
+      }
+    }
+  } finally {
+    await browser?.close();
+    await server.shutdown();
+  }
+});

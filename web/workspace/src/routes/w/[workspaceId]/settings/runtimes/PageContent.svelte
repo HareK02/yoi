@@ -1,4 +1,7 @@
 <script lang="ts">
+  import { onDestroy } from 'svelte';
+  import { navigating } from '$app/state';
+  import { browserSession } from '#lib/workspace/auth/session-state.ts';
   import { refreshPageData } from '#lib/workspace/navigation/refresh.ts';
   import PendingRuntimeEnrollments from '#lib/workspace/settings/PendingRuntimeEnrollments.svelte';
   import type {
@@ -12,7 +15,7 @@
     RuntimeTrustRequestError,
   } from '#lib/workspace/api/runtime-management.ts';
   import { testRuntimeConnection } from '#lib/workspace/api/runtime-connection.ts';
-  import { provisionWorkspaceSigningIdentity } from '#lib/workspace/settings/profile-api.ts';
+  import { provisionSigningIdentityForRuntimeSettings } from '#lib/workspace/settings/profile-api.ts';
   import type { PageData as GeneratedPageData } from './$types';
   import type { ResolvedPageData } from '#lib/workspace/navigation/deferred.ts';
 
@@ -32,6 +35,31 @@
   let requestNotice = $state<string | null>(null);
   let testResults = $state<Record<string, RuntimeConnectionTestResponse>>({});
   let connectionTestGeneration = 0;
+
+  type SigningResult = Awaited<ReturnType<typeof provisionSigningIdentityForRuntimeSettings>>;
+  type SigningScope = { workspaceId: string; authGeneration: number };
+  let signing = $state<{ scope: SigningScope; result: SigningResult } | null>(null);
+  let signingRefreshError = $state(false);
+  let refreshingSigning = $state(false);
+  let authGeneration = $state(browserSession.verifiedGeneration);
+  let disposed = false;
+  const unsubscribe = browserSession.subscribe(() => {
+    authGeneration = browserSession.verifiedGeneration;
+  });
+  onDestroy(() => {
+    disposed = true;
+    unsubscribe();
+  });
+  const canShowSigning = $derived(data.workspace.permissions.manage_runtimes && !data.signingAccessLost && authGeneration !== null);
+  const signingResult = $derived(signing && canShowSigning && !navigating.to &&
+    signing.scope.workspaceId === data.workspaceId && signing.scope.authGeneration === authGeneration
+    ? signing.result : null);
+  const signingReadFailed = $derived(signingRefreshError || Boolean(data.signingIdentityError || data.runtimesError));
+
+  function signingScopeCurrent(scope: SigningScope): boolean {
+    return !disposed && !navigating.to && canShowSigning && scope.workspaceId === data.workspaceId &&
+      scope.authGeneration === browserSession.verifiedGeneration;
+  }
 
   function runtimePlatform(runtime: WorkspaceRuntimeResource): string {
     return runtime.os && runtime.arch ? `${runtime.os} / ${runtime.arch}` : 'Unknown';
@@ -96,17 +124,35 @@
   }
 
   async function provisionSigningIdentity(): Promise<void> {
+    const generation = browserSession.verifiedGeneration;
+    if (generation === null || busyRuntimeId !== null || data.signingIdentity?.identity.state !== 'pending_provisioning') return;
+    const scope = { workspaceId: data.workspaceId, authGeneration: generation };
+    if (!signingScopeCurrent(scope) || signingResult === 'unknown' || signingResult === 'provisioned') return;
     requestError = null;
     requestNotice = null;
+    signing = null;
+    signingRefreshError = false;
     busyRuntimeId = 'provision-workspace-identity';
     try {
-      await provisionWorkspaceSigningIdentity(data.workspaceId);
-      await refreshPageData();
-      requestNotice = 'Workspace identity provisioned. Copy its public bundle to the Runtime host.';
-    } catch (error) {
-      requestError = error instanceof Error ? error.message : String(error);
+      const result = await provisionSigningIdentityForRuntimeSettings(scope.workspaceId);
+      if (!signingScopeCurrent(scope)) return;
+      signing = { scope, result };
+      if (result === 'provisioned') await refreshSigningSettings(scope);
     } finally {
-      busyRuntimeId = null;
+      if (!disposed) busyRuntimeId = null;
+    }
+  }
+
+  async function refreshSigningSettings(scope: SigningScope): Promise<void> {
+    if (refreshingSigning || !signingScopeCurrent(scope)) return;
+    refreshingSigning = true;
+    try {
+      await refreshPageData();
+      if (signingScopeCurrent(scope)) signingRefreshError = false;
+    } catch {
+      if (signingScopeCurrent(scope)) signingRefreshError = true;
+    } finally {
+      if (!disposed) refreshingSigning = false;
     }
   }
 
@@ -229,6 +275,24 @@
     {/if}
   </header>
 
+  {#if signing && signingResult}
+    {#if signingResult === 'provisioned'}
+      <p class="section-state" role="status">Workspace identity provisioned.</p>
+    {:else if signingResult === 'denied'}
+      <p class="section-state error" role="alert">Workspace identity provisioning was denied. This action requires Workspace owner permission.</p>
+    {:else}
+      <p class="section-state error" role="alert">Workspace identity provisioning outcome is unknown because no conclusive response was received. Refresh to see the current state, not to confirm the original request.</p>
+    {/if}
+    {#if signingResult !== 'denied' && signingReadFailed && !refreshingSigning}
+      <p class="section-state error" role="alert">Runtime settings could not be refreshed.</p>
+    {/if}
+    {#if signingResult === 'unknown' || (signingResult === 'provisioned' && signingReadFailed)}
+      <button class="workspace-secondary-button" type="button" disabled={refreshingSigning || busyRuntimeId !== null} onclick={() => signing && void refreshSigningSettings(signing.scope)}>
+        {refreshingSigning ? 'Refreshing…' : 'Refresh Runtime settings'}
+      </button>
+    {/if}
+  {/if}
+
   {#if data.workspace.permissions.manage_runtimes}
     <PendingRuntimeEnrollments workspaceId={data.workspaceId} onDecision={() => {
       void refreshPageData().catch(() => {
@@ -257,14 +321,16 @@
           <p class="section-state error">{data.signingIdentityError}</p>
         {:else if data.signingIdentity?.identity.state === 'pending_provisioning'}
           <p>This Workspace does not have an active signing identity yet.</p>
-          <button
-            type="button"
-            disabled={busyRuntimeId !== null}
-            onclick={() => void provisionSigningIdentity()}
-          >
-            {busyRuntimeId === 'provision-workspace-identity' ? 'Provisioning…' : 'Provision Workspace identity'}
-          </button>
-        {:else if data.signingIdentity?.public_bundle}
+          {#if canShowSigning && signingResult !== 'provisioned' && signingResult !== 'unknown'}
+            <button
+              type="button"
+              disabled={busyRuntimeId !== null}
+              onclick={() => void provisionSigningIdentity()}
+            >
+              {busyRuntimeId === 'provision-workspace-identity' ? 'Provisioning…' : 'Provision Workspace identity'}
+            </button>
+          {/if}
+        {:else if canShowSigning && data.signingIdentity?.public_bundle}
           <p>
             Save the bundle as <code>{workspaceBundleFilename()}</code> on the Runtime host. It contains no
             private key material.

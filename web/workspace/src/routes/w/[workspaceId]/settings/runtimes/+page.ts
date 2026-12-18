@@ -33,7 +33,11 @@ export const load = deferPage(
       },
     );
 
+    const accessDenied = (status?: number) =>
+      status === 401 || status === 403 || status === 404;
     return {
+      signingAccessLost: accessDenied(signingIdentity.status) ||
+        accessDenied(runtimes.status),
       workspaceId: params.workspaceId,
       runtimes: runtimes.data,
       runtimesError: runtimes.error,
