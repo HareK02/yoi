@@ -11912,7 +11912,7 @@ fn read_workspace_runtime_binding(
     })
 }
 
-fn validate_identifier(field: &str, value: &str) -> Result<()> {
+pub(crate) fn validate_identifier(field: &str, value: &str) -> Result<()> {
     if value.trim().is_empty() || value.trim() != value {
         return Err(Error::InvalidInput(format!(
             "{field} must be non-empty and must not contain surrounding whitespace"

@@ -1,0 +1,285 @@
+//! PostgreSQL storage for the shared catalog's proof boundary, not a
+//! `ControlPlaneStore` or a source of authenticated principals. Do not wire this
+//! alongside SQLite: binding writes, Worker registration/reservations and
+//! singleton ownership, and transaction-local caller fences must share the same
+//! authority before activation. Startup schema/version checks and migration
+//! have to cover the full catalog, not only the tables in this slice.
+
+use std::{sync::Mutex, time::Duration};
+
+use tokio::{
+    sync::{Semaphore, SemaphorePermit},
+    task::JoinHandle,
+    time::{Instant, timeout_at},
+};
+use tokio_postgres::{
+    Client, Config, IsolationLevel, NoTls,
+    config::{Host, SslMode},
+    types::ToSql,
+};
+
+use super::{ProofBinding, RuntimeProofStorage};
+use crate::{Error, Result, store::validate_identifier};
+
+// Apply only as part of a versioned catalog initialization, after workspaces.
+// Neither opening a connection nor checking a proof creates or repairs tables.
+pub(super) const PROOF_SCHEMA: &str = include_str!("postgres_proof_schema.sql");
+
+/// An exclusive lease per operation, with no queue for saturated callers. The
+/// idle-list lock is never held across I/O. A lease is returned only after a
+/// successful operation with known session state; errors, deadlines and dropped
+/// futures retire that session. Closing the driver is not a rollback receipt:
+/// a retired backend can still be finishing work and is not reused.
+struct PgPool {
+    config: Config,
+    slots: Semaphore,
+    idle: Mutex<Vec<PgSession>>,
+    budget: Duration,
+}
+
+pub(super) struct PgSession {
+    pub(super) client: Client,
+    driver: JoinHandle<()>,
+}
+
+impl PgSession {
+    pub(super) async fn connect(config: &Config) -> Result<Self> {
+        let (client, connection) = config.connect(NoTls).await.map_err(unavailable)?;
+        let driver = tokio::spawn(async move {
+            let _ = connection.await;
+        });
+        Ok(Self { client, driver })
+    }
+
+    fn is_open(&self) -> bool {
+        !self.client.is_closed() && !self.driver.is_finished()
+    }
+}
+
+impl Drop for PgSession {
+    fn drop(&mut self) {
+        self.driver.abort();
+    }
+}
+
+fn unavailable(_: tokio_postgres::Error) -> Error {
+    // Connection and SQL diagnostics may contain configuration and row data.
+    Error::DbExecutorUnavailable
+}
+
+struct Lease<'a> {
+    // Retire a non-recycled session before returning its admission slot.
+    session: PgSession,
+    _slot: SemaphorePermit<'a>,
+    pool: &'a PgPool,
+    deadline: Instant,
+}
+
+impl Lease<'_> {
+    fn recycle(self) {
+        if self.session.is_open()
+            && let Ok(mut idle) = self.pool.idle.lock()
+        {
+            idle.push(self.session);
+        }
+    }
+}
+
+impl PgPool {
+    fn new(config: Config, capacity: usize, budget: Duration) -> Result<Self> {
+        // This slice supports a single explicit local Unix socket endpoint.
+        // Do not silently downgrade TLS or fail over to another authority.
+        if !matches!(config.get_hosts(), [Host::Unix(path)] if path.is_absolute())
+            || !config.get_hostaddrs().is_empty()
+            || !config.get_user().is_some_and(|user| !user.is_empty())
+            || !config.get_dbname().is_some_and(|db| !db.is_empty())
+            || config.get_ssl_mode() != SslMode::Disable
+            || !(1..=Semaphore::MAX_PERMITS).contains(&capacity)
+            || !(1..=i32::MAX as u128).contains(&budget.as_millis())
+        {
+            return Err(Error::InvalidInput(
+                "invalid PostgreSQL pool settings".into(),
+            ));
+        }
+        Ok(Self {
+            config,
+            slots: Semaphore::new(capacity),
+            idle: Mutex::new(Vec::new()),
+            budget,
+        })
+    }
+
+    async fn lease(&self) -> Result<Lease<'_>> {
+        let deadline = Instant::now() + self.budget;
+        let slot = self
+            .slots
+            .try_acquire()
+            .map_err(|_| Error::DbCapacityExceeded)?;
+        let idle = {
+            let mut idle = self.idle.lock().map_err(|_| Error::DbExecutorUnavailable)?;
+            // Skip only sessions already observed closed, before dispatch. A
+            // transport failure after dispatch is never transparently retried.
+            std::iter::from_fn(|| idle.pop()).find(PgSession::is_open)
+        };
+        let session = match idle {
+            Some(session) => session,
+            None => timeout_at(deadline, async {
+                let session = PgSession::connect(&self.config).await?;
+                // Server-side backstops if a caller abandons a lock wait or
+                // loses transport, in addition to the total client deadline.
+                let ms = self.budget.as_millis();
+                session.client.batch_execute(&format!(
+                    "SET statement_timeout = '{ms}ms'; SET idle_in_transaction_session_timeout = '{ms}ms'"
+                )).await.map_err(unavailable)?;
+                Ok::<_, Error>(session)
+            }).await.map_err(|_| Error::DbExecutorUnavailable)??,
+        };
+        Ok(Lease {
+            session,
+            _slot: slot,
+            pool: self,
+            deadline,
+        })
+    }
+
+    async fn write(&self, sql: &str, args: &[&(dyn ToSql + Sync)]) -> Result<u64> {
+        let mut lease = self.lease().await?;
+        let deadline = lease.deadline;
+        let tx = timeout_at(
+            deadline,
+            lease
+                .session
+                .client
+                .build_transaction()
+                .isolation_level(IsolationLevel::ReadCommitted)
+                .start(),
+        )
+        .await
+        .map_err(|_| Error::DbExecutorUnavailable)?
+        .map_err(unavailable)?;
+        let changed = timeout_at(deadline, async {
+            tx.batch_execute("SET LOCAL synchronous_commit = on")
+                .await?;
+            tx.execute(sql, args).await
+        })
+        .await
+        .map_err(|_| Error::DbExecutorUnavailable)?
+        .map_err(unavailable)?;
+        if Instant::now() >= deadline {
+            // No COMMIT has been dispatched. The lease is discarded on return.
+            return Err(Error::DbExecutorUnavailable);
+        }
+        // No acknowledgement is an unknown outcome, never success or replay.
+        // Do not retry or infer absence from a dropped future or connection.
+        timeout_at(deadline, tx.commit())
+            .await
+            .map_err(|_| Error::DbOperationOutcomeUnknown)?
+            .map_err(|_| Error::DbOperationOutcomeUnknown)?;
+        lease.recycle();
+        Ok(changed)
+    }
+}
+
+pub(super) struct PostgresProofStore(PgPool);
+
+impl PostgresProofStore {
+    pub(super) fn new(config: Config, capacity: usize, budget: Duration) -> Result<Self> {
+        PgPool::new(config, capacity, budget).map(Self)
+    }
+
+    /// Storage maintenance, not part of proof admission. Skip rows owned by
+    /// concurrent writers; cutover must schedule bounded batches using the
+    /// authority's clock. No new table, receipt or replay identity is needed.
+    pub(super) async fn prune_expired(&self, now: u64, max_rows: u32) -> Result<u64> {
+        let now = signed_seconds(now)?;
+        self.0
+            .write(
+                "WITH expired AS (
+                 SELECT workspace_id, runtime_id, jti FROM worker_mutation_source_proof_jtis
+                 WHERE expires_at < $1 ORDER BY expires_at
+                 LIMIT $2 FOR UPDATE SKIP LOCKED
+             )
+             DELETE FROM worker_mutation_source_proof_jtis j USING expired e
+             WHERE (j.workspace_id, j.runtime_id, j.jti) = (e.workspace_id, e.runtime_id, e.jti)",
+                &[&now, &i64::from(max_rows)],
+            )
+            .await
+    }
+
+    #[cfg(test)]
+    pub(super) async fn backend_pid(&self) -> Result<i32> {
+        let lease = self.0.lease().await?;
+        let pid = lease
+            .session
+            .client
+            .query_one("SELECT pg_backend_pid()", &[])
+            .await
+            .map_err(unavailable)?
+            .try_get(0)
+            .map_err(unavailable)?;
+        lease.recycle();
+        Ok(pid)
+    }
+}
+
+fn signed_seconds(seconds: u64) -> Result<i64> {
+    i64::try_from(seconds).map_err(|_| Error::InvalidInput("proof time out of range".into()))
+}
+
+#[async_trait::async_trait]
+impl RuntimeProofStorage for PostgresProofStore {
+    async fn trusted_binding(
+        &self,
+        workspace: &str,
+        runtime: &str,
+    ) -> Result<Option<ProofBinding>> {
+        validate_identifier("workspace_id", workspace)?;
+        validate_identifier("runtime_id", runtime)?;
+        let lease = self.0.lease().await?;
+        let row = timeout_at(
+            lease.deadline,
+            lease.session.client.query_opt(
+                "SELECT public_key, binding_id FROM workspace_runtime_bindings
+             WHERE workspace_id = $1 AND runtime_id = $2 AND revoked_at IS NULL",
+                &[&workspace, &runtime],
+            ),
+        )
+        .await
+        .map_err(|_| Error::DbExecutorUnavailable)?
+        .map_err(unavailable)?;
+        let binding = row
+            .map(|row| {
+                Ok::<_, Error>(ProofBinding {
+                    public_key: row.try_get(0).map_err(unavailable)?,
+                    binding_id: row.try_get(1).map_err(unavailable)?,
+                })
+            })
+            .transpose()?;
+        lease.recycle();
+        Ok(binding)
+    }
+
+    async fn consume_jti(
+        &self,
+        workspace: &str,
+        runtime: &str,
+        jti: &str,
+        expires: u64,
+        now: u64,
+        consumed_at: &str,
+    ) -> Result<bool> {
+        let (expires, now) = (signed_seconds(expires)?, signed_seconds(now)?);
+        // Preserve the strict expiry boundary without purging a shared set of
+        // rows in every write transaction. Compete only on the same replay key
+        // (including when an expired incarnation can be replaced).
+        let changed = self.0.write(
+            "INSERT INTO worker_mutation_source_proof_jtis AS j (workspace_id, runtime_id, jti, expires_at, consumed_at)
+             VALUES ($1, $2, $3, $4, $5)
+             ON CONFLICT (workspace_id, runtime_id, jti) DO UPDATE
+               SET expires_at = EXCLUDED.expires_at, consumed_at = EXCLUDED.consumed_at
+             WHERE j.expires_at < $6",
+            &[&workspace, &runtime, &jti, &expires, &consumed_at, &now],
+        ).await?;
+        Ok(changed == 1)
+    }
+}

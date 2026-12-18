@@ -521,6 +521,13 @@ pub(crate) async fn verify_runtime_request_source_proof_with_clock(
     })
 }
 
+#[cfg(unix)]
+#[allow(
+    dead_code,
+    reason = "not selectable until the shared catalog is ported"
+)]
+mod postgres;
+
 #[cfg(all(test, unix))]
 mod postgres_tests;
 
