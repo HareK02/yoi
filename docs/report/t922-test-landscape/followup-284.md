@@ -45,7 +45,7 @@ Productと通常runnerは変更せず、固定版 `tools/test.ts` の一時複�
 
 ### Serverの機能別参照表（診断のみ）
 
-ケース所有の機能を、モジュールと名前のトークン優先順・特定module/名前の上書きで**一度だけ**割り当てた。Journalの中で動く子JobはJournal、後継Workerを扱う公開MR契約はMR/Review、Subject削除でJob試行を消す契約はSubject lifecycle。DriveとConfigの双方を検査する明示的な境界ケースは複合境界。汎用モジュールは規則が見当たらなければ未分類。名前による分類で、他機能の内部費用を抽出したものではない。競合候補は `cases.tsv` に別列で保持（複数規則に当たる1,077名、成功行の延べ4,800.179秒、主分類への加算禁止）。307分割すべてが複数の主分類を含む。表の分割数は出現数なので列合計は307にならない。ログ座標は診断の `<接頭辞>-*.stdout:行`、フルネームと全行は下記のTSV。
+ケース所有の機能を、モジュールと名前のトークン優先順・特定module/名前の上書きで**一度だけ**割り当てた。Journalの中で動く子JobはJournal、後継Workerを扱う公開MR契約はMR/Review、Subject削除でJob試行を消す契約はSubject lifecycle。DriveとConfigの双方を検査する明示的な境界ケースは複合境界。汎用モジュールは規則が見当たらなければ未分類。名前による分類で、他機能の内部費用を抽出したものではない。競合候補は[分類規則の再計算](evidence-284/README.md)で確認（複数規則に当たる1,077名、成功行の延べ4,800.179秒、主分類への加算禁止）。307分割すべてが複数の主分類を含む。表の分割数は出現数なので列合計は307にならない。ログ座標は診断の `<接頭辞>-*.stdout:行`、フルネームと全行は[共有TSV](evidence-284/server-cases.tsv)。
 
 |主分類|成功＋既存ignored|ケース延べ秒|含まれる分割数|遅い具体例（秒、座標）|
 |---|---:|---:|---:|---|
@@ -73,7 +73,7 @@ Serverのrunner延べ **7,658.817** − 個別時計 **7,650.596** ＝ **8.221�
 
 ### Server外で取得できた個別時計
 
-全Rustのタイミングは同じ `cases.tsv` でtarget・フルケース名ごとに検索可。下は通常のtarget延べと診断のケースを区別した参照。診断でも非直列targetはケース同士が重なり、ケース合計がsuite経過を超える。例：MR storeの診断17.286枠秒にケース延べ170.052秒。Web/UX/toolsとdocはsuite時間と成績まで、Rustの個別時計と同一指標にしない。
+全Rustのタイミングは元の診断ログでtarget・フルケース名ごとに検索可。ここでは[Server外の代表抜粋](evidence-284/other-examples.tsv)を共有する。下は通常のtarget延べと診断のケースを区別した参照。診断でも非直列targetはケース同士が重なり、ケース合計がsuite経過を超える。例：MR storeの診断17.286枠秒にケース延べ170.052秒。Web/UX/toolsとdocはsuite時間と成績まで、Rustの個別時計と同一指標にしない。
 
 |target|通常B／診断のrunner延べ（枠秒）|診断の遅いケース（秒）|
 |---|---:|---|
@@ -119,17 +119,4 @@ C-3 #1013/#1016の完了条件は T-921 #17–18（付け外し、要因・優�
 
 ## 再現・証拠の位置
 
-専用作業域の `target/p284/`：`B-normal-timeline.out` / `B-reverse-timeline.out` / `diag-timeline.out` を別々に保持。`tasks.tsv` は588行の同一ログIDに通常2走と診断の区間・残差（直列のみ）・機能件数を結合。`cases.tsv` は8,930行でtarget/分割/ログ行/成否/診断実測秒/機能規則を検索できる。`diag.id` と `target/p282/B-{normal,reverse}.id` → `target/normal-tests/<id>/` に元の `inventory.json`、`summary.json`、`.result.json`・stdout/stderr。`analyze.cjs` と `classify.cjs` が結合・分類・照合を再現。`capture.sha256` と `*.meta/.load` に実ファイル、環境・標本を保持。測定のmtimeは同じ作業域の原本または保存した `result-mtime.tsv` を使う。
-
-隔離作業域で上の固定版をcheckout。同じ条件は `measure.sh` の既定feature/準備設定（`RUSTC_WRAPPER='' CARGO_INCREMENTAL=0 CARGO_BUILD_JOBS=8 CARGO_PROFILE_TEST_DEBUG=0 CARGO_PROFILE_TEST_STRIP=symbols CARGO_PROFILE_DEV_DEBUG=0 CARGO_NET_OFFLINE=true TMPDIR=$PWD/target/t`）。`*.meta` に実コマンドがある。`runner.patch` は一時複製との差、`runner.ts` は診断用の実体で、報告候補に含まれない。ログを上書きせず別ラベルで次を行う。
-
-```sh
-bash target/p284/measure.sh repro-build 1500 env -u LD_LIBRARY_PATH cargo test --workspace --exclude yoi-e2e --no-run --message-format=json
-bash target/p284/measure.sh repro-doc 2050 env -u LD_LIBRARY_PATH deno run --cached-only --allow-read --allow-write=target --allow-run --allow-env --allow-sys=uid target/p284/doc.ts repro-doc-logs
-# 既存ファイルのないことを確認して一時配置。ルート判定のため tools/ 直下。
-test ! -e tools/test-p284.ts && cp target/p284/runner.ts tools/test-p284.ts
-bash target/p284/measure.sh repro-diag 2200 env -u LD_LIBRARY_PATH deno run --cached-only --allow-read --allow-write=target --allow-run --allow-env --allow-sys=uid tools/test-p284.ts --jobs 16
-rm tools/test-p284.ts
-# 保存した元の3走を再解析する場合
-node target/p284/analyze.cjs
-```
+[共有索引・再計算・再現手順](evidence-284/README.md)に通常2走・診断の実測sourceとrun ID、全588タスク・全Serverケース、分類規則、残差計算を収録した。作業域専用の `target/` がなくても共有表を検算できる。[#285の代表段階・未分類上位の点検・受入残件](followup-285.md)は別走・別集計として参照。

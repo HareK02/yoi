@@ -1,0 +1,18 @@
+id	line	audited_primary	contract
+252	14	Subject Body	同一作成の再送・aliasは同じBody、別接続はConflict
+163	7	Ticket/Assignment	close/reopenで責任継続、旧割当と旧routing入力を拒否
+012	12	Worker/Runtime/Session	singleton Workerの再送・競合・StopとRestore
+016	41	Auth/Admission	2 Workspaceのcontext、非所属tokenで本文・IDを出さない
+155	12	Workdir/Repository	dirtyなWorkdirを保持し古い不在観測で廃棄しない
+253	9	Worker/Runtime/Session	公開後spawn補償のdurable removal・projection
+296	15	Ticket/Assignment	稼働中Ticket target編集は接続を独立に保持しgrantを拡大しない
+158	15	Worker/Runtime/Session	購読のWorker投影でattach/detach世代と再購読
+011	9	Worker/Runtime/Session	Session添付routeのHostごとのbody上限・競合
+010	9	Worker/Runtime/Session	fresh Stopと別世代へrebindされたSessionの保護
+157	12	Workdir/Repository	provider不在を観測した後にdurable Workdir除去へ進む
+159	12	Workdir/Repository	cleanup候補のpinned/running/dirty/not-foundとパス非開示
+018	11	複合境界	複数read APIとSPA routingを同時に検査
+294	5	Worker/Runtime/Session	Stopの待機者取消後にもSessionを閉じる
+286	27	Store/Infrastructure	Workspace一括purgeのrollback/commitと他領域の隔離
+157	20	Worker/Runtime/Session	内側WS購読routeのsnapshot投影
+266	22	Store/Infrastructure	Workspace catalogの作成rollbackと再起動後の予約ID回復
