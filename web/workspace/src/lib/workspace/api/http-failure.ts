@@ -92,10 +92,11 @@ function diagnostic(text: string, status: number): HttpFailure {
       !["error", "message", "diagnostics"].includes(key)
     )
   ) return { status, kind: "unsupported" };
-  // Some RepositoryApiError responses carry no machine cause. Distinguish
-  // their exact wire form from arbitrary JSON without inferring an outcome.
+  // Some legacy errors carry no machine cause. Recognize the envelope without
+  // inferring an operation outcome from it.
   if (raw.diagnostics.length === 0) {
-    const matches = (status === 409 && raw.error === "Conflict") ||
+    const matches = (status === 403 && raw.error === "Forbidden") ||
+      (status === 409 && raw.error === "Conflict") ||
       (status === 404 && raw.error === "Not Found");
     return {
       status,
