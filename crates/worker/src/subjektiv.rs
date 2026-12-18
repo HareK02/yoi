@@ -306,27 +306,27 @@ impl BackendSubjektivHost {
         })))
     }
 
+    fn conversation_or_memory_preflight_error(error: WorkspaceClientError) -> SubjektivHostError {
+        match error {
+            error if error.is_authorization_denial() => SubjektivHostError::PermissionDenied(
+                "authorization preflight denied; the operation was not sent".into(),
+            ),
+            WorkspaceClientError::AuthorizationFailed(diagnostic) => {
+                SubjektivHostError::OperationPreflight {
+                    reason: diagnostic.reason.as_str(),
+                }
+            }
+            _ => SubjektivHostError::OperationPreflight {
+                reason: "authorization not established",
+            },
+        }
+    }
+
     fn execute_conversation_or_memory<T: serde::de::DeserializeOwned>(
         &self,
-        name: &str,
         operation: WorkspaceServerOperation,
         matches_request: impl FnOnce(&T) -> bool,
     ) -> Result<T, SubjektivHostError> {
-        self.client
-            .authorize_subject_operation(name)
-            .map_err(|error| match error {
-                error if error.is_authorization_denial() => SubjektivHostError::PermissionDenied(
-                    "authorization preflight denied; the operation was not sent".into(),
-                ),
-                WorkspaceClientError::AuthorizationFailed(diagnostic) => {
-                    SubjektivHostError::OperationPreflight {
-                        reason: diagnostic.reason.as_str(),
-                    }
-                }
-                _ => SubjektivHostError::OperationPreflight {
-                    reason: "authorization not established",
-                },
-            })?;
         let conflict_scope = OperationConflictScope::from_operation(&operation);
         let response = self
             .client
@@ -1037,29 +1037,43 @@ impl SubjektivHost for BackendSubjektivHost {
     ) -> Result<ChatWorkerResponse, SubjektivHostError> {
         // Backend revalidates current singleton ownership and conversation access
         // at the read/write boundary; this preflight cannot replace those checks.
+        let scope = self
+            .client
+            .authorize_bound_operation_scope(
+                chat_operation_name(&operation),
+                authorization::BoundAuthorizationTarget::Subject {},
+            )
+            .map_err(Self::conversation_or_memory_preflight_error)?;
+        let Some(authorization::PermissionResource::Subject { subject_id, .. }) = scope else {
+            return Err(SubjektivHostError::OperationPreflight {
+                reason: "authorization scope not established",
+            });
+        };
         let expected = operation.clone();
         self.execute_conversation_or_memory(
-            chat_operation_name(&operation),
             WorkspaceServerOperation::ChatWorker(ChatWorkerRequest { operation }),
             |response| match (expected, response) {
                 (
                     ChatWorkerOperation::Read {
-                        conversation_id, ..
+                        conversation_id, query
                     },
                     ChatWorkerResponse::Messages { page },
                 ) => {
                     chat_response_conversation_matches(&conversation_id, &page.conversation.id)
-                        && page
-                            .messages
-                            .iter()
-                            .all(|message| message.conversation_id == page.conversation.id)
+                        && page.conversation.subject_id == subject_id
+                        && valid_chat_page(page, query.after_sequence.unwrap_or(0))
+                        && page.messages.len() <= query.limit.unwrap_or(CHAT_DEFAULT_PAGE_LIMIT) as usize
+                        && query.before_sequence.is_none_or(|before| {
+                            page.messages.last().is_none_or(|message| message.sequence < before)
+                        })
                 }
                 (ChatWorkerOperation::Send { request }, ChatWorkerResponse::Sent { message }) => {
                     chat_response_conversation_matches(
                         &request.conversation_id,
                         &message.conversation_id,
-                    ) && message.operation_id == request.operation_id
-                        && matches!(message.sender, ChatMessageSender::Subject { .. })
+                    ) && valid_chat_message(message)
+                        && message.operation_id == request.operation_id
+                        && matches!(&message.sender, ChatMessageSender::Subject { subject_id: sender } if sender == &subject_id)
                         && message.text == request.text
                         && message.reply_to == request.reply_to
                         && message.work_ref == request.work_ref
@@ -1075,8 +1089,12 @@ impl SubjektivHost for BackendSubjektivHost {
         operation: SubjektivMemoryBackendOperation,
     ) -> Result<SubjektivMemoryBackendResponse, SubjektivHostError> {
         let expected = MemoryResponseBinding::from_operation(&operation);
+        self.client
+            .authorize_subject_operation(
+                crate::feature::builtin::memory::subject_memory_operation_name(&operation),
+            )
+            .map_err(Self::conversation_or_memory_preflight_error)?;
         self.execute_conversation_or_memory(
-            crate::feature::builtin::memory::subject_memory_operation_name(&operation),
             WorkspaceServerOperation::SubjektivMemory(SubjektivMemoryBackendRequest { operation }),
             |response| expected.matches(response),
         )

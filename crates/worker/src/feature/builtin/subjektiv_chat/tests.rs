@@ -14,7 +14,7 @@ struct ChatBackendFixture {
     unavailable: AtomicBool,
     wrong_variant: AtomicBool,
     response_override: Mutex<Option<ChatWorkerResponse>>,
-    page_text_bytes: AtomicUsize,
+    large_page_messages: AtomicUsize,
 }
 
 impl Default for ChatBackendFixture {
@@ -26,7 +26,7 @@ impl Default for ChatBackendFixture {
             unavailable: AtomicBool::new(false),
             wrong_variant: AtomicBool::new(false),
             response_override: Mutex::new(None),
-            page_text_bytes: AtomicUsize::new(0),
+            large_page_messages: AtomicUsize::new(0),
         }
     }
 }
@@ -133,14 +133,18 @@ impl WorkspaceClient for ChatBackendFixture {
                             participant_account_id: "account-fixture".into(),
                             last_user_message_id: Some("user-message-3".into()),
                         },
-                        messages: if self.page_text_bytes.load(Ordering::SeqCst) > 0 {
-                            let mut request: ChatSendMessageRequest =
-                                serde_json::from_value(send_input()).unwrap();
-                            request.text = "x".repeat(self.page_text_bytes.load(Ordering::SeqCst));
-                            vec![message(request)]
-                        } else {
-                            Vec::new()
-                        },
+                        messages: (1..=self.large_page_messages.load(Ordering::SeqCst))
+                            .map(|index| {
+                                let mut request: ChatSendMessageRequest =
+                                    serde_json::from_value(send_input()).unwrap();
+                                request.text = "x".repeat(server_api::CHAT_MAX_TEXT_BYTES);
+                                request.operation_id = format!("operation-{index}");
+                                let mut item = message(request);
+                                item.id = format!("message-{index}");
+                                item.sequence = index as u64;
+                                item
+                            })
+                            .collect(),
                         has_more: false,
                     },
                 },
@@ -489,7 +493,16 @@ async fn notification_conversation_reference_admits_canonical_read_and_send() {
 
 #[tokio::test]
 async fn mismatched_same_operation_reply_and_cross_conversation_page_hide_details() {
-    for field in ["text", "input", "reply_to", "work_ref", "conversation_id"] {
+    for field in [
+        "text",
+        "input",
+        "reply_to",
+        "work_ref",
+        "conversation_id",
+        "sender",
+        "id",
+        "sequence",
+    ] {
         let client = Arc::new(ChatBackendFixture::default());
         let mut response = message(serde_json::from_value(send_input()).unwrap());
         let canary = "synthetic-private-response";
@@ -499,6 +512,13 @@ async fn mismatched_same_operation_reply_and_cross_conversation_page_hide_detail
             "reply_to" => response.reply_to = Some(canary.into()),
             "work_ref" => response.work_ref = Some(canary.into()),
             "conversation_id" => response.conversation_id = canary.into(),
+            "sender" => {
+                response.sender = ChatMessageSender::Subject {
+                    subject_id: canary.into(),
+                }
+            }
+            "id" => response.id = " ".into(),
+            "sequence" => response.sequence = 0,
             _ => unreachable!(),
         }
         *client.response_override.lock().unwrap() =
@@ -554,16 +574,97 @@ async fn unexpected_response_variants_and_oversized_reads_fail_closed() {
             .to_string()
             .contains("did not match the original operation")
     );
-    client
-        .page_text_bytes
-        .store(MAX_TOOL_OUTPUT_BYTES + 1, Ordering::SeqCst);
+    let limit = MAX_TOOL_OUTPUT_BYTES / server_api::CHAT_MAX_TEXT_BYTES + 1;
+    client.large_page_messages.store(limit, Ordering::SeqCst);
     let error = invoke(
         &tool(client.clone(), Operation::Read),
-        serde_json::json!({"conversation_id":"conversation-1"}),
+        serde_json::json!({"conversation_id":"conversation-1", "limit":limit}),
     )
     .await
     .err()
     .unwrap();
     assert!(error.to_string().contains("smaller page"));
     assert_eq!(client.chat_requests().len(), 2);
+}
+
+fn fixture_page(subject_id: &str, messages: Vec<ChatMessage>) -> ChatMessagePage {
+    ChatMessagePage {
+        conversation: ChatConversation {
+            id: "conversation-1".into(),
+            subject_id: subject_id.into(),
+            participant_account_id: "account-fixture".into(),
+            last_user_message_id: Some("user-message-3".into()),
+        },
+        messages,
+        has_more: false,
+    }
+}
+
+#[tokio::test]
+async fn read_does_not_output_a_foreign_subject_or_inconsistent_participant() {
+    let canary = "synthetic-private-response";
+    for same_subject in [false, true] {
+        let client = Arc::new(ChatBackendFixture::default());
+        let mut item = message(serde_json::from_value(send_input()).unwrap());
+        item.sender = ChatMessageSender::Subject {
+            subject_id: "foreign-subject".into(),
+        };
+        item.text = canary.into();
+        *client.response_override.lock().unwrap() = Some(ChatWorkerResponse::Messages {
+            page: fixture_page(
+                if same_subject {
+                    "subject-fixture"
+                } else {
+                    "foreign-subject"
+                },
+                vec![item],
+            ),
+        });
+        let error = invoke(
+            &tool(client.clone(), Operation::Read),
+            serde_json::json!({"conversation_id":"C-1"}),
+        )
+        .await
+        .err()
+        .unwrap();
+        assert!(error.to_string().contains("No outcome confirmed"));
+        assert!(!format!("{error:?} {error}").contains(canary));
+        assert_eq!(client.chat_requests().len(), 1);
+    }
+}
+
+#[tokio::test]
+async fn host_requires_committed_pages_within_forward_or_backward_cursor() {
+    for (after, before, expected) in [
+        (Some(6), None, true),
+        (Some(7), None, false),
+        (None, Some(8), true),
+        (None, Some(7), false),
+    ] {
+        let client = Arc::new(ChatBackendFixture::default());
+        let item = message(serde_json::from_value(send_input()).unwrap());
+        *client.response_override.lock().unwrap() = Some(ChatWorkerResponse::Messages {
+            page: fixture_page("subject-fixture", vec![item]),
+        });
+        let result =
+            crate::subjektiv::test_connection(client.clone()).chat(ChatWorkerOperation::Read {
+                conversation_id: "conversation-1".into(),
+                query: ChatMessagePageQuery {
+                    after_sequence: after,
+                    before_sequence: before,
+                    limit: Some(1),
+                },
+            });
+        if expected {
+            assert!(
+                matches!(result, Ok(ChatWorkerResponse::Messages { page }) if page.messages.len() == 1)
+            );
+        } else {
+            assert!(matches!(
+                result,
+                Err(crate::subjektiv::SubjektivHostError::OperationResponseMismatch)
+            ));
+        }
+        assert_eq!(client.chat_requests().len(), 1);
+    }
 }
