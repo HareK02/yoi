@@ -908,6 +908,8 @@ mod tests {
         failure_fingerprint: Mutex<Option<String>>,
         ready_snapshot: Mutex<Option<String>>,
         memory_body: Option<String>,
+        empty_memory: bool,
+        generation_id: Option<String>,
         publish_response: Mutex<Option<Result<WorkspaceResponse, WorkspaceClientError>>>,
     }
 
@@ -934,6 +936,8 @@ mod tests {
                 failure_fingerprint: Mutex::new(None),
                 ready_snapshot: Mutex::new(None),
                 memory_body: None,
+                empty_memory: false,
+                generation_id: None,
                 publish_response: Mutex::new(None),
             }
         }
@@ -989,8 +993,9 @@ mod tests {
             if request.path.ends_with("/workers/self/backend-job-result") {
                 assert!(
                     self.publish_calls.load(Ordering::SeqCst) > 0
-                        || !self.failure_reasons.lock().unwrap().is_empty(),
-                    "result must follow publication or recorded failure"
+                        || !self.failure_reasons.lock().unwrap().is_empty()
+                        || self.ready_snapshot.lock().unwrap().is_some(),
+                    "result must follow publication, recorded failure, or a current snapshot"
                 );
                 let mut results = self.job_results.lock().unwrap();
                 if let Some(body) = request.body {
@@ -1013,12 +1018,19 @@ mod tests {
             match request.operation {
                 server_api::SubjektivMemoryBackendOperation::PrepareSurface(_) => {
                     let call = self.prepare_calls.fetch_add(1, Ordering::SeqCst) + 1;
-                    let mut prepared =
-                        generation(self.input_token_budget, vec![material("memory-1", 32)]);
+                    let materials = if self.empty_memory {
+                        Vec::new()
+                    } else {
+                        vec![material("memory-1", 32)]
+                    };
+                    let mut prepared = generation(self.input_token_budget, materials);
                     if let Some(body) = &self.memory_body {
                         prepared.materials[0].body_md = body.clone();
                     }
-                    prepared.generation_id = format!("generation-{call}");
+                    prepared.generation_id = self
+                        .generation_id
+                        .clone()
+                        .unwrap_or_else(|| format!("generation-{call}"));
                     prepared.memory_fingerprint = self.fingerprint(call);
                     prepared.current_snapshot_id = self.ready_snapshot.lock().unwrap().clone();
                     Ok(Self::response(
@@ -1026,7 +1038,7 @@ mod tests {
                     ))
                 }
                 server_api::SubjektivMemoryBackendOperation::PublishSurface(input) => {
-                    assert_eq!(input.points.len(), 1);
+                    assert_eq!(input.points.len(), usize::from(!self.empty_memory));
                     let call = self.publish_calls.fetch_add(1, Ordering::SeqCst) + 1;
                     if let Some(response) = self.publish_response.lock().unwrap().take() {
                         return response;
@@ -1043,7 +1055,7 @@ mod tests {
                             server_api::SubjektivSurfacePublishResponse {
                                 snapshot_id: format!("surface-{call}"),
                                 built_from_memory_fingerprint: self.fingerprint(call),
-                                empty: false,
+                                empty: input.points.is_empty(),
                             },
                         ),
                     ))
@@ -2063,6 +2075,13 @@ permission = "write"
         assert!(workspace.failure_reasons.lock().unwrap().is_empty());
     }
     fn job_result_tool(workspace: Arc<SurfaceWorkspaceClient>) -> Arc<dyn agen::tool::Tool> {
+        job_result_tool_with_editor_calls(workspace, Arc::new(AtomicUsize::new(0)))
+    }
+
+    fn job_result_tool_with_editor_calls(
+        workspace: Arc<SurfaceWorkspaceClient>,
+        editor_calls: Arc<AtomicUsize>,
+    ) -> Arc<dyn agen::tool::Tool> {
         *workspace.failure_status.lock().unwrap() = "failed_confirmed".into();
         let mut pending = Vec::new();
         let mut hooks = crate::hook::HookRegistryBuilder::default();
@@ -2073,11 +2092,97 @@ permission = "write"
                     workspace.seal.path(),
                 )
                 .with_surface(SubjektivSurfaceLifecycleFeature {
-                    task: test_task(workspace, Arc::new(AtomicUsize::new(0))),
+                    task: test_task(workspace, editor_calls),
                 }),
             )
             .install_into_pending(&mut pending, &mut hooks);
         pending.remove(0)().1
+    }
+
+    #[tokio::test]
+    async fn job_requires_usable_surface_preparation_references() {
+        for (generation_id, fingerprint, snapshot_id, expected) in [
+            ("generation-1", "memory-set-1", "surface-current", true),
+            ("", "memory-set-1", "surface-current", false),
+            (" ", "memory-set-1", "surface-current", false),
+            ("generation-1", "", "surface-current", false),
+            ("generation-1", " ", "surface-current", false),
+            ("generation-1", "memory-set-1", "", false),
+            ("generation-1", "memory-set-1", " ", false),
+        ] {
+            let workspace = Arc::new(SurfaceWorkspaceClient {
+                generation_id: Some(generation_id.into()),
+                ..SurfaceWorkspaceClient::new(0)
+            });
+            *workspace.current_fingerprint.lock().unwrap() = Some(fingerprint.into());
+            *workspace.ready_snapshot.lock().unwrap() = Some(snapshot_id.into());
+            let editor_calls = Arc::new(AtomicUsize::new(0));
+            let tool = job_result_tool_with_editor_calls(workspace.clone(), editor_calls.clone());
+            let result = tool
+                .execute(CORRECT_RESULT, agen::tool::ToolExecutionContext::direct())
+                .await;
+            let results = workspace.job_results.lock().unwrap();
+            if expected {
+                result.unwrap();
+                assert_eq!(results.len(), 1);
+                assert_eq!(results[0]["result"]["surface"]["snapshot_id"], snapshot_id);
+            } else {
+                assert!(
+                    result
+                        .unwrap_err()
+                        .to_string()
+                        .contains("No outcome confirmed")
+                );
+                assert!(results.is_empty());
+            }
+            assert_eq!(workspace.prepare_calls.load(Ordering::SeqCst), 1);
+            assert_eq!(editor_calls.load(Ordering::SeqCst), 0);
+            assert_eq!(workspace.publish_calls.load(Ordering::SeqCst), 0);
+            assert!(workspace.failure_reasons.lock().unwrap().is_empty());
+        }
+    }
+
+    #[tokio::test]
+    async fn job_requires_publication_empty_flag_to_match_submitted_points() {
+        for empty_memory in [false, true] {
+            for empty in [false, true] {
+                let workspace = Arc::new(SurfaceWorkspaceClient {
+                    empty_memory,
+                    ..SurfaceWorkspaceClient::new(0)
+                });
+                *workspace.publish_response.lock().unwrap() =
+                    Some(Ok(SurfaceWorkspaceClient::response(
+                        server_api::SubjektivMemoryBackendResponse::SurfacePublished(
+                            server_api::SubjektivSurfacePublishResponse {
+                                snapshot_id: "surface-1".into(),
+                                built_from_memory_fingerprint: "memory-set-1".into(),
+                                empty,
+                            },
+                        ),
+                    )));
+                let tool = job_result_tool(workspace.clone());
+                let result = tool
+                    .execute(CORRECT_RESULT, agen::tool::ToolExecutionContext::direct())
+                    .await;
+                let results = workspace.job_results.lock().unwrap();
+                if empty == empty_memory {
+                    result.unwrap();
+                    assert_eq!(results.len(), 1);
+                    assert_eq!(results[0]["result"]["surface"]["snapshot_id"], "surface-1");
+                } else {
+                    assert!(
+                        result
+                            .unwrap_err()
+                            .to_string()
+                            .contains("No outcome confirmed")
+                    );
+                    assert!(results.is_empty());
+                }
+                assert_eq!(workspace.prepare_calls.load(Ordering::SeqCst), 1);
+                assert_eq!(workspace.publish_calls.load(Ordering::SeqCst), 1);
+                assert!(workspace.failure_reasons.lock().unwrap().is_empty());
+            }
+        }
     }
 
     const CORRECT_RESULT: &str =

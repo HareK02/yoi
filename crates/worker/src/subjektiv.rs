@@ -709,7 +709,9 @@ enum MemoryResponseBinding {
     ReadCandidate(String),
     DecideCandidate(CandidateDecisionBinding),
     PrepareSurface,
-    PublishSurface,
+    PublishSurface {
+        points_empty: bool,
+    },
     FailSurface,
 }
 
@@ -742,7 +744,9 @@ impl MemoryResponseBinding {
             O::ReadCandidate(r) => Self::ReadCandidate(r.candidate_id.clone()),
             O::DecideCandidate(r) => Self::DecideCandidate(CandidateDecisionBinding::from(r)),
             O::PrepareSurface(_) => Self::PrepareSurface,
-            O::PublishSurface(_) => Self::PublishSurface,
+            O::PublishSurface(r) => Self::PublishSurface {
+                points_empty: r.points.is_empty(),
+            },
             O::FailSurface(_) => Self::FailSurface,
         }
     }
@@ -754,9 +758,17 @@ impl MemoryResponseBinding {
             | (Self::ResidentContext, R::ResidentContext(_))
             | (Self::Query, R::Query(_))
             | (Self::ListCandidates, R::Candidates(_))
-            | (Self::PrepareSurface, R::SurfacePrepared(_))
-            | (Self::PublishSurface, R::SurfacePublished(_))
             | (Self::FailSurface, R::SurfaceFailed(_)) => true,
+            (Self::PrepareSurface, R::SurfacePrepared(r)) => {
+                !r.generation_id.trim().is_empty()
+                    && !r.memory_fingerprint.trim().is_empty()
+                    && r.current_snapshot_id
+                        .as_deref()
+                        .is_none_or(|id| !id.trim().is_empty())
+            }
+            (Self::PublishSurface { points_empty }, R::SurfacePublished(r)) => {
+                r.empty == *points_empty
+            }
             (Self::Read(memory, change), R::Read(r)) => {
                 r.memory_id == *memory && change.as_ref().is_none_or(|id| r.change_id == *id)
             }
