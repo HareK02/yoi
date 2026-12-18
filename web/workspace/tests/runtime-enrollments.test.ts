@@ -231,3 +231,32 @@ Deno.test("enrollment transport and server failures never become successful list
     );
   }
 });
+
+Deno.test("known approval keeps follow-up failure distinct from an unconfirmed decision", async () => {
+  const submitted = parseRuntimeEnrollment(enrollment(), workspaceId);
+  const partial = {
+    ...submitted,
+    state: "approved",
+    binding_id: "binding-one",
+    binding_current: true,
+    follow_up: "local_registration_failed",
+  };
+  const decision = await decideRuntimeEnrollment(
+    workspaceId,
+    submitted,
+    "approve",
+    () => Promise.resolve(Response.json(partial)),
+  );
+  assertEquals(decision.state, "approved");
+  assertEquals(decision.follow_up, "local_registration_failed");
+  assertEquals(decision.connection_test, null);
+  assertThrows(() =>
+    parseRuntimeEnrollment({ ...partial, follow_up: "unexpected" }, workspaceId)
+  );
+  assertThrows(() =>
+    parseRuntimeEnrollment(
+      { ...submitted, follow_up: partial.follow_up },
+      workspaceId,
+    )
+  );
+});

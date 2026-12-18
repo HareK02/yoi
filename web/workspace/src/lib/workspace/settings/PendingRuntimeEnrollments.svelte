@@ -73,6 +73,10 @@
       rows = rows.filter((row) => row.enrollment.enrollment_id !== result.enrollment_id);
       if (result.state === 'rejected') {
         notice = 'Enrollment rejected. No binding was created.';
+      } else if (result.follow_up === 'local_registration_failed') {
+        notice = 'Enrollment approved, but local registration did not finish. Inspect the Runtime before continuing.';
+      } else if (result.follow_up) {
+        notice = 'Enrollment approved, but the current Runtime could not be confirmed. Inspect the Runtime before continuing.';
       } else if (!result.binding_current) {
         notice = 'Enrollment approved, but its binding is no longer current. Inspect the Runtime before continuing.';
       } else if (!result.connection_test) {

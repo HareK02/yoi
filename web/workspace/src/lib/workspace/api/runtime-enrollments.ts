@@ -62,6 +62,7 @@ export function parseRuntimeEnrollment(
   keys(item, ["enrollment_id", "intent", "state", "binding_current"], [
     "binding_id",
     "connection_test",
+    "follow_up",
   ]);
   const intent = record(item.intent);
   keys(intent, [
@@ -93,6 +94,14 @@ export function parseRuntimeEnrollment(
       connectionTest.binding_id !== bindingId ||
       connectionTest.runtime_id !== bundle.identity_id || !item.binding_current)
   ) invalid();
+  const followUp = item.follow_up;
+  if (
+    followUp != null &&
+    (item.state !== "approved" || !item.binding_current || connectionTest ||
+      (followUp !== "binding_observation_unavailable" &&
+        followUp !== "local_registration_failed" &&
+        followUp !== "connection_observation_unavailable"))
+  ) invalid();
   return {
     enrollment_id: text(item.enrollment_id),
     intent: {
@@ -110,6 +119,7 @@ export function parseRuntimeEnrollment(
     binding_id: bindingId,
     binding_current: item.binding_current,
     connection_test: connectionTest,
+    ...(followUp == null ? {} : { follow_up: followUp }),
   };
 }
 

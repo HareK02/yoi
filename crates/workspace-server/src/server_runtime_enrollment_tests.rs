@@ -633,10 +633,11 @@ async fn submit_outcome_fixture(
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn post_commit_enrollment_failures_leave_a_signed_status_receipt() {
+async fn post_commit_enrollment_failures_preserve_decision_and_signed_status() {
     for fault in [
         RuntimeOutcomeFault::EnrollmentBindingRead,
         RuntimeOutcomeFault::LocalRegistration,
+        RuntimeOutcomeFault::EnrollmentStatusObservation,
     ] {
         let (_dir, api, app, owner) = enrollment_fixture_with_fault(Some(fault)).await;
         let runtime = RuntimeIdentityMaterial::generate("enrollment-outcome").unwrap();
@@ -650,9 +651,21 @@ async fn post_commit_enrollment_failures_leave_a_signed_status_receipt() {
             serde_json::json!({"decision": "approve"}),
         )
         .await;
-        // Existing HTTP projection loses the committed result in both cases.
-        assert_eq!(code, StatusCode::INTERNAL_SERVER_ERROR);
-        assert!(body.get("state").is_none());
+        assert_eq!(code, StatusCode::OK);
+        assert_eq!(body["state"], "approved");
+        let decided: RuntimeEnrollment = serde_json::from_value(body).unwrap();
+        assert_eq!(decided.enrollment_id, pending.enrollment_id);
+        assert_eq!(
+            decided.follow_up,
+            match fault {
+                RuntimeOutcomeFault::EnrollmentBindingRead =>
+                    Some(server_api::RuntimeEnrollmentFollowUp::BindingObservationUnavailable),
+                RuntimeOutcomeFault::LocalRegistration =>
+                    Some(server_api::RuntimeEnrollmentFollowUp::LocalRegistrationFailed),
+                _ => None,
+            }
+        );
+        assert!(decided.connection_test.is_none());
         let (code, body) = enrollment_http(
             &app,
             Method::POST,
@@ -676,13 +689,21 @@ async fn post_commit_enrollment_failures_leave_a_signed_status_receipt() {
             Some(binding.binding_id.as_str())
         );
         assert!(approved.binding_current);
+        assert_eq!(approved.binding_id, decided.binding_id);
+        if fault == RuntimeOutcomeFault::EnrollmentStatusObservation {
+            assert_eq!(
+                approved.follow_up,
+                Some(server_api::RuntimeEnrollmentFollowUp::BindingObservationUnavailable)
+            );
+            assert!(approved.connection_test.is_none());
+        }
         // Publication can get as far as the local expectation without registering a client.
         assert_eq!(
             api.runtime_binding_expectations
                 .read()
                 .unwrap()
                 .contains_key(&(api.workspace_id().to_owned(), runtime.identity_id.clone(),)),
-            fault == RuntimeOutcomeFault::LocalRegistration,
+            fault != RuntimeOutcomeFault::EnrollmentBindingRead,
         );
     }
 }
@@ -748,7 +769,7 @@ async fn enrollment_fingerprint_conflict_does_not_disclose_the_other_binding() {
 // Each branch sends at most one revoke. The fault affects the observation, not
 // the existing owner/CAS/audit checks. The no-fault branches are the controls.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn revoke_observation_failures_can_hide_commit_or_stale_refusal() {
+async fn revoke_observation_failures_preserve_commit_or_stale_refusal() {
     for (stale, fault) in [
         (false, None),
         (false, Some(RuntimeOutcomeFault::RevocationDetail)),
@@ -781,16 +802,23 @@ async fn revoke_observation_failures_can_hide_commit_or_stale_refusal() {
             serde_json::json!({"expected_binding_id": if stale { "superseded-fixture-binding" } else { original_id }}),
         ).await;
         match (stale, fault) {
-            (_, Some(_)) => {
+            (false, Some(_)) => {
                 assert_eq!(code, StatusCode::INTERNAL_SERVER_ERROR);
+                assert_eq!(
+                    body["error"],
+                    "runtime_revocation_confirmed_observation_unavailable"
+                );
                 assert!(body.get("trust_key").is_none());
-                assert!(body.get("current_binding_id").is_none());
-                assert_ne!(body["error"], "stale_binding");
             }
-            (true, None) => {
+            (true, _) => {
                 assert_eq!(code, StatusCode::CONFLICT);
                 assert_eq!(body["error"], "stale_binding");
-                assert_eq!(body["current_binding_id"], original_id);
+                if fault.is_none() {
+                    assert_eq!(body["current_binding_id"], original_id);
+                } else {
+                    assert!(body.get("current_binding_id").is_none());
+                    assert!(body.get("current_fingerprint").is_none());
+                }
             }
             (false, None) => {
                 assert_eq!(code, StatusCode::OK);
@@ -930,9 +958,22 @@ async fn manual_registration_failures_leave_the_committed_binding_observable() {
                     canonical.binding_id
                 );
             }
-            Some(_) => {
+            Some(fault) => {
                 assert_eq!(code, StatusCode::INTERNAL_SERVER_ERROR);
+                assert_eq!(
+                    body["error"],
+                    if fault == RuntimeOutcomeFault::LocalRegistration {
+                        "runtime_registration_saved_local_registration_failed"
+                    } else {
+                        "runtime_registration_saved_observation_unavailable"
+                    }
+                );
                 assert!(body.get("management").is_none());
+                assert!(
+                    !body
+                        .to_string()
+                        .contains("synthetic Runtime outcome boundary failure")
+                );
             }
         }
     }

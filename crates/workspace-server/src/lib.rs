@@ -100,6 +100,23 @@ use worker_runtime::identity::RuntimeWorkerRef;
 
 pub type Result<T> = std::result::Result<T, Error>;
 
+/// A known Runtime mutation outcome whose subsequent work could not finish.
+#[derive(Debug, thiserror::Error)]
+pub enum RuntimeMutationFollowUpFailure {
+    #[error(
+        "Runtime registration was saved, but local registration did not finish. Inspect the current Runtime before any new change."
+    )]
+    LocalRegistration,
+    #[error(
+        "Runtime registration was saved, but current Runtime details could not be confirmed. Inspect the current Runtime before any new change."
+    )]
+    RegistrationObservation,
+    #[error(
+        "Workspace Runtime trust revocation is confirmed, but current Runtime details could not be confirmed. Inspect the current Runtime before any new change."
+    )]
+    RevocationObservation,
+}
+
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
     #[error("io error: {0}")]
@@ -256,6 +273,8 @@ pub enum Error {
     },
     #[error("Runtime public key fingerprint is already bound in this Workspace: {fingerprint}")]
     RuntimeBindingFingerprintConflict { fingerprint: String },
+    #[error(transparent)]
+    RuntimeMutationFollowUp(#[from] RuntimeMutationFollowUpFailure),
     #[error("Runtime binding was not found for {runtime_id}")]
     RuntimeBindingNotFound { runtime_id: String },
     #[error(

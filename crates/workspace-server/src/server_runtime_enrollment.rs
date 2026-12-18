@@ -26,7 +26,8 @@ use super::*;
 use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
 use server_api::{
     RuntimeEnrollment, RuntimeEnrollmentDecision, RuntimeEnrollmentDecisionRequest,
-    RuntimeEnrollmentListResponse, RuntimeEnrollmentState, SignedRuntimeEnrollmentRequest,
+    RuntimeEnrollmentFollowUp, RuntimeEnrollmentListResponse, RuntimeEnrollmentState,
+    SignedRuntimeEnrollmentRequest,
 };
 
 const MAX_ENROLLMENT_BODY: usize = 8 * 1024;
@@ -268,30 +269,60 @@ pub(super) async fn status(
             Ok::<_, ApiError>(enrollment)
         })
         .await?;
-    if enrollment.state == RuntimeEnrollmentState::Approved && enrollment.binding_current {
-        let binding = api
-            .store
-            .get_workspace_runtime_binding(
-                &path.workspace_id,
-                &enrollment.intent.public_bundle.identity_id,
-            )
-            .await?
-            .filter(|binding| {
-                binding.revoked_at.is_none()
-                    && Some(&binding.binding_id) == enrollment.binding_id.as_ref()
-            })
-            .ok_or_else(|| {
-                Error::RuntimeBindingConflict(
-                    "enrolled Runtime binding changed before connection test".to_owned(),
-                )
-            })?;
-        let Json(test) = test_runtime_connection_binding(&api, binding).await?;
-        // The observation is bound to the exact enrollment's binding, not a later replacement.
-        if Some(&test.binding_id) == enrollment.binding_id.as_ref() {
-            enrollment.connection_test = Some(test);
+    if enrollment.binding_current {
+        // The enrollment receipt and the attempt to observe its exact live binding are
+        // separate. An observational failure cannot turn a saved approval into an error.
+        match observe_enrollment_connection(&api, &enrollment).await {
+            Ok(Some(test)) => enrollment.connection_test = Some(test),
+            Ok(None) => enrollment.binding_current = false,
+            Err(follow_up) => enrollment.follow_up = Some(follow_up),
         }
     }
     Ok(Json(enrollment))
+}
+
+async fn current_enrollment_binding(
+    api: &WorkspaceApi,
+    enrollment: &RuntimeEnrollment,
+) -> Result<Option<WorkspaceRuntimeBinding>> {
+    Ok(api
+        .store
+        .get_workspace_runtime_binding(
+            api.workspace_id(),
+            &enrollment.intent.public_bundle.identity_id,
+        )
+        .await?
+        .filter(|binding| {
+            binding.revoked_at.is_none()
+                && Some(&binding.binding_id) == enrollment.binding_id.as_ref()
+        }))
+}
+
+async fn observe_enrollment_connection(
+    api: &WorkspaceApi,
+    enrollment: &RuntimeEnrollment,
+) -> std::result::Result<Option<RuntimeConnectionTestResponse>, RuntimeEnrollmentFollowUp> {
+    let binding_unavailable = RuntimeEnrollmentFollowUp::BindingObservationUnavailable;
+    #[cfg(test)]
+    api.runtime_outcome_checkpoint(RuntimeOutcomeFault::EnrollmentStatusObservation)
+        .map_err(|_| binding_unavailable)?;
+    let Some(binding) = current_enrollment_binding(api, enrollment)
+        .await
+        .map_err(|_| binding_unavailable)?
+    else {
+        return Ok(None);
+    };
+    match test_runtime_connection_binding(api, binding).await {
+        Ok(Json(test)) if Some(&test.binding_id) == enrollment.binding_id.as_ref() => {
+            Ok(Some(test))
+        }
+        // The check fences both sides of the ping. Never publish a result for a successor.
+        Err(ApiError {
+            error: Error::RuntimeBindingConflict(_),
+            ..
+        }) => Ok(None),
+        _ => Err(RuntimeEnrollmentFollowUp::ConnectionObservationUnavailable),
+    }
 }
 
 pub(super) async fn list(
@@ -413,7 +444,7 @@ pub(super) async fn decide(
         let store = mutation_api.config_store.clone();
         let workspace_id = path.workspace_id.clone();
         let id = path.enrollment_id.clone();
-        let enrollment = mutation_api
+        let mut enrollment = mutation_api
             .store
             .db_executor()
             .run(move || {
@@ -429,21 +460,25 @@ pub(super) async fn decide(
             })
             .await?;
         if enrollment.binding_current {
-            #[cfg(test)]
-            mutation_api.runtime_outcome_checkpoint(RuntimeOutcomeFault::EnrollmentBindingRead)?;
-            if let Some(binding) = mutation_api
-                .store
-                .get_workspace_runtime_binding(
-                    &path.workspace_id,
-                    &enrollment.intent.public_bundle.identity_id,
-                )
-                .await?
-                .filter(|binding| {
-                    Some(&binding.binding_id) == enrollment.binding_id.as_ref()
-                        && binding.revoked_at.is_none()
-                })
-            {
-                publish_workspace_runtime_binding(&mutation_api, binding)?;
+            let current = async {
+                #[cfg(test)]
+                mutation_api
+                    .runtime_outcome_checkpoint(RuntimeOutcomeFault::EnrollmentBindingRead)?;
+                current_enrollment_binding(&mutation_api, &enrollment).await
+            }
+            .await;
+            match current {
+                Ok(Some(binding)) => {
+                    if publish_workspace_runtime_binding(&mutation_api, binding).is_err() {
+                        enrollment.follow_up =
+                            Some(RuntimeEnrollmentFollowUp::LocalRegistrationFailed);
+                    }
+                }
+                Ok(None) => enrollment.binding_current = false,
+                Err(_) => {
+                    enrollment.follow_up =
+                        Some(RuntimeEnrollmentFollowUp::BindingObservationUnavailable)
+                }
             }
         }
         Ok(Json(enrollment))

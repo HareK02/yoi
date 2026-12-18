@@ -10952,8 +10952,21 @@ pub struct RuntimeEnrollment {
     pub intent: RuntimeEnrollmentIntent,
     pub state: RuntimeEnrollmentState,
     pub binding_id: Option<String>,
+    /// The last successful binding observation, not a promise of continued authority.
     pub binding_current: bool,
     pub connection_test: Option<RuntimeConnectionTestResponse>,
+    /// A later step failed; the enrollment decision is still authoritative.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub follow_up: Option<RuntimeEnrollmentFollowUp>,
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, JsonSchema)]
+#[cfg_attr(feature = "typescript", derive(ts_rs::TS))]
+#[serde(rename_all = "snake_case")]
+pub enum RuntimeEnrollmentFollowUp {
+    BindingObservationUnavailable,
+    LocalRegistrationFailed,
+    ConnectionObservationUnavailable,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, JsonSchema)]

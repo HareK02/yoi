@@ -12,9 +12,10 @@ use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use serde::{Deserialize, Serialize};
 use server_api::{
-    RuntimeConnectionTestStatus, RuntimeEnrollment, RuntimeEnrollmentIntent,
-    RuntimeEnrollmentState, RuntimePublicIdentityBundle, SignedRuntimeEnrollmentRequest,
-    WorkspacePublicIdentityBundle, runtime_enrollment_id, runtime_enrollment_signing_bytes,
+    RuntimeConnectionTestStatus, RuntimeEnrollment, RuntimeEnrollmentFollowUp,
+    RuntimeEnrollmentIntent, RuntimeEnrollmentState, RuntimePublicIdentityBundle,
+    SignedRuntimeEnrollmentRequest, WorkspacePublicIdentityBundle, runtime_enrollment_id,
+    runtime_enrollment_signing_bytes,
 };
 use sha2::{Digest, Sha256};
 use url::Url;
@@ -482,7 +483,20 @@ fn describe(enrollment: &RuntimeEnrollment, output: &mut impl Write) -> Result<(
         )?,
         RuntimeEnrollmentState::Approved => {
             writeln!(output, "Request approved by Workspace owner.")?;
-            if !enrollment.binding_current {
+            if let Some(follow_up) = enrollment.follow_up {
+                let unavailable = match follow_up {
+                    RuntimeEnrollmentFollowUp::BindingObservationUnavailable => {
+                        "Current binding could not be confirmed."
+                    }
+                    RuntimeEnrollmentFollowUp::ConnectionObservationUnavailable => {
+                        "Connection observation could not be completed."
+                    }
+                    RuntimeEnrollmentFollowUp::LocalRegistrationFailed => {
+                        "Local registration did not finish."
+                    }
+                };
+                writeln!(output, "{unavailable} Connection is NOT confirmed.")?;
+            } else if !enrollment.binding_current {
                 writeln!(
                     output,
                     "Approved binding is no longer current/active. NOT connected; use Workspace settings to resolve replacement or revocation explicitly."
@@ -598,6 +612,7 @@ mod tests {
                         binding_id: None,
                         binding_current: false,
                         connection_test: None,
+                        follow_up: None,
                     })
                     .into_response()
                 }
@@ -811,6 +826,7 @@ mod tests {
             binding_id: Some("old-binding".into()),
             binding_current: false,
             connection_test: None,
+            follow_up: None,
         };
         let mut output = Vec::new();
         describe(&enrollment, &mut output).unwrap();
