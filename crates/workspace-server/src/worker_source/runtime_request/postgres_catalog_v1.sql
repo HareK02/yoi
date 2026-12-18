@@ -29,3 +29,14 @@ CREATE INDEX workspace_deletion_operations_workspace_recent
 CREATE INDEX workspace_deletion_operations_resumable
     ON workspace_deletion_operations(created_at COLLATE "C", operation_id COLLATE "C")
     WHERE state IN ('queued', 'running');
+
+-- Existing sessions participate in current credential resolution. Session
+-- issuance and passkey ceremonies are not provided by validation mode.
+CREATE TABLE browser_sessions (
+    session_id TEXT PRIMARY KEY,
+    token_hash TEXT NOT NULL UNIQUE,
+    user_id TEXT NOT NULL REFERENCES users(user_id) ON DELETE CASCADE,
+    created_at TEXT NOT NULL,
+    expires_at TEXT NOT NULL,
+    revoked_at TEXT
+);

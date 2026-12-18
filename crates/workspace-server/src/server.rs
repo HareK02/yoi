@@ -5027,14 +5027,15 @@ pub async fn build_workspace_server_router(
     Ok(workspace_server_router(api))
 }
 
+#[path = "catalog_hosting_routes.rs"]
+mod catalog_hosting_routes;
+
 fn workspace_server_router(api: WorkspaceServerApi) -> Router {
     let contract_service = ServerApiContractService::Server(api.clone());
     let catalog = Router::new()
         .fallback(dispatch_workspace_request)
         .with_state(api.clone())
-        .merge(server_api::server_api_axum::health(Arc::new(
-            contract_service.clone(),
-        )))
+        .merge(catalog_hosting_routes::health_router())
         .merge(generated_auth_contract_router(contract_service.clone()))
         .merge(generated_workspace_catalog_contract_router(
             contract_service,
@@ -8383,7 +8384,6 @@ fn generated_auth_contract_router(service: ServerApiContractService) -> Router {
             service.clone(),
         ))
         .merge(server_api::server_api_axum::hosting_activation_code_reissue(service.clone()))
-        .merge(server_api::server_api_axum::hosting_access(service.clone()))
         .merge(server_api::server_api_axum::hosting_settings(
             service.clone(),
         ))
@@ -8435,6 +8435,10 @@ fn generated_auth_contract_router(service: ServerApiContractService) -> Router {
         .merge(server_api::server_api_axum::auth_device_login_poll(service))
         .merge(origin_context)
         .merge(actor_context)
+        .merge(catalog_hosting_routes::access_router(
+            catalog_hosting_routes::HostingAccessStore::Current(auth_api.store.clone()),
+            cookie_name.clone(),
+        ))
         .layer(middleware::from_fn(attach_server_origin_context))
         .layer(middleware::from_fn_with_state(
             auth_api,
@@ -9555,9 +9559,7 @@ impl server_api::ServerApi for ServerApiContractService {
     async fn health(
         &self,
     ) -> std::result::Result<server_api::HealthResponse, server_api::RepositoryApiError> {
-        Ok(server_api::HealthResponse {
-            status: "ok".to_string(),
-        })
+        Ok(catalog_hosting_routes::health())
     }
 
     async fn auth_config(
@@ -9591,16 +9593,17 @@ impl server_api::ServerApi for ServerApiContractService {
         context: server_api::ServerRequestContext,
     ) -> std::result::Result<server_api::HostingAccess, server_api::RepositoryApiError> {
         let api = self.auth_api();
-        api.store
-            .db_executor()
-            .run(move || {
-                let actor = live_hosting_actor(&api, &context, false)?;
-                Ok::<_, ApiError>(server_api::HostingAccess {
-                    is_admin: api.store.is_hosting_admin(&actor.user_id)?,
-                })
-            })
-            .await
-            .map_err(ApiError::into_repository_api_error)
+        let headers = contract_request_headers(&context).map_err(|error| {
+            ApiError::from(Error::WorkspacePermissionDenied(error.message))
+                .into_repository_api_error()
+        })?;
+        catalog_hosting_routes::lookup_hosting_access(
+            catalog_hosting_routes::HostingAccessStore::Current(api.store),
+            &headers,
+            auth_cookie_name(&api.config),
+        )
+        .await
+        .map_err(ApiError::into_repository_api_error)
     }
 
     async fn hosting_settings(
@@ -16383,13 +16386,69 @@ where
     let api = WorkspaceServerApi::new(template, store);
     api.preload().await?;
     api.recover_workspace_deletions().await?;
-    let result = axum::serve(listener, workspace_server_router(api.clone()))
-        .with_graceful_shutdown(shutdown)
-        .await;
+    let result = run_catalog_http(listener, workspace_server_router(api.clone()), shutdown).await;
     let storage_result = api.shutdown_feature_storage().await;
     result?;
     storage_result?;
     Ok(())
+}
+
+async fn run_catalog_http<F>(listener: TcpListener, router: Router, shutdown: F) -> Result<()>
+where
+    F: std::future::Future<Output = ()> + Send + 'static,
+{
+    axum::serve(listener, router)
+        .with_graceful_shutdown(shutdown)
+        .await?;
+    Ok(())
+}
+
+/// Internal product composition for the migrated catalog slice only.
+#[cfg(all(unix, feature = "postgres-catalog-validation"))]
+#[doc(hidden)]
+pub async fn serve_postgres_catalog_validation<F>(
+    catalog: crate::worker_source::PostgresCatalog,
+    listener: TcpListener,
+    shutdown: F,
+) -> Result<()>
+where
+    F: std::future::Future<Output = ()> + Send + 'static,
+{
+    let address = listener.local_addr()?;
+    if !address.ip().is_loopback() {
+        return Err(Error::Config(
+            "catalog validation requires a loopback listener".into(),
+        ));
+    }
+    let workspaces = catalog.list_workspaces().await?;
+    let mut sources = Vec::new();
+    for workspace in &workspaces {
+        let bindings = catalog
+            .list_startup_bindings(&workspace.workspace_id)
+            .await?;
+        crate::hosts::merge_workspace_runtime_bindings(&mut sources, bindings)
+            .map_err(|error| Error::Config(error.to_string()))?;
+    }
+    // Read the durable queue even in an empty catalog. Do not report that
+    // tasks were recovered or modify their state without the real executor.
+    let deletion_ids = catalog.resumable_workspace_deletion_operation_ids().await?;
+    if !deletion_ids.is_empty() {
+        return Err(Error::Config(
+            "PostgreSQL Workspace deletion execution is not available".into(),
+        ));
+    }
+    if !workspaces.is_empty() {
+        return Err(Error::Config(
+            "PostgreSQL Workspace startup is not available".into(),
+        ));
+    }
+    let router =
+        catalog_hosting_routes::health_router().merge(catalog_hosting_routes::access_router(
+            catalog_hosting_routes::HostingAccessStore::Postgres(Arc::new(catalog)),
+            crate::config::DEFAULT_AUTH_COOKIE_NAME.into(),
+        ));
+    eprintln!("yoi-server: catalog validation listening on http://{address}");
+    run_catalog_http(listener, router, shutdown).await
 }
 
 pub async fn serve_workspace_catalog(

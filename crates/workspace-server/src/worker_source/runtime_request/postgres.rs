@@ -11,6 +11,9 @@ mod activation;
 mod binding;
 #[path = "postgres_catalog.rs"]
 pub(super) mod catalog;
+#[cfg(feature = "postgres-catalog-validation")]
+#[path = "postgres_hosting_access.rs"]
+mod hosting_access;
 #[path = "postgres_membership.rs"]
 mod membership;
 
@@ -48,6 +51,7 @@ struct PgPool {
     config: Config,
     slots: Semaphore,
     idle: Mutex<Vec<PgSession>>,
+    catalog_identity: Option<String>,
     budget: Duration,
 }
 
@@ -119,6 +123,7 @@ impl PgPool {
             config,
             slots: Semaphore::new(capacity),
             idle: Mutex::new(Vec::new()),
+            catalog_identity: None,
             budget,
         })
     }
@@ -145,6 +150,9 @@ impl PgPool {
                 session.client.batch_execute(&format!(
                     "SET statement_timeout = '{ms}ms'; SET idle_in_transaction_session_timeout = '{ms}ms'"
                 )).await.map_err(unavailable)?;
+                if let Some(expected_id) = &self.catalog_identity {
+                    catalog::check_catalog(&session.client, expected_id).await?;
+                }
                 Ok::<_, Error>(session)
             }).await.map_err(|_| Error::DbExecutorUnavailable)??,
         };

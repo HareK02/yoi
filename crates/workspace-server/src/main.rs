@@ -3,6 +3,9 @@ use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::sync::Arc;
 
+#[cfg(all(unix, feature = "postgres-catalog-validation"))]
+mod catalog_validation_cli;
+
 use chrono::Utc;
 use tokio::net::TcpListener;
 use yoi_workspace_server::hosts::{RemoteRuntimeConfig, merge_workspace_runtime_bindings};
@@ -29,6 +32,8 @@ enum Command {
 struct ServeOptions {
     listen: Option<SocketAddr>,
     config: Option<PathBuf>,
+    catalog_validation: Option<PathBuf>,
+    initialize_empty_catalog: bool,
 }
 
 #[derive(Debug)]
@@ -50,6 +55,7 @@ struct HostingAdminOptions {
     handle: String,
     create_user: bool,
     database: Option<PathBuf>,
+    catalog_validation: Option<PathBuf>,
 }
 
 #[derive(Debug)]
@@ -93,7 +99,7 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
         Command::InitConfig { path } => run_init_config(path),
         Command::Migrate(options) => run_migrate(options),
         Command::BootstrapAuth(options) => run_bootstrap_auth(options),
-        Command::HostingAdmin(options) => run_hosting_admin(options),
+        Command::HostingAdmin(options) => run_hosting_admin(options).await,
         Command::Skills(command) => run_skills(command),
         Command::Help => Ok(()),
     }
@@ -235,12 +241,29 @@ fn open_sqlite_server_catalog(
     Ok(SqliteWorkspaceStore::open(database_path)?)
 }
 
-fn run_hosting_admin(options: HostingAdminOptions) -> Result<(), Box<dyn std::error::Error>> {
-    let database_path = options
-        .database
-        .unwrap_or_else(ServerConfig::default_server_database_path);
-    let store = open_sqlite_server_catalog(&database_path)?;
-    let setup = store.setup_hosting_admin(&options.handle, options.create_user)?;
+async fn run_hosting_admin(options: HostingAdminOptions) -> Result<(), Box<dyn std::error::Error>> {
+    let setup = if let Some(path) = options.catalog_validation {
+        if options.database.is_some() {
+            return Err(
+                CliError("--database cannot be combined with catalog validation".into()).into(),
+            );
+        }
+        #[cfg(all(unix, feature = "postgres-catalog-validation"))]
+        {
+            catalog_validation_cli::setup_admin(&path, &options.handle, options.create_user).await?
+        }
+        #[cfg(not(all(unix, feature = "postgres-catalog-validation")))]
+        {
+            let _ = path;
+            return Err(catalog_validation_disabled().into());
+        }
+    } else {
+        let database_path = options
+            .database
+            .unwrap_or_else(ServerConfig::default_server_database_path);
+        let store = open_sqlite_server_catalog(&database_path)?;
+        store.setup_hosting_admin(&options.handle, options.create_user)?
+    };
     let mut output = serde_json::json!({
         "user": {
             "user_id": setup.user.user_id,
@@ -263,6 +286,7 @@ fn run_hosting_admin(options: HostingAdminOptions) -> Result<(), Box<dyn std::er
 fn parse_hosting_admin_options(args: &[String]) -> Result<HostingAdminOptions, CliError> {
     let mut handle = None;
     let mut database = None;
+    let mut catalog_validation = None;
     let mut create_user = false;
     let mut index = 0;
     while index < args.len() {
@@ -281,6 +305,7 @@ fn parse_hosting_admin_options(args: &[String]) -> Result<HostingAdminOptions, C
         let target = match name {
             "--handle" => &mut handle,
             "--database" => &mut database,
+            "--catalog-validation" => &mut catalog_validation,
             other => return Err(CliError(format!("unknown hosting-admin option {other}"))),
         };
         let value = match inline {
@@ -305,6 +330,7 @@ fn parse_hosting_admin_options(args: &[String]) -> Result<HostingAdminOptions, C
         handle: handle.ok_or_else(|| CliError("hosting-admin requires --handle".into()))?,
         create_user,
         database: database.map(PathBuf::from),
+        catalog_validation: catalog_validation.map(PathBuf::from),
     })
 }
 
@@ -464,6 +490,30 @@ async fn shutdown_signal() {
 
 async fn run_serve(options: ServeOptions) -> Result<(), Box<dyn std::error::Error>> {
     init_serve_tracing();
+    if let Some(path) = options.catalog_validation {
+        if options.config.is_some() {
+            return Err(
+                CliError("--config cannot be combined with catalog validation".into()).into(),
+            );
+        }
+        #[cfg(all(unix, feature = "postgres-catalog-validation"))]
+        return Ok(catalog_validation_cli::serve(
+            &path,
+            options.listen,
+            options.initialize_empty_catalog,
+        )
+        .await?);
+        #[cfg(not(all(unix, feature = "postgres-catalog-validation")))]
+        {
+            let _ = path;
+            return Err(catalog_validation_disabled().into());
+        }
+    }
+    if options.initialize_empty_catalog {
+        return Err(
+            CliError("--initialize-empty-catalog requires --catalog-validation".into()).into(),
+        );
+    }
     let host_config = match options.config.as_ref() {
         Some(path) => ServerHostConfigFile::load_from_path(path)?,
         None => ServerHostConfigFile::load_default()?,
@@ -690,6 +740,8 @@ fn print_init_config_help() {
 fn parse_serve_options(args: &[String]) -> Result<ServeOptions, CliError> {
     let mut listen = None;
     let mut config = None;
+    let mut catalog_validation = None;
+    let mut initialize_empty_catalog = false;
 
     let mut index = 0;
     while index < args.len() {
@@ -715,6 +767,23 @@ fn parse_serve_options(args: &[String]) -> Result<ServeOptions, CliError> {
             _ if arg.starts_with("--config=") => {
                 config = Some(PathBuf::from(value_after_equals(arg, "--config")?));
             }
+            "--initialize-empty-catalog" if !initialize_empty_catalog => {
+                initialize_empty_catalog = true;
+            }
+            "--catalog-validation" if catalog_validation.is_none() => {
+                index += 1;
+                let value = args
+                    .get(index)
+                    .filter(|value| !value.is_empty() && !value.starts_with("--"))
+                    .ok_or_else(|| CliError("--catalog-validation requires a path".into()))?;
+                catalog_validation = Some(PathBuf::from(value));
+            }
+            _ if arg.starts_with("--catalog-validation=") && catalog_validation.is_none() => {
+                catalog_validation = Some(PathBuf::from(value_after_equals(
+                    arg,
+                    "--catalog-validation",
+                )?));
+            }
             _ if arg.starts_with('-') => {
                 return Err(CliError(format!("unknown serve option `{arg}`")));
             }
@@ -727,7 +796,17 @@ fn parse_serve_options(args: &[String]) -> Result<ServeOptions, CliError> {
         index += 1;
     }
 
-    Ok(ServeOptions { listen, config })
+    Ok(ServeOptions {
+        listen,
+        config,
+        catalog_validation,
+        initialize_empty_catalog,
+    })
+}
+
+#[cfg(not(all(unix, feature = "postgres-catalog-validation")))]
+fn catalog_validation_disabled() -> CliError {
+    CliError("catalog validation is not available in this build".into())
 }
 
 fn value_after_equals<'a>(arg: &'a str, flag: &str) -> Result<&'a str, CliError> {

@@ -1,11 +1,11 @@
 //! Version and identity boundary for the dedicated PostgreSQL catalog.
 //! Both Server startup and offline hosting setup must pass this boundary
-//! before issuing catalog operations. This store is not selectable until
+//! before issuing catalog operations. Normal operation is blocked until
 //! Workspace startup and deletion execution can use the same authority.
 
 use std::{os::unix::fs::PermissionsExt, path::Path, time::Duration};
 
-use tokio_postgres::{Config, Transaction, config::SslMode};
+use tokio_postgres::{Config, GenericClient, Transaction, config::SslMode};
 use uuid::Uuid;
 
 use super::{AUTHORITY_SCHEMA, PROOF_SCHEMA, PgPool, PostgresProofStore, unavailable};
@@ -20,7 +20,7 @@ const STARTUP_SCHEMA: &str = include_str!("postgres_catalog_v1.sql");
 // Scope this lock to cooperative initialize/open, not normal updates.
 const CATALOG_LOCK: i64 = 0x596f69436174616c;
 
-pub(in crate::worker_source::runtime_request) struct CatalogEndpoint<'a> {
+pub struct CatalogEndpoint<'a> {
     pub socket_dir: &'a Path,
     pub port: u16,
     pub database: &'a str,
@@ -29,14 +29,14 @@ pub(in crate::worker_source::runtime_request) struct CatalogEndpoint<'a> {
 }
 
 #[derive(Clone, Copy)]
-pub(in crate::worker_source::runtime_request) enum OpenCatalog {
+pub enum OpenCatalog {
     /// The caller must separately provision an empty, dedicated database.
     /// This mode never creates a database or a role.
     InitializeEmpty,
     Existing,
 }
 
-pub(in crate::worker_source::runtime_request) struct PostgresCatalog {
+pub struct PostgresCatalog {
     authority: PostgresProofStore,
 }
 
@@ -72,13 +72,10 @@ impl CatalogEndpoint<'_> {
 }
 
 impl PostgresCatalog {
-    pub(in crate::worker_source::runtime_request) async fn open(
-        endpoint: CatalogEndpoint<'_>,
-        mode: OpenCatalog,
-    ) -> Result<Self> {
+    pub async fn open(endpoint: CatalogEndpoint<'_>, mode: OpenCatalog) -> Result<Self> {
         let config = endpoint.connection_config()?;
         let id = endpoint.catalog_id.to_string();
-        let catalog = Self {
+        let mut catalog = Self {
             authority: PostgresProofStore::new(config, 4, Duration::from_secs(8))?,
         };
         catalog
@@ -93,20 +90,32 @@ impl PostgresCatalog {
                 }
             })
             .await?;
+        catalog.authority.0.catalog_identity = Some(id);
         Ok(catalog)
     }
 
-    fn pool(&self) -> &PgPool {
+    pub(super) fn pool(&self) -> &PgPool {
         &self.authority.0
+    }
+
+    #[cfg(feature = "postgres-catalog-validation")]
+    pub async fn setup_hosting_admin(
+        &self,
+        handle: &str,
+        create_user: bool,
+    ) -> Result<crate::store::HostingAdminSetup> {
+        if create_user {
+            self.authority.setup_new_hosting_admin(handle).await
+        } else {
+            self.authority.setup_existing_hosting_admin(handle).await
+        }
     }
 
     pub(in crate::worker_source::runtime_request) fn authority(&self) -> &PostgresProofStore {
         &self.authority
     }
 
-    pub(in crate::worker_source::runtime_request) async fn list_workspaces(
-        &self,
-    ) -> Result<Vec<WorkspaceRecord>> {
+    pub(crate) async fn list_workspaces(&self) -> Result<Vec<WorkspaceRecord>> {
         self.pool()
             .transact(async |tx| {
                 let rows = tx.query(
@@ -128,7 +137,7 @@ impl PostgresCatalog {
             .await
     }
 
-    pub(in crate::worker_source::runtime_request) async fn list_startup_bindings(
+    pub(crate) async fn list_startup_bindings(
         &self,
         workspace: &str,
     ) -> Result<Vec<WorkspaceRuntimeBinding>> {
@@ -153,9 +162,7 @@ impl PostgresCatalog {
             .await
     }
 
-    pub(in crate::worker_source::runtime_request) async fn resumable_workspace_deletion_operation_ids(
-        &self,
-    ) -> Result<Vec<String>> {
+    pub(crate) async fn resumable_workspace_deletion_operation_ids(&self) -> Result<Vec<String>> {
         self.pool()
             .transact(async |tx| {
                 tx.query(
@@ -174,7 +181,7 @@ impl PostgresCatalog {
     }
 }
 
-async fn check_catalog(tx: &Transaction<'_>, expected_id: &str) -> Result<()> {
+pub(super) async fn check_catalog(tx: &impl GenericClient, expected_id: &str) -> Result<()> {
     let marker_exists: bool = tx
         .query_one(
             "SELECT to_regclass('yoi_catalog.catalog_identity') IS NOT NULL",

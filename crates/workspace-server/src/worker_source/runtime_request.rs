@@ -527,6 +527,8 @@ pub(crate) async fn verify_runtime_request_source_proof_with_clock(
     reason = "not selectable until the shared catalog is ported"
 )]
 mod postgres;
+#[cfg(all(unix, feature = "postgres-catalog-validation"))]
+pub use postgres::catalog::{CatalogEndpoint, OpenCatalog, PostgresCatalog};
 
 #[cfg(all(test, unix))]
 mod postgres_tests;

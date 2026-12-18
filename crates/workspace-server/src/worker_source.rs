@@ -25,6 +25,9 @@ use crate::server::{ServerConfig, WorkspaceApi};
 
 mod runtime_request;
 pub(crate) use runtime_request::verify_runtime_request_source_proof_with_clock;
+#[cfg(all(unix, feature = "postgres-catalog-validation"))]
+#[doc(hidden)]
+pub use runtime_request::{CatalogEndpoint, OpenCatalog, PostgresCatalog};
 pub use runtime_request::{
     RuntimeRequestProofError, VerifiedRuntimeRequestSource, diagnostic_id_hash,
     verify_runtime_request_source_proof, verify_runtime_request_source_proof_with_store,
