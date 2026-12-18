@@ -5,7 +5,7 @@
     RepositorySshConnectionProbeResponse
   } from '#lib/generated/repository-api.ts';
   import { onDestroy } from 'svelte';
-  import { matchSshTrustConfirmation, requestSshConnection } from '#lib/workspace/api/repository-ssh-connection.ts';
+  import { canonicalSshHostname, matchSshTrustConfirmation, repositorySshEndpoint, requestSshConnection } from '#lib/workspace/api/repository-ssh-connection.ts';
   import { formatDate, workspaceApiPath } from '#lib/workspace/api/http.ts';
   import { browserSession } from '#lib/workspace/auth/session-state.ts';
   import RepositoryUnregister from '#lib/workspace/repositories/RepositoryUnregister.svelte';
@@ -84,6 +84,13 @@
     if (pending || !selectedRuntimeId) return;
     const operation = probeFence.capture(selectedRuntimeId);
     if (!isCurrent(operation)) return;
+    const endpoint = repositorySshEndpoint(data.repository?.item.source.uri ?? '');
+    if (!endpoint) {
+      probe = null;
+      selectedHostKey = '';
+      connectionMessage = 'The Repository SSH endpoint could not be determined.';
+      return;
+    }
     pending = true;
     connectionMessage = null;
     probe = null;
@@ -95,7 +102,8 @@
       const result = await requestSshConnection<RepositorySshConnectionProbeResponse>(connectionTestPath, 'POST', body, (value) => {
         const observation = parseRepositorySshConnectionProbeResponse(value);
         if (observation.workspace_id !== workspaceId || observation.repository_key !== repositoryKey ||
-          observation.runtime_id !== operation.runtimeId) {
+          observation.runtime_id !== operation.runtimeId || observation.port !== endpoint.port ||
+          canonicalSshHostname(observation.hostname) !== endpoint.hostname) {
           return { kind: 'unknown', explanation: 'Response did not match the connection test.' };
         }
         if (observation.trust_state === 'verified' && !observation.candidates.some(candidate =>
@@ -143,7 +151,7 @@
         repository_key: observation.repository_key,
         runtime_id: operation.runtimeId,
         host_trust_id: observation.host_trust_id,
-        hostname: observation.hostname.trim().replace(/\.+$/, '').toLowerCase(),
+        hostname: canonicalSshHostname(observation.hostname),
         port: observation.port,
         host_key: candidate.host_key,
         fingerprint: candidate.fingerprint
@@ -156,9 +164,9 @@
       }
       probe = null;
       selectedHostKey = '';
-      connectionMessage = result.kind === 'rejected'
+      connectionMessage = result.kind === 'rejected' || result.kind === 'denied'
         ? `SSH host trust confirmation was rejected. ${result.explanation}`
-        : `SSH host trust save outcome is unknown. ${result.explanation} Do not resend to verify. Repository access shows current trust, not the outcome of this request.`;
+        : `SSH host trust save outcome is unknown. ${result.explanation} Do not resend to verify. If you have permission, Repository access shows current trust, not the outcome of this request.`;
     } finally {
       if (isCurrent(operation)) pending = false;
     }

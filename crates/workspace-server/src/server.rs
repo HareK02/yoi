@@ -26028,13 +26028,32 @@ async fn scoped_repository_detail(
     repository_detail(State(api), AxumPath(path.repository_key)).await
 }
 
+async fn require_repository_ssh_connection_access(
+    api: &WorkspaceApi,
+    workspace_id: &str,
+    actor: &RequestActor,
+) -> ApiResult<()> {
+    require_manage_repository_secrets(api, workspace_id, actor)
+        .await
+        .map_err(|mut failure| {
+            if matches!(failure.error, Error::WorkspacePermissionDenied(_)) {
+                failure.diagnostics.push(settings_diagnostic(
+                    "repository_ssh_manage_secrets_denied",
+                    HostDiagnosticSeverity::Error,
+                    "Current Workspace permission to manage repository secrets is required",
+                ));
+            }
+            failure
+        })
+}
+
 async fn scoped_probe_repository_ssh_connection(
     State(api): State<WorkspaceApi>,
     AxumPath(path): AxumPath<ScopedRepositoryPath>,
     Extension(actor): Extension<RequestActor>,
     Json(request): Json<RepositorySshConnectionProbeRequest>,
 ) -> ApiResult<Json<RepositorySshConnectionProbeResponse>> {
-    require_manage_repository_secrets(&api, &path.workspace_id, &actor).await?;
+    require_repository_ssh_connection_access(&api, &path.workspace_id, &actor).await?;
     require_active_workspace_runtime_binding(&api, &request.runtime_id).await?;
     api.host_executors
         .host()?
@@ -26048,7 +26067,7 @@ async fn scoped_confirm_repository_ssh_host_trust(
     Extension(actor): Extension<RequestActor>,
     Json(request): Json<ConfirmRepositorySshHostTrustRequest>,
 ) -> ApiResult<Json<server_api::RepositorySshHostTrustConfirmation>> {
-    require_manage_repository_secrets(&api, &path.workspace_id, &actor).await?;
+    require_repository_ssh_connection_access(&api, &path.workspace_id, &actor).await?;
     require_active_workspace_runtime_binding(&api, &request.runtime_id).await?;
     api.host_executors
         .host()?
@@ -26065,9 +26084,16 @@ async fn scoped_confirm_repository_ssh_host_trust(
                     )
                 })?;
             if request.expected_host_key_fingerprint != probe.expected_host_key_fingerprint {
-                return Err(ApiError::from(Error::WorkspaceConfigConflict(
-                    "SSH host trust fingerprint changed after the connection test".to_string(),
-                )));
+                const MESSAGE: &str =
+                    "SSH host trust fingerprint changed after the connection test";
+                return Err(ApiError::with_diagnostics(
+                    Error::WorkspaceConfigConflict(MESSAGE.to_string()),
+                    vec![settings_diagnostic(
+                        "repository_ssh_host_key_changed",
+                        HostDiagnosticSeverity::Error,
+                        MESSAGE,
+                    )],
+                ));
             }
             let host_trust = api.repository_secrets.put_host_trust(
                 &path.workspace_id,

@@ -120,9 +120,12 @@
         </ol>
       </details>
     </section>
-    {#key `${auth.actor.user_id}:${auth.actor.account_id}:${browserSession.authenticationGeneration}:${browserSession.authenticationStamp}`}
-      <AdditionCodeIssuer owner={auth.actor} disabled={auth.busy} verify={verifyIdentity} />
-    {/key}
+    {#if auth.session.kind === 'ready' && auth.session.authentication_reference}
+      {@const reference = auth.session.authentication_reference}
+      {#key JSON.stringify([auth.actor.user_id, auth.actor.account_id, reference, browserSession.authenticationGeneration, browserSession.authenticationStamp])}
+        <AdditionCodeIssuer owner={{ ...auth.actor, authenticationReference: reference }} disabled={auth.busy} verify={verifyIdentity} />
+      {/key}
+    {/if}
     <div class="actions">
       <button type="button" disabled={auth.busy} onclick={signOut}>Log out</button>
       <button type="button" disabled={auth.busy} onclick={refresh}>Refresh session</button>

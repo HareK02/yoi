@@ -24,7 +24,49 @@ const CONFIRMATION_FIELDS = [
 
 export type SshConnectionResult<T> =
   | { kind: "confirmed"; value: T }
-  | { kind: "rejected" | "unknown"; explanation: string };
+  | { kind: "denied" | "rejected" | "unknown"; explanation: string };
+
+// Match repository_access::repository_ssh_endpoint and its DNS host normalization.
+export function canonicalSshHostname(hostname: string): string {
+  return hostname.trim().replace(/\.+$/, "").replace(
+    /[A-Z]/g,
+    (letter) => letter.toLowerCase(),
+  );
+}
+
+export function repositorySshEndpoint(
+  uri: string,
+): { hostname: string; port: number } | null {
+  let host: string;
+  let port = 22;
+  if (!uri.includes("://")) {
+    const colon = uri.indexOf(":");
+    if (colon < 0 || colon === uri.length - 1) return null;
+    const identity = uri.slice(0, colon);
+    const at = identity.lastIndexOf("@");
+    if (at < 0) return null;
+    host = identity.slice(at + 1);
+  } else {
+    try {
+      const parsed = new URL(uri);
+      if (parsed.protocol !== "ssh:" || !parsed.username || parsed.password) {
+        return null;
+      }
+      host = parsed.hostname;
+      port = parsed.port ? Number(parsed.port) : 22;
+    } catch {
+      return null;
+    }
+  }
+  const hostname = canonicalSshHostname(host);
+  if (
+    port < 1 || hostname.length > 253 ||
+    !hostname.split(".").every((label) =>
+      /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/.test(label)
+    )
+  ) return null;
+  return { hostname, port };
+}
 
 // Return only a diagnostic, never fields from an uncorrelated receipt.
 export function matchSshTrustConfirmation(
@@ -80,14 +122,15 @@ export async function requestSshConnection<T>(
   }
   if (!response.ok) {
     const failure = await receiveHttpFailure(response, RESPONSE_LIMIT);
-    const rejected = failure.kind === "legacy_status" ||
-      (failure.kind === "diagnostic" && [
-        "repository_ssh_host_key_not_observed",
-        "repository_ssh_connection_test_not_applicable",
-        "host_authorization_denied",
-      ].includes(failure.code));
+    const code = failure.kind === "diagnostic" ? failure.code : null;
     return {
-      kind: rejected ? "rejected" : "unknown",
+      kind: code === "repository_ssh_manage_secrets_denied"
+        ? "denied"
+        : code === "repository_ssh_host_key_not_observed" ||
+            code === "repository_ssh_connection_test_not_applicable" ||
+            code === "repository_ssh_host_key_changed"
+        ? "rejected"
+        : "unknown",
       explanation: describeHttpFailure(failure, "SSH connection"),
     };
   }

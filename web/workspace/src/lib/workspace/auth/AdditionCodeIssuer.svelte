@@ -1,14 +1,15 @@
 <script lang="ts">
   import { onMount } from 'svelte';
   import type { AuthUser } from './model.ts';
-  import { AdditionCodeError, issueAdditionCode, loadAdditionCodeStatus, revokeAdditionCode, type CodeStatus, type IssuedCode } from './addition-code.ts';
-  let { owner, disabled = false, verify }: { owner: AuthUser; disabled?: boolean; verify: () => Promise<void> } = $props();
+  import { AdditionCodeError, issueAdditionCode, loadAdditionCodeStatus, revokeAdditionCode, type AdditionCodeOwner, type CodeStatus, type IssuedCode } from './addition-code.ts';
+  let { owner, disabled = false, verify }: { owner: AuthUser & AdditionCodeOwner; disabled?: boolean; verify: () => Promise<void> } = $props();
   let codeStatus = $state<CodeStatus | null>(null);
   let issued = $state<IssuedCode | null>(null);
   let destination = $state('');
-  let busy = $state(false);
+  let pending = $state<'status' | 'issue' | 'revoke' | null>(null);
+  let busy = $derived(pending !== null);
   let error = $state('');
-  let message = $state('');
+  let revocation = $state<'revoked' | 'inactive' | 'rejected' | 'unconfirmed' | null>(null);
   let show = $state(false);
   let needsVerification = $state(false);
   let controller: AbortController | null = null;
@@ -16,32 +17,54 @@
   async function run(action: 'load' | 'issue' | 'revoke') {
     if (busy || (disabled && action !== 'load')) return;
     const current = ++serial;
+    const session = owner;
     const abort = new AbortController(); controller = abort;
-    busy = true; error = ''; message = ''; issued = null; show = false;
+    pending = action === 'load' ? 'status' : action;
+    error = ''; issued = null; show = false;
+    if (action !== 'load') revocation = null;
     try {
-      if (action === 'load') {
-        codeStatus = await loadAdditionCodeStatus(owner, abort.signal);
-        if (!codeStatus.public_urls.includes(destination)) destination = '';
-      } else if (action === 'issue') {
-        const result = await issueAdditionCode(owner, destination, abort.signal);
+      if (action === 'issue') {
+        const result = await issueAdditionCode(session, destination, abort.signal);
         if (current !== serial) return;
         issued = result;
         if (codeStatus) codeStatus = { ...codeStatus, active: { issuance_id: result.issuance_id, target_origin: result.target_origin, expires_at: result.expires_at } };
         needsVerification = false;
-      } else if (codeStatus?.active) {
-        const revoked = await revokeAdditionCode(owner, codeStatus.active.issuance_id, abort.signal);
-        if (current !== serial) return;
-        codeStatus = await loadAdditionCodeStatus(owner, abort.signal);
-        message = revoked ? 'Code revoked. Existing passkeys and sessions are unchanged.' : 'That code was no longer active. Current status refreshed.';
+        return;
       }
+      if (action === 'revoke') {
+        const active = codeStatus?.active;
+        if (!active) return;
+        codeStatus = null;
+        const revoked = await revokeAdditionCode(session, active.issuance_id, abort.signal);
+        if (current !== serial) return;
+        revocation = revoked ? 'revoked' : 'inactive';
+        pending = 'status';
+      }
+      const status = await loadAdditionCodeStatus(session, abort.signal);
+      if (current !== serial) return;
+      codeStatus = status;
+      if (!status.public_urls.includes(destination)) destination = '';
     } catch (e) {
       if (current !== serial) return;
-      error = e instanceof AdditionCodeError ? e.message : 'The result could not be confirmed. Refresh code status before continuing.';
-      needsVerification = e instanceof AdditionCodeError && e.kind === 'recent-auth';
       codeStatus = null;
-    } finally { if (current === serial) { busy = false; controller = null; } }
+      if (e instanceof AdditionCodeError && (e.kind === 'session-changed' || e.kind === 'status-access-unconfirmed')) {
+        revocation = null;
+        error = e.message;
+      } else if (pending === 'status') {
+        error = 'Could not refresh code status. Try refreshing it again.';
+      } else if (action === 'revoke') {
+        revocation = e instanceof AdditionCodeError && e.kind === 'rejected' ? 'rejected' : 'unconfirmed';
+      } else {
+        error = e instanceof AdditionCodeError ? e.message : 'The result could not be confirmed. Refresh code status before continuing.';
+      }
+      needsVerification = e instanceof AdditionCodeError && e.kind === 'recent-auth';
+    } finally { if (current === serial) { pending = null; controller = null; } }
   }
-  function clear() { ++serial; controller?.abort(); controller = null; issued = null; show = false; busy = false; codeStatus = null; }
+  function clear() {
+    ++serial; controller?.abort(); controller = null;
+    issued = null; show = false; pending = null; codeStatus = null;
+    revocation = null; error = ''; needsVerification = false;
+  }
   async function verifyIdentity() { clear(); await verify(); }
   onMount(() => {
     void run('load');
@@ -55,9 +78,15 @@
   <summary>Add a passkey on another domain or device</summary>
   <div class="contents">
     <p>This code lets its holder add a login key to <strong>{owner.handle}</strong>. Use it only yourself, on the selected destination. Existing keys and sessions stay active.</p>
+    {#if revocation === 'rejected'}
+      <p role="alert" class="error">The revocation request was rejected.</p>
+    {:else if revocation === 'unconfirmed'}
+      <p role="alert" class="error">The result could not be confirmed. Refresh code status to see the current state, not to confirm revocation. Do not repeat an uncertain request.</p>
+    {:else if revocation}
+      <p role="status">{revocation === 'revoked' ? 'Code revoked. Existing passkeys and sessions are unchanged.' : 'That code was no longer active.'}</p>
+    {/if}
     {#if error}<p role="alert" class="error">{error}</p>{/if}
-    {#if message}<p role="status">{message}</p>{/if}
-    {#if busy}<p role="status">Checking code operation…</p>{/if}
+    {#if pending}<p role="status">{pending === 'status' ? 'Checking code status…' : 'Checking code operation…'}</p>{/if}
     {#if needsVerification || !issued}
       <button type="button" disabled={busy || disabled} onclick={verifyIdentity}>Verify identity with passkey</button>
     {/if}

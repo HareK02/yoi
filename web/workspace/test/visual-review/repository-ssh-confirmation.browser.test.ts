@@ -35,9 +35,13 @@ Deno.test("Repository SSH confirmation displays only its current matched receipt
   const when = "2026-01-01T00:00:00Z";
   let permitted = true;
   let observedVerified = false;
+  let otherEndpoint: { hostname?: string; port?: number } = {};
   let mode:
     | "match"
     | "reject"
+    | "denied"
+    | "bad403"
+    | "bare409"
     | "broken"
     | "oversized"
     | "cut"
@@ -198,6 +202,7 @@ Deno.test("Repository SSH confirmation displays only its current matched receipt
         probes++;
         return Response.json({
           ...common,
+          ...otherEndpoint,
           trust_state: observedVerified ? "verified" : "untrusted",
           expected_host_key_fingerprint: observedVerified ? candidates[0].fingerprint : null,
           candidates,
@@ -223,6 +228,21 @@ Deno.test("Repository SSH confirmation displays only its current matched receipt
             severity: "error",
           }],
         }, { status: 400 });
+      }
+      if (mode === "denied") {
+        return Response.json({
+          error: "Forbidden",
+          message: marker,
+          diagnostics: [
+            { code: "repository_ssh_manage_secrets_denied", message: marker, severity: "error" },
+          ],
+        }, { status: 403 });
+      }
+      if (mode === "bad403") return new Response(`{${marker}`, { status: 403, headers: type });
+      if (mode === "bare409") {
+        return Response.json({ error: "Conflict", message: marker, diagnostics: [] }, {
+          status: 409,
+        });
       }
       if (mode === "broken") {
         return new Response(`{${marker}`, { headers: type });
@@ -388,6 +408,9 @@ Deno.test("Repository SSH confirmation displays only its current matched receipt
           ["oversized", "exceeds its byte limit", "workspace_id"],
           ["cut", "could not be read completely", "workspace_id"],
           ["lost", "No response was received", "workspace_id"],
+          ["bad403", "save outcome is unknown", "workspace_id"],
+          ["bare409", "save outcome is unknown", "workspace_id"],
+          ["denied", "Current Workspace permission", "workspace_id"],
           ["reject", "confirmation was rejected", "workspace_id"],
         ] as const
       ) {
@@ -406,6 +429,13 @@ Deno.test("Repository SSH confirmation displays only its current matched receipt
           0,
         );
         assertEquals(await confirm.count(), 0);
+        if (kind === "denied") {
+          await shown("confirmation was rejected");
+          assertEquals(
+            await section.getByText("If you have permission", { exact: false }).count(),
+            0,
+          );
+        }
         assertEquals([probes, puts], [
           before[0] + 1,
           before[1] + 1,
@@ -420,10 +450,25 @@ Deno.test("Repository SSH confirmation displays only its current matched receipt
       await capture("after-unknown-mobile");
       const beforeInspection = puts;
       observedVerified = true;
+      for (const endpoint of [{ hostname: "other.example.test" }, { port: 2222 }]) {
+        otherEndpoint = endpoint;
+        await check.click();
+        await shown("Response did not match the connection test.");
+        assertEquals(await section.getByRole("radio").count(), 0);
+        assertEquals(await confirm.count(), 0);
+        assertEquals(await section.getByText("other.example.test", { exact: false }).count(), 0);
+        assertEquals(
+          await section.getByText("does not confirm a previous save request", { exact: false })
+            .count(),
+          0,
+        );
+      }
+      otherEndpoint = { hostname: "REPO.example.test." };
       await check.click();
       await shown("does not confirm a previous save request");
       assertEquals(puts, beforeInspection);
       observedVerified = false;
+      otherEndpoint = {};
       for (const change of ["runtime", "navigation", "permission"]) {
         hold = Promise.withResolvers();
         entered = Promise.withResolvers();

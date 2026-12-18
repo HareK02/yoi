@@ -57,6 +57,14 @@ const diagnostics = {
     [403, 500],
     "The edit transaction succeeded, but Ticket detail could not be displayed. Read the current post; do not edit again to verify",
   ],
+  repository_ssh_manage_secrets_denied: [
+    403,
+    "Current Workspace permission to manage repository secrets is required",
+  ],
+  repository_ssh_host_key_changed: [
+    409,
+    "SSH host trust changed after the connection test",
+  ],
   repository_ssh_host_key_not_observed: [
     400,
     "The target Runtime did not present the required SSH host key",
