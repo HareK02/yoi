@@ -557,7 +557,7 @@ fn read_definition(
         let schema = serde_json::to_value(schemars::schema_for!(ReadSessionEntryParams))
             .unwrap_or_else(|_| serde_json::json!({}));
         let meta = ToolMeta::new("ReadSessionEntry")
-            .description("Read one saved entry by SessionEntryRef from your own Session (target kind self, when enabled) or a granted Worker Session.")
+            .description("Read one saved entry by SessionEntryRef from your own Session (target kind self, when enabled) or a granted Worker Session. Returns a bounded compact or full public text projection, not the raw record. projection_byte_range is a half-open UTF-8 byte range excluding the inserted truncation marker; max_text_bytes includes that marker. A truncated projection has no continuation in this tool.")
             .input_schema(schema);
         let tool: Arc<dyn Tool> = Arc::new(ReadSessionEntryTool {
             provider: provider.clone(),
@@ -795,6 +795,8 @@ impl Tool for ReadSessionEntryTool {
                     "tool_name": entry.tool_name,
                     "label": entry.label,
                     "text": entry.text,
+                    "projection_byte_range": [0, entry.projection_prefix_bytes],
+                    "tool_body": entry.tool_body,
                 })
             })
             .collect::<Vec<_>>();
@@ -808,7 +810,10 @@ impl Tool for ReadSessionEntryTool {
             serde_json::json!({
                 "target": params.target,
                 "entries": entries,
+                "mode": params.mode,
+                "max_text_bytes": MAX_READ_BYTES,
                 "truncated": read.truncated,
+                "continuation": if read.truncated { "not_supported" } else { "not_needed_for_projection" },
             }),
         )
     }
@@ -1023,6 +1028,10 @@ mod tests {
 
     impl SavedLogProvider {
         fn new() -> Self {
+            Self::with_history(Vec::new())
+        }
+
+        fn with_history(history: Vec<session_store::LoggedHistoryEntry>) -> Self {
             let directory = tempfile::tempdir().unwrap();
             let store = session_store::FsStore::new(directory.path()).unwrap();
             let (session_id, segment_id) = session_store::create_segment(
@@ -1030,7 +1039,7 @@ mod tests {
                 session_store::SegmentStartState {
                     system_prompt: Some("private system prompt"),
                     config: &Default::default(),
-                    history: Vec::new(),
+                    history,
                     user_segments: Vec::new(),
                 },
             )
@@ -1236,6 +1245,166 @@ mod tests {
             assert!(format!("{error:?}").contains("not found or is not accessible"));
             assert!(!format!("{error:?}").contains(message));
         }
+    }
+
+    #[tokio::test]
+    async fn worker_entry_read_reports_only_the_utf8_prefix_of_the_selected_projection() {
+        use session_store::{
+            LoggedContentPart, LoggedHistoryEntry, LoggedItem, LoggedRole,
+            LoggedSessionHistoryEntryId, LoggedSessionHistoryMetadata, LoggedSessionHistoryOrigin,
+        };
+
+        fn saved(id: &str, item: LoggedItem) -> LoggedHistoryEntry {
+            LoggedHistoryEntry {
+                item,
+                metadata: LoggedSessionHistoryMetadata {
+                    input_metadata: None,
+                    entry_id: LoggedSessionHistoryEntryId(id.into()),
+                    origin: LoggedSessionHistoryOrigin::LegacyUnknown,
+                    derivation: None,
+                },
+            }
+        }
+
+        fn tool_result(content: Option<String>) -> LoggedItem {
+            LoggedItem::ToolResult {
+                call_id: "fixture-call".into(),
+                summary: "合成結果".into(),
+                content,
+                attachments: Vec::new(),
+                disposition: agen::tool::ToolResultDisposition::Success,
+                is_error: false,
+            }
+        }
+
+        let cases = [("below", 16383), ("exact", 16384), ("above", 16385)];
+        let mut history = Vec::new();
+        let mut projections = Vec::new();
+        for (id, bytes) in cases {
+            let header = format!("[E{id} Assistant] ");
+            let body_bytes = bytes - header.len();
+            let body = format!(
+                "{}{}",
+                "日".repeat(body_bytes / 3),
+                "x".repeat(body_bytes % 3)
+            );
+            projections.push((id, format!("{header}{body}")));
+            history.push(saved(
+                id,
+                LoggedItem::Message {
+                    role: LoggedRole::Assistant,
+                    content: vec![LoggedContentPart::Text { text: body }],
+                },
+            ));
+        }
+        let long_tool_body = "日本語".repeat(3000);
+        history.extend([
+            saved("tool-long", tool_result(Some(long_tool_body.clone()))),
+            saved("tool-summary-only", tool_result(None)),
+            saved("tool-empty", tool_result(Some(String::new()))),
+            saved(
+                "tool-existing-marker",
+                tool_result(Some("合成… [truncated]".into())),
+            ),
+            saved(
+                "hidden",
+                LoggedItem::Message {
+                    role: LoggedRole::System,
+                    content: vec![LoggedContentPart::Text {
+                        text: "private fixture".into(),
+                    }],
+                },
+            ),
+        ]);
+
+        let provider = Arc::new(SavedLogProvider::with_history(history));
+        let read = read_definition(provider.clone(), None)().1;
+        let target = serde_json::json!({"kind":"runtime_worker", "runtime_id":"runtime-1", "worker_id":"granted"});
+        let input = |id: &str, mode: &str| serde_json::json!({"target":target, "entry_ref":format!("E{id}"), "mode":mode});
+        let assert_projection = |output: &serde_json::Value, expected: &str, mode: &str| {
+            let clipped = expected.len() > 16384;
+            let marker = "… [truncated]";
+            let end = if clipped {
+                expected.floor_char_boundary(16384 - marker.len())
+            } else {
+                expected.len()
+            };
+            assert_eq!(output["mode"], mode);
+            assert_eq!(output["max_text_bytes"], 16384);
+            assert_eq!(output["truncated"], clipped);
+            assert_eq!(
+                output["continuation"],
+                if clipped {
+                    "not_supported"
+                } else {
+                    "not_needed_for_projection"
+                }
+            );
+            let entry = &output["entries"][0];
+            assert_eq!(entry["projection_byte_range"], serde_json::json!([0, end]));
+            let text = entry["text"].as_str().unwrap();
+            assert!(text.len() <= 16384);
+            assert_eq!(&text[..end], &expected[..end]);
+            assert_eq!(&text[end..], if clipped { marker } else { "" });
+        };
+
+        for (id, expected) in projections {
+            let output = execute_json(&read, input(id, "full")).await;
+            assert_projection(&output, &expected, "full");
+            assert!(output["entries"][0]["tool_body"].is_null());
+        }
+        let full_input = input("tool-long", "full");
+        let full = execute_json(&read, full_input.clone()).await;
+        assert_projection(
+            &full,
+            &format!("[Etool-long ToolOutput]\nsummary: 合成結果\ncontent: {long_tool_body}"),
+            "full",
+        );
+        assert_eq!(full["entries"][0]["tool_body"], "selected");
+        let compact = execute_json(&read, input("tool-long", "compact")).await;
+        assert_projection(
+            &compact,
+            "[Etool-long ToolOutput]\nsummary: 合成結果\ncontent: (omitted)",
+            "compact",
+        );
+        assert_eq!(compact["entries"][0]["tool_body"], "omitted_by_mode");
+
+        for (id, body, state) in [
+            ("tool-summary-only", "", "not_in_projection"),
+            ("tool-empty", "", "selected"),
+            ("tool-existing-marker", "合成… [truncated]", "selected"),
+        ] {
+            let output = execute_json(&read, input(id, "full")).await;
+            assert_projection(
+                &output,
+                &format!("[E{id} ToolOutput]\nsummary: 合成結果\ncontent: {body}"),
+                "full",
+            );
+            assert_eq!(output["entries"][0]["tool_body"], state);
+        }
+
+        provider.save_error("synthetic append");
+        assert_eq!(execute_json(&read, full_input.clone()).await, full);
+        for id in ["hidden", "unknown"] {
+            let error = read
+                .execute(
+                    &input(id, "full").to_string(),
+                    ToolExecutionContext::direct(),
+                )
+                .await
+                .unwrap_err();
+            assert!(error.to_string().contains("not found or is not accessible"));
+            assert!(!error.to_string().contains("private fixture"));
+        }
+        provider
+            .readable
+            .store(false, std::sync::atomic::Ordering::SeqCst);
+        let error = read
+            .execute(&full_input.to_string(), ToolExecutionContext::direct())
+            .await
+            .unwrap_err();
+        assert!(error.to_string().contains("not found or is not accessible"));
+        assert!(!error.to_string().contains("合成結果"));
     }
 
     fn message(_id: &str, role: Role, content: &str) -> Item {
