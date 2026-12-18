@@ -9,7 +9,7 @@ pub fn verify_current_sqlite_source(conn: &Connection) -> Result<()> {
         Error::Store(reason.to_owned())
     }
 
-    if !conn.is_readonly(rusqlite::DatabaseName::Main)? || conn.is_autocommit() {
+    if !conn.is_readonly(rusqlite::MAIN_DB)? || conn.is_autocommit() {
         return Err(reject("catalog preflight requires a read-only transaction"));
     }
     let version = current_schema_version(conn)

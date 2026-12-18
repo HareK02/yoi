@@ -2,6 +2,9 @@ use super::*;
 use tempfile::TempDir;
 use yoi_workspace_server::SqliteWorkspaceStore;
 
+#[path = "replay_tests.rs"]
+mod replay_tests;
+
 fn fixture() -> (TempDir, std::path::PathBuf, Connection) {
     let dir = tempfile::tempdir().unwrap();
     let db = dir.path().join("source.db");
