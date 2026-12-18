@@ -50,7 +50,8 @@
   const signingResult = $derived(signing?.result);
   const signingReadFailed = $derived(signingRefreshError || Boolean(data.signingIdentityError || data.runtimesError));
   const pendingSigning = $derived(data.signingIdentity?.identity.state === 'pending_provisioning');
-  const newSigningRead = $derived(signing != null && signing.beforeRead !== data.deferredRuntimeSigningDenial);
+  // A different read may still have started before the provisioning request.
+  const signingReadChanged = $derived(signing != null && signing.beforeRead !== data.deferredRuntimeSigningDenial);
   const denialNeedsRead = $derived(signingResult === 'denied' &&
     (!signing?.denialRechecked || !data.signingIdentity));
   const signingNotReflected = $derived(signingResult === 'provisioned' && pendingSigning);
@@ -329,9 +330,9 @@
           <p class="section-state error">{data.signingIdentityError}</p>
         {:else if pendingSigning}
           {#if signingResult === 'provisioned'}
-            <p>{newSigningRead ? 'The latest read does not yet show the provisioned identity.' : 'The current signing identity has not been read since provisioning.'}</p>
-          {:else if signingResult === 'unknown' && !newSigningRead}
-            <p>The current signing identity has not been read since the provisioning request.</p>
+            <p>{signingReadChanged ? 'The latest read does not yet show the provisioned identity.' : 'The current signing identity has not been read since provisioning.'}</p>
+          {:else if signingResult === 'unknown'}
+            <p>{signingReadChanged ? 'The last read showed no active signing identity and may predate the provisioning request.' : 'The current signing identity has not been read since the provisioning request.'}</p>
           {:else if signingResult !== 'sending'}
             <p>This Workspace does not have an active signing identity yet.</p>
           {/if}
