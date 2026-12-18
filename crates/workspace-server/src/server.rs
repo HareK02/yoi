@@ -2341,6 +2341,8 @@ pub struct WorkspaceApi {
     #[cfg(test)]
     ticket_edit_before_read: Option<fn(&WorkspaceApi)>,
     #[cfg(test)]
+    runtime_outcome_fault: Option<RuntimeOutcomeFault>,
+    #[cfg(test)]
     journal_before_effect: Option<Arc<dyn Fn(&str) + Send + Sync>>,
     #[cfg(test)]
     memory_before_effect: Option<Arc<dyn Fn(&str) + Send + Sync>>,
@@ -5744,6 +5746,8 @@ impl WorkspaceApi {
             plugin_https_transport: None,
             #[cfg(test)]
             ticket_edit_before_read: None,
+            #[cfg(test)]
+            runtime_outcome_fault: None,
             #[cfg(test)]
             journal_before_effect: None,
             #[cfg(test)]
@@ -12818,6 +12822,9 @@ impl server_api::ServerApi for ServerApiContractService {
                     _ => None,
                 };
                 if let Some(kind) = kind {
+                    #[cfg(test)]
+                    api.runtime_outcome_checkpoint(RuntimeOutcomeFault::ConflictObservation)
+                        .map_err(|error| map_error(ApiError::from(error)))?;
                     let current = api
                         .store
                         .get_workspace_runtime_binding(&workspace_id, &runtime_id)
@@ -12849,6 +12856,9 @@ impl server_api::ServerApi for ServerApiContractService {
                 .remove(&(workspace_id.clone(), runtime_id.clone()));
             api.runtime_subscription_broker
                 .unregister_runtime(&runtime_id);
+            #[cfg(test)]
+            api.runtime_outcome_checkpoint(RuntimeOutcomeFault::RevocationDetail)
+                .map_err(|error| map_error(ApiError::from(error)))?;
             workspace_runtime_detail_on_host(&api, &workspace_id, &runtime_id)
                 .await
                 .map_err(map_error)
@@ -33400,6 +33410,26 @@ async fn scan_runtime_registration_workers(api: &WorkspaceApi, runtime_id: &str)
     }).await
 }
 
+#[cfg(test)]
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum RuntimeOutcomeFault {
+    EnrollmentBindingRead,
+    LocalRegistration,
+    RegistrationResource,
+    ConflictObservation,
+    RevocationDetail,
+}
+
+#[cfg(test)]
+impl WorkspaceApi {
+    fn runtime_outcome_checkpoint(&self, point: RuntimeOutcomeFault) -> Result<()> {
+        if self.runtime_outcome_fault == Some(point) {
+            return Err(Error::Store("synthetic Runtime outcome boundary failure".into()));
+        }
+        Ok(())
+    }
+}
+
 fn publish_workspace_runtime_binding(
     api: &WorkspaceApi,
     binding: WorkspaceRuntimeBinding,
@@ -33413,6 +33443,8 @@ fn publish_workspace_runtime_binding(
         );
     api.runtime_subscription_broker
         .unregister_runtime(&binding.runtime_id);
+    #[cfg(test)]
+    api.runtime_outcome_checkpoint(RuntimeOutcomeFault::LocalRegistration)?;
     api.register_workspace_runtime_binding(binding)
 }
 
@@ -33496,6 +33528,8 @@ async fn create_remote_runtime(
             )
             .await?;
         publish_workspace_runtime_binding(&mutation_api, binding)?;
+        #[cfg(test)]
+        mutation_api.runtime_outcome_checkpoint(RuntimeOutcomeFault::RegistrationResource)?;
         let resource = workspace_runtime_resources_response_on_host(
             &mutation_api,
             mutation_api.workspace_id(),

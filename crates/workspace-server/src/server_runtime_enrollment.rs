@@ -429,6 +429,8 @@ pub(super) async fn decide(
             })
             .await?;
         if enrollment.binding_current {
+            #[cfg(test)]
+            mutation_api.runtime_outcome_checkpoint(RuntimeOutcomeFault::EnrollmentBindingRead)?;
             if let Some(binding) = mutation_api
                 .store
                 .get_workspace_runtime_binding(
