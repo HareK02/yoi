@@ -106,16 +106,29 @@
           canonicalSshHostname(observation.hostname) !== endpoint.hostname) {
           return { kind: 'unknown', explanation: 'Response did not match the connection test.' };
         }
-        const keys = observation.candidates.map(candidate => candidate.host_key.trim());
-        if (keys.length === 0 || new Set(keys).size !== keys.length ||
-          observation.expected_host_key_fingerprint?.trim() === '' ||
-          observation.candidates.some(candidate => !candidate.algorithm.trim() ||
-            !candidate.host_key.trim() || !candidate.fingerprint.trim())) {
+        // Match the saved host trust identifier form in repository_access::validate_identifier.
+        if (!/^[A-Za-z0-9._-]{1,128}$/.test(observation.host_trust_id)) {
+          return { kind: 'unknown', explanation: 'Response does not identify the SSH host trust record.' };
+        }
+        const keys = new Set<string>();
+        const fingerprints = new Set<string>();
+        for (const candidate of observation.candidates) {
+          const key = candidate.host_key.trim();
+          const fingerprint = candidate.fingerprint.trim();
+          if (!key || !fingerprint || !candidate.algorithm.trim() || keys.has(key) || fingerprints.has(fingerprint)) {
+            return { kind: 'unknown', explanation: 'Response does not identify usable, distinct SSH host key candidates.' };
+          }
+          keys.add(key);
+          fingerprints.add(fingerprint);
+        }
+        if (keys.size === 0) {
           return { kind: 'unknown', explanation: 'Response does not identify usable, distinct SSH host key candidates.' };
         }
-        if (observation.trust_state === 'verified' && !observation.candidates.some(candidate =>
-          candidate.fingerprint === observation.expected_host_key_fingerprint)) {
-          return { kind: 'unknown', explanation: 'Response does not identify a matching observed key.' };
+        const expected = observation.expected_host_key_fingerprint;
+        const trustState = expected === null ? 'untrusted' :
+          observation.candidates.some(candidate => candidate.fingerprint === expected) ? 'verified' : 'changed';
+        if (expected?.trim() === '' || observation.trust_state !== trustState) {
+          return { kind: 'unknown', explanation: 'Response does not identify a consistent SSH host trust state.' };
         }
         return { kind: 'confirmed', value: observation };
       });

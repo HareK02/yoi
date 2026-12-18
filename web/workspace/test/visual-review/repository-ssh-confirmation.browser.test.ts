@@ -490,12 +490,37 @@ Deno.test("Repository SSH confirmation displays only its current matched receipt
           0,
         );
       }
-      probeOverride = { hostname: "REPO.example.test." };
+      probeOverride = {
+        hostname: "REPO.example.test.",
+        expected_host_key_fingerprint: candidates[1].fingerprint,
+      };
       await check.click();
       await shown("does not confirm a previous save request");
+      assertEquals(await section.getByRole("radio").nth(0).isChecked(), false);
+      assertEquals(await section.getByRole("radio").nth(1).isChecked(), true);
+      assertEquals(await confirm.count(), 0);
+      await capture("after-verified-second-key");
       assertEquals(puts, beforeInspection);
       observedVerified = false;
+      const duplicateFingerprint = [
+        { ...candidates[0], fingerprint: candidates[1].fingerprint },
+        candidates[1],
+      ];
       const invalidObservations = [
+        { candidates: [] },
+        { candidates: duplicateFingerprint },
+        {
+          candidates: duplicateFingerprint,
+          trust_state: "verified",
+          expected_host_key_fingerprint: candidates[1].fingerprint,
+        },
+        { host_trust_id: "" },
+        {
+          host_trust_id: " ",
+          trust_state: "verified",
+          expected_host_key_fingerprint: candidates[1].fingerprint,
+        },
+        { trust_state: "changed", expected_host_key_fingerprint: candidates[1].fingerprint },
         {
           trust_state: "verified",
           expected_host_key_fingerprint: "",
@@ -514,7 +539,7 @@ Deno.test("Repository SSH confirmation displays only its current matched receipt
       for (const invalid of invalidObservations) {
         probeOverride = invalid;
         await check.click();
-        await shown("Response does not identify usable, distinct SSH host key candidates.");
+        await shown("SSH connection test not confirmed. Response does not identify");
         if (invalid === invalidObservations[0]) await capture("after-invalid-candidates");
         assertEquals(await section.getByRole("radio").count(), 0);
         assertEquals(await confirm.count(), 0);
