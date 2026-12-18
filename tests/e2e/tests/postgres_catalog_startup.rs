@@ -409,3 +409,141 @@ async fn product_refuses_wrong_endpoint_version_and_unexecutable_recovery() {
     pg.stop();
     product.finish();
 }
+
+// Exercise only the new boundary: SQLite product setup -> offline archive ->
+// PG durability -> existing-catalog product serve. The blank PG setup and
+// independent product refusal matrix above do not need to be rerun for this.
+#[cfg(feature = "fixture-support")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn imported_sqlite_admin_can_resume_on_postgres_with_original_bearer() {
+    use rusqlite::{
+        Connection, OpenFlags,
+        backup::{Backup, StepResult},
+    };
+    use yoi_workspace_server::worker_source::{CatalogEndpoint, PostgresCatalog};
+
+    let product = Product::new();
+    let sqlite = tempfile::tempdir().unwrap();
+    let source = sqlite.path().join("synthetic.db");
+    let archive = sqlite.path().join("archive.db");
+    let (token, user, account, expiry) = {
+        let output = product
+            .command(&[
+                "hosting-admin",
+                "--database",
+                source.to_str().unwrap(),
+                "--handle",
+                "synthetic-admin",
+                "--create-user",
+            ])
+            .collect_private_output(WAIT)
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "synthetic SQLite hosting-admin failed"
+        );
+        let json: Value =
+            serde_json::from_slice(&output.stdout).expect("expected hosting-admin JSON");
+        assert_eq!(json["hosting_admin"], true);
+        (
+            json["access_token"].as_str().unwrap().to_owned(),
+            json["user"]["user_id"].as_str().unwrap().to_owned(),
+            json["user"]["account_id"].as_str().unwrap().to_owned(),
+            json["expires_at"].as_str().unwrap().to_owned(),
+        )
+    };
+    {
+        let source = Connection::open_with_flags(source, OpenFlags::SQLITE_OPEN_READ_ONLY).unwrap();
+        let mut destination = Connection::open(&archive).unwrap();
+        assert!(matches!(
+            Backup::new(&source, &mut destination)
+                .unwrap()
+                .step(-1)
+                .unwrap(),
+            StepResult::Done
+        ));
+        let mode: String = destination
+            .query_row("PRAGMA journal_mode=DELETE", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(mode, "delete");
+    }
+
+    let mut pg = PgFixture::start().await;
+    let pg_config = pg.config();
+    let config = product.config("imported.toml", &pg_config, CATALOG_ID);
+    let [Host::Unix(socket_dir)] = pg_config.get_hosts() else {
+        panic!("expected fixture socket");
+    };
+    PostgresCatalog::import_synthetic_sqlite_admin(
+        &archive,
+        CatalogEndpoint {
+            socket_dir,
+            port: pg_config.get_ports()[0],
+            database: pg_config.get_dbname().unwrap(),
+            user: pg_config.get_user().unwrap(),
+            catalog_id: CATALOG_ID.parse().unwrap(),
+        },
+    )
+    .await
+    .unwrap();
+
+    // A new connection observes what was committed, not the import transaction.
+    let (db, connection) = pg_config.connect(NoTls).await.unwrap();
+    let driver = tokio::spawn(connection);
+    let hash = token_hash(&token);
+    let observed = db
+        .query_one(
+            "SELECT a.account_id, u.user_id, h.created_at, t.expires_at
+         FROM yoi_catalog.accounts a JOIN yoi_catalog.users u USING(account_id)
+         JOIN yoi_catalog.hosting_administrators h USING(user_id)
+         JOIN yoi_catalog.api_tokens t USING(user_id) WHERE t.token_hash=$1",
+            &[&hash],
+        )
+        .await
+        .unwrap();
+    assert_eq!(observed.get::<_, String>(0), account);
+    assert_eq!(observed.get::<_, String>(1), user);
+    assert_eq!(observed.get::<_, String>(3), expiry);
+    let original_grant: String =
+        Connection::open_with_flags(&archive, OpenFlags::SQLITE_OPEN_READ_ONLY)
+            .unwrap()
+            .query_row("SELECT created_at FROM hosting_administrators", [], |r| {
+                r.get(0)
+            })
+            .unwrap();
+    assert_eq!(observed.get::<_, String>(2), original_grant);
+    assert!(last_used(&db, &hash).await.is_none());
+    sqlite.close().unwrap(); // No SQLite source remains for the product to consult.
+
+    let server = product.serve(&config, false);
+    let http = Client::builder()
+        .timeout(WAIT)
+        .no_proxy()
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
+        .unwrap();
+    let url = ready(&server, &http).await;
+    let denied = http
+        .get(format!("{url}{ACCESS}"))
+        .bearer_auth("not-issued-to-this-fixture")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(denied.status(), StatusCode::FORBIDDEN);
+    assert!(last_used(&db, &hash).await.is_none());
+    let allowed = http
+        .get(format!("{url}{ACCESS}"))
+        .bearer_auth(&token)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(allowed.status(), StatusCode::OK);
+    assert_eq!(allowed.json::<Value>().await.unwrap()["is_admin"], true);
+    assert!(last_used(&db, &hash).await.is_some());
+
+    server.shutdown().unwrap();
+    drop(db);
+    driver.abort();
+    pg.stop();
+    product.finish();
+}
