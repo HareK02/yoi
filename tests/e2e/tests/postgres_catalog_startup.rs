@@ -788,11 +788,9 @@ async fn product_preserves_setup_v1_admin_and_reopens_catalog() {
     product.finish();
 }
 
-// Exercise the canonical create route under the actual catalog binary. The
-// restart assertion observes the committed source in PG; it does not stand in
-// for HTTP GET/show, whose wider detail authority is not mounted yet.
+// Use the normal create and detail routes across a product process restart.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn product_ticket_create_commits_under_workspace_authority_without_shared_sqlite() {
+async fn product_ticket_create_and_reopen_over_http_without_shared_sqlite() {
     let mut pg = PgFixture::start().await;
     let pg_config = pg.config();
     let (db, connection) = pg_config.connect(NoTls).await.unwrap();
@@ -902,6 +900,7 @@ async fn product_ticket_create_commits_under_workspace_authority_without_shared_
     );
     let mut in_b = request.clone();
     in_b["targets"][0]["repository_key"] = json!("other");
+    in_b["body"] = json!("Different Workspace post");
     let first_b = workspace_json(
         http.post(format!("{url}/api/w/{b}/tickets"))
             .bearer_auth(owner_token)
@@ -912,10 +911,6 @@ async fn product_ticket_create_commits_under_workspace_authority_without_shared_
     assert_eq!(first_a["resource_key"], "T-1");
     assert_eq!(first_b["resource_key"], "T-1");
     assert_eq!(first_a["status"], "Closed");
-    first.shutdown().unwrap();
-
-    let restarted = product.serve(&config, false);
-    let url = ready(&restarted, &http).await;
     let id = first_a["id"].as_str().unwrap();
     let row = db.query_one(
         "SELECT t.workflow_state,e.body,e.event_ref,e.author,o.content_digest,h.operation_key,x.repository_key,x.ref_selector
@@ -1031,6 +1026,44 @@ async fn product_ticket_create_commits_under_workspace_authority_without_shared_
                        (workspace_id,merge_request_id,event_id,sequence,kind,payload_json,created_at)
                     VALUES ($1,'fixture-mr',$2,$3,$4,$5,$6)", &[a,&event_id,&sequence,&kind,&payload,&date]).await.unwrap();
     }
+    // All retained rows exist before a fresh Server opens the same PG catalog.
+    // The reads below are normal HTTP calls, not a direct DB substitute, nor
+    // bootstrap-time projections that could accidentally use shared SQLite.
+    first.shutdown().unwrap();
+    let restarted = product.serve(&config, false);
+    let url = ready(&restarted, &http).await;
+    let endpoint_detail = format!("{url}/api/w/{a}/tickets/T-1");
+    let after_restart = workspace_json(
+        http.get(&endpoint_detail).bearer_auth(member_token),
+        StatusCode::OK,
+    )
+    .await;
+    assert_eq!(after_restart["id"], first_a["id"]);
+    assert_eq!(after_restart["resource_key"], first_a["resource_key"]);
+    assert_eq!(after_restart["content_digest"], before["content_digest"]);
+    assert_eq!(after_restart["initial_post"], before["initial_post"]);
+    assert_eq!(after_restart["events"][0]["body"], "Saved discussion");
+    assert_eq!(after_restart["events"][0]["author"], current_name);
+
+    // An authenticated Hosting admin who isn't a member is distinct from a
+    // reader of a different Ticket with the same human-facing number.
+    let other_endpoint = format!("{url}/api/w/{b}/tickets/T-1");
+    let other = workspace_json(
+        http.get(&other_endpoint).bearer_auth(owner_token),
+        StatusCode::OK,
+    )
+    .await;
+    assert_eq!(other["id"], first_b["id"]);
+    assert_eq!(other["initial_post"]["body"], "Different Workspace post");
+    assert_eq!(other["merge_requests"], json!([]));
+    let denied = workspace_json(
+        http.get(&other_endpoint).bearer_auth(member_token),
+        StatusCode::FORBIDDEN,
+    )
+    .await;
+    assert!(denied.get("initial_post").is_none());
+    assert!(!denied.to_string().contains("Different Workspace post"));
+
     let show = format!("{endpoint_detail}/show");
     let recent = workspace_json(
         http.post(&show)
@@ -1078,6 +1111,7 @@ async fn product_ticket_create_commits_under_workspace_authority_without_shared_
     assert_eq!(mentions[0]["account_id"], member_account);
     assert_eq!(mentions[0]["display_name"], current_name);
     assert_eq!(mentions[1]["subject_id"], "missing-subject");
+    // No positive assertion about a current Subject label: this launch has no Subject authority.
     assert_eq!(mentions[1]["display_name"], "Unavailable Subject");
     assert_eq!(
         prior["events"][0]["attributes"]["reply_to"],
@@ -1172,6 +1206,13 @@ async fn product_ticket_create_commits_under_workspace_authority_without_shared_
     .await;
     assert!(!denied.to_string().contains("Saved discussion"));
     assert!(denied.get("related_workers").is_none());
+    let denied_get = workspace_json(
+        http.get(&endpoint_detail).bearer_auth(member_token),
+        StatusCode::FORBIDDEN,
+    )
+    .await;
+    assert!(denied_get.get("initial_post").is_none());
+    assert!(denied_get.get("merge_requests").is_none());
     let retained = workspace_json(
         http.get(&endpoint_detail).bearer_auth(owner_token),
         StatusCode::OK,
