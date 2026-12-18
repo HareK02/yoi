@@ -108,7 +108,7 @@ impl Product {
             String::from_utf8_lossy(&output.stderr).contains(reason),
             "missing expected rejection: {reason}"
         );
-        assert!(!String::from_utf8_lossy(&output.stderr).contains("catalog validation listening"));
+        assert!(!String::from_utf8_lossy(&output.stderr).contains("catalog listening"));
     }
 
     fn finish(self) {
@@ -137,7 +137,7 @@ fn assert_no_sqlite(path: &Path) {
 
 async fn ready(child: &ProductCliProcess, http: &Client) -> String {
     let url = child
-        .wait_for_address("catalog validation listening on ", WAIT)
+        .wait_for_address("catalog listening on ", WAIT)
         .unwrap();
     let url = format!("http://{url}");
     let response = http.get(format!("{url}/health")).send().await.unwrap();
@@ -228,6 +228,22 @@ async fn product_bootstrap_and_restart_authenticate_against_one_catalog() {
     let observed_use = last_used(&db, &hash).await;
     assert!(observed_use.is_some());
 
+    // The credential and its usage UPDATE are valid, but the role query fails.
+    // No success or durable usage may escape that transaction.
+    db.batch_execute("ALTER TABLE yoi_catalog.hosting_administrators RENAME TO unavailable_roles")
+        .await
+        .unwrap();
+    let response = http
+        .get(format!("{url}{ACCESS}"))
+        .bearer_auth(&token)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(last_used(&db, &hash).await, observed_use);
+    db.batch_execute("ALTER TABLE yoi_catalog.unavailable_roles RENAME TO hosting_administrators")
+        .await
+        .unwrap();
     // Existing browser credential follows the same live role check and does
     // not count as a use of the bearer. No session-issuance API is mounted.
     let cookie = "yoi_workspace_session=fixture-session";

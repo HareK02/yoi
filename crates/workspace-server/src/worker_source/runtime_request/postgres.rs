@@ -11,7 +11,6 @@ mod activation;
 mod binding;
 #[path = "postgres_catalog.rs"]
 pub(super) mod catalog;
-#[cfg(feature = "postgres-catalog-validation")]
 #[path = "postgres_hosting_access.rs"]
 mod hosting_access;
 #[path = "postgres_membership.rs"]

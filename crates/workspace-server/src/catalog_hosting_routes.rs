@@ -5,20 +5,20 @@ use api_macros::Operation;
 use server_api::server_api_operations::{Health, HostingAccess};
 
 #[derive(Clone)]
-pub(super) enum HostingAccessStore {
+pub(super) enum CatalogStore {
     Current(Arc<dyn ControlPlaneStore>),
-    #[cfg(all(unix, feature = "postgres-catalog-validation"))]
+    #[cfg(unix)]
     Postgres(Arc<crate::worker_source::PostgresCatalog>),
 }
 
 #[derive(Clone)]
 struct AccessState {
-    store: HostingAccessStore,
+    store: CatalogStore,
     cookie_name: String,
 }
 
 pub(super) async fn lookup_hosting_access(
-    store: HostingAccessStore,
+    store: CatalogStore,
     headers: &HeaderMap,
     cookie_name: &str,
 ) -> ApiResult<server_api::HostingAccess> {
@@ -28,7 +28,7 @@ pub(super) async fn lookup_hosting_access(
         None
     } else {
         match store {
-            HostingAccessStore::Current(store) => {
+            CatalogStore::Current(store) => {
                 store
                     .db_executor()
                     .run(move || {
@@ -38,8 +38,8 @@ pub(super) async fn lookup_hosting_access(
                     })
                     .await?
             }
-            #[cfg(all(unix, feature = "postgres-catalog-validation"))]
-            HostingAccessStore::Postgres(store) => store.hosting_access(bearer, session).await?,
+            #[cfg(unix)]
+            CatalogStore::Postgres(store) => store.hosting_access(bearer, session).await?,
         }
     };
     let is_admin = authenticated_role
@@ -50,7 +50,7 @@ pub(super) async fn lookup_hosting_access(
 // Use the existing operation metadata and response codec. Only these two
 // operations are mounted by catalog validation; it does not implement other
 // operations with placeholders just to satisfy the full ServerApi trait.
-pub(super) fn access_router(store: HostingAccessStore, cookie_name: String) -> Router {
+pub(super) fn access_router(store: CatalogStore, cookie_name: String) -> Router {
     Router::new()
         .route(HostingAccess::METADATA.path, axum::routing::get(access))
         .with_state(AccessState { store, cookie_name })
@@ -83,4 +83,8 @@ pub(super) fn health_router() -> Router {
         Health::METADATA.path,
         axum::routing::get(|| async { Json(health()) }),
     )
+}
+
+pub(super) fn catalog_router(store: CatalogStore, cookie_name: String) -> Router {
+    health_router().merge(access_router(store, cookie_name))
 }

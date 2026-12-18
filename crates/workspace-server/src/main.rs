@@ -8,13 +8,12 @@ mod catalog_validation_cli;
 
 use chrono::Utc;
 use tokio::net::TcpListener;
-use yoi_workspace_server::hosts::{RemoteRuntimeConfig, merge_workspace_runtime_bindings};
 use yoi_workspace_server::store::{
     AccountRecord, ApiTokenRecord, SqliteWorkspaceStore, UserRecord,
 };
 use yoi_workspace_server::{
     ControlPlaneStore, ResolvedWorkspaceBackendConfig, ServerConfig, ServerHostConfigFile,
-    WorkspaceRecord, serve_workspace_catalog_with_shutdown,
+    WorkspaceRecord, server::CatalogLaunch,
 };
 
 #[derive(Debug)]
@@ -490,6 +489,13 @@ async fn shutdown_signal() {
 
 async fn run_serve(options: ServeOptions) -> Result<(), Box<dyn std::error::Error>> {
     init_serve_tracing();
+    let (catalog, listener) = select_catalog_launch(options).await?;
+    Ok(catalog.serve(listener, shutdown_signal()).await?)
+}
+
+async fn select_catalog_launch(
+    options: ServeOptions,
+) -> Result<(CatalogLaunch, TcpListener), Box<dyn std::error::Error>> {
     if let Some(path) = options.catalog_validation {
         if options.config.is_some() {
             return Err(
@@ -497,7 +503,7 @@ async fn run_serve(options: ServeOptions) -> Result<(), Box<dyn std::error::Erro
             );
         }
         #[cfg(all(unix, feature = "postgres-catalog-validation"))]
-        return Ok(catalog_validation_cli::serve(
+        return Ok(catalog_validation_cli::select_for_serve(
             &path,
             options.listen,
             options.initialize_empty_catalog,
@@ -553,12 +559,6 @@ async fn run_serve(options: ServeOptions) -> Result<(), Box<dyn std::error::Erro
     )?;
     resolved.database_path = database_path.clone();
     resolved.server.database_path = database_path.clone();
-    append_workspace_runtime_sources(
-        store.as_ref(),
-        &workspaces,
-        &mut resolved.server.remote_runtime_sources,
-    )
-    .await?;
     if let Some(listen) = options.listen {
         resolved = resolved.with_listen(listen);
     }
@@ -574,23 +574,7 @@ async fn run_serve(options: ServeOptions) -> Result<(), Box<dyn std::error::Erro
         database_path.display(),
         local_addr
     );
-    serve_workspace_catalog_with_shutdown(resolved.server, store, listener, shutdown_signal())
-        .await?;
-    Ok(())
-}
-
-async fn append_workspace_runtime_sources(
-    store: &dyn ControlPlaneStore,
-    workspaces: &[WorkspaceRecord],
-    remote_runtime_sources: &mut Vec<RemoteRuntimeConfig>,
-) -> Result<(), Box<dyn std::error::Error>> {
-    for workspace in workspaces {
-        let bindings = store
-            .list_workspace_runtime_bindings(&workspace.workspace_id, false)
-            .await?;
-        merge_workspace_runtime_bindings(remote_runtime_sources, bindings)?;
-    }
-    Ok(())
+    Ok((CatalogLaunch::workspace(resolved.server, store), listener))
 }
 
 fn workspace_execution_root_from_server_data(
@@ -859,6 +843,7 @@ fn print_serve_help() {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use yoi_workspace_server::hosts::merge_workspace_runtime_bindings;
     use yoi_workspace_server::store::{
         WorkspaceRuntimeAuthenticationMode, WorkspaceRuntimeBinding,
     };

@@ -11,6 +11,7 @@ use tokio::net::TcpListener;
 use uuid::Uuid;
 use yoi_workspace_server::{
     Error, Result,
+    server::CatalogLaunch,
     store::HostingAdminSetup,
     worker_source::{CatalogEndpoint, OpenCatalog, PostgresCatalog},
 };
@@ -57,11 +58,11 @@ pub(super) async fn setup_admin(
         .await
 }
 
-pub(super) async fn serve(
+pub(super) async fn select_for_serve(
     path: &Path,
     listen: Option<SocketAddr>,
     initialize_empty: bool,
-) -> Result<()> {
+) -> Result<(CatalogLaunch, TcpListener)> {
     let listen = listen
         .filter(|addr| addr.ip().is_loopback())
         .ok_or_else(|| {
@@ -76,10 +77,5 @@ pub(super) async fn serve(
         OpenCatalog::Existing
     };
     let catalog = open(path, mode).await?;
-    yoi_workspace_server::server::serve_postgres_catalog_validation(
-        catalog,
-        listener,
-        super::shutdown_signal(),
-    )
-    .await
+    Ok((CatalogLaunch::isolated_postgres(catalog), listener))
 }
