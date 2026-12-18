@@ -9,6 +9,8 @@
 mod activation;
 #[path = "postgres_binding.rs"]
 mod binding;
+#[path = "postgres_catalog.rs"]
+pub(super) mod catalog;
 #[path = "postgres_membership.rs"]
 mod membership;
 

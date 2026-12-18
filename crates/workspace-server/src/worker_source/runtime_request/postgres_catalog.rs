@@ -1,0 +1,255 @@
+//! Version and identity boundary for the dedicated PostgreSQL catalog.
+//! Both Server startup and offline hosting setup must pass this boundary
+//! before issuing catalog operations. This store is not selectable until
+//! Workspace startup and deletion execution can use the same authority.
+
+use std::{os::unix::fs::PermissionsExt, path::Path, time::Duration};
+
+use tokio_postgres::{Config, Transaction, config::SslMode};
+use uuid::Uuid;
+
+use super::{AUTHORITY_SCHEMA, PROOF_SCHEMA, PgPool, PostgresProofStore, unavailable};
+use crate::{
+    Error, Result,
+    store::{WorkspaceRecord, WorkspaceRuntimeBinding, validate_identifier},
+};
+
+// Incompatible DDL changes require a new version and explicit migration.
+const VERSION: i32 = 1;
+const STARTUP_SCHEMA: &str = include_str!("postgres_catalog_v1.sql");
+// Scope this lock to cooperative initialize/open, not normal updates.
+const CATALOG_LOCK: i64 = 0x596f69436174616c;
+
+pub(in crate::worker_source::runtime_request) struct CatalogEndpoint<'a> {
+    pub socket_dir: &'a Path,
+    pub port: u16,
+    pub database: &'a str,
+    pub user: &'a str,
+    pub catalog_id: Uuid,
+}
+
+#[derive(Clone, Copy)]
+pub(in crate::worker_source::runtime_request) enum OpenCatalog {
+    /// The caller must separately provision an empty, dedicated database.
+    /// This mode never creates a database or a role.
+    InitializeEmpty,
+    Existing,
+}
+
+pub(in crate::worker_source::runtime_request) struct PostgresCatalog {
+    authority: PostgresProofStore,
+}
+
+impl CatalogEndpoint<'_> {
+    fn connection_config(&self) -> Result<Config> {
+        let invalid = || Error::Config("invalid dedicated PostgreSQL catalog endpoint".into());
+        if !self.socket_dir.is_absolute()
+            || self.port == 0
+            || self.user.trim().is_empty()
+            || self.database.trim().is_empty()
+            || matches!(self.database, "postgres" | "template0" | "template1")
+            || self.catalog_id.is_nil()
+        {
+            return Err(invalid());
+        }
+        let directory = std::fs::symlink_metadata(self.socket_dir).map_err(|_| invalid())?;
+        if !directory.is_dir() || directory.permissions().mode() & 0o077 != 0 {
+            return Err(invalid());
+        }
+
+        let mut config = Config::new();
+        config
+            .host_path(self.socket_dir)
+            .port(self.port)
+            .user(self.user)
+            .dbname(self.database)
+            .ssl_mode(SslMode::Disable)
+            // Do not inherit the role's search_path. Built-ins still resolve
+            // in pg_catalog first, and temp relations sort after the catalog.
+            .options("-c search_path=yoi_catalog,pg_temp");
+        Ok(config)
+    }
+}
+
+impl PostgresCatalog {
+    pub(in crate::worker_source::runtime_request) async fn open(
+        endpoint: CatalogEndpoint<'_>,
+        mode: OpenCatalog,
+    ) -> Result<Self> {
+        let config = endpoint.connection_config()?;
+        let id = endpoint.catalog_id.to_string();
+        let catalog = Self {
+            authority: PostgresProofStore::new(config, 4, Duration::from_secs(8))?,
+        };
+        catalog
+            .pool()
+            .transact(async |tx| {
+                tx.query_one("SELECT pg_advisory_xact_lock($1)", &[&CATALOG_LOCK])
+                    .await
+                    .map_err(unavailable)?;
+                match mode {
+                    OpenCatalog::Existing => check_catalog(tx, &id).await,
+                    OpenCatalog::InitializeEmpty => initialize_catalog(tx, &id).await,
+                }
+            })
+            .await?;
+        Ok(catalog)
+    }
+
+    fn pool(&self) -> &PgPool {
+        &self.authority.0
+    }
+
+    pub(in crate::worker_source::runtime_request) fn authority(&self) -> &PostgresProofStore {
+        &self.authority
+    }
+
+    pub(in crate::worker_source::runtime_request) async fn list_workspaces(
+        &self,
+    ) -> Result<Vec<WorkspaceRecord>> {
+        self.pool()
+            .transact(async |tx| {
+                let rows = tx.query(
+                    "SELECT workspace_id, owner_account_id, display_name, state, created_at, updated_at
+                     FROM workspaces ORDER BY workspace_id COLLATE \"C\"",
+                    &[],
+                ).await.map_err(unavailable)?;
+                rows.into_iter().map(|row| {
+                    Ok(WorkspaceRecord {
+                        workspace_id: row.try_get(0).map_err(unavailable)?,
+                        owner_account_id: row.try_get(1).map_err(unavailable)?,
+                        display_name: row.try_get(2).map_err(unavailable)?,
+                        state: row.try_get(3).map_err(unavailable)?,
+                        created_at: row.try_get(4).map_err(unavailable)?,
+                        updated_at: row.try_get(5).map_err(unavailable)?,
+                    })
+                }).collect()
+            })
+            .await
+    }
+
+    pub(in crate::worker_source::runtime_request) async fn list_startup_bindings(
+        &self,
+        workspace: &str,
+    ) -> Result<Vec<WorkspaceRuntimeBinding>> {
+        validate_identifier("workspace_id", workspace)?;
+        self.pool()
+            .transact(async |tx| {
+                tx.query(
+                    "SELECT workspace_id, runtime_id, display_name, base_url, public_key,
+                        public_key_fingerprint, binding_id, authentication_mode,
+                        created_at, updated_at, revoked_at
+                 FROM workspace_runtime_bindings
+                 WHERE workspace_id = $1 AND revoked_at IS NULL
+                 ORDER BY runtime_id COLLATE \"C\"",
+                    &[&workspace],
+                )
+                .await
+                .map_err(unavailable)?
+                .into_iter()
+                .map(super::binding::read_binding)
+                .collect()
+            })
+            .await
+    }
+
+    pub(in crate::worker_source::runtime_request) async fn resumable_workspace_deletion_operation_ids(
+        &self,
+    ) -> Result<Vec<String>> {
+        self.pool()
+            .transact(async |tx| {
+                tx.query(
+                    "SELECT operation_id FROM workspace_deletion_operations
+                 WHERE state IN ('queued', 'running')
+                 ORDER BY created_at COLLATE \"C\", operation_id COLLATE \"C\"",
+                    &[],
+                )
+                .await
+                .map_err(unavailable)?
+                .into_iter()
+                .map(|row| row.try_get(0).map_err(unavailable))
+                .collect()
+            })
+            .await
+    }
+}
+
+async fn check_catalog(tx: &Transaction<'_>, expected_id: &str) -> Result<()> {
+    let marker_exists: bool = tx
+        .query_one(
+            "SELECT to_regclass('yoi_catalog.catalog_identity') IS NOT NULL",
+            &[],
+        )
+        .await
+        .map_err(unavailable)?
+        .try_get(0)
+        .map_err(unavailable)?;
+    if !marker_exists {
+        return Err(Error::Config(
+            "PostgreSQL catalog is not initialized".into(),
+        ));
+    }
+    let row = tx
+        .query_opt(
+            "SELECT catalog_id, schema_version FROM yoi_catalog.catalog_identity WHERE singleton",
+            &[],
+        )
+        .await
+        .map_err(unavailable)?;
+    let Some(row) = row else {
+        return Err(Error::Config(
+            "PostgreSQL catalog identity is missing".into(),
+        ));
+    };
+    if row.try_get::<_, &str>(0).map_err(unavailable)? != expected_id {
+        return Err(Error::Config("PostgreSQL catalog identity mismatch".into()));
+    }
+    if row.try_get::<_, i32>(1).map_err(unavailable)? != VERSION {
+        return Err(Error::Config(
+            "unsupported PostgreSQL catalog schema version".into(),
+        ));
+    }
+    Ok(())
+}
+
+async fn initialize_catalog(tx: &Transaction<'_>, catalog_id: &str) -> Result<()> {
+    // Refuse public objects and other schemas, extensions and DDL hooks.
+    // Provisioning must exclude non-cooperating DDL writers; this is not an
+    // adoption check for arbitrary databases or a repair path for old ones.
+    let eligible: bool = tx.query_one(
+        "SELECT EXISTS (
+             SELECT 1 FROM pg_database WHERE datname = current_database()
+               AND NOT datistemplate AND pg_get_userbyid(datdba) = current_user
+         ) AND NOT EXISTS (
+             SELECT 1 FROM pg_namespace WHERE nspname NOT IN ('pg_catalog', 'pg_toast', 'information_schema', 'public')
+         ) AND NOT EXISTS (
+             SELECT 1 FROM pg_depend d JOIN pg_namespace n ON n.oid = d.refobjid
+             WHERE d.refclassid = 'pg_namespace'::regclass AND n.nspname = 'public'
+         ) AND NOT EXISTS (SELECT 1 FROM pg_extension WHERE extname <> 'plpgsql')
+           AND NOT EXISTS (SELECT 1 FROM pg_event_trigger)
+           AND NOT EXISTS (SELECT 1 FROM pg_publication)
+           AND NOT EXISTS (SELECT 1 FROM pg_foreign_server)",
+        &[],
+    ).await.map_err(unavailable)?.try_get(0).map_err(unavailable)?;
+    if !eligible {
+        return Err(Error::Config(
+            "PostgreSQL catalog initialization requires an owned, empty dedicated database".into(),
+        ));
+    }
+
+    tx.batch_execute("CREATE SCHEMA yoi_catalog")
+        .await
+        .map_err(unavailable)?;
+    tx.batch_execute(AUTHORITY_SCHEMA)
+        .await
+        .map_err(unavailable)?;
+    tx.batch_execute(PROOF_SCHEMA).await.map_err(unavailable)?;
+    tx.batch_execute(STARTUP_SCHEMA)
+        .await
+        .map_err(unavailable)?;
+    tx.execute(
+        "INSERT INTO yoi_catalog.catalog_identity (singleton, catalog_id, schema_version) VALUES (TRUE, $1, $2)",
+        &[&catalog_id, &VERSION],
+    ).await.map_err(unavailable)?;
+    Ok(())
+}

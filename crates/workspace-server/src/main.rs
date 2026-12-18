@@ -5,12 +5,9 @@ use std::sync::Arc;
 
 use chrono::Utc;
 use tokio::net::TcpListener;
-use yoi_workspace_server::hosts::{
-    EMBEDDED_RUNTIME_ID, RemoteRuntimeConfig, is_loopback_runtime_origin,
-};
+use yoi_workspace_server::hosts::{RemoteRuntimeConfig, merge_workspace_runtime_bindings};
 use yoi_workspace_server::store::{
     AccountRecord, ApiTokenRecord, SqliteWorkspaceStore, UserRecord,
-    WorkspaceRuntimeAuthenticationMode, WorkspaceRuntimeBinding,
 };
 use yoi_workspace_server::{
     ControlPlaneStore, ResolvedWorkspaceBackendConfig, ServerConfig, ServerHostConfigFile,
@@ -190,31 +187,6 @@ fn load_skill_workspace_config(
             "Workspace `{workspace_id}` has no active config snapshot"
         ))) as Box<dyn std::error::Error>
     })
-}
-
-fn remote_runtime_config_from_binding(
-    binding: WorkspaceRuntimeBinding,
-) -> Result<Option<RemoteRuntimeConfig>, CliError> {
-    if binding.runtime_id == EMBEDDED_RUNTIME_ID {
-        return Ok(None);
-    }
-    if binding.authentication_mode != WorkspaceRuntimeAuthenticationMode::WorkspaceIdentity {
-        return Err(CliError(format!(
-            "Runtime binding '{}:{}' still uses removed legacy Server-issued authentication",
-            binding.workspace_id, binding.runtime_id
-        )));
-    }
-    let strict_public_egress = !is_loopback_runtime_origin(&binding.base_url);
-    Ok(Some(
-        RemoteRuntimeConfig::new(
-            binding.runtime_id,
-            binding.display_name,
-            binding.base_url,
-            None,
-        )
-        .with_workspace_id(binding.workspace_id)
-        .with_strict_public_egress(strict_public_egress),
-    ))
 }
 
 fn run_migrate(options: MigrateOptions) -> Result<(), Box<dyn std::error::Error>> {
@@ -563,22 +535,10 @@ async fn append_workspace_runtime_sources(
     remote_runtime_sources: &mut Vec<RemoteRuntimeConfig>,
 ) -> Result<(), Box<dyn std::error::Error>> {
     for workspace in workspaces {
-        for binding in store
+        let bindings = store
             .list_workspace_runtime_bindings(&workspace.workspace_id, false)
-            .await?
-        {
-            if binding.revoked_at.is_some() {
-                continue;
-            }
-            let Some(remote) = remote_runtime_config_from_binding(binding)? else {
-                continue;
-            };
-            remote_runtime_sources.retain(|existing| {
-                existing.workspace_id.as_deref() != remote.workspace_id.as_deref()
-                    || existing.runtime_id != remote.runtime_id
-            });
-            remote_runtime_sources.push(remote);
-        }
+            .await?;
+        merge_workspace_runtime_bindings(remote_runtime_sources, bindings)?;
     }
     Ok(())
 }
@@ -820,6 +780,9 @@ fn print_serve_help() {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use yoi_workspace_server::store::{
+        WorkspaceRuntimeAuthenticationMode, WorkspaceRuntimeBinding,
+    };
 
     #[test]
     fn init_config_accepts_only_an_optional_explicit_path() {
@@ -1036,7 +999,7 @@ mod tests {
             updated_at: "2026-09-01T00:00:00Z".to_owned(),
             revoked_at: None,
         };
-        let error = remote_runtime_config_from_binding(binding)
+        let error = merge_workspace_runtime_bindings(&mut Vec::new(), [binding])
             .unwrap_err()
             .to_string();
         assert_eq!(
@@ -1061,9 +1024,9 @@ mod tests {
             revoked_at: None,
         };
 
-        let config = remote_runtime_config_from_binding(binding)
-            .unwrap()
-            .expect("remote Runtime config");
+        let mut sources = Vec::new();
+        merge_workspace_runtime_bindings(&mut sources, [binding]).unwrap();
+        let config = &sources[0];
 
         assert_eq!(config.base_url, "http://127.0.0.1:8788");
         assert!(!config.strict_public_egress);
