@@ -184,6 +184,14 @@ pub(crate) fn checked_error_for(
         | WorkdirError::InvalidGlob { .. }
         | WorkdirError::InvalidRegex { .. } => CheckoutCode::CheckoutInvalid,
         WorkdirError::NotDispatched => CheckoutCode::CheckoutNotDispatched,
+        WorkdirError::Unavailable(_)
+            if error.host_authorization().is_some_and(|diagnostic| {
+                diagnostic.classification
+                    == workdir::authorization::HostAuthorizationClassification::Unavailable
+            }) =>
+        {
+            CheckoutCode::CheckoutNotDispatched
+        }
         WorkdirError::Unavailable { .. } | WorkdirError::SessionClosed => {
             CheckoutCode::CheckoutUnavailable
         }
