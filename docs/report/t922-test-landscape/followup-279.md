@@ -1,6 +1,6 @@
 # T-921 #279｜583.548秒を何が占め、何が残っているか
 
-**待ち時間の大半はServer libを処理するために使われるが、最後に終わるのはMR store。** 16枠の通常実行で失敗0。反復で短縮を確認したのは特定の準備・ケースと、同版での12→16枠。コード変更による通常全体の短縮量は確定していない。旧55行は[現行の個別結果と残る証拠不足](failures-279.md)へ。
+**待ち時間の大半はServer libを処理するために使われるが、最後に終わるのはMR store。** 16枠の通常実行で失敗0。反復で短縮を確認したのは特定の準備・ケースと、同版での12→16枠。コード変更による通常全体の短縮量は、この記録の時点では確定していない。[#281の通常条件での段階計時と#282の採否](followup-282.md)では、不要なGit/source Workdir準備だけを除き、通常16枠の順逆各1組の差も別に測った。旧55行は[現行の個別結果と残る証拠不足](failures-279.md)へ。
 
 ## 実時間・並列占有（#17–18）
 
@@ -28,9 +28,9 @@
 |**509 MR store** 567.561–583.547、15.986秒（最後）|`concurrent_open_serializes_the_conflict_snapshot_instead_of_upgrading_read_locks` 10.437秒、診断でも最後。`store.rs:101` で実DB fixture→独立2接続→admission barrier→競合するトランザクション→2 thread join、20反復。移行拒否ケースも9.358秒で重なる。|競合直列化と成功1／Conflict1は実物で維持。反復準備とSQL/joinの分離は末尾を狙うなら候補だが、通常時の内訳なしに回数・待機を削らない。|
 |**464 Subjektiv第2** 551.852–583.338、31.486秒|`subject_grant_listing_is_scoped_retained_ordered_and_fails_on_overflow` 8.618秒、診断でも最後。`permissions/tests.rs:553` で実ストア、1,000件のgrantを逆順にbind→取消・retire→順序と他Subject隔離→上限+1拒否→異なるWorkspaceでも拒否。|1,000件は境界そのもの。短縮候補は途中観測のない投入の準備のみ。bind自体の保証との分担と末尾への寄与を測ってから判断。|
 |**522 FeatureStorage** 571.469–580.880、9.411秒（次点群。Subjektiv第3も580.507まで）|`review_r1_interrupted_copy_keeps_exact_source_and_blocks_competing_or_erased_source_reuse` 4.580秒、診断でも最後。`identity_tests.rs:814` で3通りの実DB/backup→copy中断と非公開→別source拒否→元source消去拒否またはshutdown/reopen・再コピー。|永続copy・終了・再開が検査対象。上2本を残すなら単独短縮はこのrunの末尾を変えない。内部別時計なし。|
-|**294 Server第290** 469.852–531.601、61.749秒（Server最後）|`external_grant_resources_recover_deleted_unlinked_missing_and_remaining_targets` 21.973秒、直列8件中最大。`external_grant_resource_tests.rs:8` で15通りのfixture/実API接続→外部grantと関連付け→signed Runtimeの資源観測、admission前後の削除・未確認・残存の回復を分離。|Server内の優先計測点。独立世代・失効・後処理の区別は残す。比較するなら共通準備の反復だけ。fixture/Runtime待ちの秒の内訳は未確定。|
+|**294 Server第290** 469.852–531.601、61.749秒（Server最後）|`external_grant_resources_recover_deleted_unlinked_missing_and_remaining_targets` 21.973秒、直列8件中最大。`external_grant_resource_tests.rs:8` で15通りのfixture/実API接続→外部grantと関連付け→signed Runtimeの資源観測、admission前後の削除・未確認・残存の回復を分離。|Server内の優先計測点。独立世代・失効・後処理の区別は残す。比較するなら共通準備の反復だけ。この版では内訳未測定。続く[#281–282](followup-282.md)でfixtureを分解し、比較した。|
 |**268 Server第264** 423.094–494.782、71.688秒|`stopped_coder_continues_on_another_worker_without_replacing_ticket_assignment` 29.534秒。`subject_ticket_mr_connected_tests.rs:1856` の実接続・Git/MRと独立レビューのfixture→元Workerの停止→後継Workerに継続→MR公開とTicket割当維持を確認。|長さは候補選定には使えるが、Serverの最終終了より約36.8秒前に終了。無確認で停止・公開待ちを削らない。|
-|**126 Server第122** 198.425–282.400、83.975秒（全体で最長、末尾ではない）|`explicit_release_hands_off_unadmitted_multisession_history_without_waiting_for_jobs` 25.093秒、Plugin warm/cold復元拒否12.613秒、署名Journalの失効境界9.056秒。別版の[同じ履歴ケースの3回の区間計時](followup-273.md)では子dispatch→最初のscript 0.928–1.670秒、記録往復2.555–3.247秒、最後の返答→cleanup入口0.576–0.826秒、そこからHost確認1.171–3.010秒。|現在の83.975秒への割振りではない。確定後の試験側検出は2–4msでpoll短縮不要。子回収と確定・原文チェックを維持。追加分解は任意で、上流共通準備より後。|
+|**126 Server第122** 198.425–282.400、83.975秒（全体で最長、末尾ではない）|`explicit_release_hands_off_unadmitted_multisession_history_without_waiting_for_jobs` 25.093秒、Plugin warm/cold復元拒否12.613秒、署名Journalの失効境界9.056秒。別版の[同じ履歴ケースの3回の区間計時](followup-273.md)では**3 prefix側の第2・第3子だけ**の引用。dispatch→初回script呼出0.928–1.670秒、初回返答→最後の返答2.555–3.247秒、最後の返答→子cleanup入口0.576–0.826秒、そこからHostが最後に同じ子を確認するまで1.171–3.010秒。全4子・Host Job全体の範囲ではなく、Recordより前にdispatchした2子の待ちも別。|現在の83.975秒への割振りではない。確定後の試験側検出は2–4msでpoll短縮不要。子回収と確定・原文チェックを維持。追加分解は任意で、上流共通準備より後。|
 
 診断証拠は `target/p279/cases.ts`、`diag.{out,meta,load}`、`cases279/<log>.{stdout,result.json}`。通常の開始・終了の帰属は**タスクまで**。例えば509の通常時に同じケースが最後か、509のfixture/SQL/joinの何秒かは不明。さらに短縮を主張するなら、同並列・同選択で当該ケースの準備、実処理、待機・終了を区別し、後続投入と末尾を再確認するのが有限の次手。現段階で新規高速化を採用する根拠にはしない。
 
