@@ -5,7 +5,13 @@
     RepositorySshConnectionProbeResponse
   } from '#lib/generated/repository-api.ts';
   import { onDestroy } from 'svelte';
-  import { canonicalSshHostname, matchSshTrustConfirmation, repositorySshEndpoint, requestSshConnection } from '#lib/workspace/api/repository-ssh-connection.ts';
+  import {
+    canonicalSshHostname,
+    matchesSshHostKeyFingerprint,
+    matchSshTrustConfirmation,
+    repositorySshEndpoint,
+    requestSshConnection
+  } from '#lib/workspace/api/repository-ssh-connection.ts';
   import { formatDate, workspaceApiPath } from '#lib/workspace/api/http.ts';
   import { browserSession } from '#lib/workspace/auth/session-state.ts';
   import RepositoryUnregister from '#lib/workspace/repositories/RepositoryUnregister.svelte';
@@ -99,7 +105,7 @@
     const workspaceId = data.workspaceId;
     const repositoryKey = data.repositoryKey;
     try {
-      const result = await requestSshConnection<RepositorySshConnectionProbeResponse>(connectionTestPath, 'POST', body, (value) => {
+      const result = await requestSshConnection<RepositorySshConnectionProbeResponse>(connectionTestPath, 'POST', body, async (value) => {
         const observation = parseRepositorySshConnectionProbeResponse(value);
         if (observation.workspace_id !== workspaceId || observation.repository_key !== repositoryKey ||
           observation.runtime_id !== operation.runtimeId || observation.port !== endpoint.port ||
@@ -109,6 +115,10 @@
         // Match the saved host trust identifier form in repository_access::validate_identifier.
         if (!/^[A-Za-z0-9._-]{1,128}$/.test(observation.host_trust_id)) {
           return { kind: 'unknown', explanation: 'Response does not identify the SSH host trust record.' };
+        }
+        // The Runtime probe caps its candidate set at 32; bound local digest work too.
+        if (observation.candidates.length < 1 || observation.candidates.length > 32) {
+          return { kind: 'unknown', explanation: 'Response does not identify usable, distinct SSH host key candidates.' };
         }
         const keys = new Set<string>();
         const fingerprints = new Set<string>();
@@ -121,14 +131,16 @@
           keys.add(key);
           fingerprints.add(fingerprint);
         }
-        if (keys.size === 0) {
-          return { kind: 'unknown', explanation: 'Response does not identify usable, distinct SSH host key candidates.' };
-        }
         const expected = observation.expected_host_key_fingerprint;
         const trustState = expected === null ? 'untrusted' :
           observation.candidates.some(candidate => candidate.fingerprint === expected) ? 'verified' : 'changed';
         if (expected?.trim() === '' || observation.trust_state !== trustState) {
           return { kind: 'unknown', explanation: 'Response does not identify a consistent SSH host trust state.' };
+        }
+        for (const candidate of observation.candidates) {
+          if (!(await matchesSshHostKeyFingerprint(candidate))) {
+            return { kind: 'unknown', explanation: 'Response does not identify SSH host keys with matching fingerprints.' };
+          }
         }
         return { kind: 'confirmed', value: observation };
       });

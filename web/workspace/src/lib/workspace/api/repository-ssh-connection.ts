@@ -1,4 +1,7 @@
-import type { RepositorySshHostTrustConfirmation } from "#lib/generated/repository-api.ts";
+import type {
+  RepositorySshHostKeyCandidate,
+  RepositorySshHostTrustConfirmation,
+} from "#lib/generated/repository-api.ts";
 import { parseUnambiguousJson } from "../failure/receive.ts";
 import { describeHttpFailure, receiveHttpFailure } from "./http-failure.ts";
 import {
@@ -68,6 +71,22 @@ export function repositorySshEndpoint(
   return { hostname, port };
 }
 
+// Match the canonical Ed25519 blob and OpenSSH fingerprint emitted by ssh_host_key_probe.rs.
+export async function matchesSshHostKeyFingerprint(
+  { algorithm, host_key, fingerprint }: RepositorySshHostKeyCandidate,
+): Promise<boolean> {
+  const prefix = "ssh-ed25519 ";
+  if (algorithm !== "ssh-ed25519" || !host_key.startsWith(prefix)) return false;
+  const encoded = host_key.slice(prefix.length);
+  // Two SSH strings: 4 + 11 bytes for the algorithm, then 4 + 32 for the key.
+  if (encoded.length !== 68 || /[^A-Za-z0-9+/]/.test(encoded)) return false;
+  const blob = atob(encoded);
+  if (!blob.startsWith("\x00\x00\x00\x0bssh-ed25519\x00\x00\x00\x20")) return false;
+  const bytes = Uint8Array.from(blob, (byte) => byte.charCodeAt(0));
+  const hash = new Uint8Array(await crypto.subtle.digest("SHA-256", bytes));
+  return fingerprint === `SHA256:${btoa(String.fromCharCode(...hash)).replace(/=$/, "")}`;
+}
+
 // Return only a diagnostic, never fields from an uncorrelated receipt.
 export function matchSshTrustConfirmation(
   value: unknown,
@@ -103,7 +122,7 @@ export async function requestSshConnection<T>(
   path: string,
   method: "POST" | "PUT",
   body: unknown,
-  decode: (value: unknown) => SshConnectionResult<T>,
+  decode: (value: unknown) => SshConnectionResult<T> | Promise<SshConnectionResult<T>>,
 ): Promise<SshConnectionResult<T>> {
   let response: Response;
   try {
@@ -160,7 +179,7 @@ export async function requestSshConnection<T>(
     };
   }
   try {
-    return decode(parseUnambiguousJson(text));
+    return await decode(parseUnambiguousJson(text));
   } catch {
     return invalidResponse();
   }

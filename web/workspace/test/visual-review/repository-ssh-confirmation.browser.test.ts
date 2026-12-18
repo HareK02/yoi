@@ -23,16 +23,17 @@ Deno.test("Repository SSH confirmation displays only its current matched receipt
   const confirmText = "Confirm and trust selected host key";
   const success = "SSH host trust saved.";
   const marker = "UNRELATED_FIXTURE_TEXT";
+  // Synthetic SSH wire blobs (32 bytes of 0x11 / 0x1d) and their independently computed OpenSSH SHA-256 fingerprints.
   const candidates = [
     {
       algorithm: "ssh-ed25519",
-      host_key: "ssh-ed25519 AAAA",
-      fingerprint: "SHA256:one",
+      host_key: "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIBERERERERERERERERERERERERERERERERERERERERER",
+      fingerprint: "SHA256:SQfC+vTbLURn9cTkVxIS8fGQ3FKNAJWeB0o139+gV4M",
     },
     {
       algorithm: "ssh-ed25519",
-      host_key: "ssh-ed25519 BBBB",
-      fingerprint: "SHA256:two",
+      host_key: "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIB0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0d",
+      fingerprint: "SHA256:sAyGeVaiH7hFVjuD/Q7GLzqfysMveM1tpVWRbZAUgAI",
     },
   ];
   const when = "2026-01-01T00:00:00Z";
@@ -506,8 +507,15 @@ Deno.test("Repository SSH confirmation displays only its current matched receipt
         { ...candidates[0], fingerprint: candidates[1].fingerprint },
         candidates[1],
       ];
+      const wrongFingerprint = { ...candidates[0], fingerprint: candidates[1].fingerprint };
       const invalidObservations = [
         { candidates: [] },
+        { candidates: [wrongFingerprint] },
+        {
+          candidates: [wrongFingerprint],
+          trust_state: "verified",
+          expected_host_key_fingerprint: candidates[1].fingerprint,
+        },
         { candidates: duplicateFingerprint },
         {
           candidates: duplicateFingerprint,
@@ -540,7 +548,12 @@ Deno.test("Repository SSH confirmation displays only its current matched receipt
         probeOverride = invalid;
         await check.click();
         await shown("SSH connection test not confirmed. Response does not identify");
-        if (invalid === invalidObservations[0]) await capture("after-invalid-candidates");
+        if (invalid.candidates?.[0] === wrongFingerprint) {
+          await shown("SSH host keys with matching fingerprints");
+          await capture(`after-wrong-fingerprint-${invalid.trust_state ?? "untrusted"}`);
+        } else if (invalid === invalidObservations[0]) {
+          await capture("after-invalid-candidates");
+        }
         assertEquals(await section.getByRole("radio").count(), 0);
         assertEquals(await confirm.count(), 0);
         assertEquals(
