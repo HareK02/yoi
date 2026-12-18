@@ -1608,6 +1608,7 @@ fn control_tool_error(error: WorkspaceClientError) -> ToolError {
         // Legacy clients have not attested a typed domain verdict. Their text is
         // neither a cause classifier nor safe material to copy into model history.
         WorkspaceClientError::ResponseTooLarge { .. }
+        | WorkspaceClientError::Http(_)
         | WorkspaceClientError::InvalidResponseEncoding { .. }
         | WorkspaceClientError::ResponseInterrupted { .. }
         | WorkspaceClientError::Request(_) => C::ResultUnavailable,

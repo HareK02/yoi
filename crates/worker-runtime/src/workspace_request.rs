@@ -271,6 +271,29 @@ impl RuntimeWorkspaceRequestClient {
         server_api::ServerApiClient<RuntimeWorkspaceRequestAuthorizer>,
         RuntimeWorkspaceRequestError,
     > {
+        self.server_api_builder(
+            permission,
+            worker_id,
+            extra_headers,
+            timeout,
+            response_body_limit,
+        )?
+        .build()
+        .map(server_api::ServerApiClient::from_core)
+        .map_err(|error| RuntimeWorkspaceRequestError::InvalidRequest(error.to_string()))
+    }
+
+    pub(crate) fn server_api_builder(
+        &self,
+        permission: impl Into<String>,
+        worker_id: Option<String>,
+        extra_headers: HeaderMap,
+        timeout: Option<Duration>,
+        response_body_limit: usize,
+    ) -> Result<
+        server_api::client_support::ClientBuilder<RuntimeWorkspaceRequestAuthorizer>,
+        RuntimeWorkspaceRequestError,
+    > {
         let authorizer = RuntimeWorkspaceRequestAuthorizer {
             workspace_id: self.workspace_id.clone(),
             runtime_id: self.runtime_id.clone(),
@@ -279,13 +302,13 @@ impl RuntimeWorkspaceRequestClient {
             worker_id,
             extra_headers,
         };
-        server_api::ServerApiClient::builder(&self.base_url)
-            .map_err(|error| RuntimeWorkspaceRequestError::InvalidRequest(error.to_string()))?
-            .authorizer(authorizer)
-            .request_timeout(timeout)
-            .response_body_limit(response_body_limit)
-            .build()
-            .map_err(|error| RuntimeWorkspaceRequestError::InvalidRequest(error.to_string()))
+        Ok(
+            server_api::client_support::ClientBuilder::try_new(&self.base_url)
+                .map_err(|error| RuntimeWorkspaceRequestError::InvalidRequest(error.to_string()))?
+                .authorizer(authorizer)
+                .request_timeout(timeout)
+                .response_body_limit(response_body_limit),
+        )
     }
 
     pub(crate) async fn execute(

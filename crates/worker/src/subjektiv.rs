@@ -24,7 +24,11 @@ use memory::subject::{
 };
 use server_api::*;
 
-use crate::{WorkspaceClient, WorkspaceRequest, WorkspaceRequestMethod, WorkspaceServerOperation};
+use crate::{
+    WorkspaceClient, WorkspaceClientError, WorkspaceRequest, WorkspaceRequestMethod,
+    WorkspaceResponse, WorkspaceServerOperation,
+};
+use server_api::client_support::{ClientFailure, DecodeKind};
 
 impl<C: agen::llm_client::client::LlmClient + 'static, St: session_store::Store>
     crate::Worker<C, St>
@@ -72,6 +76,18 @@ pub enum SubjektivHostError {
         #[source]
         source: Option<Box<dyn std::error::Error + Send + Sync>>,
     },
+    #[error("Subjektiv authorization preflight failed ({reason}); the operation was not sent.")]
+    OperationPreflight { reason: &'static str },
+    #[error(
+        "Subjektiv operation response: HTTP {status}, {reason}. No successful outcome confirmed."
+    )]
+    OperationResponse { status: u16, reason: &'static str },
+    #[error("Subjektiv operation observation failed: {0}. No outcome confirmed.")]
+    OperationHttp(ClientFailure),
+    #[error(
+        "Subjektiv HTTP 200 response did not match the original operation. No outcome confirmed."
+    )]
+    OperationResponseMismatch,
     #[error("{message}")]
     Conflict { code: String, message: String },
     #[error("{0}")]
@@ -129,6 +145,12 @@ impl From<SubjektivHostError> for ToolError {
                 Self::ExecutionFailed(format!("Subjektiv operation permission denied: {message}"))
             }
             SubjektivHostError::Unavailable(message) => Self::ExecutionFailed(message),
+            SubjektivHostError::OperationPreflight { .. }
+            | SubjektivHostError::OperationResponse { .. }
+            | SubjektivHostError::OperationHttp(_)
+            | SubjektivHostError::OperationResponseMismatch => {
+                Self::ExecutionFailed(error.to_string())
+            }
             SubjektivHostError::SessionRegistration { cause, .. } => {
                 Self::ExecutionFailed(cause.to_string())
             }
@@ -284,6 +306,56 @@ impl BackendSubjektivHost {
         })))
     }
 
+    fn conversation_or_memory_preflight_error(error: WorkspaceClientError) -> SubjektivHostError {
+        match error {
+            error if error.is_authorization_denial() => SubjektivHostError::PermissionDenied(
+                "authorization preflight denied; the operation was not sent".into(),
+            ),
+            WorkspaceClientError::AuthorizationFailed(diagnostic) => {
+                SubjektivHostError::OperationPreflight {
+                    reason: diagnostic.reason.as_str(),
+                }
+            }
+            _ => SubjektivHostError::OperationPreflight {
+                reason: "authorization not established",
+            },
+        }
+    }
+
+    fn execute_conversation_or_memory<T: serde::de::DeserializeOwned>(
+        &self,
+        operation: WorkspaceServerOperation,
+        matches_request: impl FnOnce(&T) -> bool,
+    ) -> Result<T, SubjektivHostError> {
+        let conflict_scope = OperationConflictScope::from_operation(&operation);
+        let response = self
+            .client
+            .execute_server_operation(operation)
+            .map_err(|error| {
+                use ClientFailure as F;
+                SubjektivHostError::OperationHttp(match error {
+                    WorkspaceClientError::Http(failure) => failure,
+                    WorkspaceClientError::ResponseInterrupted { status } => {
+                        F::BodyTransport { status }
+                    }
+                    WorkspaceClientError::InvalidResponseEncoding { status } => F::Decode {
+                        status,
+                        kind: if status == 200 {
+                            DecodeKind::Success
+                        } else {
+                            DecodeKind::PublicError
+                        },
+                    },
+                    _ => F::Transport,
+                })
+            })?;
+        let value = decode_conversation_or_memory(response, conflict_scope)?;
+        if !matches_request(&value) {
+            return Err(SubjektivHostError::OperationResponseMismatch);
+        }
+        Ok(value)
+    }
+
     fn execute<T: serde::de::DeserializeOwned>(
         &self,
         operation: WorkspaceServerOperation,
@@ -321,6 +393,7 @@ pub(crate) fn record_backend_session(
                 | crate::WorkspaceClientError::InvalidResponseEncoding { .. }
                 | crate::WorkspaceClientError::ResponseInterrupted { .. }
                 | crate::WorkspaceClientError::Request(_)
+                | crate::WorkspaceClientError::Http(_)
                 | crate::WorkspaceClientError::AuthorizationRejected { .. }
                 | crate::WorkspaceClientError::AuthorizationFailed(_) => {
                     SessionRegistrationCause::outcome_unknown()
@@ -378,6 +451,184 @@ pub(crate) fn validate_session_registration(
         });
     }
     Ok(output)
+}
+
+enum OperationConflictScope {
+    None,
+    ChatSend,
+    MemoryCursor,
+    MemoryChange,
+    MemoryDecision { revises_memory: bool },
+    MemoryOther,
+}
+
+impl OperationConflictScope {
+    fn from_operation(operation: &WorkspaceServerOperation) -> Self {
+        use SubjektivMemoryBackendOperation as M;
+        match operation {
+            WorkspaceServerOperation::ChatWorker(ChatWorkerRequest {
+                operation: ChatWorkerOperation::Send { .. },
+            }) => Self::ChatSend,
+            WorkspaceServerOperation::SubjektivMemory(request) => match &request.operation {
+                M::Query(input) if input.cursor.is_some() => Self::MemoryCursor,
+                M::ValidateProposal(_) | M::PublishSurface(_) | M::FailSurface(_) => {
+                    Self::MemoryChange
+                }
+                M::StageExplicit(input) if input.proposal.is_some() => Self::MemoryChange,
+                M::DecideCandidate(input) => Self::MemoryDecision {
+                    revises_memory: matches!(
+                        input.decision,
+                        SubjektivMemoryCandidateDecision::Apply {
+                            target: SubjektivMemoryApplyTarget::Revise { .. },
+                            ..
+                        }
+                    ),
+                },
+                _ => Self::MemoryOther,
+            },
+            _ => Self::None,
+        }
+    }
+}
+
+/// Validate the Conversation/Memory JSON envelope before decoding its body.
+pub fn validate_operation_response_media(
+    status: u16,
+    media: Option<&str>,
+) -> Result<(), ClientFailure> {
+    use ClientFailure as F;
+    // Both envelopes require a single JSON media type with optional UTF-8.
+    // The HTTP transport preserves missing/duplicate/invalid header failures;
+    // clients returning a WorkspaceResponse must also declare the codec.
+    let media = media.ok_or(F::MissingResponseHeader {
+        status,
+        name: "content-type",
+    })?;
+    let (kind, parameter) = match media.split_once(';') {
+        Some((kind, parameter)) => (kind, Some(parameter)),
+        None => (media, None),
+    };
+    if !kind.trim().eq_ignore_ascii_case("application/json")
+        || !parameter.is_none_or(|parameter| {
+            parameter.split_once('=').is_some_and(|(key, value)| {
+                key.trim().eq_ignore_ascii_case("charset")
+                    && ["utf-8", "\"utf-8\""]
+                        .iter()
+                        .any(|utf8| value.trim().eq_ignore_ascii_case(utf8))
+            })
+        })
+    {
+        return Err(F::InvalidResponseHeader {
+            status,
+            name: "content-type",
+        });
+    }
+    Ok(())
+}
+
+// Public reason codes are interpreted only for operations and HTTP envelopes
+// that publish them. Neither error text nor status alone proves a write was
+// applied (or not applied). Never redistribute the message or IDs.
+fn decode_conversation_or_memory<T: serde::de::DeserializeOwned>(
+    response: WorkspaceResponse,
+    conflict_scope: OperationConflictScope,
+) -> Result<T, SubjektivHostError> {
+    use ClientFailure as F;
+    let status = response.status;
+    let observation = SubjektivHostError::OperationHttp;
+    if status != 200 && !(400..=599).contains(&status) {
+        return Err(observation(F::UnexpectedStatus {
+            expected: 200,
+            actual: status,
+        }));
+    }
+    let invalid = || {
+        observation(if status == 200 {
+            F::Decode {
+                status,
+                kind: DecodeKind::Success,
+            }
+        } else {
+            F::ErrorResponseDecode { status }
+        })
+    };
+    validate_operation_response_media(status, response.content_type.as_deref())
+        .map_err(observation)?;
+    if status == 200 {
+        return serde_json::from_str(&response.body).map_err(|_| invalid());
+    }
+    let error: RepositoryApiError = serde_json::from_str(&response.body).map_err(|_| invalid())?;
+    let unsupported = || observation(F::UnsupportedErrorResponse { status });
+    // Other routes use the same envelope for evidence of unrelated operations.
+    if error.review_attempt.is_some() || error.failure.is_some() || error.authorization.is_some() {
+        return Err(unsupported());
+    }
+    let reason = match (status, error.error.as_str()) {
+        (400, "Bad Request") => "invalid_request",
+        (401, "Unauthorized") => "authentication_required",
+        (403, "Forbidden") => "permission_denied",
+        (404, "Not Found") => "not_found_or_not_accessible",
+        (409, "Conflict") => "conflict",
+        (422, "Unprocessable Entity") => "invalid_request",
+        (500, "Internal Server Error") => "server_error",
+        (502, "Bad Gateway") => "bad_gateway",
+        (503, "Service Unavailable") => "service_unavailable",
+        (504, "Gateway Timeout") => "gateway_timeout",
+        _ => return Err(unsupported()),
+    };
+    if !error.diagnostics.is_empty() {
+        let [diagnostic] = error.diagnostics.as_slice() else {
+            return Err(unsupported());
+        };
+        if !matches!(diagnostic.severity, DiagnosticSeverity::Error) {
+            return Err(unsupported());
+        }
+        use OperationConflictScope as S;
+        if status == 403
+            && diagnostic.code == "subject_scope_mismatch"
+            && !matches!(conflict_scope, S::None | S::ChatSend)
+        {
+            // Keep the route denial without revealing an out-of-scope target.
+            return Err(SubjektivHostError::OperationResponse { status, reason });
+        }
+        if status != 409 {
+            return Err(unsupported());
+        }
+        let (code, explanation) = match (conflict_scope, diagnostic.code.as_str()) {
+            (S::ChatSend, "chat_operation_conflict") => (
+                "chat_operation_conflict",
+                "The Conversation operation reference has different input.",
+            ),
+            (S::ChatSend, "chat_user_input_changed") => (
+                "chat_user_input_changed",
+                "Conversation input changed before publication.",
+            ),
+            (S::MemoryCursor, "stale_cursor") => (
+                "stale_cursor",
+                "Memory changed since this cursor was issued.",
+            ),
+            (
+                S::MemoryChange
+                | S::MemoryDecision {
+                    revises_memory: true,
+                },
+                "change_conflict",
+            ) => (
+                "change_conflict",
+                "The Memory change conflicts with current state.",
+            ),
+            (S::MemoryDecision { .. }, "candidate_decision_conflict") => (
+                "candidate_decision_conflict",
+                "The Memory candidate decision conflicts with current state.",
+            ),
+            _ => return Err(unsupported()),
+        };
+        return Err(SubjektivHostError::Conflict {
+            code: code.into(),
+            message: explanation.into(),
+        });
+    }
+    Err(SubjektivHostError::OperationResponse { status, reason })
 }
 
 fn decode_consolidation(
@@ -438,6 +689,231 @@ fn decode<T: serde::de::DeserializeOwned>(
     serde_json::from_str(&response.body).map_err(|error| {
         SubjektivHostError::Unavailable(format!("decode subjektiv response: {error}"))
     })
+}
+
+// Keep only the existing response binding fields, not a second copy of model
+// input, candidate evidence, or the surface being published.
+enum MemoryResponseBinding {
+    ResidentSummary,
+    ResidentContext,
+    Query,
+    Read(String, Option<String>),
+    ListChanges(String),
+    ValidateProposal(String, String, SubjektivMemoryChangeIntent),
+    ReceiptStatus(String),
+    StageExplicit(
+        String,
+        Option<(SubjektivMemoryProposalTarget, SubjektivMemoryChangeIntent)>,
+    ),
+    ListCandidates,
+    ReadCandidate(String),
+    DecideCandidate(CandidateDecisionBinding),
+    PrepareSurface,
+    PublishSurface {
+        points_empty: bool,
+    },
+    FailSurface,
+}
+
+impl MemoryResponseBinding {
+    fn from_operation(operation: &SubjektivMemoryBackendOperation) -> Self {
+        use SubjektivMemoryBackendOperation as O;
+        match operation {
+            O::ResidentSummary(_) => Self::ResidentSummary,
+            O::ResidentContext(_) => Self::ResidentContext,
+            O::Query(_) => Self::Query,
+            O::Read(r) => Self::Read(r.memory_id.clone(), r.change_id.clone()),
+            O::ListChanges(r) => Self::ListChanges(r.memory_id.clone()),
+            O::ValidateProposal(r) => {
+                Self::ValidateProposal(r.memory_id.clone(), r.expected_change_id.clone(), r.intent)
+            }
+            O::ReceiptStatus(r) => Self::ReceiptStatus(r.receipt_id.clone()),
+            O::StageExplicit(r) => Self::StageExplicit(
+                r.receipt_id.trim().to_owned(),
+                r.proposal.as_ref().map(|proposal| {
+                    (
+                        SubjektivMemoryProposalTarget {
+                            memory_id: proposal.memory_id.clone(),
+                            expected_change_id: proposal.expected_change_id.clone(),
+                        },
+                        proposal.intent,
+                    )
+                }),
+            ),
+            O::ListCandidates(_) => Self::ListCandidates,
+            O::ReadCandidate(r) => Self::ReadCandidate(r.candidate_id.clone()),
+            O::DecideCandidate(r) => Self::DecideCandidate(CandidateDecisionBinding::from(r)),
+            O::PrepareSurface(_) => Self::PrepareSurface,
+            O::PublishSurface(r) => Self::PublishSurface {
+                points_empty: r.points.is_empty(),
+            },
+            O::FailSurface(_) => Self::FailSurface,
+        }
+    }
+
+    fn matches(&self, response: &SubjektivMemoryBackendResponse) -> bool {
+        use SubjektivMemoryBackendResponse as R;
+        match (self, response) {
+            (Self::ResidentSummary, R::ResidentSummary(_))
+            | (Self::ResidentContext, R::ResidentContext(_))
+            | (Self::Query, R::Query(_))
+            | (Self::ListCandidates, R::Candidates(_))
+            | (Self::FailSurface, R::SurfaceFailed(_)) => true,
+            (Self::PrepareSurface, R::SurfacePrepared(r)) => {
+                !r.generation_id.trim().is_empty()
+                    && !r.memory_fingerprint.trim().is_empty()
+                    && r.current_snapshot_id
+                        .as_deref()
+                        .is_none_or(|id| !id.trim().is_empty())
+            }
+            (Self::PublishSurface { points_empty }, R::SurfacePublished(r)) => {
+                r.empty == *points_empty
+            }
+            (Self::Read(memory, change), R::Read(r)) => {
+                r.memory_id == *memory && change.as_ref().is_none_or(|id| r.change_id == *id)
+            }
+            (Self::ListChanges(memory), R::ListChanges(r)) => r.memory_id == *memory,
+            (Self::ValidateProposal(memory, change, intent), R::ProposalValidated(r)) => {
+                r.memory_id == *memory && r.current_change_id == *change && r.intent == *intent
+            }
+            (Self::ReceiptStatus(receipt), R::ReceiptStatus(r)) => {
+                use SubjektivMemoryReceiptStatus::{Missing, Staged};
+                r.receipt_id == *receipt
+                    && match (r.status, r.candidate_id.as_deref()) {
+                        (Missing, None) => true,
+                        (Staged, Some(candidate)) => candidate == receipt,
+                        _ => false,
+                    }
+            }
+            (Self::StageExplicit(receipt, proposal), R::Staged(r)) => {
+                r.status == SubjektivMemoryReceiptStatus::Staged
+                    && r.receipt_id == *receipt
+                    && r.candidate_id == *receipt
+                    && match (proposal, &r.target, r.intent) {
+                        (None, None, None) => true,
+                        (Some((target, intent)), Some(actual), Some(action)) => {
+                            target == actual && *intent == action
+                        }
+                        _ => false,
+                    }
+            }
+            (Self::ReadCandidate(candidate), R::Candidate(r)) => r.candidate_id == *candidate,
+            (Self::DecideCandidate(expected), R::CandidateDecided(r)) => expected.matches(r),
+            _ => false,
+        }
+    }
+}
+
+struct CandidateDecisionBinding {
+    request_id: String,
+    candidate_id: String,
+    reason: String,
+    expected: DecisionResultBinding,
+}
+
+enum DecisionResultBinding {
+    Applied(SubjektivMemoryApplyTarget),
+    Closed(
+        SubjektivMemoryCandidateResolutionAction,
+        Vec<SubjektivMemoryChangeRef>,
+    ),
+}
+
+impl From<&SubjektivMemoryCandidateDecisionRequest> for CandidateDecisionBinding {
+    fn from(request: &SubjektivMemoryCandidateDecisionRequest) -> Self {
+        use SubjektivMemoryCandidateCloseAction as C;
+        use SubjektivMemoryCandidateDecision as D;
+        use SubjektivMemoryCandidateResolutionAction as A;
+        Self {
+            request_id: request.request_id.clone(),
+            candidate_id: request.candidate_id.clone(),
+            reason: request.reason.clone(),
+            expected: match &request.decision {
+                D::Apply { target, .. } => DecisionResultBinding::Applied(target.clone()),
+                D::Close {
+                    action,
+                    affected_memory,
+                } => DecisionResultBinding::Closed(
+                    match action {
+                        C::Discarded => A::Discarded,
+                        C::Invalid => A::Invalid,
+                        C::Duplicate => A::Duplicate,
+                        C::AlreadyCovered => A::AlreadyCovered,
+                    },
+                    affected_memory.clone(),
+                ),
+            },
+        }
+    }
+}
+
+impl CandidateDecisionBinding {
+    fn matches(&self, response: &SubjektivMemoryCandidateDecisionResponse) -> bool {
+        use SubjektivMemoryAffectedOperation as O;
+        use SubjektivMemoryApplyTarget as T;
+        use SubjektivMemoryCandidateResolutionAction as A;
+        if response.request_id != self.request_id
+            || response.candidate_id != self.candidate_id
+            || response.reason != self.reason
+            || response.memory_fingerprint.trim().is_empty()
+        {
+            return false;
+        }
+        match &self.expected {
+            DecisionResultBinding::Applied(target) => {
+                let (Some(memory), [affected]) =
+                    (&response.memory, response.affected_memory.as_slice())
+                else {
+                    return false;
+                };
+                response.action == A::Applied
+                    && response.surface_dirty
+                    && !memory.memory_id.trim().is_empty()
+                    && !memory.change_id.trim().is_empty()
+                    && affected.memory_id == memory.memory_id
+                    && affected.change_id == memory.change_id
+                    && match target {
+                        T::Create => affected.operation == O::Create,
+                        T::Revise {
+                            memory_id,
+                            expected_change_id,
+                        } => {
+                            affected.operation == O::Revise
+                                && memory.memory_id == *memory_id
+                                && memory.change_id != *expected_change_id
+                        }
+                    }
+            }
+            DecisionResultBinding::Closed(action, refs) => {
+                response.action == *action
+                    && !response.surface_dirty
+                    && response.memory.is_none()
+                    && response.affected_memory.len() == refs.len()
+                    && response
+                        .affected_memory
+                        .iter()
+                        .zip(refs)
+                        .all(|(actual, expected)| {
+                            actual.operation == O::Reference
+                                && actual.memory_id == expected.memory_id
+                                && actual.change_id == expected.change_id
+                        })
+            }
+        }
+    }
+}
+
+fn chat_response_conversation_matches(requested: &str, canonical: &str) -> bool {
+    // The authorized Backend resolves short references in the original
+    // operation, returning only the opaque canonical ID. There is no local
+    // reference-to-ID mapping to independently compare or refresh.
+    if requested.starts_with("C-") {
+        chat_conversation_reference_number(requested).is_some()
+            && !canonical.starts_with("C-")
+            && valid_chat_identifier(canonical)
+    } else {
+        requested == canonical
+    }
 }
 
 impl SubjektivHost for BackendSubjektivHost {
@@ -556,45 +1032,72 @@ impl SubjektivHost for BackendSubjektivHost {
     }
     fn chat(
         &self,
-        context: &SubjektivHostContext,
+        _context: &SubjektivHostContext,
         operation: ChatWorkerOperation,
     ) -> Result<ChatWorkerResponse, SubjektivHostError> {
-        self.authorize_operation(context, chat_operation_name(&operation))?;
         // Backend revalidates current singleton ownership and conversation access
         // at the read/write boundary; this preflight cannot replace those checks.
-        self.execute(WorkspaceServerOperation::ChatWorker(ChatWorkerRequest {
-            operation,
-        }))
+        let scope = self
+            .client
+            .authorize_bound_operation_scope(
+                chat_operation_name(&operation),
+                authorization::BoundAuthorizationTarget::Subject {},
+            )
+            .map_err(Self::conversation_or_memory_preflight_error)?;
+        let Some(authorization::PermissionResource::Subject { subject_id, .. }) = scope else {
+            return Err(SubjektivHostError::OperationPreflight {
+                reason: "authorization scope not established",
+            });
+        };
+        let expected = operation.clone();
+        self.execute_conversation_or_memory(
+            WorkspaceServerOperation::ChatWorker(ChatWorkerRequest { operation }),
+            |response| match (expected, response) {
+                (
+                    ChatWorkerOperation::Read {
+                        conversation_id, query
+                    },
+                    ChatWorkerResponse::Messages { page },
+                ) => {
+                    chat_response_conversation_matches(&conversation_id, &page.conversation.id)
+                        && page.conversation.subject_id == subject_id
+                        && valid_chat_page(page, query.after_sequence.unwrap_or(0))
+                        && page.messages.len() <= query.limit.unwrap_or(CHAT_DEFAULT_PAGE_LIMIT) as usize
+                        && query.before_sequence.is_none_or(|before| {
+                            page.messages.last().is_none_or(|message| message.sequence < before)
+                        })
+                }
+                (ChatWorkerOperation::Send { request }, ChatWorkerResponse::Sent { message }) => {
+                    chat_response_conversation_matches(
+                        &request.conversation_id,
+                        &message.conversation_id,
+                    ) && valid_chat_message(message)
+                        && message.operation_id == request.operation_id
+                        && matches!(&message.sender, ChatMessageSender::Subject { subject_id: sender } if sender == &subject_id)
+                        && message.text == request.text
+                        && message.reply_to == request.reply_to
+                        && message.work_ref == request.work_ref
+                        && message.last_user_message_id == request.expected_last_user_message_id
+                }
+                _ => false,
+            },
+        )
     }
     fn memory(
         &self,
-        context: &SubjektivHostContext,
+        _context: &SubjektivHostContext,
         operation: SubjektivMemoryBackendOperation,
     ) -> Result<SubjektivMemoryBackendResponse, SubjektivHostError> {
-        self.authorize_operation(
-            context,
-            crate::feature::builtin::memory::subject_memory_operation_name(&operation),
-        )?;
-        // Preserve the bounded resident-context request timeout.
-        if matches!(
-            operation,
-            SubjektivMemoryBackendOperation::ResidentContext(_)
-        ) {
-            let request = WorkspaceRequest::json(
-                WorkspaceRequestMethod::Post,
-                format!("/api/w/{}/subjektiv/memory", self.workspace_id),
-                serde_json::to_string(&SubjektivMemoryBackendRequest { operation })
-                    .map_err(|error| SubjektivHostError::Unavailable(error.to_string()))?,
-            );
-            return decode(
-                self.client
-                    .execute_with_timeout(request, Duration::from_secs(5))
-                    .map_err(|error| SubjektivHostError::Unavailable(error.to_string()))?,
-            );
-        }
-        self.execute(WorkspaceServerOperation::SubjektivMemory(
-            SubjektivMemoryBackendRequest { operation },
-        ))
+        let expected = MemoryResponseBinding::from_operation(&operation);
+        self.client
+            .authorize_subject_operation(
+                crate::feature::builtin::memory::subject_memory_operation_name(&operation),
+            )
+            .map_err(Self::conversation_or_memory_preflight_error)?;
+        self.execute_conversation_or_memory(
+            WorkspaceServerOperation::SubjektivMemory(SubjektivMemoryBackendRequest { operation }),
+            |response| expected.matches(response),
+        )
     }
     fn session(
         &self,
@@ -886,6 +1389,20 @@ impl SubjektivHostConnection {
 }
 
 #[cfg(test)]
+pub(crate) fn mixed_memory_success_fixture(body: &str, extra_field: &str) -> String {
+    let mut envelope: serde_json::Value = serde_json::from_str(body).unwrap();
+    envelope[extra_field] = match extra_field {
+        "diagnostics" => {
+            serde_json::json!([{"code":"stale_cursor","severity":"error","message":"synthetic-canary"}])
+        }
+        "review_attempt" => serde_json::json!({"request_event_id":"synthetic-canary"}),
+        "failure" => serde_json::json!("synthetic-canary"),
+        _ => unreachable!(),
+    };
+    envelope.to_string()
+}
+
+#[cfg(test)]
 pub(crate) fn test_connection(client: Arc<dyn WorkspaceClient>) -> SubjektivHostConnection {
     let mut config = manifest::ResolvedSubjektivFeatureConfig::default();
     config.profile.enabled = true;
@@ -975,6 +1492,96 @@ mod tests {
     use session_store::{CombinedStore, FsStore, FsWorkerStore, WorkerMetadataStore};
     use std::pin::Pin;
     use std::sync::Mutex;
+
+    #[test]
+    fn staged_candidate_confirmation_requires_the_original_receipt_and_proposal() {
+        let target = SubjektivMemoryProposalTarget {
+            memory_id: "memory-a".into(),
+            expected_change_id: "change-a".into(),
+        };
+        let intent = SubjektivMemoryChangeIntent::Revise;
+        let pending = MemoryResponseBinding::StageExplicit(
+            "receipt-a".into(),
+            Some((target.clone(), intent)),
+        );
+        let good = SubjektivMemoryStageExplicitResponse {
+            candidate_id: "receipt-a".into(),
+            receipt_id: "receipt-a".into(),
+            status: SubjektivMemoryReceiptStatus::Staged,
+            target: Some(target),
+            intent: Some(intent),
+        };
+        assert!(pending.matches(&SubjektivMemoryBackendResponse::Staged(good.clone())));
+        for invalid in [
+            SubjektivMemoryStageExplicitResponse {
+                status: SubjektivMemoryReceiptStatus::PendingCommit,
+                ..good.clone()
+            },
+            SubjektivMemoryStageExplicitResponse {
+                candidate_id: "other".into(),
+                ..good.clone()
+            },
+            SubjektivMemoryStageExplicitResponse {
+                intent: None,
+                ..good.clone()
+            },
+            SubjektivMemoryStageExplicitResponse {
+                target: Some(SubjektivMemoryProposalTarget {
+                    memory_id: "other".into(),
+                    expected_change_id: "change-a".into(),
+                }),
+                ..good.clone()
+            },
+        ] {
+            assert!(!pending.matches(&SubjektivMemoryBackendResponse::Staged(invalid)));
+        }
+    }
+
+    #[test]
+    fn conversation_memory_response_does_not_infer_a_reason_from_status_or_prose() {
+        let response = || WorkspaceResponse {
+            status: 403,
+            content_type: Some("text/html".into()),
+            body: "synthetic body canary".into(),
+        };
+        // Same legacy projection formerly used by Conversation and Memory.
+        let before = decode::<serde_json::Value>(response()).unwrap_err();
+        assert!(
+            matches!(&before, SubjektivHostError::PermissionDenied(message) if message == "synthetic body canary")
+        );
+        let after = decode_conversation_or_memory::<serde_json::Value>(
+            response(),
+            OperationConflictScope::ChatSend,
+        )
+        .unwrap_err();
+        assert!(matches!(
+            after,
+            SubjektivHostError::OperationHttp(ClientFailure::InvalidResponseHeader {
+                status: 403,
+                name: "content-type"
+            })
+        ));
+        assert!(!format!("{after:?} {after}").contains("synthetic body canary"));
+        let reply = || WorkspaceResponse {
+            status: 409,
+            content_type: Some("application/json".into()),
+            body: r#"{"error":"Conflict","message":"stale_cursor: synthetic body canary"}"#.into(),
+        };
+        assert!(matches!(
+            decode::<serde_json::Value>(reply()),
+            Err(SubjektivHostError::Conflict { .. })
+        ));
+        assert!(matches!(
+            decode_conversation_or_memory::<serde_json::Value>(
+                reply(),
+                OperationConflictScope::MemoryCursor
+            ),
+            Err(SubjektivHostError::OperationResponse {
+                status: 409,
+                reason: "conflict"
+            })
+        ));
+    }
 
     #[test]
     fn consolidation_removal_lookup_is_an_observation_not_invalid_argument() {

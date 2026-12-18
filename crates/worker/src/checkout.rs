@@ -916,6 +916,9 @@ fn map_workdir_tool_error(error: tools::WorkdirToolError) -> WipOperationError {
         WipOperationError::Protocol(error) => {
             WipOperationError::protocol_with_failure(error, failure)
         }
+        WipOperationError::ProviderNotDispatched(_) => {
+            WipOperationError::ProviderNotDispatched(Some(failure))
+        }
         WipOperationError::OutcomeUnknown(message) => {
             // Native settlement stays unknown even for non-explicit transport/IO
             // failures. Content pruning must not remove the non-resend guidance.
@@ -941,6 +944,7 @@ fn map_tool_error(e: ToolError) -> WipOperationError {
                 ProtocolErrorCode::InvalidArguments,
                 "invalid checkout operation or target",
             ),
+            "checkout_not_dispatched" => WipOperationError::ProviderNotDispatched(None),
             "checkout_unavailable" => protocol(
                 ProtocolErrorCode::ResourceLimitExceeded,
                 "checkout provider declined before effects",
@@ -962,4 +966,4 @@ fn map_tool_error(e: ToolError) -> WipOperationError {
 
 #[cfg(test)]
 #[path = "checkout_race_tests.rs"]
-mod race_tests;
+pub(crate) mod race_tests;

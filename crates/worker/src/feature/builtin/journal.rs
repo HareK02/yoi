@@ -87,6 +87,10 @@ impl JournalCompactionFailure {
             SubjektivHostError::InvalidArgument(_) => Self::SnapshotInvalidArgument,
             SubjektivHostError::RemovalLookup(_)
             | SubjektivHostError::Unavailable(_)
+            | SubjektivHostError::OperationPreflight { .. }
+            | SubjektivHostError::OperationResponse { .. }
+            | SubjektivHostError::OperationHttp(_)
+            | SubjektivHostError::OperationResponseMismatch
             | SubjektivHostError::SessionRegistration { .. } => Self::SnapshotUnavailable,
         }
     }

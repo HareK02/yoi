@@ -42,6 +42,56 @@ pub(super) fn domain(error: crate::subjektiv::chat::ChatError) -> ApiError {
     .into()
 }
 
+// Only the Worker Conversation route consumes these reasons. Inaccessible and
+// nonexistent Conversations continue to share the same denial projection.
+fn worker_domain(error: crate::subjektiv::chat::ChatError) -> ApiError {
+    use crate::subjektiv::chat::ChatError;
+    let (code, explanation) = match error {
+        ChatError::OperationConflict(_) => (
+            "chat_operation_conflict",
+            "The Conversation operation reference has different input.",
+        ),
+        ChatError::UserInputChanged { .. } => (
+            "chat_user_input_changed",
+            "Conversation input changed before publication.",
+        ),
+        other => return domain(other),
+    };
+    ApiError::with_diagnostics(
+        Error::RepositoryConflict(explanation.into()),
+        vec![RuntimeDiagnostic::new(code, "error", explanation)],
+    )
+}
+
+#[cfg(test)]
+#[test]
+fn worker_chat_conflict_projection_uses_closed_reasons_and_no_source_values() {
+    use crate::subjektiv::chat::ChatError;
+    for (input, code) in [
+        (
+            ChatError::OperationConflict("synthetic-private-reference".into()),
+            "chat_operation_conflict",
+        ),
+        (
+            ChatError::UserInputChanged {
+                expected: Some("synthetic-private-reference".into()),
+                actual: None,
+            },
+            "chat_user_input_changed",
+        ),
+    ] {
+        let response = worker_domain(input).into_repository_api_error();
+        assert_eq!(api_macros::HttpError::status_code(&response), 409);
+        assert_eq!(response.diagnostics.len(), 1);
+        assert_eq!(response.diagnostics[0].code, code);
+        assert!(
+            !serde_json::to_string(&response)
+                .unwrap()
+                .contains("synthetic-private-reference")
+        );
+    }
+}
+
 async fn account_context(
     api: &WorkspaceApi,
     context: &ServerRequestContext,
@@ -462,7 +512,7 @@ async fn worker_operation_inner(
                                                 })
                                             }
                                         }
-                                        .map_err(domain)?;
+                                        .map_err(worker_domain)?;
                                         // Both policy and ownership stay fenced through commit;
                                         // replay is authorized before any saved result is read.
                                         chat.commit().map_err(domain)?;

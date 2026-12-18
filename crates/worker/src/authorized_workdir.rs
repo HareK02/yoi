@@ -257,7 +257,7 @@ fn authorization_error(error: crate::WorkspaceClientError) -> WorkdirError {
         | E::ResponseTooLarge { .. }
         | E::InvalidResponseEncoding { .. }
         | E::ResponseInterrupted { .. } => F::local(C::InvalidResponse, R::ResponseInvalid),
-        E::Request(_) => F::local(C::RequestFailed, R::RequestFailed),
+        E::Request(_) | E::Http(_) => F::local(C::RequestFailed, R::RequestFailed),
         E::WorkerInput(_) => F::local(C::InvalidResponse, R::ResponseInvalid),
     };
     tracing::warn!(event = "workdir_host_authorization_failed",

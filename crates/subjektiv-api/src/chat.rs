@@ -3,6 +3,13 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Deserializer, Serialize};
 
 pub const CHAT_MAX_TEXT_BYTES: usize = 16 * 1024;
+
+/// Parses a presentation reference. Only the authorized storage boundary can
+/// resolve it to the opaque Conversation ID.
+pub fn chat_conversation_reference_number(value: &str) -> Option<i64> {
+    let number: i64 = value.strip_prefix("C-")?.parse().ok()?;
+    (number > 0 && format!("C-{number}") == value).then_some(number)
+}
 pub const CHAT_MAX_PAGE_LIMIT: u32 = 100;
 pub const CHAT_DEFAULT_PAGE_LIMIT: u32 = 50;
 /// Largest counter representable without loss by the JSON/browser contract.

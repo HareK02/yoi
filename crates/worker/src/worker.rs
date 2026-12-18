@@ -776,6 +776,8 @@ pub enum WorkspaceClientError {
     InvalidPath(String),
     #[error("workspace request failed: {0}")]
     Request(String),
+    #[error(transparent)]
+    Http(server_api::client_support::ClientFailure),
     #[error("workspace response exceeded byte budget: HTTP status {status}")]
     ResponseTooLarge { status: u16 },
     #[error("workspace response encoding invalid: HTTP status {status}")]
@@ -1014,6 +1016,17 @@ fn workspace_server_query_request<T: serde::Serialize>(
 }
 
 impl WorkspaceServerOperation {
+    /// Resident context runs while startup or restore is waiting for the Host.
+    pub fn subjektiv_timeout(&self) -> Option<Duration> {
+        matches!(
+            self,
+            Self::SubjektivMemory(server_api::SubjektivMemoryBackendRequest {
+                operation: server_api::SubjektivMemoryBackendOperation::ResidentContext(_),
+            })
+        )
+        .then_some(Duration::from_secs(5))
+    }
+
     /// Render a typed operation for transports that must preserve the original
     /// response status, media and byte count until domain validation.
     pub fn into_workspace_request(
@@ -1475,7 +1488,12 @@ pub trait WorkspaceClient: std::fmt::Debug + Send + Sync {
                 "Workspace Server operation requires Workspace identity".to_string(),
             )
         })?;
-        self.execute(workspace_server_operation_request(workspace_id, operation)?)
+        let timeout = operation.subjektiv_timeout();
+        let request = workspace_server_operation_request(workspace_id, operation)?;
+        match timeout {
+            Some(timeout) => self.execute_with_timeout(request, timeout),
+            None => self.execute(request),
+        }
     }
 
     /// Lists Workspace-visible Workers through dedicated Runtime-owned source
@@ -11753,7 +11771,7 @@ status: 200,
             ));
             self.load_count.fetch_add(1, Ordering::SeqCst);
             Ok(WorkspaceResponse {
-                content_type: None,
+                content_type: Some("application/json".into()),
                 status: 200,
                 body: serde_json::to_string(
                     &server_api::SubjektivMemoryBackendResponse::ResidentContext(
