@@ -41,12 +41,14 @@ import {
   runtimeControlHttpError,
 } from "#lib/workspace/failure/runtime-control.ts";
 
-async function receiveControlProblem(response: Response): Promise<void> {
-  if (
-    !response.ok &&
+function isControlProblem(response: Response): boolean {
+  return !response.ok &&
     (response.headers.get("content-type") ?? "").split(";")[0].trim()
-        .toLowerCase() === "application/problem+json"
-  ) {
+        .toLowerCase() === "application/problem+json";
+}
+
+async function receiveControlProblem(response: Response): Promise<void> {
+  if (isControlProblem(response)) {
     throw await runtimeControlHttpError(response);
   }
 }
@@ -157,6 +159,7 @@ export class RuntimeRegistrationUnresolved extends Error {
       | "local_registration_failed"
       | "observation_unavailable"
       | "unknown",
+    reportedFailure?: string,
   ) {
     const explanation = outcome === "local_registration_failed"
       ? "Runtime registration saved, but local registration did not finish."
@@ -165,6 +168,7 @@ export class RuntimeRegistrationUnresolved extends Error {
       : "Registration outcome is unknown.";
     super(
       explanation +
+        (reportedFailure ? ` ${reportedFailure}` : "") +
         " Inspect current Runtime settings before making another change. Do not register the Runtime again to check the result.",
     );
     this.name = "RuntimeRegistrationUnresolved";
@@ -177,6 +181,17 @@ export class RuntimeRevocationObservationUnavailable extends Error {
       "Workspace trust was revoked, but current Runtime details are unavailable. Reload the page to see current trust.",
     );
     this.name = "RuntimeRevocationObservationUnavailable";
+  }
+}
+
+export class RuntimeRevocationUnresolved extends Error {
+  constructor(reportedFailure?: string) {
+    super(
+      "Workspace trust revocation outcome is unknown." +
+        (reportedFailure ? ` ${reportedFailure}` : "") +
+        " Inspect current Runtime trust without revoking it again to check the result.",
+    );
+    this.name = "RuntimeRevocationUnresolved";
   }
 }
 
@@ -792,24 +807,16 @@ export function parseRuntimeRemovalOperationResponse(
 }
 
 async function readBoundedJson(response: Response): Promise<unknown> {
-  const contentLength = response.headers.get("content-length");
-  if (contentLength !== null) {
-    const parsed = Number(contentLength);
-    if (Number.isFinite(parsed) && parsed > LIMITS.responseBytes) {
+  try {
+    return parseUnambiguousJson(
+      await readBoundedText(response, LIMITS.responseBytes),
+    );
+  } catch (cause) {
+    if (cause instanceof ResponseByteLimitError) {
       throw new RuntimeTrustRequestError(
         "Runtime trust response exceeds its byte limit",
       );
     }
-  }
-  const text = await response.text();
-  if (encoder.encode(text).byteLength > LIMITS.responseBytes) {
-    throw new RuntimeTrustRequestError(
-      "Runtime trust response exceeds its byte limit",
-    );
-  }
-  try {
-    return JSON.parse(text) as unknown;
-  } catch {
     throw new RuntimeTrustRequestError(
       "Runtime trust response is not valid JSON",
     );
@@ -914,28 +921,12 @@ function throwRuntimeCreationConflict(payload: unknown): never {
   throw requestErrorFrom(error, 409);
 }
 
-async function finishMutation(
-  response: Response,
+function mutationDetail(
+  payload: unknown,
   workspaceId: string,
   runtimeId: string,
-  operation: "update" | "revoke" = "update",
-): Promise<WorkspaceRuntimeDetail> {
-  await receiveControlProblem(response);
-  const payload = await readBoundedJson(response);
-  if (response.status === 409) throwRuntimeTrustConflict(payload);
-  if (operation === "revoke" && response.status === 500) {
-    let code: string | undefined;
-    try {
-      code = repositoryApiError(payload).error;
-    } catch {
-      // An invalid response cannot establish that the mutation was accepted.
-    }
-    if (code === "runtime_revocation_confirmed_observation_unavailable") {
-      throw new RuntimeRevocationObservationUnavailable();
-    }
-  }
-  if (!response.ok) throw requestErrorFrom(payload, response.status);
-  let detail: WorkspaceRuntimeDetail;
+): ValidatedWorkspaceRuntimeDetail {
+  let detail: ValidatedWorkspaceRuntimeDetail;
   try {
     detail = parseWorkspaceRuntimeDetail(payload);
   } catch {
@@ -950,6 +941,29 @@ async function finishMutation(
     );
   }
   return detail;
+}
+
+async function finishMutation(
+  response: Response,
+  workspaceId: string,
+  runtimeId: string,
+): Promise<WorkspaceRuntimeDetail> {
+  await receiveControlProblem(response);
+  const payload = await readBoundedJson(response);
+  if (response.status === 409) throwRuntimeTrustConflict(payload);
+  if (!response.ok) throw requestErrorFrom(payload, response.status);
+  return mutationDetail(payload, workspaceId, runtimeId);
+}
+
+async function receiveMutationErrorCode(
+  response: Response,
+): Promise<string | undefined> {
+  try {
+    return repositoryApiError(await readBoundedJson(response)).error;
+  } catch {
+    // A malformed or interrupted response cannot prove that the mutation was accepted.
+    return undefined;
+  }
 }
 
 export async function createRemoteRuntime(
@@ -967,15 +981,17 @@ export async function createRemoteRuntime(
   } catch {
     throw new RuntimeRegistrationUnresolved("unknown");
   }
-  if (response.status >= 500) {
-    let code: string | undefined;
-    try {
-      if (response.status === 500) {
-        code = repositoryApiError(await readBoundedJson(response)).error;
-      }
-    } catch {
-      // An invalid error body cannot establish that this POST committed.
+  if (isControlProblem(response)) {
+    const failure = await runtimeControlHttpError(response);
+    if (failure.status < 500 || failure.receipt.kind === "problem") {
+      throw failure;
     }
+    throw new RuntimeRegistrationUnresolved("unknown");
+  }
+  if (response.status >= 500) {
+    const code = response.status === 500
+      ? await receiveMutationErrorCode(response)
+      : undefined;
     throw new RuntimeRegistrationUnresolved(
       code === "runtime_registration_saved_local_registration_failed"
         ? "local_registration_failed"
@@ -984,7 +1000,6 @@ export async function createRemoteRuntime(
         : "unknown",
     );
   }
-  await receiveControlProblem(response);
   if (!response.ok) {
     const payload = await readBoundedJson(response);
     if (response.status === 409) throwRuntimeCreationConflict(payload);
@@ -995,9 +1010,11 @@ export async function createRemoteRuntime(
       await readBoundedJson(response),
       "Runtime create response",
     );
-    if (runtime.runtime_id === request.public_bundle.identity_id) {
-      return runtime;
-    }
+    const binding = runtime.management.binding;
+    if (
+      runtime.runtime_id === request.public_bundle.identity_id &&
+      binding && binding.revoked_at == null
+    ) return runtime;
   } catch {
     // An invalid success body does not prove that nothing was saved.
   }
@@ -1245,29 +1262,79 @@ export async function revokeRuntimeTrustKey(
   currentFingerprint: string,
   confirmation: string,
   fetchImpl: typeof fetch = fetch,
-): Promise<WorkspaceRuntimeDetail> {
+): Promise<
+  ValidatedWorkspaceRuntimeDetail & { trust_key: { binding_id: string } }
+> {
   if (!currentFingerprint || confirmation.trim() !== currentFingerprint) {
     throw new RuntimeTrustRequestError(
       "Enter the current fingerprint exactly before revoking Workspace trust.",
     );
   }
-  const response = await fetchImpl(
-    workspaceApiPath(
-      workspaceId,
-      `/runtimes/${encodeURIComponent(runtimeId)}/trust-key`,
-    ),
-    {
-      method: "DELETE",
-      headers: { "content-type": "application/json" },
-      body: JSON.stringify({
-        expected_binding_id: boundedIdentity(
-          request.expected_binding_id,
-          "expected_binding_id",
-        ),
-      }),
-    },
+  const expectedBinding = boundedIdentity(
+    request.expected_binding_id,
+    "expected_binding_id",
   );
-  return await finishMutation(response, workspaceId, runtimeId, "revoke");
+  let response: Response;
+  try {
+    response = await fetchImpl(
+      workspaceApiPath(
+        workspaceId,
+        `/runtimes/${encodeURIComponent(runtimeId)}/trust-key`,
+      ),
+      {
+        method: "DELETE",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ expected_binding_id: expectedBinding }),
+      },
+    );
+  } catch {
+    throw new RuntimeRevocationUnresolved();
+  }
+  if (isControlProblem(response)) {
+    const failure = await runtimeControlHttpError(response);
+    if (failure.status < 500) throw failure;
+    throw new RuntimeRevocationUnresolved(
+      failure.receipt.kind === "problem" ? failure.message : undefined,
+    );
+  }
+  if (response.status >= 500) {
+    if (
+      response.status === 500 &&
+      await receiveMutationErrorCode(response) ===
+        "runtime_revocation_confirmed_observation_unavailable"
+    ) throw new RuntimeRevocationObservationUnavailable();
+    throw new RuntimeRevocationUnresolved();
+  }
+  if (!response.ok) {
+    const payload = await readBoundedJson(response);
+    if (response.status === 409) throwRuntimeTrustConflict(payload);
+    throw requestErrorFrom(payload, response.status);
+  }
+  try {
+    const detail = mutationDetail(
+      await readBoundedJson(response),
+      workspaceId,
+      runtimeId,
+    );
+    const binding = detail.runtime.management.binding;
+    const key = detail.trust_key;
+    // Revocation changes the binding ID without changing the key. Both views
+    // must describe that same revoked binding, not an active successor.
+    if (
+      key.status === "revoked" && key.fingerprint === currentFingerprint &&
+      binding && binding.binding_id !== expectedBinding &&
+      binding.binding_id === key.binding_id &&
+      binding.revoked_at === key.revoked_at
+    ) {
+      return {
+        ...detail,
+        trust_key: { ...key, binding_id: binding.binding_id },
+      };
+    }
+  } catch {
+    // An invalid success body does not prove that the DELETE did not commit.
+  }
+  throw new RuntimeRevocationUnresolved();
 }
 
 const removalMessages: Record<RuntimeRemovalIssue, string> = {

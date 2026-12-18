@@ -17,6 +17,7 @@
     previewRuntimePublicKeyFingerprint,
     RuntimeRegistrationUnresolved,
   } from '#lib/workspace/api/runtime-management.ts';
+  import { RuntimeControlHttpError } from '#lib/workspace/failure/runtime-control.ts';
   import { testRuntimeConnection } from '#lib/workspace/api/runtime-connection.ts';
   import { provisionSigningIdentityForRuntimeSettings } from '#lib/workspace/settings/profile-api.ts';
   import type { PageData as GeneratedPageData } from './$types';
@@ -35,7 +36,7 @@
   let showAddRuntime = $state(false);
   let busyRuntimeId = $state<string | null>(null);
   let requestError = $state<string | null>(null);
-  let registrationIssue = $state<RuntimeRegistrationUnresolved | null>(null);
+  let registrationIssues = $state(new Map<string, RuntimeRegistrationUnresolved>());
   let requestNotice = $state<string | null>(null);
   let testResults = $state<Record<string, RuntimeConnectionTestResponse>>({});
   let connectionTestGeneration = 0;
@@ -49,6 +50,19 @@
   const canManage = $derived(signingScope?.allowed === true && data.workspace.permissions.manage_runtimes);
   const canShowSigning = $derived(canManage && !data.signingAccessLost);
 
+  $effect(() => {
+    if (!canManage) {
+      clearRegistrationDraft();
+      registrationIssues = new Map();
+      requestNotice = null;
+      requestError = null;
+    }
+  });
+
+  function recordRegistrationIssue(runtimeId: string, issue: RuntimeRegistrationUnresolved) {
+    registrationIssues = new Map(registrationIssues).set(runtimeId, issue);
+  }
+
   function clearRegistrationDraft() {
     showAddRuntime = false;
     runtimePublicBundle = '';
@@ -60,7 +74,7 @@
   onDestroy(browserSession.subscribe(() => {
     if (browserSession.verifiedGeneration === null) {
       clearRegistrationDraft();
-      registrationIssue = null;
+      registrationIssues = new Map();
       requestNotice = null;
       requestError = null;
     }
@@ -211,12 +225,18 @@
     const generation = browserSession.verifiedGeneration;
     const current = () => !disposed && canManage && generation !== null &&
       generation === browserSession.verifiedGeneration && workspaceId === data.workspaceId;
-    if (!current() || busyRuntimeId !== null || registrationIssue) return;
+    if (!current() || busyRuntimeId !== null) return;
     requestError = null;
     requestNotice = null;
     busyRuntimeId = 'create';
+    let runtimeId: string | undefined;
     try {
       const publicBundle = parseRuntimePublicBundle(runtimePublicBundle);
+      runtimeId = publicBundle.identity_id;
+      if (registrationIssues.has(runtimeId)) {
+        requestError = 'Check the previous registration result for this Runtime before registering it again.';
+        return;
+      }
       const expectedFingerprint = runtimeFingerprint;
       const request = { public_bundle: publicBundle, display_name: displayName || null, endpoint, expected_binding_id: null };
       const currentFingerprint = await previewRuntimePublicKeyFingerprint(publicBundle.public_key);
@@ -231,13 +251,16 @@
       try {
         await refreshPageData();
       } catch {
-        if (current()) registrationIssue = new RuntimeRegistrationUnresolved('observation_unavailable');
+        if (current()) recordRegistrationIssue(runtimeId, new RuntimeRegistrationUnresolved('observation_unavailable'));
       }
     } catch (error) {
       if (!current()) return;
-      if (error instanceof RuntimeRegistrationUnresolved) {
+      if (runtimeId !== undefined && (error instanceof RuntimeRegistrationUnresolved ||
+        (error instanceof RuntimeControlHttpError && error.status >= 500))) {
         clearRegistrationDraft();
-        registrationIssue = error;
+        recordRegistrationIssue(runtimeId, error instanceof RuntimeRegistrationUnresolved
+          ? error
+          : new RuntimeRegistrationUnresolved('unknown', error.message));
       } else {
         requestError = error instanceof Error ? error.message : 'Runtime registration was not accepted.';
       }
@@ -302,7 +325,7 @@
       <h1 id="runtimes-heading">Runtimes</h1>
       <p>Register and inspect the execution backends available to this Workspace.</p>
     </div>
-    {#if canManage && !registrationIssue}
+    {#if canManage}
       <button type="button" onclick={() => showAddRuntime = !showAddRuntime}>
         {showAddRuntime ? 'Close' : 'Add Runtime'}
       </button>
@@ -335,7 +358,7 @@
     }} />
   {/if}
 
-  {#if showAddRuntime && canManage && !registrationIssue}
+  {#if showAddRuntime && canManage}
     <form class="settings-runtime-form" onsubmit={addRuntime}>
       <header>
         <h2>Connect a remote Runtime</h2>
@@ -458,10 +481,13 @@
   {#if requestError}
     <p class="section-state error">{requestError}</p>
   {/if}
-  {#if canManage && registrationIssue}
-    <p class="section-state error" role="alert">{registrationIssue.message}</p>
-  {:else if canManage && requestNotice}
-    <p class="section-state" role="status">{requestNotice}</p>
+  {#if canManage}
+    {#each Array.from(registrationIssues) as [runtimeId, issue] (runtimeId)}
+      <p class="section-state error" role="alert"><strong>{runtimeId}</strong> — {issue.message}</p>
+    {/each}
+    {#if requestNotice}
+      <p class="section-state" role="status">{requestNotice}</p>
+    {/if}
   {/if}
 
   {#if data.runtimesError}

@@ -54,8 +54,15 @@ Deno.test("Runtime Settings separates a saved change from a lost response and cu
         ["approval-lost", 768, "dark"],
         ["approval-session-lost", 768, "light"],
         ["approval-successor", 1440, "dark"],
+        ["approval-denied", 768, "light"],
+        ["approval-fingerprint-conflict", 390, "light"],
+        ["approval-stale-conflict", 1440, "dark"],
       ] as const
     ) {
+      if (
+        before &&
+        (scenario === "approval-denied" || scenario.endsWith("-conflict"))
+      ) continue;
       const registration = scenario.startsWith("registration");
       const switching = scenario.endsWith("session-lost");
       const workspace = "home-owner";
@@ -90,6 +97,8 @@ Deno.test("Runtime Settings separates a saved change from a lost response and cu
       const writes: string[] = [];
       let sent = false;
       let runtimeReadsAfterSend = 0;
+      let enrollmentReadsAfterSend = 0;
+      const registrationTargets: string[] = [];
       await page.route("**/*", async (route) => {
         const req = route.request();
         const url = new URL(req.url());
@@ -102,6 +111,40 @@ Deno.test("Runtime Settings separates a saved change from a lost response and cu
                 ? `${base}/runtimes`
                 : `${base}/runtime-enrollments/synthetic-enrollment/decision`)
           ) return route.abort();
+          if (registration) {
+            const posted = req.postDataJSON();
+            registrationTargets.push(posted.public_bundle.identity_id);
+            if (posted.public_bundle.identity_id === "another-runtime") {
+              return route.fulfill({
+                status: 201,
+                json: {
+                  runtime_id: "another-runtime",
+                  label: "Another Runtime",
+                  kind: "remote",
+                  status: "started",
+                  source: {
+                    kind: "remote_http",
+                    status: "active",
+                    identity_authority: "server_runtime_configuration",
+                    note: "Fixture registration",
+                  },
+                  management: {
+                    built_in: false,
+                    config_managed: true,
+                    removable: true,
+                    endpoint_configured: true,
+                    token_ref_configured: false,
+                    binding: { binding_id: "another-binding" },
+                  },
+                  host_ids: [],
+                  worker_creation_available: true,
+                  os: "",
+                  arch: "",
+                  diagnostics: [],
+                },
+              });
+            }
+          }
           sent = true;
           admitted.resolve();
           await hold.promise;
@@ -115,6 +158,24 @@ Deno.test("Runtime Settings separates a saved change from a lost response and cu
                 error: "runtime_registration_saved_observation_unavailable",
                 message:
                   "Fixture: Runtime registration saved; current details unavailable.",
+              },
+            });
+          }
+          if (scenario === "approval-denied") {
+            return route.fulfill({
+              status: 403,
+              json: { error: "forbidden", message: "PRIVATE fixture denial" },
+            });
+          }
+          if (scenario.endsWith("-conflict")) {
+            return route.fulfill({
+              status: 409,
+              json: {
+                error: scenario === "approval-fingerprint-conflict"
+                  ? "fingerprint_in_use"
+                  : "stale_binding",
+                message: "PRIVATE fixture conflict",
+                diagnostics: [],
               },
             });
           }
@@ -146,6 +207,16 @@ Deno.test("Runtime Settings separates a saved change from a lost response and cu
           });
         }
         if (url.pathname === `${base}/runtime-enrollments`) {
+          if (sent) enrollmentReadsAfterSend++;
+          if (sent && scenario.endsWith("-conflict")) {
+            return route.fulfill({
+              status: 503,
+              json: {
+                error: "unavailable",
+                message: "fixture list read failed",
+              },
+            });
+          }
           return route.fulfill({
             json: {
               items: registration || (sent && scenario === "approval-lost")
@@ -217,8 +288,76 @@ Deno.test("Runtime Settings separates a saved change from a lost response and cu
                 : /Runtime registration saved, but current/),
           ).waitFor();
           assertEquals(await action.count(), before ? 1 : 0);
-          if (!before) assertEquals(await button("Add Runtime").count(), 0);
           assertEquals(runtimeReadsAfterSend, 0);
+          if (!before) {
+            await button("Add Runtime").click();
+            const bundleInput = page.getByLabel("Runtime public bundle");
+            await bundleInput.fill(JSON.stringify(bundle));
+            await page.getByLabel("Endpoint", { exact: true }).fill(
+              pending.intent.endpoint,
+            );
+            await button("Preview fingerprint").click();
+            await action.click();
+            await page.getByText(
+              /Check the previous registration result for this Runtime/,
+            ).waitFor();
+            assertEquals(registrationTargets, [bundle.identity_id]);
+
+            await bundleInput.fill(
+              JSON.stringify({ ...bundle, identity_id: "another-runtime" }),
+            );
+            await button("Preview fingerprint").click();
+            await action.click();
+            await page.getByText(/Runtime registered for this Workspace/)
+              .waitFor();
+            assertEquals(registrationTargets, [
+              bundle.identity_id,
+              "another-runtime",
+            ]);
+          }
+        } else if (scenario === "approval-denied") {
+          await page.getByText(
+            /Runtime enrollment access denied/,
+          ).first().waitFor();
+          assertEquals(
+            await page.getByText("Synthetic pending Runtime", { exact: true })
+              .count(),
+            0,
+          );
+          assertEquals(
+            await page.getByText(pending.intent.endpoint, { exact: true })
+              .count(),
+            0,
+          );
+          assertEquals(await action.count(), 0);
+          assertEquals(await page.getByText(/PRIVATE fixture/).count(), 0);
+          assertEquals(enrollmentReadsAfterSend, 0);
+        } else if (scenario.endsWith("-conflict")) {
+          const conflict = page.getByText(
+            scenario === "approval-fingerprint-conflict"
+              ? /this Runtime key fingerprint is already in use/
+              : /(?:Runtime|binding).*changed/i,
+          ).first();
+          await conflict.waitFor();
+          assertEquals(
+            await page.getByText(
+              /PRIVATE fixture|not confirmed|not proof it was not saved/,
+            ).count(),
+            0,
+          );
+          if (enrollmentReadsAfterSend === 0) {
+            const read = page.waitForResponse((r) =>
+              r.url().endsWith("/runtime-enrollments") &&
+              r.request().method() === "GET"
+            );
+            await button("Refresh enrollments").click();
+            assertEquals((await read).status(), 503);
+          }
+          await conflict.waitFor();
+          await page.getByText(
+            "Pending Runtime enrollments could not be refreshed.",
+          ).waitFor();
+          assertEquals(await action.count(), 0);
         } else if (scenario === "approval-lost") {
           await page.getByText(/Refresh enrollments before another decision/)
             .waitFor();
@@ -246,7 +385,10 @@ Deno.test("Runtime Settings separates a saved change from a lost response and cu
           );
           assertEquals(await action.count(), before ? 1 : 0);
         }
-        assertEquals(writes.length, 1);
+        assertEquals(
+          writes.length,
+          registration && !switching && !before ? 2 : 1,
+        );
         assertEquals(pageErrors, []);
         assertEquals(
           await page.evaluate(() =>

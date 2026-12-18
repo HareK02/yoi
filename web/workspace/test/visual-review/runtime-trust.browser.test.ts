@@ -13,6 +13,19 @@ import { sha256File } from "../../../../tools/web-ux/src/artifacts.ts";
 Deno.test("Runtime trust distinguishes conflict and fresh reads", async () => {
   const before = Deno.args.includes("--before");
   const focused = Deno.args.includes("--confirmed-revoke-only");
+  const revocationOnly = Deno.args.includes("--revocation-only");
+  function revokedDetail() {
+    const json = detail();
+    const revoked_at = "2026-09-01T14:00:00Z";
+    const binding_id = "revoked-binding";
+    Object.assign(json.runtime.management.binding, { binding_id, revoked_at });
+    Object.assign(json.trust_key, {
+      status: "revoked",
+      binding_id,
+      revoked_at,
+    });
+    return json;
+  }
   const root = new URL("../../../../", import.meta.url).pathname;
   const output = `${root}target/web-ux/runtime-trust/${
     before ? "before" : "after"
@@ -51,6 +64,11 @@ Deno.test("Runtime trust distinguishes conflict and fresh reads", async () => {
         ["confirmed-revoke", 1440, "light"],
         ["confirmed-revoke-mobile", 390, "dark"],
         ["revoke-session-lost", 768, "dark"],
+        ["revoke-read-failed", 390, "light"],
+        ["revoke-read-retired", 768, "dark"],
+        ["revoke-read-successor", 1440, "light"],
+        ["revoke-response-lost", 390, "dark"],
+        ["revoke-response-lost-overlap", 768, "light"],
         ["success", 768, "light"],
         ["failure", 390, "light"],
         ["member", 768, "dark"],
@@ -88,7 +106,16 @@ Deno.test("Runtime trust distinguishes conflict and fresh reads", async () => {
       const revokedWithoutDetail = scenario.startsWith("confirmed-revoke") ||
         scenario === "revoke-session-lost";
       const losingSession = scenario === "revoke-session-lost";
+      const revokeRead = scenario.startsWith("revoke-read-");
+      const lostResponse = scenario.startsWith("revoke-response-lost");
+      const lostOverlap = scenario === "revoke-response-lost-overlap";
       if (focused && !revokedWithoutDetail) continue;
+      if (
+        revocationOnly &&
+        !(revokedWithoutDetail || revokeRead || lostResponse ||
+          scenario === "revoke" || scenario === "earlier-revoke")
+      ) continue;
+      if (before && (revokeRead || lostResponse)) continue;
       const late = scenario === "late-replace" || scenario === "late-revoke";
       const parentWait = scenario.startsWith("parent-");
       const during = scenario.startsWith("during-");
@@ -165,9 +192,10 @@ Deno.test("Runtime trust distinguishes conflict and fresh reads", async () => {
         if (!url.pathname.startsWith("/api/")) return route.continue();
         if (req.method() !== "GET") {
           writes.push(`${req.method()} ${url.pathname}`);
-          if (late || overlap || parentWait || losingSession) {
+          if (late || overlap || parentWait || losingSession || lostOverlap) {
             await hold.promise;
           }
+          if (lostResponse) return route.abort("failed");
           if (revokedWithoutDetail) {
             return route.fulfill({
               status: 500,
@@ -178,16 +206,15 @@ Deno.test("Runtime trust distinguishes conflict and fresh reads", async () => {
               },
             });
           }
+          if (
+            scenario === "revoke" || scenario === "earlier-revoke" || revokeRead
+          ) {
+            return route.fulfill({ json: revokedDetail() });
+          }
           if (earlierSuccess) {
             const next = detail();
             next.runtime.management.binding.binding_id = "successor";
             next.trust_key.binding_id = "successor";
-            if (scenario === "earlier-revoke") {
-              Object.assign(next.trust_key, {
-                status: "revoked",
-                revoked_at: "2026-09-01T14:00:00Z",
-              });
-            }
             if (scenario === "earlier-settings") {
               next.endpoint = "https://next.example.test";
             }
@@ -250,7 +277,35 @@ Deno.test("Runtime trust distinguishes conflict and fresh reads", async () => {
           return route.continue();
         }
         const json = detail();
-        if (++reads === 2 && overlap) {
+        const read = ++reads;
+        if (read === 2 && revokeRead) {
+          await earlier.promise;
+          if (scenario === "revoke-read-failed") {
+            return route.fulfill({ status: 503, body: "PRIVATE" });
+          }
+          if (scenario === "revoke-read-successor") {
+            json.runtime.label = "Active successor";
+            json.runtime.management.binding.binding_id = "successor";
+            json.trust_key.binding_id = "successor";
+          } else {
+            json.runtime.label = "Delayed retired binding";
+          }
+          return route.fulfill({ json });
+        }
+        if (read > 1 && lostResponse) {
+          if (lostOverlap) {
+            await earlier.promise;
+            json.runtime.label = "Earlier successor";
+          } else if (read === 2) {
+            return route.fulfill({ json });
+          } else {
+            json.runtime.label = "Active successor";
+          }
+          json.runtime.management.binding.binding_id = "successor";
+          json.trust_key.binding_id = "successor";
+          return route.fulfill({ json });
+        }
+        if (read === 2 && overlap) {
           await earlier.promise;
           json.runtime.label = "Earlier";
           return route.fulfill({ json });
@@ -296,10 +351,12 @@ Deno.test("Runtime trust distinguishes conflict and fresh reads", async () => {
           json.trust_key.fingerprint = "SHA256:new";
           json.recent_audit = [];
           if (scenario === "revoke" || scenario === "earlier-revoke") {
-            Object.assign(json.trust_key, {
-              status: "revoked",
-              revoked_at: "2026-09-01T14:00:00Z",
-            });
+            const revoked = revokedDetail();
+            Object.assign(
+              json.runtime.management.binding,
+              revoked.runtime.management.binding,
+            );
+            Object.assign(json.trust_key, revoked.trust_key);
           }
         }
         return route.fulfill({ json });
@@ -342,11 +399,140 @@ Deno.test("Runtime trust distinguishes conflict and fresh reads", async () => {
         const button = (name: string) =>
           page.getByRole("button", { name, exact: true });
         const alerts = page.locator(".workspace-alert");
+        const revokePath = "/api/w/home-owner/runtimes/arcadia/trust-key";
+        const isRevoke = (r: { method(): string; url(): string }) =>
+          r.method() === "DELETE" && new URL(r.url()).pathname === revokePath;
+        const refresh = async () => {
+          await region.locator("a").first().evaluate(
+            (link: HTMLAnchorElement) => {
+              link.href = location.pathname + "?view=detail";
+              link.click();
+            },
+          );
+        };
+        if (revokeRead || lostResponse) {
+          const receipt = region.getByText(
+            lostResponse
+              ? /The outcome of revoking Workspace trust is unknown\./
+              : "Workspace trust was revoked.",
+            { exact: true },
+          );
+          const check = button("Check current Runtime details");
+          const waitForRead = () =>
+            page.waitForRequest((r) =>
+              r.method() === "GET" && r.url().endsWith("/runtimes/arcadia")
+            );
+          const assertRetired = async () => {
+            assertEquals(
+              await region.getByRole("heading", {
+                name: "Identity and binding",
+              }).count(),
+              0,
+            );
+            for (
+              const name of [
+                "Revoke trust",
+                "Edit Runtime",
+                "Replace trusted key",
+                "Remove Runtime registration",
+              ]
+            ) {
+              assertEquals(await button(name).count(), 0);
+            }
+            assertEquals(await region.locator("input, textarea").count(), 0);
+          };
+          const assertSuccessor = async () => {
+            await region.getByRole("heading", { name: "Active successor" })
+              .waitFor();
+            await has("not evidence of the earlier revocation");
+            await button("Revoke trust").and(page.locator(":enabled"))
+              .waitFor();
+            assert(await button("Edit Runtime").isEnabled());
+            assert(await receipt.isVisible());
+          };
+          const writing = page.waitForRequest(isRevoke);
+          const response = lostResponse
+            ? page.waitForEvent("requestfailed", { predicate: isRevoke })
+            : null;
+          const reading = revokeRead || lostOverlap ? waitForRead() : null;
+          await button("Revoke trust").click();
+          assertEquals((await writing).postDataJSON(), {
+            expected_binding_id: "binding-3",
+          });
+          if (lostOverlap) {
+            await refresh();
+            await reading;
+            await page.locator(".deferred-refresh").waitFor();
+            hold.resolve();
+          }
+          if (lostResponse) await response;
+          else {
+            await reading;
+            await page.locator(".deferred-refresh").waitFor();
+          }
+          await receipt.waitFor();
+          await assertRetired();
+          await capture("before-observation");
+          if (lostResponse) {
+            assertEquals(reads, lostOverlap ? 2 : 1);
+            if (lostOverlap) {
+              earlier.resolve();
+              await page.waitForURL("**/arcadia?view=detail");
+              await page.locator(".deferred-refresh").waitFor({
+                state: "detached",
+              });
+              assertEquals(
+                await region.getByText("Earlier successor", { exact: true })
+                  .count(),
+                0,
+              );
+              await assertRetired();
+            } else {
+              assertEquals(gets, []);
+              await check.click();
+              await check.and(page.locator(":enabled")).waitFor();
+              assertEquals(reads, 2);
+              await assertRetired();
+              await check.click();
+              await assertSuccessor();
+              assertEquals(reads, 3);
+            }
+            assertEquals(
+              await region.getByText("Workspace trust was revoked.", {
+                exact: true,
+              }).count(),
+              0,
+            );
+          } else {
+            earlier.resolve();
+            if (scenario === "revoke-read-successor") {
+              await assertSuccessor();
+            } else {
+              await check.and(page.locator(":enabled")).waitFor();
+              if (scenario === "revoke-read-failed") {
+                await region.locator(".section-state.error").waitFor();
+              } else {
+                await has("Current Runtime details could not be verified.");
+                assertEquals(
+                  await region.getByText("Delayed retired binding", {
+                    exact: true,
+                  }).count(),
+                  0,
+                );
+              }
+              await assertRetired();
+            }
+            assertEquals(reads, 2);
+            assertEquals(new Set(gets).size, 5);
+            assertEquals(gets.length, 5);
+          }
+          assert(await receipt.isVisible());
+          assertEquals(writes, [`DELETE ${revokePath}`]);
+          await capture("revocation-outcome");
+          continue;
+        }
         if (revokedWithoutDetail) {
           const revoke = button("Revoke trust");
-          const isRevoke = (r: { method(): string; url(): string }) =>
-            r.method() === "DELETE" &&
-            new URL(r.url()).pathname.endsWith("/trust-key");
           const request = page.waitForRequest(isRevoke);
           const result = page.waitForResponse((response) =>
             isRevoke(response.request())
@@ -374,8 +560,8 @@ Deno.test("Runtime trust distinguishes conflict and fresh reads", async () => {
             assert(!(await region.innerText()).includes("SHA256:current"));
             assertEquals(await revoke.count(), 0);
             assertEquals(
-              await page.getByText("Workspace trust was revoked,", {
-                exact: false,
+              await region.getByText("Workspace trust was revoked.", {
+                exact: true,
               }).count(),
               0,
             );
@@ -383,9 +569,10 @@ Deno.test("Runtime trust distinguishes conflict and fresh reads", async () => {
             await has("Revocation is confirmed");
             assertEquals(await revoke.count(), 1);
           } else {
-            await alerts.getByText("Workspace trust was revoked,", {
-              exact: false,
+            await region.getByText("Workspace trust was revoked.", {
+              exact: true,
             }).waitFor();
+            await has("Current Runtime details could not be verified.");
             assert(!(await region.innerText()).includes("SHA256:current"));
             assertEquals(await revoke.count(), 0);
             assertEquals(gets, []);
@@ -415,19 +602,16 @@ Deno.test("Runtime trust distinguishes conflict and fresh reads", async () => {
           await button("Revoke trust").waitFor();
           await switchAccount();
         }
+        const revoked = scenario === "revoke" || scenario === "earlier-revoke";
+        const waitForCurrentObservation = () =>
+          revoked
+            ? button("Reactivate with this key").waitFor()
+            : has("SHA256:new");
         const assertCleared = async () => {
-          await has("SHA256:new");
+          await waitForCurrentObservation();
           assertEquals(await page.locator("textarea").inputValue(), "");
           assertEquals(await button("Save Runtime settings").count(), 0);
           assert(!(await region.innerText()).includes("sha256:66687"));
-        };
-        const refresh = async () => {
-          await region.locator("a").first().evaluate(
-            (link: HTMLAnchorElement) => {
-              link.href = location.pathname + "?view=detail";
-              link.click();
-            },
-          );
         };
         const assertUnverified = async () => {
           assertEquals(await alerts.count(), 1);
@@ -549,13 +733,14 @@ Deno.test("Runtime trust distinguishes conflict and fresh reads", async () => {
             await has("Earlier");
           }
           hold.resolve();
-          await has("SHA256:new");
+          await waitForCurrentObservation();
           earlier.resolve();
           await page.locator(".deferred-refresh").waitFor({
             state: "detached",
           });
           await capture("fresh");
-          assert((await region.innerText()).includes("SHA256:new"));
+          if (revoked) assert(!(await button("Revoke trust").isEnabled()));
+          else assert((await region.innerText()).includes("SHA256:new"));
           if (earlierSuccess) {
             await assertCleared();
             await has(
@@ -654,7 +839,8 @@ Deno.test("Runtime trust distinguishes conflict and fresh reads", async () => {
           await capture("retired");
         } else if (normal) {
           if (scenario === "settings-binding") await assertCleared();
-          await has("SHA256:new");
+          await waitForCurrentObservation();
+          if (revoked) assert(!(await button("Revoke trust").isEnabled()));
           await has(
             settings
               ? "Runtime settings were updated."

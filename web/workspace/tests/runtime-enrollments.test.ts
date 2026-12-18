@@ -16,11 +16,13 @@ function assertThrows(operation: () => unknown): void {
   }
   throw new Error("Expected rejection");
 }
-async function assertRejects(operation: () => Promise<unknown>): Promise<void> {
+async function assertRejects(
+  operation: () => Promise<unknown>,
+): Promise<unknown> {
   try {
     await operation();
-  } catch {
-    return;
+  } catch (cause) {
+    return cause;
   }
   throw new Error("Expected rejection");
 }
@@ -29,6 +31,8 @@ import {
   listRuntimeEnrollments,
   parseRuntimeEnrollment,
   parseRuntimeEnrollmentList,
+  RuntimeEnrollmentAccessDenied,
+  RuntimeEnrollmentDecisionConflict,
 } from "../src/lib/workspace/api/runtime-enrollments.ts";
 
 const workspaceId = "workspace/encoded ?#";
@@ -230,6 +234,133 @@ Deno.test("enrollment transport and server failures never become successful list
       decideRuntimeEnrollment(workspaceId, observed, "approve", fetcher)
     );
   }
+});
+
+Deno.test("enrollment authorization denial is typed before either route reads the response body", async () => {
+  const observed = parseRuntimeEnrollment(enrollment(), workspaceId);
+  for (const status of [401, 403] as const) {
+    let canceled = 0;
+    const deny: typeof fetch = (_input, init) => {
+      if (!init?.method) assertEquals(init?.cache, "no-store");
+      return Promise.resolve(
+        new Response(
+          new ReadableStream({
+            // An unavailable body (including cancel) must not delay denial handling.
+            cancel() {
+              canceled += 1;
+              return new Promise<void>(() => {});
+            },
+          }),
+          { status, headers: { "content-type": "text/html" } },
+        ),
+      );
+    };
+    for (
+      const request of [
+        () => listRuntimeEnrollments(workspaceId, deny),
+        () => decideRuntimeEnrollment(workspaceId, observed, "approve", deny),
+      ]
+    ) {
+      const error = await assertRejects(request);
+      if (!(error instanceof RuntimeEnrollmentAccessDenied)) {
+        throw new Error("Expected typed enrollment access denial");
+      }
+      assertEquals(error.status, status);
+      assertEquals(
+        error.message,
+        "Runtime enrollment access denied. Managing enrollments requires Workspace owner permission.",
+      );
+    }
+    assertEquals(canceled, 2);
+  }
+});
+
+Deno.test("the two decision wire conflicts become typed rejections with fixed explanations", async () => {
+  const observed = parseRuntimeEnrollment(enrollment(), workspaceId);
+  for (
+    const [code, message] of [
+      [
+        "fingerprint_in_use",
+        "Enrollment decision rejected: this Runtime key fingerprint is already in use.",
+      ],
+      [
+        "stale_binding",
+        "Enrollment decision rejected: the Runtime binding has changed.",
+      ],
+    ] as const
+  ) {
+    let calls = 0;
+    const error = await assertRejects(() =>
+      decideRuntimeEnrollment(workspaceId, observed, "approve", () => {
+        calls += 1;
+        return Promise.resolve(Response.json({
+          error: code,
+          message: "private binding, Runtime ID or key material",
+          diagnostics: [],
+        }, { status: 409 }));
+      })
+    );
+    assertEquals(calls, 1);
+    if (!(error instanceof RuntimeEnrollmentDecisionConflict)) {
+      throw new Error("Expected typed enrollment decision conflict");
+    }
+    assertEquals([error.status, error.code, error.message], [
+      409,
+      code,
+      message,
+    ]);
+  }
+});
+
+Deno.test("a decision conflict requires the exact status, media type and closed, unambiguous wire body", async () => {
+  const observed = parseRuntimeEnrollment(enrollment(), workspaceId);
+  const body = { error: "stale_binding", message: "private", diagnostics: [] };
+  for (
+    const response of [
+      Response.json(body, { status: 200 }),
+      Response.json(body, { status: 500 }),
+      Response.json(body, {
+        status: 409,
+        headers: { "content-type": "application/problem+json" },
+      }),
+      Response.json({ ...body, error: "Conflict" }, { status: 409 }),
+      Response.json({ ...body, error: [body.error] }, { status: 409 }),
+      Response.json({ error: body.error, message: body.message }, {
+        status: 409,
+      }),
+      Response.json({ ...body, message: 1 }, { status: 409 }),
+      Response.json({ ...body, message: "  " }, { status: 409 }),
+      Response.json({ ...body, message: "x".repeat(4096) }, { status: 409 }),
+      Response.json({ ...body, diagnostics: [{ code: "private" }] }, {
+        status: 409,
+      }),
+      Response.json({ ...body, current_binding_id: "private" }, {
+        status: 409,
+      }),
+      new Response(`{"error":"unrelated",${JSON.stringify(body).slice(1)}`, {
+        status: 409,
+        headers: { "content-type": "application/json" },
+      }),
+    ]
+  ) {
+    const error = await assertRejects(() =>
+      decideRuntimeEnrollment(
+        workspaceId,
+        observed,
+        "approve",
+        () => Promise.resolve(response),
+      )
+    );
+    assertEquals(error instanceof RuntimeEnrollmentDecisionConflict, false);
+    assertEquals(error instanceof RuntimeEnrollmentAccessDenied, false);
+  }
+  const listError = await assertRejects(() =>
+    listRuntimeEnrollments(
+      workspaceId,
+      () => Promise.resolve(Response.json(body, { status: 409 })),
+    )
+  );
+  assertEquals(listError instanceof RuntimeEnrollmentDecisionConflict, false);
 });
 
 Deno.test("known approval keeps follow-up failure distinct from an unconfirmed decision", async () => {

@@ -10,13 +10,37 @@ export type {
   RuntimeEnrollmentDecision,
   RuntimeEnrollmentListResponse,
 } from "#lib/generated/runtime-api.ts";
-import { readBoundedJson, workspaceApiPath } from "./http.ts";
+import { parseUnambiguousJson } from "#lib/workspace/failure/receive.ts";
+import { readBoundedJson, readBoundedText, workspaceApiPath } from "./http.ts";
 import { parseRuntimeConnectionTestResponse } from "./runtime-connection.ts";
-import { runtimeControlHttpError } from "#lib/workspace/failure/runtime-control.ts";
 
 const MAX_RESPONSE_BYTES = 512 * 1024;
+const MAX_CONFLICT_RESPONSE_BYTES = 4096;
 const MAX_ITEMS = 100;
 const encoder = new TextEncoder();
+
+export class RuntimeEnrollmentAccessDenied extends Error {
+  constructor(readonly status: 401 | 403) {
+    super(
+      "Runtime enrollment access denied. Managing enrollments requires Workspace owner permission.",
+    );
+  }
+}
+
+const decisionConflicts = {
+  fingerprint_in_use:
+    "Enrollment decision rejected: this Runtime key fingerprint is already in use.",
+  stale_binding:
+    "Enrollment decision rejected: the Runtime binding has changed.",
+} as const;
+
+export class RuntimeEnrollmentDecisionConflict extends Error {
+  readonly status = 409;
+
+  constructor(readonly code: keyof typeof decisionConflicts) {
+    super(decisionConflicts[code]);
+  }
+}
 
 function invalid(): never {
   throw new Error(
@@ -142,22 +166,39 @@ export function parseRuntimeEnrollmentList(
   return { items };
 }
 
-async function receive(response: Response): Promise<unknown> {
+async function receive(
+  response: Response,
+  operation: "list" | "decision",
+): Promise<unknown> {
+  if (response.ok) return readBoundedJson(response, MAX_RESPONSE_BYTES);
+
+  const { status } = response;
+  const media = response.headers.get("content-type")?.split(";")[0]?.trim()
+    .toLowerCase();
   if (
-    !response.ok &&
-    response.headers.get("content-type")?.includes("application/problem+json")
-  ) throw await runtimeControlHttpError(response);
-  const payload = await readBoundedJson(response, MAX_RESPONSE_BYTES);
-  if (!response.ok) {
-    // 既存管理APIのbounded説明だけを表示し、raw HTTP bodyは画面へ出さない。
-    const body = record(payload);
-    throw new Error(
-      typeof body.message === "string"
-        ? text(body.message, 1024)
-        : `Runtime enrollment request failed (HTTP ${response.status}).`,
-    );
+    operation === "decision" && status === 409 && media === "application/json"
+  ) {
+    // This route's pre-commit binding conflicts are legacy JSON with no diagnostics.
+    // Validate the closed envelope, but never carry its explanation into the UI.
+    const body = record(parseUnambiguousJson(
+      await readBoundedText(response, MAX_CONFLICT_RESPONSE_BYTES, 5000),
+    ));
+    keys(body, ["error", "message", "diagnostics"]);
+    if (
+      !text(body.message, 1024).trim() || !Array.isArray(body.diagnostics) ||
+      body.diagnostics.length !== 0
+    ) invalid();
+    if (body.error === "fingerprint_in_use" || body.error === "stale_binding") {
+      throw new RuntimeEnrollmentDecisionConflict(body.error);
+    }
+  } else {
+    // Do not wait for a denial body before withholding enrollment details.
+    void response.body?.cancel().catch(() => {});
+    if (status === 401 || status === 403) {
+      throw new RuntimeEnrollmentAccessDenied(status);
+    }
   }
-  return payload;
+  throw new Error(`Runtime enrollment request failed (HTTP ${status}).`);
 }
 
 export async function listRuntimeEnrollments(
@@ -167,8 +208,10 @@ export async function listRuntimeEnrollments(
   return parseRuntimeEnrollmentList(
     await receive(
       await fetchImpl(workspaceApiPath(workspaceId, "/runtime-enrollments"), {
+        cache: "no-store",
         signal: AbortSignal.timeout(15000),
       }),
+      "list",
     ),
     workspaceId,
   );
@@ -215,6 +258,7 @@ export async function decideRuntimeEnrollment(
           signal: AbortSignal.timeout(15000),
         },
       ),
+      "decision",
     ),
     workspaceId,
   );

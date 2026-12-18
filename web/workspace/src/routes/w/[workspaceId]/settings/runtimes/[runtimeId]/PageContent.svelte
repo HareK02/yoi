@@ -26,6 +26,7 @@
     updateRemoteRuntime,
     RuntimeTrustConflictError,
     RuntimeRevocationObservationUnavailable,
+    RuntimeRevocationUnresolved,
     RuntimeRegistrationUnresolved,
     RuntimeTrustRouteFence,
     RuntimeRemovalError,
@@ -63,11 +64,27 @@
   const registrationUnresolved = $derived(unresolvedRegistration !== null && unresolvedRegistration.generation === data.generation &&
     matchesRegistration(unresolvedRegistration, data.runtimeDetail));
   let hiddenDetail = $state.raw<PageData | null>(null);
-  // An older GET can arrive after the revoke response. Hide only the retired
-  // binding of this authenticated route, not observations of a successor.
-  let revokedRegistration = $state.raw<(Registration & { generation: PageData['generation'] }) | null>(null);
-  const retiredDetail = $derived(revokedRegistration !== null && revokedRegistration.generation === data.generation &&
-    matchesRegistration(revokedRegistration, data.runtimeDetail));
+  type Revocation = Omit<Registration, 'binding'> & {
+    generation: PageData['generation'];
+    retiredBindings: ReadonlySet<string>;
+    settledAt: number;
+    outcome: 'confirmed' | 'unknown';
+    observedRevokedBinding: string | null;
+  };
+  let lastRevocation = $state.raw<Revocation | null>(null);
+  const revocation = $derived(lastRevocation && lastRevocation.generation === data.generation &&
+    lastRevocation.workspaceId === data.workspaceId && lastRevocation.runtimeId === data.runtimeId ? lastRevocation : null);
+  // GET is only a current observation, never a receipt. No read begun before
+  // settlement may restore controls, and the submitted binding stays retired.
+  const revocationObservation = $derived.by(() => {
+    const detail = data.runtimeDetail;
+    const binding = detail?.runtime.management.binding;
+    if (!revocation || !detail || !binding || data.runtimeDetailError || data.readStarted <= revocation.settledAt ||
+        revocation.retiredBindings.has(binding.binding_id) ||
+        !matchesRegistration({ ...revocation, binding: binding.binding_id }, detail)) return null;
+    if (binding.binding_id !== revocation.observedRevokedBinding) return 'different';
+    return detail.trust_key.status === 'revoked' && binding.revoked_at && detail.trust_key.revoked_at ? 'revoked' : null;
+  });
   // 親が先行しても、その待機中に競合を検証し終えることがある。親の古い認可で
   // 上書きせず、後から読んだ別登録や失権とも両立しない場合はどちらも採用しない。
   const inconsistent = $derived.by(() => {
@@ -84,7 +101,10 @@
     }
   });
   // 表示中の通知の有無とは独立に、取得開始時の認証が失効した遅着詳細を除外する。
-  const unavailable = $derived(hiddenDetail === data || !sameSession(data) || inconsistent || retiredDetail);
+  const authorityUnavailable = $derived(hiddenDetail === data || !sameSession(data) || inconsistent);
+  const unavailable = $derived(authorityUnavailable || (revocation !== null && !!data.runtimeDetail && !revocationObservation));
+  const showRevocationReceipt = $derived(revocation !== null && !authorityUnavailable &&
+    incoming.workspace.permissions.manage_runtimes && data.workspace.permissions.manage_runtimes);
   const title = $derived(unavailable ? 'Runtime' : data.runtimeDetail?.runtime.label ?? data.runtimeId);
   let disposed = false;
   onDestroy(() => { disposed = true; });
@@ -447,30 +467,68 @@
       expected_binding_id: trust.binding_id,
     };
 
+    // Bind the receipt to the sent request, not to the object identity or binding
+    // returned by an intervening GET. A different session/route cannot adopt it.
+    function recordRevocation(outcome: Revocation['outcome'], observedRevokedBinding: string | null): boolean {
+      if (!isCurrentRoute(operation) || source.workspaceId !== data.workspaceId ||
+          !currentResult(data) || !sameSession(source)) return false;
+      lastRevocation = {
+        workspaceId: source.workspaceId,
+        runtimeId: source.runtimeId,
+        generation: source.generation,
+        retiredBindings: new Set([...(revocation?.retiredBindings ?? []), request.expected_binding_id]),
+        settledAt: performance.now(),
+        outcome,
+        observedRevokedBinding,
+      };
+      return showRevocationReceipt;
+    }
+
     try {
-      await revokeRuntimeTrustKey(
-        data.workspaceId,
-        operation.runtimeId,
-        request,
-        trust.fingerprint,
-        trust.fingerprint,
-      );
-      if (!currentMutation(source)) return;
-      publicKey = '';
-      showPublicKey = false;
-      revealedPublicKey = null;
-      successMessage = 'Workspace trust was revoked.';
-      await reloadAuthority();
-    } catch (error) {
-      if (!isCurrentRoute(operation) || !currentMutation(source)) return;
-      if (error instanceof RuntimeRevocationObservationUnavailable) {
-        revokedRegistration = { workspaceId: source.workspaceId, runtimeId: source.runtimeId, binding: request.expected_binding_id, generation: source.generation };
-        if (data.workspace.permissions.manage_runtimes) reportDetail(error.message);
+      let observed: Awaited<ReturnType<typeof revokeRuntimeTrustKey>>;
+      try {
+        observed = await revokeRuntimeTrustKey(
+          source.workspaceId,
+          operation.runtimeId,
+          request,
+          trust.fingerprint,
+          trust.fingerprint,
+        );
+      } catch (error) {
+        if (error instanceof RuntimeRevocationObservationUnavailable) {
+          recordRevocation('confirmed', null);
+          return;
+        }
+        if (error instanceof RuntimeRevocationUnresolved) {
+          recordRevocation('unknown', null);
+          return;
+        }
+        if (!isCurrentRoute(operation) || !currentMutation(source) || !data.workspace.permissions.manage_runtimes) return;
+        if (error instanceof RuntimeTrustConflictError) return await reloadTrust(error.conflict.error);
+        requestError = error instanceof Error ? error.message : 'Runtime trust revoke failed.';
         return;
       }
-      if (!data.workspace.permissions.manage_runtimes) return;
-      if (error instanceof RuntimeTrustConflictError) return await reloadTrust(error.conflict.error);
-      requestError = error instanceof Error ? error.message : 'Runtime trust revoke failed.';
+      if (recordRevocation('confirmed', observed.trust_key.binding_id)) await refreshRevocationObservation();
+    } finally {
+      if (isCurrentRoute(operation)) busyAction = null;
+    }
+  }
+
+  async function refreshRevocationObservation(): Promise<void> {
+    try {
+      await reloadAuthority();
+    } catch {
+      // A failed or superseded read cannot erase the receipt or re-admit a
+      // retired detail. The page reports the missing current observation.
+    }
+  }
+
+  async function checkCurrentTrust(): Promise<void> {
+    if (busyAction !== null || !showRevocationReceipt || !sameSession(data)) return;
+    const operation = routeFence.capture(data.runtimeId);
+    busyAction = 'revoke';
+    try {
+      await refreshRevocationObservation();
     } finally {
       if (isCurrentRoute(operation)) busyAction = null;
     }
@@ -641,6 +699,28 @@
       </a>
     {/if}
   </header>
+
+  {#if showRevocationReceipt && revocation}
+    {#if revocation.outcome === 'confirmed'}
+      <p class="section-state success" role="status">Workspace trust was revoked.</p>
+    {:else}
+      <p class="section-state warning" role="status">
+        The outcome of revoking Workspace trust is unknown. Check current Runtime details instead of retrying the revocation.
+      </p>
+    {/if}
+    {#if revocationObservation === 'different'}
+      <p class="section-state">Current details are for a different Runtime binding, not evidence of the earlier revocation.</p>
+    {:else if !revocationObservation}
+      {#if busyAction === 'revoke'}
+        <p class="section-state" role="status">Checking current Runtime details…</p>
+      {:else if !data.runtimeDetailError}
+        <p class="section-state">Current Runtime details could not be verified.</p>
+      {/if}
+      <button type="button" class="secondary" disabled={busyAction !== null} onclick={checkCurrentTrust}>
+        Check current Runtime details
+      </button>
+    {/if}
+  {/if}
 
   {#if unavailable}
     <!-- Do not present pre-mutation detail as current. -->
