@@ -20,6 +20,28 @@ vi.mock(
   "$app/navigation",
   () => ({ goto: vi.fn(async () => {}), invalidate: vi.fn(async () => {}) }),
 );
+const auth = vi.hoisted(() => ({
+  authentication: "fixture-session",
+  listeners: new Set<() => void>(),
+}));
+vi.mock("#lib/workspace/auth/session-state.ts", () => ({
+  browserSession: {
+    verifiedGeneration: 0,
+    get snapshot() {
+      return {
+        kind: "ready",
+        value: { authentication_reference: auth.authentication },
+      };
+    },
+    subscribe: (listener: () => void) => {
+      auth.listeners.add(listener);
+      listener();
+      return () => {
+        auth.listeners.delete(listener);
+      };
+    },
+  },
+}));
 vi.mock(
   "#lib/workspace/multiplexer.ts",
   () => ({
@@ -47,6 +69,11 @@ function mount(value = data()) {
   return render(Settings, {
     props: {
       data: value,
+      identityAccess: Promise.resolve({
+        allowed: true,
+        generation: 0,
+        authentication: auth.authentication,
+      }),
     },
   });
 }
@@ -100,6 +127,7 @@ function operation(state = "succeeded", operationId = "op-test") {
 }
 afterEach(() => {
   cleanup();
+  auth.authentication = "fixture-session";
   sessionStorage.clear();
   vi.unstubAllGlobals();
   vi.clearAllMocks();
@@ -608,16 +636,21 @@ test("a delayed provisioning response is discarded when the same Workspace loses
 });
 
 test("confirmed layout denial fences signing before the combined page data updates", async () => {
-  const pending = Promise.withResolvers<boolean>();
+  const pending = Promise.withResolvers<
+    { allowed: boolean; generation: number; authentication: string }
+  >();
   const reply = Promise.withResolvers<Response>();
   mockApi((request) =>
     request.url.endsWith("/signing-identity") ? reply.promise : null
   );
-  const view = render(Settings, {
-    props: { data: data(), identityAccess: pending.promise },
-  });
+  const view = mount();
   await screen.findByText("Loading identity…");
-  pending.resolve(false);
+  pending.resolve({
+    allowed: false,
+    generation: 0,
+    authentication: auth.authentication,
+  });
+  await view.rerender({ data: data(), identityAccess: pending.promise });
   await screen.findByText("Public identity is not accessible.");
   reply.resolve(Response.json(identityFixture()));
   await view.rerender({
@@ -626,4 +659,43 @@ test("confirmed layout denial fences signing before the combined page data updat
   });
   expect(screen.queryByText("Active", { exact: true })).toBeNull();
   expect(screen.queryByRole("button", { name: "Copy bundle" })).toBeNull();
+});
+
+test("a different verified browser session needs its own Workspace owner observation before rereading", async () => {
+  const prior = Promise.withResolvers<Response>();
+  let reads = 0;
+  mockApi((request) =>
+    request.url.endsWith("/signing-identity") && ++reads === 1
+      ? prior.promise
+      : null
+  );
+  const view = mount();
+  await waitFor(() => expect(reads).toBe(1));
+  auth.authentication = "new-fixture-session";
+  for (const listener of auth.listeners) listener();
+  await screen.findByText("Workspace owner access is not verified.");
+  prior.resolve(Response.json(identityFixture()));
+  await view.rerender({
+    data: data(),
+    identityAccess: Promise.resolve({
+      allowed: true,
+      generation: 0,
+      authentication: "fixture-session",
+    }),
+  });
+  expect(screen.queryByRole("button", { name: "Retry identity" })).toBeNull();
+  expect(screen.queryByRole("button", { name: "Copy bundle" })).toBeNull();
+  await view.rerender({
+    data: data(),
+    identityAccess: Promise.resolve({
+      allowed: true,
+      generation: 0,
+      authentication: auth.authentication,
+    }),
+  });
+  const retry = await screen.findByRole("button", { name: "Retry identity" });
+  expect(reads).toBe(1);
+  await fireEvent.click(retry);
+  await screen.findByRole("button", { name: "Copy bundle" });
+  expect(reads).toBe(2);
 });

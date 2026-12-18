@@ -7,6 +7,7 @@ import {
 import { loadWorkspaceRepositoryList } from "#lib/workspace/api/repositories.ts";
 import type { WorkspaceResponse } from "#lib/generated/legacy-server-api.ts";
 import { parseWorkspaceResponse } from "#lib/workspace/api/workspace-model.ts";
+import { browserSession } from "#lib/workspace/auth/session-state.ts";
 import { isSigningAccessDenial } from "#lib/workspace/settings/profile-api.ts";
 import { settle } from "#lib/workspace/navigation/deferred.ts";
 import type { LayoutLoad } from "./$types";
@@ -16,6 +17,11 @@ export const load = async (
 ) => {
   await parent();
   const workspaceId = params.workspaceId;
+  const session = browserSession.snapshot;
+  const identityAccessGeneration = browserSession.verifiedGeneration;
+  const authentication = session.kind === "ready"
+    ? session.value.authentication_reference
+    : null;
   const workspaceResult = loadJson(
     fetch,
     workspaceApiPath(workspaceId, "/workspace"),
@@ -37,7 +43,13 @@ export const load = async (
     deferredWorkspace: settle(loadWorkspace(workspaceResult, repositories)),
     // Permission loss must not wait for the independent repository read.
     deferredWorkspaceSettingsAccess: settingsAccess("manage_runtimes"),
-    deferredWorkspaceIdentityAccess: settingsAccess("delete_workspace"),
+    deferredWorkspaceIdentityAccess: settingsAccess("delete_workspace").then((
+      allowed,
+    ) => ({
+      allowed,
+      generation: identityAccessGeneration,
+      authentication,
+    })),
   };
 };
 

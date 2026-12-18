@@ -88,6 +88,9 @@ Deno.test("Workspace Identity signing through the production settings page and s
         "reconnect-runtime-only-demoted",
         "reconnect-unavailable",
         "layout-owner-demoted",
+        "auth-changed-get",
+        "auth-changed-post",
+        "auth-changed-visible",
       ] as const
     ) {
       if (before && scenario !== "lost" && scenario !== "normal") continue;
@@ -98,6 +101,9 @@ Deno.test("Workspace Identity signing through the production settings page and s
         const reconnectDenial = scenario === "reconnect-denied-get" ||
           reconnectPost;
         const layoutDemotion = scenario === "layout-owner-demoted";
+        const authChanged = scenario.startsWith("auth-changed-");
+        const authChangedPost = scenario === "auth-changed-post";
+        const authChangedGet = scenario === "auth-changed-get";
         const ownerDemoted = scenario === "reconnect-owner-demoted" ||
           layoutDemotion;
         const context = await browser!.newContext({
@@ -129,6 +135,7 @@ Deno.test("Workspace Identity signing through the production settings page and s
         let active = false;
         let posted = false;
         let recoveringReads = 0;
+        let whoamiReads = 0;
         try {
           await page.routeWebSocket("**/api/w/**/protocol/ws", (route) => {
             if (rechecking) reconnected.resolve();
@@ -171,7 +178,9 @@ Deno.test("Workspace Identity signing through the production settings page and s
                 return route.abort();
               }
               posted = true;
-              if (scenario === "late-post" || reconnectPost) {
+              if (
+                scenario === "late-post" || reconnectPost || authChangedPost
+              ) {
                 delayedRequest.resolve();
                 await late.promise;
               }
@@ -188,6 +197,7 @@ Deno.test("Workspace Identity signing through the production settings page and s
               active = scenario !== "pending-after-loss";
               if (
                 (reconnect && !reconnectPost) || layoutDemotion ||
+                authChangedGet ||
                 ["lost", "revoked", "read-recovery", "pending-after-loss"]
                   .includes(scenario)
               ) return route.abort();
@@ -206,7 +216,10 @@ Deno.test("Workspace Identity signing through the production settings page and s
             const auth = authenticatedFixtureResponse(
               new Request(request.url()),
             );
-            if (auth) return route.fulfill({ json: await auth.json() });
+            if (auth) {
+              if (pathname === "/api/auth/whoami") whoamiReads++;
+              return route.fulfill({ json: await auth.json() });
+            }
             if (pathname === "/api/workspaces") {
               return route.fulfill({ json: [] });
             }
@@ -285,7 +298,7 @@ Deno.test("Workspace Identity signing through the production settings page and s
                 await late.promise;
                 return route.fulfill({ json: identityFixture(id, true) });
               }
-              if (posted && (reconnect || layoutDemotion)) {
+              if (posted && (reconnect || layoutDemotion || authChangedGet)) {
                 delayedRequest.resolve();
                 await late.promise;
               }
@@ -355,11 +368,104 @@ Deno.test("Workspace Identity signing through the production settings page and s
           await checks(pending).toBeVisible();
           const storageKeys = () =>
             page.evaluate(
-              () => [Object.keys(sessionStorage), Object.keys(localStorage)],
+              () => [
+                Object.keys(sessionStorage),
+                Object.keys(localStorage).filter((key) =>
+                  key !== "yoi.browser-auth-generation"
+                ),
+              ],
             );
           const priorStorage = await storageKeys();
           await provision.click();
-          if (layoutDemotion) {
+          if (authChanged) {
+            if (authChangedGet) {
+              await checks(outcome).toBeVisible();
+              await retry.click();
+            }
+            if (authChangedGet || authChangedPost) {
+              await waitFor(
+                delayedRequest.promise,
+                scenario + " request start",
+              );
+            } else {
+              await checks(activeText).toBeVisible();
+              await checks(copy).toBeFocused();
+            }
+            const priorWhoamiReads = whoamiReads;
+            await page.evaluate(() => {
+              window.addEventListener("yoi:clear-auth-return", () => {
+                document.body.dataset.observedLogout = "yes";
+              }, { once: true });
+            });
+            const tab = await context.newPage();
+            try {
+              // Same-origin blank document so this test emits a notification, not a logout request.
+              await tab.route(
+                origin + "/fixture-tab",
+                (route) =>
+                  route.fulfill({
+                    contentType: "text/html",
+                    body: "<!doctype html>",
+                  }),
+              );
+              await tab.goto(origin + "/fixture-tab", { timeout: 4000 });
+              await tab.evaluate(() =>
+                localStorage.setItem(
+                  "yoi.browser-auth-generation",
+                  JSON.stringify({ id: "fixture", reason: "logout" }),
+                )
+              );
+              await checks(page.locator("body")).toHaveAttribute(
+                "data-observed-logout",
+                "yes",
+              );
+            } finally {
+              await tab.close();
+            }
+            const unverified = section.getByText(
+              "Workspace owner access is not verified.",
+              { exact: true },
+            );
+            await checks(unverified).toBeVisible();
+            if (authChangedGet || authChangedPost) {
+              const reply = page.waitForResponse((r) =>
+                r.url().endsWith(
+                  authChangedGet
+                    ? "/signing-identity"
+                    : "/signing-identity/provision",
+                )
+              );
+              late.resolve();
+              await (await reply).finished();
+              await waitFor(
+                page.evaluate(() =>
+                  new Promise<void>((resolve) =>
+                    requestAnimationFrame(() =>
+                      requestAnimationFrame(() => resolve())
+                    )
+                  )
+                ),
+                "late session reply render",
+              );
+            }
+            await checks(unverified).toBeVisible();
+            for (
+              const element of [
+                activeText,
+                copy,
+                provision,
+                retry,
+                outcome,
+                section.getByText(confirmed, { exact: true }),
+              ]
+            ) {
+              await checks(element).toHaveCount(0);
+            }
+            assertEquals(whoamiReads, priorWhoamiReads);
+            if (authChangedGet) {
+              await page.screenshot({ path: output + "auth-unverified.png" });
+            }
+          } else if (layoutDemotion) {
             await checks(outcome).toBeVisible();
             await retry.click();
             await waitFor(delayedRequest.promise, "held Identity read");
@@ -567,7 +673,8 @@ Deno.test("Workspace Identity signing through the production settings page and s
           ]);
           const expected = scenario === "late-read" || scenario === "late-post"
             ? ["fixture-a", "fixture-b"]
-            : before || scenario === "normal" || reconnectPost
+            : before || scenario === "normal" || reconnectPost ||
+                (authChanged && !authChangedGet)
             ? [initial]
             : scenario === "read-recovery"
             ? [initial, initial, initial]
