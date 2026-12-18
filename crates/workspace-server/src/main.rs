@@ -1,5 +1,5 @@
 use std::net::SocketAddr;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::sync::Arc;
 
@@ -251,17 +251,23 @@ fn run_migrate(options: MigrateOptions) -> Result<(), Box<dyn std::error::Error>
     Ok(())
 }
 
-fn run_hosting_admin(options: HostingAdminOptions) -> Result<(), Box<dyn std::error::Error>> {
-    let database_path = options
-        .database
-        .unwrap_or_else(ServerConfig::default_server_database_path);
+fn open_sqlite_server_catalog(
+    database_path: &Path,
+) -> Result<SqliteWorkspaceStore, Box<dyn std::error::Error>> {
     if let Some(parent) = database_path
         .parent()
         .filter(|parent| !parent.as_os_str().is_empty())
     {
         std::fs::create_dir_all(parent)?;
     }
-    let store = SqliteWorkspaceStore::open(&database_path)?;
+    Ok(SqliteWorkspaceStore::open(database_path)?)
+}
+
+fn run_hosting_admin(options: HostingAdminOptions) -> Result<(), Box<dyn std::error::Error>> {
+    let database_path = options
+        .database
+        .unwrap_or_else(ServerConfig::default_server_database_path);
+    let store = open_sqlite_server_catalog(&database_path)?;
     let setup = store.setup_hosting_admin(&options.handle, options.create_user)?;
     let mut output = serde_json::json!({
         "user": {
@@ -491,12 +497,14 @@ async fn run_serve(options: ServeOptions) -> Result<(), Box<dyn std::error::Erro
         None => ServerHostConfigFile::load_default()?,
     };
     let database_path = ServerConfig::default_server_database_path();
-    if let Some(parent) = database_path.parent() {
-        tokio::fs::create_dir_all(parent).await?;
-    }
-
-    let store = Arc::new(SqliteWorkspaceStore::open(&database_path)?);
-    let workspaces = store.list_workspaces()?;
+    let store: Arc<dyn ControlPlaneStore> = Arc::new(open_sqlite_server_catalog(&database_path)?);
+    let workspaces = {
+        let store = store.clone();
+        store
+            .db_executor()
+            .run(move || store.list_workspaces())
+            .await?
+    };
     let (workspace, workspace_execution_root) = if let Some(workspace) = workspaces.first() {
         (
             workspace.clone(),
@@ -513,10 +521,7 @@ async fn run_serve(options: ServeOptions) -> Result<(), Box<dyn std::error::Erro
                 display_name: "Server bootstrap".to_string(),
                 state: "bootstrap".to_string(),
             },
-            database_path
-                .parent()
-                .ok_or_else(|| CliError("server database path has no parent".to_string()))?
-                .to_path_buf(),
+            ServerConfig::default_server_data_root(),
         )
     };
     let mut resolved = ResolvedWorkspaceBackendConfig::local_dev(
@@ -526,7 +531,12 @@ async fn run_serve(options: ServeOptions) -> Result<(), Box<dyn std::error::Erro
     )?;
     resolved.database_path = database_path.clone();
     resolved.server.database_path = database_path.clone();
-    append_workspace_runtime_sources(store.as_ref(), &mut resolved.server.remote_runtime_sources)?;
+    append_workspace_runtime_sources(
+        store.as_ref(),
+        &workspaces,
+        &mut resolved.server.remote_runtime_sources,
+    )
+    .await?;
     if let Some(listen) = options.listen {
         resolved = resolved.with_listen(listen);
     }
@@ -547,39 +557,28 @@ async fn run_serve(options: ServeOptions) -> Result<(), Box<dyn std::error::Erro
     Ok(())
 }
 
-fn append_workspace_runtime_sources(
-    store: &SqliteWorkspaceStore,
+async fn append_workspace_runtime_sources(
+    store: &dyn ControlPlaneStore,
+    workspaces: &[WorkspaceRecord],
     remote_runtime_sources: &mut Vec<RemoteRuntimeConfig>,
 ) -> Result<(), Box<dyn std::error::Error>> {
-    let workspaces = store.list_workspaces()?;
-    let bindings = workspaces
-        .iter()
-        .map(|workspace| {
-            store
-                .list_workspace_runtime_bindings(&workspace.workspace_id, false)
-                .map(|bindings| {
-                    bindings
-                        .into_iter()
-                        .filter(|binding| {
-                            binding.runtime_id != yoi_workspace_server::hosts::EMBEDDED_RUNTIME_ID
-                                && binding.revoked_at.is_none()
-                        })
-                        .collect::<Vec<_>>()
-                })
-        })
-        .collect::<Result<Vec<_>, _>>()?
-        .into_iter()
-        .flatten()
-        .collect::<Vec<_>>();
-    for binding in bindings {
-        let Some(remote) = remote_runtime_config_from_binding(binding)? else {
-            continue;
-        };
-        remote_runtime_sources.retain(|existing| {
-            existing.workspace_id.as_deref() != remote.workspace_id.as_deref()
-                || existing.runtime_id != remote.runtime_id
-        });
-        remote_runtime_sources.push(remote);
+    for workspace in workspaces {
+        for binding in store
+            .list_workspace_runtime_bindings(&workspace.workspace_id, false)
+            .await?
+        {
+            if binding.revoked_at.is_some() {
+                continue;
+            }
+            let Some(remote) = remote_runtime_config_from_binding(binding)? else {
+                continue;
+            };
+            remote_runtime_sources.retain(|existing| {
+                existing.workspace_id.as_deref() != remote.workspace_id.as_deref()
+                    || existing.runtime_id != remote.runtime_id
+            });
+            remote_runtime_sources.push(remote);
+        }
     }
     Ok(())
 }
