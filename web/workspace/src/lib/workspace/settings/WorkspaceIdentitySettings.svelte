@@ -226,6 +226,12 @@
     }
   }
 
+  function observeDeletionOwnerDenial(requestSession: IdentitySession | null, error: unknown) {
+    if (!disposed && requestSession && sameSession(requestSession, verifiedSession()) &&
+        error instanceof WorkspaceDeletionApiError && (error.status === 401 || error.status === 403)) {
+      loseIdentityAccess();
+    }
+  }
   async function openDeletionConfirmation() {
     if (!canDelete || editing || submitting || provisioningIdentity || deletionLoading || deletionSubmitting) return;
     deletionOpen = true;
@@ -240,12 +246,7 @@
       if (!disposed) deletionPreflight = response;
     } catch (error) {
       if (disposed) return;
-      // Preflight checks this Workspace's owner; operation status instead checks
-      // the recorded operation actor. A deletion blocker is not a denial.
-      if (requestSession && sameSession(requestSession, verifiedSession()) &&
-          error instanceof WorkspaceDeletionApiError && (error.status === 401 || error.status === 403)) {
-        loseIdentityAccess();
-      }
+      observeDeletionOwnerDenial(requestSession, error);
       deletionError = errorText(error, 'Workspace deletion preflight failed.');
     } finally {
       if (!disposed) deletionLoading = false;
@@ -318,13 +319,19 @@
     if (!deletionRequest && (!deletionPreflight?.can_delete || deletionConfirmation !== deletionPreflight.display_name)) return;
     deletionSubmitting = true;
     deletionError = null;
+    // Only a new request checks Workspace ownership. A replay or operation
+    // status read can instead be denied by the recorded operation actor check.
+    const ownerCheckSession = deletionRequest ? null : verifiedSession();
     try {
       const request = deletionRequest ?? {
         operation_id: crypto.randomUUID(), expected_workspace_updated_at: deletionPreflight!.expected_workspace_updated_at, confirmation: deletionConfirmation,
       };
       deletionRequest = request;
       sessionStorage.setItem(deletionStorageKey(), JSON.stringify(request));
-      const operation = await startWorkspaceDeletion(workspaceId, request);
+      const operation = await startWorkspaceDeletion(workspaceId, request).catch((error: unknown) => {
+        observeDeletionOwnerDenial(ownerCheckSession, error);
+        throw error;
+      });
       if (disposed) return;
       deletionOperation = operation;
       await trackDeletion(operation.operation_id);

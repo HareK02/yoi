@@ -91,6 +91,11 @@ Deno.test("Workspace Identity signing through the production settings page and s
         "preflight-owner-denied",
         "preflight-unavailable",
         "preflight-blocked",
+        "deletion-start-denied",
+        "deletion-start-conflict",
+        "deletion-start-unavailable",
+        "deletion-status-denied",
+        "deletion-replay-denied",
         "auth-changed-get",
         "auth-changed-post",
         "auth-changed-visible",
@@ -105,7 +110,22 @@ Deno.test("Workspace Identity signing through the production settings page and s
           reconnectPost;
         const layoutDemotion = scenario === "layout-owner-demoted";
         const preflight = scenario.startsWith("preflight-");
+        const deletionStart = scenario.startsWith("deletion-");
         const preflightDenied = scenario === "preflight-owner-denied";
+        const deletionOwnerDenied = preflightDenied ||
+          scenario === "deletion-start-denied";
+        const deletionResources = {
+          workers: 0,
+          workdirs: 0,
+          repositories: 0,
+          runtime_bindings: 0,
+          secrets: 0,
+          artifacts: 0,
+        };
+        const deletionPosts: string[] = [];
+        let deletionReads = 0;
+        let deletionStatusReads = 0;
+        let deletionOperationId: string | undefined;
         const authChanged = scenario.startsWith("auth-changed-");
         const authChangedPost = scenario === "auth-changed-post";
         const authChangedGet = scenario === "auth-changed-get";
@@ -157,10 +177,66 @@ Deno.test("Workspace Identity signing through the production settings page and s
             ) ?? [];
             const method = request.method();
             if (
+              deletionStart &&
               pathname === "/api/workspaces/fixture-a/deletion" &&
-              method === "GET" && preflight
+              method === "POST"
             ) {
-              if (scenario !== "preflight-blocked") {
+              const body = request.postData() ?? "";
+              deletionPosts.push(body);
+              deletionOperationId = request.postDataJSON().operation_id;
+              if (scenario === "deletion-status-denied") {
+                return route.fulfill({
+                  json: {
+                    operation_id: deletionOperationId,
+                    workspace_id: "fixture-a",
+                    display_name: "fixture-a",
+                    state: "queued",
+                    resources: deletionResources,
+                    child_operation_ids: [],
+                    blockers: [],
+                    failure_category: null,
+                    created_at: "2026-01-01T00:00:00Z",
+                    updated_at: "2026-01-01T00:00:00Z",
+                    completed_at: null,
+                  },
+                });
+              }
+              const status = scenario === "deletion-start-denied" ||
+                  deletionPosts.length === 2
+                ? 403
+                : scenario === "deletion-start-unavailable"
+                ? 503
+                : 409;
+              return route.fulfill({
+                status,
+                json: {
+                  error: status === 403
+                    ? "Forbidden"
+                    : status === 409
+                    ? "Conflict"
+                    : "Service Unavailable",
+                  message: marker,
+                  diagnostics: [],
+                },
+              });
+            }
+            if (
+              deletionStart && deletionOperationId &&
+              pathname === "/api/workspace-deletions/" + deletionOperationId &&
+              method === "GET"
+            ) {
+              deletionStatusReads++;
+              return route.fulfill({
+                status: 403,
+                json: { error: "Forbidden", message: marker, diagnostics: [] },
+              });
+            }
+            if (
+              pathname === "/api/workspaces/fixture-a/deletion" &&
+              method === "GET" && (preflight || deletionStart)
+            ) {
+              deletionReads++;
+              if (preflight && scenario !== "preflight-blocked") {
                 return route.fulfill({
                   status: preflightDenied ? 403 : 503,
                   json: {
@@ -177,16 +253,9 @@ Deno.test("Workspace Identity signing through the production settings page and s
                   workspace_id: "fixture-a",
                   display_name: "fixture-a",
                   expected_workspace_updated_at: "2026-01-01T00:00:00Z",
-                  can_delete: false,
-                  resources: {
-                    workers: 0,
-                    workdirs: 0,
-                    repositories: 0,
-                    runtime_bindings: 0,
-                    secrets: 0,
-                    artifacts: 0,
-                  },
-                  blockers: [{
+                  can_delete: deletionStart,
+                  resources: deletionResources,
+                  blockers: deletionStart ? [] : [{
                     kind: "last_accessible_workspace",
                     resource_kind: null,
                     resource_key: null,
@@ -241,7 +310,7 @@ Deno.test("Workspace Identity signing through the production settings page and s
               active = scenario !== "pending-after-loss";
               if (
                 (reconnect && !reconnectPost) || layoutDemotion ||
-                authChangedGet || preflight ||
+                authChangedGet || preflight || deletionStart ||
                 ["lost", "revoked", "read-recovery", "pending-after-loss"]
                   .includes(scenario)
               ) return route.abort();
@@ -344,7 +413,8 @@ Deno.test("Workspace Identity signing through the production settings page and s
               }
               if (
                 posted &&
-                (reconnect || layoutDemotion || authChangedGet || preflight)
+                (reconnect || layoutDemotion || authChangedGet || preflight ||
+                  deletionStart)
               ) {
                 delayedRequest.resolve();
                 await late.promise;
@@ -512,7 +582,7 @@ Deno.test("Workspace Identity signing through the production settings page and s
             if (authChangedGet) {
               await page.screenshot({ path: output + "auth-unverified.png" });
             }
-          } else if (preflight) {
+          } else if (preflight || deletionStart) {
             await checks(outcome).toBeVisible();
             await retry.click();
             await waitFor(
@@ -522,12 +592,47 @@ Deno.test("Workspace Identity signing through the production settings page and s
             await page.getByText("Delete Workspace", { exact: true }).click();
             await page.getByRole("button", { name: "Review deletion impact" })
               .click();
-            const deletionResult = scenario === "preflight-blocked"
-              ? page.getByText("This is the last accessible Workspace.", {
+            if (deletionStart) {
+              await page.getByLabel("Type fixture-a to confirm").fill(
+                "fixture-a",
+              );
+              await page.getByRole("button", {
+                name: "Delete Workspace",
                 exact: true,
-              })
-              : page.getByRole("button", { name: "Retry deletion check" });
-            await checks(deletionResult).toBeVisible();
+              }).click();
+              const retryDeletion = page.getByRole("button", {
+                name: "Retry deletion",
+                exact: true,
+              });
+              await checks(retryDeletion).toBeEnabled();
+              if (scenario === "deletion-replay-denied") {
+                await retryDeletion.click();
+                await checks(retryDeletion).toBeEnabled();
+                assertEquals(deletionPosts[1], deletionPosts[0]);
+              }
+              assertEquals(
+                deletionPosts.length,
+                scenario === "deletion-replay-denied" ? 2 : 1,
+              );
+              assertEquals(
+                deletionStatusReads,
+                scenario === "deletion-status-denied" ? 1 : 0,
+              );
+              const request = JSON.parse(deletionPosts[0]);
+              assertEquals(request.confirmation, "fixture-a");
+              assertEquals(
+                request.expected_workspace_updated_at,
+                "2026-01-01T00:00:00Z",
+              );
+            } else {
+              const deletionResult = scenario === "preflight-blocked"
+                ? page.getByText("This is the last accessible Workspace.", {
+                  exact: true,
+                })
+                : page.getByRole("button", { name: "Retry deletion check" });
+              await checks(deletionResult).toBeVisible();
+            }
+            assertEquals(deletionReads, 1);
             const inaccessible = section.getByText(
               "Public identity is not accessible.",
               { exact: true },
@@ -537,7 +642,7 @@ Deno.test("Workspace Identity signing through the production settings page and s
             );
             late.resolve();
             await (await response).finished();
-            if (preflightDenied) {
+            if (deletionOwnerDenied) {
               // Let the held response reach the render/focus boundary before
               // asserting absence; a check against a still-pending read can pass.
               await waitFor(
@@ -548,9 +653,14 @@ Deno.test("Workspace Identity signing through the production settings page and s
                     )
                   )
                 ),
-                "render after denied preflight and delayed Identity response",
+                "render after owner denial and delayed Identity response",
               );
-              await page.screenshot({ path: output + "preflight-denied.png" });
+              await page.screenshot({
+                path: output +
+                  (preflightDenied
+                    ? "preflight-denied.png"
+                    : "deletion-start-denied.png"),
+              });
               await checks(inaccessible).toBeVisible();
               for (
                 const element of [activeText, copy, provision, retry, outcome]
@@ -778,7 +888,15 @@ Deno.test("Workspace Identity signing through the production settings page and s
             ? [initial, initial, initial]
             : [initial, initial];
           assertEquals(reads, expected);
-          assertEquals(await storageKeys(), priorStorage);
+          assertEquals(
+            await storageKeys(),
+            deletionStart
+              ? [
+                [...priorStorage[0], "yoi:workspace-deletion:fixture-a"],
+                priorStorage[1],
+              ]
+              : priorStorage,
+          );
           if (scenario === "lost" && before) {
             await page.screenshot({ path: `${output}lost-before.png` });
           }
