@@ -24,16 +24,20 @@ export const load = async (
     { diagnosticLabel: "Workspace API", maxResponseBytes: 1024 * 1024 },
   );
   const repositories = loadWorkspaceRepositoryList(fetch, workspaceId);
-  return {
-    deferredWorkspace: settle(loadWorkspace(workspaceResult, repositories)),
-    // Permission loss must not wait for the independent repository read.
-    deferredWorkspaceSettingsAccess: workspaceResult.then((result) =>
+  function settingsAccess(permission: "manage_runtimes" | "delete_workspace") {
+    return workspaceResult.then((result) =>
       result.data?.workspace_id === workspaceId
-        ? result.data.permissions.manage_runtimes
+        ? result.data.permissions[permission]
         : isSigningAccessDenial(result.status)
         ? false
         : null
-    ),
+    );
+  }
+  return {
+    deferredWorkspace: settle(loadWorkspace(workspaceResult, repositories)),
+    // Permission loss must not wait for the independent repository read.
+    deferredWorkspaceSettingsAccess: settingsAccess("manage_runtimes"),
+    deferredWorkspaceIdentityAccess: settingsAccess("delete_workspace"),
   };
 };
 

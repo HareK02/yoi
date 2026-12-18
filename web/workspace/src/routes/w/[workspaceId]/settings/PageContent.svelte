@@ -14,6 +14,7 @@
       workspaceId={data.workspace.workspace_id}
       workspaceName={data.workspace.display_name}
       canDelete={data.workspace.permissions.delete_workspace}
+      identityAccess={data.deferredWorkspaceIdentityAccess}
     />
   {/key}
 {/if}

@@ -22,7 +22,12 @@ vi.mock(
 );
 vi.mock(
   "#lib/workspace/multiplexer.ts",
-  () => ({ disposeWorkspaceMultiplexer: vi.fn() }),
+  () => ({
+    disposeWorkspaceMultiplexer: vi.fn(),
+    workspaceMultiplexer: () => ({
+      observeSettingsPermissionDenial: () => () => {},
+    }),
+  }),
 );
 vi.mock(
   "#lib/workspace/sidebar/worker-subscription.ts",
@@ -600,4 +605,25 @@ test("a delayed provisioning response is discarded when the same Workspace loses
   expect(screen.queryByText("Provisioning confirmed.")).toBeNull();
   expect(api.mock.calls.filter(([, init]) => init?.method === "POST"))
     .toHaveLength(1);
+});
+
+test("confirmed layout denial fences signing before the combined page data updates", async () => {
+  const pending = Promise.withResolvers<boolean>();
+  const reply = Promise.withResolvers<Response>();
+  mockApi((request) =>
+    request.url.endsWith("/signing-identity") ? reply.promise : null
+  );
+  const view = mount({
+    ...data(),
+    deferredWorkspaceIdentityAccess: pending.promise,
+  });
+  await screen.findByText("Loading identity…");
+  pending.resolve(false);
+  await screen.findByText("Public identity is not accessible.");
+  reply.resolve(Response.json(identityFixture()));
+  await view.rerender({
+    data: { ...data(), deferredWorkspaceIdentityAccess: pending.promise },
+  });
+  expect(screen.queryByText("Active", { exact: true })).toBeNull();
+  expect(screen.queryByRole("button", { name: "Copy bundle" })).toBeNull();
 });

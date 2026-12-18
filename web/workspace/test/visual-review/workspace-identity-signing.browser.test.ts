@@ -1,6 +1,10 @@
 /// <reference lib="dom" />
 import { assertEquals } from "jsr:@std/assert@1.0.19";
-import { chromium, expect } from "npm:playwright@1.59.1/test";
+import {
+  chromium,
+  expect,
+  type WebSocketRoute,
+} from "npm:playwright@1.59.1/test";
 import {
   identityFixture,
   metadataFixture,
@@ -15,6 +19,23 @@ const denied =
   "Provisioning was denied. This action requires Workspace owner permission.";
 const confirmed = "Provisioning confirmed.";
 const marker = "SYNTHETIC_PRIVATE_DIAGNOSTIC";
+
+async function waitFor<T>(signal: Promise<T>, label: string): Promise<T> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    return await Promise.race([
+      signal,
+      new Promise<never>((_resolve, reject) => {
+        timer = setTimeout(
+          () => reject(new Error("Timed out waiting for " + label)),
+          4000,
+        );
+      }),
+    ]);
+  } finally {
+    clearTimeout(timer);
+  }
+}
 
 Deno.test("Workspace Identity signing through the production settings page and synthetic HTTP", async (t) => {
   const before = Deno.args.includes("--before");
@@ -61,14 +82,28 @@ Deno.test("Workspace Identity signing through the production settings page and s
         "late-read",
         "late-post",
         "non-owner",
+        "reconnect-denied-get",
+        "reconnect-denied-post",
+        "reconnect-owner-demoted",
+        "reconnect-runtime-only-demoted",
+        "reconnect-unavailable",
       ] as const
     ) {
       if (before && scenario !== "lost" && scenario !== "normal") continue;
       await t.step(scenario, async () => {
         const mobile = scenario === "lost" || scenario === "read-recovery";
+        const reconnect = scenario.startsWith("reconnect-");
+        const reconnectPost = scenario === "reconnect-denied-post";
+        const reconnectDenial = scenario === "reconnect-denied-get" ||
+          reconnectPost;
+        const ownerDemoted = scenario === "reconnect-owner-demoted";
         const context = await browser!.newContext({
           viewport: {
-            width: mobile ? 390 : scenario === "normal" ? 1440 : 768,
+            width: mobile
+              ? 390
+              : reconnect || scenario === "normal"
+              ? 1440
+              : 768,
             height: 900,
           },
           colorScheme: mobile ? "dark" : "light",
@@ -76,6 +111,9 @@ Deno.test("Workspace Identity signing through the production settings page and s
         });
         const late = Promise.withResolvers<void>();
         const delayedRequest = Promise.withResolvers<void>();
+        const socket = Promise.withResolvers<WebSocketRoute>();
+        const reconnected = Promise.withResolvers<void>();
+        let rechecking = false;
         const page = await context.newPage();
         page.setDefaultTimeout(4000);
         const checks = expect.configure({ timeout: 4000 });
@@ -87,7 +125,10 @@ Deno.test("Workspace Identity signing through the production settings page and s
         let posted = false;
         let recoveringReads = 0;
         try {
-          await page.routeWebSocket("**/api/w/**/protocol/ws", () => {});
+          await page.routeWebSocket("**/api/w/**/protocol/ws", (route) => {
+            if (rechecking) reconnected.resolve();
+            else socket.resolve(route);
+          });
           await page.route("**/*", async (route) => {
             const request = route.request();
             const url = new URL(request.url());
@@ -109,7 +150,7 @@ Deno.test("Workspace Identity signing through the production settings page and s
                 return route.abort();
               }
               posted = true;
-              if (scenario === "late-post") {
+              if (scenario === "late-post" || reconnectPost) {
                 delayedRequest.resolve();
                 await late.promise;
               }
@@ -125,6 +166,7 @@ Deno.test("Workspace Identity signing through the production settings page and s
               }
               active = scenario !== "pending-after-loss";
               if (
+                (reconnect && !reconnectPost) ||
                 ["lost", "revoked", "read-recovery", "pending-after-loss"]
                   .includes(scenario)
               ) return route.abort();
@@ -148,6 +190,15 @@ Deno.test("Workspace Identity signing through the production settings page and s
               return route.fulfill({ json: [] });
             }
             if (path === "/workspace") {
+              if (
+                rechecking &&
+                (reconnectDenial || scenario === "reconnect-unavailable")
+              ) {
+                return route.fulfill({
+                  status: reconnectDenial ? 403 : 503,
+                  body: marker,
+                });
+              }
               return route.fulfill({
                 json: {
                   workspace_id: id,
@@ -158,10 +209,12 @@ Deno.test("Workspace Identity signing through the production settings page and s
                     Passkey: { public_urls: [origin], cookie_name: "fixture" },
                   },
                   permissions: {
-                    manage_runtimes: false,
+                    manage_runtimes: !rechecking ||
+                      scenario !== "reconnect-runtime-only-demoted",
                     manage_repositories: false,
                     manage_secrets: false,
-                    delete_workspace: id !== "fixture-member",
+                    delete_workspace: id !== "fixture-member" &&
+                      !(rechecking && ownerDemoted),
                     delete_subjects: false,
                   },
                   extension_points: {
@@ -206,6 +259,10 @@ Deno.test("Workspace Identity signing through the production settings page and s
                 delayedRequest.resolve();
                 await late.promise;
                 return route.fulfill({ json: identityFixture(id, true) });
+              }
+              if (posted && reconnect) {
+                delayedRequest.resolve();
+                await late.promise;
               }
               if (posted && scenario === "revoked") {
                 return route.fulfill({ status: 403, body: marker });
@@ -266,7 +323,7 @@ Deno.test("Workspace Identity signing through the production settings page and s
             return;
           }
           if (scenario === "late-read") {
-            await delayedRequest.promise;
+            await waitFor(delayedRequest.promise, scenario + " request start");
             await checks(provision).toHaveCount(0);
             await switchTo("fixture-b");
           }
@@ -277,8 +334,73 @@ Deno.test("Workspace Identity signing through the production settings page and s
             );
           const priorStorage = await storageKeys();
           await provision.click();
-          if (scenario === "late-post") {
-            await delayedRequest.promise;
+          if (reconnect) {
+            if (!reconnectPost) {
+              await checks(outcome).toBeVisible();
+              await retry.click();
+            }
+            await waitFor(delayedRequest.promise, scenario + " request start");
+            const connection = await waitFor(
+              socket.promise,
+              "settings Workspace socket",
+            );
+            rechecking = true;
+            const observed = page.waitForResponse((reply) =>
+              reply.url().endsWith("/api/w/fixture-a/workspace")
+            );
+            await connection.close();
+            assertEquals(
+              (await observed).status(),
+              reconnectDenial
+                ? 403
+                : scenario === "reconnect-unavailable"
+                ? 503
+                : 200,
+            );
+            const accessLost = reconnectDenial || ownerDemoted;
+            if (accessLost) {
+              await checks(
+                section.getByText("Public identity is not accessible.", {
+                  exact: true,
+                }),
+              ).toBeVisible();
+            } else {
+              await waitFor(reconnected.promise, "Workspace socket reconnect");
+            }
+            const response = page.waitForResponse((reply) =>
+              reply.url().endsWith(
+                reconnectPost
+                  ? "/signing-identity/provision"
+                  : "/signing-identity",
+              )
+            );
+            late.resolve();
+            await (await response).finished();
+            if (accessLost) {
+              await checks(
+                section.getByText("Public identity is not accessible.", {
+                  exact: true,
+                }),
+              ).toBeVisible();
+              await checks(outcome).toHaveCount(0);
+              await checks(section.getByText(confirmed, { exact: true }))
+                .toHaveCount(0);
+              await checks(copy).toHaveCount(0);
+              await checks(activeText).toHaveCount(0);
+              await checks(provision).toHaveCount(0);
+              await checks(retry).toHaveCount(0);
+              if (scenario === "reconnect-denied-get") {
+                await page.screenshot({
+                  path: output + "reconnect-denied.png",
+                });
+              }
+            } else {
+              await checks(activeText).toBeVisible();
+              await checks(outcome).toBeVisible();
+              await checks(copy).toBeFocused();
+            }
+          } else if (scenario === "late-post") {
+            await waitFor(delayedRequest.promise, scenario + " request start");
             await switchTo("fixture-b");
             await checks(pending).toBeVisible();
             const response = page.waitForResponse((r) =>
@@ -368,7 +490,7 @@ Deno.test("Workspace Identity signing through the production settings page and s
           ]);
           const expected = scenario === "late-read" || scenario === "late-post"
             ? ["fixture-a", "fixture-b"]
-            : before || scenario === "normal"
+            : before || scenario === "normal" || reconnectPost
             ? [initial]
             : scenario === "read-recovery"
             ? [initial, initial, initial]

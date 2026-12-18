@@ -6,7 +6,7 @@
     WorkspaceDeletionPreflightResponse, WorkspaceDeletionOperationResponse, WorkspaceDeletionRequest,
   } from '#lib/generated/legacy-server-api.ts';
   import { workspaceApiPath } from '#lib/workspace/api/http.ts';
-  import { disposeWorkspaceMultiplexer } from '#lib/workspace/multiplexer.ts';
+  import { disposeWorkspaceMultiplexer, workspaceMultiplexer } from '#lib/workspace/multiplexer.ts';
   import { disposeWorkspaceWorkersStore } from '#lib/workspace/sidebar/worker-subscription.ts';
   import {
     fetchWorkspaceMetadata, updateWorkspaceMetadata, fetchWorkspaceSigningIdentity, provisionWorkspaceSigningIdentity,
@@ -17,7 +17,9 @@
 
   // The route keys this component by Workspace and owner permission. Requests from
   // a disposed scope must not publish state, focus, or navigation into a new one.
-  let { workspaceId, workspaceName, canDelete }: { workspaceId: string; workspaceName: string; canDelete: boolean } = $props();
+  let { workspaceId, workspaceName, canDelete, identityAccess }: {
+    workspaceId: string; workspaceName: string; canDelete: boolean; identityAccess?: Promise<boolean | null>;
+  } = $props();
   let disposed = false;
   onDestroy(() => { disposed = true; });
   let workspaceMetadata = $state<WorkspaceMetadataSettingsResponse | null>(null);
@@ -37,6 +39,8 @@
   let signingIdentity = $state<WorkspaceSigningIdentityResponse | null>(null);
   let identityLoading = $state(true);
   let identityError = $state<'unavailable' | 'inaccessible' | null>(null);
+  let identityAccessLost = $state(false);
+  const canReadIdentity = $derived(canDelete && !identityAccessLost);
   let provisionResult = $state<SigningProvisionResult['kind'] | null>(null);
   let provisioningIdentity = $state(false);
   let copyError = $state<string | null>(null);
@@ -72,20 +76,34 @@
       if (!disposed) loading = false;
     }
   }
+  function loseIdentityAccess() {
+    // A reply already in flight may describe the owner scope before this denial.
+    identityAccessLost = true;
+    identityLoading = provisioningIdentity = false;
+    signingIdentity = provisionResult = null;
+    identityError = 'inaccessible';
+  }
+  $effect(() => {
+    const pending = identityAccess;
+    void pending?.then((allowed) => {
+      if (!disposed && pending === identityAccess && allowed === false) loseIdentityAccess();
+    });
+  });
+
   async function loadIdentity() {
-    if (!canDelete || disposed || provisioningIdentity) return;
+    if (!canReadIdentity || disposed || provisioningIdentity) return;
     identityLoading = true;
     identityError = null;
     try {
       const response = await fetchWorkspaceSigningIdentity(workspaceId);
-      if (!disposed) signingIdentity = response;
+      if (!disposed && canReadIdentity) signingIdentity = response;
     } catch (error) {
-      if (disposed) return;
+      if (disposed || !canReadIdentity) return;
       signingIdentity = null;
       identityError = error instanceof ProfileApiError && isSigningAccessDenial(error.status)
         ? 'inaccessible' : 'unavailable';
     } finally {
-      if (!disposed) identityLoading = false;
+      if (!disposed && canReadIdentity) identityLoading = false;
     }
   }
   async function retryMetadata() {
@@ -94,10 +112,10 @@
     if (!disposed && !metadataError) editButton?.focus();
   }
   async function retryIdentity() {
-    if (identityLoading || provisioningIdentity) return;
+    if (!canReadIdentity || identityLoading || provisioningIdentity) return;
     await loadIdentity();
     await tick();
-    if (!disposed) (identityCopyButton ?? provisionButton ?? retryIdentityButton)?.focus();
+    if (!disposed && canReadIdentity) (identityCopyButton ?? provisionButton ?? retryIdentityButton)?.focus();
   }
   function editName() {
     if (!workspaceMetadata) return;
@@ -141,21 +159,21 @@
   async function provisionIdentity() {
     // Require the pending observation to have completed; a read started before
     // the write must never become its confirmation. Recovery uses only GET.
-    if (!canDelete || disposed || identityLoading || provisioningIdentity || deletionOpen || deletionSubmitting ||
+    if (!canReadIdentity || disposed || identityLoading || provisioningIdentity || deletionOpen || deletionSubmitting ||
         provisionResult === 'unknown' || signingIdentity?.identity.state !== 'pending_provisioning') return;
     provisioningIdentity = true;
     provisionResult = null;
     signingIdentity = null;
     const result = await provisionWorkspaceSigningIdentity(workspaceId);
-    if (disposed) return;
+    if (disposed || !canReadIdentity) return;
     provisionResult = result.kind;
     if (result.kind === 'provisioned') signingIdentity = result.identity;
     provisioningIdentity = false;
     await tick();
-    if (!disposed) (identityCopyButton ?? retryIdentityButton)?.focus();
+    if (!disposed && canReadIdentity) (identityCopyButton ?? retryIdentityButton)?.focus();
   }
   async function copyIdentityBundle() {
-    if (!identityBundleText) return;
+    if (!canReadIdentity || !identityBundleText) return;
     copyError = null;
     identityCopied = false;
     try {
@@ -223,16 +241,19 @@
   }
   onMount(() => {
     void loadMetadata();
-    void loadIdentity();
     if (!canDelete) return;
+    const stopObservingIdentity = workspaceMultiplexer(workspaceId)
+      .observeSettingsPermissionDenial('delete_workspace', loseIdentityAccess);
+    void loadIdentity();
     const request = storedDeletionRequest();
-    if (!request) return;
+    if (!request) return stopObservingIdentity;
     deletionRequest = request;
     deletionConfirmation = request.confirmation;
     dangerOpen = deletionOpen = deletionSubmitting = true;
     void trackDeletion(request.operation_id)
       .catch((error) => { if (!disposed) deletionError = errorText(error, 'Workspace deletion status failed.'); })
       .finally(() => { if (!disposed) deletionSubmitting = false; });
+    return stopObservingIdentity;
   });
   async function deleteWorkspace() {
     if (!canDelete || deletionSubmitting || (!deletionPreflight && !deletionRequest)) return;
@@ -324,7 +345,7 @@
       {#if identityError}
         <p class="error" role="alert">{identityError === 'inaccessible' ? 'Public identity is not accessible.' : 'Public identity could not be read.'}</p>
       {/if}
-      {#if !identityLoading && !provisioningIdentity && (!signingIdentity || (provisionResult === 'unknown' && signingIdentity.identity.state === 'pending_provisioning'))}
+      {#if canReadIdentity && !identityLoading && !provisioningIdentity && (!signingIdentity || (provisionResult === 'unknown' && signingIdentity.identity.state === 'pending_provisioning'))}
         <button bind:this={retryIdentityButton} type="button" onclick={retryIdentity}>Retry identity</button>
       {/if}
       {#if signingIdentity?.identity.state === 'pending_provisioning' && !identityLoading}
