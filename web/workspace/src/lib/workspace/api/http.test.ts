@@ -211,6 +211,34 @@ function fail(body: BodyInit) {
   return new Response(body, { status: 409, headers: jsonHeaders });
 }
 
+Deno.test("Worker removal is a closed pin refusal only with the matching conflict status", async () => {
+  const code = "workspace_worker_retention_removal_conflict";
+  const result = await loadJson(
+    async () => Response.json(diagnostic(code), { status: 409 }),
+    "/pin",
+    undefined,
+    undefined,
+    policy,
+  );
+  assertEquals(result.failure, { status: 409, kind: "diagnostic", code });
+  assert(
+    result.error?.includes("Pin state was not changed because Worker removal"),
+    "explain the removal refusal",
+  );
+  assert(
+    !result.error?.includes("PRIVATE"),
+    "do not forward arbitrary server text",
+  );
+  const mismatched = await loadJson(
+    async () => Response.json(diagnostic(code), { status: 403 }),
+    "/pin",
+    undefined,
+    undefined,
+    policy,
+  );
+  assertEquals(mismatched.failure, { status: 403, kind: "invalid" });
+});
+
 Deno.test("same HTTP status preserves distinct allowlisted diagnostics, never arbitrary fields or ambiguous JSON", async () => {
   for (const code of ["ticket_conflict", "ticket_locked"] as const) {
     const result = await loadJson(

@@ -1000,12 +1000,17 @@ async fn worker_retention_routes_distinguish_removal_from_absence_and_write_fail
     let assert_conflict = |response: (StatusCode, axum::body::Bytes)| {
         assert_eq!(response.0, StatusCode::CONFLICT, "{:?}", response.1);
         let error: server_api::RepositoryApiError = serde_json::from_slice(&response.1).unwrap();
-        assert_eq!(error.error, "workspace_worker_retention_removal_conflict");
+        assert_eq!(error.error, "Conflict");
         assert_eq!(
             error.message,
             "Pin state was not changed because Worker removal blocks the update"
         );
-        assert!(error.diagnostics.is_empty());
+        assert_eq!(error.diagnostics.len(), 1);
+        assert_eq!(
+            error.diagnostics[0].code,
+            "workspace_worker_retention_removal_conflict"
+        );
+        assert_eq!(error.diagnostics[0].message, error.message);
     };
 
     let held = seed();

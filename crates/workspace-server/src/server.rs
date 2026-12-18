@@ -39080,6 +39080,16 @@ impl From<Error> for ApiError {
                 severity: HostDiagnosticSeverity::Error,
                 message: cause.to_string(),
             }],
+            Error::WorkerRetentionRemovalConflict => vec![RuntimeDiagnostic {
+                command: None,
+                session: None,
+                workdir: None,
+                control: None,
+                startup: None,
+                code: "workspace_worker_retention_removal_conflict".into(),
+                severity: HostDiagnosticSeverity::Error,
+                message: error.to_string(),
+            }],
             Error::DbCapacityExceeded
             | Error::DbExecutorUnavailable
             | Error::DbOperationOutcomeUnknown => vec![RuntimeDiagnostic {
@@ -39453,9 +39463,6 @@ impl ApiError {
             status.as_u16(),
             match self.error {
                 Error::RestoreObservationConflict => "restore_observation_conflict",
-                Error::WorkerRetentionRemovalConflict => {
-                    "workspace_worker_retention_removal_conflict"
-                }
                 Error::WorkdirOccupied { .. } => "workdir_occupied",
                 Error::RuntimeBindingIdConflict { .. } => "stale_binding",
                 Error::RuntimeBindingFingerprintConflict { .. } => "fingerprint_in_use",
