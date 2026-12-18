@@ -7,6 +7,7 @@
   import { workspaceWorkersStore, refreshWorkspaceWorkers } from '#lib/workspace/sidebar/worker-subscription.ts';
   import { pushWorkspaceAlert } from '#lib/workspace/alerts/store.ts';
   import { workspaceApiPath } from '#lib/workspace/api/http.ts';
+  import { describeHttpFailure, receiveHttpFailure } from '#lib/workspace/api/http-failure.ts';
   import {
     parseRuntimeCleanupPlan,
     parseWorkerRetentionResponse,
@@ -31,6 +32,7 @@
 
   let lifetime = 0;
   let cleanupEpoch = 0;
+  let pinRefreshRuntime: string | undefined;
   let catalogRefreshing = $state(true);
   let catalogReady = $state(false);
 
@@ -45,6 +47,7 @@
     lifetime++;
     cleanupEpoch++;
     busyAction = null;
+    pinRefreshRuntime = undefined;
     restoreRetries = {};
     catalogReady = false;
     const initial = untrack(() => data);
@@ -78,7 +81,12 @@
       cleanupPlans = {};
       const epoch = ++cleanupEpoch;
       for (const runtimeId of new Set(state.catalogWorkers.map((worker) => worker.runtime_id))) {
-        void refreshCleanupPlan(runtimeId, scope, epoch).catch(() => {});
+        const reportFailure = pinRefreshRuntime === runtimeId;
+        void refreshCleanupPlan(runtimeId, scope, epoch).catch(() => 'failed').then((result) => {
+          if (reportFailure && result === 'failed' && scope.isCurrent() && cleanupEpoch === epoch) {
+            notifyPinRefreshFailure('Cleanup plan');
+          }
+        });
       }
     });
     return () => {
@@ -100,22 +108,10 @@
     return busyAction !== null;
   }
 
-  function errorMessage(payload: unknown, fallback: string): string {
-    if (payload && typeof payload === 'object') {
-      if ('message' in payload && typeof payload.message === 'string') return payload.message;
-      if ('error' in payload) {
-        const error = payload.error;
-        if (typeof error === 'string') return error;
-        if (error && typeof error === 'object' && 'message' in error && typeof error.message === 'string') return error.message;
-      }
-      if ('diagnostics' in payload && Array.isArray(payload.diagnostics)) {
-        const diagnostic = payload.diagnostics.find(
-          (entry): entry is { message: string } => Boolean(entry) && typeof entry === 'object' && 'message' in entry && typeof entry.message === 'string',
-        );
-        if (diagnostic) return diagnostic.message;
-      }
-    }
-    return fallback;
+  function notifyPinRefreshFailure(target: 'Worker list' | 'Cleanup plan'): void {
+    pushWorkspaceAlert('warning', 'Reload Workers to check the latest state. Do not repeat the pin change.', {
+      title: `${target} refresh failed`,
+    });
   }
 
   async function refreshCleanupPlan(
@@ -171,27 +167,53 @@
     cleanupPlans = {};
     ++cleanupEpoch;
     try {
-      const response = await fetch(
-        workspaceApiPath(
-          scope.workspaceId,
-          `/runtimes/${encodeURIComponent(worker.runtime_id)}/workers/${encodeURIComponent(worker.worker_id)}/pin`,
-        ),
-        { method: pinned ? 'PUT' : 'DELETE' },
-      );
-      const payload = await response.json().catch(() => null);
+      let result;
+      try {
+        const response = await fetch(
+          workspaceApiPath(
+            scope.workspaceId,
+            `/runtimes/${encodeURIComponent(worker.runtime_id)}/workers/${encodeURIComponent(worker.worker_id)}/pin`,
+          ),
+          { method: pinned ? 'PUT' : 'DELETE' },
+        );
+        if (!scope.isCurrent()) return;
+        if (!response.ok) {
+          const failure = await receiveHttpFailure(response);
+          if (!scope.isCurrent()) return;
+          if (failure.kind === 'legacy_status' || (failure.kind === 'diagnostic' && failure.code === 'host_authorization_denied')) {
+            pushWorkspaceAlert('error', describeHttpFailure(failure, 'Worker pin'), { title: 'Worker pin change rejected' });
+            return;
+          }
+          throw new Error('Pin response unconfirmed');
+        }
+        result = parseWorkerRetentionResponse(await response.json());
+        if (result.workspace_id !== scope.workspaceId || result.runtime_id !== worker.runtime_id || result.worker_id !== worker.worker_id) {
+          throw new Error('Pin response target mismatch');
+        }
+      } catch {
+        if (scope.isCurrent()) {
+          pushWorkspaceAlert('error', 'Reload Workers to check the current state. Do not repeat the pin change to verify it.', {
+            title: 'Worker pin change unconfirmed',
+          });
+        }
+        return;
+      }
       if (!scope.isCurrent()) return;
-      if (!response.ok) throw new Error(errorMessage(payload, response.statusText));
-      parseWorkerRetentionResponse(payload);
-      await refreshWorkspaceWorkers(scope.workspaceId);
-      if (!scope.isCurrent()) return;
-      await refreshCleanupPlan(worker.runtime_id, scope);
-    } catch (error) {
-      if (!scope.isCurrent()) return;
-      pushWorkspaceAlert('error', error instanceof Error ? error.message : 'Worker pin failed', {
-        title: 'Worker pin failed',
-      });
+      const title = result.pinned ? 'Worker pinned' : 'Worker unpinned';
+      pushWorkspaceAlert('info', `${worker.resource_key}: ${title}. The list updates separately.`, { title });
+
+      // The shared store reports catalog failures; its successful observation schedules the plan GET.
+      pinRefreshRuntime = worker.runtime_id;
+      try {
+        await refreshWorkspaceWorkers(scope.workspaceId);
+      } catch {
+        if (scope.isCurrent()) notifyPinRefreshFailure('Worker list');
+      }
     } finally {
-      if (scope.isCurrent()) busyAction = null;
+      if (scope.isCurrent()) {
+        pinRefreshRuntime = undefined;
+        busyAction = null;
+      }
     }
   }
 

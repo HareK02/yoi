@@ -13,7 +13,12 @@ import type {
   RuntimeCleanupPlanResponse,
   Worker,
 } from "#lib/workspace/sidebar/types.ts";
-import type { WorkspaceWorkersState } from "#lib/workspace/sidebar/worker-subscription.ts";
+import {
+  disposeWorkspaceWorkersStore,
+  refreshWorkspaceWorkers,
+  type WorkspaceWorkersState,
+} from "#lib/workspace/sidebar/worker-subscription.ts";
+import WorkspaceAlerts from "#lib/workspace/alerts/WorkspaceAlerts.svelte";
 import {
   clearWorkspaceAlerts,
   workspaceAlerts,
@@ -33,9 +38,19 @@ const shared = vi.hoisted(() => ({
   stores: new Map(),
   refresh: vi.fn(async (_workspaceId: string) => {}),
 }));
-vi.mock("#lib/workspace/sidebar/worker-subscription.ts", () => ({
-  workspaceWorkersStore: (id: string) => shared.stores.get(id),
-  refreshWorkspaceWorkers: shared.refresh,
+vi.mock("#lib/workspace/sidebar/worker-subscription.ts", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("#lib/workspace/sidebar/worker-subscription.ts")>();
+  return {
+    ...actual,
+    workspaceWorkersStore: (id: string) => shared.stores.get(id) ?? actual.workspaceWorkersStore(id),
+    refreshWorkspaceWorkers: (id: string) => shared.stores.has(id)
+      ? shared.refresh(id)
+      : actual.refreshWorkspaceWorkers(id),
+  };
+});
+
+vi.mock("#lib/workspace/multiplexer.ts", () => ({
+  workspaceMultiplexer: () => ({ subscribe: () => ({ close: () => {} }) }),
 }));
 
 type Data = ComponentProps<typeof WorkersPage>["data"];
@@ -356,6 +371,124 @@ test.each(["switch", "dispose"] as const)(
     unsubscribe();
   },
 );
+
+test("a received pin result stays visible when the shared catalog reports its own refresh failure", async () => {
+  const workspaceId = "page-test";
+  const item = worker({ pinned: false, retention_state: "normal" });
+  let catalogState: "before" | "unavailable" | "recovered" = "before";
+  const request = vi.fn(async (url: RequestInfo | URL, _init?: RequestInit) => {
+    const path = String(url);
+    if (path.endsWith("/pin")) {
+      catalogState = "unavailable";
+      return Response.json({
+        workspace_id: workspaceId,
+        runtime_id: item.runtime_id,
+        worker_id: item.worker_id,
+        pinned: true,
+        retention_state: "pinned",
+      });
+    }
+    if (path.endsWith("/workers")) {
+      if (catalogState === "unavailable") return new Response(null, { status: 503 });
+      return Response.json({
+        workspace_id: workspaceId,
+        source: "fixture",
+        limit: 100,
+        items: [catalogState === "before" ? item : { ...item, pinned: true, retention_state: "pinned" }],
+      });
+    }
+    if (path.endsWith("/cleanup-plan")) return Response.json(plan());
+    if (path.endsWith("/working-directories")) return Response.json({
+      workspace_id: workspaceId,
+      items: [],
+      diagnostics: [],
+    });
+    throw new Error(`Unexpected fixture request: ${path}`);
+  });
+  vi.stubGlobal("fetch", request);
+  render(WorkspaceAlerts);
+  const view = render(WorkersPage, { data: data(workspaceId, item) });
+  try {
+    await screen.findByRole("button", { name: "Delete Catalog worker" });
+    await fireEvent.click(screen.getByRole("button", { name: "Pin Catalog worker" }));
+    await screen.findByText("Worker catalog unavailable");
+    expect(screen.getByText("Worker pinned")).toBeTruthy();
+    expect(screen.queryByText("Worker pin failed")).toBeNull();
+    expect(screen.queryByRole("button", { name: "Delete Catalog worker" })).toBeNull();
+    expect(request.mock.calls.filter(([url]) => String(url).endsWith("/cleanup-plan"))).toHaveLength(1);
+
+    catalogState = "recovered";
+    await refreshWorkspaceWorkers(workspaceId);
+    await screen.findByRole("button", { name: "Unpin Catalog worker" });
+    expect(screen.queryByText("Worker catalog unavailable")).toBeNull();
+    expect(screen.getByText("Worker pinned")).toBeTruthy();
+    expect(request.mock.calls.filter(([, init]) => init?.method === "PUT")).toHaveLength(1);
+  } finally {
+    view.unmount();
+    disposeWorkspaceWorkersStore(workspaceId);
+  }
+});
+
+test.each([503, "transport", "different Worker", 403] as const)(
+  "pin change with %s never reports success or refreshes automatically",
+  async (failure) => {
+    const store = catalog();
+    const request = vi.fn(async (url: RequestInfo | URL, _init?: RequestInit) => {
+      if (!String(url).endsWith("/pin")) return Response.json(plan());
+      if (failure === "transport") throw new Error("private-canary");
+      if (failure === 403) {
+        return Response.json({
+          error: "Forbidden",
+          message: "private-canary",
+          diagnostics: [{ code: "host_authorization_denied", severity: "error", message: "private-canary" }],
+        }, { status: failure });
+      }
+      if (typeof failure === "number") return new Response(null, { status: failure });
+      return Response.json({
+        workspace_id: "page-test",
+        runtime_id: "runtime-a",
+        worker_id: "different-worker",
+        pinned: false,
+        retention_state: "normal",
+      });
+    });
+    vi.stubGlobal("fetch", request);
+    render(WorkspaceAlerts);
+    render(WorkersPage, { data: data() });
+    publish(store, [worker()]);
+    await fireEvent.click(await screen.findByRole("button", { name: "Unpin Catalog worker" }));
+    await screen.findByText(failure === 403 ? "Worker pin change rejected" : "Worker pin change unconfirmed");
+    expect(screen.queryByText("Worker unpinned")).toBeNull();
+    expect(screen.queryByText(/private-canary/)).toBeNull();
+    expect(shared.refresh).not.toHaveBeenCalled();
+    expect(request.mock.calls.filter(([, init]) => init?.method === "DELETE")).toHaveLength(1);
+  },
+);
+
+test("unpin remains confirmed when the subsequent cleanup plan fails", async () => {
+  const store = catalog();
+  const before = worker();
+  const after = worker({ pinned: false, retention_state: "normal" });
+  const cleanup = deferred<Response>();
+  const request = vi.fn(async (url: RequestInfo | URL, _init?: RequestInit) => {
+    if (String(url).endsWith("/pin")) {
+      return Response.json({ workspace_id: "page-test", runtime_id: "runtime-a", worker_id: "worker-a", pinned: false, retention_state: "normal" });
+    }
+    return shared.refresh.mock.calls.length === 0 ? Response.json(plan()) : cleanup.promise;
+  });
+  shared.refresh.mockImplementationOnce(async () => publish(store, [after]));
+  vi.stubGlobal("fetch", request);
+  render(WorkspaceAlerts);
+  render(WorkersPage, { data: data() });
+  publish(store, [before]);
+  await fireEvent.click(await screen.findByRole("button", { name: "Unpin Catalog worker" }));
+  await screen.findByText("Worker unpinned");
+  cleanup.resolve(new Response(null, { status: 503 }));
+  await screen.findByText("Cleanup plan refresh failed");
+  expect(screen.getByText("Worker unpinned")).toBeTruthy();
+  expect(screen.queryByRole("button", { name: "Delete Catalog worker" })).toBeNull();
+  expect(request.mock.calls.map(([url]) => String(url).split("/").pop())).toEqual(["cleanup-plan", "pin", "cleanup-plan"]);
+});
 
 test("pin response does not overwrite authoritative catalog retention", async () => {
   const store = catalog();
