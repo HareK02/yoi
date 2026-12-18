@@ -11,7 +11,7 @@
   import { browserSession } from '#lib/workspace/auth/session-state.ts';
   import { _loadRuntimeDetail } from './+page.ts';
   import { goto } from '$app/navigation';
-  import { RUNTIME_MANAGEMENT_SCOPE, type RuntimeManagementScope, type TrustReceipt } from '#lib/workspace/settings/runtime-management-visit.svelte.ts';
+  import { RUNTIME_MANAGEMENT_SCOPE, type RuntimeManagementScope, type RuntimeManagementVisit, type TrustReceipt } from '#lib/workspace/settings/runtime-management-visit.svelte.ts';
   import { refreshPageData } from '#lib/workspace/navigation/refresh.ts';
   import type {
     RevokeRuntimeTrustKeyRequest,
@@ -83,6 +83,9 @@
     const key = detail.trust_key;
     if (key.status === 'unconfigured' ||
         (key.status === 'revoked' ? !key.revoked_at || key.revoked_at !== binding.revoked_at : binding.revoked_at != null)) return null;
+    if (trustReceipt.outcome === 'rejected') {
+      return binding.binding_id === trustReceipt.rejectedBinding ? 'matching' : 'different';
+    }
     const direct = trustReceipt.direct;
     if (binding.binding_id !== direct?.binding) return 'different';
     return key.status === direct.status && key.fingerprint === direct.fingerprint ? 'matching' : null;
@@ -118,6 +121,7 @@
   let draft = $state<(Registration & { displayName: string; endpoint: string }) | null>(null);
   let deleteRuntimeConfirmation = $state('');
   let busyAction = $state<'metadata' | 'trust' | 'revoke' | 'reveal' | 'copy' | 'delete' | 'test' | 'trust-check' | null>(null);
+  const busy = $derived(busyAction !== null || !!ownerVisit?.trustWrite);
   let fieldError = $state<string | null>(null);
   let requestError = $state<string | null>(null);
   let successMessage = $state<string | null>(null);
@@ -242,7 +246,7 @@
   }
 
   function canSend(message: string): boolean {
-    if (busyAction !== null || !manageAllowed) return false;
+    if (busy || !manageAllowed) return false;
     if (!sameSession(data)) {
       hiddenDetail = data;
       reportDetail(message);
@@ -291,26 +295,45 @@
     return isCurrentRoute(operation) && sameScope(source, incoming) && sameScope(source, data) && sameSession(source);
   }
 
-  function handleAccessDenial(error: unknown, source: PageData, operation: RuntimeTrustRouteOperation): boolean {
+  function handleAccessDenial(error: unknown, source: PageData, operation: RuntimeTrustRouteOperation,
+    sentBy?: RuntimeManagementVisit): boolean {
     let message: string;
     if (error instanceof RuntimeManagementAccessDenied) message = error.message;
     else if ((error instanceof RuntimeControlHttpError || error instanceof RuntimeRemovalError) &&
       (error.status === 401 || error.status === 403)) message = 'Access denied. Reload the page to verify Runtime management access.';
     else return false;
-    if (currentOperation(source, operation)) {
-      denied = { scope: scopeOf(source), message };
-      ownerVisit?.deny({ detail: true });
-    }
+    const local = currentOperation(source, operation);
+    const owner = sentBy ?? (local ? ownerVisit : null);
+    if (owner && management.visit === owner) owner.deny({ detail: true });
+    if (local) denied = { scope: scopeOf(source), message };
     return true;
   }
 
-  function settleTrust(source: PageData, operation: RuntimeTrustRouteOperation, senderBinding: string,
-    action: TrustReceipt['action'], outcome: TrustReceipt['outcome'], message: string, direct: TrustReceipt['direct'] = null): boolean {
-    if (!currentOperation(source, operation) || !ownerVisit || ownerVisit.denied || accessDenial) return false;
-    const retiredBindings = new Set(trustReceipt?.retiredBindings);
-    if (senderBinding !== direct?.binding) retiredBindings.add(senderBinding);
-    ownerVisit.trust = { action, retiredBindings, settledAt: performance.now(), outcome, message, direct };
-    return showTrustReceipt;
+  // The write owns an in-memory visit slot, not the component lifetime. A parent
+  // read failure can destroy this UI before the server response arrives.
+  function beginTrustWrite() {
+    const owner = ownerVisit;
+    if (!owner || owner.denied || owner.trustWrite) return null;
+    const token = {};
+    owner.trustWrite = token;
+    return {
+      owner,
+      current: () => management.visit === owner && !owner.denied && owner.trustWrite === token,
+      finish: () => { if (owner.trustWrite === token) owner.trustWrite = null; },
+    };
+  }
+
+  type TrustWrite = NonNullable<ReturnType<typeof beginTrustWrite>>;
+  function settleTrust(write: TrustWrite, senderBinding: string,
+    action: TrustReceipt['action'], outcome: TrustReceipt['outcome'], message: string, direct: TrustReceipt['direct'] = null,
+    rejectedBinding?: string): boolean {
+    if (!write.current()) return false;
+    const retiredBindings = new Set(write.owner.trust?.retiredBindings);
+    if (outcome === 'rejected' ? rejectedBinding === undefined : senderBinding !== direct?.binding) {
+      retiredBindings.add(senderBinding);
+    }
+    write.owner.trust = { action, retiredBindings, settledAt: performance.now(), outcome, message, direct, rejectedBinding };
+    return true;
   }
 
   function reportTrustFailure(message: string) {
@@ -318,15 +341,23 @@
   }
 
   async function handleTrustConflict(source: PageData, operation: RuntimeTrustRouteOperation,
-    action: TrustReceipt['action'], reason: RuntimeTrustConflictKind): Promise<void> {
-    if (!currentOperation(source, operation) || !manageAllowed) return;
+    write: TrustWrite, senderBinding: string, action: TrustReceipt['action'], reason: RuntimeTrustConflictKind): Promise<void> {
+    if (!write.current()) return;
     const message = reason === 'stale_binding'
       ? 'The Runtime binding changed.' : 'The key fingerprint is already in use.';
+    const change = action === 'revoke' ? 'revocation' : 'trust change';
+    const rejected = `The earlier ${change} was rejected. ${message}`;
+    if (!currentOperation(source, operation) || !manageAllowed) {
+      // Do not start a read under unconfirmed authority. Retain the refusal and
+      // require a post-verdict observation before showing the controls again.
+      settleTrust(write, senderBinding, action, 'rejected', rejected, null,
+        reason === 'stale_binding' ? undefined : senderBinding);
+      return;
+    }
     // The refusal belongs to the submitted operation. Only the sender's still-current
     // binding needs the conflict recheck; never fence, re-read, or replace its successor here.
     if (currentMutation(source)) return reloadTrust(message);
-    const change = action === 'revoke' ? 'revocation' : 'trust change';
-    trustRejection = { scope: scopeOf(source), message: `The earlier ${change} was rejected. ${message}` };
+    trustRejection = { scope: scopeOf(source), message: rejected };
   }
 
   async function reloadTrust(message: string): Promise<void> {
@@ -377,7 +408,7 @@
     const { workspaceId, runtimeId, runtimeDetail } = data;
     const binding = runtimeDetail?.runtime.management.binding?.binding_id;
     if (!runtimeDetail || !binding || binding !== runtimeDetail.trust_key.binding_id || removalLocked ||
-        unavailable || !manageAllowed || !sameSession(data) || busyAction !== null) return;
+        unavailable || !manageAllowed || !sameSession(data) || busy) return;
     draft = { workspaceId, runtimeId, binding, displayName: runtimeDetail.runtime.label, endpoint: runtimeDetail.endpoint ?? '' };
   }
 
@@ -471,6 +502,8 @@
     }
 
     const operation = routeFence.capture(source.runtimeId);
+    const write = beginTrustWrite();
+    if (!write) return;
     trustRejection = null;
     busyAction = 'trust';
     try {
@@ -487,14 +520,14 @@
         : action === 'create' ? 'Workspace trust was created.'
         : action === 'replace' ? 'The trusted Runtime key was replaced.'
         : 'Workspace trust was reactivated.';
-      if (settleTrust(source, operation, binding.binding_id, action, 'confirmed', message,
-        { binding: next.binding_id, status: 'active', fingerprint })) await refreshTrustObservation();
+      if (settleTrust(write, binding.binding_id, action, 'confirmed', message,
+        { binding: next.binding_id, status: 'active', fingerprint }) && currentOperation(source, operation) && showTrustReceipt) await refreshTrustObservation();
     } catch (error) {
-      if (handleAccessDenial(error, source, operation)) return;
-      if (error instanceof RuntimeTrustConflictError) return await handleTrustConflict(source, operation, action, error.conflict.error);
+      if (handleAccessDenial(error, source, operation, write.owner)) return;
+      if (error instanceof RuntimeTrustConflictError) return await handleTrustConflict(source, operation, write, binding.binding_id, action, error.conflict.error);
       const unresolved = registrationUnresolved(error);
       if (unresolved) {
-        settleTrust(source, operation, binding.binding_id, action, unresolved.outcome === 'unknown' ? 'unknown' : 'confirmed', unresolved.message);
+        settleTrust(write, binding.binding_id, action, unresolved.outcome === 'unknown' ? 'unknown' : 'confirmed', unresolved.message);
         return;
       }
       if (!isCurrentRoute(operation) || !currentMutation(source) || !manageAllowed) return;
@@ -504,6 +537,7 @@
         requestError = error instanceof Error ? error.message : 'Runtime trust update failed.';
       }
     } finally {
+      write.finish();
       if (isCurrentRoute(operation)) busyAction = null;
     }
   }
@@ -525,6 +559,8 @@
     requestError = null;
     successMessage = null;
     const operation = routeFence.capture(data.runtimeId);
+    const write = beginTrustWrite();
+    if (!write) return;
     trustRejection = null;
     busyAction = 'revoke';
     const request: RevokeRuntimeTrustKeyRequest = {
@@ -535,22 +571,23 @@
       const observed = await revokeRuntimeTrustKey(
         source.workspaceId, operation.runtimeId, request, trust.fingerprint, trust.fingerprint,
       );
-      if (settleTrust(source, operation, request.expected_binding_id, 'revoke', 'confirmed', 'Workspace trust was revoked.',
-        { binding: observed.trust_key.binding_id, status: 'revoked', fingerprint: trust.fingerprint })) await refreshTrustObservation();
+      if (settleTrust(write, request.expected_binding_id, 'revoke', 'confirmed', 'Workspace trust was revoked.',
+        { binding: observed.trust_key.binding_id, status: 'revoked', fingerprint: trust.fingerprint }) && currentOperation(source, operation) && showTrustReceipt) await refreshTrustObservation();
     } catch (error) {
-      if (handleAccessDenial(error, source, operation)) return;
-      if (error instanceof RuntimeTrustConflictError) return await handleTrustConflict(source, operation, 'revoke', error.conflict.error);
+      if (handleAccessDenial(error, source, operation, write.owner)) return;
+      if (error instanceof RuntimeTrustConflictError) return await handleTrustConflict(source, operation, write, request.expected_binding_id, 'revoke', error.conflict.error);
       if (error instanceof RuntimeRevocationObservationUnavailable) {
-        settleTrust(source, operation, request.expected_binding_id, 'revoke', 'confirmed', 'Workspace trust was revoked.');
+        settleTrust(write, request.expected_binding_id, 'revoke', 'confirmed', 'Workspace trust was revoked.');
         return;
       }
       if (error instanceof RuntimeRevocationUnresolved) {
-        settleTrust(source, operation, request.expected_binding_id, 'revoke', 'unknown', error.message);
+        settleTrust(write, request.expected_binding_id, 'revoke', 'unknown', error.message);
         return;
       }
       if (!isCurrentRoute(operation) || !currentMutation(source) || !manageAllowed) return;
       requestError = error instanceof Error ? error.message : 'Runtime trust revoke failed.';
     } finally {
+      write.finish();
       if (isCurrentRoute(operation)) busyAction = null;
     }
   }
@@ -564,7 +601,7 @@
   }
 
   async function checkCurrentTrust(): Promise<void> {
-    if (busyAction !== null || !showTrustReceipt || !sameSession(data)) return;
+    if (busy || !showTrustReceipt || !sameSession(data)) return;
     const operation = routeFence.capture(data.runtimeId);
     busyAction = 'trust-check';
     try {
@@ -615,7 +652,7 @@
   });
 
   async function deleteRegistration(): Promise<void> {
-    if (busyAction !== null || removalLocked || unavailable || !data.runtimeDetail ||
+    if (busy || removalLocked || unavailable || !data.runtimeDetail ||
         !manageAllowed || data.runtimeDetail.runtime.management.built_in ||
         deleteRuntimeConfirmation.trim() !== data.runtimeId) return;
     const source = data;
@@ -744,16 +781,16 @@
   {/if}
 
   {#if showTrustReceipt && trustReceipt}
-    <p class="section-state" class:success={trustReceipt.outcome === 'confirmed'} class:warning={trustReceipt.outcome === 'unknown'} role="status">{trustReceipt.message}</p>
+    <p class="section-state" class:success={trustReceipt.outcome === 'confirmed'} class:warning={trustReceipt.outcome !== 'confirmed'} role="status">{trustReceipt.message}</p>
     {#if trustObservation === 'different'}
       <p class="section-state">Current details are for a different Runtime binding, not evidence of the earlier {trustReceipt.action === 'revoke' ? 'revocation' : 'trust change'}.</p>
     {:else if !trustObservation}
-      {#if busyAction !== null}
+      {#if busy}
         <p class="section-state" role="status">Checking current Runtime details…</p>
       {:else}
         <p class="section-state" class:error={!!data.runtimeDetailError}>Current Runtime details could not be verified.</p>
       {/if}
-      <button type="button" class="secondary" disabled={busyAction !== null} onclick={checkCurrentTrust}>
+      <button type="button" class="secondary" disabled={busy} onclick={checkCurrentTrust}>
         Check current Runtime details
       </button>
     {/if}
@@ -787,7 +824,7 @@
       </dl>
       {#if manageAllowed && trustObservation !== 'different' && runtime.management.config_managed && !runtime.management.binding?.revoked_at}
         <div class="settings-action-row">
-          <button type="button" disabled={busyAction !== null} onclick={testConnection}>
+          <button type="button" disabled={busy} onclick={testConnection}>
             {busyAction === 'test' ? 'Testing…' : 'Test'}
           </button>
         </div>
@@ -825,7 +862,7 @@
               id="runtime-display-name-input"
               bind:value={draft.displayName}
               autocomplete="off"
-              disabled={busyAction !== null || removalLocked}
+              disabled={busy || removalLocked}
             />
             <label for="runtime-endpoint-input">Endpoint</label>
             <input
@@ -834,17 +871,17 @@
               inputmode="url"
               autocomplete="url"
               spellcheck="false"
-              disabled={busyAction !== null || removalLocked}
+              disabled={busy || removalLocked}
             />
             <div class="settings-action-row">
-              <button type="submit" disabled={busyAction !== null || removalLocked}>
+              <button type="submit" disabled={busy || removalLocked}>
                 {busyAction === 'metadata' ? 'Saving…' : 'Save Runtime settings'}
               </button>
               <button
                 class="settings-secondary-action"
                 type="button"
                 onclick={cancelRuntimeMetadataEdit}
-                disabled={busyAction !== null}
+                disabled={busy}
               >Cancel</button>
             </div>
           </form>
@@ -854,7 +891,7 @@
               class="settings-secondary-action"
               type="button"
               onclick={editRuntimeMetadata}
-              disabled={busyAction !== null || removalLocked || !trust.binding_id || trust.binding_id !== runtime.management.binding?.binding_id}
+              disabled={busy || removalLocked || !trust.binding_id || trust.binding_id !== runtime.management.binding?.binding_id}
             >Edit Runtime</button>
           </div>
         {/if}
@@ -868,12 +905,12 @@
             <button
               type="button"
               class="secondary"
-              disabled={busyAction !== null}
+              disabled={busy}
               onclick={togglePublicKeyReveal}
             >
               {busyAction === 'reveal' ? 'Loading…' : showPublicKey ? 'Hide public key' : 'Reveal public key'}
             </button>
-            <button type="button" class="secondary" disabled={busyAction !== null} onclick={copyPublicKey}>
+            <button type="button" class="secondary" disabled={busy} onclick={copyPublicKey}>
               {busyAction === 'copy' ? 'Copying…' : 'Copy public key'}
             </button>
           </div>
@@ -913,7 +950,7 @@
             <p id="runtime-public-key-error" class="field-error">{fieldError}</p>
           {/if}
           <div class="settings-action-row">
-            <button type="submit" disabled={busyAction !== null}>
+            <button type="submit" disabled={busy}>
               {busyAction === 'trust' ? 'Saving…' : actionLabel(currentAction)}
             </button>
           </div>
@@ -927,7 +964,7 @@
           <button
             type="button"
             class="danger"
-            disabled={busyAction !== null || trust.status !== 'active'}
+            disabled={busy || trust.status !== 'active'}
             onclick={revokeTrust}
           >{busyAction === 'revoke' ? 'Revoking…' : 'Revoke trust'}</button>
         </div>
@@ -983,7 +1020,7 @@
           bind:value={deleteRuntimeConfirmation}
           autocomplete="off"
           spellcheck="false"
-          disabled={busyAction !== null || removalLocked}
+          disabled={busy || removalLocked}
           placeholder={data.runtimeId}
         />
         <small>Enter <code>{data.runtimeId}</code> exactly.</small>
@@ -991,7 +1028,7 @@
           <button
             type="button"
             class="danger"
-            disabled={busyAction !== null || removalLocked || deleteRuntimeConfirmation.trim() !== data.runtimeId}
+            disabled={busy || removalLocked || deleteRuntimeConfirmation.trim() !== data.runtimeId}
             onclick={deleteRegistration}
           >{busyAction === 'delete' ? 'Removing…' : 'Remove Runtime registration'}</button>
         </div>

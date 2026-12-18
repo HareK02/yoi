@@ -92,9 +92,10 @@
 
   function withholdManagement(scope: ManagementScope) {
     if (!scope.visit || management?.visit !== scope.visit || scope.visit.denied) return;
-    deniedScope = scope;
-    scope.visit?.deny();
+    scope.visit.deny();
     if (signingScope) signingScope.attempt = null;
+    if (disposed) return;
+    deniedScope = scope;
     clearManagementObservations();
   }
 
@@ -309,6 +310,8 @@
     const current = () => currentOperation(operation);
     requestError = null;
     let runtimeId: string | undefined;
+    let sentId: string | undefined;
+    const ownsResult = () => management?.visit === owner && !owner.denied;
     try {
       const publicBundle = parseRuntimePublicBundle(runtimePublicBundle);
       runtimeId = publicBundle.identity_id;
@@ -323,27 +326,33 @@
       if (expectedFingerprint !== currentFingerprint || runtimeFingerprint !== expectedFingerprint) {
         throw new Error('Preview the Runtime public key fingerprint before registration');
       }
+      if (owner.registrationPending.has(runtimeId)) {
+        requestError = 'Registration for this Runtime is still pending.';
+        return;
+      }
+      sentId = runtimeId;
+      owner.registrationPending.add(sentId);
       const registered = await createRemoteRuntime(scope.workspaceId, request);
-      if (management?.visit !== owner || owner.denied) return;
+      if (!ownsResult()) return;
       // The adapter only returns a confirmed active binding for the requested Runtime.
       recordRegistration(owner, runtimeId, { kind: 'saved', binding: registered.management.binding!.binding_id, settledAt: performance.now() });
       if (!current()) return;
       clearRegistrationDraft();
       try { await refreshPageData(); } catch { /* The receipt survives; a failed read is not a failed write. */ }
     } catch (error) {
-      if (!current()) return;
-      if (error instanceof RuntimeManagementAccessDenied) {
+      if (sentId !== undefined && error instanceof RuntimeManagementAccessDenied) {
         withholdManagement(scope);
-      } else if (runtimeId !== undefined && (error instanceof RuntimeRegistrationUnresolved ||
+      } else if (sentId !== undefined && ownsResult() && (error instanceof RuntimeRegistrationUnresolved ||
         (error instanceof RuntimeControlHttpError && error.status >= 500))) {
-        clearRegistrationDraft();
-        recordRegistration(owner, runtimeId, { kind: 'unresolved', issue: error instanceof RuntimeRegistrationUnresolved
+        if (current()) clearRegistrationDraft();
+        recordRegistration(owner, sentId, { kind: 'unresolved', issue: error instanceof RuntimeRegistrationUnresolved
           ? error
           : new RuntimeRegistrationUnresolved('unknown', error.message) });
-      } else {
+      } else if (current()) {
         requestError = error instanceof Error ? error.message : 'Runtime registration was not accepted.';
       }
     } finally {
+      if (sentId !== undefined) owner.registrationPending.delete(sentId);
       finishManagementOperation(operation);
     }
   }

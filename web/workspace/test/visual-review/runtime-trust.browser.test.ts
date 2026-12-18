@@ -13,6 +13,7 @@ import { sha256File } from "../../../../tools/web-ux/src/artifacts.ts";
 // --before は変更前buildの目視証拠だけを採取し、新機能の成功とは扱わない。
 Deno.test("Runtime trust distinguishes conflict and fresh reads", async () => {
   const before = Deno.args.includes("--before");
+  const lateVisitOnly = Deno.args.includes("--late-visit-only");
   const focused = Deno.args.includes("--confirmed-revoke-only");
   const revocationOnly = Deno.args.includes("--revocation-only");
   // Use --before --review-11-only with the reviewed build, and --review-11-only
@@ -85,6 +86,10 @@ Deno.test("Runtime trust distinguishes conflict and fresh reads", async () => {
       const [scenario, width, theme] of [
         ["replace", 1440, "light"],
         ["revoke", 390, "dark"],
+        ["visit-revoke-saved", 1440, "light"],
+        ["visit-key-unknown", 390, "dark"],
+        ["visit-revoke-denied", 768, "light"],
+        ["visit-revoke-conflict", 768, "dark"],
         ["confirmed-revoke", 1440, "light"],
         ["confirmed-revoke-mobile", 390, "dark"],
         ["revoke-session-lost", 768, "dark"],
@@ -135,6 +140,10 @@ Deno.test("Runtime trust distinguishes conflict and fresh reads", async () => {
         ...review11Cases.map(([name]) => [name, 768, "light"] as const),
       ] as const
     ) {
+      const visitRace = scenario.startsWith("visit-");
+      if ((lateVisitOnly && !visitRace) || (before && visitRace)) continue;
+      const pendingConflict = scenario === "visit-revoke-conflict";
+      const lateKey = scenario === "visit-key-unknown";
       const review11 = review11Cases.find(([name]) => name === scenario);
       if (
         (review11Only && !review11) || (before && review11 && !review11Only)
@@ -253,9 +262,19 @@ Deno.test("Runtime trust distinguishes conflict and fresh reads", async () => {
           writes.push(`${req.method()} ${url.pathname}`);
           if (
             denial || overlapKey || late || overlap || parentWait ||
-            losingSession || lostOverlap || review11
+            losingSession || lostOverlap || review11 || visitRace
           ) {
             await hold.promise;
+          }
+          if (visitRace) {
+            if (lateKey) return route.abort("failed");
+            return route.fulfill(scenario === "visit-revoke-denied" ? {
+              status: 403, body: "PRIVATE denial",
+            } : pendingConflict ? {
+              status: 409, json: { error: "stale_binding", message: "PRIVATE conflict", diagnostics: [] },
+            } : {
+              status: 500, json: { error: "runtime_revocation_confirmed_observation_unavailable" },
+            });
           }
           if (denial) {
             return route.fulfill({
@@ -353,6 +372,10 @@ Deno.test("Runtime trust distinguishes conflict and fresh reads", async () => {
           return route.fulfill({ json });
         }
         if (url.pathname.endsWith("/workspace") && writes.length) {
+          if (visitRace && !parentRecovered) {
+            if (pendingConflict) await earlier.promise;
+            else return route.fulfill({ status: 503, body: "fixture parent unavailable" });
+          }
           if (revokeParentFault && !parentRecovered) return route.fulfill({ status: 503, body: "fixture parent unavailable" });
           if (
             scenario === "denied" || (verifying && scenario === "during-denied")
@@ -438,6 +461,12 @@ Deno.test("Runtime trust distinguishes conflict and fresh reads", async () => {
           json.trust_key.binding_id = "successor";
           // The submitted key on a different binding cannot settle the earlier POST.
           json.trust_key.fingerprint = fingerprint;
+          return route.fulfill({ json });
+        }
+        if (read > 2 && visitRace) {
+          json.runtime.label = "Active successor";
+          json.runtime.management.binding.binding_id = "successor";
+          json.trust_key.binding_id = "successor";
           return route.fulfill({ json });
         }
         if (read > 1 && revokeParentFault) return route.fulfill({ json: revokedDetail() });
@@ -610,6 +639,60 @@ Deno.test("Runtime trust distinguishes conflict and fresh reads", async () => {
           );
           assert(!/SHA256:current|PRIVATE/.test(await region.innerText()));
         };
+        if (visitRace) {
+          const writePath = lateKey ? "/api/w/home-owner/runtimes" : revokePath;
+          if (lateKey) {
+            await page.getByLabel("Runtime public key", { exact: true }).fill(key);
+            await has(fingerprint);
+          }
+          const isWrite = (r: { method(): string; url(): string }) => r.method() !== "GET" && r.url().endsWith(writePath);
+          const sent = page.waitForRequest(isWrite);
+          const replied = lateKey ? page.waitForEvent("requestfailed", { predicate: isWrite })
+            : page.waitForResponse((r) => isWrite(r.request()));
+          void replied.catch(() => {});
+          const parentRead = page.waitForRequest((r) => r.url().endsWith("/workspace") && r.method() === "GET");
+          void parentRead.catch(() => {});
+          await button(lateKey ? "Replace trusted key" : "Revoke trust").click();
+          await sent;
+          await refresh("late-visit");
+          await parentRead;
+          if (pendingConflict) {
+            await page.getByText("Updating…", { exact: true }).waitFor();
+            await button("Revoke trust").waitFor({ state: "detached" });
+          } else {
+            await page.getByText("Workspace details could not be loaded").waitFor();
+          }
+          hold.resolve();
+          const reply = await replied;
+          if ("finished" in reply) await reply.finished();
+          // Let the captured response settle while the parent read is still held/failed.
+          await page.evaluate(() => new Promise<void>((done) => requestAnimationFrame(() => requestAnimationFrame(() => done()))));
+          assertEquals(await region.getByText(/was revoked|outcome is unknown|was rejected/).count(), 0);
+          parentRecovered = true;
+          if (pendingConflict) {
+            earlier.resolve();
+            await has("The earlier revocation was rejected.");
+            await button("Check current Runtime details").click();
+          } else {
+            await page.getByRole("button", { name: "Retry", exact: true }).click();
+            if (scenario === "visit-revoke-denied") {
+              await region.waitFor();
+              await assertFenced();
+              assertEquals(await region.getByText(/was revoked|was rejected|PRIVATE/).count(), 0);
+            } else {
+              await has(lateKey ? "outcome is unknown" : "Workspace trust was revoked.");
+            }
+          }
+          if (scenario !== "visit-revoke-denied") {
+            await has("Active successor");
+            await has("not evidence of the earlier");
+            assertEquals(await button("Test").count(), 0);
+          }
+          assertEquals(writes, [`${lateKey ? "POST" : "DELETE"} ${writePath}`]);
+          assertEquals(reads, 3);
+          await capture("late-visit");
+          continue;
+        }
         if (review11) {
           const [, action, kind, current] = review11;
           const revoke = action === "revoke";

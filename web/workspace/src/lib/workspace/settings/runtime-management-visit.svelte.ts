@@ -21,7 +21,8 @@ export type TrustReceipt = {
   action: 'create' | 'replace' | 'reactivate' | 'revoke';
   retiredBindings: ReadonlySet<string>;
   settledAt: number;
-  outcome: 'confirmed' | 'unknown';
+  outcome: 'confirmed' | 'unknown' | 'rejected';
+  rejectedBinding?: string;
   message: string;
   direct: { binding: string; status: 'active' | 'revoked'; fingerprint: string } | null;
 };
@@ -45,6 +46,8 @@ export function observeBinding(
 // No drafts, keys or response bodies are carried across that boundary.
 export class RuntimeManagementVisit {
   trust = $state.raw<TrustReceipt | null>(null);
+  trustWrite = $state.raw<object | null>(null);
+  registrationPending = new Set<string>();
   registrations = $state.raw(new Map<string, RegistrationReceipt>());
   enrollments = enrollmentReceipts();
   denied = $state(false);

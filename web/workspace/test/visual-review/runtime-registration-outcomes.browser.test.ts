@@ -10,6 +10,7 @@ import { sha256File } from "../../../../tools/web-ux/src/artifacts.ts";
 
 Deno.test("Runtime Settings separates a saved change from a lost response and current observations", async () => {
   const before = Deno.args.includes("--before");
+  const lateVisitOnly = Deno.args.includes("--late-visit-only");
   // Compare with the #11 reviewed build, not the pre-T-1032 build used by --before.
   const reviewBase = Deno.args.includes("--review-11-base");
   const root = new URL("../../../../", import.meta.url).pathname;
@@ -49,6 +50,10 @@ Deno.test("Runtime Settings separates a saved change from a lost response and cu
     });
     for (
       const [scenario, width, theme] of [
+        ["registration-late-local", 1440, "light"],
+        ["registration-late-lost", 390, "dark"],
+        ["registration-late-denied", 768, "light"],
+        ["enrollment-late-denied", 768, "dark"],
         ["registration-saved", 1440, "light"],
         ["registration-receipt-current", 1440, "light"],
         ["registration-receipt-successor", 390, "dark"],
@@ -79,7 +84,11 @@ Deno.test("Runtime Settings separates a saved change from a lost response and cu
         ["rejection-saved", 768, "dark"],
       ] as const
     ) {
-      const reject = scenario.startsWith("rejection-");
+      const lateVisit = scenario.includes("-late-");
+      const lateEnrollment = scenario === "enrollment-late-denied";
+      if ((lateVisitOnly && !lateVisit) || (before && lateVisit)) continue;
+      let decisionSent = false;
+      const reject = scenario.startsWith("rejection-") || lateVisit;
       const decisionDenied = scenario === "approval-denied";
       const listDenied = scenario === "enrollment-list-denied";
       const ownerControl = scenario === "enrollment-owner-control";
@@ -171,6 +180,7 @@ Deno.test("Runtime Settings separates a saved change from a lost response and cu
       page.on("pageerror", (e) => pageErrors.push(e.message));
       const hold = Promise.withResolvers<void>();
       const admitted = Promise.withResolvers<void>();
+      const enrollmentReadHeld = Promise.withResolvers<void>();
       const writes: string[] = [];
       const decisions: string[] = [];
       let sent = false;
@@ -184,6 +194,17 @@ Deno.test("Runtime Settings separates a saved change from a lost response and cu
         if (url.origin !== origin) return route.abort();
         if (req.method() !== "GET") {
           writes.push(`${req.method()} ${url.pathname}`);
+          if (lateVisit && url.pathname === decisionPath) {
+            decisionSent = true;
+            return route.fulfill({ json: { ...pending, state: "rejected" } });
+          }
+          if (lateVisit && url.pathname === `${base}/runtimes`) {
+            admitted.resolve();
+            await hold.promise;
+            if (scenario.endsWith("-lost")) return route.abort("failed");
+            if (scenario.endsWith("-denied")) return route.fulfill({ status: 403, body: reviewDenial });
+            return route.fulfill({ status: 500, json: { error: "runtime_registration_saved_local_registration_failed" } });
+          }
           if (
             (ownerFence || testFault) && url.pathname === testPath && req.method() === "POST"
           ) {
@@ -328,7 +349,7 @@ Deno.test("Runtime Settings separates a saved change from a lost response and cu
             },
           });
         }
-        if (url.pathname === `${base}/workspace` && parentFault && sent && !recovered) {
+        if (url.pathname === `${base}/workspace` && (parentFault && sent || lateVisit && decisionSent) && !recovered) {
           return route.fulfill({ status: 503, body: "fixture parent unavailable" });
         }
         if (url.pathname === `${base}/runtimes`) {
@@ -372,6 +393,11 @@ Deno.test("Runtime Settings separates a saved change from a lost response and cu
         }
         if (url.pathname === enrollmentPath) {
           enrollmentReads++;
+          if (lateEnrollment && decisionSent && !recovered) {
+            enrollmentReadHeld.resolve();
+            await hold.promise;
+            return route.fulfill({ status: 401, body: reviewDenial });
+          }
           if (listRefreshRequested && listDenied) {
             return route.fulfill({ status: 401, body: reviewDenial });
           }
@@ -387,7 +413,7 @@ Deno.test("Runtime Settings separates a saved change from a lost response and cu
           }
           return route.fulfill({
             json: {
-              items: (registration && scenario !== "registration-denied") ||
+              items: (registration && !lateVisit && scenario !== "registration-denied") ||
                   (sent && scenario === "approval-lost")
                 ? []
                 : [pending],
@@ -460,6 +486,49 @@ Deno.test("Runtime Settings separates a saved change from a lost response and cu
         const documentResponse = await page.goto(
           `${origin}/w/${workspace}/settings/runtimes`,
         );
+        if (lateVisit) {
+          await pendingRow.waitFor();
+          const fill = async () => {
+            await button("Add Runtime").click();
+            await page.getByLabel("Runtime public bundle").fill(JSON.stringify(bundle));
+            await page.getByLabel("Endpoint", { exact: true }).fill(pending.intent.endpoint);
+            await button("Preview fingerprint").click();
+          };
+          const response = scenario.endsWith("-lost")
+            ? page.waitForEvent("requestfailed", (r) => r.method() === "POST" && r.url().endsWith(`${base}/runtimes`))
+            : page.waitForResponse((r) => lateEnrollment
+              ? r.request().method() === "GET" && r.url().endsWith(enrollmentPath) && r.status() === 401
+              : r.request().method() === "POST" && r.url().endsWith(`${base}/runtimes`));
+          void response.catch(() => {});
+          if (!lateEnrollment) {
+            await fill();
+            await button("Register Runtime").click();
+            await admitted.promise;
+          }
+          await button("Reject").click();
+          if (lateEnrollment) await enrollmentReadHeld.promise;
+          await page.getByText("Workspace details could not be loaded").waitFor();
+          hold.resolve();
+          const reply = await response;
+          if ("finished" in reply) await reply.finished();
+          await page.evaluate(() => new Promise<void>((done) => requestAnimationFrame(() => requestAnimationFrame(() => done()))));
+          recovered = true;
+          await button("Retry").click();
+          await page.getByText("No Runtimes are visible.").waitFor();
+          if (scenario.endsWith("-denied")) {
+            assertEquals(await button("Add Runtime").count(), 0);
+            assertEquals(await pendingRow.count(), 0);
+          } else {
+            await page.getByText(scenario.endsWith("-lost") ? /registration outcome is unknown/i : /saved, but local registration/i).waitFor();
+            await fill();
+            await button("Register Runtime").click();
+            await page.getByText(/Check the previous registration result/).waitFor();
+          }
+          assertEquals(await page.getByText(reviewDenial).count(), 0);
+          assertEquals(writes, [...(lateEnrollment ? [] : [`POST ${base}/runtimes`]), `POST ${decisionPath}`]);
+          await capture(documentResponse?.status());
+          continue;
+        }
         if (testFault) {
           await pendingRow.waitFor();
           await button("Add Runtime").click();

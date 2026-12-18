@@ -45,12 +45,14 @@
     loading = false;
   }
 
-  function withholdEnrollments() {
+  function withholdEnrollments(local: boolean) {
     // Fence local results immediately and withdraw the shared owner UI without
     // forwarding the response body or any error message.
-    scopeGeneration += 1;
-    receipts.clear();
-    clearObservations();
+    if (local) {
+      scopeGeneration += 1;
+      receipts.clear();
+      clearObservations();
+    }
     onAccessDenied();
   }
 
@@ -78,6 +80,7 @@
   async function refresh(id = workspaceId): Promise<void> {
     if (id !== workspaceId || !hasAccess()) return;
     const scope = scopeGeneration;
+    const owns = ownsReceipts;
     const request = ++refreshGeneration;
     const currentRead = () => request === refreshGeneration && inScope(scope, id);
     loading = true;
@@ -101,8 +104,9 @@
       }
       needsRefresh = false;
     } catch (cause) {
-      if (cause instanceof RuntimeEnrollmentAccessDenied && inScope(scope, id)) {
-        withholdEnrollments();
+      if (cause instanceof RuntimeEnrollmentAccessDenied) {
+        const local = inScope(scope, id);
+        if (local || owns?.()) withholdEnrollments(local);
       } else if (currentRead()) {
         rows = [];
         loadError = withReportedCause('Pending Runtime enrollments could not be refreshed.', cause);
@@ -125,6 +129,8 @@
     if (!visible || loading || busyId || needsRefresh || !hasAccess() || receipts.has(enrollment.enrollment_id)) return;
     const scope = scopeGeneration;
     const id = workspaceId;
+    const owns = ownsReceipts;
+    const sentReceipts = receipts;
     const operation = { enrollmentId: enrollment.enrollment_id };
     activeDecision = operation;
     decisionError = null;
@@ -135,7 +141,8 @@
         result = await decideRuntimeEnrollment(id, enrollment, decision);
       } catch (cause) {
         if (cause instanceof RuntimeEnrollmentAccessDenied) {
-          if (inScope(scope, id) || ownsReceipts?.()) withholdEnrollments();
+          const local = inScope(scope, id);
+          if (local || owns?.()) withholdEnrollments(local);
         } else if (inScope(scope, id)) {
           // A list read started before this response cannot discharge the refresh requirement.
           refreshGeneration += 1;
@@ -150,19 +157,20 @@
         }
         return;
       }
-      if (!inScope(scope, id) && !ownsReceipts?.()) return;
+      const local = inScope(scope, id);
+      if (!local && !owns?.()) return;
       const { enrollment: terminal } = result;
       // A stale pending snapshot cannot undo the exact terminal observation.
       let terminalNotice: string;
-      rows = rows.filter((row) => row.enrollment.enrollment_id !== terminal.enrollment_id);
+      if (local) rows = rows.filter((row) => row.enrollment.enrollment_id !== terminal.enrollment_id);
       const bindingConcern = terminal.state === 'approved' ? approvalBindingConcern(terminal) : null;
       if (result.kind === 'already_terminal') {
         terminalNotice = terminal.state === 'expired'
           ? 'This enrollment has already expired. This request did not change it.'
           : `This enrollment is already ${terminal.state}. This request did not change it.`;
         if (bindingConcern) terminalNotice += ` For the earlier approval, ${bindingConcern}`;
-        receipts.add(terminal.enrollment_id, { notice: terminalNotice, approval: null });
-        heading?.focus();
+        sentReceipts.add(terminal.enrollment_id, { notice: terminalNotice, approval: null });
+        if (local) heading?.focus();
         // This was a terminal observation, not a saved decision to announce or refresh for.
         return;
       }
@@ -177,7 +185,7 @@
       } else {
         terminalNotice = `Enrollment approved. Connection test failed (${terminal.connection_test.failure_kind}); this is not a successful connection.`;
       }
-      receipts.add(terminal.enrollment_id, {
+      sentReceipts.add(terminal.enrollment_id, {
         notice: terminalNotice,
         approval: terminal.state === 'approved' && terminal.binding_id ? {
           runtimeId: terminal.intent.public_bundle.identity_id,
