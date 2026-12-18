@@ -98,7 +98,9 @@ fn invalid_catalogs_stop_before_publishing_destination() {
         ("CREATE TABLE unclassified(value TEXT)", "unexpected object in source catalog inventory"),
         ("UPDATE merge_request_schema SET version=version-1", "schema"),
         ("PRAGMA foreign_keys=OFF; UPDATE workspaces SET owner_account_id='missing'", "foreign_key_check"),
-        ("PRAGMA ignore_check_constraints=ON; UPDATE hosting_settings SET self_registration_enabled=2", "integrity_check"),
+        ("PRAGMA writable_schema=ON;
+          UPDATE sqlite_schema SET rootpage=(SELECT rootpage FROM sqlite_schema WHERE name='idx_browser_sessions_token_hash')
+          WHERE name='idx_api_tokens_token_hash'; PRAGMA writable_schema=OFF", "integrity_check"),
         ("UPDATE workspace_resource_key_counters SET next_sequence=8", "allocation state"),
         ("INSERT INTO worker_registry_projection_diagnostics VALUES(4,'ws','runtime','worker','test','t0');
           DELETE FROM sqlite_sequence WHERE name='worker_registry_projection_diagnostics'", "missing SQLite AUTOINCREMENT"),
@@ -106,7 +108,7 @@ fn invalid_catalogs_stop_before_publishing_destination() {
         let (dir, db, writer) = fixture();
         writer.execute_batch(fault).unwrap();
         let destination = dir.path().join("archive.db");
-        let error = copy(&db, &destination).unwrap_err();
+        let error = copy(&db, &destination).expect_err(fault);
         assert!(error.to_string().contains(expected), "{fault}: {error}");
         assert!(!destination.exists());
     }
