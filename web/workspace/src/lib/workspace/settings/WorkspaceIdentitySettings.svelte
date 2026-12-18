@@ -13,7 +13,7 @@
     fetchWorkspaceMetadata, updateWorkspaceMetadata, fetchWorkspaceSigningIdentity, provisionWorkspaceSigningIdentity,
     isSigningAccessDenial, ProfileApiError, type SigningProvisionResult,
   } from './profile-api';
-  import { preflightWorkspaceDeletion, startWorkspaceDeletion, getWorkspaceDeletion } from './workspace-deletion-api';
+  import { preflightWorkspaceDeletion, startWorkspaceDeletion, getWorkspaceDeletion, WorkspaceDeletionApiError } from './workspace-deletion-api';
   import BevelLine from '#lib/workspace/ui/BevelLine.svelte';
 
   type IdentitySession = { generation: number; authentication: string };
@@ -233,12 +233,20 @@
     deletionError = null;
     deletionPreflight = deletionOperation = deletionRequest = null;
     deletionConfirmation = '';
+    const requestSession = verifiedSession();
     try {
       sessionStorage.removeItem(deletionStorageKey());
       const response = await preflightWorkspaceDeletion(workspaceId);
       if (!disposed) deletionPreflight = response;
     } catch (error) {
-      if (!disposed) deletionError = errorText(error, 'Workspace deletion preflight failed.');
+      if (disposed) return;
+      // Preflight checks this Workspace's owner; operation status instead checks
+      // the recorded operation actor. A deletion blocker is not a denial.
+      if (requestSession && sameSession(requestSession, verifiedSession()) &&
+          error instanceof WorkspaceDeletionApiError && (error.status === 401 || error.status === 403)) {
+        loseIdentityAccess();
+      }
+      deletionError = errorText(error, 'Workspace deletion preflight failed.');
     } finally {
       if (!disposed) deletionLoading = false;
     }

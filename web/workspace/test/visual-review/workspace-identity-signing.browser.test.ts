@@ -88,6 +88,9 @@ Deno.test("Workspace Identity signing through the production settings page and s
         "reconnect-runtime-only-demoted",
         "reconnect-unavailable",
         "layout-owner-demoted",
+        "preflight-owner-denied",
+        "preflight-unavailable",
+        "preflight-blocked",
         "auth-changed-get",
         "auth-changed-post",
         "auth-changed-visible",
@@ -101,6 +104,8 @@ Deno.test("Workspace Identity signing through the production settings page and s
         const reconnectDenial = scenario === "reconnect-denied-get" ||
           reconnectPost;
         const layoutDemotion = scenario === "layout-owner-demoted";
+        const preflight = scenario.startsWith("preflight-");
+        const preflightDenied = scenario === "preflight-owner-denied";
         const authChanged = scenario.startsWith("auth-changed-");
         const authChangedPost = scenario === "auth-changed-post";
         const authChangedGet = scenario === "auth-changed-get";
@@ -152,6 +157,45 @@ Deno.test("Workspace Identity signing through the production settings page and s
             ) ?? [];
             const method = request.method();
             if (
+              pathname === "/api/workspaces/fixture-a/deletion" &&
+              method === "GET" && preflight
+            ) {
+              if (scenario !== "preflight-blocked") {
+                return route.fulfill({
+                  status: preflightDenied ? 403 : 503,
+                  json: {
+                    error: preflightDenied
+                      ? "Forbidden"
+                      : "Service Unavailable",
+                    message: marker,
+                    diagnostics: [],
+                  },
+                });
+              }
+              return route.fulfill({
+                json: {
+                  workspace_id: "fixture-a",
+                  display_name: "fixture-a",
+                  expected_workspace_updated_at: "2026-01-01T00:00:00Z",
+                  can_delete: false,
+                  resources: {
+                    workers: 0,
+                    workdirs: 0,
+                    repositories: 0,
+                    runtime_bindings: 0,
+                    secrets: 0,
+                    artifacts: 0,
+                  },
+                  blockers: [{
+                    kind: "last_accessible_workspace",
+                    resource_kind: null,
+                    resource_key: null,
+                    message: "This is the last accessible Workspace.",
+                  }],
+                },
+              });
+            }
+            if (
               method === "PUT" && layoutDemotion && id === "fixture-a" &&
               path === "/settings"
             ) {
@@ -197,7 +241,7 @@ Deno.test("Workspace Identity signing through the production settings page and s
               active = scenario !== "pending-after-loss";
               if (
                 (reconnect && !reconnectPost) || layoutDemotion ||
-                authChangedGet ||
+                authChangedGet || preflight ||
                 ["lost", "revoked", "read-recovery", "pending-after-loss"]
                   .includes(scenario)
               ) return route.abort();
@@ -298,7 +342,10 @@ Deno.test("Workspace Identity signing through the production settings page and s
                 await late.promise;
                 return route.fulfill({ json: identityFixture(id, true) });
               }
-              if (posted && (reconnect || layoutDemotion || authChangedGet)) {
+              if (
+                posted &&
+                (reconnect || layoutDemotion || authChangedGet || preflight)
+              ) {
                 delayedRequest.resolve();
                 await late.promise;
               }
@@ -464,6 +511,57 @@ Deno.test("Workspace Identity signing through the production settings page and s
             assertEquals(whoamiReads, priorWhoamiReads);
             if (authChangedGet) {
               await page.screenshot({ path: output + "auth-unverified.png" });
+            }
+          } else if (preflight) {
+            await checks(outcome).toBeVisible();
+            await retry.click();
+            await waitFor(
+              delayedRequest.promise,
+              "held Identity recovery read",
+            );
+            await page.getByText("Delete Workspace", { exact: true }).click();
+            await page.getByRole("button", { name: "Review deletion impact" })
+              .click();
+            const deletionResult = scenario === "preflight-blocked"
+              ? page.getByText("This is the last accessible Workspace.", {
+                exact: true,
+              })
+              : page.getByRole("button", { name: "Retry deletion check" });
+            await checks(deletionResult).toBeVisible();
+            const inaccessible = section.getByText(
+              "Public identity is not accessible.",
+              { exact: true },
+            );
+            const response = page.waitForResponse((reply) =>
+              reply.url().endsWith("/signing-identity")
+            );
+            late.resolve();
+            await (await response).finished();
+            if (preflightDenied) {
+              // Let the held response reach the render/focus boundary before
+              // asserting absence; a check against a still-pending read can pass.
+              await waitFor(
+                page.evaluate(() =>
+                  new Promise<void>((resolve) =>
+                    requestAnimationFrame(() =>
+                      requestAnimationFrame(() => resolve())
+                    )
+                  )
+                ),
+                "render after denied preflight and delayed Identity response",
+              );
+              await page.screenshot({ path: output + "preflight-denied.png" });
+              await checks(inaccessible).toBeVisible();
+              for (
+                const element of [activeText, copy, provision, retry, outcome]
+              ) {
+                await checks(element).toHaveCount(0);
+              }
+            } else {
+              await checks(activeText).toBeVisible();
+              await checks(outcome).toBeVisible();
+              await checks(copy).toBeFocused();
+              await checks(inaccessible).toHaveCount(0);
             }
           } else if (layoutDemotion) {
             await checks(outcome).toBeVisible();
