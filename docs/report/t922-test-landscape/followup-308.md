@@ -1,6 +1,8 @@
 # T-921 #308｜通常の分割から機能・個別の秒数を引く
 
-**通常16枠は約619～626秒。Server libが全タスクの延べの約86%を占めるが、最後はServer外のMR store。** #304/305は通常の経過、Dは同じ対象を実行した別の個別計時。機能の秒数はDのケース延べであり、通常wallから引ける値ではない。[通常3走・保証と限界](followup-296.md#5a232a151) · [旧#284の測定](followup-284.md) · [#285の内部段階](followup-285.md) · [#287の付け外し](followup-287.md)
+[現行入力 `43431649a` の通常全選択と省略対照（#313）](#31343431649a-の通常待ち時間と-git-作業領域省略の対照)は後段。
+
+**#304/305の通常16枠は約619～626秒。Server libが全タスクの延べの約86%を占めるが、最後はServer外のMR store。** #304/305は通常の経過、Dは同じ対象を実行した別の個別計時。機能の秒数はDのケース延べであり、通常wallから引ける値ではない。[通常3走・保証と限界](followup-296.md#5a232a151) · [旧#284の測定](followup-284.md) · [#285の内部段階](followup-285.md) · [#287の付け外し](followup-287.md)
 
 ## 同じ対象、別の時計
 
@@ -85,6 +87,46 @@ Dでは最後が `529`（89.579秒）、次が `528`（76.650秒）。内部Carg
 [#287の付け外し](followup-287.md)は旧source、旧主分類694名・16枠の同時負荷つき比較（A/B/Bʳ/Aʳのwallは679.747/582.517/471.115/681.185秒、成功588/587/588/588タスク、各588タスク中）。Bの残した引継ぎ失敗1件は保持する。#310はその比較をやり直さず、個別経路の秒を通常wallや除外寄与へ割り当てない。
 
 **#310の一次証拠と条件**：基点 `ddbae12a954b2b19ca9084b56fad744786150ef3` / tree `d374923e3722ccc0cea495f414dc23daed430b1c`。ローカル時計のみ `79d3adc4e5b825931c1ea8b0a0b0a0561164fefa` / tree `98977b5b47c71588aba0add60f2e8e3b5254eac9`（`target/p310/diagnostic.patch`、SHA-256 `3d71fffd7b7bcfa87febf9de095a364111a8b9135d8b517efc5c31de112aa4f9`）。製品ビルドでは無効なテスト時計だけを追加し、入力・順序・assert・回収を変更しない。Linux 7.3.8 x86_64、24論理CPU、rustc/Cargo 1.99.1/1.99.0・Deno 2.9.8、既定features、同Workdirのcache、test profile opt=1/debug infoなし。外側の準備 `cargo test --workspace --exclude yoi-e2e --no-run --message-format=json`（Cargo 8 jobs、offline、`build.meta`）は306秒、測定外。未変更の `tools/test.ts` の隔離と実行管理を `target/p310/local.ts` から再利用し、保存inventoryの完全名を `--exact --test-threads 1` で別processに各1件直列実行（既存Tokio内8/6 threads、libtest JSON計時）。各1/1、process経過33.862/34.913秒、失敗・timeout・取消0。3秒標本の外部compiler検出は0/12、4/12、完全無競合とはいえない。`target/p310/{exact.meta,ticket.*,journal.*}`（stdout/stderr/result/条件、別々の単調時計。`verify-{ticket,journal}.cjs` でID対応・差・和集合を検算）。資料以外の差分を公開せず、通常全体・Service・除外・任意E2Eは再走しない。観測は1件1回であり、短縮効果や実CPU秒は未測定。
+
+## #313｜43431649a の通常待ち時間と Git 作業領域省略の対照
+
+**採用版は準備済み16枠で約583～591秒。#282で省いたGit初期化32件を現行入力でも確認したが、全体の観測差は省略単独の効果にできない。** A（採用版）は `43431649a70b7fd013b1d42ef44fb7629d8e23ff` / tree `3f0bac99d34c139556f1c355ba9938fd65d6a501`。通常#304/305の `5a232a151` からの差は資料のみ。B（作成を戻すローカル対照）は `f7aca0dc16c5edc396019c1a07764ed3f9cebecb` / tree `7beb1d43c315a680d8432120a53d01f540b3173b`。以下は両版ともテストを改変して時計を加えた走ではなく、標準runnerの軽量記録。
+
+### 準備済み全選択の順逆比較
+
+|順|metadata / runner内build / 列挙 / doc Cargo準備（秒）|本体（秒）|runner wall（監視込み、秒）|Server第290 `294`（秒）|該当13分割の延べ（秒）|本体の外部build検出|成功/全タスク|
+|---|---:|---:|---:|---:|---:|---:|---:|
+|A1w|0.035 / 0.880 / 0.681 / 0.723|581.049|583.399（585.116）|67.672|350.613|101/192|588/588|
+|B1|0.037 / 0.411 / 0.726 / 0.773|607.235|609.214（609.544）|67.607|354.578|110/200|588/588|
+|B2|0.039 / 0.912 / 0.739 / 0.792|599.904|602.418（603.497）|68.102|372.901|152/198|588/588|
+|A2|0.036 / 0.434 / 0.689 / 0.729|588.674|590.595（591.175）|63.246|354.821|166/194|588/588|
+
+- **省いた作業と時間差は別。** 13分割のstdoutのGit初期化表示は各組ともB 51→A 19（第290は16→1、他の1件を含む）。順／逆の **A−B** は総wall **−25.815／−11.823秒**、本体 −26.186／−11.230秒、13分割の延べ −3.965／−18.080秒、代表第290 **+0.065／−4.856秒**。13分割は他ケースも含む占有の和。実際の末尾は4走ともMR store `509`（Aの実行自体は14.775／14.983秒）。Aのdoc例のcompile・実行は22.155／22.861秒で本体に含まれ、Web/UX/toolsやRustと重なる。
+- **並走は分離し切れない。** 外部Cargo/コンパイラ/リンカは測定コマンドと別のcgroupにいるものを約3秒間隔で数えた。本体のRSS和の標本最大は実行順に3.243／4.409／2.028／1.996 GiB、1分load範囲は10.60–28.43／5.45–28.75／18.98–31.01／3.74–29.17。標本はCPU/I/O・lock待ちやその因果を示さない。代表分割は方向不一致。現行で低競合時の局所・全体の短縮量や準備費を含む差引きは未確定。採用根拠の反復実測は別条件の[#282（当時はAが元、Bが省略版）](followup-282.md#比較無計装の固定ab)を参照。
+- **準備費は上表の外。** source切替時の外側buildはA初回378.836秒、B切替372.713秒、A再切替396.917秒（監視込み、全exit 0）。既存成果物を再利用し、非freshはServer lib testと一部の補助Wasm。B2はB1直後のcache。別途、初回通常A `A1` も588/588だがdocのCargo準備143.898秒、本体610.556秒、wall755.746秒で、準備済みの対照には入れない。4比較走は140 Rust実行物が全fresh（全artifactは896／897／896／897件がfresh、各897件中）。初回doc・source切替buildの差を短縮量に足さない。
+
+### 成否と短縮判断の参照先
+
+#304と選択名・順序・分割コマンド一致。4走ともexit 0、欠落・重複・失敗・runner timeout・取消・通常未到達は0。583 Rust分割で8,873成功＋既存58 ignored、docは13成功＋既存21 ignored、Web unit/component・UX・toolsは990／975／29／35成功。[旧49 suite・55行の主担当と補足](../t921-history55-20261216.md)と追加境界は計78/78、[後発の台帳](failures-279.md)・[Job通知の正負検査](followup-296.md#保証未実行過去の不明点)とは履歴の原因と現行の検査を分ける。明示[Server/Runtime E2E](e2e.md)、browser・目視・他OS/CIは未実行。
+
+- **#302と#287は別の証拠。** 純粋診断 `handoff_failure_prints_only_observed_stages_and_safe_outcome`（通常stdout `219:7`）と、不在中保存spawnの回復・失効spawnの拒否・交代中完了spawnの採用（`224:7–12`、`225:7–12`、`226:12–17`）は全走成功。実失敗時の `HANDOFF_FAILURE` は未観測。[#287の旧source・3群一括除外B](followup-287.md)の `225` は同名の後継検査がHTTP timeout・ACK `Elapsed(())`・重なりのassertで失敗。期限の前後、spawnの終端種別と原因は旧ログから分からない。現行通常で再現せず、現行故障を示す証拠はないが、昔の原因の解明・修理の証拠でもない。除外差を個別機能や現行通常の短縮量にしない。
+- **#312は不採用。** Serviceの独立DB・署名とqueue内の失効検査を残して初期policy保存の重複だけを除いた案。代表は各1/1成功、B（試作）−A（採用済み現行）の順逆4対は −0.172／+1.149／+0.212／+1.262秒、中央値34.801対34.682秒。速いのは1対のみ。通常全体への効果は未測定（T-921結果 `01a28957-6f5a-7e00-a1d7-285dbc74d66c`、`target/p312/audit.out`）。
+- **#18の時間要因と残る候補。** [同じ選択の通常分割・個別表](#同じ対象別の時計)と[機能別件数・重いケース](#server機能と具体的なテストdの時計)、[#285の内部段階](followup-285.md)、[上の#310](#3102代表の処理と完了検出を分ける)を使う。Serviceの独立性を保った不変準備、Ticketの配置・接続照合、Journalの子起動・記録・回収、末尾の[MR DB準備とSubjektiv bind](followup-282.md)が候補。完了検出や固定待ちを先に削る根拠はない。[採用済みの他の反復比較](followup-279.md#採用済みの短縮と適用範囲秒)は各版の局所／通常全体を分ける。#313の通常時計は各分割まで。別走の個別・段階秒は割り当てないため、現行の並走下で個々の準備・処理・同期・回収が総wallに占める量や、外部負荷から分離した現行の省略効果は未確定。これは現行の失敗や保証の欠落を観測したという意味ではない。
+
+### #313の再現・検算
+
+**Bの再構成**：Aから、`crates/workspace-server/src/server/tests/external_grant_failure_tests.rs` の `grant_cleanup_fixture()` 内だけを次の差分にする。`with_source_workdir()` は内側で同じ `persistent_remote()` を使い、共有fixtureに渡す前にbindingをdropする。alias差し替え用の実Workdir、独立DB・署名・Runtime・Session、検査・回収、runner・選択は同じ。ローカルBのcommitがなくても、適用後にGitのtreeを上記Bの値と照合できる。
+
+```diff
+-    grant_cleanup_fixture_with_runtime(LaunchFixture::persistent_remote().await).await
++    let (source, binding) = LaunchFixture::with_source_workdir().await;
++    drop(binding);
++    grant_cleanup_fixture_with_runtime(source).await
+```
+
+**当時の条件**：Linux 7.3.8 x86_64、24論理CPU、rustc 1.99.1／Cargo 1.99.0／Deno 2.9.8、既定features、Server lib test opt=1・debug infoなし。同一Workdir・共通cache・通常隔離、Server各分割内1 thread。全走で `RUSTC_WRAPPER='' CARGO_INCREMENTAL=0 CARGO_BUILD_JOBS=4 CARGO_PROFILE_TEST_DEBUG=0 CARGO_PROFILE_TEST_STRIP=symbols CARGO_PROFILE_DEV_DEBUG=0 CARGO_NET_OFFLINE=true TMPDIR=$PWD/target/t`。外側準備は `env -u LD_LIBRARY_PATH cargo test --workspace --exclude yoi-e2e --no-run --message-format=json`、通常全選択は `env -u LD_LIBRARY_PATH deno task test --jobs 16`。直列の準備段階と並列本体・総wallを分け、初回doc準備を含む走は別記。外部buildの終了待ちを繰り返さず記録に残した。
+
+**一次証拠**：T-921結果 `01a289a4-376b-7e21-a810-ebefa2ed8dc6` と専用Workdir `target/p313/`（生ログはGit非同梱）。`refs.env`・`restore-workdir.patch{,.sha256}`、`{A1,B1,A2}.prep.*`、`{A1,A1w,B1,B2,A2}.normal.{id,meta,load,out,err}`。各 `.normal.id` → `target/normal-tests/<run-id>/` の `summary.json`（`preparation`・`executionSeconds`・`wallSeconds`）、`inventory.json`、`build.stdout`、各 `.result.json` と元stdout/stderr。監視wall・exitは `.normal.meta`。`*.grants.tsv` にある13分割のstdoutで `Initialized empty Git repository` の出現行を数え、`executionSeconds ?? seconds` を合計する。末尾と本体の負荷標本は[下記のmtime式](#検算再現)で推定（元mtimeが必要）。#313の保存検算 `audit.cjs`／`audit.out` と `*.checks.json` はこれらへの索引。旧Bの一次参照は `target/p287/off.id` → 同じログ形式の `225-*.stdout`。
 
 ## 検算・再現
 
