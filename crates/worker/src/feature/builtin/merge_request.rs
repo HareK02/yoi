@@ -228,25 +228,6 @@ impl Tool for MergeRequestTool {
     }
 }
 
-fn api_error(operation: &str, response: &crate::worker::WorkspaceResponse) -> ToolError {
-    ToolError::ExecutionFailed(format!(
-        "{operation} returned HTTP {}: {}",
-        response.status,
-        bounded_body(&response.body)
-    ))
-}
-
-fn bounded_body(body: &str) -> String {
-    const MAX_CHARS: usize = 4096;
-    let mut chars = body.chars();
-    let bounded: String = chars.by_ref().take(MAX_CHARS).collect();
-    if chars.next().is_some() {
-        format!("{bounded}…")
-    } else {
-        bounded
-    }
-}
-
 fn encode_path_segment(value: &str) -> String {
     let mut encoded = String::with_capacity(value.len());
     for byte in value.bytes() {
@@ -688,8 +669,7 @@ async fn execute_native_merge_request_tool(
     }
     let input = native_merge_request_input(tool, arguments, bound_merge_request)?;
     let command = native::command(tool.kind, input)?;
-    command::execute_value(tool.client.clone(), command)
-        .map_err(|error| map_merge_request_tool_error(error, tool.kind.mutating()))
+    command::execute_value(tool.client.clone(), command).map_err(command::Failure::into_wip)
 }
 
 fn native_merge_request_input(
@@ -709,55 +689,6 @@ fn native_merge_request_input(
     Ok(input)
 }
 
-fn map_merge_request_tool_error(error: ToolError, _mutating: bool) -> WipOperationError {
-    match error {
-        ToolError::InvalidArgument(message) => {
-            merge_request_protocol_failure(ProtocolErrorCode::InvalidArguments, message)
-        }
-        ToolError::ExecutionFailure(output) => WipOperationError::ExecutionFailure(output),
-        ToolError::Cancelled(output) => WipOperationError::Cancelled(output),
-        ToolError::Interrupted(output) => WipOperationError::Interrupted(output),
-        ToolError::StructuredConflict { code, message } => merge_request_protocol_failure(
-            ProtocolErrorCode::InvalidArguments,
-            format!("{code}: {message}"),
-        ),
-        ToolError::ExecutionFailed(message)
-            if message
-                .starts_with("Merge Request operation authorization failed before dispatch:") =>
-        {
-            merge_request_protocol_failure(
-                if message.ends_with("denied=true") {
-                    ProtocolErrorCode::PermissionDenied
-                } else {
-                    ProtocolErrorCode::Internal
-                },
-                message,
-            )
-        }
-        ToolError::ExecutionFailed(message) => match merge_request_http_status(&message) {
-            Some(401 | 403) => {
-                merge_request_protocol_failure(ProtocolErrorCode::PermissionDenied, message)
-            }
-            Some(404) => merge_request_protocol_failure(ProtocolErrorCode::NotFound, message),
-            Some(400 | 409 | 422) => {
-                merge_request_protocol_failure(ProtocolErrorCode::InvalidArguments, message)
-            }
-            _ => WipOperationError::OutcomeUnknown(message),
-        },
-        ToolError::Internal(message) => WipOperationError::OutcomeUnknown(message),
-    }
-}
-
-fn merge_request_http_status(message: &str) -> Option<u16> {
-    let marker = "HTTP ";
-    let start = message.find(marker)? + marker.len();
-    message[start..]
-        .split(|character: char| !character.is_ascii_digit())
-        .next()?
-        .parse()
-        .ok()
-}
-
 fn ensure_merge_request_response_identity(
     response: &Value,
     bound_reference: &str,
@@ -766,11 +697,9 @@ fn ensure_merge_request_response_identity(
     if let Some(reference) = merge_request_reference(response)
         && reference != bound_reference
     {
-        let message = format!(
-            "Backend response Merge Request `{reference}` does not match route-bound `{bound_reference}`"
-        );
+        let message = "Backend response does not match the route-bound Merge Request";
         return if mutating {
-            Err(WipOperationError::OutcomeUnknown(message))
+            Err(WipOperationError::OutcomeUnknown(message.into()))
         } else {
             Err(merge_request_protocol_failure(
                 ProtocolErrorCode::Internal,
@@ -982,10 +911,56 @@ mod tests {
 
     pub(super) fn response(body: serde_json::Value) -> WorkspaceResponse {
         WorkspaceResponse {
-            content_type: None,
+            content_type: Some("application/json".into()),
             status: 200,
             body: body.to_string(),
         }
+    }
+
+    fn fixture_fields(base: &mut Value, overrides: Value) {
+        for (key, value) in overrides.as_object().expect("fixture overrides are fields") {
+            if base[key].is_object() && value.is_object() {
+                fixture_fields(&mut base[key], value.clone());
+            } else {
+                base[key] = value.clone();
+            }
+        }
+    }
+
+    pub(super) fn open_data(overrides: Value) -> Value {
+        let mut data = json!({
+            "workspace_id":"ws", "merge_request_id":"MR-1", "repository_key":"main",
+            "state":{"kind":"implementation"}, "selector_from":"work", "selector_to":"develop",
+            "ticket_ids":[], "created_at":"2026-12-11T00:00:00Z", "updated_at":"2026-12-11T00:00:00Z",
+            "thread":[]
+        });
+        fixture_fields(&mut data, overrides);
+        data
+    }
+
+    pub(super) fn read_data(view: &str, overrides: Value) -> Value {
+        let mut data = open_data(json!({}));
+        fixture_fields(
+            &mut data,
+            json!({
+                "source":{"status":"known", "ref":"source-1", "observed_at":"2026-12-11T00:00:00Z"},
+                "target":{"status":"known", "ref":"target-1", "observed_at":"2026-12-11T00:00:00Z"},
+                "linked_tickets":[], "view":view, "review_attempt":null, "worker_assignment":null,
+                "worker_resource_key":null,
+                "summary":{"review_status":"none", "review":null, "latest_review_subject_ref":null,
+                    "latest_event":null, "thread_event_count":0, "readiness":{"ready":false,"blockers":[]}},
+                "event_page":{"omitted":view == "summary", "has_more":false, "next_after":null, "limit":20}
+            }),
+        );
+        fixture_fields(&mut data, overrides);
+        data
+    }
+
+    pub(super) fn assignment_data(operation_id: &str, previous: Value, worker: Value) -> Value {
+        json!({"event_id":"assignment-event", "sequence":1, "operation_id":operation_id,
+            "previous_operation_id":previous, "worker":worker,
+            "assigned_by":{"runtime_id":"runtime-1", "worker_id":"worker-1"},
+            "created_at":"2026-12-11T00:00:00Z"})
     }
 
     pub(super) fn pending_review_observation_fixture() -> WorkspaceResponse {
@@ -1229,9 +1204,8 @@ mod tests {
 
     #[tokio::test]
     async fn show_reads_explicit_merge_request_resource() {
-        let client = Arc::new(RecordingWorkspaceClient::new(vec![response(
-            json!({"merge_request_id":"MR/1","state":"open"}),
-        )]));
+        let data = read_data("summary", json!({"merge_request_id":"MR/1"}));
+        let client = Arc::new(RecordingWorkspaceClient::new(vec![response(data.clone())]));
         let tool = MergeRequestTool {
             kind: Kind::Show,
             client: client.clone(),
@@ -1245,10 +1219,7 @@ mod tests {
             .await
             .expect("show should succeed");
 
-        assert_eq!(
-            output.content.as_deref(),
-            Some(r#"{"merge_request_id":"MR/1","state":"open"}"#)
-        );
+        assert_eq!(output.content.as_deref(), Some(data.to_string().as_str()));
         let requests = client.requests.lock().expect("request lock");
         assert_eq!(requests.len(), 1);
         assert_eq!(requests[0].method, WorkspaceRequestMethod::Get);
@@ -1260,10 +1231,10 @@ mod tests {
 
     #[tokio::test]
     async fn show_forwards_bounded_thread_pagination() {
-        let client = Arc::new(RecordingWorkspaceClient::new(vec![response(json!({
-            "merge_request_id": "MR-1",
-            "thread": []
-        }))]));
+        let client = Arc::new(RecordingWorkspaceClient::new(vec![response(read_data(
+            "detail",
+            json!({}),
+        ))]));
         let tool = MergeRequestTool {
             kind: Kind::Show,
             client: client.clone(),
@@ -1292,11 +1263,13 @@ mod tests {
 
     #[tokio::test]
     async fn native_read_forwards_explicit_projection_and_rejects_ambiguous_summary_paging() {
-        let client = Arc::new(RecordingWorkspaceClient::new(vec![response(json!({
-            "merge_request_id": "MR-1", "view": "detail", "thread": [],
-            "summary": {"review_status": "approved"},
-            "event_page": {"omitted": false, "has_more": true, "next_after": 9, "limit": 1}
-        }))]));
+        let client = Arc::new(RecordingWorkspaceClient::new(vec![response(read_data(
+            "detail",
+            json!({
+                "summary": {"review_status": "approved"},
+                "event_page": {"omitted": false, "has_more": true, "next_after": 9, "limit": 1}
+            }),
+        ))]));
         let tool = native_merge_request_tools(
             client.clone(),
             MergeRequestFeatureConfig {
@@ -1697,51 +1670,7 @@ mod tests {
     }
 
     #[test]
-    fn native_errors_preserve_backend_rejections_and_unknown_post_dispatch_outcomes() {
-        for (status, code) in [
-            (401, ProtocolErrorCode::PermissionDenied),
-            (403, ProtocolErrorCode::PermissionDenied),
-            (404, ProtocolErrorCode::NotFound),
-            (409, ProtocolErrorCode::InvalidArguments),
-            (422, ProtocolErrorCode::InvalidArguments),
-        ] {
-            assert!(matches!(
-                map_merge_request_tool_error(
-                    ToolError::ExecutionFailed(format!(
-                        "Merge Request API returned HTTP {status}: rejected"
-                    )),
-                    true
-                ),
-                WipOperationError::Protocol(ProtocolError { code: actual, .. }) if actual == code
-            ));
-        }
-        assert!(matches!(
-            map_merge_request_tool_error(
-                ToolError::ExecutionFailed("transport disconnected after dispatch".into()),
-                true
-            ),
-            WipOperationError::OutcomeUnknown(_)
-        ));
-        let invalid_json = Arc::new(RecordingWorkspaceClient::new(vec![WorkspaceResponse {
-            content_type: None,
-            status: 200,
-            body: "not-json".into(),
-        }]));
-        let error = command::execute_value(
-            invalid_json.clone(),
-            command::Command::Read {
-                view: None,
-                merge_request_id: "MR-1".into(),
-                after: None,
-                limit: None,
-            },
-        )
-        .unwrap_err();
-        assert!(matches!(
-            map_merge_request_tool_error(error, false),
-            WipOperationError::OutcomeUnknown(_)
-        ));
-        assert_eq!(invalid_json.requests.lock().unwrap().len(), 1);
+    fn mutation_response_identity_mismatch_is_unknown() {
         assert!(matches!(
             ensure_merge_request_response_identity(
                 &json!({"merge_request_id": "MR-2"}),
@@ -1805,16 +1734,11 @@ mod tests {
                 .await
                 .unwrap_err();
             assert!(
-                error.to_string().contains("denied=true"),
+                error
+                    .to_string()
+                    .contains("authorization denied before dispatch"),
                 "{operation}: {error}"
             );
-            assert!(matches!(
-                map_merge_request_tool_error(error, kind.mutating()),
-                WipOperationError::Protocol(ProtocolError {
-                    code: ProtocolErrorCode::PermissionDenied,
-                    ..
-                })
-            ));
             assert!(client.requests.lock().unwrap().is_empty());
             let auth = client.authorizations.lock().unwrap();
             assert_eq!(auth.len(), 1);
@@ -1838,9 +1762,10 @@ mod tests {
 
     #[tokio::test]
     async fn native_merge_request_rechecks_authority_after_successful_tool_read() {
-        let client = Arc::new(RecordingWorkspaceClient::new(vec![response(
-            json!({"merge_request_id":"MR-1"}),
-        )]));
+        let client = Arc::new(RecordingWorkspaceClient::new(vec![response(read_data(
+            "summary",
+            json!({}),
+        ))]));
         MergeRequestTool {
             client: client.clone(),
             kind: Kind::Show,

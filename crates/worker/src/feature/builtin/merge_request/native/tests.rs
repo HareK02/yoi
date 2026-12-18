@@ -2,7 +2,7 @@
 //! native contracts and domain dispatcher. Only Workspace HTTP is replaced by the existing MR
 //! recording fixture; these tests assert dispatch/authorization, not Backend transaction durability.
 
-use super::super::tests::{RecordingWorkspaceClient, response};
+use super::super::tests::{RecordingWorkspaceClient, open_data, read_data, response};
 use super::*;
 use crate::wip::WipRuntime;
 use wip_protocol::TypeExpr;
@@ -280,8 +280,8 @@ fn native_references_use_the_allocated_namespace_and_reject_identity_spoofing() 
 #[tokio::test]
 async fn inspect_then_invoke_native_open_and_read_reaches_shared_domain() {
     let client = Arc::new(RecordingWorkspaceClient::new(vec![
-        response(json!({"merge_request_id":"MR-1"})),
-        response(json!({"merge_request_id":"MR-1","thread":[]})),
+        response(open_data(json!({}))),
+        response(read_data("detail", json!({}))),
     ]));
     let runtime = runtime(client.clone());
     let collection = inspect_interface(&runtime, "/changes").await;
@@ -453,9 +453,9 @@ async fn native_review_typed_findings_reaches_only_injected_route_and_never_retr
 
 #[tokio::test]
 async fn mr_only_inspect_supplies_reserved_ticket_coordinates_without_observing_ticket() {
-    let client = Arc::new(RecordingWorkspaceClient::new(vec![response(
-        json!({"merge_request_id":"MR-1"}),
-    )]));
+    let client = Arc::new(RecordingWorkspaceClient::new(vec![response(open_data(
+        json!({}),
+    ))]));
     let mut registry = WipMountRegistry::new();
     registry
         .allocate_namespace("ticket", "hidden-cases")
@@ -489,10 +489,10 @@ async fn mr_only_inspect_supplies_reserved_ticket_coordinates_without_observing_
     // from the native Inspect contract; it never observes or invokes the reserved domain.
     let doc = signature
         .lines()
-        .filter_map(|line| line.trim().strip_prefix("/// "))
-        .map(|text| serde_json::from_str::<String>(text).unwrap())
+        .filter_map(|line| line.trim().strip_prefix("* "))
+        .filter_map(|text| serde_json::from_str::<String>(text).ok())
         .find(|text| text.starts_with("Ticket Entry: collection root "))
-        .unwrap();
+        .unwrap_or_else(|| panic!("Ticket Entry coordinate missing from Inspect: {signature}"));
     let encoded = doc
         .strip_prefix("Ticket Entry: collection root ")
         .unwrap()

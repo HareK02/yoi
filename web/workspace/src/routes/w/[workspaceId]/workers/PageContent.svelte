@@ -5,8 +5,9 @@
   import WorkerDriveGrants from '#lib/workspace/drive-grants/WorkerDriveGrants.svelte';
   import { executeWorkerDeletion, deletionErrorNotice, canDeleteSidebarWorker as canDeleteWorker, canRestoreWorker, createRestoreRequest, restoreWorkspaceWorker, restoreNotice, restoreErrorNotice, type RestoreRequest } from '#lib/workspace/sidebar/worker-actions.ts';
   import { workspaceWorkersStore, refreshWorkspaceWorkers } from '#lib/workspace/sidebar/worker-subscription.ts';
-  import { pushWorkspaceAlert } from '#lib/workspace/alerts/store.ts';
+  import { dismissWorkspaceAlert, pushWorkspaceAlert } from '#lib/workspace/alerts/store.ts';
   import { workspaceApiPath } from '#lib/workspace/api/http.ts';
+  import { describeHttpFailure, receiveHttpFailure } from '#lib/workspace/api/http-failure.ts';
   import {
     parseRuntimeCleanupPlan,
     parseWorkerRetentionResponse,
@@ -22,8 +23,10 @@
 
   type PageData = ResolvedPageData<DeferredPageData>;
   type WorkerActionKind = 'restore' | 'pin' | 'delete';
+  type CleanupRefreshAction = 'pin' | 'delete';
 
   let { data }: { data: PageData } = $props();
+  let workspaceId = $derived(data.workspaceId);
   let cleanupPlans = $state<Record<string, RuntimeCleanupPlanResponse>>({});
   let workers = $state<Worker[]>([]);
   let restoreRetries = $state<Record<string, RestoreRequest>>({});
@@ -31,20 +34,34 @@
 
   let lifetime = 0;
   let cleanupEpoch = 0;
+  let workerAccessEpoch = 0;
+  let catalogAccessDenied = $state(false);
+  const pendingActionPlans = new Map<string, CleanupRefreshAction>();
+  const workerActionAlerts = new Set<string>();
   let catalogRefreshing = $state(true);
   let catalogReady = $state(false);
 
   function actionScope() {
-    const id = data.workspaceId;
+    const id = workspaceId;
     const epoch = lifetime;
-    return { workspaceId: id, isCurrent: () => lifetime === epoch && data.workspaceId === id };
+    return { workspaceId: id, isCurrent: () => lifetime === epoch && workspaceId === id };
+  }
+
+  function workerActionScope() {
+    const scope = actionScope();
+    const accessEpoch = workerAccessEpoch;
+    return {
+      ...scope,
+      isCurrent: () => scope.isCurrent() && accessEpoch === workerAccessEpoch && !catalogAccessDenied,
+    };
   }
 
   $effect(() => {
-    const id = data.workspaceId;
+    const id = workspaceId;
     lifetime++;
     cleanupEpoch++;
     busyAction = null;
+    catalogAccessDenied = false;
     restoreRetries = {};
     catalogReady = false;
     const initial = untrack(() => data);
@@ -54,7 +71,7 @@
     let previousRequest: AbortSignal | null | undefined;
     let previousRefreshing: boolean | undefined;
     const scope = actionScope();
-    const unsubscribe = workspaceWorkersStore(id).subscribe((state) => {
+    const unsubscribe = untrack(() => workspaceWorkersStore(id).subscribe((state) => {
       if (!scope.isCurrent()) return;
       const observationChanged = previousRequest !== state.catalogRequest;
       const refreshStarted = state.catalogRefreshing && previousRefreshing !== true;
@@ -69,7 +86,22 @@
         cleanupPlans = {};
         ++cleanupEpoch;
       }
+      if (state.catalogAccessDenied) {
+        if (!catalogAccessDenied) {
+          ++workerAccessEpoch;
+          ++cleanupEpoch;
+          catalogAccessDenied = true;
+          busyAction = null;
+          workers = [];
+          cleanupPlans = {};
+          restoreRetries = {};
+          pendingActionPlans.clear();
+          clearWorkerActionAlerts();
+        }
+        return;
+      }
       if (state.catalogWorkers === null) return;
+      catalogAccessDenied = false;
       catalogReady = true;
       workers = state.catalogWorkers;
       // Subscription overlays stay visible during the GET, but cleanup must wait
@@ -77,14 +109,25 @@
       if (catalogRefreshing || (!catalogChanged && !observationChanged && !refreshCompleted)) return;
       cleanupPlans = {};
       const epoch = ++cleanupEpoch;
-      for (const runtimeId of new Set(state.catalogWorkers.map((worker) => worker.runtime_id))) {
-        void refreshCleanupPlan(runtimeId, scope, epoch).catch(() => {});
+      const runtimeIds = new Set(state.catalogWorkers.map((worker) => worker.runtime_id));
+      for (const runtimeId of pendingActionPlans.keys()) {
+        if (!runtimeIds.has(runtimeId)) pendingActionPlans.delete(runtimeId);
       }
-    });
+      for (const runtimeId of runtimeIds) {
+        const action = pendingActionPlans.get(runtimeId);
+        void refreshCleanupPlan(runtimeId, scope, epoch).catch(() => 'failed').then((result) => {
+          if (!action || !scope.isCurrent() || cleanupEpoch !== epoch) return;
+          pendingActionPlans.delete(runtimeId);
+          if (result === 'failed') notifyActionRefreshFailure(action, 'Cleanup plan');
+        });
+      }
+    }));
     return () => {
       lifetime++;
       cleanupEpoch++;
       unsubscribe();
+      pendingActionPlans.clear();
+      clearWorkerActionAlerts();
     };
   });
 
@@ -100,22 +143,41 @@
     return busyAction !== null;
   }
 
-  function errorMessage(payload: unknown, fallback: string): string {
-    if (payload && typeof payload === 'object') {
-      if ('message' in payload && typeof payload.message === 'string') return payload.message;
-      if ('error' in payload) {
-        const error = payload.error;
-        if (typeof error === 'string') return error;
-        if (error && typeof error === 'object' && 'message' in error && typeof error.message === 'string') return error.message;
-      }
-      if ('diagnostics' in payload && Array.isArray(payload.diagnostics)) {
-        const diagnostic = payload.diagnostics.find(
-          (entry): entry is { message: string } => Boolean(entry) && typeof entry === 'object' && 'message' in entry && typeof entry.message === 'string',
-        );
-        if (diagnostic) return diagnostic.message;
-      }
+  function clearWorkerActionAlerts(): void {
+    for (const id of workerActionAlerts) dismissWorkspaceAlert(id);
+    workerActionAlerts.clear();
+  }
+
+  const notifyWorkerAction: typeof pushWorkspaceAlert = (level, message, options) => {
+    const id = pushWorkspaceAlert(level, message, options);
+    workerActionAlerts.add(id);
+    return id;
+  };
+
+  function notifyActionRefreshFailure(action: CleanupRefreshAction, target: 'Worker list' | 'Cleanup plan'): void {
+    if (action === 'delete') {
+      notifyDeletionRefreshFailure(target, notifyWorkerAction);
+    } else {
+      notifyWorkerAction('warning', 'Reload Workers to check the latest state. Do not repeat the pin change.', {
+        title: `${target} refresh failed`,
+      });
     }
-    return fallback;
+  }
+
+  function invalidateCleanupPlans(): void {
+    cleanupPlans = {};
+    ++cleanupEpoch;
+  }
+
+  async function refreshAfterWorkerAction(action: CleanupRefreshAction, runtimeId: string, scope: ReturnType<typeof actionScope>): Promise<void> {
+    // The next accepted catalog observation owns the plan GET, even if the
+    // subscription replaces the catalog GET started here.
+    pendingActionPlans.set(runtimeId, action);
+    try {
+      await refreshWorkspaceWorkers(scope.workspaceId);
+    } catch {
+      if (scope.isCurrent()) notifyActionRefreshFailure(action, 'Worker list');
+    }
   }
 
   async function refreshCleanupPlan(
@@ -137,8 +199,8 @@
 
   async function restoreWorker(worker: Worker, retry = false): Promise<void> {
     const key = workerKey(worker);
-    if (busyAction || (retry ? !restoreRetries[key] : restoreRetries[key] || !canRestoreWorker(worker))) return;
-    const scope = actionScope();
+    if (catalogAccessDenied || busyAction || (retry ? !restoreRetries[key] : restoreRetries[key] || !canRestoreWorker(worker))) return;
+    const scope = workerActionScope();
     const request = retry ? restoreRetries[key] : createRestoreRequest(worker);
     busyAction = { workerKey: key, kind: 'restore' };
     cleanupPlans = {};
@@ -165,31 +227,48 @@
   }
 
   async function setPinned(worker: Worker, pinned: boolean): Promise<void> {
-    if (busyAction) return;
-    const scope = actionScope();
+    if (catalogAccessDenied || busyAction) return;
+    const scope = workerActionScope();
     busyAction = { workerKey: workerKey(worker), kind: 'pin' };
-    cleanupPlans = {};
-    ++cleanupEpoch;
+    invalidateCleanupPlans();
     try {
-      const response = await fetch(
-        workspaceApiPath(
-          scope.workspaceId,
-          `/runtimes/${encodeURIComponent(worker.runtime_id)}/workers/${encodeURIComponent(worker.worker_id)}/pin`,
-        ),
-        { method: pinned ? 'PUT' : 'DELETE' },
-      );
-      const payload = await response.json().catch(() => null);
+      let result;
+      try {
+        const response = await fetch(
+          workspaceApiPath(
+            scope.workspaceId,
+            `/runtimes/${encodeURIComponent(worker.runtime_id)}/workers/${encodeURIComponent(worker.worker_id)}/pin`,
+          ),
+          { method: pinned ? 'PUT' : 'DELETE' },
+        );
+        if (!scope.isCurrent()) return;
+        if (!response.ok) {
+          const failure = await receiveHttpFailure(response);
+          if (!scope.isCurrent()) return;
+          const legacyRejection = failure.kind === 'legacy_status' && (failure.status === 404 || failure.status === 409);
+          if (legacyRejection || (failure.kind === 'diagnostic' && failure.code === 'host_authorization_denied')) {
+            invalidateCleanupPlans();
+            notifyWorkerAction('error', `${worker.resource_key}: ${describeHttpFailure(failure, 'Worker pin')}`, { title: 'Worker pin change rejected' });
+            return;
+          }
+          throw new Error('Pin response unconfirmed');
+        }
+        result = parseWorkerRetentionResponse(await response.json());
+        if (result.workspace_id !== scope.workspaceId || result.runtime_id !== worker.runtime_id || result.worker_id !== worker.worker_id) {
+          throw new Error('Pin response target mismatch');
+        }
+      } catch {
+        if (scope.isCurrent()) {
+          invalidateCleanupPlans();
+          notifyWorkerAction('error', `${worker.resource_key}: Reload Workers to check the current state. Do not repeat the pin change to verify it.`, { title: 'Worker pin change unconfirmed' });
+        }
+        return;
+      }
       if (!scope.isCurrent()) return;
-      if (!response.ok) throw new Error(errorMessage(payload, response.statusText));
-      parseWorkerRetentionResponse(payload);
-      await refreshWorkspaceWorkers(scope.workspaceId);
-      if (!scope.isCurrent()) return;
-      await refreshCleanupPlan(worker.runtime_id, scope);
-    } catch (error) {
-      if (!scope.isCurrent()) return;
-      pushWorkspaceAlert('error', error instanceof Error ? error.message : 'Worker pin failed', {
-        title: 'Worker pin failed',
-      });
+      invalidateCleanupPlans();
+      const title = result.pinned ? 'Worker pinned' : 'Worker unpinned';
+      notifyWorkerAction('info', `${worker.resource_key}: ${title}. The list updates separately.`, { title });
+      await refreshAfterWorkerAction('pin', worker.runtime_id, scope);
     } finally {
       if (scope.isCurrent()) busyAction = null;
     }
@@ -215,29 +294,24 @@
 
   async function deleteWorker(worker: Worker, candidate: CleanupWorkerCandidate): Promise<void> {
     const plan = cleanupPlans?.[worker.runtime_id];
-    if (!plan || busyAction || !canDeleteCandidate(worker, candidate) || cleanupCandidate(worker) !== candidate) return;
-    const scope = actionScope();
+    if (catalogAccessDenied || !plan || busyAction || !canDeleteCandidate(worker, candidate) || cleanupCandidate(worker) !== candidate) return;
+    const scope = workerActionScope();
     busyAction = { workerKey: workerKey(worker), kind: 'delete' };
-    cleanupPlans = {};
-    ++cleanupEpoch;
+    invalidateCleanupPlans();
     try {
       const outcome = await executeWorkerDeletion(scope.workspaceId, worker, plan, candidate);
       if (!scope.isCurrent()) return;
-      notifyWorkerDeletion(outcome, worker.resource_key);
+      // A subscription can have fetched or installed a plan during the command.
+      // Only observations after this result may restore cleanup eligibility.
+      invalidateCleanupPlans();
+      notifyWorkerDeletion(outcome, worker.resource_key, notifyWorkerAction);
       if ('status' in outcome) return;
-      try {
-        await refreshWorkspaceWorkers(scope.workspaceId);
-      } catch {
-        if (scope.isCurrent()) notifyDeletionRefreshFailure('Worker list');
-        return;
-      }
-      if (!scope.isCurrent()) return;
-      const refreshed = await refreshCleanupPlan(worker.runtime_id, scope).catch(() => 'failed');
-      if (scope.isCurrent() && refreshed === 'failed') notifyDeletionRefreshFailure('Cleanup plan');
+      await refreshAfterWorkerAction('delete', worker.runtime_id, scope);
     } catch (error) {
       if (!scope.isCurrent()) return;
+      invalidateCleanupPlans();
       const notice = deletionErrorNotice(error, worker.resource_key);
-      pushWorkspaceAlert('error', notice.message, { title: notice.title });
+      notifyWorkerAction('error', notice.message, { title: notice.title });
     } finally {
       if (scope.isCurrent()) busyAction = null;
     }
@@ -284,7 +358,9 @@
     <a class="section-action" href={`/w/${data.workspaceId}/workers/new`}>New Worker</a>
   </header>
 
-  {#if !catalogReady && data.workersError}
+  {#if catalogAccessDenied}
+    <p class="section-state error">You do not have access to the Worker list.</p>
+  {:else if !catalogReady && data.workersError}
     <p class="section-state error">{data.workersError}</p>
   {:else if !catalogReady && !data.workers}
     <p class="section-state">Loading Workers…</p>
