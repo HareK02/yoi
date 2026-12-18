@@ -2,11 +2,15 @@
 import { cleanup, fireEvent, render, screen } from "@testing-library/svelte";
 import { afterEach, expect, test, vi } from "vitest";
 import AdditionCodeIssuer from "./AdditionCodeIssuer.svelte";
-import { authUser, whoamiPayload } from "./api.test-fixtures.ts";
+import { authDenial, authUser, whoamiPayload } from "./api.test-fixtures.ts";
 
 const path = "/api/auth/passkeys/addition-code";
 const confirmed = "Code revoked. Existing passkeys and sessions are unchanged.";
 const unknown = /The result could not be confirmed/;
+const owner = {
+  ...authUser,
+  authenticationReference: "fixture-authentication",
+};
 const destination = "https://example.test";
 
 afterEach(() => {
@@ -64,7 +68,7 @@ test.each(["503", "response-lost", "400", "403", "new-session"] as const)(
     );
     vi.stubGlobal("fetch", fetcher);
     const { container } = render(AdditionCodeIssuer, {
-      owner: authUser,
+      owner,
       verify: async () => {},
     });
     container.querySelector("details")!.open = true;
@@ -97,6 +101,78 @@ test.each(["503", "response-lost", "400", "403", "new-session"] as const)(
     expect(screen.queryByText(confirmed) !== null).toBe(scenario === "503");
     expect(screen.queryByRole("button", { name: "Revoke active code" }))
       .toBeNull();
+    expect(writes).toBe(1);
+  },
+);
+
+test.each(
+  [
+    ["lost", false],
+    ["lost", true],
+    ["rejected", false],
+    ["rejected", true],
+  ] as const,
+)(
+  "%s: refresh preserves the notice only for the same session (changed=%s)",
+  async (outcome, changed) => {
+    let reference = owner.authenticationReference;
+    let reads = 0;
+    let writes = 0;
+    vi.stubGlobal("fetch", async (input: string, init: RequestInit) => {
+      if (input === "/api/auth/whoami") {
+        return Response.json({
+          ...whoamiPayload({ ...authUser, auth_method: "browser_session" }),
+          authentication_reference: reference,
+        });
+      }
+      if (input === `${path}/revoke` && init.method === "POST") {
+        writes++;
+        if (outcome === "lost") throw new TypeError("Fixture response lost");
+        return Response.json(authDenial("passkey_activation_required"), {
+          status: 400,
+        });
+      }
+      if (input !== path || init.method !== "GET") {
+        throw new Error("Unexpected request");
+      }
+      reads++;
+      return Response.json({
+        user: authUser,
+        public_urls: [destination],
+        active: writes === 0
+          ? {
+            issuance_id: "fixture-code",
+            target_origin: destination,
+            expires_at: "2099-01-01T00:00:00Z",
+          }
+          : null,
+      });
+    });
+    const { container } = render(AdditionCodeIssuer, {
+      owner,
+      verify: async () => {},
+    });
+    container.querySelector("details")!.open = true;
+    await fireEvent.click(
+      await screen.findByRole("button", { name: "Revoke active code" }),
+    );
+    const notice = outcome === "lost"
+      ? unknown
+      : /revocation request was rejected/;
+    await screen.findByText(notice);
+    if (changed) reference = "fixture-next-session";
+    await fireEvent.click(
+      screen.getByRole("button", { name: "Refresh code status" }),
+    );
+    if (changed) {
+      await screen.findByText(/signed-in account or session changed/);
+      expect(screen.queryByText(notice)).toBeNull();
+    } else {
+      await screen.findByRole("button", { name: "Generate addition code" });
+      expect(screen.getByText(notice)).toBeTruthy();
+    }
+    expect(screen.queryByText(confirmed)).toBeNull();
+    expect(reads).toBe(changed ? 1 : 2);
     expect(writes).toBe(1);
   },
 );

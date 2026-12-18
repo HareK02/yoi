@@ -1,15 +1,15 @@
 <script lang="ts">
   import { onMount } from 'svelte';
   import type { AuthUser } from './model.ts';
-  import { AdditionCodeError, issueAdditionCode, loadAdditionCodeStatus, revokeAdditionCode, type CodeStatus, type IssuedCode } from './addition-code.ts';
-  let { owner, disabled = false, verify }: { owner: AuthUser; disabled?: boolean; verify: () => Promise<void> } = $props();
+  import { AdditionCodeError, issueAdditionCode, loadAdditionCodeStatus, revokeAdditionCode, type AdditionCodeOwner, type CodeStatus, type IssuedCode } from './addition-code.ts';
+  let { owner, disabled = false, verify }: { owner: AuthUser & AdditionCodeOwner; disabled?: boolean; verify: () => Promise<void> } = $props();
   let codeStatus = $state<CodeStatus | null>(null);
   let issued = $state<IssuedCode | null>(null);
   let destination = $state('');
   let pending = $state<'status' | 'issue' | 'revoke' | null>(null);
   let busy = $derived(pending !== null);
   let error = $state('');
-  let revocation = $state<Awaited<ReturnType<typeof revokeAdditionCode>> | 'rejected' | 'unconfirmed' | null>(null);
+  let revocation = $state<'revoked' | 'inactive' | 'rejected' | 'unconfirmed' | null>(null);
   let show = $state(false);
   let needsVerification = $state(false);
   let controller: AbortController | null = null;
@@ -17,13 +17,14 @@
   async function run(action: 'load' | 'issue' | 'revoke') {
     if (busy || (disabled && action !== 'load')) return;
     const current = ++serial;
+    const session = owner;
     const abort = new AbortController(); controller = abort;
     pending = action === 'load' ? 'status' : action;
     error = ''; issued = null; show = false;
     if (action !== 'load') revocation = null;
     try {
       if (action === 'issue') {
-        const result = await issueAdditionCode(owner, destination, abort.signal);
+        const result = await issueAdditionCode(session, destination, abort.signal);
         if (current !== serial) return;
         issued = result;
         if (codeStatus) codeStatus = { ...codeStatus, active: { issuance_id: result.issuance_id, target_origin: result.target_origin, expires_at: result.expires_at } };
@@ -34,13 +35,12 @@
         const active = codeStatus?.active;
         if (!active) return;
         codeStatus = null;
-        const result = await revokeAdditionCode(owner, active.issuance_id, abort.signal);
+        const revoked = await revokeAdditionCode(session, active.issuance_id, abort.signal);
         if (current !== serial) return;
-        revocation = result;
+        revocation = revoked ? 'revoked' : 'inactive';
         pending = 'status';
       }
-      const reference = revocation && typeof revocation === 'object' ? revocation.authenticationReference : undefined;
-      const status = await loadAdditionCodeStatus(owner, abort.signal, reference);
+      const status = await loadAdditionCodeStatus(session, abort.signal);
       if (current !== serial) return;
       codeStatus = status;
       if (!status.public_urls.includes(destination)) destination = '';
@@ -83,7 +83,7 @@
     {:else if revocation === 'unconfirmed'}
       <p role="alert" class="error">The result could not be confirmed. Refresh code status to see the current state, not to confirm revocation. Do not repeat an uncertain request.</p>
     {:else if revocation}
-      <p role="status">{revocation.revoked ? 'Code revoked. Existing passkeys and sessions are unchanged.' : 'That code was no longer active.'}</p>
+      <p role="status">{revocation === 'revoked' ? 'Code revoked. Existing passkeys and sessions are unchanged.' : 'That code was no longer active.'}</p>
     {/if}
     {#if error}<p role="alert" class="error">{error}</p>{/if}
     {#if pending}<p role="status">{pending === 'status' ? 'Checking code status…' : 'Checking code operation…'}</p>{/if}

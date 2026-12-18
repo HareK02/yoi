@@ -901,3 +901,81 @@ test("Account identity verification rejects a different selected owner without i
   expect(posted(fetcher).some(entry => entry.path === "/api/auth/passkeys/addition-code")).toBe(false);
   expect(posted(fetcher).find(entry => entry.path === "/api/auth/passkeys/login/options")?.body).toEqual({ browser_origin: window.location.origin });
 });
+
+test.each(["success", "failure", "pending", "same-session"] as const)(
+  "Account refresh scopes the revocation display to its session (%s)",
+  async (scenario) => {
+    const path = "/api/auth/passkeys/addition-code";
+    const notice = "Code revoked. Existing passkeys and sessions are unchanged.";
+    const statusError = /Could not refresh code status/;
+    const followup = gate<Response>();
+    const started = gate<AbortSignal>();
+    let reference = "fixture-authentication";
+    let reads = 0;
+    let writes = 0;
+    let keyReads = 0;
+    vi.stubGlobal("fetch", async (input: string, init: RequestInit) => {
+      if (input === "/api/auth/whoami") {
+        return Response.json({
+          actor: { ...authUser, auth_method: "browser_session" },
+          authentication_reference: reference,
+          session: { kind: "authenticated", expires_at: "2099-01-01T00:00:00Z" },
+        });
+      }
+      if (input === "/api/auth/passkeys") {
+        keyReads++;
+        return Response.json({ user: authUser, keys: [] });
+      }
+      if (input === `${path}/revoke` && init.method === "POST") {
+        writes++;
+        return Response.json({ revoked: true });
+      }
+      if (input !== path || init.method !== "GET") throw new Error("Unexpected request");
+      if (++reads === 2 && scenario !== "success") {
+        started.resolve(init.signal!);
+        return followup.promise;
+      }
+      return Response.json({
+        user: authUser,
+        public_urls: ["https://example.test"],
+        active: writes === 0
+          ? { issuance_id: "fixture-code", target_origin: "https://example.test", expires_at: "2099-01-01T00:00:00Z" }
+          : null,
+      });
+    });
+    const { container } = render(Account);
+    await screen.findByText("No registered keys were returned for this account.");
+    const oldIssuer = container.querySelector<HTMLDetailsElement>("details.code-issuer")!;
+    oldIssuer.open = true;
+    await fireEvent.click(await screen.findByRole("button", { name: "Revoke active code" }));
+    await screen.findByText(notice);
+    if (scenario === "success") {
+      await screen.findByRole("button", { name: "Generate addition code" });
+    } else if (scenario !== "pending") {
+      followup.resolve(new Response(null, { status: 503 }));
+      await screen.findByText(statusError);
+    }
+    const activeSignal = scenario === "pending" ? await started.promise : undefined;
+    if (scenario !== "same-session") reference = "fixture-next-session";
+    await fireEvent.click(screen.getByRole("button", { name: "Refresh session" }));
+    if (scenario === "same-session") {
+      await waitFor(() => expect(keyReads).toBe(2));
+      expect(oldIssuer.isConnected).toBe(true);
+      expect(screen.getByText(notice)).toBeTruthy();
+      expect(screen.getByText(statusError)).toBeTruthy();
+      expect(reads).toBe(2);
+    } else {
+      await waitFor(() => expect(oldIssuer.isConnected).toBe(false));
+      if (activeSignal) {
+        expect(activeSignal.aborted).toBe(true);
+        followup.resolve(new Response(null, { status: 503 }));
+      }
+      container.querySelector<HTMLDetailsElement>("details.code-issuer")!.open = true;
+      await screen.findByRole("button", { name: "Generate addition code" });
+      expect(screen.queryByText(notice)).toBeNull();
+      expect(screen.queryByText(statusError)).toBeNull();
+      expect(reads).toBe(3);
+    }
+    expect(writes).toBe(1);
+  },
+);

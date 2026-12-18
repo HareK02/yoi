@@ -21,6 +21,7 @@ const meta = {
   expires_at: "2099-01-01T00:00:00Z",
 };
 const issued = { user: authUser, ...meta, code: "synthetic-secret-only" };
+const owner = { ...authUser, authenticationReference: "fixture-authentication" };
 const whoami = () =>
   whoamiPayload({ ...authUser, auth_method: "browser_session" });
 function equal(a: unknown, b: unknown) {
@@ -83,14 +84,14 @@ Deno.test("addition code owner mutations bind live identity, use dedicated paths
     }, async () => {
       const signal = new AbortController().signal;
       if (action === "issue") {
-        equal(await issueAdditionCode(authUser, target, signal), issued);
+        equal(await issueAdditionCode(owner, target, signal), issued);
       } else if (action === "revoke") {
         equal(
-          await revokeAdditionCode(authUser, meta.issuance_id, signal),
-          { revoked: true, authenticationReference: "fixture-authentication" },
+          await revokeAdditionCode(owner, meta.issuance_id, signal),
+          true,
         );
       } else {equal(
-          (await loadAdditionCodeStatus(authUser, signal)).active,
+          (await loadAdditionCodeStatus(owner, signal)).active,
           meta,
         );}
       equal(calls.map((c) => c.path), [
@@ -147,7 +148,7 @@ Deno.test("addition code issuance with changed owner or session never exposes re
       );
     }, async () => {
       await reject(
-        issueAdditionCode(authUser, target, controller.signal),
+        issueAdditionCode(owner, target, controller.signal),
         mode === "before" || mode === "after"
           ? "session-changed"
           : "unconfirmed",
@@ -169,7 +170,7 @@ Deno.test("addition code issuance distinguishes recent-auth denial and unknown o
       );
     }, async () => {
       await reject(
-        issueAdditionCode(authUser, target, new AbortController().signal),
+        issueAdditionCode(owner, target, new AbortController().signal),
         mode === "fresh" ? "recent-auth" : "unconfirmed",
       );
       equal(calls, 1);
