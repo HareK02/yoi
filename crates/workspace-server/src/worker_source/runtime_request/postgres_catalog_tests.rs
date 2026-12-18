@@ -1,4 +1,8 @@
-use tokio_postgres::{Config, config::Host};
+//! Isolated catalog tests using the product PostgreSQL store and private
+//! PostgreSQL 17 fixture (`.#postgresql-test`). Tests that use the server are
+//! opt-in; no running product catalog or external Repository is needed.
+
+use tokio_postgres::{Config, GenericClient, config::Host};
 use uuid::Uuid;
 
 use super::pg_fixture::PgFixture;
@@ -12,6 +16,18 @@ use crate::{
 };
 
 const CATALOG_ID: Uuid = Uuid::from_u128(1);
+const BOOTSTRAP_TABLES: [&str; 10] = [
+    "workspaces",
+    "repositories",
+    "workspace_create_operations",
+    "workspace_signing_identities",
+    "workspace_signing_identity_audit",
+    "subjektiv_memory_settings",
+    "workspace_resource_key_counters",
+    "workspace_config_trees",
+    "workspace_config_entries",
+    "workspace_config_tree_history",
+];
 
 fn endpoint(config: &Config, catalog_id: Uuid) -> CatalogEndpoint<'_> {
     let [Host::Unix(socket_dir)] = config.get_hosts() else {
@@ -323,19 +339,7 @@ async fn workspace_bootstrap_rolls_back_atomically_and_replays_reserved_identity
         create(&catalog, request.clone(), "owner").await,
         Err(Error::DbExecutorUnavailable)
     ));
-    let tables = [
-        "workspaces",
-        "repositories",
-        "workspace_create_operations",
-        "workspace_signing_identities",
-        "workspace_signing_identity_audit",
-        "subjektiv_memory_settings",
-        "workspace_resource_key_counters",
-        "workspace_config_trees",
-        "workspace_config_entries",
-        "workspace_config_tree_history",
-    ];
-    for table in tables {
+    for table in BOOTSTRAP_TABLES {
         let row = db
             .client
             .query_one(&format!("SELECT COUNT(*) FROM {table}"), &[])
@@ -478,6 +482,138 @@ async fn workspace_bootstrap_rolls_back_atomically_and_replays_reserved_identity
             .unwrap()
             .is_empty()
     );
+    fixture.stop();
+}
+
+async fn workspace_replay_snapshot(db: &impl GenericClient) -> Vec<(&'static str, String)> {
+    let mut snapshot = Vec::new();
+    for table in BOOTSTRAP_TABLES.into_iter().chain([
+        "workspace_signing_identity_provisioning_operations",
+        "workspace_members",
+    ]) {
+        let row = db
+            .query_one(
+                &format!(
+                    "SELECT COALESCE(jsonb_agg(to_jsonb(r) ORDER BY to_jsonb(r)), '[]'::jsonb)::text
+                     FROM {table} r"
+                ),
+                &[],
+            )
+            .await
+            .unwrap();
+        snapshot.push((table, row.get(0)));
+    }
+    snapshot
+}
+
+#[tokio::test]
+#[ignore = "requires the pinned PostgreSQL 17 distribution; run via nix shell .#postgresql-test"]
+async fn workspace_create_replay_rechecks_access_after_workspace_lock_wait() {
+    use std::sync::Arc;
+
+    use server_api::{InitialRepositoryIntent, WorkspaceCreateRequest};
+
+    use super::{activation::wait_in_statement, pid};
+    use crate::workspace_signing_identity::InMemoryWorkspaceSigningMaterialStore;
+
+    let mut fixture = PgFixture::start().await;
+    let config = fixture.config();
+    let catalog =
+        PostgresCatalog::open(endpoint(&config, CATALOG_ID), OpenCatalog::InitializeEmpty)
+            .await
+            .unwrap();
+    let db = PgSession::connect(&config).await.unwrap();
+    db.client
+        .batch_execute(
+            "SET search_path = yoi_catalog;
+         INSERT INTO accounts VALUES
+           ('creator', 'user', 'fixture-creator', 'Creator', '1', '1'),
+           ('successor', 'user', 'fixture-successor', 'Successor', '1', '1');
+         INSERT INTO users VALUES
+           ('creator-user', 'creator', 'fixture-creator', 'Creator', '1', '1'),
+           ('successor-user', 'successor', 'fixture-successor', 'Successor', '1', '1');",
+        )
+        .await
+        .unwrap();
+    let materials = Arc::new(InMemoryWorkspaceSigningMaterialStore::default());
+    let request = WorkspaceCreateRequest {
+        operation_key: "replay-current-access".into(),
+        display_name: "Original".into(),
+        repository: Some(InitialRepositoryIntent {
+            repository_key: "first".into(),
+            uri: "https://example.test/org/repo".into(),
+            default_ref: None,
+        }),
+    };
+    let replay = || catalog.create_workspace(request.clone(), "creator".into(), materials.clone());
+    let created = replay().await.unwrap();
+    assert!(!created.replayed);
+    let id = &created.workspace.workspace_id;
+    let initial_time = db.client.query_one(
+        "SELECT created_at, provisioned_at, updated_at FROM workspace_signing_identities WHERE workspace_id = $1",
+        &[id],
+    ).await.unwrap();
+    for i in 0_usize..3 {
+        assert_eq!(
+            initial_time.get::<_, &str>(i),
+            created.workspace.created_at.as_str()
+        );
+    }
+
+    let mut gate = PgSession::connect(&config).await.unwrap();
+    gate.client
+        .batch_execute("SET search_path = yoi_catalog")
+        .await
+        .unwrap();
+    let gate_pid = pid(&gate.client).await;
+    let deny_after = async |gate: &mut tokio_postgres::Client, update: &str| {
+        let waiter = catalog.authority().backend_pid().await.unwrap();
+        let tx = gate.transaction().await.unwrap();
+        assert_eq!(tx.execute(update, &[id]).await.unwrap(), 1);
+        let before = workspace_replay_snapshot(&tx).await;
+        let replay = replay();
+        tokio::pin!(replay);
+        tokio::select! {
+            _ = &mut replay => panic!("create replay bypassed the Workspace lock"),
+            () = wait_in_statement(&db.client, waiter, gate_pid, "%FROM workspaces%FOR SHARE%") => {},
+        }
+        tx.commit().await.unwrap();
+        assert!(matches!(
+            replay.await,
+            Err(Error::WorkspacePermissionDenied(_))
+        ));
+        let after = workspace_replay_snapshot(&db.client).await;
+        for ((table, before), (_, after)) in before.into_iter().zip(after) {
+            assert!(before == after, "denied replay changed {table}");
+        }
+    };
+    // Synthetic authority changes only: no transfer or deletion workflow.
+    deny_after(&mut gate.client, "UPDATE workspaces SET owner_account_id = 'successor', display_name = 'Current' WHERE workspace_id = $1").await;
+
+    // The original caller can still replay if explicitly granted membership.
+    db.client.execute("INSERT INTO workspace_members (workspace_id, account_id, membership_key) VALUES ($1, 'creator', 'fixture-grant')", &[id]).await.unwrap();
+    db.client
+        .execute(
+            "UPDATE repositories SET default_ref = 'refs/heads/current' WHERE workspace_id = $1",
+            &[id],
+        )
+        .await
+        .unwrap();
+    let current = replay().await.unwrap();
+    assert!(current.replayed);
+    assert_eq!(&current.workspace.workspace_id, id);
+    assert_eq!(current.workspace.owner_account_id, "successor");
+    assert_eq!(current.workspace.display_name, "Current");
+    assert_eq!(
+        current.repository.unwrap().default_ref.as_deref(),
+        Some("refs/heads/current")
+    );
+
+    deny_after(
+        &mut gate.client,
+        "UPDATE workspaces SET state = 'deleting' WHERE workspace_id = $1",
+    )
+    .await;
     fixture.stop();
 }
 

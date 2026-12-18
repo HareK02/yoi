@@ -17,7 +17,6 @@
 
 use std::sync::Arc;
 
-use chrono::{SecondsFormat, Utc};
 use sha2::{Digest, Sha256};
 use uuid::Uuid;
 
@@ -27,6 +26,7 @@ use server_api::{RepositoryObservedStatus, RepositorySource};
 use crate::repository_source::{parse_repository_source, repository_source_fingerprint};
 use crate::store::{
     ControlPlaneStore, RepositoryRecord, WorkspaceBootstrapRecord, WorkspaceRecord,
+    WorkspaceSigningIdentityActivation,
 };
 use crate::workspace_signing_identity::{
     WorkspaceSigningIdentityService, WorkspaceSigningMaterialStore,
@@ -117,7 +117,7 @@ impl WorkspaceCatalogService {
                 &intent.proposed_workspace_id,
                 &intent.owner_account_id,
             )?;
-        let bootstrap = intent.into_bootstrap(signing_identity.workspace_id.clone());
+        let bootstrap = intent.into_bootstrap(&signing_identity);
         let result = self.store.create_workspace_bootstrap(
             &bootstrap,
             &signing_identity,
@@ -199,7 +199,10 @@ impl WorkspaceCreateIntent {
         })
     }
 
-    pub(crate) fn into_bootstrap(self, workspace_id: String) -> WorkspaceBootstrapRecord {
+    pub(crate) fn into_bootstrap(
+        self,
+        signing: &WorkspaceSigningIdentityActivation,
+    ) -> WorkspaceBootstrapRecord {
         let Self {
             operation_key,
             fingerprint,
@@ -208,7 +211,10 @@ impl WorkspaceCreateIntent {
             repository_intent,
             ..
         } = self;
-        let now = Utc::now().to_rfc3339_opts(SecondsFormat::Millis, true);
+        let workspace_id = signing.workspace_id.clone();
+        // Workspace and signing identity become visible together. Use one
+        // initial timestamp so the signing update cannot predate its creation.
+        let now = &signing.provisioned_at;
         WorkspaceBootstrapRecord {
             operation_key,
             request_fingerprint: fingerprint,
@@ -233,7 +239,7 @@ impl WorkspaceCreateIntent {
                     observed_status: RepositoryObservedStatus::Unverified,
                     observed_at: None,
                     created_at: now.clone(),
-                    updated_at: now,
+                    updated_at: now.clone(),
                 },
             ),
         }
@@ -292,6 +298,7 @@ mod tests {
         InMemoryWorkspaceSigningMaterialStore, WorkspaceSigningMaterialStore,
         WorkspaceSigningPrivateMaterial, identity_error,
     };
+    use chrono::{SecondsFormat, Utc};
     use server_api::RepositorySourceKind;
 
     struct FailFirstMaterialWrite {
@@ -634,13 +641,13 @@ mod tests {
         assert_eq!(store.list_workspaces().unwrap().len(), 1);
         assert!(store.list_repositories(id).unwrap().is_empty());
         assert!(store.load_workspace_config(id).unwrap().is_some());
+        let identity = store.get_workspace_signing_identity(id).unwrap().unwrap();
+        assert_eq!(identity.state, "active");
+        assert_eq!(identity.created_at, results[0].workspace.created_at);
+        assert_eq!(identity.updated_at, identity.created_at);
         assert_eq!(
-            store
-                .get_workspace_signing_identity(id)
-                .unwrap()
-                .unwrap()
-                .state,
-            "active"
+            identity.provisioned_at.as_deref(),
+            Some(identity.created_at.as_str())
         );
         let counters = store.with_conn(|conn| {
             let mut query = conn.prepare("SELECT resource_kind, next_sequence FROM workspace_resource_key_counters WHERE workspace_id = ?1 ORDER BY resource_kind")?;

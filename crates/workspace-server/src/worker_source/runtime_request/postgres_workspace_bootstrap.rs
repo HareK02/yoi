@@ -11,7 +11,7 @@ use uuid::Uuid;
 
 use super::{
     catalog::{PostgresCatalog, read_workspace},
-    membership::lock_identities,
+    membership::{lock_identities, workspace_access_in_transaction},
     unavailable,
 };
 use crate::{
@@ -47,7 +47,6 @@ impl PostgresCatalog {
             .pool()
             .transact(async |tx| reserve(tx, &proposed).await)
             .await?;
-        let workspace_id = reservation.workspace_id.clone();
         let reservation_key = reservation.operation_key.clone();
         let signing = tokio::task::spawn_blocking(move || {
             prepare_signing_material(materials.as_ref(), &reservation)
@@ -56,7 +55,7 @@ impl PostgresCatalog {
         .map_err(|_| {
             Error::Store("Workspace signing material preparation did not finish".into())
         })??;
-        let record = intent.into_bootstrap(workspace_id);
+        let record = intent.into_bootstrap(&signing);
         self.pool()
             .transact(async |tx| bootstrap(tx, record, &signing, &reservation_key).await)
             .await
@@ -219,15 +218,14 @@ async fn bootstrap(
         if row.try_get::<_, &str>(1).map_err(unavailable)? != workspace.workspace_id {
             return Err(inconsistent_reservation());
         }
-        // As with other protected operations, take Workspace before account/user
-        // locks. Replay observes the current Workspace and Repository, not snapshots.
-        let current = tx.query_opt(
-            "SELECT workspace_id, owner_account_id, display_name, state, created_at, updated_at
-             FROM workspaces WHERE workspace_id = $1 FOR SHARE",
-            &[&workspace.workspace_id],
-        ).await.map_err(unavailable)?
-            .ok_or_else(|| Error::Store("Workspace create replay lacks its Workspace".into()))?;
-        require_active_owner(tx, &workspace.owner_account_id).await?;
+        // The reservation proves an exact request, not continuing access.
+        // Replay returns current data; hold the Workspace and identity locks
+        // from the authority check through the reads and commit.
+        if !workspace_access_in_transaction(tx, &workspace.workspace_id, &reservation.actor_account_id)
+            .await?
+        {
+            return Err(Error::WorkspacePermissionDenied("Workspace access required".into()));
+        }
         if reservation.state != "completed" {
             return Err(Error::Store(
                 "Workspace create replay lacks completed signing identity provisioning evidence".into(),
@@ -246,6 +244,11 @@ async fn bootstrap(
             ));
         }
         validate_config(tx, &workspace.workspace_id).await?;
+        let current = tx.query_one(
+            "SELECT workspace_id, owner_account_id, display_name, state, created_at, updated_at
+             FROM workspaces WHERE workspace_id = $1",
+            &[&workspace.workspace_id],
+        ).await.map_err(unavailable)?;
         let repository = match &record.repository {
             Some(initial) => read_repository(tx, &workspace.workspace_id, &initial.repository_key).await?,
             None => None,
