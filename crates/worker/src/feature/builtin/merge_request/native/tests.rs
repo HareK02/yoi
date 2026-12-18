@@ -489,10 +489,10 @@ async fn mr_only_inspect_supplies_reserved_ticket_coordinates_without_observing_
     // from the native Inspect contract; it never observes or invokes the reserved domain.
     let doc = signature
         .lines()
-        .filter_map(|line| line.trim().strip_prefix("/// "))
-        .map(|text| serde_json::from_str::<String>(text).unwrap())
+        .filter_map(|line| line.trim().strip_prefix("* "))
+        .filter_map(|text| serde_json::from_str::<String>(text).ok())
         .find(|text| text.starts_with("Ticket Entry: collection root "))
-        .unwrap();
+        .unwrap_or_else(|| panic!("Ticket Entry coordinate missing from Inspect: {signature}"));
     let encoded = doc
         .strip_prefix("Ticket Entry: collection root ")
         .unwrap()
