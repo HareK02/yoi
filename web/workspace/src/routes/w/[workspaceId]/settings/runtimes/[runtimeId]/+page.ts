@@ -48,12 +48,20 @@ const loadDetail = deferPage(
       actor: session.kind === "ready" ? session.value.actor : null,
       runtimeDetail: detail.data,
       runtimeDetailError: detail.error,
+      runtimeDetailDenied: detail.status === 401 || detail.status === 403,
     };
   },
 );
 
 // 親の認証・権限取得を含む読取全体の開始時点（SSRなしの同一ページ内）。
-export const load = (event: Parameters<PageLoad>[0]) => ({
-  readStarted: performance.now(),
-  ...loadDetail(event),
-});
+export const load = (event: Parameters<PageLoad>[0]) => {
+  const readStarted = performance.now();
+  const detail = loadDetail(event);
+  return {
+    readStarted,
+    ...detail,
+    deferredRuntimeManagementDenial: detail.deferredPage.then(
+      (result) => result.ok && result.data.runtimeDetailDenied,
+    ),
+  };
+};

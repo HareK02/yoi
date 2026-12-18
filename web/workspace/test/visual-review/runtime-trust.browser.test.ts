@@ -89,6 +89,7 @@ Deno.test("Runtime trust distinguishes conflict and fresh reads", async () => {
         ["confirmed-revoke-mobile", 390, "dark"],
         ["revoke-session-lost", 768, "dark"],
         ["revoke-read-failed", 390, "light"],
+        ["revoke-read-parent-fault", 768, "light"],
         ["revoke-read-retired", 768, "dark"],
         ["revoke-read-successor", 1440, "light"],
         ["revoke-response-lost", 390, "dark"],
@@ -150,6 +151,8 @@ Deno.test("Runtime trust distinguishes conflict and fresh reads", async () => {
         scenario === "revoke-session-lost";
       const losingSession = scenario === "revoke-session-lost";
       const revokeRead = scenario.startsWith("revoke-read-");
+      const revokeParentFault = scenario === "revoke-read-parent-fault";
+      let parentRecovered = false;
       const lostResponse = scenario.startsWith("revoke-response-lost");
       const lostOverlap = scenario === "revoke-response-lost-overlap";
       const revokeProblem = scenario === "revoke-problem";
@@ -350,6 +353,7 @@ Deno.test("Runtime trust distinguishes conflict and fresh reads", async () => {
           return route.fulfill({ json });
         }
         if (url.pathname.endsWith("/workspace") && writes.length) {
+          if (revokeParentFault && !parentRecovered) return route.fulfill({ status: 503, body: "fixture parent unavailable" });
           if (
             scenario === "denied" || (verifying && scenario === "during-denied")
           ) {
@@ -436,6 +440,7 @@ Deno.test("Runtime trust distinguishes conflict and fresh reads", async () => {
           json.trust_key.fingerprint = fingerprint;
           return route.fulfill({ json });
         }
+        if (read > 1 && revokeParentFault) return route.fulfill({ json: revokedDetail() });
         if (read === 2 && revokeRead) {
           await earlier.promise;
           if (scenario === "revoke-read-failed") {
@@ -911,6 +916,19 @@ Deno.test("Runtime trust distinguishes conflict and fresh reads", async () => {
           assertEquals((await writing).postDataJSON(), {
             expected_binding_id: "binding-3",
           });
+          if (revokeParentFault) {
+            await page.getByText("Workspace details could not be loaded").waitFor();
+            assertEquals(await receipt.count(), 0);
+            assertEquals(await button("Test").count(), 0);
+            parentRecovered = true;
+            await page.getByRole("button", { name: "Retry", exact: true }).click();
+            await receipt.waitFor();
+            await region.getByText("revoked", { exact: true }).first().waitFor();
+            assertEquals(reads, 3);
+            assertEquals(writes, [`DELETE ${revokePath}`]);
+            await capture("parent-recovery");
+            continue;
+          }
           if (lostOverlap) {
             await refresh();
             await reading;

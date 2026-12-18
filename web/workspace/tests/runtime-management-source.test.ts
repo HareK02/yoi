@@ -56,7 +56,7 @@ Deno.test("Runtime registration presents the complete multi-Workspace trust sequ
     const token of [
       "1. Trust this Workspace on the Runtime",
       "Provision Workspace identity",
-      "provisionSigningIdentityForRuntimeSettings(data.workspaceId)",
+      "provisionSigningIdentityForRuntimeSettings(operation.scope.workspaceId)",
       "Existing Workspace trust entries are preserved.",
       "--fs-root",
       "--fs-runtime-dir",

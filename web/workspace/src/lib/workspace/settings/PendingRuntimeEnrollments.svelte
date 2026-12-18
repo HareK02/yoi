@@ -5,11 +5,17 @@
   import { RuntimeControlHttpError } from '#lib/workspace/failure/runtime-control.ts';
   import { previewRuntimePublicKeyFingerprint } from '#lib/workspace/api/runtime-management.ts';
 
-  let { workspaceId, hasAccess, onAccessDenied, onDecision }: {
+  import { enrollmentReceipts } from './runtime-enrollment-receipts.svelte.ts';
+
+  const localReceipts = enrollmentReceipts();
+  let { workspaceId, hasAccess, onAccessDenied, onDecision, visible = true, receipts = localReceipts, ownsReceipts }: {
     workspaceId: string;
     hasAccess: () => boolean;
     onAccessDenied: () => void;
     onDecision: () => void;
+    visible?: boolean;
+    receipts?: ReturnType<typeof enrollmentReceipts>;
+    ownsReceipts?: () => boolean;
   } = $props();
   let rows = $state<{ enrollment: RuntimeEnrollment; fingerprint: string }[]>([]);
   let loading = $state(true);
@@ -20,7 +26,6 @@
   let notice = $state<string | null>(null);
   let needsRefresh = $state(false);
   let unconfirmedEnrollment: string | null = null;
-  const settledIds = new Set<string>();
   let scopeGeneration = 0;
   let refreshGeneration = 0;
   let activeWorkspace: string | null = null;
@@ -30,7 +35,7 @@
 
   function clearObservations() {
     rows = [];
-    settledIds.clear();
+    if (receipts === localReceipts) localReceipts.clear();
     notice = null;
     unconfirmedEnrollment = null;
     activeDecision = null;
@@ -44,6 +49,7 @@
     // Fence local results immediately and withdraw the shared owner UI without
     // forwarding the response body or any error message.
     scopeGeneration += 1;
+    receipts.clear();
     clearObservations();
     onAccessDenied();
   }
@@ -85,7 +91,7 @@
         fingerprint: await previewRuntimePublicKeyFingerprint(enrollment.intent.public_bundle.public_key),
       })));
       if (!currentRead()) return;
-      rows = next.filter((row) => !settledIds.has(row.enrollment.enrollment_id));
+      rows = next.filter((row) => !receipts.has(row.enrollment.enrollment_id));
       if (unconfirmedEnrollment) {
         notice = next.some((row) => row.enrollment.enrollment_id === unconfirmedEnrollment)
           ? 'Pending list refreshed. Review the enrollment before deciding again.'
@@ -116,7 +122,7 @@
   }
 
   async function decide(enrollment: RuntimeEnrollment, decision: RuntimeEnrollmentDecision): Promise<void> {
-    if (loading || busyId || needsRefresh || !hasAccess() || settledIds.has(enrollment.enrollment_id)) return;
+    if (!visible || loading || busyId || needsRefresh || !hasAccess() || receipts.has(enrollment.enrollment_id)) return;
     const scope = scopeGeneration;
     const id = workspaceId;
     const operation = { enrollmentId: enrollment.enrollment_id };
@@ -128,10 +134,9 @@
       try {
         result = await decideRuntimeEnrollment(id, enrollment, decision);
       } catch (cause) {
-        if (!inScope(scope, id)) return;
         if (cause instanceof RuntimeEnrollmentAccessDenied) {
-          withholdEnrollments();
-        } else {
+          if (inScope(scope, id) || ownsReceipts?.()) withholdEnrollments();
+        } else if (inScope(scope, id)) {
           // A list read started before this response cannot discharge the refresh requirement.
           refreshGeneration += 1;
           loading = false;
@@ -145,32 +150,42 @@
         }
         return;
       }
-      if (!inScope(scope, id)) return;
+      if (!inScope(scope, id) && !ownsReceipts?.()) return;
       const { enrollment: terminal } = result;
       // A stale pending snapshot cannot undo the exact terminal observation.
-      settledIds.add(terminal.enrollment_id);
+      let terminalNotice: string;
       rows = rows.filter((row) => row.enrollment.enrollment_id !== terminal.enrollment_id);
       const bindingConcern = terminal.state === 'approved' ? approvalBindingConcern(terminal) : null;
       if (result.kind === 'already_terminal') {
-        notice = terminal.state === 'expired'
+        terminalNotice = terminal.state === 'expired'
           ? 'This enrollment has already expired. This request did not change it.'
           : `This enrollment is already ${terminal.state}. This request did not change it.`;
-        if (bindingConcern) notice += ` For the earlier approval, ${bindingConcern}`;
+        if (bindingConcern) terminalNotice += ` For the earlier approval, ${bindingConcern}`;
+        receipts.add(terminal.enrollment_id, { notice: terminalNotice, approval: null });
         heading?.focus();
         // This was a terminal observation, not a saved decision to announce or refresh for.
         return;
       }
       if (terminal.state === 'rejected') {
-        notice = 'Enrollment rejected. No binding was created.';
+        terminalNotice = 'Enrollment rejected. No binding was created.';
       } else if (bindingConcern) {
-        notice = `Enrollment approved, but ${bindingConcern} Inspect the Runtime before continuing.`;
+        terminalNotice = `Enrollment approved, but ${bindingConcern} Inspect the Runtime before continuing.`;
       } else if (!terminal.connection_test) {
-        notice = 'Enrollment approved. Binding registered; connection not tested.';
+        terminalNotice = 'Enrollment approved. Binding registered; connection not tested.';
       } else if (terminal.connection_test.status === 'compatible') {
-        notice = 'Enrollment approved. Signed ping succeeded at the recorded test time; each request authenticates independently.';
+        terminalNotice = 'Enrollment approved. Signed ping succeeded at the recorded test time; each request authenticates independently.';
       } else {
-        notice = `Enrollment approved. Connection test failed (${terminal.connection_test.failure_kind}); this is not a successful connection.`;
+        terminalNotice = `Enrollment approved. Connection test failed (${terminal.connection_test.failure_kind}); this is not a successful connection.`;
       }
+      receipts.add(terminal.enrollment_id, {
+        notice: terminalNotice,
+        approval: terminal.state === 'approved' && terminal.binding_id ? {
+          runtimeId: terminal.intent.public_bundle.identity_id,
+          binding: terminal.binding_id,
+          settledAt: performance.now(),
+        } : null,
+      });
+      if (!inScope(scope, id)) return;
       heading?.focus();
       onDecision();
       await refresh(id);
@@ -185,6 +200,7 @@
   }
 </script>
 
+{#if visible}
 <section class="enrollments" aria-labelledby="enrollments-heading" aria-busy={loading || busyId !== null}>
   <header class="enrollment-header">
     <h2 id="enrollments-heading" bind:this={heading} tabindex="-1">Pending enrollment</h2>
@@ -193,7 +209,7 @@
     </button>
   </header>
   <p class="enrollment-help">Review the Runtime identity and endpoint before approving this Workspace binding. Pending requests are not connected. Rejecting a request does not revoke or remove a registered Runtime.</p>
-  {#if notice}<p role="status" class="section-state">{notice}</p>{/if}
+  {#if notice || receipts.last}<p role="status" class="section-state">{notice ?? receipts.last?.notice}</p>{/if}
   {#if decisionError}<p role="alert" class="section-state error">{decisionError}</p>{/if}
   {#if loadError}<p role="alert" class="section-state error">{loadError}</p>{/if}
   {#if loading}<p role="status" class="section-state">Reading pending Runtime enrollments…</p>{/if}
@@ -226,6 +242,7 @@
     {/each}
   </ul>
 </section>
+{/if}
 
 <style>
   .enrollments { min-width: 0; }

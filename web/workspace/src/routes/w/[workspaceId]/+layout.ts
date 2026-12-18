@@ -9,6 +9,7 @@ import type { WorkspaceResponse } from "#lib/generated/legacy-server-api.ts";
 import { parseWorkspaceResponse } from "#lib/workspace/api/workspace-model.ts";
 import { browserSession } from "#lib/workspace/auth/session-state.ts";
 import { isSigningAccessDenial } from "#lib/workspace/settings/profile-api.ts";
+import { runtimeManagementSession } from "#lib/workspace/settings/runtime-management-visit.svelte.ts";
 import { settle } from "#lib/workspace/navigation/deferred.ts";
 import type { LayoutLoad } from "./$types";
 
@@ -17,6 +18,7 @@ export const load = async (
 ) => {
   await parent();
   const workspaceId = params.workspaceId;
+  const managementSession = runtimeManagementSession();
   const session = browserSession.snapshot;
   const identityAccessGeneration = browserSession.verifiedGeneration;
   const authentication = session.kind === "ready"
@@ -39,10 +41,12 @@ export const load = async (
         : null
     );
   }
+  const managementAccess = settingsAccess("manage_runtimes");
   return {
     deferredWorkspace: settle(loadWorkspace(workspaceResult, repositories)),
     // Permission loss must not wait for the independent repository read.
-    deferredWorkspaceSettingsAccess: settingsAccess("manage_runtimes"),
+    deferredWorkspaceSettingsAccess: managementAccess,
+    deferredRuntimeManagementAccess: managementAccess.then((allowed) => ({ session: managementSession, allowed })),
     deferredWorkspaceIdentityAccess: settingsAccess("delete_workspace").then((
       allowed,
     ) => ({

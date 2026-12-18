@@ -50,6 +50,13 @@ Deno.test("Runtime Settings separates a saved change from a lost response and cu
     for (
       const [scenario, width, theme] of [
         ["registration-saved", 1440, "light"],
+        ["registration-receipt-current", 1440, "light"],
+        ["registration-receipt-successor", 390, "dark"],
+        ["registration-receipt-list-fault", 768, "dark"],
+        ["registration-receipt-parent-fault", 768, "light"],
+        ["approval-parent-fault", 768, "dark"],
+        ["enrollment-test-denied", 768, "light"],
+        ["enrollment-test-unavailable", 768, "dark"],
         ["registration-lost", 390, "dark"],
         ["registration-session-lost", 768, "dark"],
         ["registration-denied", 768, "light"],
@@ -84,6 +91,11 @@ Deno.test("Runtime Settings separates a saved change from a lost response and cu
           scenario.includes("-prior-"))
       ) continue;
       const registration = scenario.startsWith("registration");
+      const registrationReceipt = scenario.startsWith("registration-receipt-");
+      const parentFault = scenario.endsWith("-parent-fault");
+      const testFault = scenario.startsWith("enrollment-test-");
+      if (before && (registrationReceipt || parentFault || testFault)) continue;
+      let recovered = false;
       const switching = scenario.endsWith("session-lost");
       const workspace = "home-owner";
       const base = `/api/w/${workspace}`;
@@ -129,6 +141,11 @@ Deno.test("Runtime Settings separates a saved change from a lost response and cu
         arch: "",
         diagnostics: [],
       };
+      const createdRuntime = {
+        ...registeredRuntime,
+        runtime_id: bundle.identity_id,
+        label: "Registered by this request",
+      };
       const enrollmentPath = `${base}/runtime-enrollments`;
       const decisionPath = `${enrollmentPath}/synthetic-enrollment/decision`;
       const testPath = `${base}/runtimes/visible-runtime/connection-tests`;
@@ -167,8 +184,12 @@ Deno.test("Runtime Settings separates a saved change from a lost response and cu
         if (req.method() !== "GET") {
           writes.push(`${req.method()} ${url.pathname}`);
           if (
-            ownerFence && url.pathname === testPath && req.method() === "POST"
+            (ownerFence || testFault) && url.pathname === testPath && req.method() === "POST"
           ) {
+            if (testFault) return route.fulfill({
+              status: scenario === "enrollment-test-denied" ? 403 : 503,
+              body: reviewDenial,
+            });
             parentRefreshStarted = true;
             if (decisionDenied) await testReply.promise;
             return route.fulfill({
@@ -250,6 +271,7 @@ Deno.test("Runtime Settings separates a saved change from a lost response and cu
               body: "PRIVATE malformed registration denial",
             });
           }
+          if (registrationReceipt) return route.fulfill({ status: 201, json: createdRuntime });
           if (registration) {
             return route.fulfill({
               status: 500,
@@ -305,8 +327,14 @@ Deno.test("Runtime Settings separates a saved change from a lost response and cu
             },
           });
         }
+        if (url.pathname === `${base}/workspace` && parentFault && sent && !recovered) {
+          return route.fulfill({ status: 503, body: "fixture parent unavailable" });
+        }
         if (url.pathname === `${base}/runtimes`) {
           if (sent) runtimeReadsAfterSend++;
+          if (sent && scenario === "registration-receipt-list-fault") {
+            return route.fulfill({ status: 503, body: "fixture list unavailable" });
+          }
           const oldParentData = ownerFence && parentRefreshStarted;
           if (oldParentData) {
             lateParentReads++;
@@ -315,12 +343,19 @@ Deno.test("Runtime Settings separates a saved change from a lost response and cu
           return route.fulfill({
             json: {
               workspace_id: workspace,
-              items: ownerFence
+              items: ownerFence || testFault
                 ? [{
                   ...registeredRuntime,
                   label: oldParentData
                     ? "Visible Runtime (refreshed)"
                     : registeredRuntime.label,
+                }]
+                : sent && registrationReceipt
+                ? [{
+                  ...createdRuntime,
+                  management: { ...createdRuntime.management, binding: {
+                    binding_id: scenario.endsWith("-successor") ? "successor-binding" : "visible-binding",
+                  } },
                 }]
                 : [],
               limit: 200,
@@ -330,7 +365,7 @@ Deno.test("Runtime Settings separates a saved change from a lost response and cu
           });
         }
         if (
-          ownerFence && url.pathname === `${base}/settings/signing-identity`
+          (ownerFence || testFault) && url.pathname === `${base}/settings/signing-identity`
         ) {
           return route.fulfill({ json: identityFixture(workspace) });
         }
@@ -424,6 +459,26 @@ Deno.test("Runtime Settings separates a saved change from a lost response and cu
         const documentResponse = await page.goto(
           `${origin}/w/${workspace}/settings/runtimes`,
         );
+        if (testFault) {
+          await pendingRow.waitFor();
+          await button("Add Runtime").click();
+          await button("Copy Workspace public bundle").waitFor();
+          const draft = page.getByLabel("Runtime public bundle");
+          await draft.fill(JSON.stringify(bundle));
+          await button("Test").click();
+          if (scenario.endsWith("-denied")) {
+            await ownerAlert.waitFor();
+            assertEquals(Object.values(await ownerUi()).every((count) => count === 0), true);
+          } else {
+            await page.getByRole("alert").filter({ hasText: /503/ }).waitFor();
+            await pendingRow.waitFor();
+            assertEquals(await draft.inputValue(), JSON.stringify(bundle));
+          }
+          assertEquals(writes, ["POST " + testPath]);
+          assertEquals(lateParentReads, 0);
+          await capture(documentResponse?.status());
+          continue;
+        }
         if (ownerFence) {
           const runtimeLink = page.getByRole("link", {
             name: registeredRuntime.label,
@@ -623,6 +678,41 @@ Deno.test("Runtime Settings separates a saved change from a lost response and cu
         }
         hold.resolve();
         await result;
+        if (registrationReceipt || parentFault) {
+          const receipt = page.getByText(registrationReceipt ? /Runtime registered for this Workspace/ : /Enrollment approved/);
+          if (parentFault) {
+            await page.getByText("Workspace details could not be loaded").waitFor();
+            assertEquals(await receipt.count(), 0);
+            assertEquals(await button("Add Runtime").count(), 0);
+            recovered = true;
+            await button("Retry").click();
+          }
+          await receipt.waitFor();
+          if (registrationReceipt) {
+            if (scenario.endsWith("-current") || parentFault) {
+              await page.getByText(/Run Test to observe a signed ping/).waitFor();
+              await button("Test").waitFor();
+            } else {
+              await page.getByText(scenario.endsWith("-successor")
+                ? /The list shows a different binding/ : /could not be verified in the current list/).waitFor();
+              assertEquals(await button("Test").count(), 0);
+              assertEquals(await page.getByText(/Run Test to observe a signed ping/).count(), 0);
+            }
+            await button("Add Runtime").click();
+            await page.getByLabel("Runtime public bundle").fill(JSON.stringify(bundle));
+            await page.getByLabel("Endpoint", { exact: true }).fill(pending.intent.endpoint);
+            await button("Preview fingerprint").click();
+            await action.click();
+            await page.getByText(/Check the previous registration result/).waitFor();
+          } else {
+            await page.waitForFunction(() => document.querySelector(".enrollments")?.getAttribute("aria-busy") === "false");
+            assertEquals(await button("Approve").count(), 0);
+          }
+          assertEquals(writes.length, 1);
+          assertEquals(runtimeReadsAfterSend, parentFault ? 2 : 1);
+          await capture(documentResponse?.status());
+          continue;
+        }
         if (switching) {
           if (!before) {
             await button("Add Runtime").waitFor({ state: "hidden" });

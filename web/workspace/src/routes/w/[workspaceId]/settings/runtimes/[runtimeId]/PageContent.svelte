@@ -2,7 +2,7 @@
   // 接続テストはWorkspace／Runtime／現在bindingが一致する結果だけを表示する。
   // 同じpublic keyでも再登録したbindingへ古い成功を適用しない。route世代は遅延応答の
   // 除外用であり、binding identityやBackendの変更受理条件を代替しない。
-  import { onDestroy, untrack } from 'svelte';
+  import { getContext, onDestroy, untrack } from 'svelte';
   import { loadJson, workspaceApiPath } from '#lib/workspace/api/http.ts';
   import { parseWorkspaceResponse } from '#lib/workspace/api/workspace-model.ts';
   import { dismissWorkspaceAlert, pushWorkspaceAlert } from '#lib/workspace/alerts/store.ts';
@@ -11,6 +11,7 @@
   import { browserSession } from '#lib/workspace/auth/session-state.ts';
   import { _loadRuntimeDetail } from './+page.ts';
   import { goto } from '$app/navigation';
+  import { RUNTIME_MANAGEMENT_SCOPE, type RuntimeManagementScope, type TrustReceipt } from '#lib/workspace/settings/runtime-management-visit.svelte.ts';
   import { refreshPageData } from '#lib/workspace/navigation/refresh.ts';
   import type {
     RevokeRuntimeTrustKeyRequest,
@@ -62,17 +63,9 @@
   let pendingRemoval = $state.raw<Registration | null>(null);
   const removalLocked = $derived(pendingRemoval !== null && matchesRegistration(pendingRemoval, data.runtimeDetail));
   type OperationScope = Pick<PageData, 'workspaceId' | 'runtimeId' | 'generation' | 'authentication' | 'actor'>;
-  type TrustReceipt = {
-    scope: OperationScope;
-    action: TrustAction | 'revoke';
-    retiredBindings: ReadonlySet<string>;
-    settledAt: number;
-    outcome: 'confirmed' | 'unknown';
-    message: string;
-    direct: { binding: string; status: 'active' | 'revoked'; fingerprint: string } | null;
-  };
-  let lastTrustReceipt = $state.raw<TrustReceipt | null>(null);
-  const trustReceipt = $derived(lastTrustReceipt && sameScope(lastTrustReceipt.scope, data) ? lastTrustReceipt : null);
+  const management = getContext<RuntimeManagementScope>(RUNTIME_MANAGEMENT_SCOPE);
+  const ownerVisit = $derived(management.visit);
+  const trustReceipt = $derived(sameSession(data) ? ownerVisit?.trust ?? null : null);
   let trustRejection = $state.raw<{ scope: OperationScope; message: string } | null>(null);
   let denied = $state.raw<{ scope: OperationScope; message: string } | null>(null);
   // A same-session denial outlives ordinary reads, including a late owner projection from the parent.
@@ -85,7 +78,7 @@
     const binding = detail?.runtime.management.binding;
     if (!trustReceipt || !detail || !binding || data.runtimeDetailError || data.readStarted <= trustReceipt.settledAt ||
         trustReceipt.retiredBindings.has(binding.binding_id) ||
-        !matchesRegistration({ ...trustReceipt.scope, binding: binding.binding_id }, detail)) return null;
+        !matchesRegistration({ workspaceId: data.workspaceId, runtimeId: data.runtimeId, binding: binding.binding_id }, detail)) return null;
     const key = detail.trust_key;
     if (key.status === 'unconfigured' ||
         (key.status === 'revoked' ? !key.revoked_at || key.revoked_at !== binding.revoked_at : binding.revoked_at != null)) return null;
@@ -109,9 +102,9 @@
     }
   });
   // 表示中の通知の有無とは独立に、取得開始時の認証が失効した遅着詳細を除外する。
-  const authorityUnavailable = $derived(accessDenial !== null || hiddenDetail === data || !sameSession(data) || inconsistent);
+  const authorityUnavailable = $derived(accessDenial !== null || ownerVisit?.denied === true || incoming.runtimeDetailDenied || hiddenDetail === data || !sameSession(data) || inconsistent);
   const unavailable = $derived(authorityUnavailable || (trustReceipt !== null && !trustObservation));
-  const manageAllowed = $derived(!accessDenial && incoming.workspace.permissions.manage_runtimes && data.workspace.permissions.manage_runtimes);
+  const manageAllowed = $derived(management.ready && !accessDenial && !incoming.runtimeDetailDenied && incoming.workspace.permissions.manage_runtimes && data.workspace.permissions.manage_runtimes);
   const showTrustReceipt = $derived(trustReceipt !== null && !authorityUnavailable && manageAllowed);
   const visibleTrustRejection = $derived(trustRejection && !authorityUnavailable && manageAllowed &&
     sameScope(trustRejection.scope, incoming) && sameScope(trustRejection.scope, data) ? trustRejection : null);
@@ -240,7 +233,7 @@
   }
 
   function currentResult(source: PageData): boolean {
-    if (disposed || source !== data || accessDenial) return false;
+    if (disposed || source !== data || authorityUnavailable) return false;
     if (sameSession(source)) return true;
     hiddenDetail = source;
     reportDetail('Your session changed. Reload the page.');
@@ -303,16 +296,19 @@
     else if ((error instanceof RuntimeControlHttpError || error instanceof RuntimeRemovalError) &&
       (error.status === 401 || error.status === 403)) message = 'Access denied. Reload the page to verify Runtime management access.';
     else return false;
-    if (currentOperation(source, operation)) denied = { scope: scopeOf(source), message };
+    if (currentOperation(source, operation)) {
+      denied = { scope: scopeOf(source), message };
+      ownerVisit?.deny();
+    }
     return true;
   }
 
   function settleTrust(source: PageData, operation: RuntimeTrustRouteOperation, senderBinding: string,
     action: TrustReceipt['action'], outcome: TrustReceipt['outcome'], message: string, direct: TrustReceipt['direct'] = null): boolean {
-    if (!currentOperation(source, operation) || accessDenial) return false;
+    if (!currentOperation(source, operation) || !ownerVisit || ownerVisit.denied || accessDenial) return false;
     const retiredBindings = new Set(trustReceipt?.retiredBindings);
     if (senderBinding !== direct?.binding) retiredBindings.add(senderBinding);
-    lastTrustReceipt = { scope: scopeOf(source), action, retiredBindings, settledAt: performance.now(), outcome, message, direct };
+    ownerVisit.trust = { action, retiredBindings, settledAt: performance.now(), outcome, message, direct };
     return showTrustReceipt;
   }
 
@@ -781,7 +777,7 @@
         <div><dt>Runtime ID</dt><dd><code>{runtime.runtime_id}</code></dd></div>
         <div><dt>Kind</dt><dd>{runtime.kind}</dd></div>
         <div><dt>Endpoint</dt><dd>{detail.endpoint ?? 'Not configured'}</dd></div>
-        <div><dt>Connection test</dt><dd>{runtime.management.binding?.revoked_at ? 'Revoked' : latestResult ? latestResult.status === 'compatible' ? 'Signed ping succeeded' : `Signed ping failed · ${latestResult.failure_kind}` : 'Not tested'}</dd></div>
+        <div><dt>Connection test</dt><dd>{runtime.management.binding?.revoked_at ? 'Revoked' : manageAllowed && latestResult ? latestResult.status === 'compatible' ? 'Signed ping succeeded' : `Signed ping failed · ${latestResult.failure_kind}` : 'Not tested'}</dd></div>
         <div><dt>Runtime key status</dt><dd>{trust.status}</dd></div>
         <div><dt>Fingerprint</dt><dd><code>{trust.fingerprint ?? '—'}</code></dd></div>
         <div><dt>Created</dt><dd>{formatTimestamp(trust.created_at)}</dd></div>
@@ -795,7 +791,7 @@
           </button>
         </div>
       {/if}
-      {#if latestResult}
+      {#if manageAllowed && latestResult}
         <p class="section-state" class:error={latestResult.status === 'failed'}>
           Checked {formatTimestamp(latestResult.checked_at)}
           {#each latestResult.diagnostics ?? [] as diagnostic}
@@ -803,7 +799,7 @@
           {/each}
         </p>
       {/if}
-      {#if connectionError}
+      {#if manageAllowed && connectionError}
         <p class="section-state error" role="alert">{connectionError}</p>
       {/if}
       {#if (runtime.diagnostics ?? []).length > 0}
