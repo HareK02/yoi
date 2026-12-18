@@ -96,6 +96,7 @@ Deno.test("Runtime Settings separates a saved change from a lost response and cu
       const testFault = scenario.startsWith("enrollment-test-");
       if (before && (registrationReceipt || parentFault || testFault)) continue;
       let recovered = false;
+      console.log(`Runtime registration/enrollment: ${scenario}`);
       const switching = scenario.endsWith("session-lost");
       const workspace = "home-owner";
       const base = `/api/w/${workspace}`;

@@ -71,7 +71,9 @@ export function provideRuntimeManagementScope(readAccess: () => RuntimeManagemen
   onDestroy(browserSession.subscribe(() => { session = runtimeManagementSession(); }));
   const path = $derived(page.route?.id === listRoute || page.route?.id === `${listRoute}/[runtimeId]`
     ? page.url.pathname : null);
-  const visit = $derived(path && session ? new RuntimeManagementVisit(session, page.params.workspaceId!, page.params.runtimeId) : null);
+  const workspaceId = $derived(page.params.workspaceId);
+  const runtimeId = $derived(page.params.runtimeId);
+  const visit = $derived(path && session && workspaceId ? new RuntimeManagementVisit(session, workspaceId, runtimeId) : null);
   let verified = $state.raw<{ visit: RuntimeManagementVisit; read: RuntimeManagementAccess } | null>(null);
 
   $effect(() => {
