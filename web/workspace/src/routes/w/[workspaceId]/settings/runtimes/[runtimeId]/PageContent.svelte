@@ -142,7 +142,7 @@
         manageAllowed &&
         matchesRegistration({ workspaceId: from.workspaceId, runtimeId: from.runtimeId, binding }, data.runtimeDetail)) return;
     if (!sameTarget) busyAction = null;
-    if (!continuing || !manageAllowed) successMessage = null;
+    if (!continuing || !incoming.workspace.permissions.manage_runtimes || ownerVisit?.denied) successMessage = null;
     fingerprintGeneration += 1;
     connectionResult = null;
     connectionError = null;
@@ -785,7 +785,7 @@
         <div><dt>Updated</dt><dd>{formatTimestamp(trust.updated_at)}</dd></div>
         <div><dt>Revoked</dt><dd>{formatTimestamp(trust.revoked_at)}</dd></div>
       </dl>
-      {#if manageAllowed && runtime.management.config_managed && !runtime.management.binding?.revoked_at}
+      {#if manageAllowed && trustObservation !== 'different' && runtime.management.config_managed && !runtime.management.binding?.revoked_at}
         <div class="settings-action-row">
           <button type="button" disabled={busyAction !== null} onclick={testConnection}>
             {busyAction === 'test' ? 'Testing…' : 'Test'}

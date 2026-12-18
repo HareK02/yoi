@@ -466,12 +466,15 @@ Deno.test("Runtime Settings separates a saved change from a lost response and cu
           await button("Copy Workspace public bundle").waitFor();
           const draft = page.getByLabel("Runtime public bundle");
           await draft.fill(JSON.stringify(bundle));
+          const tested = page.waitForResponse((response) => response.url().endsWith(testPath));
           await button("Test").click();
+          assertEquals((await tested).status(), scenario.endsWith("-denied") ? 403 : 503);
           if (scenario.endsWith("-denied")) {
             await ownerAlert.waitFor();
             assertEquals(Object.values(await ownerUi()).every((count) => count === 0), true);
           } else {
-            await page.getByRole("alert").filter({ hasText: /operation result has not been confirmed/ }).waitFor();
+            await button("Test").and(page.locator(":enabled")).waitFor();
+            assertEquals(await ownerAlert.count(), 0);
             await pendingRow.waitFor();
             assertEquals(await draft.inputValue(), JSON.stringify(bundle));
           }
