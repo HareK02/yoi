@@ -521,6 +521,69 @@ test("superseding a pin catalog GET with a subscription refresh still reports th
   }
 });
 
+test("superseding a deletion catalog GET with a subscription refresh still reports the accepted plan's failure", async () => {
+  const workspaceId = "page-test";
+  const item = worker({ pinned: false, retention_state: "normal" });
+  const remaining = worker({ worker_id: "worker-b", resource_key: "W-2", display_name: "Remaining worker" });
+  const replacementCatalog = deferred<Response>();
+  let workerReads = 0;
+  let planReads = 0;
+  const firstActionCatalogAborted = vi.fn();
+  const request = vi.fn(async (url: RequestInfo | URL, init?: RequestInit) => {
+    const path = String(url);
+    if (path.endsWith("/cleanup-executions")) return Response.json({
+      workspace_id: workspaceId, runtime_id: "runtime-a", executed_at: plan().generated_at,
+      results: [{ target_id: plan().workers[0].target_id, action: "worker_delete", status: "deleted", message: "" }],
+      plan_after: plan(), diagnostics: [],
+    });
+    if (path.endsWith("/workers")) {
+      if (++workerReads === 1) return Response.json({ workspace_id: workspaceId, source: "fixture", limit: 100, items: [item, remaining] });
+      if (workerReads === 2) {
+        return await new Promise<Response>((_resolve, reject) => {
+          init?.signal?.addEventListener("abort", () => {
+            firstActionCatalogAborted();
+            reject(new DOMException("aborted", "AbortError"));
+          }, { once: true });
+        });
+      }
+      return replacementCatalog.promise;
+    }
+    if (path.endsWith("/cleanup-plan")) return ++planReads === 1 ? Response.json(plan()) : new Response(null, { status: 503 });
+    if (path.endsWith("/working-directories")) return Response.json({ workspace_id: workspaceId, items: [], diagnostics: [] });
+    throw new Error(`Unexpected fixture request: ${path}`);
+  });
+  vi.stubGlobal("fetch", request);
+  render(WorkspaceAlerts);
+  const view = render(WorkersPage, { data: data(workspaceId, item) });
+  try {
+    await screen.findByRole("button", { name: "Delete Catalog worker" });
+    const action = screen.getByRole<HTMLButtonElement>("button", { name: "Pin Catalog worker" });
+    await fireEvent.click(screen.getByRole("button", { name: "Delete Catalog worker" }));
+    await waitFor(() => expect(workerReads).toBe(2));
+    shared.workerFrames.get(workspaceId)!({
+      protocol_version: 2, frame: "response", message: { result: "subscribed", payload: {
+        request_id: "fixture-subscribe", subscription_id: "fixture-workers", selector: { topic: "workspace_workers" },
+        snapshot: { topic: "workers", data: { workers: [] } },
+      } },
+    });
+    expect(firstActionCatalogAborted).toHaveBeenCalledOnce();
+    await waitFor(() => expect(action.disabled).toBe(false));
+    expect(planReads).toBe(1);
+    replacementCatalog.resolve(Response.json({
+      workspace_id: workspaceId, source: "fixture", limit: 100, items: [remaining],
+    }));
+    await screen.findByText("Cleanup plan refresh failed");
+    expect(screen.getByText("Worker deleted")).toBeTruthy();
+    expect(screen.queryByRole("button", { name: "Delete Catalog worker" })).toBeNull();
+    expect(workerReads).toBe(3);
+    expect(planReads).toBe(2);
+    expect(request.mock.calls.filter(([, init]) => init?.method === "POST")).toHaveLength(1);
+  } finally {
+    view.unmount();
+    disposeWorkspaceWorkersStore(workspaceId);
+  }
+});
+
 function denied(): Response {
   return Response.json({
     error: "Forbidden",
@@ -574,6 +637,47 @@ test("a formal catalog denial hides cached Workers and pin notices until an auth
     expect(screen.queryByText("Worker pinned")).toBeNull();
     expect(screen.queryByText("Worker catalog unavailable")).toBeNull();
     expect(request.mock.calls.filter(([, init]) => init?.method === "PUT")).toHaveLength(1);
+  } finally {
+    view.unmount();
+    disposeWorkspaceWorkersStore(workspaceId);
+  }
+});
+
+test.each([403, 503])("a confirmed deletion is hidden only on access denial or route exit (list HTTP %s)", async (status) => {
+  const workspaceId = "page-test";
+  const item = worker({ pinned: false, retention_state: "normal" });
+  catalog("next-workspace");
+  let postCount = 0;
+  const request = vi.fn(async (url: RequestInfo | URL) => {
+    const path = String(url);
+    if (path.endsWith("/cleanup-executions")) {
+      postCount++;
+      return Response.json({ workspace_id: workspaceId, runtime_id: "runtime-a", executed_at: plan().generated_at,
+        results: [{ target_id: plan().workers[0].target_id, action: "worker_delete", status: "deleted", message: "" }],
+        plan_after: plan(), diagnostics: [],
+      });
+    }
+    if (path.endsWith("/workers")) {
+      if (postCount) return status === 403 ? denied() : new Response(null, { status });
+      return Response.json({ workspace_id: workspaceId, source: "fixture", limit: 100, items: [item] });
+    }
+    if (path.endsWith("/cleanup-plan")) return Response.json(plan());
+    if (path.endsWith("/working-directories")) return Response.json({ workspace_id: workspaceId, items: [], diagnostics: [] });
+    throw new Error(`Unexpected fixture request: ${path}`);
+  });
+  vi.stubGlobal("fetch", request);
+  pushWorkspaceAlert("info", "Unrelated notice");
+  render(WorkspaceAlerts);
+  const view = render(WorkersPage, { data: data(workspaceId, item) });
+  try {
+    await fireEvent.click(await screen.findByRole("button", { name: "Delete Catalog worker" }));
+    await screen.findByText("Worker catalog unavailable");
+    expect(Boolean(screen.queryByText("Worker deleted"))).toBe(status === 503);
+    expect(screen.getByText("Unrelated notice")).toBeTruthy();
+    await view.rerender({ data: data("next-workspace") });
+    expect(screen.queryByText("Worker deleted")).toBeNull();
+    expect(screen.getByText("Unrelated notice")).toBeTruthy();
+    expect(postCount).toBe(1);
   } finally {
     view.unmount();
     disposeWorkspaceWorkersStore(workspaceId);
@@ -861,6 +965,7 @@ test.each(["unavailable", "observed"] as const)(
     );
     vi.stubGlobal("fetch", request);
     const item = worker({ availability, pinned: false });
+    shared.refresh.mockImplementationOnce(async () => publish(store, [item]));
     render(WorkersPage, { data: data("page-test", item) });
     publish(store, [item]);
     const name = `${availability === "unavailable" ? "Retry deletion" : "Delete"} Catalog worker`;
@@ -1131,6 +1236,7 @@ test("Delete remains confirmed when only the subsequent cleanup-plan GET fails",
       plan_after: cleanupPlan, diagnostics: [],
     }))
     .mockResolvedValueOnce(new Response(null, { status: 503 }));
+  shared.refresh.mockImplementationOnce(async () => publish(store, [item]));
   vi.stubGlobal("fetch", request);
   render(WorkersPage, { data: data("page-test", item) });
   publish(store, [item]);

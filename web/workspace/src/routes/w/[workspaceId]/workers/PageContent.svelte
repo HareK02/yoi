@@ -5,7 +5,7 @@
   import WorkerDriveGrants from '#lib/workspace/drive-grants/WorkerDriveGrants.svelte';
   import { executeWorkerDeletion, deletionErrorNotice, canDeleteSidebarWorker as canDeleteWorker, canRestoreWorker, createRestoreRequest, restoreWorkspaceWorker, restoreNotice, restoreErrorNotice, type RestoreRequest } from '#lib/workspace/sidebar/worker-actions.ts';
   import { workspaceWorkersStore, refreshWorkspaceWorkers } from '#lib/workspace/sidebar/worker-subscription.ts';
-  import { dismissWorkspaceAlert, pushWorkspaceAlert, type WorkspaceAlertLevel } from '#lib/workspace/alerts/store.ts';
+  import { dismissWorkspaceAlert, pushWorkspaceAlert } from '#lib/workspace/alerts/store.ts';
   import { workspaceApiPath } from '#lib/workspace/api/http.ts';
   import { describeHttpFailure, receiveHttpFailure } from '#lib/workspace/api/http-failure.ts';
   import {
@@ -23,6 +23,7 @@
 
   type PageData = ResolvedPageData<DeferredPageData>;
   type WorkerActionKind = 'restore' | 'pin' | 'delete';
+  type CleanupRefreshAction = 'pin' | 'delete';
 
   let { data }: { data: PageData } = $props();
   let workspaceId = $derived(data.workspaceId);
@@ -35,8 +36,8 @@
   let cleanupEpoch = 0;
   let workerAccessEpoch = 0;
   let catalogAccessDenied = $state(false);
-  const pendingPinPlans = new Set<string>();
-  const pinAlerts = new Set<string>();
+  const pendingActionPlans = new Map<string, CleanupRefreshAction>();
+  const workerActionAlerts = new Set<string>();
   let catalogRefreshing = $state(true);
   let catalogReady = $state(false);
 
@@ -94,8 +95,8 @@
           workers = [];
           cleanupPlans = {};
           restoreRetries = {};
-          pendingPinPlans.clear();
-          clearPinAlerts();
+          pendingActionPlans.clear();
+          clearWorkerActionAlerts();
         }
         return;
       }
@@ -109,15 +110,15 @@
       cleanupPlans = {};
       const epoch = ++cleanupEpoch;
       const runtimeIds = new Set(state.catalogWorkers.map((worker) => worker.runtime_id));
-      for (const runtimeId of pendingPinPlans) {
-        if (!runtimeIds.has(runtimeId)) pendingPinPlans.delete(runtimeId);
+      for (const runtimeId of pendingActionPlans.keys()) {
+        if (!runtimeIds.has(runtimeId)) pendingActionPlans.delete(runtimeId);
       }
       for (const runtimeId of runtimeIds) {
-        const followsPin = pendingPinPlans.has(runtimeId);
+        const action = pendingActionPlans.get(runtimeId);
         void refreshCleanupPlan(runtimeId, scope, epoch).catch(() => 'failed').then((result) => {
-          if (!followsPin || !scope.isCurrent() || cleanupEpoch !== epoch) return;
-          pendingPinPlans.delete(runtimeId);
-          if (result === 'failed') notifyPinRefreshFailure('Cleanup plan');
+          if (!action || !scope.isCurrent() || cleanupEpoch !== epoch) return;
+          pendingActionPlans.delete(runtimeId);
+          if (result === 'failed') notifyActionRefreshFailure(action, 'Cleanup plan');
         });
       }
     }));
@@ -125,8 +126,8 @@
       lifetime++;
       cleanupEpoch++;
       unsubscribe();
-      pendingPinPlans.clear();
-      clearPinAlerts();
+      pendingActionPlans.clear();
+      clearWorkerActionAlerts();
     };
   });
 
@@ -142,17 +143,36 @@
     return busyAction !== null;
   }
 
-  function clearPinAlerts(): void {
-    for (const id of pinAlerts) dismissWorkspaceAlert(id);
-    pinAlerts.clear();
+  function clearWorkerActionAlerts(): void {
+    for (const id of workerActionAlerts) dismissWorkspaceAlert(id);
+    workerActionAlerts.clear();
   }
 
-  function notifyPin(level: WorkspaceAlertLevel, title: string, message: string): void {
-    pinAlerts.add(pushWorkspaceAlert(level, message, { title }));
+  const notifyWorkerAction: typeof pushWorkspaceAlert = (level, message, options) => {
+    const id = pushWorkspaceAlert(level, message, options);
+    workerActionAlerts.add(id);
+    return id;
+  };
+
+  function notifyActionRefreshFailure(action: CleanupRefreshAction, target: 'Worker list' | 'Cleanup plan'): void {
+    if (action === 'delete') {
+      notifyDeletionRefreshFailure(target, notifyWorkerAction);
+    } else {
+      notifyWorkerAction('warning', 'Reload Workers to check the latest state. Do not repeat the pin change.', {
+        title: `${target} refresh failed`,
+      });
+    }
   }
 
-  function notifyPinRefreshFailure(target: 'Worker list' | 'Cleanup plan'): void {
-    notifyPin('warning', `${target} refresh failed`, 'Reload Workers to check the latest state. Do not repeat the pin change.');
+  async function refreshAfterWorkerAction(action: CleanupRefreshAction, runtimeId: string, scope: ReturnType<typeof actionScope>): Promise<void> {
+    // The next accepted catalog observation owns the plan GET, even if the
+    // subscription replaces the catalog GET started here.
+    pendingActionPlans.set(runtimeId, action);
+    try {
+      await refreshWorkspaceWorkers(scope.workspaceId);
+    } catch {
+      if (scope.isCurrent()) notifyActionRefreshFailure(action, 'Worker list');
+    }
   }
 
   async function refreshCleanupPlan(
@@ -223,7 +243,7 @@
           if (!scope.isCurrent()) return;
           const legacyRejection = failure.kind === 'legacy_status' && (failure.status === 404 || failure.status === 409);
           if (legacyRejection || (failure.kind === 'diagnostic' && failure.code === 'host_authorization_denied')) {
-            notifyPin('error', 'Worker pin change rejected', `${worker.resource_key}: ${describeHttpFailure(failure, 'Worker pin')}`);
+            notifyWorkerAction('error', `${worker.resource_key}: ${describeHttpFailure(failure, 'Worker pin')}`, { title: 'Worker pin change rejected' });
             return;
           }
           throw new Error('Pin response unconfirmed');
@@ -234,22 +254,14 @@
         }
       } catch {
         if (scope.isCurrent()) {
-          notifyPin('error', 'Worker pin change unconfirmed', `${worker.resource_key}: Reload Workers to check the current state. Do not repeat the pin change to verify it.`);
+          notifyWorkerAction('error', `${worker.resource_key}: Reload Workers to check the current state. Do not repeat the pin change to verify it.`, { title: 'Worker pin change unconfirmed' });
         }
         return;
       }
       if (!scope.isCurrent()) return;
       const title = result.pinned ? 'Worker pinned' : 'Worker unpinned';
-      notifyPin('info', title, `${worker.resource_key}: ${title}. The list updates separately.`);
-
-      // The next accepted catalog observation owns the plan GET, including when
-      // a subscription refresh replaces the GET started here.
-      pendingPinPlans.add(worker.runtime_id);
-      try {
-        await refreshWorkspaceWorkers(scope.workspaceId);
-      } catch {
-        if (scope.isCurrent()) notifyPinRefreshFailure('Worker list');
-      }
+      notifyWorkerAction('info', `${worker.resource_key}: ${title}. The list updates separately.`, { title });
+      await refreshAfterWorkerAction('pin', worker.runtime_id, scope);
     } finally {
       if (scope.isCurrent()) busyAction = null;
     }
@@ -283,21 +295,13 @@
     try {
       const outcome = await executeWorkerDeletion(scope.workspaceId, worker, plan, candidate);
       if (!scope.isCurrent()) return;
-      notifyWorkerDeletion(outcome, worker.resource_key);
+      notifyWorkerDeletion(outcome, worker.resource_key, notifyWorkerAction);
       if ('status' in outcome) return;
-      try {
-        await refreshWorkspaceWorkers(scope.workspaceId);
-      } catch {
-        if (scope.isCurrent()) notifyDeletionRefreshFailure('Worker list');
-        return;
-      }
-      if (!scope.isCurrent()) return;
-      const refreshed = await refreshCleanupPlan(worker.runtime_id, scope).catch(() => 'failed');
-      if (scope.isCurrent() && refreshed === 'failed') notifyDeletionRefreshFailure('Cleanup plan');
+      await refreshAfterWorkerAction('delete', worker.runtime_id, scope);
     } catch (error) {
       if (!scope.isCurrent()) return;
       const notice = deletionErrorNotice(error, worker.resource_key);
-      pushWorkspaceAlert('error', notice.message, { title: notice.title });
+      notifyWorkerAction('error', notice.message, { title: notice.title });
     } finally {
       if (scope.isCurrent()) busyAction = null;
     }
