@@ -18,6 +18,70 @@ use crate::{
 };
 
 impl PostgresProofStore {
+    // This is an observation by user ID, not the transaction-local actor check.
+    pub(in crate::worker_source::runtime_request) async fn is_hosting_admin(
+        &self,
+        user: &str,
+    ) -> Result<bool> {
+        self.0.transact(async |tx| {
+            tx.query_one(
+                "SELECT EXISTS(SELECT 1 FROM hosting_administrators h JOIN users u USING(user_id)
+                  WHERE u.user_id=$1 AND NOT EXISTS(SELECT 1 FROM user_activations p WHERE p.user_id=u.user_id))",
+                &[&user],
+            ).await.map_err(unavailable)?.try_get(0).map_err(unavailable)
+        }).await
+    }
+
+    /// Existing-user branch of host-only setup; never issues a bearer.
+    /// New-user setup also needs the shared API token store and must not be split.
+    pub(in crate::worker_source::runtime_request) async fn setup_existing_hosting_admin(
+        &self,
+        handle: &str,
+    ) -> Result<crate::store::HostingAdminSetup> {
+        let handle = normalize_handle(handle)?;
+        let missing = || {
+            Error::Store("hosting-admin requires an existing user; use --create-user explicitly for a new user".into())
+        };
+        self.0
+            .transact(async |tx| {
+                let user = find_user(tx, &handle).await?.ok_or_else(missing)?;
+                if !lock_account(tx, &user.account_id).await? {
+                    return Err(missing());
+                }
+                let user = tx.query_opt(
+                "SELECT user_id,account_id,handle,display_name,created_at,updated_at FROM users
+                 WHERE user_id=$1 AND account_id=$2 AND handle=$3 FOR SHARE",
+                &[&user.user_id, &user.account_id, &handle],
+            ).await.map_err(unavailable)?.map(read_user).transpose()?.ok_or_else(missing)?;
+                if tx
+                    .query_opt(
+                        "SELECT 1 FROM user_activations WHERE user_id=$1",
+                        &[&user.user_id],
+                    )
+                    .await
+                    .map_err(unavailable)?
+                    .is_some()
+                {
+                    return Err(auth_error(
+                        "activation_required",
+                        "a first passkey must be registered before account use",
+                    ));
+                }
+                tx.execute(
+                    "INSERT INTO hosting_administrators(user_id,created_at) VALUES($1,$2)
+                 ON CONFLICT(user_id) DO NOTHING",
+                    &[&user.user_id, &now_rfc3339()],
+                )
+                .await
+                .map_err(unavailable)?;
+                Ok(crate::store::HostingAdminSetup {
+                    user,
+                    initial_bearer: None,
+                })
+            })
+            .await
+    }
+
     pub(in crate::worker_source::runtime_request) async fn create_provisional_user(
         &self,
         actor: &RequestActor,

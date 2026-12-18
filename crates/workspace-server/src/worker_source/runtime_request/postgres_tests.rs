@@ -6,6 +6,8 @@
 mod activation;
 #[path = "postgres_binding_tests.rs"]
 mod binding;
+#[path = "postgres_membership_tests.rs"]
+mod membership;
 #[path = "pg_fixture.rs"]
 mod pg_fixture;
 
