@@ -5,6 +5,8 @@
 //! authority before activation. Startup schema/version checks and migration
 //! have to cover the full catalog, not only the tables in this slice.
 
+#[path = "postgres_activation.rs"]
+mod activation;
 #[path = "postgres_binding.rs"]
 mod binding;
 

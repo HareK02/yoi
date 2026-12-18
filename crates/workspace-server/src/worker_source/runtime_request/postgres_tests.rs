@@ -2,6 +2,8 @@
 //! T-1092 comparison still uses a reduced Ticket transaction, but now routes
 //! signed proof verification through the product storage component.
 
+#[path = "postgres_activation_tests.rs"]
+mod activation;
 #[path = "postgres_binding_tests.rs"]
 mod binding;
 #[path = "pg_fixture.rs"]

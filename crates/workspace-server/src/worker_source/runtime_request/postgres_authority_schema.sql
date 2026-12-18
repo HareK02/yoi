@@ -20,6 +20,39 @@ CREATE TABLE users (
     updated_at TEXT NOT NULL
 );
 
+CREATE TABLE hosting_administrators (
+    user_id TEXT PRIMARY KEY REFERENCES users(user_id) ON DELETE CASCADE,
+    created_at TEXT NOT NULL
+);
+
+CREATE TABLE passkey_credentials (
+    credential_id TEXT PRIMARY KEY,
+    user_id TEXT NOT NULL REFERENCES users(user_id) ON DELETE CASCADE,
+    public_key_cose TEXT NOT NULL,
+    transports_json TEXT,
+    sign_count BIGINT NOT NULL DEFAULT 0,
+    created_at TEXT NOT NULL,
+    last_used_at TEXT
+);
+
+CREATE TABLE passkey_metadata (
+    credential_id TEXT PRIMARY KEY REFERENCES passkey_credentials(credential_id) ON DELETE CASCADE,
+    key_reference TEXT NOT NULL UNIQUE DEFAULT replace(gen_random_uuid()::text, '-', ''),
+    normal_login_verified_at TEXT
+);
+
+CREATE FUNCTION insert_passkey_metadata() RETURNS trigger
+LANGUAGE plpgsql AS $$
+BEGIN
+    INSERT INTO passkey_metadata(credential_id) VALUES (NEW.credential_id);
+    RETURN NEW;
+END;
+$$;
+
+CREATE TRIGGER passkey_metadata_insert
+    AFTER INSERT ON passkey_credentials
+    FOR EACH ROW EXECUTE FUNCTION insert_passkey_metadata();
+
 CREATE TABLE workspaces (
     workspace_id TEXT PRIMARY KEY,
     display_name TEXT NOT NULL,
@@ -39,10 +72,9 @@ CREATE TABLE user_activations (
 
 -- Runtime catalog writers lock Workspace -> account -> user -> binding.
 -- Issuance takes the conflicting user lock BEFORE writing the pending row,
--- including INSERT ... ON CONFLICT reissue. The FK's KEY SHARE alone would
--- not conflict. Association is immutable; updating issuance fields or removing
--- a pending row cannot introduce pending status for another user. This is a
--- storage fence, not an operation that puts an active user into activation.
+-- even for INSERT ... ON CONFLICT. The FK's KEY SHARE alone would not conflict.
+-- Reissue, attempts and completion take the same conflicting user lock before
+-- touching an existing pending row. Association is immutable.
 CREATE FUNCTION fence_user_activation_issuance() RETURNS trigger
 LANGUAGE plpgsql AS $$
 BEGIN

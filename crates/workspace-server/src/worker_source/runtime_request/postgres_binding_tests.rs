@@ -21,7 +21,7 @@ use tokio_postgres::{Client, Transaction};
 const OTHER_ACTOR: &str = "another-synthetic-actor";
 const OTHER_USER: &str = "another-synthetic-user";
 
-fn actor(account: &str, user: &str) -> server_api::RequestActor {
+pub(super) fn actor(account: &str, user: &str) -> server_api::RequestActor {
     server_api::RequestActor {
         account_id: account.into(),
         user_id: user.into(),
@@ -31,7 +31,7 @@ fn actor(account: &str, user: &str) -> server_api::RequestActor {
     }
 }
 
-fn binding(identity: &RuntimeIdentityMaterial, at: &str) -> WorkspaceRuntimeBinding {
+pub(super) fn binding(identity: &RuntimeIdentityMaterial, at: &str) -> WorkspaceRuntimeBinding {
     WorkspaceRuntimeBinding {
         workspace_id: WORKSPACE.into(),
         runtime_id: ISSUER.into(),
@@ -84,7 +84,7 @@ fn compare(
     (pg.binding_id, sqlite_id)
 }
 
-async fn read_audit(client: &Client) -> Vec<WorkspaceRuntimeBindingAuditRecord> {
+pub(super) async fn read_audit(client: &Client) -> Vec<WorkspaceRuntimeBindingAuditRecord> {
     client
         .query(
             "SELECT actor_account_id, action, old_fingerprint, new_fingerprint, binding_id, at
