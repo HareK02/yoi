@@ -24,7 +24,7 @@ pub(in super::super) enum Cause {
 
 impl Cause {
     fn public(response: &WorkspaceResponse) -> Self {
-        if !is_json(response) {
+        if !is_json_object(response) {
             return Self::Unrecognized;
         }
         let Ok(error) = serde_json::from_str::<server_api::RepositoryApiError>(&response.body)
@@ -79,7 +79,7 @@ impl Failure {
         }
     }
 
-    pub(super) fn invalid_success(kind: Kind) -> Self {
+    fn invalid_success(kind: Kind) -> Self {
         Self::Response {
             kind,
             cause: Cause::InvalidSuccess,
@@ -135,7 +135,9 @@ impl Failure {
             Cause::Conflict => "Workspace API reported a conflict without confirming the outcome",
             Cause::Transport => "Workspace API response was not received intact",
             Cause::Unrecognized => "Workspace API returned no recognized public error response",
-            Cause::InvalidSuccess => "Workspace API returned an undecodable success response",
+            Cause::InvalidSuccess => {
+                "Workspace API success response did not confirm the requested operation"
+            }
         };
         if cause.code().is_some() {
             return format!("{}: {detail}.", kind.name());
@@ -162,19 +164,25 @@ impl Failure {
     }
 }
 
-fn is_json(response: &WorkspaceResponse) -> bool {
-    response.content_type.as_deref().is_some_and(|media| {
-        media
-            .split(';')
-            .next()
-            .is_some_and(|value| value.trim().eq_ignore_ascii_case("application/json"))
-    })
+fn is_json_object(response: &WorkspaceResponse) -> bool {
+    // Serde can deserialize a named struct from a JSON array; the public contract is a record.
+    response.body.trim_start().starts_with('{')
+        && response.content_type.as_deref().is_some_and(|media| {
+            media
+                .split(';')
+                .next()
+                .is_some_and(|value| value.trim().eq_ignore_ascii_case("application/json"))
+        })
 }
 
 /// Only a representation of the operation's existing public response can be a
 /// success. Re-project the public type; never pass an arbitrary received object
 /// (or the error from decoding it) on to a model-facing adapter.
-pub(super) fn decode(kind: Kind, response: WorkspaceResponse) -> Result<Value, Failure> {
+pub(super) fn decode<T: serde::de::DeserializeOwned + serde::Serialize>(
+    kind: Kind,
+    response: WorkspaceResponse,
+    matches_request: impl FnOnce(&T) -> bool,
+) -> Result<Value, Failure> {
     if !response.is_success() {
         return Err(Failure::Response {
             kind,
@@ -182,27 +190,12 @@ pub(super) fn decode(kind: Kind, response: WorkspaceResponse) -> Result<Value, F
         });
     }
     let invalid = || Failure::invalid_success(kind);
-    if response.status != 200 || !is_json(&response) || !response.body.trim_start().starts_with('{')
-    {
+    if response.status != 200 || !is_json_object(&response) {
         return Err(invalid());
     }
-    let body = &response.body;
-    use server_api::{
-        MergeEvent, MergeRequestCommentEvent, MergeRequestDetailResponse, MergeRequestListResponse,
-        MergeRequestWorkerAssignedEvent, PublicMergeRequest,
-    };
-    match kind {
-        Kind::Query => project::<MergeRequestListResponse>(body),
-        Kind::Show => project::<MergeRequestDetailResponse>(body),
-        Kind::Open => project::<PublicMergeRequest>(body),
-        Kind::WorkerSet => project::<MergeRequestWorkerAssignedEvent>(body),
-        Kind::Comment => project::<MergeRequestCommentEvent>(body),
-        Kind::Complete => project::<MergeEvent>(body),
-        Kind::Review => unreachable!("Reviewer receipts use the separate review contract"),
+    let value = serde_json::from_str::<T>(&response.body).map_err(|_| invalid())?;
+    if !matches_request(&value) {
+        return Err(invalid());
     }
-    .ok_or_else(invalid)
-}
-
-fn project<T: serde::de::DeserializeOwned + serde::Serialize>(body: &str) -> Option<Value> {
-    serde_json::to_value(serde_json::from_str::<T>(body).ok()?).ok()
+    serde_json::to_value(value).map_err(|_| invalid())
 }

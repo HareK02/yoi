@@ -157,8 +157,8 @@ pub(super) fn execute_value(
             denied: false,
             message: "Merge Request operations require Workspace identity",
         })?;
-    let (method, path, body) = match command {
-        Command::Query { query } => return executor.query_merge_requests(ws, query),
+    match command {
+        Command::Query { query } => executor.query_merge_requests(ws, query),
         Command::Read {
             merge_request_id,
             view,
@@ -184,7 +184,7 @@ pub(super) fn execute_value(
                     ToolError::InvalidArgument("after/limit require view=detail".into()).into(),
                 );
             }
-            return executor.show_merge_request(ws, &merge_request_id, view, after, limit);
+            executor.show_merge_request(ws, &merge_request_id, view, after, limit)
         }
         Command::WorkerSet {
             merge_request_id,
@@ -206,13 +206,21 @@ pub(super) fn execute_value(
                     merge_request_id: merge_request_id.clone(),
                 },
             )?;
-            (
-                WorkspaceRequestMethod::Put,
-                format!(
-                    "/api/w/{ws}/merge-requests/{}/worker",
-                    encode_path_segment(&merge_request_id)
+            executor.send::<server_api::MergeRequestWorkerAssignedEvent>(
+                kind,
+                WorkspaceRequest::json(
+                    WorkspaceRequestMethod::Put,
+                    format!(
+                        "/api/w/{ws}/merge-requests/{}/worker",
+                        encode_path_segment(&merge_request_id)
+                    ),
+                    json!(request).to_string(),
                 ),
-                Some(json!(request)),
+                |event| {
+                    event.operation_id == request.operation_id
+                        && event.previous_operation_id == request.expected_operation_id
+                        && event.worker == request.worker
+                },
             )
         }
         Command::Complete {
@@ -238,13 +246,23 @@ pub(super) fn execute_value(
                     merge_request_id: merge_request_id.clone(),
                 },
             )?;
-            (
-                WorkspaceRequestMethod::Post,
-                format!(
-                    "/api/w/{ws}/merge-requests/{}/complete",
-                    encode_path_segment(&merge_request_id)
+            executor.send::<server_api::MergeEvent>(
+                kind,
+                WorkspaceRequest::json(
+                    WorkspaceRequestMethod::Post,
+                    format!(
+                        "/api/w/{ws}/merge-requests/{}/complete",
+                        encode_path_segment(&merge_request_id)
+                    ),
+                    json!(request).to_string(),
                 ),
-                Some(json!(request)),
+                |event| {
+                    event.operation_id == request.operation_id
+                        && event.owner_operation_id.as_deref()
+                            == Some(request.expected_owner_operation_id.as_str())
+                        && event.approval_event_id == request.approval_event_id
+                        && event.approved_source_ref == request.expected_source_ref
+                },
             )
         }
         Command::Comment {
@@ -266,15 +284,18 @@ pub(super) fn execute_value(
                     merge_request_id: merge_request_id.clone(),
                 },
             )?;
-            (
-                WorkspaceRequestMethod::Post,
-                format!(
-                    "/api/w/{ws}/merge-requests/{}/comments",
-                    encode_path_segment(&merge_request_id)
+            executor.send::<server_api::MergeRequestCommentEvent>(
+                kind,
+                WorkspaceRequest::json(
+                    WorkspaceRequestMethod::Post,
+                    format!("/api/w/{ws}/merge-requests/{}/comments", encode_path_segment(&merge_request_id)),
+                    json!({"operation_id":operation_id,"expected_owner_operation_id":expected_owner_operation_id,"body":body}).to_string(),
                 ),
-                Some(
-                    json!({"operation_id":operation_id,"expected_owner_operation_id":expected_owner_operation_id,"body":body}),
-                ),
+                |event| {
+                    event.operation_id.as_deref() == Some(operation_id.as_str())
+                        && event.owner_operation_id.as_deref() == Some(expected_owner_operation_id.as_str())
+                        && event.body == body
+                },
             )
         }
         Command::Open {
@@ -292,15 +313,16 @@ pub(super) fn execute_value(
                     ticket_id: ticket.clone(),
                 },
             )?;
-            (
-                WorkspaceRequestMethod::Post,
-                format!(
-                    "/api/w/{ws}/tickets/{}/merge-request",
-                    encode_path_segment(&ticket)
+            executor.send::<server_api::PublicMergeRequest>(
+                kind,
+                WorkspaceRequest::json(
+                    WorkspaceRequestMethod::Post,
+                    format!("/api/w/{ws}/tickets/{}/merge-request", encode_path_segment(&ticket)),
+                    json!({"repository_key":repository_key,"selector_from":selector_from,"selector_to":selector_to,"summary":summary}).to_string(),
                 ),
-                Some(
-                    json!({"repository_key":repository_key,"selector_from":selector_from,"selector_to":selector_to,"summary":summary}),
-                ),
+                |mr| {
+                    mr.workspace_id == ws && is_merge_request_route_reference(&mr.merge_request_id)
+                },
             )
         }
         Command::Review {
@@ -335,30 +357,16 @@ pub(super) fn execute_value(
             let input = json!({"decision": decision,"body":body,"findings":findings.into_iter().map(|f|json!({"severity":f.severity,"code":f.code,"path":f.path,"line":f.line,"body":f.body})).collect::<Vec<_>>()});
             let request =
                 WorkspaceRequest::json(WorkspaceRequestMethod::Post, path, input.to_string());
-            return review::submit(
+            review::submit(
                 executor.client.as_ref(),
                 ws,
                 &ctx.merge_request_id,
                 request,
                 decision,
             )
-            .map_err(Failure::from);
+            .map_err(Failure::from)
         }
-    };
-    let req = match body {
-        Some(v) => WorkspaceRequest::json(method, path, v.to_string()),
-        None => WorkspaceRequest::get(path),
-    };
-    let value = executor.send(kind, req)?;
-    if kind == Kind::Open
-        && (value["workspace_id"].as_str() != Some(ws)
-            || !value["merge_request_id"]
-                .as_str()
-                .is_some_and(is_merge_request_route_reference))
-    {
-        return Err(Failure::invalid_success(kind));
     }
-    Ok(value)
 }
 
 struct Executor {
@@ -372,12 +380,17 @@ impl Executor {
             .map_err(|error| Failure::authorization(error.is_authorization_denial()))
     }
 
-    fn send(&self, kind: Kind, request: WorkspaceRequest) -> Result<Value, Failure> {
+    fn send<T: serde::de::DeserializeOwned + serde::Serialize>(
+        &self,
+        kind: Kind,
+        request: WorkspaceRequest,
+        matches_request: impl FnOnce(&T) -> bool,
+    ) -> Result<Value, Failure> {
         let response = self
             .client
             .execute(request)
             .map_err(|_| Failure::transport(kind))?;
-        failure::decode(kind, response)
+        failure::decode(kind, response, matches_request)
     }
 
     fn query_merge_requests(
@@ -410,12 +423,13 @@ impl Executor {
                 workspace_id: workspace_id.into(),
             },
         )?;
-        self.send(
+        self.send::<server_api::MergeRequestListResponse>(
             Kind::Query,
             WorkspaceRequest::get(format!(
                 "/api/w/{workspace_id}/merge-requests?{}",
                 parameters.join("&")
             )),
+            |_| true,
         )
     }
 
@@ -436,9 +450,9 @@ impl Executor {
         )?;
         let segment = encode_path_segment(merge_request_id);
         let mut path = format!("/api/w/{workspace_id}/merge-requests/{segment}");
-        let requested_view = match view {
-            MergeRequestReadView::Summary => "summary",
-            MergeRequestReadView::Detail => "detail",
+        let (requested_view, wire_view) = match view {
+            MergeRequestReadView::Summary => ("summary", server_api::MergeRequestReadView::Summary),
+            MergeRequestReadView::Detail => ("detail", server_api::MergeRequestReadView::Detail),
         };
         let mut query = vec![format!("view={requested_view}")];
         if let Some(after) = after {
@@ -451,13 +465,14 @@ impl Executor {
             path.push('?');
             path.push_str(&query.join("&"));
         }
-        let value = self.send(Kind::Show, WorkspaceRequest::get(path))?;
-        if value["workspace_id"].as_str() != Some(workspace_id)
-            || value["merge_request_id"].as_str() != Some(merge_request_id)
-            || value["view"].as_str() != Some(requested_view)
-        {
-            return Err(Failure::invalid_success(Kind::Show));
-        }
-        Ok(value)
+        self.send::<server_api::MergeRequestDetailResponse>(
+            Kind::Show,
+            WorkspaceRequest::get(path),
+            |response| {
+                response.merge_request.workspace_id == workspace_id
+                    && response.merge_request.merge_request_id == merge_request_id
+                    && response.view == wire_view
+            },
+        )
     }
 }

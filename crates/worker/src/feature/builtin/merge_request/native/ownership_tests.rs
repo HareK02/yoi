@@ -504,14 +504,43 @@ async fn read_failure_and_completion_response_loss_have_different_outcomes() {
     ] {
         let mut input = native_args.clone();
         input["merge_request_id"] = json!("MR-1");
+        let json_forbidden = |body: Value| WorkspaceResponse {
+            status: 403,
+            content_type: Some("application/json".into()),
+            body: body.to_string(),
+        };
         let mut cases = vec![
-            vec![],
-            vec![WorkspaceResponse {
-                status: 200,
-                content_type: Some("application/json".into()),
-                body: "invalid JSON HTTP 404 fixture-private".into(),
-            }],
-            vec![response(json!({"message":"fixture-private HTTP 403"}))],
+            (vec![], false),
+            (
+                vec![WorkspaceResponse {
+                    status: 200,
+                    content_type: Some("application/json".into()),
+                    body: "invalid JSON HTTP 404 fixture-private".into(),
+                }],
+                false,
+            ),
+            (
+                vec![response(json!({"message":"fixture-private HTTP 403"}))],
+                false,
+            ),
+            // Same status/media/values, but only the record carries the public error field.
+            (
+                vec![json_forbidden(json!([
+                    null,
+                    null,
+                    "Forbidden",
+                    "fixture-private",
+                    [],
+                    null
+                ]))],
+                false,
+            ),
+            (
+                vec![json_forbidden(
+                    json!({"error":"Forbidden", "message":"fixture-private"}),
+                )],
+                true,
+            ),
         ];
         if kind == Kind::Show {
             let other = response(read_data(
@@ -521,27 +550,36 @@ async fn read_failure_and_completion_response_loss_have_different_outcomes() {
             let wrong_view = response(read_data("detail", json!({})));
             let correct_shape = response(read_data("summary", json!({})));
             cases.extend([
-                vec![other],
-                vec![wrong_view],
-                vec![WorkspaceResponse {
-                    status: 201,
-                    ..correct_shape.clone()
-                }],
-                vec![WorkspaceResponse {
-                    content_type: Some("text/html".into()),
-                    ..correct_shape
-                }],
+                (vec![other], false),
+                (vec![wrong_view], false),
+                (
+                    vec![WorkspaceResponse {
+                        status: 201,
+                        ..correct_shape.clone()
+                    }],
+                    false,
+                ),
+                (
+                    vec![WorkspaceResponse {
+                        content_type: Some("text/html".into()),
+                        ..correct_shape
+                    }],
+                    false,
+                ),
             ]);
         } else {
             for status in [307, 308] {
-                cases.push(vec![WorkspaceResponse {
-                    status,
-                    content_type: Some("text/html".into()),
-                    body: "fixture-private redirect".into(),
-                }]);
+                cases.push((
+                    vec![WorkspaceResponse {
+                        status,
+                        content_type: Some("text/html".into()),
+                        body: "fixture-private redirect".into(),
+                    }],
+                    false,
+                ));
             }
         }
-        for responses in cases {
+        for (responses, denied) in cases {
             // Record one data dispatch per adapter. A missing response models loss after admission,
             // not proof that a real Backend transaction committed.
             let tool_client = Arc::new(RecordingWorkspaceClient::new(responses.clone()));
@@ -574,20 +612,34 @@ async fn read_failure_and_completion_response_loss_have_different_outcomes() {
                 context(),
             )
             .await;
-            let message = match (kind, result) {
+            let message = match (denied, kind, result) {
                 (
+                    true,
+                    _,
+                    Err(WipOperationError::Protocol(ProtocolError {
+                        code: ProtocolErrorCode::PermissionDenied,
+                        message,
+                    })),
+                ) => message,
+                (
+                    false,
                     Kind::Show,
                     Err(WipOperationError::Protocol(ProtocolError {
                         code: ProtocolErrorCode::Internal,
                         message,
                     })),
                 ) => message,
-                (Kind::Complete, Err(WipOperationError::OutcomeUnknown(message))) => message,
+                (false, Kind::Complete, Err(WipOperationError::OutcomeUnknown(message))) => message,
                 _ => panic!("unexpected disposition for {kind:?}"),
             };
             for text in [error, message] {
-                assert!(text.contains(stage) && !text.contains("fixture-private"));
-                if kind == Kind::Complete {
+                assert!(!text.contains("fixture-private"));
+                if denied {
+                    assert!(text.contains("denied the request") && !text.contains(stage));
+                } else {
+                    assert!(text.contains(stage));
+                }
+                if !denied && kind == Kind::Complete {
                     assert!(
                         text.contains("not a reason to push again")
                             && text.contains("Do not resend")

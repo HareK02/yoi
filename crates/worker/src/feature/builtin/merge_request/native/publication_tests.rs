@@ -4,7 +4,7 @@ use super::tests::runtime;
 use super::*;
 
 fn merge_receipt() -> Value {
-    json!({"event_id":"merge-1", "sequence":1, "operation_id":"comment-1", "approval_event_id":"approval-1",
+    json!({"event_id":"merge-1", "sequence":1, "operation_id":"comment-1", "owner_operation_id":"owner-1", "approval_event_id":"approval-1",
         "approved_source_ref":"approved-source", "target_ref_before":"before", "target_ref_after":"approved-source",
         "strategy":"fast_forward", "resolution":"none", "merged_by":{"runtime_id":"runtime-1","worker_id":"worker-1"},
         "created_at":"2026-12-11T00:00:00Z"})
@@ -248,4 +248,103 @@ async fn complete_tool_native_dispatch_preserves_binding_and_replay_input() {
             .iter()
             .all(|a| a.operation == "merge_request.complete")
     );
+}
+
+#[tokio::test]
+async fn typed_mutation_receipts_for_other_requests_are_unknown_without_disclosure_or_retry() {
+    let worker = json!({"runtime_id":"runtime-1","worker_id":"worker-1"});
+    let owner = json!("owner-1");
+    let comment = json!({"operation_id":"comment-1", "event_id":"event-1", "sequence":1,
+        "owner_operation_id":owner, "body":"expected comment",
+        "author":worker, "created_at":"2026-12-11T00:00:00Z"});
+    for (kind, operation, input, args, receipt, mismatches) in [
+        (
+            Kind::WorkerSet,
+            "worker_set",
+            json!({"operation_id":"assign-1","expected_operation_id":owner,"worker":worker}),
+            json!({"operation_id":"assign-1","expected_operation_id":{"$case":"value","value":owner},
+                "worker":{"$case":"value","value":worker}}),
+            assignment_data("assign-1", owner.clone(), worker.clone()),
+            vec![
+                ("operation_id", json!("fixture-private")),
+                ("previous_operation_id", json!("fixture-private")),
+                (
+                    "worker",
+                    json!({"runtime_id":"runtime-1","worker_id":"fixture-private"}),
+                ),
+            ],
+        ),
+        (
+            Kind::Comment,
+            "comment",
+            json!({"operation_id":"comment-1","expected_owner_operation_id":owner,"body":"expected comment"}),
+            json!({"operation_id":"comment-1","expected_owner_operation_id":owner,"body":"expected comment"}),
+            comment,
+            vec![
+                ("operation_id", json!("fixture-private")),
+                ("owner_operation_id", json!("fixture-private")),
+                ("body", json!("fixture-private")),
+            ],
+        ),
+        (
+            Kind::Complete,
+            "complete",
+            json!({"operation_id":"comment-1","expected_owner_operation_id":owner,"approval_event_id":"approval-1","expected_source_ref":"approved-source"}),
+            json!({"operation_id":"comment-1","expected_owner_operation_id":owner,"approval_event_id":"approval-1","expected_source_ref":"approved-source"}),
+            merge_receipt(),
+            vec![
+                ("operation_id", json!("fixture-private")),
+                ("owner_operation_id", json!("fixture-private")),
+                ("approval_event_id", json!("fixture-private")),
+                ("approved_source_ref", json!("fixture-private")),
+            ],
+        ),
+    ] {
+        let mut tool_input = input.clone();
+        tool_input["merge_request_id"] = json!("MR-1");
+        for (field, wrong) in mismatches {
+            let mut mismatched = receipt.clone();
+            mismatched[field] = wrong;
+            let client = Arc::new(RecordingWorkspaceClient::new(vec![response(mismatched); 2]));
+            let tool = MergeRequestTool {
+                client: client.clone(),
+                kind,
+            };
+            let tool_error = tool
+                .execute(&tool_input.to_string(), ToolExecutionContext::direct())
+                .await
+                .expect_err(field);
+            assert_eq!(client.requests.lock().unwrap().len(), 1);
+            let native_error = runtime(client.clone())
+                .invoke(
+                    "/changes/MR-1".into(),
+                    crate::wip::root_reference(MERGE_REQUEST_ITEM_INTERFACE),
+                    operation.into(),
+                    args.clone(),
+                    ToolExecutionContext::direct(),
+                )
+                .await
+                .expect_err(field);
+            assert!(
+                native_error
+                    .to_string()
+                    .contains("outcome unknown; do not retry automatically")
+            );
+            for text in [tool_error.to_string(), native_error.to_string()] {
+                assert!(
+                    text.contains("outcome is unknown") && text.contains("Do not resend"),
+                    "{kind:?}/{field}: {text}"
+                );
+                assert!(!text.contains("fixture-private"));
+                if kind == Kind::Complete {
+                    assert!(text.contains("not a reason to push again"));
+                }
+            }
+            let requests = client.requests.lock().unwrap();
+            assert_eq!(requests.len(), 2);
+            assert!(requests.iter().all(|r| {
+                serde_json::from_str::<Value>(r.body.as_deref().unwrap()).unwrap() == input
+            }));
+        }
+    }
 }
