@@ -228,25 +228,6 @@ impl Tool for MergeRequestTool {
     }
 }
 
-fn api_error(operation: &str, response: &crate::worker::WorkspaceResponse) -> ToolError {
-    ToolError::ExecutionFailed(format!(
-        "{operation} returned HTTP {}: {}",
-        response.status,
-        bounded_body(&response.body)
-    ))
-}
-
-fn bounded_body(body: &str) -> String {
-    const MAX_CHARS: usize = 4096;
-    let mut chars = body.chars();
-    let bounded: String = chars.by_ref().take(MAX_CHARS).collect();
-    if chars.next().is_some() {
-        format!("{bounded}…")
-    } else {
-        bounded
-    }
-}
-
 fn encode_path_segment(value: &str) -> String {
     let mut encoded = String::with_capacity(value.len());
     for byte in value.bytes() {
@@ -688,8 +669,7 @@ async fn execute_native_merge_request_tool(
     }
     let input = native_merge_request_input(tool, arguments, bound_merge_request)?;
     let command = native::command(tool.kind, input)?;
-    command::execute_value(tool.client.clone(), command)
-        .map_err(|error| map_merge_request_tool_error(error, tool.kind.mutating()))
+    command::execute_value(tool.client.clone(), command).map_err(command::Failure::into_wip)
 }
 
 fn native_merge_request_input(
@@ -709,55 +689,6 @@ fn native_merge_request_input(
     Ok(input)
 }
 
-fn map_merge_request_tool_error(error: ToolError, _mutating: bool) -> WipOperationError {
-    match error {
-        ToolError::InvalidArgument(message) => {
-            merge_request_protocol_failure(ProtocolErrorCode::InvalidArguments, message)
-        }
-        ToolError::ExecutionFailure(output) => WipOperationError::ExecutionFailure(output),
-        ToolError::Cancelled(output) => WipOperationError::Cancelled(output),
-        ToolError::Interrupted(output) => WipOperationError::Interrupted(output),
-        ToolError::StructuredConflict { code, message } => merge_request_protocol_failure(
-            ProtocolErrorCode::InvalidArguments,
-            format!("{code}: {message}"),
-        ),
-        ToolError::ExecutionFailed(message)
-            if message
-                .starts_with("Merge Request operation authorization failed before dispatch:") =>
-        {
-            merge_request_protocol_failure(
-                if message.ends_with("denied=true") {
-                    ProtocolErrorCode::PermissionDenied
-                } else {
-                    ProtocolErrorCode::Internal
-                },
-                message,
-            )
-        }
-        ToolError::ExecutionFailed(message) => match merge_request_http_status(&message) {
-            Some(401 | 403) => {
-                merge_request_protocol_failure(ProtocolErrorCode::PermissionDenied, message)
-            }
-            Some(404) => merge_request_protocol_failure(ProtocolErrorCode::NotFound, message),
-            Some(400 | 409 | 422) => {
-                merge_request_protocol_failure(ProtocolErrorCode::InvalidArguments, message)
-            }
-            _ => WipOperationError::OutcomeUnknown(message),
-        },
-        ToolError::Internal(message) => WipOperationError::OutcomeUnknown(message),
-    }
-}
-
-fn merge_request_http_status(message: &str) -> Option<u16> {
-    let marker = "HTTP ";
-    let start = message.find(marker)? + marker.len();
-    message[start..]
-        .split(|character: char| !character.is_ascii_digit())
-        .next()?
-        .parse()
-        .ok()
-}
-
 fn ensure_merge_request_response_identity(
     response: &Value,
     bound_reference: &str,
@@ -766,11 +697,9 @@ fn ensure_merge_request_response_identity(
     if let Some(reference) = merge_request_reference(response)
         && reference != bound_reference
     {
-        let message = format!(
-            "Backend response Merge Request `{reference}` does not match route-bound `{bound_reference}`"
-        );
+        let message = "Backend response does not match the route-bound Merge Request";
         return if mutating {
-            Err(WipOperationError::OutcomeUnknown(message))
+            Err(WipOperationError::OutcomeUnknown(message.into()))
         } else {
             Err(merge_request_protocol_failure(
                 ProtocolErrorCode::Internal,
@@ -1697,51 +1626,7 @@ mod tests {
     }
 
     #[test]
-    fn native_errors_preserve_backend_rejections_and_unknown_post_dispatch_outcomes() {
-        for (status, code) in [
-            (401, ProtocolErrorCode::PermissionDenied),
-            (403, ProtocolErrorCode::PermissionDenied),
-            (404, ProtocolErrorCode::NotFound),
-            (409, ProtocolErrorCode::InvalidArguments),
-            (422, ProtocolErrorCode::InvalidArguments),
-        ] {
-            assert!(matches!(
-                map_merge_request_tool_error(
-                    ToolError::ExecutionFailed(format!(
-                        "Merge Request API returned HTTP {status}: rejected"
-                    )),
-                    true
-                ),
-                WipOperationError::Protocol(ProtocolError { code: actual, .. }) if actual == code
-            ));
-        }
-        assert!(matches!(
-            map_merge_request_tool_error(
-                ToolError::ExecutionFailed("transport disconnected after dispatch".into()),
-                true
-            ),
-            WipOperationError::OutcomeUnknown(_)
-        ));
-        let invalid_json = Arc::new(RecordingWorkspaceClient::new(vec![WorkspaceResponse {
-            content_type: None,
-            status: 200,
-            body: "not-json".into(),
-        }]));
-        let error = command::execute_value(
-            invalid_json.clone(),
-            command::Command::Read {
-                view: None,
-                merge_request_id: "MR-1".into(),
-                after: None,
-                limit: None,
-            },
-        )
-        .unwrap_err();
-        assert!(matches!(
-            map_merge_request_tool_error(error, false),
-            WipOperationError::OutcomeUnknown(_)
-        ));
-        assert_eq!(invalid_json.requests.lock().unwrap().len(), 1);
+    fn mutation_response_identity_mismatch_is_unknown() {
         assert!(matches!(
             ensure_merge_request_response_identity(
                 &json!({"merge_request_id": "MR-2"}),
@@ -1805,16 +1690,11 @@ mod tests {
                 .await
                 .unwrap_err();
             assert!(
-                error.to_string().contains("denied=true"),
+                error
+                    .to_string()
+                    .contains("authorization denied before dispatch"),
                 "{operation}: {error}"
             );
-            assert!(matches!(
-                map_merge_request_tool_error(error, kind.mutating()),
-                WipOperationError::Protocol(ProtocolError {
-                    code: ProtocolErrorCode::PermissionDenied,
-                    ..
-                })
-            ));
             assert!(client.requests.lock().unwrap().is_empty());
             let auth = client.authorizations.lock().unwrap();
             assert_eq!(auth.len(), 1);

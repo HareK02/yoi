@@ -34,12 +34,13 @@ async fn tool_and_native_open_contracts_produce_the_same_authorized_domain_reque
 }
 
 #[tokio::test]
-async fn native_backend_conflict_is_a_domain_rejection_not_a_type_rejection_or_retry() {
+async fn native_backend_conflict_does_not_attest_to_a_cas_miss_or_trigger_retry() {
     let client = Arc::new(RecordingWorkspaceClient::new(vec![
         crate::worker::WorkspaceResponse {
-            content_type: None,
+            content_type: Some("application/json".into()),
             status: 409,
-            body: "Worker ownership is stale".into(),
+            body: json!({"error":"Conflict","message":"Worker ownership is stale; HTTP 403"})
+                .to_string(),
         },
     ]));
     let tool = native_merge_request_tools(
@@ -66,7 +67,7 @@ async fn native_backend_conflict_is_a_domain_rejection_not_a_type_rejection_or_r
     )
     .await;
     assert!(
-        matches!(rejected, Err(WipOperationError::Protocol(ProtocolError { code:ProtocolErrorCode::InvalidArguments, message })) if message.contains("HTTP 409") && message.contains("Worker ownership is stale"))
+        matches!(rejected, Err(WipOperationError::OutcomeUnknown(message)) if message.contains("reported a conflict") && !message.contains("Worker ownership is stale"))
     );
     assert_eq!(client.requests.lock().unwrap().len(), 1);
     assert_eq!(client.authorizations.lock().unwrap().len(), 1);

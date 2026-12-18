@@ -359,13 +359,16 @@ async fn ownership_denial_is_before_dispatch_for_both_surfaces_and_both_operatio
 #[tokio::test]
 async fn ownership_rejection_and_unknown_outcome_never_retry_or_refresh_cas() {
     for (status, body, code) in [
-        (403, "denied", Some(ProtocolErrorCode::PermissionDenied)),
-        (404, "missing", Some(ProtocolErrorCode::NotFound)),
+        (403, "Forbidden", Some(ProtocolErrorCode::PermissionDenied)),
+        (404, "Not Found", Some(ProtocolErrorCode::NotFound)),
         (
-            409,
-            "stale assignment",
+            400,
+            "Bad Request",
             Some(ProtocolErrorCode::InvalidArguments),
         ),
+        (409, "Conflict", None),
+        (404, "<html>missing</html>", None),
+        (409, "<html>conflict</html>", None),
         (503, "unavailable", None),
         (200, "invalid JSON", None),
         (0, "transport failure", None),
@@ -377,8 +380,19 @@ async fn ownership_rejection_and_unknown_outcome_never_retry_or_refresh_cas() {
             vec![
                 WorkspaceResponse {
                     status,
-                    body: body.into(),
-                    content_type: None
+                    body: if status == 200 || body.starts_with("<html>") {
+                        body.into()
+                    } else {
+                        json!({"error":body,"message":"fixture-private: HTTP 403"}).to_string()
+                    },
+                    content_type: Some(
+                        if body.starts_with("<html>") {
+                            "text/html"
+                        } else {
+                            "application/json"
+                        }
+                        .into()
+                    )
                 };
                 2
             ]
@@ -392,12 +406,13 @@ async fn ownership_rejection_and_unknown_outcome_never_retry_or_refresh_cas() {
             .execute(&set_input().to_string(), ToolExecutionContext::direct())
             .await
             .unwrap_err();
+        assert!(!error.to_string().contains("fixture-private"));
         if code.is_none() {
             assert!(error.to_string().contains("outcome is unknown"));
-            assert!(
-                error
-                    .to_string()
-                    .contains("original operation_id and full input")
+            assert!(error.to_string().contains("Do not resend"));
+            assert_eq!(
+                error.to_string().contains("reported a conflict"),
+                body == "Conflict"
             );
         }
         assert_eq!(client.requests.lock().unwrap().len(), 1);
@@ -421,7 +436,9 @@ async fn ownership_rejection_and_unknown_outcome_never_retry_or_refresh_cas() {
             Some(expected) => assert!(
                 matches!(result, Err(WipOperationError::Protocol(ProtocolError { code, .. })) if code == expected)
             ),
-            None => assert!(matches!(result, Err(WipOperationError::OutcomeUnknown(_)))),
+            None => assert!(
+                matches!(result, Err(WipOperationError::OutcomeUnknown(message)) if !message.contains("fixture-private"))
+            ),
         }
         let requests = client.requests.lock().unwrap();
         assert_eq!(
@@ -471,5 +488,85 @@ fn ownership_flags_publish_independent_tool_and_native_operations_without_grants
         assert!(config.any());
         assert!(client.authorizations.lock().unwrap().is_empty());
         assert!(client.requests.lock().unwrap().is_empty());
+    }
+}
+
+#[tokio::test]
+async fn read_failure_and_completion_response_loss_have_different_outcomes() {
+    for (kind, native_args, stage) in [
+        (Kind::Show, json!({}), "read could not be confirmed"),
+        (
+            Kind::Complete,
+            json!({"operation_id":"complete-1", "expected_owner_operation_id":"owner-1", "approval_event_id":"approval-1", "expected_source_ref":"source-1"}),
+            "outcome is unknown",
+        ),
+    ] {
+        let mut input = native_args.clone();
+        input["merge_request_id"] = json!("MR-1");
+        for responses in [
+            vec![],
+            vec![WorkspaceResponse {
+                status: 200,
+                content_type: None,
+                body: "invalid JSON HTTP 404 fixture-private".into(),
+            }],
+        ] {
+            // Record one data dispatch per adapter. A missing response models loss after admission,
+            // not proof that a real Backend transaction committed.
+            let tool_client = Arc::new(RecordingWorkspaceClient::new(responses.clone()));
+            let tool = MergeRequestTool {
+                client: tool_client.clone(),
+                kind,
+            };
+            let error = tool
+                .execute(&input.to_string(), ToolExecutionContext::direct())
+                .await
+                .unwrap_err()
+                .to_string();
+            let native_client = Arc::new(RecordingWorkspaceClient::new(responses));
+            let native = native_merge_request_tools(
+                native_client.clone(),
+                MergeRequestFeatureConfig {
+                    show: true,
+                    complete: true,
+                    ..Default::default()
+                },
+            )
+            .unwrap()
+            .into_iter()
+            .find(|tool| tool.kind == kind)
+            .unwrap();
+            let result = execute_native_merge_request_tool(
+                &native,
+                &arguments(native_args.clone()),
+                Some("MR-1"),
+                context(),
+            )
+            .await;
+            let message = match (kind, result) {
+                (
+                    Kind::Show,
+                    Err(WipOperationError::Protocol(ProtocolError {
+                        code: ProtocolErrorCode::Internal,
+                        message,
+                    })),
+                ) => message,
+                (Kind::Complete, Err(WipOperationError::OutcomeUnknown(message))) => message,
+                _ => panic!("unexpected disposition for {kind:?}"),
+            };
+            for text in [error, message] {
+                assert!(text.contains(stage) && !text.contains("fixture-private"));
+                if kind == Kind::Complete {
+                    assert!(
+                        text.contains("not a reason to push again")
+                            && text.contains("Do not resend")
+                    );
+                }
+            }
+            for client in [tool_client, native_client] {
+                assert_eq!(client.authorizations.lock().unwrap().len(), 1);
+                assert_eq!(client.requests.lock().unwrap().len(), 1);
+            }
+        }
     }
 }
