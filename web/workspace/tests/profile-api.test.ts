@@ -173,13 +173,15 @@ Deno.test("Workspace signing identity requests use flat settings routes", async 
 
   try {
     await fetchWorkspaceSigningIdentity("workspace 1");
-    await provisionWorkspaceSigningIdentity("workspace 1");
+    assertEquals(await provisionWorkspaceSigningIdentity("workspace 1"), {
+      kind: "unknown",
+    });
     assertEquals(requests.map((request) => request.url), [
       "/api/w/workspace%201/settings/signing-identity",
       "/api/w/workspace%201/settings/signing-identity/provision",
     ]);
-    assertEquals(requests[0].init, undefined);
-    assertEquals(requests[1].init?.method, "POST");
+    assertEquals(requests[0].init, { redirect: "error", cache: "no-store" });
+    assertEquals(requests[1].init, { method: "POST", redirect: "error" });
   } finally {
     globalThis.fetch = originalFetch;
   }

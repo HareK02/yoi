@@ -235,7 +235,7 @@ test("identity failure does not block name editing or masquerade as pending prov
   );
   mount();
   await screen.findByRole("button", { name: "Edit name" });
-  await screen.findByText("Identity unavailable");
+  await screen.findByText("Public identity could not be read.");
   expect(screen.queryByRole("button", { name: "Provision identity" }))
     .toBeNull();
   fail = false;
@@ -560,7 +560,7 @@ test("name editing and deletion confirmation cannot overlap", async () => {
   ).toBe(false);
 });
 
-test("untrusted names and errors remain text, not interpreted HTML", async () => {
+test("untrusted names remain text and raw signing errors are not displayed", async () => {
   const name = "<img src=x onerror=alert(1)>";
   mockApi((request) =>
     request.url.endsWith("/settings")
@@ -572,7 +572,32 @@ test("untrusted names and errors remain text, not interpreted HTML", async () =>
   mount();
   await screen.findByText(name);
   expect((await screen.findByRole("alert")).textContent).toBe(
-    "<script>bad()</script>",
+    "Public identity could not be read.",
   );
+  expect(screen.queryByText("<script>bad()</script>")).toBeNull();
   expect(document.querySelector("img, script")).toBeNull();
+});
+
+test("a delayed provisioning response is discarded when the same Workspace loses owner authority", async () => {
+  const reply = Promise.withResolvers<Response>();
+  const started = Promise.withResolvers<void>();
+  const api = mockApi((request) => {
+    if (!request.url.endsWith("/signing-identity/provision")) return null;
+    started.resolve();
+    return reply.promise;
+  });
+  const view = mount(data("home-empty"));
+  await fireEvent.click(
+    await screen.findByRole("button", { name: "Provision identity" }),
+  );
+  await started.promise;
+  expect(screen.queryByText("Not provisioned")).toBeNull();
+  await view.rerender({ data: data("home-empty", false) });
+  reply.resolve(Response.json(identityFixture("home-empty")));
+  await screen.findByRole("button", { name: "Edit name" });
+  expect(screen.queryByRole("heading", { name: "Public identity" })).toBeNull();
+  expect(screen.queryByRole("button", { name: "Copy bundle" })).toBeNull();
+  expect(screen.queryByText("Provisioning confirmed.")).toBeNull();
+  expect(api.mock.calls.filter(([, init]) => init?.method === "POST"))
+    .toHaveLength(1);
 });

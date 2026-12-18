@@ -8,7 +8,10 @@
   import { workspaceApiPath } from '#lib/workspace/api/http.ts';
   import { disposeWorkspaceMultiplexer } from '#lib/workspace/multiplexer.ts';
   import { disposeWorkspaceWorkersStore } from '#lib/workspace/sidebar/worker-subscription.ts';
-  import { fetchWorkspaceMetadata, updateWorkspaceMetadata, fetchWorkspaceSigningIdentity, provisionWorkspaceSigningIdentity } from './profile-api';
+  import {
+    fetchWorkspaceMetadata, updateWorkspaceMetadata, fetchWorkspaceSigningIdentity, provisionWorkspaceSigningIdentity,
+    isSigningAccessDenial, ProfileApiError, type SigningProvisionResult,
+  } from './profile-api';
   import { preflightWorkspaceDeletion, startWorkspaceDeletion, getWorkspaceDeletion } from './workspace-deletion-api';
   import BevelLine from '#lib/workspace/ui/BevelLine.svelte';
 
@@ -29,10 +32,12 @@
   let editButton = $state<HTMLButtonElement>();
   let identityCopyButton = $state<HTMLButtonElement>();
   let provisionButton = $state<HTMLButtonElement>();
+  let retryIdentityButton = $state<HTMLButtonElement>();
 
   let signingIdentity = $state<WorkspaceSigningIdentityResponse | null>(null);
   let identityLoading = $state(true);
-  let identityError = $state<string | null>(null);
+  let identityError = $state<'unavailable' | 'inaccessible' | null>(null);
+  let provisionResult = $state<SigningProvisionResult['kind'] | null>(null);
   let provisioningIdentity = $state(false);
   let copyError = $state<string | null>(null);
   let identityCopied = $state(false);
@@ -68,14 +73,17 @@
     }
   }
   async function loadIdentity() {
-    if (!canDelete) return;
+    if (!canDelete || disposed || provisioningIdentity) return;
     identityLoading = true;
     identityError = null;
     try {
       const response = await fetchWorkspaceSigningIdentity(workspaceId);
       if (!disposed) signingIdentity = response;
     } catch (error) {
-      if (!disposed) identityError = errorText(error, 'Public identity unavailable.');
+      if (disposed) return;
+      signingIdentity = null;
+      identityError = error instanceof ProfileApiError && isSigningAccessDenial(error.status)
+        ? 'inaccessible' : 'unavailable';
     } finally {
       if (!disposed) identityLoading = false;
     }
@@ -86,9 +94,10 @@
     if (!disposed && !metadataError) editButton?.focus();
   }
   async function retryIdentity() {
+    if (identityLoading || provisioningIdentity) return;
     await loadIdentity();
     await tick();
-    if (!disposed && !identityError) (identityCopyButton ?? provisionButton)?.focus();
+    if (!disposed) (identityCopyButton ?? provisionButton ?? retryIdentityButton)?.focus();
   }
   function editName() {
     if (!workspaceMetadata) return;
@@ -130,20 +139,20 @@
     }
   }
   async function provisionIdentity() {
-    if (!canDelete || provisioningIdentity) return;
+    // Require the pending observation to have completed; a read started before
+    // the write must never become its confirmation. Recovery uses only GET.
+    if (!canDelete || disposed || identityLoading || provisioningIdentity || deletionOpen || deletionSubmitting ||
+        provisionResult === 'unknown' || signingIdentity?.identity.state !== 'pending_provisioning') return;
     provisioningIdentity = true;
-    identityError = null;
-    try {
-      const response = await provisionWorkspaceSigningIdentity(workspaceId);
-      if (disposed) return;
-      signingIdentity = response;
-      await tick();
-      if (!disposed) identityCopyButton?.focus();
-    } catch (error) {
-      if (!disposed) identityError = errorText(error, 'Identity provisioning failed.');
-    } finally {
-      if (!disposed) provisioningIdentity = false;
-    }
+    provisionResult = null;
+    signingIdentity = null;
+    const result = await provisionWorkspaceSigningIdentity(workspaceId);
+    if (disposed) return;
+    provisionResult = result.kind;
+    if (result.kind === 'provisioned') signingIdentity = result.identity;
+    provisioningIdentity = false;
+    await tick();
+    if (!disposed) (identityCopyButton ?? retryIdentityButton)?.focus();
   }
   async function copyIdentityBundle() {
     if (!identityBundleText) return;
@@ -298,13 +307,32 @@
         <h2 id="workspace-identity-title">Public identity</h2>
         {#if signingIdentity?.public_bundle}<button bind:this={identityCopyButton} type="button" onclick={copyIdentityBundle}>Copy bundle</button>{/if}
       </div>
+      {#if identityError !== 'inaccessible'}
+        {#if provisionResult === 'provisioned'}
+          <p role="status">Provisioning confirmed.</p>
+        {:else if provisionResult === 'denied'}
+          <p class="error" role="alert">Provisioning was denied. This action requires Workspace owner permission.</p>
+        {:else if provisionResult === 'unknown'}
+          <p class="warning" role="status">The provisioning result is unknown.</p>
+          {#if !signingIdentity?.public_bundle}
+            <p class="muted">Read the current identity to check its state without provisioning again.</p>
+          {/if}
+        {/if}
+      {/if}
       {#if identityLoading}<p class="muted" role="status">Loading identity…</p>{/if}
-      {#if identityError}<p class="error" role="alert">{identityError}</p>{/if}
-      {#if !identityLoading && !signingIdentity}<button type="button" onclick={retryIdentity}>Retry identity</button>{/if}
-      {#if signingIdentity?.identity.state === 'pending_provisioning'}
+      {#if provisioningIdentity}<p class="muted" role="status">Provisioning…</p>{/if}
+      {#if identityError}
+        <p class="error" role="alert">{identityError === 'inaccessible' ? 'Public identity is not accessible.' : 'Public identity could not be read.'}</p>
+      {/if}
+      {#if !identityLoading && !provisioningIdentity && (!signingIdentity || (provisionResult === 'unknown' && signingIdentity.identity.state === 'pending_provisioning'))}
+        <button bind:this={retryIdentityButton} type="button" onclick={retryIdentity}>Retry identity</button>
+      {/if}
+      {#if signingIdentity?.identity.state === 'pending_provisioning' && !identityLoading}
         <p class="warning">Not provisioned</p>
-        <p class="muted">Provision a signing identity before connecting a Runtime.</p>
-        <button bind:this={provisionButton} type="button" disabled={provisioningIdentity || deletionOpen || deletionSubmitting} onclick={provisionIdentity}>{provisioningIdentity ? 'Provisioning…' : 'Provision identity'}</button>
+        {#if provisionResult !== 'unknown'}
+          <p class="muted">Provision a signing identity before connecting a Runtime.</p>
+          <button bind:this={provisionButton} type="button" disabled={deletionOpen || deletionSubmitting} onclick={provisionIdentity}>Provision identity</button>
+        {/if}
       {:else if signingIdentity?.public_bundle}
         <p>Active</p>
         {#if identityCopied}<p role="status">Public bundle copied.</p>{/if}
