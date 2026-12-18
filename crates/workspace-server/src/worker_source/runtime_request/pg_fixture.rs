@@ -1,0 +1,320 @@
+//! Private Unix-socket cluster for tests run with `nix shell .#postgresql-test`.
+
+use std::{
+    env, fs,
+    io::{self, Read, Seek, SeekFrom},
+    os::unix::fs::{MetadataExt, PermissionsExt},
+    path::{Path, PathBuf},
+    process::{Child, Command, ExitStatus, Stdio},
+    thread,
+    time::{Duration, Instant},
+};
+
+use tempfile::TempDir;
+use tokio::time;
+use tokio_postgres::{Config, NoTls, config::SslMode};
+
+const PORT: u16 = 5432; // Only names the socket; no TCP port is bound.
+const OWNER: &str = "fixture_owner";
+const DATABASE: &str = "fixture_db";
+const POLL: Duration = Duration::from_millis(25);
+const CONNECT: Duration = Duration::from_millis(500);
+const READY: Duration = Duration::from_secs(10);
+const CONTROL: Duration = Duration::from_secs(5);
+
+pub(super) struct PgFixture {
+    // Reap the foreground postmaster before TempDir removes its files.
+    server: Option<OwnedChild>,
+    dir: TempDir,
+    pg_ctl: PathBuf,
+}
+
+impl PgFixture {
+    pub(super) async fn start() -> Self {
+        let mut fixture = tokio::task::spawn_blocking(Self::launch)
+            .await
+            .unwrap_or_else(|err| match err.try_into_panic() {
+                Ok(panic) => std::panic::resume_unwind(panic),
+                Err(err) => panic!("PostgreSQL fixture startup task failed: {err}"),
+            });
+
+        // Exercise real authentication, not just the presence of a socket or pidfile.
+        let mut bootstrap = fixture.config();
+        bootstrap.dbname("postgres");
+        let deadline = time::Instant::now() + READY;
+        let (client, connection) = loop {
+            let attempt = deadline.min(time::Instant::now() + CONNECT);
+            let why = match time::timeout_at(attempt, bootstrap.connect(NoTls)).await {
+                Ok(Ok(connected)) => break connected,
+                Ok(Err(err)) => format!("{err:?}"),
+                Err(_) => "socket connection attempt timed out".into(),
+            };
+            match fixture.server.as_mut().unwrap().0.try_wait() {
+                Ok(Some(status)) => fixture.fail(&format!("postgres exited ({status}); {why}")),
+                Err(err) => fixture.fail(&format!("checking postgres status: {err}")),
+                Ok(None) => {}
+            }
+            if time::Instant::now() >= deadline {
+                fixture.fail(&format!(
+                    "not ready after {READY:?}; last connection error: {why}"
+                ));
+            }
+            time::sleep_until(deadline.min(time::Instant::now() + POLL)).await;
+        };
+
+        let provision = time::timeout(READY, async {
+            tokio::select! {
+                result = client.batch_execute("CREATE DATABASE fixture_db") => {
+                    result.map_err(|err| format!("{err:?}"))
+                }
+                result = connection => Err(format!("bootstrap connection closed: {result:?}")),
+            }
+        })
+        .await;
+        match provision {
+            Ok(Ok(())) => fixture,
+            Ok(Err(err)) => fixture.fail(&format!("creating {DATABASE}: {err}")),
+            Err(_) => fixture.fail(&format!("creating {DATABASE} timed out after {READY:?}")),
+        }
+    }
+
+    pub(super) fn config(&self) -> Config {
+        let mut config = Config::new();
+        config
+            .host_path(self.dir.path())
+            .port(PORT)
+            .user(OWNER)
+            .dbname(DATABASE)
+            .ssl_mode(SslMode::Disable)
+            .connect_timeout(CONNECT);
+        config
+    }
+
+    pub(super) fn stop(&mut self) {
+        let Some(mut server) = self.server.take() else {
+            return;
+        };
+        let shutdown = (|| -> Result<(), String> {
+            if server
+                .0
+                .try_wait()
+                .map_err(|err| err.to_string())?
+                .is_some()
+            {
+                return Ok(());
+            }
+            let dir = self.dir.path();
+            let data = dir.join("data");
+            // Don't let pg_ctl signal anything other than the child we still own.
+            let pidfile = fs::read_to_string(data.join("postmaster.pid"))
+                .map_err(|err| format!("reading postmaster.pid: {err}"))?;
+            let pid = pidfile
+                .lines()
+                .next()
+                .and_then(|pid| pid.parse::<u32>().ok());
+            if pid != Some(server.0.id()) {
+                return Err("postmaster.pid does not name the owned child".into());
+            }
+            let mut ctl = command(&self.pg_ctl, dir);
+            // Fast shutdown disconnects clients and rolls back transactions cleanly.
+            // Wait on our own Child, not on pg_ctl's view of the pidfile.
+            ctl.arg("-D").arg(data).args(["-m", "fast", "-W", "stop"]);
+            run(ctl, &dir.join("stop.log"), CONTROL)?;
+            let status = server.wait_for(CONTROL).map_err(|err| err.to_string())?;
+            if !status.success() {
+                return Err(format!("postgres exited during shutdown: {status}"));
+            }
+            Ok(())
+        })();
+        if let Err(err) = shutdown {
+            drop(server); // Kill and reap before reporting failure.
+            self.fail(&format!("graceful shutdown failed: {err}"));
+        }
+    }
+
+    fn launch() -> Self {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .and_then(Path::parent)
+            .expect("workspace-server must be under <workdir>/crates")
+            .canonicalize()
+            .expect("resolve Workdir for PostgreSQL fixture");
+        let dir = tempfile::Builder::new()
+            .prefix(".pg-")
+            .tempdir_in(&root)
+            .unwrap_or_else(|err| panic!("create PostgreSQL fixture in {}: {err}", root.display()));
+        let path = dir.path();
+        let metadata = fs::metadata(path).expect("stat PostgreSQL fixture directory");
+        assert!(
+            metadata.uid() != 0,
+            "run the PostgreSQL fixture as a non-root user",
+        );
+        assert_eq!(
+            metadata.permissions().mode() & 0o777,
+            0o700,
+            "fixture directory must be private",
+        );
+        let socket = path.join(format!(".s.PGSQL.{PORT}"));
+        assert!(
+            socket.as_os_str().as_encoded_bytes().len() < 104,
+            "PostgreSQL fixture socket path is too long: {}; use a shorter Workdir path",
+            socket.display(),
+        );
+        let socket_dir = path
+            .to_str()
+            .expect("PostgreSQL fixture path must be UTF-8");
+        // unix_socket_directories is a comma-separated GUC list.
+        let socket_dir = format!("\"{}\"", socket_dir.replace('"', "\"\""));
+
+        let search_path = env::var_os("PATH").unwrap_or_default();
+        let postgres = env::split_paths(&search_path)
+            .filter(|dir| dir.is_absolute())
+            .filter_map(|dir| dir.join("postgres").canonicalize().ok())
+            .find(|path| {
+                fs::metadata(path)
+                    .is_ok_and(|meta| meta.is_file() && meta.permissions().mode() & 0o111 != 0)
+            })
+            .expect("PostgreSQL 17 not found on PATH; use `nix shell .#postgresql-test`");
+        let bin = postgres.parent().unwrap();
+        let sibling = |name: &str| {
+            let binary = bin.join(name);
+            assert_eq!(
+                binary.canonicalize().ok().as_deref(),
+                Some(binary.as_path()),
+                "missing or redirected PostgreSQL sibling: {}",
+                binary.display(),
+            );
+            binary
+        };
+        let initdb = sibling("initdb");
+        let pg_ctl = sibling("pg_ctl");
+        let mut version = command(&postgres, path);
+        version.arg("--version");
+        let version = run(version, &path.join("version.log"), CONTROL)
+            .unwrap_or_else(|err| panic!("PostgreSQL fixture version check: {err}"));
+        assert!(
+            version
+                .trim()
+                .strip_prefix("postgres (PostgreSQL) 17.")
+                .and_then(|rest| rest.split_whitespace().next())
+                .is_some_and(|minor| minor.bytes().all(|byte| byte.is_ascii_digit())),
+            "expected PostgreSQL 17.x from `nix shell .#postgresql-test`, got {version:?} from {}",
+            postgres.display(),
+        );
+
+        let data = path.join("data");
+        let mut init = command(&initdb, path);
+        // Trust is confined to a socket in the owner-only directory. TCP is disabled below.
+        init.arg("-D").arg(&data).args([
+            "--username",
+            OWNER,
+            "--auth-local=trust",
+            "--auth-host=reject",
+            "--no-locale",
+            "--encoding=UTF8",
+        ]);
+        run(init, &path.join("initdb.log"), Duration::from_secs(30)).unwrap_or_else(|err| {
+            panic!("PostgreSQL fixture initdb failed (run as non-root): {err}")
+        });
+
+        let mut start = command(&postgres, path);
+        start
+            .arg("-D")
+            .arg(data)
+            .arg("-k")
+            .arg(socket_dir)
+            .arg("-p")
+            .arg(PORT.to_string())
+            .args([
+                "-c",
+                "listen_addresses=",
+                "-c",
+                "unix_socket_permissions=0700",
+            ]);
+        let server = OwnedChild::spawn(&mut start, &path.join("postgres.log"))
+            .unwrap_or_else(|err| panic!("PostgreSQL fixture could not launch {start:?}: {err}"));
+        Self {
+            server: Some(server),
+            dir,
+            pg_ctl,
+        }
+    }
+
+    fn fail(&self, why: &str) -> ! {
+        let log = self.dir.path().join("postgres.log");
+        panic!(
+            "PostgreSQL fixture at {}: {why}\npostgres log tail:\n{}",
+            self.dir.path().display(),
+            tail(&log),
+        );
+    }
+}
+
+fn command(binary: &Path, dir: &Path) -> Command {
+    let mut cmd = Command::new(binary);
+    cmd.current_dir(dir)
+        .env_clear()
+        .env("LC_ALL", "C")
+        .env("TMPDIR", dir)
+        .stdin(Stdio::null());
+    cmd
+}
+
+fn run(mut cmd: Command, log: &Path, limit: Duration) -> Result<String, String> {
+    let mut child =
+        OwnedChild::spawn(&mut cmd, log).map_err(|err| format!("launching {cmd:?}: {err}"))?;
+    let status = child.wait_for(limit);
+    drop(child);
+    match status {
+        Ok(status) if status.success() => Ok(tail(log)),
+        Ok(status) => Err(format!("{cmd:?} exited ({status})\n{}", tail(log))),
+        Err(err) => Err(format!("waiting for {cmd:?}: {err}\n{}", tail(log))),
+    }
+}
+
+fn tail(path: &Path) -> String {
+    const LIMIT: u64 = 8192;
+    let read = || -> io::Result<String> {
+        let mut file = fs::File::open(path)?;
+        file.seek(SeekFrom::Start(
+            file.metadata()?.len().saturating_sub(LIMIT),
+        ))?;
+        let mut bytes = Vec::new();
+        file.take(LIMIT).read_to_end(&mut bytes)?;
+        Ok(String::from_utf8_lossy(&bytes).into_owned())
+    };
+    read().unwrap_or_else(|err| format!("could not read {}: {err}", path.display()))
+}
+
+struct OwnedChild(Child);
+
+impl OwnedChild {
+    fn spawn(cmd: &mut Command, log: &Path) -> io::Result<Self> {
+        let file = fs::File::create(log)?;
+        cmd.stdout(file.try_clone()?).stderr(file).spawn().map(Self)
+    }
+
+    fn wait_for(&mut self, limit: Duration) -> io::Result<ExitStatus> {
+        let deadline = Instant::now() + limit;
+        loop {
+            if let Some(status) = self.0.try_wait()? {
+                return Ok(status);
+            }
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                return Err(io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    format!("timed out after {limit:?}"),
+                ));
+            }
+            thread::sleep(POLL.min(remaining));
+        }
+    }
+}
+
+impl Drop for OwnedChild {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}

@@ -37,6 +37,8 @@
           yoi = yoi;
         }
         // pkgs.lib.optionalAttrs pkgs.stdenv.isLinux {
+          # Native engine for the explicitly selected shared-catalog comparison.
+          postgresql-test = pkgs.postgresql_17;
           docker-runtime = dockerImages.runtime;
           docker-server = dockerImages.server;
           docker-webui = dockerImages.webui;
