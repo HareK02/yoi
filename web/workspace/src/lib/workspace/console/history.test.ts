@@ -1,4 +1,4 @@
-import { assertEquals } from "jsr:@std/assert";
+import { deepStrictEqual as assertEquals } from "node:assert/strict";
 import { receiveHistoryPage } from "./history-response.ts";
 import type {
   SessionConversationTurn,

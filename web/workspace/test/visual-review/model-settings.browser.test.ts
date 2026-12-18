@@ -19,6 +19,9 @@ Deno.test("Worker model settings in the actual isolated Console", async () => {
     ? undefined
     : Deno.args[executableFlag + 1];
   const root = new URL("../../../../", import.meta.url).pathname;
+  const build = Deno.args.find((arg) => arg.startsWith("--build="))?.slice(
+    "--build=".length,
+  ) ?? `${root}web/workspace/build`;
   const output = `${root}web/workspace/target/web-ux/model-settings/${
     before ? "before" : "after"
   }`;
@@ -37,7 +40,7 @@ Deno.test("Worker model settings in the actual isolated Console", async () => {
         "--allow-read",
         `${root}tools/web-ux/browser-tests/console_live_fixture_server.ts`,
         String(port),
-        `${root}web/workspace/build`,
+        build,
       ],
       readyUrl: `${base}/health`,
       readyTimeoutMs: 10000,
@@ -557,6 +560,7 @@ Deno.test("Worker model settings in the actual isolated Console", async () => {
                   },
                 },
               });
+              mode = "hold";
               release = null;
               const receiptsBeforeContinue = trace.filter((m) => m === "config_set_result").length;
               await select(first);
@@ -628,7 +632,7 @@ Deno.test("Worker model settings in the actual isolated Console", async () => {
               }
               if (width === 768 && theme === "dark") {
                 await submit();
-                assertEquals(submits.length, 4);
+                assertEquals(submits.length, 5);
                 holdRead = true;
                 release = null;
                 await trigger.click();
