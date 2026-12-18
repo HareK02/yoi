@@ -2,6 +2,8 @@
 //! T-1092 comparison still uses a reduced Ticket transaction, but now routes
 //! signed proof verification through the product storage component.
 
+#[path = "postgres_binding_tests.rs"]
+mod binding;
 #[path = "pg_fixture.rs"]
 mod pg_fixture;
 
@@ -75,7 +77,8 @@ async fn compare_catalogs(fixture: &PgFixture) {
         .get(0);
     assert!(listen.is_empty(), "fixture must not listen on TCP");
     observer.client.batch_execute(
-        "CREATE TABLE workspaces (workspace_id text PRIMARY KEY);
+        "CREATE TABLE accounts (account_id text PRIMARY KEY);
+         CREATE TABLE workspaces (workspace_id text PRIMARY KEY);
          CREATE TABLE tickets (id text PRIMARY KEY, content_digest text NOT NULL, state text NOT NULL, closure_key text);
          CREATE TABLE ticket_history (ticket_id text NOT NULL REFERENCES tickets, operation_key text PRIMARY KEY);
          CREATE TABLE ticket_outbox (ticket_id text NOT NULL REFERENCES tickets, operation_key text PRIMARY KEY REFERENCES ticket_history);
@@ -268,7 +271,7 @@ async fn setup(fixture: &PgFixture) -> PgSession {
     let observer = PgSession::connect(&fixture.config()).await.unwrap();
     observer
         .client
-        .batch_execute("CREATE TABLE workspaces (workspace_id text PRIMARY KEY)")
+        .batch_execute("CREATE TABLE accounts (account_id text PRIMARY KEY); CREATE TABLE workspaces (workspace_id text PRIMARY KEY)")
         .await
         .unwrap();
     observer.client.batch_execute(PROOF_SCHEMA).await.unwrap();
@@ -409,8 +412,25 @@ async fn postgres_pool_admission_cancellation_and_reuse() {
         ));
         drop(other);
         drop(pending);
-        assert_ne!(store.backend_pid().await.unwrap(), first_pid);
-        assert_ne!(store.backend_pid().await.unwrap(), second_pid);
+        store
+            .with_backend_pid(async |new_first| {
+                // Acquire the second slot while the first is still checked out.
+                store
+                    .with_backend_pid(async |new_second| {
+                        assert_ne!(new_first, new_second);
+                        for recovered in [new_first, new_second] {
+                            assert!(![first_pid, second_pid].contains(&recovered));
+                        }
+                        assert!(matches!(
+                            store.backend_pid().await,
+                            Err(Error::DbCapacityExceeded)
+                        ));
+                    })
+                    .await
+                    .unwrap();
+            })
+            .await
+            .unwrap();
         held.rollback().await.unwrap();
         // After the former waiters are gone, neither abandoned write exists.
         timeout(LIMIT, async {

@@ -1,9 +1,12 @@
 //! PostgreSQL storage for the shared catalog's proof boundary, not a
 //! `ControlPlaneStore` or a source of authenticated principals. Do not wire this
-//! alongside SQLite: binding writes, Worker registration/reservations and
+//! alongside SQLite: binding and Worker registration/reservations and
 //! singleton ownership, and transaction-local caller fences must share the same
 //! authority before activation. Startup schema/version checks and migration
 //! have to cover the full catalog, not only the tables in this slice.
+
+#[path = "postgres_binding.rs"]
+mod binding;
 
 use std::{sync::Mutex, time::Duration};
 
@@ -13,7 +16,7 @@ use tokio::{
     time::{Instant, timeout_at},
 };
 use tokio_postgres::{
-    Client, Config, IsolationLevel, NoTls,
+    Client, Config, IsolationLevel, NoTls, Transaction,
     config::{Host, SslMode},
     types::ToSql,
 };
@@ -21,7 +24,7 @@ use tokio_postgres::{
 use super::{ProofBinding, RuntimeProofStorage};
 use crate::{Error, Result, store::validate_identifier};
 
-// Apply only as part of a versioned catalog initialization, after workspaces.
+// Apply only as part of a versioned catalog initialization, after accounts and workspaces.
 // Neither opening a connection nor checking a proof creates or repairs tables.
 pub(super) const PROOF_SCHEMA: &str = include_str!("postgres_proof_schema.sql");
 
@@ -143,6 +146,14 @@ impl PgPool {
     }
 
     async fn write(&self, sql: &str, args: &[&(dyn ToSql + Sync)]) -> Result<u64> {
+        self.transact(async |tx| tx.execute(sql, args).await.map_err(unavailable))
+            .await
+    }
+
+    async fn transact<T>(
+        &self,
+        operation: impl AsyncFnOnce(&Transaction<'_>) -> Result<T>,
+    ) -> Result<T> {
         let mut lease = self.lease().await?;
         let deadline = lease.deadline;
         let tx = timeout_at(
@@ -157,14 +168,14 @@ impl PgPool {
         .await
         .map_err(|_| Error::DbExecutorUnavailable)?
         .map_err(unavailable)?;
-        let changed = timeout_at(deadline, async {
+        let result = timeout_at(deadline, async {
             tx.batch_execute("SET LOCAL synchronous_commit = on")
-                .await?;
-            tx.execute(sql, args).await
+                .await
+                .map_err(unavailable)?;
+            operation(&tx).await
         })
         .await
-        .map_err(|_| Error::DbExecutorUnavailable)?
-        .map_err(unavailable)?;
+        .map_err(|_| Error::DbExecutorUnavailable)??;
         if Instant::now() >= deadline {
             // No COMMIT has been dispatched. The lease is discarded on return.
             return Err(Error::DbExecutorUnavailable);
@@ -176,7 +187,7 @@ impl PgPool {
             .map_err(|_| Error::DbOperationOutcomeUnknown)?
             .map_err(|_| Error::DbOperationOutcomeUnknown)?;
         lease.recycle();
-        Ok(changed)
+        Ok(result)
     }
 }
 
@@ -208,6 +219,11 @@ impl PostgresProofStore {
 
     #[cfg(test)]
     pub(super) async fn backend_pid(&self) -> Result<i32> {
+        self.with_backend_pid(async |pid| pid).await
+    }
+
+    #[cfg(test)]
+    pub(super) async fn with_backend_pid<T>(&self, hold: impl AsyncFnOnce(i32) -> T) -> Result<T> {
         let lease = self.0.lease().await?;
         let pid = lease
             .session
@@ -217,8 +233,9 @@ impl PostgresProofStore {
             .map_err(unavailable)?
             .try_get(0)
             .map_err(unavailable)?;
+        let result = hold(pid).await;
         lease.recycle();
-        Ok(pid)
+        Ok(result)
     }
 }
 

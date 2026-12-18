@@ -686,7 +686,7 @@ pub enum WorkspaceRuntimeAuthenticationMode {
 }
 
 impl WorkspaceRuntimeAuthenticationMode {
-    fn as_str(self) -> &'static str {
+    pub(crate) fn as_str(self) -> &'static str {
         match self {
             Self::LegacyServerIssuer => "legacy_server_issuer",
             Self::WorkspaceIdentity => "workspace_identity",
@@ -11921,14 +11921,14 @@ pub(crate) fn validate_identifier(field: &str, value: &str) -> Result<()> {
     Ok(())
 }
 
-fn validate_non_empty(field: &str, value: &str) -> Result<()> {
+pub(crate) fn validate_non_empty(field: &str, value: &str) -> Result<()> {
     if value.trim().is_empty() {
         return Err(Error::InvalidInput(format!("{field} must not be empty")));
     }
     Ok(())
 }
 
-fn validate_runtime_base_url(base_url: &str) -> Result<()> {
+pub(crate) fn validate_runtime_base_url(base_url: &str) -> Result<()> {
     let base_url = base_url.trim();
     if base_url.starts_with("http://")
         || base_url.starts_with("https://")
@@ -11955,7 +11955,9 @@ pub fn normalize_runtime_public_key(public_key: &str) -> Result<(String, String)
     Ok((canonical, fingerprint))
 }
 
-fn normalize_workspace_runtime_binding_key(record: &mut WorkspaceRuntimeBinding) -> Result<()> {
+pub(crate) fn normalize_workspace_runtime_binding_key(
+    record: &mut WorkspaceRuntimeBinding,
+) -> Result<()> {
     let (canonical, fingerprint) = normalize_runtime_public_key(&record.public_key)?;
     if !record.public_key_fingerprint.is_empty() && record.public_key_fingerprint != fingerprint {
         return Err(Error::InvalidInput(
@@ -13022,7 +13024,7 @@ fn read_workdir_registry_record(
     })
 }
 
-fn new_runtime_binding_id() -> String {
+pub(crate) fn new_runtime_binding_id() -> String {
     format!("RB-{}", Uuid::now_v7().simple())
 }
 

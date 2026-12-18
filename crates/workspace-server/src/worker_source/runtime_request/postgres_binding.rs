@@ -1,0 +1,265 @@
+//! Unwired Runtime key mutations for the PostgreSQL catalog. The caller must
+//! already have Workspace-owner authority; the audit actor FK is not an
+//! authorization check. No removal, enrollment, Host publication or HTTP
+//! routing is implemented here. Before activation, the same authoritative
+//! catalog must enforce removal guards against all relevant writers.
+
+use tokio_postgres::{Row, Transaction, error::SqlState};
+
+use super::{PostgresProofStore, unavailable};
+use crate::{
+    Error, Result,
+    store::{
+        WorkspaceRuntimeAuthenticationMode, WorkspaceRuntimeBinding,
+        WorkspaceRuntimeBindingMutation, new_runtime_binding_id,
+        normalize_workspace_runtime_binding_key, validate_identifier, validate_non_empty,
+        validate_runtime_base_url,
+    },
+};
+
+use WorkspaceRuntimeBindingMutation as Mutation;
+
+type MutationResult = (Mutation, WorkspaceRuntimeBinding);
+
+impl PostgresProofStore {
+    pub(in crate::worker_source::runtime_request) async fn put_workspace_runtime_binding_key(
+        &self,
+        mut proposed: WorkspaceRuntimeBinding,
+        expected: Option<&str>,
+        actor: &str,
+    ) -> Result<MutationResult> {
+        validate_identifier("workspace_id", &proposed.workspace_id)?;
+        validate_identifier("runtime_id", &proposed.runtime_id)?;
+        validate_identifier("actor_account_id", actor)?;
+        validate_non_empty("runtime display_name", &proposed.display_name)?;
+        validate_runtime_base_url(&proposed.base_url)?;
+        validate_non_empty("updated_at", &proposed.updated_at)?;
+        normalize_workspace_runtime_binding_key(&mut proposed)?;
+        self.0
+            .transact(async move |tx| {
+                let existing = lock_binding(tx, &proposed.workspace_id, &proposed.runtime_id).await?;
+                if let Some(existing) = existing {
+                    return update_key(tx, existing, proposed, expected, actor).await;
+                }
+                if expected.is_some() {
+                    return Err(generation_conflict(expected, None));
+                }
+                proposed.binding_id = new_runtime_binding_id();
+                proposed.revoked_at = None;
+                let created = tx.execute(
+                    "INSERT INTO workspace_runtime_bindings (
+                       workspace_id, runtime_id, display_name, base_url, public_key,
+                       public_key_fingerprint, binding_id, authentication_mode, created_at, updated_at
+                     ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10) ON CONFLICT DO NOTHING",
+                    &[&proposed.workspace_id, &proposed.runtime_id, &proposed.display_name,
+                      &proposed.base_url, &proposed.public_key, &proposed.public_key_fingerprint,
+                      &proposed.binding_id, &proposed.authentication_mode.as_str(),
+                      &proposed.created_at, &proposed.updated_at],
+                ).await.map_err(unavailable)?;
+                if created == 1 {
+                    audit(tx, &proposed, actor, Mutation::Created, None).await?;
+                    return Ok((Mutation::Created, proposed));
+                }
+                // A conflicting insert was not applied. A fresh READ COMMITTED
+                // statement can see the winner of the runtime-key conflict;
+                // the same-value case still returns its generation, no audit.
+                if let Some(existing) = lock_binding(tx, &proposed.workspace_id, &proposed.runtime_id).await? {
+                    return update_key(tx, existing, proposed, expected, actor).await;
+                }
+                // The only other unique key is the Workspace fingerprint.
+                Err(fingerprint_conflict(&proposed.public_key_fingerprint))
+            })
+            .await
+    }
+
+    pub(in crate::worker_source::runtime_request) async fn revoke_workspace_runtime_binding_key(
+        &self,
+        workspace: &str,
+        runtime: &str,
+        expected: &str,
+        actor: &str,
+        revoked_at: &str,
+    ) -> Result<MutationResult> {
+        validate_identifier("workspace_id", workspace)?;
+        validate_identifier("runtime_id", runtime)?;
+        validate_identifier("actor_account_id", actor)?;
+        validate_non_empty("revoked_at", revoked_at)?;
+        self.0
+            .transact(async |tx| {
+                let mut existing =
+                    lock_binding(tx, workspace, runtime).await?.ok_or_else(|| {
+                        Error::RuntimeBindingNotFound {
+                            runtime_id: runtime.to_owned(),
+                        }
+                    })?;
+                if expected != existing.binding_id {
+                    return Err(generation_conflict(
+                        Some(expected),
+                        Some(&existing.binding_id),
+                    ));
+                }
+                if existing.revoked_at.is_some() {
+                    return Ok((Mutation::Unchanged, existing));
+                }
+                existing.binding_id = new_runtime_binding_id();
+                existing.updated_at = revoked_at.to_owned();
+                existing.revoked_at = Some(existing.updated_at.clone());
+                tx.execute(
+                    "UPDATE workspace_runtime_bindings SET revoked_at = $3, updated_at = $3,
+                       binding_id = $4 WHERE workspace_id = $1 AND runtime_id = $2",
+                    &[&workspace, &runtime, &revoked_at, &existing.binding_id],
+                )
+                .await
+                .map_err(unavailable)?;
+                audit(
+                    tx,
+                    &existing,
+                    actor,
+                    Mutation::Revoked,
+                    Some(&existing.public_key_fingerprint),
+                )
+                .await?;
+                Ok((Mutation::Revoked, existing))
+            })
+            .await
+    }
+}
+
+async fn lock_binding(
+    tx: &Transaction<'_>,
+    workspace: &str,
+    runtime: &str,
+) -> Result<Option<WorkspaceRuntimeBinding>> {
+    tx.query_opt(
+        "SELECT workspace_id, runtime_id, display_name, base_url, public_key, public_key_fingerprint,
+                binding_id, authentication_mode, created_at, updated_at, revoked_at
+           FROM workspace_runtime_bindings WHERE workspace_id = $1 AND runtime_id = $2 FOR UPDATE",
+        &[&workspace, &runtime],
+    ).await.map_err(unavailable)?.map(read_binding).transpose()
+}
+
+fn read_binding(row: Row) -> Result<WorkspaceRuntimeBinding> {
+    let mode: &str = row.try_get(7).map_err(unavailable)?;
+    Ok(WorkspaceRuntimeBinding {
+        workspace_id: row.try_get(0).map_err(unavailable)?,
+        runtime_id: row.try_get(1).map_err(unavailable)?,
+        display_name: row.try_get(2).map_err(unavailable)?,
+        base_url: row.try_get(3).map_err(unavailable)?,
+        public_key: row.try_get(4).map_err(unavailable)?,
+        public_key_fingerprint: row.try_get(5).map_err(unavailable)?,
+        binding_id: row.try_get(6).map_err(unavailable)?,
+        authentication_mode: match mode {
+            "legacy_server_issuer" => WorkspaceRuntimeAuthenticationMode::LegacyServerIssuer,
+            "workspace_identity" => WorkspaceRuntimeAuthenticationMode::WorkspaceIdentity,
+            _ => return Err(Error::DbExecutorUnavailable),
+        },
+        created_at: row.try_get(8).map_err(unavailable)?,
+        updated_at: row.try_get(9).map_err(unavailable)?,
+        revoked_at: row.try_get(10).map_err(unavailable)?,
+    })
+}
+
+async fn update_key(
+    tx: &Transaction<'_>,
+    existing: WorkspaceRuntimeBinding,
+    mut proposed: WorkspaceRuntimeBinding,
+    expected: Option<&str>,
+    actor: &str,
+) -> Result<MutationResult> {
+    let actual = Some(existing.binding_id.as_str());
+    if expected.is_some() && expected != actual {
+        return Err(generation_conflict(expected, actual));
+    }
+    if existing.revoked_at.is_none()
+        && existing.display_name == proposed.display_name
+        && existing.base_url == proposed.base_url
+        && existing.public_key == proposed.public_key
+        && existing.public_key_fingerprint == proposed.public_key_fingerprint
+        && existing.authentication_mode == proposed.authentication_mode
+    {
+        return Ok((Mutation::Unchanged, existing));
+    }
+    if expected != actual {
+        return Err(generation_conflict(expected, actual));
+    }
+    let action = if existing.revoked_at.is_some() {
+        Mutation::Reactivated
+    } else {
+        Mutation::Replaced
+    };
+    proposed.binding_id = new_runtime_binding_id();
+    proposed.created_at = existing.created_at;
+    proposed.revoked_at = None;
+    tx.execute(
+        "UPDATE workspace_runtime_bindings SET display_name = $3, base_url = $4, public_key = $5,
+           public_key_fingerprint = $6, binding_id = $7, authentication_mode = $8,
+           updated_at = $9, revoked_at = NULL WHERE workspace_id = $1 AND runtime_id = $2",
+        &[
+            &proposed.workspace_id,
+            &proposed.runtime_id,
+            &proposed.display_name,
+            &proposed.base_url,
+            &proposed.public_key,
+            &proposed.public_key_fingerprint,
+            &proposed.binding_id,
+            &proposed.authentication_mode.as_str(),
+            &proposed.updated_at,
+        ],
+    )
+    .await
+    .map_err(|err| match err.as_db_error() {
+        Some(db)
+            if *db.code() == SqlState::UNIQUE_VIOLATION
+                && db.constraint() == Some("workspace_runtime_bindings_fingerprint_unique") =>
+        {
+            fingerprint_conflict(&proposed.public_key_fingerprint)
+        }
+        _ => unavailable(err),
+    })?;
+    audit(
+        tx,
+        &proposed,
+        actor,
+        action,
+        Some(&existing.public_key_fingerprint),
+    )
+    .await?;
+    Ok((action, proposed))
+}
+
+async fn audit(
+    tx: &Transaction<'_>,
+    binding: &WorkspaceRuntimeBinding,
+    actor: &str,
+    action: Mutation,
+    old: Option<&str>,
+) -> Result<()> {
+    let (action, new) = match action {
+        Mutation::Created => ("created", Some(binding.public_key_fingerprint.as_str())),
+        Mutation::Replaced => ("replaced", Some(binding.public_key_fingerprint.as_str())),
+        Mutation::Reactivated => ("reactivated", Some(binding.public_key_fingerprint.as_str())),
+        Mutation::Revoked => ("revoked", None),
+        Mutation::Unchanged => return Ok(()),
+    };
+    tx.execute(
+        "INSERT INTO workspace_runtime_binding_audit
+           (workspace_id, runtime_id, actor_account_id, action, old_fingerprint, new_fingerprint, binding_id, at)
+         VALUES ($1,$2,$3,$4,$5,$6,$7,$8)",
+        &[&binding.workspace_id, &binding.runtime_id, &actor, &action, &old, &new,
+          &binding.binding_id, &binding.updated_at],
+    ).await.map_err(unavailable)?;
+    Ok(())
+}
+
+fn generation_conflict(expected: Option<&str>, actual: Option<&str>) -> Error {
+    Error::RuntimeBindingIdConflict {
+        expected: expected.map(str::to_owned),
+        actual: actual.map(str::to_owned),
+    }
+}
+
+fn fingerprint_conflict(fingerprint: &str) -> Error {
+    Error::RuntimeBindingFingerprintConflict {
+        fingerprint: fingerprint.to_owned(),
+    }
+}
