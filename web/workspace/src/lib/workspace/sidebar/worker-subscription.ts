@@ -37,6 +37,8 @@ export type WorkspaceWorkersState = {
   /** Actual catalog GET identity; changes before dependent cleanup plans can settle. */
   catalogRequest: AbortSignal | null;
   catalogRefreshing: boolean;
+  /** A current catalog GET denied access; retained rows are not displayable. */
+  catalogAccessDenied?: true;
 };
 
 type WorkerAlertKind = "subscription" | "workdirs" | "catalog";
@@ -131,6 +133,7 @@ export function workspaceWorkersStore(
       let disposed = false;
       let catalogWorkers: Worker[] | null = null;
       let catalogRefreshing = true;
+      let catalogAccessDenied = false;
       let catalogAbort: AbortController | null = null;
       const publish = (): boolean => {
         if (disposed) return false;
@@ -148,8 +151,9 @@ export function workspaceWorkersStore(
             .sort(compareWorkersForSidebar);
           set({
             loading,
-            workers,
+            workers: catalogAccessDenied ? [] : workers,
             catalogWorkers,
+            ...(catalogAccessDenied ? { catalogAccessDenied: true } : {}),
             catalogRequest: catalogAbort?.signal ?? null,
             catalogRefreshing,
           });
@@ -164,8 +168,9 @@ export function workspaceWorkersStore(
           );
           set({
             loading: false,
-            workers,
+            workers: catalogAccessDenied ? [] : workers,
             catalogWorkers,
+            ...(catalogAccessDenied ? { catalogAccessDenied: true } : {}),
             catalogRequest: catalogAbort?.signal ?? null,
             catalogRefreshing,
           });
@@ -190,6 +195,11 @@ export function workspaceWorkersStore(
           disposed || abort.signal.aborted || catalogAbort !== abort
         ) return;
         if (!result.data || result.data.workspace_id !== workspaceId) {
+          if (result.status === 401 || result.status === 403) {
+            catalogAccessDenied = true;
+            catalogWorkers = null;
+            publish();
+          }
           reportWorkerFailure(
             workspaceId,
             "catalog",
@@ -198,6 +208,7 @@ export function workspaceWorkersStore(
           );
           return;
         }
+        catalogAccessDenied = false;
         catalogWorkers = result.data.items;
         catalogRefreshing = false;
         // Catalog応答は新しい購読通知より遅れて届き得る。metadataだけを更新し、
