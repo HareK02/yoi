@@ -53,6 +53,7 @@ Deno.test("Runtime Settings separates a saved change from a lost response and cu
         ["registration-late-local", 1440, "light"],
         ["registration-late-lost", 390, "dark"],
         ["registration-late-denied", 768, "light"],
+        ["registration-late-new-auth-denied", 390, "dark"],
         ["enrollment-late-denied", 768, "dark"],
         ["registration-saved", 1440, "light"],
         ["registration-receipt-current", 1440, "light"],
@@ -508,6 +509,13 @@ Deno.test("Runtime Settings separates a saved change from a lost response and cu
           await button("Reject").click();
           if (lateEnrollment) await enrollmentReadHeld.promise;
           await page.getByText("Workspace details could not be loaded").waitFor();
+          const newAuth = scenario === "registration-late-new-auth-denied";
+          if (newAuth) {
+            const peer = await context.newPage();
+            await peer.goto(`${origin}/health`);
+            await peer.evaluate(() => localStorage.setItem("yoi.browser-auth-generation", "late-visit-test-auth-switch"));
+            await peer.close();
+          }
           hold.resolve();
           const reply = await response;
           if ("finished" in reply && reply.status() !== 401 && reply.status() !== 403) await reply.finished();
@@ -515,7 +523,10 @@ Deno.test("Runtime Settings separates a saved change from a lost response and cu
           recovered = true;
           await button("Retry").click();
           await page.getByText("No Runtimes are visible.").waitFor();
-          if (scenario.endsWith("-denied")) {
+          if (newAuth) {
+            await button("Add Runtime").waitFor();
+            assertEquals(await page.getByText(/registration outcome is unknown|registration saved/i).count(), 0);
+          } else if (scenario.endsWith("-denied")) {
             assertEquals(await button("Add Runtime").count(), 0);
             assertEquals(await pendingRow.count(), 0);
           } else {

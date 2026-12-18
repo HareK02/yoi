@@ -89,6 +89,7 @@ Deno.test("Runtime trust distinguishes conflict and fresh reads", async () => {
         ["visit-revoke-saved", 1440, "light"],
         ["visit-key-unknown", 390, "dark"],
         ["visit-revoke-denied", 768, "light"],
+        ["visit-move-before-denied", 390, "light"],
         ["visit-revoke-conflict", 768, "dark"],
         ["confirmed-revoke", 1440, "light"],
         ["confirmed-revoke-mobile", 390, "dark"],
@@ -143,6 +144,8 @@ Deno.test("Runtime trust distinguishes conflict and fresh reads", async () => {
       const visitRace = scenario.startsWith("visit-");
       if ((lateVisitOnly && !visitRace) || (before && visitRace)) continue;
       const pendingConflict = scenario === "visit-revoke-conflict";
+      const moveBeforeDenial = scenario === "visit-move-before-denied";
+      const savedAfterFault = scenario === "visit-revoke-saved";
       const lateKey = scenario === "visit-key-unknown";
       const review11 = review11Cases.find(([name]) => name === scenario);
       if (
@@ -268,7 +271,7 @@ Deno.test("Runtime trust distinguishes conflict and fresh reads", async () => {
           }
           if (visitRace) {
             if (lateKey) return route.abort("failed");
-            return route.fulfill(scenario === "visit-revoke-denied" ? {
+            return route.fulfill(scenario.endsWith("-denied") ? {
               status: 403, body: "PRIVATE denial",
             } : pendingConflict ? {
               status: 409, json: { error: "stale_binding", message: "PRIVATE conflict", diagnostics: [] },
@@ -463,7 +466,7 @@ Deno.test("Runtime trust distinguishes conflict and fresh reads", async () => {
           json.trust_key.fingerprint = fingerprint;
           return route.fulfill({ json });
         }
-        if (read > 2 && visitRace) {
+        if (read > (savedAfterFault ? 3 : 2) && visitRace) {
           json.runtime.label = "Active successor";
           json.runtime.management.binding.binding_id = "successor";
           json.trust_key.binding_id = "successor";
@@ -662,6 +665,17 @@ Deno.test("Runtime trust distinguishes conflict and fresh reads", async () => {
           } else {
             await page.getByText("Workspace details could not be loaded").waitFor();
           }
+          if (moveBeforeDenial) {
+            parentRecovered = true;
+            await page.evaluate(() => {
+              const link = document.createElement("a");
+              link.href = location.pathname.replace(/arcadia$/, "other");
+              document.body.append(link);
+              link.click();
+              link.remove();
+            });
+            await region.getByRole("heading", { name: "Other", exact: true }).waitFor();
+          }
           hold.resolve();
           const reply = await replied;
           if ("finished" in reply && reply.status() !== 401 && reply.status() !== 403) await reply.finished();
@@ -669,6 +683,12 @@ Deno.test("Runtime trust distinguishes conflict and fresh reads", async () => {
           await page.evaluate(() => new Promise<void>((done) => requestAnimationFrame(() => requestAnimationFrame(() => done()))));
           assertEquals(await region.getByText(/was revoked|outcome is unknown|was rejected/).count(), 0);
           parentRecovered = true;
+          if (moveBeforeDenial) {
+            await button("Edit Runtime").waitFor();
+            assertEquals(writes, [`DELETE ${revokePath}`]);
+            await capture("new-visit");
+            continue;
+          }
           if (pendingConflict) {
             earlier.resolve();
             await has("The earlier revocation was rejected.");
@@ -681,6 +701,11 @@ Deno.test("Runtime trust distinguishes conflict and fresh reads", async () => {
               assertEquals(await region.getByText(/was revoked|was rejected|PRIVATE/).count(), 0);
             } else {
               await has(lateKey ? "outcome is unknown" : "Workspace trust was revoked.");
+              if (savedAfterFault) {
+                await has("Current Runtime details could not be verified.");
+                await assertFenced();
+                await button("Check current Runtime details").click();
+              }
             }
           }
           if (scenario !== "visit-revoke-denied") {
@@ -689,7 +714,7 @@ Deno.test("Runtime trust distinguishes conflict and fresh reads", async () => {
             assertEquals(await button("Test").count(), 0);
           }
           assertEquals(writes, [`${lateKey ? "POST" : "DELETE"} ${writePath}`]);
-          assertEquals(reads, 3);
+          assertEquals(reads, savedAfterFault ? 4 : 3);
           await capture("late-visit");
           continue;
         }
