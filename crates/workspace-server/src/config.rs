@@ -13,7 +13,7 @@ use crate::{Error, Result};
 
 pub const SERVER_HOST_CONFIG_FILE_NAME: &str = "server.toml";
 const DEFAULT_LISTEN: &str = "127.0.0.1:8787";
-const DEFAULT_AUTH_COOKIE_NAME: &str = "yoi_workspace_session";
+pub(crate) const DEFAULT_AUTH_COOKIE_NAME: &str = "yoi_workspace_session";
 const DEFAULT_MAX_RECORDS: usize = 200;
 
 // Examples remain comments: generating a file must not authorize a browser origin.

@@ -13,7 +13,10 @@ pub use server_api::{ActorAuthMethod, AuthPublicConfig, AuthenticatedUser, Reque
 use sha2::{Digest, Sha256};
 use uuid::Uuid;
 
-use crate::{Error, Result, store::ControlPlaneStore};
+use crate::{
+    Error, Result,
+    store::{ControlPlaneStore, UserRecord},
+};
 
 pub fn normalize_handle(handle: &str) -> Result<String> {
     let normalized = handle.trim().to_ascii_lowercase();
@@ -40,8 +43,12 @@ pub fn rfc3339_after(duration: Duration) -> String {
 }
 
 pub fn is_expired(expires_at: &str) -> bool {
+    is_expired_at(expires_at, Utc::now())
+}
+
+fn is_expired_at(expires_at: &str, now: DateTime<Utc>) -> bool {
     match DateTime::parse_from_rfc3339(expires_at) {
-        Ok(expires_at) => expires_at.with_timezone(&Utc) <= Utc::now(),
+        Ok(expires_at) => expires_at <= now,
         Err(_) => true,
     }
 }
@@ -151,42 +158,140 @@ pub(crate) fn resolve_request_actor_sync(
     Ok(resolve_credentials_sync(store, bearer, session)?.map(|(actor, _)| actor))
 }
 
+#[derive(Clone, Copy)]
+pub(crate) enum CredentialKind {
+    Bearer,
+    Session,
+}
+
+/// A non-revoked credential as observed by the storage transaction. Reading a
+/// candidate does not itself authenticate the request.
+pub(crate) struct CredentialRecord {
+    pub user_id: String,
+    pub expires_at: Option<String>,
+}
+
+/// Storage owns revocation, account fences, usage writes and commit. The
+/// resolver owns precedence, expiry and the resulting actor's authentication
+/// method. Do not perform I/O outside the supplied storage stage.
+pub(crate) trait CredentialStore {
+    fn find(
+        &self,
+        kind: CredentialKind,
+        hash: &str,
+    ) -> impl std::future::Future<Output = Result<Option<CredentialRecord>>> + Send;
+    fn mark_bearer_used(
+        &self,
+        hash: &str,
+        used_at: &str,
+    ) -> impl std::future::Future<Output = Result<()>> + Send;
+    fn user(
+        &self,
+        id: &str,
+    ) -> impl std::future::Future<Output = Result<Option<UserRecord>>> + Send;
+}
+
+pub(crate) async fn resolve_credentials(
+    store: &impl CredentialStore,
+    bearer: Option<String>,
+    session: Option<String>,
+    clock: impl Fn() -> DateTime<Utc>,
+) -> Result<Option<(RequestActor, Option<String>)>> {
+    for (kind, token) in [
+        (CredentialKind::Bearer, bearer),
+        (CredentialKind::Session, session),
+    ] {
+        let Some(token) = token else {
+            continue;
+        };
+        let hash = token_hash(&token);
+        let Some(credential) = store.find(kind, &hash).await? else {
+            continue;
+        };
+        // A recognized but expired bearer denies the request, even with a
+        // valid session. An absent/revoked bearer permits that session lookup.
+        let now = clock();
+        if credential
+            .expires_at
+            .as_deref()
+            .is_some_and(|expires_at| is_expired_at(expires_at, now))
+        {
+            return Ok(None);
+        }
+        let (method, session_expiry) = match kind {
+            CredentialKind::Bearer => {
+                store.mark_bearer_used(&hash, &now.to_rfc3339()).await?;
+                (ActorAuthMethod::ApiToken, None)
+            }
+            CredentialKind::Session => (ActorAuthMethod::BrowserSession, credential.expires_at),
+        };
+        return Ok(store.user(&credential.user_id).await?.map(|user| {
+            (
+                RequestActor {
+                    user_id: user.user_id,
+                    account_id: user.account_id,
+                    handle: user.handle,
+                    display_name: user.display_name,
+                    auth_method: method,
+                },
+                session_expiry,
+            )
+        }));
+    }
+    Ok(None)
+}
+
+struct SynchronousCredentials<'a>(&'a dyn ControlPlaneStore);
+
+impl CredentialStore for SynchronousCredentials<'_> {
+    fn find(
+        &self,
+        kind: CredentialKind,
+        hash: &str,
+    ) -> impl std::future::Future<Output = Result<Option<CredentialRecord>>> + Send {
+        std::future::ready(match kind {
+            CredentialKind::Bearer => self.0.resolve_api_token(hash).map(|record| {
+                record.map(|record| CredentialRecord {
+                    user_id: record.user_id,
+                    expires_at: record.expires_at,
+                })
+            }),
+            CredentialKind::Session => self.0.resolve_browser_session(hash).map(|record| {
+                record.map(|record| CredentialRecord {
+                    user_id: record.user_id,
+                    expires_at: Some(record.expires_at),
+                })
+            }),
+        })
+    }
+
+    fn mark_bearer_used(
+        &self,
+        hash: &str,
+        used_at: &str,
+    ) -> impl std::future::Future<Output = Result<()>> + Send {
+        std::future::ready(self.0.mark_api_token_used(hash, used_at))
+    }
+
+    fn user(
+        &self,
+        id: &str,
+    ) -> impl std::future::Future<Output = Result<Option<UserRecord>>> + Send {
+        std::future::ready(self.0.get_user(id))
+    }
+}
+
 fn resolve_credentials_sync(
     store: &dyn ControlPlaneStore,
     bearer: Option<String>,
     session: Option<String>,
 ) -> Result<Option<(RequestActor, Option<String>)>> {
-    if let Some(token) = bearer {
-        let token_hash = token_hash(&token);
-        if let Some(api_token) = store.resolve_api_token(&token_hash)? {
-            if api_token
-                .expires_at
-                .as_deref()
-                .is_some_and(|expires_at| is_expired(expires_at))
-            {
-                return Ok(None);
-            }
-            store.mark_api_token_used(&token_hash, &now_rfc3339())?;
-            return Ok(
-                actor_for_user(store, &api_token.user_id, ActorAuthMethod::ApiToken)?
-                    .map(|actor| (actor, None)),
-            );
-        }
-    }
-
-    if let Some(session_token) = session {
-        if let Some(session) = store.resolve_browser_session(&token_hash(&session_token))? {
-            if is_expired(&session.expires_at) {
-                return Ok(None);
-            }
-            return Ok(
-                actor_for_user(store, &session.user_id, ActorAuthMethod::BrowserSession)?
-                    .map(|actor| (actor, Some(session.expires_at))),
-            );
-        }
-    }
-
-    Ok(None)
+    // Only the private Ready adapter is used here. All operations execute in
+    // the caller's already-owned DB stage; no nested executor or blocking wait.
+    use futures::FutureExt as _;
+    resolve_credentials(&SynchronousCredentials(store), bearer, session, Utc::now)
+        .now_or_never()
+        .ok_or(Error::DbExecutorUnavailable)?
 }
 
 // This marker is a non-authenticating reference to the existing non-revoked session row.
@@ -282,23 +387,6 @@ fn within_session_expiry_grace(expires_at: &str, now: DateTime<Utc>) -> bool {
     DateTime::parse_from_rfc3339(expires_at).is_ok_and(|expires_at| {
         expires_at <= now && now < expires_at + Duration::seconds(SESSION_EXPIRY_GRACE_SECONDS)
     })
-}
-
-fn actor_for_user<S: ControlPlaneStore + ?Sized>(
-    store: &S,
-    user_id: &str,
-    auth_method: ActorAuthMethod,
-) -> Result<Option<RequestActor>> {
-    let Some(user) = store.get_user(user_id)? else {
-        return Ok(None);
-    };
-    Ok(Some(RequestActor {
-        user_id: user.user_id,
-        account_id: user.account_id,
-        handle: user.handle,
-        display_name: user.display_name,
-        auth_method,
-    }))
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -619,6 +707,16 @@ mod tests {
         }
     }
 
+    #[test]
+    fn credential_expiry_is_inclusive_and_invalid_timestamp_fails_closed() {
+        let now = DateTime::parse_from_rfc3339("2026-12-18T00:00:00Z")
+            .unwrap()
+            .with_timezone(&Utc);
+        assert!(is_expired_at("2026-12-18T09:00:00+09:00", now));
+        assert!(is_expired_at("2026-12-17T23:59:59.999999999Z", now));
+        assert!(!is_expired_at("2026-12-18T00:00:00.000000001Z", now));
+        assert!(is_expired_at("invalid", now));
+    }
     #[test]
     fn user_code_uses_the_uuid_random_tail() {
         let id = Uuid::parse_str("01234567-89ab-7cde-8123-456789abcdef").expect("UUID");

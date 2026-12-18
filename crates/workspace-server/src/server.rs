@@ -3755,14 +3755,10 @@ impl WorkspaceServerApi {
         });
     }
 
-    async fn recover_workspace_deletions(&self) -> Result<()> {
-        let operations = self
-            .execute_store_stage(|store| store.resumable_workspace_deletion_operation_ids())
-            .await?;
+    async fn resume_workspace_deletions(&self, operations: Vec<String>) {
         for operation_id in operations {
             self.schedule_workspace_deletion(operation_id).await;
         }
-        Ok(())
     }
 
     async fn workspace_deletion_preflight(
@@ -4044,13 +4040,7 @@ impl WorkspaceServerApi {
         Ok(())
     }
 
-    async fn preload(&self) -> Result<()> {
-        let store = self.store.clone();
-        let workspaces = self
-            .store
-            .db_executor()
-            .run(move || store.list_workspaces())
-            .await?;
+    async fn preload_workspaces(&self, workspaces: &[WorkspaceRecord]) -> Result<()> {
         for workspace in workspaces {
             let _ = self
                 .router_for_workspace(&workspace.workspace_id)
@@ -5021,20 +5011,26 @@ pub async fn build_workspace_server_router(
     template: ServerConfig,
     store: Arc<dyn ControlPlaneStore>,
 ) -> Result<Router> {
-    let api = WorkspaceServerApi::new(template, store);
-    api.preload().await?;
-    api.recover_workspace_deletions().await?;
-    Ok(workspace_server_router(api))
+    let (router, _) = CatalogLaunch::workspace(template, store).prepare().await?;
+    Ok(router)
 }
+
+#[path = "catalog_hosting_routes.rs"]
+mod catalog_hosting_routes;
+
+#[path = "catalog_startup.rs"]
+mod catalog_startup;
+pub use catalog_startup::CatalogLaunch;
 
 fn workspace_server_router(api: WorkspaceServerApi) -> Router {
     let contract_service = ServerApiContractService::Server(api.clone());
     let catalog = Router::new()
         .fallback(dispatch_workspace_request)
         .with_state(api.clone())
-        .merge(server_api::server_api_axum::health(Arc::new(
-            contract_service.clone(),
-        )))
+        .merge(catalog_hosting_routes::catalog_router(
+            catalog_hosting_routes::CatalogStore::Current(api.store.clone()),
+            auth_cookie_name(&api.template).into(),
+        ))
         .merge(generated_auth_contract_router(contract_service.clone()))
         .merge(generated_workspace_catalog_contract_router(
             contract_service,
@@ -8363,6 +8359,14 @@ async fn attach_server_request_context(
 fn generated_auth_contract_router(service: ServerApiContractService) -> Router {
     let auth_api = service.auth_api();
     let cookie_name = auth_cookie_name(&auth_api.config).to_owned();
+    let access = if matches!(&service, ServerApiContractService::Workspace(_)) {
+        catalog_hosting_routes::access_router(
+            catalog_hosting_routes::CatalogStore::Current(auth_api.store.clone()),
+            cookie_name.clone(),
+        )
+    } else {
+        Router::new()
+    };
     let service = Arc::new(service);
     let origin_context = Router::new()
         .merge(server_api::server_api_axum::auth_passkey_addition_code_options(service.clone()))
@@ -8383,7 +8387,6 @@ fn generated_auth_contract_router(service: ServerApiContractService) -> Router {
             service.clone(),
         ))
         .merge(server_api::server_api_axum::hosting_activation_code_reissue(service.clone()))
-        .merge(server_api::server_api_axum::hosting_access(service.clone()))
         .merge(server_api::server_api_axum::hosting_settings(
             service.clone(),
         ))
@@ -8435,6 +8438,7 @@ fn generated_auth_contract_router(service: ServerApiContractService) -> Router {
         .merge(server_api::server_api_axum::auth_device_login_poll(service))
         .merge(origin_context)
         .merge(actor_context)
+        .merge(access)
         .layer(middleware::from_fn(attach_server_origin_context))
         .layer(middleware::from_fn_with_state(
             auth_api,
@@ -9555,9 +9559,7 @@ impl server_api::ServerApi for ServerApiContractService {
     async fn health(
         &self,
     ) -> std::result::Result<server_api::HealthResponse, server_api::RepositoryApiError> {
-        Ok(server_api::HealthResponse {
-            status: "ok".to_string(),
-        })
+        Ok(catalog_hosting_routes::health())
     }
 
     async fn auth_config(
@@ -9591,16 +9593,17 @@ impl server_api::ServerApi for ServerApiContractService {
         context: server_api::ServerRequestContext,
     ) -> std::result::Result<server_api::HostingAccess, server_api::RepositoryApiError> {
         let api = self.auth_api();
-        api.store
-            .db_executor()
-            .run(move || {
-                let actor = live_hosting_actor(&api, &context, false)?;
-                Ok::<_, ApiError>(server_api::HostingAccess {
-                    is_admin: api.store.is_hosting_admin(&actor.user_id)?,
-                })
-            })
-            .await
-            .map_err(ApiError::into_repository_api_error)
+        let headers = contract_request_headers(&context).map_err(|error| {
+            ApiError::from(Error::WorkspacePermissionDenied(error.message))
+                .into_repository_api_error()
+        })?;
+        catalog_hosting_routes::lookup_hosting_access(
+            catalog_hosting_routes::CatalogStore::Current(api.store),
+            &headers,
+            auth_cookie_name(&api.config),
+        )
+        .await
+        .map_err(ApiError::into_repository_api_error)
     }
 
     async fn hosting_settings(
@@ -16380,16 +16383,9 @@ pub async fn serve_workspace_catalog_with_shutdown<F>(
 where
     F: std::future::Future<Output = ()> + Send + 'static,
 {
-    let api = WorkspaceServerApi::new(template, store);
-    api.preload().await?;
-    api.recover_workspace_deletions().await?;
-    let result = axum::serve(listener, workspace_server_router(api.clone()))
-        .with_graceful_shutdown(shutdown)
-        .await;
-    let storage_result = api.shutdown_feature_storage().await;
-    result?;
-    storage_result?;
-    Ok(())
+    CatalogLaunch::workspace(template, store)
+        .serve(listener, shutdown)
+        .await
 }
 
 pub async fn serve_workspace_catalog(
@@ -16397,14 +16393,7 @@ pub async fn serve_workspace_catalog(
     store: Arc<dyn ControlPlaneStore>,
     listener: TcpListener,
 ) -> Result<()> {
-    let api = WorkspaceServerApi::new(template, store);
-    api.preload().await?;
-    api.recover_workspace_deletions().await?;
-    let result = axum::serve(listener, workspace_server_router(api.clone())).await;
-    let storage_result = api.shutdown_feature_storage().await;
-    result?;
-    storage_result?;
-    Ok(())
+    serve_workspace_catalog_with_shutdown(template, store, listener, std::future::pending()).await
 }
 
 pub fn build_router(api: WorkspaceApi) -> Router {
@@ -43838,7 +43827,10 @@ mod tests {
         assert!(!start.contains("execute_workspace_deletion(&request"));
         let poll = handler_source(source, "workspace_deletion_get");
         assert!(!poll.contains("execute_workspace_deletion"));
-        assert!(source.contains("api.recover_workspace_deletions().await?"));
+        assert!(
+            include_str!("catalog_startup.rs")
+                .contains("api.resume_workspace_deletions(operations).await")
+        );
     }
 
     #[test]
@@ -60969,7 +60961,11 @@ mod tests {
         let marker = archive.join("session/session.json");
         fs::write(&marker, b"{broken archive identity\n").unwrap();
         let server = WorkspaceServerApi::new_for_test(config, store);
-        server.preload().await.unwrap();
+        let inventory = server
+            .execute_store_stage(|store| store.list_workspaces())
+            .await
+            .unwrap();
+        server.preload_workspaces(&inventory).await.unwrap();
         let api = server
             .api_for_workspace(TEST_WORKSPACE_ID)
             .await

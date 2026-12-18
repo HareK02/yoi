@@ -20,7 +20,9 @@ use crate::Error;
 use crate::resource_broker::BackendResourceBroker;
 #[cfg(test)]
 use crate::resource_broker::BackendResourceTarget;
-use crate::store::{ControlPlaneStore, WorkspaceRuntimeAuthenticationMode};
+use crate::store::{
+    ControlPlaneStore, WorkspaceRuntimeAuthenticationMode, WorkspaceRuntimeBinding,
+};
 use crate::workspace_signing_identity::WorkspaceSigningIdentityService;
 use chrono::Utc;
 use protocol::Segment;
@@ -5618,6 +5620,49 @@ impl WorkspaceWorkerRuntime for EmbeddedWorkerRuntime {
             },
         }
     }
+}
+
+/// Build the startup Runtime configuration from the selected catalog's bindings.
+/// Replacement is scoped to (Workspace, Runtime), never Runtime name alone.
+pub fn merge_workspace_runtime_bindings(
+    sources: &mut Vec<RemoteRuntimeConfig>,
+    bindings: impl IntoIterator<Item = WorkspaceRuntimeBinding>,
+) -> std::result::Result<(), LegacyRuntimeBinding> {
+    for binding in bindings {
+        if binding.revoked_at.is_some() || binding.runtime_id == EMBEDDED_RUNTIME_ID {
+            continue;
+        }
+        if binding.authentication_mode != WorkspaceRuntimeAuthenticationMode::WorkspaceIdentity {
+            return Err(LegacyRuntimeBinding {
+                workspace_id: binding.workspace_id,
+                runtime_id: binding.runtime_id,
+            });
+        }
+        let strict_public_egress = !is_loopback_runtime_origin(&binding.base_url);
+        let remote = RemoteRuntimeConfig::new(
+            binding.runtime_id,
+            binding.display_name,
+            binding.base_url,
+            None,
+        )
+        .with_workspace_id(binding.workspace_id)
+        .with_strict_public_egress(strict_public_egress);
+        sources.retain(|existing| {
+            existing.workspace_id.as_deref() != remote.workspace_id.as_deref()
+                || existing.runtime_id != remote.runtime_id
+        });
+        sources.push(remote);
+    }
+    Ok(())
+}
+
+#[derive(Debug, thiserror::Error)]
+#[error(
+    "Runtime binding '{workspace_id}:{runtime_id}' still uses removed legacy Server-issued authentication"
+)]
+pub struct LegacyRuntimeBinding {
+    workspace_id: String,
+    runtime_id: String,
 }
 
 #[derive(Clone)]

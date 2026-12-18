@@ -197,7 +197,7 @@ async fn lock_binding(
     ).await.map_err(unavailable)?.map(read_binding).transpose()
 }
 
-fn read_binding(row: Row) -> Result<WorkspaceRuntimeBinding> {
+pub(super) fn read_binding(row: Row) -> Result<WorkspaceRuntimeBinding> {
     let mode: &str = row.try_get(7).map_err(unavailable)?;
     Ok(WorkspaceRuntimeBinding {
         workspace_id: row.try_get(0).map_err(unavailable)?,

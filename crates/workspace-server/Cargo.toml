@@ -17,6 +17,8 @@ required-features = ["test-support"]
 [features]
 # Offline fixture and rehearsal tools only; build product binaries without this feature.
 test-support = []
+# Internal loopback-only catalog validation; never enable in distributed binaries.
+postgres-catalog-validation = []
 
 [dependencies]
 api-macros = { workspace = true, features = ["axum"] }
