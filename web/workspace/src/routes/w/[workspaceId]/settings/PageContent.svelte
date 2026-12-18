@@ -3,7 +3,7 @@
   import type { PageData as GeneratedPageData } from './$types';
   import type { ResolvedPageData } from '#lib/workspace/navigation/deferred.ts';
   type PageData = ResolvedPageData<GeneratedPageData>;
-  let { data }: { data: PageData } = $props();
+  let { data, identityAccess }: { data: PageData; identityAccess?: Promise<boolean | null> } = $props();
 </script>
 
 <svelte:head><title>Workspace Identity · Settings · Yoi</title></svelte:head>
@@ -14,7 +14,7 @@
       workspaceId={data.workspace.workspace_id}
       workspaceName={data.workspace.display_name}
       canDelete={data.workspace.permissions.delete_workspace}
-      identityAccess={data.deferredWorkspaceIdentityAccess}
+      {identityAccess}
     />
   {/key}
 {/if}

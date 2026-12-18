@@ -613,16 +613,16 @@ test("confirmed layout denial fences signing before the combined page data updat
   mockApi((request) =>
     request.url.endsWith("/signing-identity") ? reply.promise : null
   );
-  const view = mount({
-    ...data(),
-    deferredWorkspaceIdentityAccess: pending.promise,
+  const view = render(Settings, {
+    props: { data: data(), identityAccess: pending.promise },
   });
   await screen.findByText("Loading identity…");
   pending.resolve(false);
   await screen.findByText("Public identity is not accessible.");
   reply.resolve(Response.json(identityFixture()));
   await view.rerender({
-    data: { ...data(), deferredWorkspaceIdentityAccess: pending.promise },
+    data: data(),
+    identityAccess: pending.promise,
   });
   expect(screen.queryByText("Active", { exact: true })).toBeNull();
   expect(screen.queryByRole("button", { name: "Copy bundle" })).toBeNull();

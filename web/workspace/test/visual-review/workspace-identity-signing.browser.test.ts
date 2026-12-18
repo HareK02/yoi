@@ -87,6 +87,7 @@ Deno.test("Workspace Identity signing through the production settings page and s
         "reconnect-owner-demoted",
         "reconnect-runtime-only-demoted",
         "reconnect-unavailable",
+        "layout-owner-demoted",
       ] as const
     ) {
       if (before && scenario !== "lost" && scenario !== "normal") continue;
@@ -96,7 +97,9 @@ Deno.test("Workspace Identity signing through the production settings page and s
         const reconnectPost = scenario === "reconnect-denied-post";
         const reconnectDenial = scenario === "reconnect-denied-get" ||
           reconnectPost;
-        const ownerDemoted = scenario === "reconnect-owner-demoted";
+        const layoutDemotion = scenario === "layout-owner-demoted";
+        const ownerDemoted = scenario === "reconnect-owner-demoted" ||
+          layoutDemotion;
         const context = await browser!.newContext({
           viewport: {
             width: mobile
@@ -111,6 +114,8 @@ Deno.test("Workspace Identity signing through the production settings page and s
         });
         const late = Promise.withResolvers<void>();
         const delayedRequest = Promise.withResolvers<void>();
+        const repositoryStarted = Promise.withResolvers<void>();
+        const releaseRepository = Promise.withResolvers<void>();
         const socket = Promise.withResolvers<WebSocketRoute>();
         const reconnected = Promise.withResolvers<void>();
         let rechecking = false;
@@ -139,6 +144,22 @@ Deno.test("Workspace Identity signing through the production settings page and s
               /^\/api\/w\/(fixture-[ab]|fixture-member)(\/.*)$/,
             ) ?? [];
             const method = request.method();
+            if (
+              method === "PUT" && layoutDemotion && id === "fixture-a" &&
+              path === "/settings"
+            ) {
+              writes.push("PUT fixture-a/settings");
+              rechecking = true;
+              return route.fulfill({
+                json: {
+                  workspace: {
+                    ...metadataFixture(id),
+                    display_name: "Renamed fixture",
+                  },
+                  diagnostics: [],
+                },
+              });
+            }
             if (method !== "GET") {
               writes.push(`${method} ${id}${path}`);
               if (
@@ -166,7 +187,7 @@ Deno.test("Workspace Identity signing through the production settings page and s
               }
               active = scenario !== "pending-after-loss";
               if (
-                (reconnect && !reconnectPost) ||
+                (reconnect && !reconnectPost) || layoutDemotion ||
                 ["lost", "revoked", "read-recovery", "pending-after-loss"]
                   .includes(scenario)
               ) return route.abort();
@@ -239,6 +260,10 @@ Deno.test("Workspace Identity signing through the production settings page and s
               });
             }
             if (path === "/repositories") {
+              if (rechecking && layoutDemotion) {
+                repositoryStarted.resolve();
+                await releaseRepository.promise;
+              }
               return route.fulfill({
                 json: {
                   workspace_id: id,
@@ -260,7 +285,7 @@ Deno.test("Workspace Identity signing through the production settings page and s
                 await late.promise;
                 return route.fulfill({ json: identityFixture(id, true) });
               }
-              if (posted && reconnect) {
+              if (posted && (reconnect || layoutDemotion)) {
                 delayedRequest.resolve();
                 await late.promise;
               }
@@ -334,7 +359,58 @@ Deno.test("Workspace Identity signing through the production settings page and s
             );
           const priorStorage = await storageKeys();
           await provision.click();
-          if (reconnect) {
+          if (layoutDemotion) {
+            await checks(outcome).toBeVisible();
+            await retry.click();
+            await waitFor(delayedRequest.promise, "held Identity read");
+            await page.getByRole("button", { name: "Edit name" }).click();
+            await page.getByLabel("New display name").fill("Renamed fixture");
+            const [workspace] = await Promise.all([
+              page.waitForResponse((reply) =>
+                reply.url().endsWith("/api/w/fixture-a/workspace")
+              ),
+              page.getByRole("button", { name: "Save name" }).click(),
+            ]);
+            assertEquals(
+              (await workspace.json()).permissions.delete_workspace,
+              false,
+            );
+            await waitFor(
+              repositoryStarted.promise,
+              "held repositories refresh",
+            );
+            await checks(page.locator(".deferred-refresh")).toBeVisible();
+            const inaccessible = section.getByText(
+              "Public identity is not accessible.",
+              { exact: true },
+            );
+            await checks(inaccessible).toBeVisible();
+            const response = page.waitForResponse((reply) =>
+              reply.url().endsWith("/signing-identity")
+            );
+            late.resolve();
+            await (await response).finished();
+            await waitFor(
+              page.evaluate(() =>
+                new Promise<void>((resolve) =>
+                  requestAnimationFrame(() =>
+                    requestAnimationFrame(() => resolve())
+                  )
+                )
+              ),
+              "late reply render",
+            );
+            // The combined layout data is still unresolved at this assertion.
+            await checks(page.locator(".deferred-refresh")).toBeVisible();
+            await checks(inaccessible).toBeVisible();
+            await checks(copy).toHaveCount(0);
+            await checks(activeText).toHaveCount(0);
+            await checks(provision).toHaveCount(0);
+            await checks(retry).toHaveCount(0);
+            await page.screenshot({ path: output + "layout-denied.png" });
+            releaseRepository.resolve();
+            await checks(section).toHaveCount(0);
+          } else if (reconnect) {
             if (!reconnectPost) {
               await checks(outcome).toBeVisible();
               await retry.click();
@@ -482,11 +558,12 @@ Deno.test("Workspace Identity signing through the production settings page and s
               ).toBeVisible();
             }
           }
-          await checks(section).not.toContainText(marker);
+          await checks(page.locator("main")).not.toContainText(marker);
           assertEquals(pageErrors, []);
           const postId = scenario === "late-read" ? "fixture-b" : "fixture-a";
           assertEquals(writes, [
             `POST ${postId}/settings/signing-identity/provision`,
+            ...(layoutDemotion ? ["PUT fixture-a/settings"] : []),
           ]);
           const expected = scenario === "late-read" || scenario === "late-post"
             ? ["fixture-a", "fixture-b"]
@@ -506,6 +583,7 @@ Deno.test("Workspace Identity signing through the production settings page and s
             });
           }
         } finally {
+          releaseRepository.resolve();
           late.resolve();
           await context.close();
         }
