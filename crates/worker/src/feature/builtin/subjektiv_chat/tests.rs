@@ -13,6 +13,7 @@ struct ChatBackendFixture {
     status: AtomicU16,
     unavailable: AtomicBool,
     wrong_variant: AtomicBool,
+    response_override: Mutex<Option<ChatWorkerResponse>>,
     page_text_bytes: AtomicUsize,
 }
 
@@ -24,6 +25,7 @@ impl Default for ChatBackendFixture {
             status: AtomicU16::new(200),
             unavailable: AtomicBool::new(false),
             wrong_variant: AtomicBool::new(false),
+            response_override: Mutex::new(None),
             page_text_bytes: AtomicUsize::new(0),
         }
     }
@@ -107,32 +109,42 @@ impl WorkspaceClient for ChatBackendFixture {
         }
         let input: ChatWorkerRequest =
             serde_json::from_str(request.body.as_deref().unwrap()).unwrap();
-        let response = match input.operation {
-            ChatWorkerOperation::Send { request } if !self.wrong_variant.load(Ordering::SeqCst) => {
-                ChatWorkerResponse::Sent {
-                    message: message(request),
+        let response = self
+            .response_override
+            .lock()
+            .unwrap()
+            .take()
+            .unwrap_or_else(|| match input.operation {
+                ChatWorkerOperation::Send { request }
+                    if !self.wrong_variant.load(Ordering::SeqCst) =>
+                {
+                    let mut message = message(request);
+                    // Simulate the authoritative Backend mapping for this fixture.
+                    if message.conversation_id == "C-1" {
+                        message.conversation_id = "conversation-1".into();
+                    }
+                    ChatWorkerResponse::Sent { message }
                 }
-            }
-            _ => ChatWorkerResponse::Messages {
-                page: ChatMessagePage {
-                    conversation: ChatConversation {
-                        id: "conversation-1".into(),
-                        subject_id: "subject-fixture".into(),
-                        participant_account_id: "account-fixture".into(),
-                        last_user_message_id: Some("user-message-3".into()),
+                _ => ChatWorkerResponse::Messages {
+                    page: ChatMessagePage {
+                        conversation: ChatConversation {
+                            id: "conversation-1".into(),
+                            subject_id: "subject-fixture".into(),
+                            participant_account_id: "account-fixture".into(),
+                            last_user_message_id: Some("user-message-3".into()),
+                        },
+                        messages: if self.page_text_bytes.load(Ordering::SeqCst) > 0 {
+                            let mut request: ChatSendMessageRequest =
+                                serde_json::from_value(send_input()).unwrap();
+                            request.text = "x".repeat(self.page_text_bytes.load(Ordering::SeqCst));
+                            vec![message(request)]
+                        } else {
+                            Vec::new()
+                        },
+                        has_more: false,
                     },
-                    messages: if self.page_text_bytes.load(Ordering::SeqCst) > 0 {
-                        let mut request: ChatSendMessageRequest =
-                            serde_json::from_value(send_input()).unwrap();
-                        request.text = "x".repeat(self.page_text_bytes.load(Ordering::SeqCst));
-                        vec![message(request)]
-                    } else {
-                        Vec::new()
-                    },
-                    has_more: false,
                 },
-            },
-        };
+            });
         Ok(WorkspaceResponse {
             content_type: Some("application/json".into()),
             status: 200,
@@ -453,6 +465,81 @@ async fn invalid_or_identity_claiming_requests_are_rejected_before_host_access()
         );
     }
     assert!(client.requests.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn notification_conversation_reference_admits_canonical_read_and_send() {
+    let client = Arc::new(ChatBackendFixture::default());
+    let read = invoke(
+        &tool(client.clone(), Operation::Read),
+        serde_json::json!({"conversation_id":"C-1"}),
+    )
+    .await
+    .unwrap();
+    let page: ChatMessagePage = serde_json::from_str(read.content.as_deref().unwrap()).unwrap();
+    assert_eq!(page.conversation.id, "conversation-1");
+    let mut input = send_input();
+    input["conversation_id"] = serde_json::json!("C-1");
+    let sent = invoke(&tool(client.clone(), Operation::Send), input)
+        .await
+        .unwrap();
+    assert_eq!(sent.summary, "Committed conversation message.");
+    assert_eq!(client.chat_requests().len(), 2);
+}
+
+#[tokio::test]
+async fn mismatched_same_operation_reply_and_cross_conversation_page_hide_details() {
+    for field in ["text", "input", "reply_to", "work_ref", "conversation_id"] {
+        let client = Arc::new(ChatBackendFixture::default());
+        let mut response = message(serde_json::from_value(send_input()).unwrap());
+        let canary = "synthetic-private-response";
+        match field {
+            "text" => response.text = canary.into(),
+            "input" => response.last_user_message_id = Some(canary.into()),
+            "reply_to" => response.reply_to = Some(canary.into()),
+            "work_ref" => response.work_ref = Some(canary.into()),
+            "conversation_id" => response.conversation_id = canary.into(),
+            _ => unreachable!(),
+        }
+        *client.response_override.lock().unwrap() =
+            Some(ChatWorkerResponse::Sent { message: response });
+        let error = invoke(&tool(client.clone(), Operation::Send), send_input())
+            .await
+            .err()
+            .unwrap();
+        assert!(
+            error.to_string().contains("No outcome confirmed"),
+            "{field}"
+        );
+        assert!(!format!("{error:?} {error}").contains(canary));
+        assert_eq!(client.chat_requests().len(), 1);
+    }
+    let client = Arc::new(ChatBackendFixture::default());
+    let mut foreign = message(serde_json::from_value(send_input()).unwrap());
+    foreign.conversation_id = "other-conversation".into();
+    foreign.text = "synthetic-private-response".into();
+    *client.response_override.lock().unwrap() = Some(ChatWorkerResponse::Messages {
+        page: ChatMessagePage {
+            conversation: ChatConversation {
+                id: "conversation-1".into(),
+                subject_id: "fixture".into(),
+                participant_account_id: "fixture".into(),
+                last_user_message_id: None,
+            },
+            messages: vec![foreign],
+            has_more: false,
+        },
+    });
+    let error = invoke(
+        &tool(client.clone(), Operation::Read),
+        serde_json::json!({"conversation_id":"C-1"}),
+    )
+    .await
+    .err()
+    .unwrap();
+    assert!(error.to_string().contains("No outcome confirmed"));
+    assert!(!format!("{error:?} {error}").contains("synthetic-private-response"));
+    assert_eq!(client.chat_requests().len(), 1);
 }
 
 #[tokio::test]

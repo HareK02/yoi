@@ -1099,6 +1099,7 @@ mod tests {
         requests: Mutex<Vec<WorkspaceRequest>>,
         staged: Mutex<HashSet<String>>,
         fail_stages: AtomicUsize,
+        receipt_override: Mutex<Option<(SubjektivMemoryReceiptStatus, Option<String>)>>,
     }
 
     impl WorkspaceClient for RecordingWorkspaceClient {
@@ -1135,15 +1136,26 @@ mod tests {
             let response = match request.operation {
                 SubjektivMemoryBackendOperation::ReceiptStatus(input) => {
                     let staged = self.staged.lock().unwrap().contains(&input.receipt_id);
+                    let (status, candidate_id) = self
+                        .receipt_override
+                        .lock()
+                        .unwrap()
+                        .take()
+                        .unwrap_or_else(|| {
+                            if staged {
+                                (
+                                    SubjektivMemoryReceiptStatus::Staged,
+                                    Some(input.receipt_id.clone()),
+                                )
+                            } else {
+                                (SubjektivMemoryReceiptStatus::Missing, None)
+                            }
+                        });
                     SubjektivMemoryBackendResponse::ReceiptStatus(
                         server_api::SubjektivMemoryReceiptStatusResponse {
-                            receipt_id: input.receipt_id.clone(),
-                            status: if staged {
-                                SubjektivMemoryReceiptStatus::Staged
-                            } else {
-                                SubjektivMemoryReceiptStatus::Missing
-                            },
-                            candidate_id: staged.then_some(input.receipt_id),
+                            receipt_id: input.receipt_id,
+                            status,
+                            candidate_id,
                         },
                     )
                 }
@@ -1648,6 +1660,37 @@ mod tests {
                 .status,
             SubjektivMemoryReceiptStatus::PendingCommit
         );
+
+        for (status, wrong_candidate) in [
+            (
+                SubjektivMemoryReceiptStatus::Missing,
+                Some("synthetic-private-candidate"),
+            ),
+            (SubjektivMemoryReceiptStatus::PendingCommit, None),
+            (SubjektivMemoryReceiptStatus::Staged, None),
+            (
+                SubjektivMemoryReceiptStatus::Staged,
+                Some("synthetic-private-candidate"),
+            ),
+        ] {
+            *client.receipt_override.lock().unwrap() =
+                Some((status, wrong_candidate.map(str::to_owned)));
+            client.requests.lock().unwrap().clear();
+            let error = replay_pending_committed_memory(&state).unwrap_err();
+            assert!(error.to_string().contains("No outcome confirmed"));
+            assert!(!format!("{error:?} {error}").contains("synthetic-private-candidate"));
+            let requests = client.requests.lock().unwrap();
+            let [only] = requests.as_slice() else {
+                panic!("receipt failure must not stage")
+            };
+            let request: SubjektivMemoryBackendRequest =
+                serde_json::from_str(only.body.as_deref().unwrap()).unwrap();
+            assert!(matches!(
+                request.operation,
+                SubjektivMemoryBackendOperation::ReceiptStatus(_)
+            ));
+        }
+        client.requests.lock().unwrap().clear();
 
         PendingRetryHook {
             state: state.clone(),

@@ -491,12 +491,8 @@ fn conversation(
     principal: Principal<'_>,
     id: &str,
 ) -> Result<ChatConversation> {
-    let resolved = if let Some(number) = id.strip_prefix("C-") {
-        let number: i64 = number
-            .parse()
-            .ok()
-            .filter(|n| *n > 0)
-            .filter(|n| format!("C-{n}") == id)
+    let resolved = if id.starts_with("C-") {
+        let number = subjektiv_api::chat_conversation_reference_number(id)
             .ok_or(ChatError::ConversationNotFound)?;
         tx.query_row(
             "SELECT conversation_id FROM chat_conversation_references WHERE number=?1",

@@ -1775,7 +1775,7 @@ mod tests {
         let sent = |id| {
             serde_json::json!({"kind":"sent","message":{
             "id":"message-fixture","created_at":null,"conversation_id":"conversation-a","sequence":1,
-            "sender":{"kind":"subject","subject_id":"subject-a"},"text":"private-canary",
+            "sender":{"kind":"subject","subject_id":"subject-a"},"text":if id == "original" { "synthetic" } else { "private-canary" },
             "reply_to":null,"work_ref":null,"operation_id":id,"last_user_message_id":null
         }}).to_string()
         };

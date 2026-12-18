@@ -639,7 +639,10 @@ enum MemoryResponseBinding {
     ListChanges(String),
     ValidateProposal(String, String, SubjektivMemoryChangeIntent),
     ReceiptStatus(String),
-    StageExplicit(String),
+    StageExplicit(
+        String,
+        Option<(SubjektivMemoryProposalTarget, SubjektivMemoryChangeIntent)>,
+    ),
     ListCandidates,
     ReadCandidate(String),
     DecideCandidate(String, String),
@@ -661,7 +664,18 @@ impl MemoryResponseBinding {
                 Self::ValidateProposal(r.memory_id.clone(), r.expected_change_id.clone(), r.intent)
             }
             O::ReceiptStatus(r) => Self::ReceiptStatus(r.receipt_id.clone()),
-            O::StageExplicit(r) => Self::StageExplicit(r.receipt_id.clone()),
+            O::StageExplicit(r) => Self::StageExplicit(
+                r.receipt_id.trim().to_owned(),
+                r.proposal.as_ref().map(|proposal| {
+                    (
+                        SubjektivMemoryProposalTarget {
+                            memory_id: proposal.memory_id.clone(),
+                            expected_change_id: proposal.expected_change_id.clone(),
+                        },
+                        proposal.intent,
+                    )
+                }),
+            ),
             O::ListCandidates(_) => Self::ListCandidates,
             O::ReadCandidate(r) => Self::ReadCandidate(r.candidate_id.clone()),
             O::DecideCandidate(r) => {
@@ -690,14 +704,46 @@ impl MemoryResponseBinding {
             (Self::ValidateProposal(memory, change, intent), R::ProposalValidated(r)) => {
                 r.memory_id == *memory && r.current_change_id == *change && r.intent == *intent
             }
-            (Self::ReceiptStatus(receipt), R::ReceiptStatus(r)) => r.receipt_id == *receipt,
-            (Self::StageExplicit(receipt), R::Staged(r)) => r.receipt_id == *receipt,
+            (Self::ReceiptStatus(receipt), R::ReceiptStatus(r)) => {
+                use SubjektivMemoryReceiptStatus::{Missing, Staged};
+                r.receipt_id == *receipt
+                    && match (r.status, r.candidate_id.as_deref()) {
+                        (Missing, None) => true,
+                        (Staged, Some(candidate)) => candidate == receipt,
+                        _ => false,
+                    }
+            }
+            (Self::StageExplicit(receipt, proposal), R::Staged(r)) => {
+                r.status == SubjektivMemoryReceiptStatus::Staged
+                    && r.receipt_id == *receipt
+                    && r.candidate_id == *receipt
+                    && match (proposal, &r.target, r.intent) {
+                        (None, None, None) => true,
+                        (Some((target, intent)), Some(actual), Some(action)) => {
+                            target == actual && *intent == action
+                        }
+                        _ => false,
+                    }
+            }
             (Self::ReadCandidate(candidate), R::Candidate(r)) => r.candidate_id == *candidate,
             (Self::DecideCandidate(request, candidate), R::CandidateDecided(r)) => {
                 r.request_id == *request && r.candidate_id == *candidate
             }
             _ => false,
         }
+    }
+}
+
+fn chat_response_conversation_matches(requested: &str, canonical: &str) -> bool {
+    // The authorized Backend resolves short references in the original
+    // operation, returning only the opaque canonical ID. There is no local
+    // reference-to-ID mapping to independently compare or refresh.
+    if requested.starts_with("C-") {
+        chat_conversation_reference_number(requested).is_some()
+            && !canonical.starts_with("C-")
+            && valid_chat_identifier(canonical)
+    } else {
+        requested == canonical
     }
 }
 
@@ -822,30 +868,33 @@ impl SubjektivHost for BackendSubjektivHost {
     ) -> Result<ChatWorkerResponse, SubjektivHostError> {
         // Backend revalidates current singleton ownership and conversation access
         // at the read/write boundary; this preflight cannot replace those checks.
-        let (conversation, operation_id) = match &operation {
-            ChatWorkerOperation::Read {
-                conversation_id, ..
-            } => (conversation_id.clone(), None),
-            ChatWorkerOperation::Send { request } => (
-                request.conversation_id.clone(),
-                Some(request.operation_id.clone()),
-            ),
-        };
+        let expected = operation.clone();
         self.execute_conversation_or_memory(
             chat_operation_name(&operation),
             WorkspaceServerOperation::ChatWorker(ChatWorkerRequest { operation }),
-            |response| match (operation_id, response) {
-                (None, ChatWorkerResponse::Messages { page }) => {
-                    page.conversation.id == conversation
+            |response| match (expected, response) {
+                (
+                    ChatWorkerOperation::Read {
+                        conversation_id, ..
+                    },
+                    ChatWorkerResponse::Messages { page },
+                ) => {
+                    chat_response_conversation_matches(&conversation_id, &page.conversation.id)
                         && page
                             .messages
                             .iter()
-                            .all(|message| message.conversation_id == conversation)
+                            .all(|message| message.conversation_id == page.conversation.id)
                 }
-                (Some(id), ChatWorkerResponse::Sent { message }) => {
-                    message.conversation_id == conversation
-                        && message.operation_id == id
+                (ChatWorkerOperation::Send { request }, ChatWorkerResponse::Sent { message }) => {
+                    chat_response_conversation_matches(
+                        &request.conversation_id,
+                        &message.conversation_id,
+                    ) && message.operation_id == request.operation_id
                         && matches!(message.sender, ChatMessageSender::Subject { .. })
+                        && message.text == request.text
+                        && message.reply_to == request.reply_to
+                        && message.work_ref == request.work_ref
+                        && message.last_user_message_id == request.expected_last_user_message_id
                 }
                 _ => false,
             },
@@ -1242,6 +1291,50 @@ mod tests {
     use session_store::{CombinedStore, FsStore, FsWorkerStore, WorkerMetadataStore};
     use std::pin::Pin;
     use std::sync::Mutex;
+
+    #[test]
+    fn staged_candidate_confirmation_requires_the_original_receipt_and_proposal() {
+        let target = SubjektivMemoryProposalTarget {
+            memory_id: "memory-a".into(),
+            expected_change_id: "change-a".into(),
+        };
+        let intent = SubjektivMemoryChangeIntent::Revise;
+        let pending = MemoryResponseBinding::StageExplicit(
+            "receipt-a".into(),
+            Some((target.clone(), intent)),
+        );
+        let good = SubjektivMemoryStageExplicitResponse {
+            candidate_id: "receipt-a".into(),
+            receipt_id: "receipt-a".into(),
+            status: SubjektivMemoryReceiptStatus::Staged,
+            target: Some(target),
+            intent: Some(intent),
+        };
+        assert!(pending.matches(&SubjektivMemoryBackendResponse::Staged(good.clone())));
+        for invalid in [
+            SubjektivMemoryStageExplicitResponse {
+                status: SubjektivMemoryReceiptStatus::PendingCommit,
+                ..good.clone()
+            },
+            SubjektivMemoryStageExplicitResponse {
+                candidate_id: "other".into(),
+                ..good.clone()
+            },
+            SubjektivMemoryStageExplicitResponse {
+                intent: None,
+                ..good.clone()
+            },
+            SubjektivMemoryStageExplicitResponse {
+                target: Some(SubjektivMemoryProposalTarget {
+                    memory_id: "other".into(),
+                    expected_change_id: "change-a".into(),
+                }),
+                ..good.clone()
+            },
+        ] {
+            assert!(!pending.matches(&SubjektivMemoryBackendResponse::Staged(invalid)));
+        }
+    }
 
     #[test]
     fn conversation_memory_response_does_not_infer_a_reason_from_status_or_prose() {
