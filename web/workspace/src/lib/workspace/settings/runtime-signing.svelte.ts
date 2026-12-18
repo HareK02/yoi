@@ -91,16 +91,19 @@ export function provideRuntimeSigningScope(
   $effect(() => {
     const workspaceId = page.params.workspaceId;
     if (!workspaceId || page.route?.id !== runtimeSettingsRoute) return;
-    return workspaceMultiplexer(workspaceId).observeRuntimeManagementDenial(() => {
-      if (
-        page.params.workspaceId !== workspaceId ||
-        page.route?.id !== runtimeSettingsRoute
-      ) return;
-      // An older layout read must not revive access after this newer denial.
-      deniedRead = readWorkspaceAccess();
-      workspaceAccess = false;
-      attempt = null;
-    });
+    return workspaceMultiplexer(workspaceId).observeSettingsPermissionDenial(
+      "manage_runtimes",
+      () => {
+        if (
+          page.params.workspaceId !== workspaceId ||
+          page.route?.id !== runtimeSettingsRoute
+        ) return;
+        // An older layout read must not revive access after this newer denial.
+        deniedRead = readWorkspaceAccess();
+        workspaceAccess = false;
+        attempt = null;
+      },
+    );
   });
 
   setContext<RuntimeSigningScope>(RUNTIME_SIGNING_SCOPE, {

@@ -4,6 +4,7 @@
  * 正常なsubscription_closedは対象subscriptionだけを終了または再購読する。
  * 送信Methodの実行時decodeと意味検査はRust Serverが所有する。
  */
+import type { WorkspaceResponse } from "#lib/generated/legacy-server-api.ts";
 import type { MessagingCommand, MessagingEvent, MessagingResponse, MessagingResult } from "#lib/generated/chat-api.ts";
 import { browser } from "$app/env";
 import type {
@@ -24,6 +25,8 @@ export type WorkspaceMultiplexerFailure = {
   kind: "protocol" | "transport" | "authorization";
   message: string;
 };
+
+type SettingsPermission = "manage_runtimes" | "delete_workspace";
 
 type Listener = {
   onFrame(frame: SubscriptionFrame): void;
@@ -88,7 +91,7 @@ export function disposeWorkspaceMultiplexer(workspaceId: string): void {
 export class WorkspaceMultiplexer {
   readonly #workspaceId: string;
   readonly #subscriptions = new Map<string, ActiveSubscription>();
-  readonly #runtimeManagementDenialObservers = new Set<() => void>();
+  readonly #settingsDenialObservers = new Map<() => void, SettingsPermission>();
   readonly #requests = new Map<string, string>();
   readonly #runtimeSubscriptions = new Map<string, string>();
   readonly #messaging = new Map<string, MessagingListener>();
@@ -106,9 +109,10 @@ export class WorkspaceMultiplexer {
   }
 
   // Passive observers reuse the existing reconnect check. They are not socket clients.
-  observeRuntimeManagementDenial(listener: () => void): () => void {
-    this.#runtimeManagementDenialObservers.add(listener);
-    return () => { this.#runtimeManagementDenialObservers.delete(listener); };
+  observeSettingsPermissionDenial(permission: SettingsPermission, listener: () => void): () => void {
+    this.#settingsDenialObservers.set(listener, permission);
+    if (this.#authorizationFailure) listener();
+    return () => { this.#settingsDenialObservers.delete(listener); };
   }
 
   subscribe(
@@ -259,19 +263,18 @@ export class WorkspaceMultiplexer {
     this.#accessCheck = controller;
     const timeout = setTimeout(() => controller.abort(), 5000);
     let status: number | undefined;
-    let runtimeManagementDenied = false;
+    let permissions: WorkspaceResponse["permissions"] | undefined;
     try {
       const response = await fetch(workspaceApiPath(this.#workspaceId, "/workspace"), {
         credentials: "same-origin", cache: "no-store", signal: controller.signal,
       });
       status = response.status;
-      if (status === 200 && this.#runtimeManagementDenialObservers.size > 0 &&
+      if (status === 200 && this.#settingsDenialObservers.size > 0 &&
         response.headers.get("content-type")?.split(";")[0]?.trim().toLowerCase() === "application/json") {
         const workspace = parseWorkspaceResponse(parseUnambiguousJson(
           await readBoundedText(response, 1024 * 1024, 5000),
         ));
-        runtimeManagementDenied = workspace.workspace_id === this.#workspaceId &&
-          !workspace.permissions.manage_runtimes;
+        if (workspace.workspace_id === this.#workspaceId) permissions = workspace.permissions;
       } else {
         await response.body?.cancel();
       }
@@ -284,8 +287,8 @@ export class WorkspaceMultiplexer {
     this.#accessCheck = null;
     if (this.#closed || !this.#hasClients()) return;
     const workspaceDenied = status === 401 || status === 403 || status === 404;
-    if (workspaceDenied || runtimeManagementDenied) {
-      for (const observe of this.#runtimeManagementDenialObservers) observe();
+    for (const [observe, permission] of this.#settingsDenialObservers) {
+      if (workspaceDenied || permissions?.[permission] === false) observe();
     }
     if (workspaceDenied) {
       this.#notifyAuthorizationFailure({
@@ -471,7 +474,7 @@ export class WorkspaceMultiplexer {
     this.#accessCheck?.abort();
     this.#accessCheck = null;
     this.#authorizationFailure = null;
-    this.#runtimeManagementDenialObservers.clear();
+    this.#settingsDenialObservers.clear();
     if (this.#reconnectTimer) {
       clearTimeout(this.#reconnectTimer);
       this.#reconnectTimer = null;

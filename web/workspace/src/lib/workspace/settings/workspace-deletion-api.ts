@@ -14,6 +14,13 @@ const deletionResponsePolicy = {
   diagnosticLabel: "Workspace deletion",
 } as const;
 
+export class WorkspaceDeletionApiError extends Error {
+  constructor(message: string, readonly status?: number) {
+    super(message);
+    this.name = "WorkspaceDeletionApiError";
+  }
+}
+
 async function deletionJson<T>(
   path: string,
   init: RequestInit | undefined,
@@ -27,8 +34,9 @@ async function deletionJson<T>(
     deletionResponsePolicy,
   );
   if (result.error !== null || result.data === null) {
-    throw new Error(
+    throw new WorkspaceDeletionApiError(
       result.error ?? "Workspace deletion response is unavailable",
+      result.status,
     );
   }
   return result.data;

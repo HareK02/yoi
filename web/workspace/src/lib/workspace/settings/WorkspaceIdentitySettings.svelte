@@ -5,16 +5,37 @@
     Diagnostic, WorkspaceMetadataSettingsResponse, WorkspaceSigningIdentityResponse,
     WorkspaceDeletionPreflightResponse, WorkspaceDeletionOperationResponse, WorkspaceDeletionRequest,
   } from '#lib/generated/legacy-server-api.ts';
+  import { browserSession } from '#lib/workspace/auth/session-state.ts';
   import { workspaceApiPath } from '#lib/workspace/api/http.ts';
-  import { disposeWorkspaceMultiplexer } from '#lib/workspace/multiplexer.ts';
+  import { disposeWorkspaceMultiplexer, workspaceMultiplexer } from '#lib/workspace/multiplexer.ts';
   import { disposeWorkspaceWorkersStore } from '#lib/workspace/sidebar/worker-subscription.ts';
-  import { fetchWorkspaceMetadata, updateWorkspaceMetadata, fetchWorkspaceSigningIdentity, provisionWorkspaceSigningIdentity } from './profile-api';
-  import { preflightWorkspaceDeletion, startWorkspaceDeletion, getWorkspaceDeletion } from './workspace-deletion-api';
+  import {
+    fetchWorkspaceMetadata, updateWorkspaceMetadata, fetchWorkspaceSigningIdentity, provisionWorkspaceSigningIdentity,
+    isSigningAccessDenial, ProfileApiError, type SigningProvisionResult,
+  } from './profile-api';
+  import { preflightWorkspaceDeletion, startWorkspaceDeletion, getWorkspaceDeletion, WorkspaceDeletionApiError } from './workspace-deletion-api';
   import BevelLine from '#lib/workspace/ui/BevelLine.svelte';
+
+  type IdentitySession = { generation: number; authentication: string };
+  type IdentityOwnerRead = {
+    allowed: boolean | null; generation: number | null; authentication: string | null;
+  };
+
+  function verifiedSession(): IdentitySession | null {
+    const generation = browserSession.verifiedGeneration;
+    const snapshot = browserSession.snapshot;
+    const authentication = snapshot.kind === 'ready' ? snapshot.value.authentication_reference : null;
+    return generation !== null && authentication !== null ? { generation, authentication } : null;
+  }
+  function sameSession(a: IdentitySession | null, b: IdentitySession | null): boolean {
+    return a?.generation === b?.generation && a?.authentication === b?.authentication;
+  }
 
   // The route keys this component by Workspace and owner permission. Requests from
   // a disposed scope must not publish state, focus, or navigation into a new one.
-  let { workspaceId, workspaceName, canDelete }: { workspaceId: string; workspaceName: string; canDelete: boolean } = $props();
+  let { workspaceId, workspaceName, canDelete, identityAccess }: {
+    workspaceId: string; workspaceName: string; canDelete: boolean; identityAccess?: Promise<IdentityOwnerRead>;
+  } = $props();
   let disposed = false;
   onDestroy(() => { disposed = true; });
   let workspaceMetadata = $state<WorkspaceMetadataSettingsResponse | null>(null);
@@ -29,10 +50,17 @@
   let editButton = $state<HTMLButtonElement>();
   let identityCopyButton = $state<HTMLButtonElement>();
   let provisionButton = $state<HTMLButtonElement>();
+  let retryIdentityButton = $state<HTMLButtonElement>();
 
   let signingIdentity = $state<WorkspaceSigningIdentityResponse | null>(null);
   let identityLoading = $state(true);
-  let identityError = $state<string | null>(null);
+  let identityError = $state<'unavailable' | 'inaccessible' | null>(null);
+  let identityAccessLost = $state(false);
+  let session = $state.raw<IdentitySession | null>(verifiedSession());
+  let ownerSession = $state.raw<IdentitySession | null>(null);
+  let initialIdentityRead = false;
+  const canReadIdentity = $derived(canDelete && !identityAccessLost && ownerSession !== null && sameSession(ownerSession, session));
+  let provisionResult = $state<SigningProvisionResult['kind'] | null>(null);
   let provisioningIdentity = $state(false);
   let copyError = $state<string | null>(null);
   let identityCopied = $state(false);
@@ -55,6 +83,7 @@
   async function loadMetadata() {
     loading = true;
     metadataError = null;
+    const requestSession = verifiedSession();
     try {
       const response = await fetchWorkspaceMetadata(workspaceId);
       if (disposed) return;
@@ -62,22 +91,69 @@
       displayNameDraft = response.display_name;
       diagnostics = response.diagnostics;
     } catch (error) {
-      if (!disposed) metadataError = errorText(error, 'Workspace settings unavailable.');
+      if (disposed) return;
+      observeOwnerDenial(requestSession, error);
+      metadataError = errorText(error, 'Workspace settings unavailable.');
     } finally {
       if (!disposed) loading = false;
     }
   }
-  async function loadIdentity() {
-    if (!canDelete) return;
+  function clearIdentity() {
+    identityLoading = provisioningIdentity = identityCopied = false;
+    signingIdentity = provisionResult = null;
+    identityError = copyError = null;
+  }
+  function loseIdentityAccess() {
+    // A reply already in flight may describe the owner scope before this denial.
+    if (!session || !sameSession(session, verifiedSession())) return;
+    identityAccessLost = true;
+    clearIdentity();
+    identityError = 'inaccessible';
+  }
+  // Only owner-gated settings calls for this Workspace bind a denial to this session.
+  function observeOwnerDenial(requestSession: IdentitySession | null, error: unknown) {
+    if (!disposed && requestSession && sameSession(requestSession, verifiedSession()) &&
+        (error instanceof ProfileApiError || error instanceof WorkspaceDeletionApiError) &&
+        (error.status === 401 || error.status === 403)) {
+      loseIdentityAccess();
+    }
+  }
+  function ownsIdentityReply(requestSession: IdentitySession | null): boolean {
+    // The getter also checks the browser's auth stamp before notification arrives.
+    return !disposed && canReadIdentity && requestSession !== null &&
+      sameSession(requestSession, ownerSession) && sameSession(requestSession, verifiedSession());
+  }
+  $effect(() => {
+    const pending = identityAccess;
+    void pending?.then(({ allowed, generation, authentication }) => {
+      if (disposed || !canDelete || pending !== identityAccess || generation === null || authentication === null) return;
+      const observed = { generation, authentication };
+      if (!sameSession(observed, session) || !sameSession(observed, verifiedSession())) return;
+      if (allowed === false) loseIdentityAccess();
+      else if (allowed === true && !identityAccessLost) {
+        ownerSession = observed;
+        if (!initialIdentityRead) {
+          initialIdentityRead = true;
+          void loadIdentity(observed);
+        }
+      } else if (ownerSession === null) identityLoading = false;
+    });
+  });
+
+  async function loadIdentity(requestSession: IdentitySession | null) {
+    if (!ownsIdentityReply(requestSession) || provisioningIdentity) return;
     identityLoading = true;
     identityError = null;
     try {
       const response = await fetchWorkspaceSigningIdentity(workspaceId);
-      if (!disposed) signingIdentity = response;
+      if (ownsIdentityReply(requestSession)) signingIdentity = response;
     } catch (error) {
-      if (!disposed) identityError = errorText(error, 'Public identity unavailable.');
+      if (!ownsIdentityReply(requestSession)) return;
+      signingIdentity = null;
+      identityError = error instanceof ProfileApiError && isSigningAccessDenial(error.status)
+        ? 'inaccessible' : 'unavailable';
     } finally {
-      if (!disposed) identityLoading = false;
+      if (ownsIdentityReply(requestSession)) identityLoading = false;
     }
   }
   async function retryMetadata() {
@@ -86,9 +162,11 @@
     if (!disposed && !metadataError) editButton?.focus();
   }
   async function retryIdentity() {
-    await loadIdentity();
+    const requestSession = ownerSession;
+    if (!ownsIdentityReply(requestSession) || identityLoading || provisioningIdentity) return;
+    await loadIdentity(requestSession);
     await tick();
-    if (!disposed && !identityError) (identityCopyButton ?? provisionButton)?.focus();
+    if (ownsIdentityReply(requestSession)) (identityCopyButton ?? provisionButton ?? retryIdentityButton)?.focus();
   }
   function editName() {
     if (!workspaceMetadata) return;
@@ -111,6 +189,7 @@
     if (!workspaceMetadata || submitting || !displayNameDraft.trim()) return;
     submitting = true;
     nameError = nameNotice = null;
+    const requestSession = verifiedSession();
     try {
       const response = await updateWorkspaceMetadata(workspaceId, {
         display_name: displayNameDraft, expected_updated_at: workspaceMetadata.updated_at,
@@ -124,36 +203,40 @@
       try { await invalidate(workspaceApiPath(workspaceId, '/workspace')); }
       catch { if (!disposed) nameNotice = 'Workspace name saved. Reload the page to update navigation.'; }
     } catch (error) {
-      if (!disposed) nameError = errorText(error, 'Workspace name could not be saved.');
+      if (disposed) return;
+      observeOwnerDenial(requestSession, error);
+      nameError = errorText(error, 'Workspace name could not be saved.');
     } finally {
       if (!disposed) submitting = false;
     }
   }
   async function provisionIdentity() {
-    if (!canDelete || provisioningIdentity) return;
+    // Require the pending observation to have completed; a read started before
+    // the write must never become its confirmation. Recovery uses only GET.
+    const requestSession = ownerSession;
+    if (!ownsIdentityReply(requestSession) || identityLoading || provisioningIdentity || deletionOpen || deletionSubmitting ||
+        provisionResult === 'unknown' || signingIdentity?.identity.state !== 'pending_provisioning') return;
     provisioningIdentity = true;
-    identityError = null;
-    try {
-      const response = await provisionWorkspaceSigningIdentity(workspaceId);
-      if (disposed) return;
-      signingIdentity = response;
-      await tick();
-      if (!disposed) identityCopyButton?.focus();
-    } catch (error) {
-      if (!disposed) identityError = errorText(error, 'Identity provisioning failed.');
-    } finally {
-      if (!disposed) provisioningIdentity = false;
-    }
+    provisionResult = null;
+    signingIdentity = null;
+    const result = await provisionWorkspaceSigningIdentity(workspaceId);
+    if (!ownsIdentityReply(requestSession)) return;
+    provisionResult = result.kind;
+    if (result.kind === 'provisioned') signingIdentity = result.identity;
+    provisioningIdentity = false;
+    await tick();
+    if (ownsIdentityReply(requestSession)) (identityCopyButton ?? retryIdentityButton)?.focus();
   }
   async function copyIdentityBundle() {
-    if (!identityBundleText) return;
+    const requestSession = ownerSession;
+    if (!ownsIdentityReply(requestSession) || !identityBundleText) return;
     copyError = null;
     identityCopied = false;
     try {
       await navigator.clipboard.writeText(identityBundleText);
-      if (!disposed) identityCopied = true;
+      if (ownsIdentityReply(requestSession)) identityCopied = true;
     } catch {
-      if (!disposed) copyError = 'Could not copy. Open Public bundle and key details to select the bundle manually.';
+      if (ownsIdentityReply(requestSession)) copyError = 'Could not copy. Open Public bundle and key details to select the bundle manually.';
     }
   }
 
@@ -164,12 +247,15 @@
     deletionError = null;
     deletionPreflight = deletionOperation = deletionRequest = null;
     deletionConfirmation = '';
+    const requestSession = verifiedSession();
     try {
       sessionStorage.removeItem(deletionStorageKey());
       const response = await preflightWorkspaceDeletion(workspaceId);
       if (!disposed) deletionPreflight = response;
     } catch (error) {
-      if (!disposed) deletionError = errorText(error, 'Workspace deletion preflight failed.');
+      if (disposed) return;
+      observeOwnerDenial(requestSession, error);
+      deletionError = errorText(error, 'Workspace deletion preflight failed.');
     } finally {
       if (!disposed) deletionLoading = false;
     }
@@ -214,29 +300,46 @@
   }
   onMount(() => {
     void loadMetadata();
-    void loadIdentity();
     if (!canDelete) return;
+    const stopObservingSession = browserSession.subscribe(() => {
+      const verified = verifiedSession();
+      if (sameSession(session, verified)) return;
+      session = verified;
+      ownerSession = null;
+      identityAccessLost = false;
+      clearIdentity();
+    });
+    const stopObservingIdentity = workspaceMultiplexer(workspaceId)
+      .observeSettingsPermissionDenial('delete_workspace', loseIdentityAccess);
+    const cleanup = () => { stopObservingSession(); stopObservingIdentity(); };
     const request = storedDeletionRequest();
-    if (!request) return;
+    if (!request) return cleanup;
     deletionRequest = request;
     deletionConfirmation = request.confirmation;
     dangerOpen = deletionOpen = deletionSubmitting = true;
     void trackDeletion(request.operation_id)
       .catch((error) => { if (!disposed) deletionError = errorText(error, 'Workspace deletion status failed.'); })
       .finally(() => { if (!disposed) deletionSubmitting = false; });
+    return cleanup;
   });
   async function deleteWorkspace() {
     if (!canDelete || deletionSubmitting || (!deletionPreflight && !deletionRequest)) return;
     if (!deletionRequest && (!deletionPreflight?.can_delete || deletionConfirmation !== deletionPreflight.display_name)) return;
     deletionSubmitting = true;
     deletionError = null;
+    // Only a new request checks Workspace ownership. A replay or operation
+    // status read can instead be denied by the recorded operation actor check.
+    const ownerCheckSession = deletionRequest ? null : verifiedSession();
     try {
       const request = deletionRequest ?? {
         operation_id: crypto.randomUUID(), expected_workspace_updated_at: deletionPreflight!.expected_workspace_updated_at, confirmation: deletionConfirmation,
       };
       deletionRequest = request;
       sessionStorage.setItem(deletionStorageKey(), JSON.stringify(request));
-      const operation = await startWorkspaceDeletion(workspaceId, request);
+      const operation = await startWorkspaceDeletion(workspaceId, request).catch((error: unknown) => {
+        observeOwnerDenial(ownerCheckSession, error);
+        throw error;
+      });
       if (disposed) return;
       deletionOperation = operation;
       await trackDeletion(operation.operation_id);
@@ -298,13 +401,36 @@
         <h2 id="workspace-identity-title">Public identity</h2>
         {#if signingIdentity?.public_bundle}<button bind:this={identityCopyButton} type="button" onclick={copyIdentityBundle}>Copy bundle</button>{/if}
       </div>
-      {#if identityLoading}<p class="muted" role="status">Loading identity…</p>{/if}
-      {#if identityError}<p class="error" role="alert">{identityError}</p>{/if}
-      {#if !identityLoading && !signingIdentity}<button type="button" onclick={retryIdentity}>Retry identity</button>{/if}
-      {#if signingIdentity?.identity.state === 'pending_provisioning'}
+      {#if identityError !== 'inaccessible'}
+        {#if provisionResult === 'provisioned'}
+          <p role="status">Provisioning confirmed.</p>
+        {:else if provisionResult === 'denied'}
+          <p class="error" role="alert">Provisioning was denied. This action requires Workspace owner permission.</p>
+        {:else if provisionResult === 'unknown'}
+          <p class="warning" role="status">The provisioning result is unknown.</p>
+          {#if !signingIdentity?.public_bundle}
+            <p class="muted">Read the current identity to check its state without provisioning again.</p>
+          {/if}
+        {/if}
+      {/if}
+      {#if !canReadIdentity && !identityAccessLost && (!identityLoading || session === null)}
+        <p class="muted" role="status">Workspace owner access is not verified.</p>
+      {:else if identityLoading}
+        <p class="muted" role="status">Loading identity…</p>
+      {/if}
+      {#if provisioningIdentity}<p class="muted" role="status">Provisioning…</p>{/if}
+      {#if identityError}
+        <p class="error" role="alert">{identityError === 'inaccessible' ? 'Public identity is not accessible.' : 'Public identity could not be read.'}</p>
+      {/if}
+      {#if canReadIdentity && !identityLoading && !provisioningIdentity && (!signingIdentity || (provisionResult === 'unknown' && signingIdentity.identity.state === 'pending_provisioning'))}
+        <button bind:this={retryIdentityButton} type="button" onclick={retryIdentity}>Retry identity</button>
+      {/if}
+      {#if signingIdentity?.identity.state === 'pending_provisioning' && !identityLoading}
         <p class="warning">Not provisioned</p>
-        <p class="muted">Provision a signing identity before connecting a Runtime.</p>
-        <button bind:this={provisionButton} type="button" disabled={provisioningIdentity || deletionOpen || deletionSubmitting} onclick={provisionIdentity}>{provisioningIdentity ? 'Provisioning…' : 'Provision identity'}</button>
+        {#if provisionResult !== 'unknown'}
+          <p class="muted">Provision a signing identity before connecting a Runtime.</p>
+          <button bind:this={provisionButton} type="button" disabled={deletionOpen || deletionSubmitting} onclick={provisionIdentity}>Provision identity</button>
+        {/if}
       {:else if signingIdentity?.public_bundle}
         <p>Active</p>
         {#if identityCopied}<p role="status">Public bundle copied.</p>{/if}
