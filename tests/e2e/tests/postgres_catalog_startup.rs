@@ -22,6 +22,8 @@ use yoi_workspace_server::auth::token_hash;
 
 const WAIT: Duration = Duration::from_secs(12);
 const CATALOG_ID: &str = "45459a6e-4424-47c6-a0a5-3b90c5af975e";
+const CURRENT_CATALOG_VERSION: i32 = 2;
+const UNKNOWN_CATALOG_VERSION: i32 = 3;
 const ACCESS: &str = "/api/hosting/access";
 const WORKSPACES: &str = "/api/workspaces";
 
@@ -415,15 +417,16 @@ async fn product_creates_and_lists_workspaces_across_restart() {
     let mut created = Vec::new();
     for request in &requests {
         let response = workspace_json(
-            http.post(&endpoint)
-                .bearer_auth(owner_token)
-                .json(request),
+            http.post(&endpoint).bearer_auth(owner_token).json(request),
             StatusCode::CREATED,
         )
         .await;
         assert_eq!(response["replayed"], false);
         assert_eq!(response["workspace"]["owner_account_id"], owner_id);
-        assert_eq!(response["workspace"]["display_name"], request["display_name"]);
+        assert_eq!(
+            response["workspace"]["display_name"],
+            request["display_name"]
+        );
         assert_eq!(response["workspace"]["state"], "active");
         assert!(!response["request_fingerprint"].as_str().unwrap().is_empty());
         created.push(response);
@@ -436,7 +439,10 @@ async fn product_creates_and_lists_workspaces_across_restart() {
     assert_eq!(created[0].get("repository"), Some(&Value::Null));
     assert_eq!(repository["workspace_id"], workspace_id);
     assert_eq!(repository["repository_key"], "fixture");
-    assert_eq!(repository["source"]["uri"], requests[1]["repository"]["uri"]);
+    assert_eq!(
+        repository["source"]["uri"],
+        requests[1]["repository"]["uri"]
+    );
     assert_eq!(repository["default_ref"], "develop");
     assert_workspace_catalog(&http, &url, owner_token, &[empty, with_repository]).await;
     db.execute(
@@ -447,6 +453,29 @@ async fn product_creates_and_lists_workspaces_across_restart() {
     .await
     .unwrap();
     first.shutdown().unwrap();
+
+    // A real Workspace is not itself an unsupported startup target. Its live
+    // external Runtime is; ensure that distinction before normal restart.
+    db.execute(
+        "INSERT INTO yoi_catalog.workspace_runtime_bindings VALUES
+         ($1, 'fixture-runtime', 'Fixture Runtime', 'http://127.0.0.1:101',
+          'fixture-key', 'fixture-fingerprint', 'fixture-binding', 'workspace_identity', '1', '1', NULL)",
+        &[&workspace_id],
+    ).await.unwrap();
+    product.refused(
+        product.serve(&config, false),
+        "PostgreSQL Workspace Runtime startup is not available",
+    );
+    assert_eq!(
+        db.execute(
+            "UPDATE yoi_catalog.workspace_runtime_bindings SET revoked_at = '2', updated_at = '2'
+         WHERE workspace_id = $1 AND runtime_id = 'fixture-runtime' AND revoked_at IS NULL",
+            &[&workspace_id],
+        )
+        .await
+        .unwrap(),
+        1
+    );
 
     let restarted = product.serve(&config, false);
     let url = ready(&restarted, &http).await;
@@ -460,8 +489,13 @@ async fn product_creates_and_lists_workspaces_across_restart() {
     )
     .await;
     for unrelated in [&nonmember, &admin] {
-        assert_workspace_catalog(&http, &url, unrelated["access_token"].as_str().unwrap(), &[])
-            .await;
+        assert_workspace_catalog(
+            &http,
+            &url,
+            unrelated["access_token"].as_str().unwrap(),
+            &[],
+        )
+        .await;
     }
     let response = http.get(&endpoint).send().await.unwrap();
     assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
@@ -478,9 +512,7 @@ async fn product_creates_and_lists_workspaces_across_restart() {
     assert_eq!(error["error"], "Conflict");
     for (request, original) in requests.iter().zip(&created) {
         let replay = workspace_json(
-            http.post(&endpoint)
-                .bearer_auth(owner_token)
-                .json(request),
+            http.post(&endpoint).bearer_auth(owner_token).json(request),
             StatusCode::OK,
         )
         .await;
@@ -541,16 +573,42 @@ async fn product_refuses_wrong_endpoint_version_and_unexecutable_recovery() {
         .unwrap();
     let mut other = pg_config.clone();
     other.dbname("unrelated_fixture");
+    let (foreign_db, foreign_connection) = other.connect(NoTls).await.unwrap();
+    let foreign_driver = tokio::spawn(foreign_connection);
+    foreign_db
+        .batch_execute(
+            "CREATE TABLE public.unrelated (id INTEGER PRIMARY KEY);
+        INSERT INTO public.unrelated VALUES (17)",
+        )
+        .await
+        .unwrap();
     let other = product.config("other.toml", &other, CATALOG_ID);
     product.refused(product.serve(&other, false), "not initialized");
+    product.refused(product.serve(&other, true), "empty dedicated database");
+    let foreign = foreign_db
+        .query_one(
+            "SELECT id, to_regnamespace('yoi_catalog') IS NULL FROM public.unrelated",
+            &[],
+        )
+        .await
+        .unwrap();
+    assert_eq!(foreign.get::<_, i32>(0), 17);
+    assert!(foreign.get::<_, bool>(1));
+    drop(foreign_db);
+    foreign_driver.abort();
     let mut missing = pg_config.clone();
     missing.dbname("absent_fixture");
     let missing = product.config("missing.toml", &missing, CATALOG_ID);
     product.refused(product.serve(&missing, false), "unavailable");
 
-    db.batch_execute("UPDATE yoi_catalog.catalog_identity SET schema_version = 2")
-        .await
-        .unwrap();
+    assert_eq!(catalog_version(&db).await, CURRENT_CATALOG_VERSION);
+    db.execute(
+        "UPDATE yoi_catalog.catalog_identity SET schema_version = $1",
+        &[&UNKNOWN_CATALOG_VERSION],
+    )
+    .await
+    .unwrap();
+    product.refused(product.serve(&config, true), "empty dedicated database");
     product.refused(
         product.serve(&config, false),
         "unsupported PostgreSQL catalog schema version",
@@ -573,8 +631,14 @@ async fn product_refuses_wrong_endpoint_version_and_unexecutable_recovery() {
             .get::<_, i64>(0),
         0
     );
-    db.batch_execute("UPDATE yoi_catalog.catalog_identity SET schema_version = 1;
-        INSERT INTO yoi_catalog.accounts VALUES ('owner', 'user', 'fixture-owner', 'Fixture', '1', '1');
+    assert_eq!(catalog_version(&db).await, UNKNOWN_CATALOG_VERSION);
+    db.execute(
+        "UPDATE yoi_catalog.catalog_identity SET schema_version = $1",
+        &[&CURRENT_CATALOG_VERSION],
+    )
+    .await
+    .unwrap();
+    db.batch_execute("INSERT INTO yoi_catalog.accounts VALUES ('owner', 'user', 'fixture-owner', 'Fixture', '1', '1');
         INSERT INTO yoi_catalog.workspace_deletion_operations
           (operation_id, request_fingerprint, workspace_id, workspace_display_name, workspace_updated_at,
            owner_account_id, actor_account_id, state, resource_counts_json, child_operation_ids_json,
@@ -600,10 +664,6 @@ async fn product_refuses_wrong_endpoint_version_and_unexecutable_recovery() {
     )
     .await
     .unwrap();
-    let provisioned = product.serve(&config, false);
-    ready(&provisioned, &http).await;
-    provisioned.shutdown().unwrap();
-
     // A populated catalog must scan runtime bindings. Restore that table before
     // breaking the deletion scan so each refusal identifies its own cause.
     db.batch_execute(
@@ -626,6 +686,102 @@ async fn product_refuses_wrong_endpoint_version_and_unexecutable_recovery() {
         "PostgreSQL Workspace deletion lookup failed",
     );
 
+    drop(db);
+    driver.abort();
+    pg.stop();
+    product.finish();
+}
+
+async fn catalog_version(db: &tokio_postgres::Client) -> i32 {
+    db.query_one(
+        "SELECT schema_version FROM yoi_catalog.catalog_identity",
+        &[],
+    )
+    .await
+    .unwrap()
+    .get(0)
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn product_preserves_setup_v1_admin_and_reopens_catalog() {
+    let mut pg = PgFixture::start().await;
+    let pg_config = pg.config();
+    let (db, connection) = pg_config.connect(NoTls).await.unwrap();
+    let driver = tokio::spawn(connection);
+    let product = Product::new();
+    let config = product.config("prior-catalog.toml", &pg_config, CATALOG_ID);
+    let http = Client::builder().timeout(WAIT).no_proxy().build().unwrap();
+
+    // Use the prior catalog layout, not a v2 database with a relabelled marker.
+    db.batch_execute(concat!(
+        "CREATE SCHEMA yoi_catalog; SET search_path = yoi_catalog;",
+        include_str!("../../../crates/workspace-server/src/worker_source/runtime_request/postgres_authority_schema.sql"),
+        include_str!("../../../crates/workspace-server/src/worker_source/runtime_request/postgres_proof_schema.sql"),
+        include_str!("../../../crates/workspace-server/src/worker_source/runtime_request/postgres_catalog_v1.sql"),
+        "INSERT INTO accounts VALUES ('v1-account', 'user', 'v1-admin', 'Prior Admin', '1', '1');
+        INSERT INTO users VALUES ('v1-user', 'v1-account', 'v1-admin', 'Prior Admin', '1', '1');
+        INSERT INTO hosting_administrators VALUES ('v1-user', '1');",
+    )).await.unwrap();
+    db.execute(
+        "INSERT INTO catalog_identity VALUES (TRUE, $1, 1)",
+        &[&CATALOG_ID],
+    )
+    .await
+    .unwrap();
+    let token = "isolated-v1-admin-test-bearer";
+    let hash = token_hash(token);
+    db.execute(
+        "INSERT INTO api_tokens VALUES ('v1-token', $1, 'v1-user', 'prior fixture', '1',
+         '2099-01-01T00:00:00Z', NULL, NULL)",
+        &[&hash],
+    )
+    .await
+    .unwrap();
+    let snapshot_admin = async || {
+        let row = db
+            .query_one(
+                "SELECT row_to_json(a)::text, row_to_json(u)::text,
+            row_to_json(h)::text, row_to_json(t)::text, catalog_id
+            FROM yoi_catalog.accounts a JOIN yoi_catalog.users u USING (account_id)
+            JOIN yoi_catalog.hosting_administrators h USING (user_id)
+            JOIN yoi_catalog.api_tokens t USING (user_id) CROSS JOIN yoi_catalog.catalog_identity
+            WHERE t.token_id = 'v1-token'",
+                &[],
+            )
+            .await
+            .unwrap();
+        (0..5)
+            .map(|column| row.get::<_, String>(column))
+            .collect::<Vec<_>>()
+    };
+    let before = snapshot_admin().await;
+    product.refused(product.serve(&config, true), "empty dedicated database");
+    assert_eq!(catalog_version(&db).await, 1);
+    assert!(
+        db.query_one(
+            "SELECT to_regclass('yoi_catalog.repositories') IS NULL",
+            &[]
+        )
+        .await
+        .unwrap()
+        .get::<_, bool>(0)
+    );
+    assert_eq!(snapshot_admin().await, before);
+
+    let existing = product.serve(&config, false);
+    let url = ready(&existing, &http).await;
+    assert_eq!(catalog_version(&db).await, CURRENT_CATALOG_VERSION);
+    assert_eq!(snapshot_admin().await, before);
+    assert_eq!(
+        workspace_json(
+            http.get(format!("{url}{ACCESS}")).bearer_auth(token),
+            StatusCode::OK
+        )
+        .await,
+        json!({"is_admin": true})
+    );
+    assert!(last_used(&db, &hash).await.is_some());
+    existing.shutdown().unwrap();
     drop(db);
     driver.abort();
     pg.stop();
