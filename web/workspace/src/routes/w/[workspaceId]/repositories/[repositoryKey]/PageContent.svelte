@@ -4,7 +4,14 @@
     RepositorySshConnectionProbeRequest,
     RepositorySshConnectionProbeResponse
   } from '#lib/generated/repository-api.ts';
-  import { parseRepositorySshHostTrust } from '#lib/workspace/api/repository-access.ts';
+  import { onDestroy } from 'svelte';
+  import {
+    canonicalSshHostname,
+    matchesSshHostKeyFingerprint,
+    matchSshTrustConfirmation,
+    repositorySshEndpoint,
+    requestSshConnection
+  } from '#lib/workspace/api/repository-ssh-connection.ts';
   import { formatDate, workspaceApiPath } from '#lib/workspace/api/http.ts';
   import { browserSession } from '#lib/workspace/auth/session-state.ts';
   import RepositoryUnregister from '#lib/workspace/repositories/RepositoryUnregister.svelte';
@@ -12,6 +19,7 @@
   import {
     changeRepositorySshProbeRuntime,
     RepositorySshProbeFence,
+    type RepositorySshProbeOperation,
     repositorySshProbeRuntimes
   } from '#lib/workspace/repositories/ssh-connection.ts';
   import type { PageData as GeneratedPageData } from './$types';
@@ -32,7 +40,8 @@
   let pending = $state(false);
   let connectionMessage = $state<string | null>(null);
   const probeFence = new RepositorySshProbeFence();
-  const probeRuntimes = $derived(data.runtimes ? repositorySshProbeRuntimes(data.runtimes.items) : []);
+  const probeRuntimes = $derived(data.runtimes?.workspace_id === data.workspaceId
+    ? repositorySshProbeRuntimes(data.runtimes.items) : []);
 
   function selectRuntime(runtimeId: string) {
     const selection = changeRepositorySshProbeRuntime(
@@ -50,79 +59,148 @@
     pending = false;
   }
 
+  function canCheckSsh() {
+    return data.workspace.permissions.manage_secrets && data.workspace.workspace_id === data.workspaceId &&
+      data.repository?.workspace_id === data.workspaceId && data.repository.item.repository_key === data.repositoryKey &&
+      data.repository.item.source.kind === 'ssh' && data.generation !== null &&
+      data.generation === browserSession.verifiedGeneration && data.authentication !== null &&
+      $browserSession.kind === 'ready' && $browserSession.value.authentication_reference === data.authentication;
+  }
+
+  function isCurrent(operation: RepositorySshProbeOperation) {
+    return canCheckSsh() && probeRuntimes.some(runtime => runtime.runtime_id === operation.runtimeId) &&
+      probeFence.isCurrent(operation, selectedRuntimeId);
+  }
+
   $effect(() => {
-    if (!selectedRuntimeId) {
+    if (!canCheckSsh()) {
+      selectRuntime('');
+    } else if (!probeRuntimes.some(runtime => runtime.runtime_id === selectedRuntimeId)) {
       selectRuntime(probeRuntimes[0]?.runtime_id ?? '');
     }
   });
+  onDestroy(() => { probeFence.enter(''); });
 
-  async function requestConnectionTest(method: 'POST' | 'PUT', body: unknown): Promise<unknown> {
-    const response = await fetch(
-      workspaceApiPath(
-        data.repository?.workspace_id ?? '',
-        `/repositories/${encodeURIComponent(data.repositoryKey)}/ssh-connection-test`
-      ),
-      {
-        method,
-        headers: { accept: 'application/json', 'content-type': 'application/json' },
-        body: JSON.stringify(body)
-      }
-    );
-    const value = await response.json();
-    if (!response.ok) {
-      const record = value && typeof value === 'object' ? value as Record<string, unknown> : null;
-      throw new Error(typeof record?.message === 'string' ? record.message : `SSH connection test failed with status ${response.status}`);
-    }
-    return value;
-  }
+  const connectionTestPath = $derived(workspaceApiPath(
+    data.workspaceId,
+    `/repositories/${encodeURIComponent(data.repositoryKey)}/ssh-connection-test`
+  ));
 
   async function runConnectionTest() {
+    if (pending || !selectedRuntimeId) return;
     const operation = probeFence.capture(selectedRuntimeId);
+    if (!isCurrent(operation)) return;
+    const endpoint = repositorySshEndpoint(data.repository?.item.source.uri ?? '');
+    if (!endpoint) {
+      probe = null;
+      selectedHostKey = '';
+      connectionMessage = 'The Repository SSH endpoint could not be determined.';
+      return;
+    }
     pending = true;
     connectionMessage = null;
     probe = null;
     selectedHostKey = '';
+    const body: RepositorySshConnectionProbeRequest = { runtime_id: operation.runtimeId };
+    const workspaceId = data.workspaceId;
+    const repositoryKey = data.repositoryKey;
     try {
-      const body: RepositorySshConnectionProbeRequest = { runtime_id: operation.runtimeId };
-      const nextProbe = parseRepositorySshConnectionProbeResponse(await requestConnectionTest('POST', body));
-      if (!probeFence.isCurrent(operation, selectedRuntimeId)) return;
-      if (nextProbe.runtime_id !== operation.runtimeId) {
-        throw new Error('SSH connection test returned a different Runtime');
+      const result = await requestSshConnection<RepositorySshConnectionProbeResponse>(connectionTestPath, 'POST', body, async (value) => {
+        const observation = parseRepositorySshConnectionProbeResponse(value);
+        if (observation.workspace_id !== workspaceId || observation.repository_key !== repositoryKey ||
+          observation.runtime_id !== operation.runtimeId || observation.port !== endpoint.port ||
+          canonicalSshHostname(observation.hostname) !== endpoint.hostname) {
+          return { kind: 'unknown', explanation: 'Response did not match the connection test.' };
+        }
+        // Match the saved host trust identifier form in repository_access::validate_identifier.
+        if (!/^[A-Za-z0-9._-]{1,128}$/.test(observation.host_trust_id)) {
+          return { kind: 'unknown', explanation: 'Response does not identify the SSH host trust record.' };
+        }
+        // The Runtime probe caps its candidate set at 32; bound local digest work too.
+        if (observation.candidates.length < 1 || observation.candidates.length > 32) {
+          return { kind: 'unknown', explanation: 'Response does not identify usable, distinct SSH host key candidates.' };
+        }
+        const keys = new Set<string>();
+        const fingerprints = new Set<string>();
+        for (const candidate of observation.candidates) {
+          const key = candidate.host_key.trim();
+          const fingerprint = candidate.fingerprint.trim();
+          if (!key || !fingerprint || !candidate.algorithm.trim() || keys.has(key) || fingerprints.has(fingerprint)) {
+            return { kind: 'unknown', explanation: 'Response does not identify usable, distinct SSH host key candidates.' };
+          }
+          keys.add(key);
+          fingerprints.add(fingerprint);
+        }
+        const expected = observation.expected_host_key_fingerprint;
+        const trustState = expected === null ? 'untrusted' :
+          observation.candidates.some(candidate => candidate.fingerprint === expected) ? 'verified' : 'changed';
+        if (expected?.trim() === '' || observation.trust_state !== trustState) {
+          return { kind: 'unknown', explanation: 'Response does not identify a consistent SSH host trust state.' };
+        }
+        for (const candidate of observation.candidates) {
+          if (!(await matchesSshHostKeyFingerprint(candidate))) {
+            return { kind: 'unknown', explanation: 'Response does not identify SSH host keys with matching fingerprints.' };
+          }
+        }
+        return { kind: 'confirmed', value: observation };
+      });
+      if (!isCurrent(operation)) return;
+      if (result.kind !== 'confirmed') {
+        connectionMessage = `SSH connection test not confirmed. ${result.explanation}`;
+        return;
       }
-      probe = nextProbe;
-      selectedHostKey = probe.candidates[0]?.host_key ?? '';
+      probe = result.value;
+      selectedHostKey = (result.value.trust_state === 'verified'
+        ? result.value.candidates.find(candidate => candidate.fingerprint === result.value.expected_host_key_fingerprint)
+        : result.value.candidates[0])?.host_key ?? '';
       connectionMessage = probe.trust_state === 'verified'
-        ? 'The observed SSH host key matches the Workspace trust record.'
+        ? 'The observed SSH host key matches the Workspace trust record. This check does not confirm a previous save request.'
         : 'Review the observed fingerprint before trusting this SSH host.';
-    } catch (error) {
-      if (!probeFence.isCurrent(operation, selectedRuntimeId)) return;
-      connectionMessage = error instanceof Error ? error.message : 'SSH connection test failed';
     } finally {
-      if (probeFence.isCurrent(operation, selectedRuntimeId)) pending = false;
+      if (isCurrent(operation)) pending = false;
     }
   }
 
   async function confirmHostTrust() {
-    if (!probe || !selectedHostKey || probe.runtime_id !== selectedRuntimeId) return;
+    if (pending || !probe || probe.trust_state === 'verified' || probe.runtime_id !== selectedRuntimeId) return;
+    const candidate = probe.candidates.find(candidate => candidate.host_key === selectedHostKey);
+    if (!candidate) return;
     const operation = probeFence.capture(selectedRuntimeId);
+    if (!isCurrent(operation)) return;
+    const observation = probe;
+    const body: ConfirmRepositorySshHostTrustRequest = {
+      operation_id: `repository-ssh-confirm-${crypto.randomUUID()}`,
+      runtime_id: operation.runtimeId,
+      host_key: candidate.host_key,
+      expected_host_key_fingerprint: observation.expected_host_key_fingerprint
+    };
     pending = true;
     connectionMessage = null;
     try {
-      const body: ConfirmRepositorySshHostTrustRequest = {
-        operation_id: `repository-ssh-confirm-${crypto.randomUUID()}`,
+      const result = await requestSshConnection(connectionTestPath, 'PUT', body, (value) => matchSshTrustConfirmation(value, {
+        operation_id: body.operation_id,
+        workspace_id: observation.workspace_id,
+        repository_key: observation.repository_key,
         runtime_id: operation.runtimeId,
-        host_key: selectedHostKey,
-        expected_host_key_fingerprint: probe.expected_host_key_fingerprint
-      };
-      parseRepositorySshHostTrust(await requestConnectionTest('PUT', body));
-      if (!probeFence.isCurrent(operation, selectedRuntimeId)) return;
-      probe = { ...probe, trust_state: 'verified' };
-      connectionMessage = 'SSH host trust saved. Future connections must present this key.';
-    } catch (error) {
-      if (!probeFence.isCurrent(operation, selectedRuntimeId)) return;
-      connectionMessage = error instanceof Error ? error.message : 'Failed to save SSH host trust';
+        host_trust_id: observation.host_trust_id,
+        hostname: canonicalSshHostname(observation.hostname),
+        port: observation.port,
+        host_key: candidate.host_key,
+        fingerprint: candidate.fingerprint
+      }));
+      if (!isCurrent(operation)) return;
+      if (result.kind === 'confirmed') {
+        probe = { ...observation, trust_state: 'verified' };
+        connectionMessage = 'SSH host trust saved. Future connections must present this key.';
+        return;
+      }
+      probe = null;
+      selectedHostKey = '';
+      connectionMessage = result.kind === 'rejected' || result.kind === 'denied'
+        ? `SSH host trust confirmation was rejected. ${result.explanation}`
+        : `SSH host trust save outcome is unknown. ${result.explanation} Do not resend to verify. If you have permission, Repository access shows current trust, not the outcome of this request.`;
     } finally {
-      if (probeFence.isCurrent(operation, selectedRuntimeId)) pending = false;
+      if (isCurrent(operation)) pending = false;
     }
   }
 </script>
@@ -222,7 +300,9 @@
   <section class="card repository-detail-card">
     <h2>SSH connection test</h2>
     <p>Observe the SSH host key from the same Runtime that will clone this Repository. Nothing is trusted until you confirm a fingerprint below.</p>
-    {#if data.runtimesError}
+    {#if !canCheckSsh()}
+      <p class="section-state">Current Workspace permission to manage repository secrets is required.</p>
+    {:else if data.runtimesError}
       <p class="section-state error">{data.runtimesError}</p>
     {:else if data.runtimes}
       <label>
@@ -241,11 +321,11 @@
       </button>
     {/if}
 
-    {#if probe}
+    {#if canCheckSsh() && probe}
       <p><strong>{probe.hostname}:{probe.port}</strong> · {probe.trust_state}</p>
       {#each probe.candidates as candidate}
         <label class="repository-host-key-candidate">
-          <input type="radio" name="repository-host-key" bind:group={selectedHostKey} value={candidate.host_key} />
+          <input type="radio" name="repository-host-key" bind:group={selectedHostKey} value={candidate.host_key} disabled={pending || probe.trust_state === 'verified'} />
           <span><code>{candidate.algorithm}</code> <code>{candidate.fingerprint}</code></span>
         </label>
       {/each}
@@ -255,7 +335,7 @@
         </button>
       {/if}
     {/if}
-    {#if connectionMessage}<p class="section-state" class:error={probe === null}>{connectionMessage}</p>{/if}
+    {#if canCheckSsh() && connectionMessage}<p role="status" class="section-state" class:error={probe === null}>{connectionMessage}</p>{/if}
   </section>
 {/if}
 

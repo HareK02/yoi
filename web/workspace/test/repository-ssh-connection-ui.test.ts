@@ -7,6 +7,8 @@ import {
   repositorySshProbeRuntimes,
 } from "../src/lib/workspace/repositories/ssh-connection.ts";
 
+import { repositorySshEndpoint } from "../src/lib/workspace/api/repository-ssh-connection.ts";
+
 const root = new URL("../", import.meta.url);
 const pageSource = await Deno.readTextFile(
   new URL(
@@ -141,8 +143,8 @@ Deno.test("Repository SSH connection test requires an explicit host-key confirma
       "candidate.fingerprint",
       "Confirm and trust selected host key",
       "expected_host_key_fingerprint",
-      "requestConnectionTest('POST'",
-      "requestConnectionTest('PUT'",
+      "connectionTestPath, 'POST'",
+      "connectionTestPath, 'PUT'",
     ]
   ) {
     assert(pageSource.includes(token), `missing SSH connection flow ${token}`);
@@ -152,4 +154,26 @@ Deno.test("Repository SSH connection test requires an explicit host-key confirma
 Deno.test("Repository detail loads configured Workspace Runtimes for the connection test", () => {
   assert(loaderSource.includes('workspaceApiPath(workspaceId, "/runtimes")'));
   assert(loaderSource.includes("parseWorkspaceRuntimeList"));
+});
+
+Deno.test("Repository SSH endpoint matches configured URL and scp forms", () => {
+  assertEquals(
+    repositorySshEndpoint("ssh://git@REPO.example.test.:2200/main"),
+    { hostname: "repo.example.test", port: 2200 },
+  );
+  assertEquals(repositorySshEndpoint("git@REPO.example.test.:main"), {
+    hostname: "repo.example.test",
+    port: 22,
+  });
+  for (
+    const uri of [
+      "ssh://git:password@repo.example.test/main",
+      "ssh://repo.example.test/main",
+      "git@repo.example.test:",
+      "https://repo.example.test/main",
+      "ssh://git@repo.example.test:0/main",
+    ]
+  ) {
+    assertEquals(repositorySshEndpoint(uri), null);
+  }
 });
