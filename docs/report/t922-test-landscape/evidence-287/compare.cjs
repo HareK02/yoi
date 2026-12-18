@@ -104,7 +104,9 @@ for (let k = 0; k < dirs.length; k++) {
         assert(src.selectedNames.every(name => shard284.get(name) === id), r.log);
       }
       if (k === 0) for (const name of excluded) {
-        assert(!removed.has(name)); removed.set(`${type}:${name}`, classify(name).primary);
+        const key = `${type}:${name}`;
+        assert(!removed.has(key), `duplicate removed case: ${key}`);
+        removed.set(key, classify(name).primary);
       }
       const omitValue = x => !flags[k] || !omit.has(x);
       assert.deepEqual(actual.selectedNames, src.selectedNames.filter(omitValue), r.log);
