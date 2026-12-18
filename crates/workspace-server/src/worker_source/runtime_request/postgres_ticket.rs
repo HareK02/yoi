@@ -21,6 +21,13 @@ use super::{
 };
 use crate::{Error, Result};
 
+#[path = "postgres_ticket_read.rs"]
+#[allow(
+    dead_code,
+    reason = "browser detail requires the related authorities in addition to Ticket core"
+)]
+mod read;
+
 impl PostgresCatalog {
     pub(crate) async fn create_ticket(
         &self,

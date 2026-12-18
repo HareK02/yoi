@@ -22,6 +22,10 @@ const LIMIT: Duration = Duration::from_secs(5);
 const AT: &str = "2026-01-01T00:00:00Z";
 
 async fn catalog(config: &Config) -> PostgresCatalog {
+    open_catalog(config, OpenCatalog::InitializeEmpty).await
+}
+
+async fn open_catalog(config: &Config, mode: OpenCatalog) -> PostgresCatalog {
     let [Host::Unix(socket_dir)] = config.get_hosts() else {
         panic!("expected a private socket")
     };
@@ -33,7 +37,7 @@ async fn catalog(config: &Config) -> PostgresCatalog {
             user: config.get_user().unwrap(),
             catalog_id: Uuid::from_u128(659),
         },
-        OpenCatalog::InitializeEmpty,
+        mode,
     )
     .await
     .unwrap()
@@ -203,5 +207,178 @@ async fn outbox_never_skips_a_late_commit_and_does_not_lock_another_workspace() 
     let page = read_after(page[0].get(0)).await;
     assert_eq!(page[0].get::<_, &str>(1), "newer");
     assert!(read_after(page[0].get(0)).await.is_empty());
+    pg.stop();
+}
+
+#[tokio::test]
+#[ignore = "requires the pinned PostgreSQL 17 distribution; run via nix shell .#postgresql-test"]
+async fn ticket_core_reopens_with_current_workspace_scope_and_persisted_initial_post() {
+    let mut pg = PgFixture::start().await;
+    let config = pg.config();
+    let catalog = catalog(&config).await;
+    let db = connect(&config).await;
+    let former_owner = seed(&db.client).await;
+    db.client
+        .batch_execute(
+            "INSERT INTO accounts VALUES
+           ('successor','user','fixture-successor','Successor','1','1'),
+           ('reader','user','fixture-reader','Reader','1','1');
+         INSERT INTO users VALUES
+           ('successor-user','successor','fixture-successor','Successor','1','1'),
+           ('reader-user','reader','fixture-reader','Reader','1','1');
+         INSERT INTO workspace_members (workspace_id,account_id,membership_key)
+           VALUES ('ticket-a','reader','reader-grant');
+         INSERT INTO repositories (workspace_id,repository_id,repository_key,kind,provider,uri,
+             created_at,updated_at,source_kind,source_uri,source_fingerprint)
+         VALUES ('ticket-a','repo-a','fixture','git','git','https://example.test/ticket.git',
+             '1','1','remote_url','https://example.test/ticket.git','fixture');",
+        )
+        .await
+        .unwrap();
+    let reader = RequestActor {
+        user_id: "reader-user".into(),
+        account_id: "reader".into(),
+        handle: "fixture-reader".into(),
+        display_name: "Reader".into(),
+        auth_method: ActorAuthMethod::ApiToken,
+    };
+    let mut first = new_closed();
+    first.body = ticket::MarkdownText::new("A: persisted initial post");
+    first.targets = vec![TicketTarget {
+        repository_key: "fixture".into(),
+        ref_selector: None,
+        access: ticket::TicketTargetAccess::ReadWrite,
+    }];
+    let targets = first.targets.clone();
+    let a = catalog
+        .create_ticket(A, &former_owner, first)
+        .await
+        .unwrap();
+    let mut second = new_closed();
+    second.body = ticket::MarkdownText::new("B: different initial post");
+    let b = catalog
+        .create_ticket(B, &former_owner, second)
+        .await
+        .unwrap();
+    assert_eq!(a.resource_key.as_deref(), Some("T-1"));
+    assert_eq!(b.resource_key.as_deref(), Some("T-1"));
+    drop(catalog);
+
+    // A synthetic ownership change while the catalog is stopped. The original
+    // author no longer has access to A; the reader retained their membership.
+    db.client
+        .execute(
+            "UPDATE workspaces SET owner_account_id='successor' WHERE workspace_id=$1",
+            &[&A],
+        )
+        .await
+        .unwrap();
+    let reopened = open_catalog(&config, OpenCatalog::Existing).await;
+    let visible = reopened.read_ticket_core(A, &reader, "T-1").await.unwrap();
+    assert_eq!(visible.id, a.id);
+    assert_eq!(visible.state, ticket::TicketState::Closed);
+    assert_eq!(visible.targets, targets);
+    assert_eq!(visible.initial_post.body, "A: persisted initial post");
+    assert_eq!(visible.initial_post.event_ref, format!("{}:-1", a.id));
+    assert_eq!(
+        visible.initial_post.attributes["source_account_id"],
+        "owner"
+    );
+    assert_eq!(visible.case_history.len(), 1);
+    assert_eq!(
+        visible.closure_operation_key.as_deref(),
+        Some(visible.case_history[0].operation_key.as_str())
+    );
+    assert!(visible.events.is_empty());
+    assert!(matches!(
+        reopened.read_ticket_core(A, &former_owner, "T-1").await,
+        Err(Error::WorkspacePermissionDenied(_))
+    ));
+    assert!(matches!(
+        reopened.read_ticket_core(B, &reader, "T-1").await,
+        Err(Error::WorkspacePermissionDenied(_))
+    ));
+    let other = reopened
+        .read_ticket_core(B, &former_owner, "T-1")
+        .await
+        .unwrap();
+    assert_eq!(other.id, b.id);
+    assert_eq!(other.initial_post.body, "B: different initial post");
+    assert!(matches!(
+        reopened.read_ticket_core(A, &reader, "T-2").await,
+        Err(Error::Ticket(TicketError::NotFound(_)))
+    ));
+
+    // A Repository with the same key in B must not repair a broken A target.
+    db.client
+        .batch_execute(
+            "UPDATE repositories SET workspace_id='ticket-b' WHERE repository_id='repo-a'",
+        )
+        .await
+        .unwrap();
+    assert!(matches!(
+        reopened.read_ticket_core(A, &reader, "T-1").await,
+        Err(Error::UnknownRepository(key)) if key == "fixture"
+    ));
+    db.client
+        .batch_execute(
+            "UPDATE repositories SET workspace_id='ticket-a' WHERE repository_id='repo-a'",
+        )
+        .await
+        .unwrap();
+
+    // Observe revocation while this catalog is live. The membership writer
+    // owns the same Workspace row lock as the real PG membership mutations.
+    let mut gate = connect(&config).await;
+    let blocker: i32 = gate
+        .client
+        .query_one("SELECT pg_backend_pid()", &[])
+        .await
+        .unwrap()
+        .get(0);
+    let waiter = reopened.authority().backend_pid().await.unwrap();
+    let change = gate.client.transaction().await.unwrap();
+    change
+        .query_one(
+            "SELECT 1 FROM workspaces WHERE workspace_id=$1 FOR NO KEY UPDATE",
+            &[&A],
+        )
+        .await
+        .unwrap();
+    change
+        .execute(
+            "DELETE FROM workspace_members WHERE workspace_id=$1 AND account_id='reader'",
+            &[&A],
+        )
+        .await
+        .unwrap();
+    let mut pending = Box::pin(reopened.read_ticket_core(A, &reader, "T-1"));
+    tokio::select! {
+        _ = &mut pending => panic!("Ticket read bypassed the Workspace lock"),
+        () = wait_for_blocker(&db.client, waiter, blocker, false) => {},
+    }
+    change.commit().await.unwrap();
+    assert!(matches!(
+        pending.await,
+        Err(Error::WorkspacePermissionDenied(_))
+    ));
+    db.client.execute(
+        "INSERT INTO workspace_members (workspace_id,account_id,membership_key) VALUES ($1,'reader','restored-grant')",
+        &[&A],
+    ).await.unwrap();
+
+    // A broken dependency is not an empty list or an absent Ticket.
+    db.client
+        .batch_execute("ALTER TABLE typed_ticket_targets RENAME TO broken_targets")
+        .await
+        .unwrap();
+    assert!(matches!(
+        reopened.read_ticket_core(A, &reader, "T-1").await,
+        Err(Error::DbExecutorUnavailable)
+    ));
+    assert!(matches!(
+        reopened.read_ticket_core(A, &former_owner, "T-1").await,
+        Err(Error::WorkspacePermissionDenied(_))
+    ));
     pg.stop();
 }
