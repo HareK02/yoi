@@ -57,7 +57,7 @@ rustPlatform.buildRustPackage rec {
   };
 
   # All four WIP SDK crates resolve from crates.io 0.3.0 via Cargo.lock checksums.
-  cargoHash = "sha256-5KIQVh36i8KrJtpwPeBaHtjYE6WKg8HpmPbrk18tpsc=";
+  cargoHash = "sha256-kHx391tVxjELJ1875rS7UtIPLUXoh6APe+M2lN0x9B0=";
 
   depsExtraArgs = {
     # Older fetchCargoVendor utilities used crates.io's API download endpoint,
