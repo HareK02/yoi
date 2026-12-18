@@ -1070,6 +1070,13 @@ pub struct ExternalWorkdirGrantRecord {
     pub updated_at: String,
 }
 
+pub struct WorkerWorkdirProjectionRow {
+    pub alias: String,
+    pub linked_at: String,
+    pub capabilities: workdir::WorkdirSessionCapabilities,
+    pub workdir: Option<WorkdirRegistryRecord>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct WorkerWorkdirLinkRecord {
     /// Assigned by the ledger on attach; preserved only by explicit compensation.
@@ -2425,6 +2432,7 @@ pub trait ControlPlaneStore: Send + Sync + WorkspaceDeletionStore {
     ) -> Result<()>;
 
     fn upsert_workdir_registry(&self, record: &WorkdirRegistryRecord) -> Result<()>;
+    fn sync_worker_repository_workdir(&self, record: &WorkdirRegistryRecord) -> Result<bool>;
     fn get_workdir_registry(
         &self,
         workspace_id: &str,
@@ -2743,6 +2751,11 @@ pub trait ControlPlaneStore: Send + Sync + WorkspaceDeletionStore {
         workspace_id: &str,
         worker: &RuntimeWorkerRef,
     ) -> Result<Vec<WorkerWorkdirLinkRecord>>;
+    fn worker_workdir_projection_rows(
+        &self,
+        workspace_id: &str,
+        worker: &RuntimeWorkerRef,
+    ) -> Result<Vec<WorkerWorkdirProjectionRow>>;
     fn list_workdir_worker_links(
         &self,
         workspace_id: &str,
@@ -5205,6 +5218,68 @@ fn insert_workspace_runtime_binding_audit(
         ],
     )?;
     Ok(())
+}
+
+impl SqliteWorkspaceStore {
+    fn write_workdir_registry(
+        &self,
+        record: &WorkdirRegistryRecord,
+        sync_worker_repository: bool,
+    ) -> Result<bool> {
+        self.with_conn(|conn| {
+            let changed = conn.execute(
+                r#"INSERT INTO workdir_registry (
+                    workspace_id, workdir_id, display_name, source_kind, runtime_id, repository_id,
+                    external_grant_id, creation_selector, creation_ref, creation_tree,
+                    current_selector, current_ref, current_tree, observed_at_epoch_seconds,
+                    materialization_status, cleanliness, created_at, updated_at, workspace_config_grant_id
+                ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19)
+                ON CONFLICT(workspace_id, workdir_id) DO UPDATE SET
+                    display_name = excluded.display_name,
+                    source_kind = excluded.source_kind,
+                    runtime_id = excluded.runtime_id,
+                    repository_id = excluded.repository_id,
+                    external_grant_id = excluded.external_grant_id,
+                    creation_selector = excluded.creation_selector,
+                    creation_ref = excluded.creation_ref,
+                    creation_tree = excluded.creation_tree,
+                    current_selector = excluded.current_selector,
+                    current_ref = excluded.current_ref,
+                    current_tree = excluded.current_tree,
+                    observed_at_epoch_seconds = excluded.observed_at_epoch_seconds,
+                    materialization_status = excluded.materialization_status,
+                    cleanliness = excluded.cleanliness,
+                    updated_at = excluded.updated_at, workspace_config_grant_id = excluded.workspace_config_grant_id
+                    WHERE (workdir_registry.source_kind != 'workspace_config' OR (excluded.source_kind = 'workspace_config' AND workdir_registry.workspace_config_grant_id = excluded.workspace_config_grant_id))
+                      AND (NOT ?20 OR (workdir_registry.source_kind = 'repository'
+                          AND workdir_registry.runtime_id = excluded.runtime_id
+                          AND workdir_registry.repository_id = excluded.repository_id))"#,
+                params![
+                    record.workspace_id,
+                    record.workdir_id,
+                    record.display_name,
+                    match &record.source { WorkdirRegistrySource::Repository { .. } => "repository", WorkdirRegistrySource::ExternalGrant { .. } => "external_grant", WorkdirRegistrySource::WorkspaceConfig { .. } => "workspace_config" },
+                    record.source.runtime_id(),
+                    record.source.repository_id(),
+                    record.source.external_grant_id(),
+                    record.creation_selector,
+                    record.creation_ref,
+                    record.creation_tree,
+                    record.current_selector,
+                    record.current_ref,
+                    record.current_tree,
+                    record.observed_at_epoch_seconds.map(|value| value as i64),
+                    record.materialization_status,
+                    record.cleanliness,
+                    record.created_at,
+                    record.updated_at,
+                    match &record.source { WorkdirRegistrySource::WorkspaceConfig { grant_id } => Some(grant_id.as_str()), _ => None },
+                    sync_worker_repository,
+                ],
+            )?;
+            Ok(changed != 0)
+        })
+    }
 }
 
 #[async_trait]
@@ -9627,56 +9702,21 @@ impl ControlPlaneStore for SqliteWorkspaceStore {
     }
 
     fn upsert_workdir_registry(&self, record: &WorkdirRegistryRecord) -> Result<()> {
-        self.with_conn(|conn| {
-            let changed = conn.execute(
-                r#"INSERT INTO workdir_registry (
-                    workspace_id, workdir_id, display_name, source_kind, runtime_id, repository_id,
-                    external_grant_id, creation_selector, creation_ref, creation_tree,
-                    current_selector, current_ref, current_tree, observed_at_epoch_seconds,
-                    materialization_status, cleanliness, created_at, updated_at, workspace_config_grant_id
-                ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19)
-                ON CONFLICT(workspace_id, workdir_id) DO UPDATE SET
-                    display_name = excluded.display_name,
-                    source_kind = excluded.source_kind,
-                    runtime_id = excluded.runtime_id,
-                    repository_id = excluded.repository_id,
-                    external_grant_id = excluded.external_grant_id,
-                    creation_selector = excluded.creation_selector,
-                    creation_ref = excluded.creation_ref,
-                    creation_tree = excluded.creation_tree,
-                    current_selector = excluded.current_selector,
-                    current_ref = excluded.current_ref,
-                    current_tree = excluded.current_tree,
-                    observed_at_epoch_seconds = excluded.observed_at_epoch_seconds,
-                    materialization_status = excluded.materialization_status,
-                    cleanliness = excluded.cleanliness,
-                    updated_at = excluded.updated_at, workspace_config_grant_id = excluded.workspace_config_grant_id
-                    WHERE workdir_registry.source_kind != 'workspace_config' OR (excluded.source_kind = 'workspace_config' AND workdir_registry.workspace_config_grant_id = excluded.workspace_config_grant_id)"#,
-                params![
-                    record.workspace_id,
-                    record.workdir_id,
-                    record.display_name,
-                    match &record.source { WorkdirRegistrySource::Repository { .. } => "repository", WorkdirRegistrySource::ExternalGrant { .. } => "external_grant", WorkdirRegistrySource::WorkspaceConfig { .. } => "workspace_config" },
-                    record.source.runtime_id(),
-                    record.source.repository_id(),
-                    record.source.external_grant_id(),
-                    record.creation_selector,
-                    record.creation_ref,
-                    record.creation_tree,
-                    record.current_selector,
-                    record.current_ref,
-                    record.current_tree,
-                    record.observed_at_epoch_seconds.map(|value| value as i64),
-                    record.materialization_status,
-                    record.cleanliness,
-                    record.created_at,
-                    record.updated_at,
-                    match &record.source { WorkdirRegistrySource::WorkspaceConfig { grant_id } => Some(grant_id.as_str()), _ => None },
-                ],
-            )?;
-            if changed == 0 { return Err(Error::WorkspacePermissionDenied("Logical config source identity cannot be replaced by a Runtime observation".into())); }
-            Ok(())
-        })
+        if !self.write_workdir_registry(record, false)? {
+            return Err(Error::WorkspacePermissionDenied(
+                "Logical config source identity cannot be replaced by a Runtime observation".into(),
+            ));
+        }
+        Ok(())
+    }
+
+    fn sync_worker_repository_workdir(&self, record: &WorkdirRegistryRecord) -> Result<bool> {
+        if !matches!(record.source, WorkdirRegistrySource::Repository { .. }) {
+            return Err(Error::InvalidInput(
+                "Worker Runtime observation must be a repository Workdir".into(),
+            ));
+        }
+        self.write_workdir_registry(record, true)
     }
 
     fn get_workdir_registry(
@@ -11294,6 +11334,48 @@ impl ControlPlaneStore for SqliteWorkspaceStore {
         worker: &RuntimeWorkerRef,
     ) -> Result<Vec<WorkerWorkdirLinkRecord>> {
         self.with_conn(|conn| list_worker_workdir_links_on(conn, workspace_id, worker))
+    }
+
+    fn worker_workdir_projection_rows(
+        &self,
+        workspace_id: &str,
+        worker: &RuntimeWorkerRef,
+    ) -> Result<Vec<WorkerWorkdirProjectionRow>> {
+        self.with_conn(|conn| {
+            // Read only this Worker's active links and their exact Workdir rows in
+            // one snapshot. A missing row is diagnostic evidence, not a detach.
+            let records = workdir_registry_select_sql("WHERE workspace_id = ?1");
+            let mut stmt = conn.prepare(&format!(
+                "SELECT wr.*, l.alias, l.capabilities, l.linked_at
+                 FROM worker_workdir_links l
+                 LEFT JOIN ({records}) wr ON wr.workdir_id = l.workdir_id
+                 WHERE l.workspace_id = ?1 AND l.runtime_id = ?2 AND l.worker_id = ?3
+                   AND l.unlinked_at IS NULL
+                 ORDER BY l.linked_at DESC"
+            ))?;
+            let rows = stmt.query_map(
+                params![workspace_id, worker.runtime_id, worker.worker_id],
+                |row| {
+                    let capability_column = row.as_ref().column_index("capabilities")?;
+                    let workdir = if row.get::<_, Option<String>>(0)?.is_some() {
+                        Some(read_workdir_registry_record(row)?)
+                    } else {
+                        None
+                    };
+                    Ok(WorkerWorkdirProjectionRow {
+                        alias: row.get("alias")?,
+                        linked_at: row.get("linked_at")?,
+                        capabilities: decode_workdir_link_capabilities(
+                            &row.get::<_, String>(capability_column)?,
+                            capability_column,
+                        )?,
+                        workdir,
+                    })
+                },
+            )?;
+            rows.collect::<std::result::Result<Vec<_>, _>>()
+                .map_err(Error::from)
+        })
     }
 
     fn list_workdir_worker_links(
