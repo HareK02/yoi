@@ -16,7 +16,9 @@ import {
   decodeSubscriptionFrame,
   subscriptionFrameMatchesSelector,
 } from "#lib/generated/protocol-validator.ts";
-import { workspaceApiPath } from "#lib/workspace/api/http.ts";
+import { parseUnambiguousJson } from "#lib/workspace/failure/receive.ts";
+import { parseWorkspaceResponse } from "#lib/workspace/api/workspace-model.ts";
+import { readBoundedText, workspaceApiPath } from "#lib/workspace/api/http.ts";
 
 export type WorkspaceMultiplexerFailure = {
   kind: "protocol" | "transport" | "authorization";
@@ -86,7 +88,7 @@ export function disposeWorkspaceMultiplexer(workspaceId: string): void {
 export class WorkspaceMultiplexer {
   readonly #workspaceId: string;
   readonly #subscriptions = new Map<string, ActiveSubscription>();
-  readonly #accessDenialObservers = new Set<() => void>();
+  readonly #runtimeManagementDenialObservers = new Set<() => void>();
   readonly #requests = new Map<string, string>();
   readonly #runtimeSubscriptions = new Map<string, string>();
   readonly #messaging = new Map<string, MessagingListener>();
@@ -104,9 +106,9 @@ export class WorkspaceMultiplexer {
   }
 
   // Passive observers reuse the existing reconnect check. They are not socket clients.
-  observeAccessDenial(listener: () => void): () => void {
-    this.#accessDenialObservers.add(listener);
-    return () => { this.#accessDenialObservers.delete(listener); };
+  observeRuntimeManagementDenial(listener: () => void): () => void {
+    this.#runtimeManagementDenialObservers.add(listener);
+    return () => { this.#runtimeManagementDenialObservers.delete(listener); };
   }
 
   subscribe(
@@ -257,12 +259,22 @@ export class WorkspaceMultiplexer {
     this.#accessCheck = controller;
     const timeout = setTimeout(() => controller.abort(), 5000);
     let status: number | undefined;
+    let runtimeManagementDenied = false;
     try {
       const response = await fetch(workspaceApiPath(this.#workspaceId, "/workspace"), {
         credentials: "same-origin", cache: "no-store", signal: controller.signal,
       });
       status = response.status;
-      await response.body?.cancel();
+      if (status === 200 && this.#runtimeManagementDenialObservers.size > 0 &&
+        response.headers.get("content-type")?.split(";")[0]?.trim().toLowerCase() === "application/json") {
+        const workspace = parseWorkspaceResponse(parseUnambiguousJson(
+          await readBoundedText(response, 1024 * 1024, 5000),
+        ));
+        runtimeManagementDenied = workspace.workspace_id === this.#workspaceId &&
+          !workspace.permissions.manage_runtimes;
+      } else {
+        await response.body?.cancel();
+      }
     } catch {
       // 通信失敗・timeoutは権限拒否ではない。通常の再接続を維持する。
     } finally {
@@ -271,8 +283,11 @@ export class WorkspaceMultiplexer {
     if (this.#accessCheck !== controller) return;
     this.#accessCheck = null;
     if (this.#closed || !this.#hasClients()) return;
-    if (status === 401 || status === 403 || status === 404) {
-      for (const observe of this.#accessDenialObservers) observe();
+    const workspaceDenied = status === 401 || status === 403 || status === 404;
+    if (workspaceDenied || runtimeManagementDenied) {
+      for (const observe of this.#runtimeManagementDenialObservers) observe();
+    }
+    if (workspaceDenied) {
       this.#notifyAuthorizationFailure({
         kind: "authorization",
         message: status === 401
@@ -456,7 +471,7 @@ export class WorkspaceMultiplexer {
     this.#accessCheck?.abort();
     this.#accessCheck = null;
     this.#authorizationFailure = null;
-    this.#accessDenialObservers.clear();
+    this.#runtimeManagementDenialObservers.clear();
     if (this.#reconnectTimer) {
       clearTimeout(this.#reconnectTimer);
       this.#reconnectTimer = null;

@@ -11,6 +11,7 @@ const success = "Workspace identity provisioned.";
 const unknown = "Workspace identity provisioning outcome is unknown";
 const refreshFailed = "Runtime settings could not be refreshed";
 const denied = "Workspace identity provisioning was denied";
+const enrollmentDecision = "/api/w/signing-a/runtime-enrollments/synthetic-enrollment/decision";
 
 Deno.test("Runtime signing results in the production Web shell (synthetic HTTP only)", async () => {
   const before = Deno.args.includes("--before");
@@ -55,11 +56,26 @@ Deno.test("Runtime signing results in the production Web shell (synthetic HTTP o
         ["reconnect-denied", 1440, "dark"],
         ["duplicate-state", 768, "light"],
         ["duplicate-target", 390, "dark"],
+        ["reconnect-demoted", 1440, "dark"],
+        ["reconnect-unavailable", 768, "light"],
+        ["denied-during-read", 768, "dark"],
       ] as const
     ) {
       if (
         before &&
-        ["redirect-get", "redirect-post", "parent-fault", "runtime-denied-first", "pending-read"]
+        [
+          "redirect-get",
+          "redirect-post",
+          "parent-fault",
+          "runtime-denied-first",
+          "pending-read",
+          "reconnect-denied",
+          "duplicate-state",
+          "duplicate-target",
+          "reconnect-demoted",
+          "reconnect-unavailable",
+          "denied-during-read",
+        ]
           .includes(scenario)
       ) continue;
       const context = await browser.newContext({
@@ -80,11 +96,32 @@ Deno.test("Runtime signing results in the production Web shell (synthetic HTTP o
       const refresh = Promise.withResolvers<void>();
       const refreshStarted = Promise.withResolvers<void>();
       const socket = Promise.withResolvers<WebSocketRoute>();
+      const reopened = Promise.withResolvers<void>();
       let reconnecting = false;
+      let decidedEnrollment = false;
+      const enrollment = {
+        enrollment_id: "synthetic-enrollment",
+        intent: {
+          requested_at: "2026-09-01T12:00:00Z",
+          workspace_id: "signing-a",
+          workspace_key_id: "fixture-workspace-key",
+          public_bundle: {
+            identity_id: "fixture-runtime",
+            public_key: "yoi-ed25519-pub:v1:" + "AQ".repeat(21) + "A",
+          },
+          endpoint: "https://runtime.example.test",
+          display_name: "Synthetic enrollment",
+        },
+        state: "pending",
+        binding_current: false,
+      };
       try {
         await page.routeWebSocket(
           "**/api/w/signing-a/protocol/ws",
-          (route) => socket.resolve(route),
+          (route) => {
+            if (reconnecting) reopened.resolve();
+            else socket.resolve(route);
+          },
         );
         await page.route("**/*", async (route) => {
           const request = route.request();
@@ -98,13 +135,23 @@ Deno.test("Runtime signing results in the production Web shell (synthetic HTTP o
           if (method !== "GET") {
             writes.push(`${method} ${pathname}`);
             if (
+              scenario === "denied-during-read" && method === "POST" &&
+              pathname === enrollmentDecision
+            ) {
+              decidedEnrollment = true;
+              return route.fulfill({ json: { ...enrollment, state: "rejected" } });
+            }
+            if (
               method !== "POST" || workspaceId !== "signing-a" ||
               path !== "/settings/signing-identity/provision" || writes.length !== 1 ||
               request.postData() !== null
             ) return route.abort();
             posted = true;
-            if (scenario === "switch" || scenario === "navigation") await post.promise;
-            if (scenario === "denied") {
+            if (
+              scenario === "switch" || scenario === "navigation" ||
+              scenario === "denied-during-read"
+            ) await post.promise;
+            if (scenario === "denied" || scenario === "denied-during-read") {
               return route.fulfill({
                 status: 403,
                 json: { error: "Forbidden", message: "BODY_MUST_NOT_RENDER", diagnostics: [] },
@@ -145,10 +192,15 @@ Deno.test("Runtime signing results in the production Web shell (synthetic HTTP o
           if (pathname === "/api/workspaces") return route.fulfill({ json: [] });
           const isA = workspaceId === "signing-a";
           if (path === "/workspace") {
-            if (isA && reconnecting && scenario === "reconnect-denied") {
+            if (isA && reconnecting) {
               refreshStarted.resolve();
               await refresh.promise;
-              return route.fulfill({ status: 403, body: "BODY_MUST_NOT_RENDER" });
+              if (scenario !== "reconnect-demoted") {
+                return route.fulfill({
+                  status: scenario === "reconnect-denied" ? 403 : 503,
+                  body: "BODY_MUST_NOT_RENDER",
+                });
+              }
             }
             if (isA && posted && scenario === "parent-fault" && !recovered) {
               return route.fulfill({ status: 503, body: "BODY_MUST_NOT_RENDER" });
@@ -161,7 +213,9 @@ Deno.test("Runtime signing results in the production Web shell (synthetic HTTP o
                 schema_version: 1,
                 auth: { Passkey: { public_urls: [origin], cookie_name: "fixture" } },
                 permissions: {
-                  manage_runtimes: !(isA && posted && scenario === "revoked"),
+                  manage_runtimes: !(isA &&
+                    ((posted && scenario === "revoked") ||
+                      (reconnecting && scenario === "reconnect-demoted"))),
                   manage_repositories: false,
                   manage_secrets: false,
                   delete_workspace: false,
@@ -183,13 +237,22 @@ Deno.test("Runtime signing results in the production Web shell (synthetic HTTP o
               json: { workspace_id: workspaceId, items: [], source: "fixture", diagnostics: [] },
             });
           }
-          if (path === "/runtime-enrollments") return route.fulfill({ json: { items: [] } });
+          if (path === "/runtime-enrollments") {
+            return route.fulfill({
+              json: {
+                items: scenario === "denied-during-read" && !decidedEnrollment ? [enrollment] : [],
+              },
+            });
+          }
           if (path === "/runtimes") {
             reads.push(`${workspaceId}:runtimes`);
             if (isA && posted && scenario === "runtime-denied-first") {
               return route.fulfill({ status: 403, body: "BODY_MUST_NOT_RENDER" });
             }
-            if (!before && isA && posted && scenario === "revoked") {
+            if (
+              !before && isA && posted &&
+              (scenario === "revoked" || scenario === "denied-during-read")
+            ) {
               refreshStarted.resolve();
               await refresh.promise;
             }
@@ -262,7 +325,10 @@ Deno.test("Runtime signing results in the production Web shell (synthetic HTTP o
           await absent(unknown);
           await absent("Copy Workspace public bundle");
           if (!before) assertEquals(reads, readsBeforeResponse);
-        } else if (scenario === "reconnect-denied") {
+        } else if (
+          scenario === "reconnect-denied" || scenario === "reconnect-demoted" ||
+          scenario === "reconnect-unavailable"
+        ) {
           await visible(success);
           await visible("Copy Workspace public bundle");
           const beforeReconnect = reads.length;
@@ -273,15 +339,26 @@ Deno.test("Runtime signing results in the production Web shell (synthetic HTTP o
           // A socket close alone is not a permission decision.
           await visible(success);
           await visible("Copy Workspace public bundle");
-          const denial = page.waitForResponse((response) =>
-            response.url().endsWith("/workspace") && response.status() === 403
+          const observed = page.waitForResponse((response) =>
+            response.url().endsWith("/workspace") && response.status() === (
+                scenario === "reconnect-denied" ? 403 : scenario === "reconnect-demoted" ? 200 : 503
+              )
           );
           refresh.resolve();
-          await denial;
-          await visible("Workspace signing identity is unavailable.");
-          await absent(success);
-          await absent("Copy Workspace public bundle");
-          await absent("synthetic-public-key");
+          await observed;
+          if (scenario === "reconnect-unavailable") {
+            await Promise.race([reopened.promise, page.waitForEvent("pageerror")]);
+            await visible(success);
+            await visible("Copy Workspace public bundle");
+          } else {
+            await visible("Workspace signing identity is unavailable.");
+            await absent(success);
+            await absent("Copy Workspace public bundle");
+            await absent("synthetic-public-key");
+            if (scenario === "reconnect-demoted") {
+              await Promise.race([reopened.promise, page.waitForEvent("pageerror")]);
+            }
+          }
           assertEquals(reads.length, beforeReconnect);
         } else if (scenario === "normal") {
           await visible(success);
@@ -348,6 +425,26 @@ Deno.test("Runtime signing results in the production Web shell (synthetic HTTP o
               assertEquals(reads.length - beforeRead, 2);
             }
           }
+        } else if (scenario === "denied-during-read") {
+          await page.getByRole("button", { name: "Reject", exact: true }).click();
+          await page.getByText("Updating…", { exact: true }).waitFor();
+          post.resolve();
+          await visible(denied);
+          const blocked = async () => {
+            await absent("This Workspace does not have an active signing identity yet.");
+            await absent("Provision Workspace identity");
+            await absent("Copy Workspace public bundle");
+            await page.getByRole("button", { name: "Refresh Runtime settings" }).waitFor();
+          };
+          await blocked();
+          refresh.resolve();
+          await page.getByText("Updating…", { exact: true }).waitFor({ state: "hidden" });
+          await blocked();
+          assertEquals(reads.length, 4);
+          await page.getByRole("button", { name: "Refresh Runtime settings" }).click();
+          await page.getByRole("button", { name: "Provision Workspace identity" }).waitFor();
+          await visible(denied);
+          assertEquals(reads.length, 6);
         } else if (scenario === "denied") {
           await visible(before ? "BODY_MUST_NOT_RENDER" : denied);
           await absent(success);
@@ -418,9 +515,15 @@ Deno.test("Runtime signing results in the production Web shell (synthetic HTTP o
           await absent("Copy Workspace public bundle");
         }
         if (!before) await absent("BODY_MUST_NOT_RENDER");
-        assertEquals(writes, ["POST /api/w/signing-a/settings/signing-identity/provision"]);
+        assertEquals(writes, [
+          "POST /api/w/signing-a/settings/signing-identity/provision",
+          ...(scenario === "denied-during-read" ? ["POST " + enrollmentDecision] : []),
+        ]);
         assertEquals(errors, []);
-        if (["normal", "lost", "pending-read", "reconnect-denied", "denied"].includes(scenario)) {
+        if (
+          ["normal", "lost", "pending-read", "reconnect-denied", "reconnect-demoted", "denied"]
+            .includes(scenario)
+        ) {
           await page.screenshot({
             path: `${output}${before ? "before" : "after"}-${scenario}.png`,
             fullPage: true,

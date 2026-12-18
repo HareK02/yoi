@@ -17,14 +17,12 @@ export class RuntimeSigningAttempt {
     "sending",
   );
 
-  beforeRead = $state.raw<Promise<boolean> | undefined>();
+  denialRechecked = $state(false);
 
   constructor(
     readonly workspaceId: string,
-    beforeRead: Promise<boolean> | undefined,
-  ) {
-    this.beforeRead = beforeRead;
-  }
+    readonly beforeRead: Promise<boolean> | undefined,
+  ) {}
 }
 
 export interface RuntimeSigningScope {
@@ -93,7 +91,7 @@ export function provideRuntimeSigningScope(
   $effect(() => {
     const workspaceId = page.params.workspaceId;
     if (!workspaceId || page.route?.id !== runtimeSettingsRoute) return;
-    return workspaceMultiplexer(workspaceId).observeAccessDenial(() => {
+    return workspaceMultiplexer(workspaceId).observeRuntimeManagementDenial(() => {
       if (
         page.params.workspaceId !== workspaceId ||
         page.route?.id !== runtimeSettingsRoute

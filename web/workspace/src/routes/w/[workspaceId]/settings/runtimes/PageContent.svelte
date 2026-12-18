@@ -1,5 +1,5 @@
 <script lang="ts">
-  import { getContext, onDestroy } from 'svelte';
+  import { getContext, onDestroy, tick } from 'svelte';
   import { page } from '$app/state';
   import {
     RUNTIME_SIGNING_SCOPE, RuntimeSigningAttempt, type RuntimeSigningScope,
@@ -52,7 +52,7 @@
   const pendingSigning = $derived(data.signingIdentity?.identity.state === 'pending_provisioning');
   const newSigningRead = $derived(signing != null && signing.beforeRead !== data.deferredRuntimeSigningDenial);
   const denialNeedsRead = $derived(signingResult === 'denied' &&
-    (!newSigningRead || !data.signingIdentity));
+    (!signing?.denialRechecked || !data.signingIdentity));
   const signingNotReflected = $derived(signingResult === 'provisioned' && pendingSigning);
 
   function runtimePlatform(runtime: WorkspaceRuntimeResource): string {
@@ -129,10 +129,6 @@
     try {
       const result = await provisionSigningIdentityForRuntimeSettings(data.workspaceId);
       if (signingScope.attempt !== attempt) return;
-      if (result === 'denied') {
-        // A read started before the refusal cannot clear it.
-        attempt.beforeRead = page.data?.deferredRuntimeSigningDenial ?? data.deferredRuntimeSigningDenial;
-      }
       attempt.result = result;
       if (result === 'provisioned' && !disposed && canShowSigning) {
         await refreshSigningSettings(attempt);
@@ -145,9 +141,19 @@
   async function refreshSigningSettings(attempt: RuntimeSigningAttempt): Promise<void> {
     if (refreshingSigning || !canShowSigning || signingScope?.attempt !== attempt) return;
     refreshingSigning = true;
+    const before = page.data?.deferredRuntimeSigningDenial;
     try {
       await refreshPageData();
-      if (!disposed && signingScope.attempt === attempt) signingRefreshError = false;
+      const refreshed = page.data?.deferredRuntimeSigningDenial;
+      await tick();
+      if (!disposed && signingScope.attempt === attempt) {
+        signingRefreshError = false;
+        // Only a completed read initiated after the refusal lifts this fence.
+        // Do not use the render's previous data while the router is refreshing.
+        if (attempt.result === 'denied' && refreshed && refreshed !== before &&
+          refreshed === page.data?.deferredRuntimeSigningDenial && refreshed === data.deferredRuntimeSigningDenial &&
+          canShowSigning && data.signingIdentity) attempt.denialRechecked = true;
+      }
     } catch {
       if (!disposed && signingScope.attempt === attempt) signingRefreshError = true;
     } finally {
