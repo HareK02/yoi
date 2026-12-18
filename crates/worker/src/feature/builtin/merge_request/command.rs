@@ -320,7 +320,11 @@ pub(super) fn execute_value(
                     json!({"repository_key":repository_key,"selector_from":selector_from,"selector_to":selector_to,"summary":summary}).to_string(),
                 ),
                 |mr| {
-                    mr.workspace_id == ws && is_merge_request_route_reference(&mr.merge_request_id)
+                    mr.workspace_id == ws
+                        && is_merge_request_route_reference(&mr.merge_request_id)
+                        && mr.repository_key == repository_key
+                        && mr.selector_from.as_deref() == Some(selector_from.as_str())
+                        && mr.selector_to == selector_to
                 },
             )
         }
