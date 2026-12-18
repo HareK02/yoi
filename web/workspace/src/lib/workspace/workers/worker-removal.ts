@@ -92,16 +92,20 @@ export function deletionNotice(outcome: WorkerDeletionOutcome): {
   };
 }
 
-export function notifyWorkerDeletion(outcome: WorkerDeletionOutcome, key?: string | null): void {
+export function notifyWorkerDeletion(
+  outcome: WorkerDeletionOutcome,
+  key?: string | null,
+  notify = pushWorkspaceAlert,
+): void {
   const notice = deletionNotice(outcome);
-  pushWorkspaceAlert(notice.level, key ? `${key}: ${notice.message}` : notice.message, { title: notice.title });
+  notify(notice.level, key ? `${key}: ${notice.message}` : notice.message, { title: notice.title });
   if (outcome.planWarning) {
-    pushWorkspaceAlert("warning", outcome.planWarning, { title: "Cleanup plan incomplete" });
+    notify("warning", outcome.planWarning, { title: "Cleanup plan incomplete" });
   }
 }
 
-export function notifyDeletionRefreshFailure(target: "Worker list" | "Cleanup plan"): void {
-  pushWorkspaceAlert("warning", "Reload Workers to check the latest state. Do not repeat deletion.", {
+export function notifyDeletionRefreshFailure(target: "Worker list" | "Cleanup plan", notify = pushWorkspaceAlert): void {
+  notify("warning", "Reload Workers to check the latest state. Do not repeat deletion.", {
     title: `${target} refresh failed`,
   });
 }
