@@ -1103,6 +1103,17 @@ mod tests {
             updated_at: now.clone(),
         };
         store.upsert_workspace(&workspace).await.unwrap();
+        // Real pings need an active Workspace signing identity. The table seed
+        // alone leaves that identity pending, so provision it in the temp catalog.
+        use yoi_workspace_server::workspace_signing_identity::{
+            FsWorkspaceSigningMaterialStore, WorkspaceSigningIdentityService,
+            workspace_signing_material_root,
+        };
+        let materials =
+            FsWorkspaceSigningMaterialStore::new(workspace_signing_material_root(&database_path));
+        WorkspaceSigningIdentityService::new(store.clone(), Arc::new(materials))
+            .provision_existing(&workspace.workspace_id, owner)
+            .unwrap();
 
         let runtime = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let successor_endpoint = format!("http://{}", runtime.local_addr().unwrap());
@@ -1206,7 +1217,12 @@ mod tests {
             .json::<RuntimeConnectionTestResponse>()
             .await
             .unwrap();
-        assert_eq!(live.status, RuntimeConnectionTestStatus::Compatible);
+        assert_eq!(
+            live.status,
+            RuntimeConnectionTestStatus::Compatible,
+            "{:?}",
+            live.failure_kind
+        );
         assert_eq!(live.binding_id, successor.binding_id);
         assert_ne!(live.binding_id, original.binding_id);
         let revoked = client
