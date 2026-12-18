@@ -9,6 +9,7 @@ import {
 import { afterEach, expect, test, vi } from "vitest";
 import { writable } from "svelte/store";
 import type { ComponentProps } from "svelte";
+import type { SubscriptionFrame } from "#lib/generated/protocol.ts";
 import type {
   RuntimeCleanupPlanResponse,
   Worker,
@@ -21,6 +22,7 @@ import {
 import WorkspaceAlerts from "#lib/workspace/alerts/WorkspaceAlerts.svelte";
 import {
   clearWorkspaceAlerts,
+  pushWorkspaceAlert,
   workspaceAlerts,
 } from "#lib/workspace/alerts/store.ts";
 import { canDeleteSidebarWorker } from "#lib/workspace/sidebar/worker-actions.ts";
@@ -37,6 +39,7 @@ import WorkersPage from "./PageContent.svelte";
 const shared = vi.hoisted(() => ({
   stores: new Map(),
   refresh: vi.fn(async (_workspaceId: string) => {}),
+  workerFrames: new Map<string, (frame: SubscriptionFrame) => void>(),
 }));
 vi.mock("#lib/workspace/sidebar/worker-subscription.ts", async (importOriginal) => {
   const actual = await importOriginal<typeof import("#lib/workspace/sidebar/worker-subscription.ts")>();
@@ -50,7 +53,12 @@ vi.mock("#lib/workspace/sidebar/worker-subscription.ts", async (importOriginal) 
 });
 
 vi.mock("#lib/workspace/multiplexer.ts", () => ({
-  workspaceMultiplexer: () => ({ subscribe: () => ({ close: () => {} }) }),
+  workspaceMultiplexer: (id: string) => ({
+    subscribe: (_selector: unknown, listener: { onFrame(frame: SubscriptionFrame): void }) => {
+      shared.workerFrames.set(id, listener.onFrame);
+      return { close: () => shared.workerFrames.delete(id) };
+    },
+  }),
 }));
 
 type Data = ComponentProps<typeof WorkersPage>["data"];
@@ -422,6 +430,90 @@ test("a received pin result stays visible when the shared catalog reports its ow
     await screen.findByRole("button", { name: "Unpin Catalog worker" });
     expect(screen.queryByText("Worker catalog unavailable")).toBeNull();
     expect(screen.getByText("Worker pinned")).toBeTruthy();
+    expect(request.mock.calls.filter(([, init]) => init?.method === "PUT")).toHaveLength(1);
+  } finally {
+    view.unmount();
+    disposeWorkspaceWorkersStore(workspaceId);
+  }
+});
+
+test("pin notices survive a same-Workspace update and do not leak on Workspace switch or disposal", async () => {
+  catalog();
+  catalog("next-workspace");
+  vi.stubGlobal("fetch", vi.fn(async (url: RequestInfo | URL) => Response.json({
+    workspace_id: String(url).split("/")[3], runtime_id: "runtime-a", worker_id: "worker-a", pinned: false, retention_state: "normal",
+  })));
+  pushWorkspaceAlert("info", "Unrelated notice");
+  render(WorkspaceAlerts);
+  const view = render(WorkersPage, { data: data() });
+  await fireEvent.click(screen.getByRole("button", { name: "Unpin Catalog worker" }));
+  await screen.findByText("Worker unpinned");
+  await view.rerender({ data: data() });
+  expect(screen.getByText("Worker unpinned")).toBeTruthy();
+
+  await view.rerender({ data: data("next-workspace") });
+  expect(screen.queryByText("Worker unpinned")).toBeNull();
+  expect(screen.getByText("Unrelated notice")).toBeTruthy();
+  await fireEvent.click(screen.getByRole("button", { name: "Unpin Catalog worker" }));
+  await screen.findByText("Worker unpinned");
+  view.unmount();
+  await waitFor(() => expect(screen.queryByText("Worker unpinned")).toBeNull());
+  expect(screen.getByText("Unrelated notice")).toBeTruthy();
+});
+
+test("superseding a pin catalog GET with a subscription refresh still reports the accepted plan's failure", async () => {
+  const workspaceId = "page-test";
+  const item = worker({ pinned: false, retention_state: "normal" });
+  const replacementCatalog = deferred<Response>();
+  let workerReads = 0;
+  let planReads = 0;
+  const firstPinCatalogAborted = vi.fn();
+  const request = vi.fn(async (url: RequestInfo | URL, init?: RequestInit) => {
+    const path = String(url);
+    if (path.endsWith("/pin")) return Response.json({
+      workspace_id: workspaceId, runtime_id: "runtime-a", worker_id: "worker-a", pinned: true, retention_state: "pinned",
+    });
+    if (path.endsWith("/workers")) {
+      if (++workerReads === 1) return Response.json({ workspace_id: workspaceId, source: "fixture", limit: 100, items: [item] });
+      if (workerReads === 2) {
+        return await new Promise<Response>((_resolve, reject) => {
+          init?.signal?.addEventListener("abort", () => {
+            firstPinCatalogAborted();
+            reject(new DOMException("aborted", "AbortError"));
+          }, { once: true });
+        });
+      }
+      return replacementCatalog.promise;
+    }
+    if (path.endsWith("/cleanup-plan")) return ++planReads === 1 ? Response.json(plan()) : new Response(null, { status: 503 });
+    if (path.endsWith("/working-directories")) return Response.json({ workspace_id: workspaceId, items: [], diagnostics: [] });
+    throw new Error(`Unexpected fixture request: ${path}`);
+  });
+  vi.stubGlobal("fetch", request);
+  render(WorkspaceAlerts);
+  const view = render(WorkersPage, { data: data(workspaceId, item) });
+  try {
+    await screen.findByRole("button", { name: "Delete Catalog worker" });
+    const pin = screen.getByRole<HTMLButtonElement>("button", { name: "Pin Catalog worker" });
+    await fireEvent.click(pin);
+    await waitFor(() => expect(workerReads).toBe(2));
+    shared.workerFrames.get(workspaceId)!({
+      protocol_version: 2, frame: "response", message: { result: "subscribed", payload: {
+        request_id: "fixture-subscribe", subscription_id: "fixture-workers", selector: { topic: "workspace_workers" },
+        snapshot: { topic: "workers", data: { workers: [] } },
+      } },
+    });
+    expect(firstPinCatalogAborted).toHaveBeenCalledOnce();
+    await waitFor(() => expect(pin.disabled).toBe(false));
+    expect(planReads).toBe(1);
+    replacementCatalog.resolve(Response.json({
+      workspace_id: workspaceId, source: "fixture", limit: 100, items: [{ ...item, pinned: true, retention_state: "pinned" }],
+    }));
+    await screen.findByText("Cleanup plan refresh failed");
+    expect(screen.getByText("Worker pinned")).toBeTruthy();
+    expect(screen.queryByRole("button", { name: "Delete Catalog worker" })).toBeNull();
+    expect(workerReads).toBe(3);
+    expect(planReads).toBe(2);
     expect(request.mock.calls.filter(([, init]) => init?.method === "PUT")).toHaveLength(1);
   } finally {
     view.unmount();
