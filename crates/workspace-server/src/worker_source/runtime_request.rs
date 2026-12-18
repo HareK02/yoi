@@ -239,9 +239,81 @@ pub async fn verify_runtime_request_source_proof_with_store(
     .await
 }
 
+// The storage boundary returns only current trust and a committed replay decision.
+// Proof validation and the Worker authority checks are never delegated to storage.
+#[async_trait::async_trait]
+trait RuntimeProofStorage: Sync {
+    async fn trusted_binding(
+        &self,
+        workspace: &str,
+        runtime: &str,
+    ) -> crate::Result<Option<ProofBinding>>;
+    async fn consume_jti(
+        &self,
+        workspace: &str,
+        runtime: &str,
+        jti: &str,
+        expires: u64,
+        now: u64,
+        consumed_at: &str,
+    ) -> crate::Result<bool>;
+}
+
+struct ProofBinding {
+    public_key: String,
+    binding_id: String,
+}
+
+// This is not a principal: Worker-bound proofs still need catalog checks.
+#[derive(Debug)]
+struct ConsumedProof {
+    runtime_id: String,
+    worker_id: Option<String>,
+    binding_id: String,
+    token_id_hash: String,
+    diagnostic: RuntimeRequestProofError,
+    timed: bool,
+    started: std::time::Instant,
+}
+
+struct CatalogProofStorage<'a>(&'a dyn ControlPlaneStore);
+
+#[async_trait::async_trait]
+impl RuntimeProofStorage for CatalogProofStorage<'_> {
+    async fn trusted_binding(
+        &self,
+        workspace: &str,
+        runtime: &str,
+    ) -> crate::Result<Option<ProofBinding>> {
+        Ok(self
+            .0
+            .get_workspace_runtime_binding(workspace, runtime)
+            .await?
+            .filter(|binding| binding.revoked_at.is_none())
+            .map(|binding| ProofBinding {
+                public_key: binding.public_key,
+                binding_id: binding.binding_id,
+            }))
+    }
+
+    async fn consume_jti(
+        &self,
+        workspace: &str,
+        runtime: &str,
+        jti: &str,
+        expires: u64,
+        now: u64,
+        consumed_at: &str,
+    ) -> crate::Result<bool> {
+        self.0
+            .consume_worker_mutation_source_jti(workspace, runtime, jti, expires, now, consumed_at)
+            .await
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
-pub(crate) async fn verify_runtime_request_source_proof_with_clock(
-    store: Arc<dyn ControlPlaneStore>,
+async fn verify_and_consume_proof(
+    store: &dyn RuntimeProofStorage,
     config: &ServerConfig,
     proof: &str,
     workspace_id: &str,
@@ -250,7 +322,7 @@ pub(crate) async fn verify_runtime_request_source_proof_with_clock(
     path: &str,
     body_digest: &str,
     clock: &(dyn Fn() -> i64 + Send + Sync),
-) -> Result<VerifiedRuntimeRequestSource, RuntimeRequestProofError> {
+) -> Result<ConsumedProof, RuntimeRequestProofError> {
     let unverified = decode_runtime_request_source_claims(proof)
         .map_err(|error| RuntimeRequestProofError::undecoded().auth_error(error))?;
     let diagnostic = RuntimeRequestProofError::decoded(&unverified);
@@ -271,14 +343,13 @@ pub(crate) async fn verify_runtime_request_source_proof_with_clock(
             .unavailable("backend_audience_unavailable")
     })?;
     let trusted = store
-        .get_workspace_runtime_binding(workspace_id, &unverified.iss)
+        .trusted_binding(workspace_id, &unverified.iss)
         .await
         .map_err(|error| {
             diagnostic
                 .clone()
                 .store_unavailable("runtime_trust_authority_unavailable", &error)
         })?
-        .filter(|record| record.revoked_at.is_none())
         .ok_or_else(|| {
             diagnostic
                 .clone()
@@ -317,7 +388,7 @@ pub(crate) async fn verify_runtime_request_source_proof_with_clock(
         .ok_or_else(|| diagnostic.clone().reason("verification_time_out_of_range"))?
         .to_rfc3339();
     if !store
-        .consume_worker_mutation_source_jti(
+        .consume_jti(
             workspace_id,
             &claims.iss,
             &claims.jti,
@@ -337,9 +408,52 @@ pub(crate) async fn verify_runtime_request_source_proof_with_clock(
     if timed {
         tracing::debug!(target: "yoi::bound_authorization", stage = "proof_jti_consumed", verification = "request_verified", token_id_hash = ?diagnostic.token_id_hash, elapsed_ms = started.elapsed().as_millis());
     }
-    if let Some(worker_id) = claims.worker_id.as_deref() {
+    Ok(ConsumedProof {
+        token_id_hash: diagnostic_id_hash(&claims.jti),
+        runtime_id: claims.iss,
+        worker_id: claims.worker_id,
+        binding_id: trusted.binding_id,
+        diagnostic,
+        timed,
+        started,
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn verify_runtime_request_source_proof_with_clock(
+    store: Arc<dyn ControlPlaneStore>,
+    config: &ServerConfig,
+    proof: &str,
+    workspace_id: &str,
+    permission: &str,
+    method: &str,
+    path: &str,
+    body_digest: &str,
+    clock: &(dyn Fn() -> i64 + Send + Sync),
+) -> Result<VerifiedRuntimeRequestSource, RuntimeRequestProofError> {
+    let ConsumedProof {
+        runtime_id,
+        worker_id,
+        binding_id,
+        token_id_hash,
+        diagnostic,
+        timed,
+        started,
+    } = verify_and_consume_proof(
+        &CatalogProofStorage(store.as_ref()),
+        config,
+        proof,
+        workspace_id,
+        permission,
+        method,
+        path,
+        body_digest,
+        clock,
+    )
+    .await?;
+    if let Some(worker_id) = worker_id.as_deref() {
         let worker = worker_runtime::identity::RuntimeWorkerRef {
-            runtime_id: claims.iss.clone(),
+            runtime_id: runtime_id.clone(),
             worker_id: worker_id.to_owned(),
         };
         let workspace_id = workspace_id.to_owned();
@@ -400,12 +514,15 @@ pub(crate) async fn verify_runtime_request_source_proof_with_clock(
             })?;
     }
     Ok(VerifiedRuntimeRequestSource {
-        token_id_hash: Some(diagnostic_id_hash(&claims.jti)),
-        runtime_id: claims.iss,
-        worker_id: claims.worker_id,
-        authentication_binding_id: trusted.binding_id,
+        token_id_hash: Some(token_id_hash),
+        runtime_id,
+        worker_id,
+        authentication_binding_id: binding_id,
     })
 }
+
+#[cfg(all(test, unix))]
+mod postgres_tests;
 
 #[cfg(test)]
 mod tests {
