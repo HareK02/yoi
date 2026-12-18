@@ -6,6 +6,8 @@
 
 文書だけの変更では`git diff --check HEAD`に加え、移動・削除したファイルへのリンク、ソースのinclude、テストや生成処理の参照を確認する。crate READMEやrustdocを変えた場合は、対象crateのドキュメント生成とdoctestも確認する。通常無効のfeatureでだけ存在するitemへのリンクは、その構成でも検証する。
 
+通常・明示検証の入口と責務の切り分けは[テスト地図と固定IDチェックリスト](test-map.md)を参照する。
+
 ## Rustコード
 
 [テスト設計規則](rust-testing-strategy.md)に従い、開発中は変更を証明する最小のtarget・filterを使う。
