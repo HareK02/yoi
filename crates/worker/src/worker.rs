@@ -7212,15 +7212,16 @@ impl<C: LlmClient + 'static, St: Store> Worker<C, St> {
             })
             .map_err(|error| WorkerError::FlowInput(error.to_string()))?;
         if !(200..300).contains(&response.status) {
-            if let Some(reason) = serde_json::from_str::<server_api::RepositoryApiError>(&response.body)
-                .ok()
-                .and_then(|error| {
-                    server_api::flow_source_failure::FlowSourceFailureReason::from_resolve_response(
-                        response.status,
-                        &error,
-                    )
-                })
-            {
+            if let Some(reason) = serde_json::from_str::<server_api::RepositoryApiError>(
+                &response.body,
+            )
+            .ok()
+            .and_then(|error| {
+                server_api::flow_source_failure::FlowSourceFailureReason::from_resolve_response(
+                    response.status,
+                    &error,
+                )
+            }) {
                 return Err(WorkerError::FlowSourceResolution(reason));
             }
             return Err(WorkerError::FlowInput(format!(

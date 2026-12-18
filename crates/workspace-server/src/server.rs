@@ -231,6 +231,7 @@ use crate::companion::{
     CompanionStatusResponse, CompanionTranscriptProjection,
 };
 use crate::config_source::ConfigCommitRequest;
+use crate::flow_source_failure::FlowSourceFailure;
 use crate::hosts::{
     EMBEDDED_RUNTIME_ID, EmbeddedWorkerRuntime, HostDiagnosticSeverity, InternalHostSummary,
     InternalWorkerImplementationSummary, InternalWorkerOperationState, InternalWorkerRestoreResult,
@@ -290,7 +291,6 @@ use crate::workspace_signing_identity::{
     FsWorkspaceSigningMaterialStore, WorkspaceSigningIdentityService,
     WorkspaceSigningMaterialStore, workspace_signing_material_root,
 };
-use crate::flow_source_failure::FlowSourceFailure;
 use crate::{Error, Result};
 use worker_runtime::catalog::{
     ConfigBundleRef, LogicalWorkdirAttachment, ProfileSelector, RepositoryMaterializationContext,
