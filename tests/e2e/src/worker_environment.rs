@@ -1857,6 +1857,34 @@ impl ProcessFixture {
         Ok(())
     }
 
+    /// Spawn an explicitly supplied product binary with fixture-only environment
+    /// and bounded in-memory capture. Never persist an initial API credential.
+    pub fn spawn_private_product(
+        &self,
+        binary: &Path,
+        args: &[&str],
+        data_home: &Path,
+    ) -> Result<ProductCliProcess> {
+        let mut command = Command::new(binary);
+        command
+            .args(args)
+            .env_clear()
+            .current_dir(self.root())
+            .env("HOME", &self.allocation.home)
+            .env("XDG_DATA_HOME", data_home)
+            .env("XDG_STATE_HOME", &self.allocation.xdg_state_home)
+            .env("XDG_CONFIG_HOME", &self.allocation.xdg_config_home)
+            .env("XDG_RUNTIME_DIR", &self.allocation.xdg_runtime_dir)
+            .stdin(Stdio::null());
+        ManagedProcess::spawn_captured(
+            "private product",
+            command,
+            None,
+            None,
+            CaptureLimits::command_output(),
+        )
+        .map(ProductCliProcess)
+    }
     /// fixtureはargvで渡す。環境は共有harnessが隔離したHOME/XDGだけを供給する。
     /// 戻る前にexitと出力readerの回収を確認し、timeoutでも所有childを回収する。
     pub fn run_test_helper(
@@ -1919,6 +1947,15 @@ impl ProcessFixture {
 pub struct ProductCliProcess(ManagedProcess);
 
 impl ProductCliProcess {
+    pub fn wait_for_address(&self, marker: &str, timeout: Duration) -> Result<String> {
+        self.0.wait_for_address(marker, timeout)
+    }
+
+    /// Returns private stdout/stderr to the caller. Do not include it in a
+    /// diagnostic if the binary can emit credentials.
+    pub fn collect_private_output(mut self, timeout: Duration) -> Result<std::process::Output> {
+        self.0.collect_output(timeout)
+    }
     pub fn assert_running(&mut self) -> Result<()> {
         if self.0.child.try_wait()?.is_some() {
             return Err(HarnessError::Protocol(

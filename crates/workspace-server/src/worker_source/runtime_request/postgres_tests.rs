@@ -6,6 +6,8 @@
 mod activation;
 #[path = "postgres_binding_tests.rs"]
 mod binding;
+#[path = "postgres_catalog_tests.rs"]
+mod catalog;
 #[path = "postgres_hosting_bootstrap_tests.rs"]
 mod hosting_bootstrap;
 #[path = "postgres_membership_tests.rs"]

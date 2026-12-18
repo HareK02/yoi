@@ -9,6 +9,7 @@ autotests = false
 [features]
 default = []
 e2e = []
+postgres-catalog-validation = ["yoi-workspace-server/postgres-catalog-validation"]
 fixture-support = ["yoi-workspace-server/test-support", "worker-runtime/test-support"]
 restore-checkpoints = ["fixture-support", "worker-runtime/restore-checkpoints"]
 
@@ -28,6 +29,7 @@ agen.workspace = true
 async-trait.workspace = true
 futures.workspace = true
 tokio = { workspace = true, features = ["macros", "rt-multi-thread", "time"] }
+tokio-postgres = "=0.7.19"
 wiremock = "0.6.5"
 client.workspace = true
 chrono = { version = "0.4", default-features = false, features = ["clock"] }
@@ -103,3 +105,8 @@ required-features = ["e2e"]
 name = "worker_restore"
 path = "tests/worker_restore.rs"
 required-features = ["e2e", "fixture-support"]
+
+[[test]]
+name = "postgres_catalog_startup"
+path = "tests/postgres_catalog_startup.rs"
+required-features = ["e2e", "postgres-catalog-validation"]

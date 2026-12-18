@@ -347,7 +347,7 @@ fn credential_insert_error(error: tokio_postgres::Error) -> Error {
     }
 }
 
-fn read_user(row: Row) -> Result<UserRecord> {
+pub(super) fn read_user(row: Row) -> Result<UserRecord> {
     Ok(UserRecord {
         user_id: row.try_get(0).map_err(unavailable)?,
         account_id: row.try_get(1).map_err(unavailable)?,

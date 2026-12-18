@@ -10,9 +10,15 @@ autobins = false
 name = "yoi-server"
 path = "src/main.rs"
 
+[[example]]
+name = "sqlite_source_rehearsal"
+required-features = ["test-support"]
+
 [features]
-# Offline fixture preparation only; build product binaries without this feature.
+# Offline fixture and rehearsal tools only; build product binaries without this feature.
 test-support = []
+# Internal loopback-only catalog validation; never enable in distributed binaries.
+postgres-catalog-validation = []
 
 [dependencies]
 api-macros = { workspace = true, features = ["axum"] }
