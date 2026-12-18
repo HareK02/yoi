@@ -5,6 +5,8 @@
 //! authority before activation. Startup schema/version checks and migration
 //! have to cover the full catalog, not only the tables in this slice.
 
+#[path = "postgres_activation.rs"]
+mod activation;
 #[path = "postgres_binding.rs"]
 mod binding;
 
@@ -24,7 +26,8 @@ use tokio_postgres::{
 use super::{ProofBinding, RuntimeProofStorage};
 use crate::{Error, Result, store::validate_identifier};
 
-// Apply only as part of a versioned catalog initialization, after accounts and workspaces.
+// Apply these only as part of versioned catalog initialization, in dependency order.
+pub(super) const AUTHORITY_SCHEMA: &str = include_str!("postgres_authority_schema.sql");
 // Neither opening a connection nor checking a proof creates or repairs tables.
 pub(super) const PROOF_SCHEMA: &str = include_str!("postgres_proof_schema.sql");
 

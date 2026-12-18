@@ -1,9 +1,10 @@
-//! Unwired Runtime key mutations for the PostgreSQL catalog. The caller must
-//! already have Workspace-owner authority; the audit actor FK is not an
-//! authorization check. No removal, enrollment, Host publication or HTTP
+//! Unwired Runtime key mutations for the PostgreSQL catalog. The caller binds
+//! the authenticated actor; storage checks current ownership and account
+//! eligibility in the mutation transaction. No removal, enrollment, Host publication or HTTP
 //! routing is implemented here. Before activation, the same authoritative
 //! catalog must enforce removal guards against all relevant writers.
 
+use server_api::RequestActor;
 use tokio_postgres::{Row, Transaction, error::SqlState};
 
 use super::{PostgresProofStore, unavailable};
@@ -26,17 +27,20 @@ impl PostgresProofStore {
         &self,
         mut proposed: WorkspaceRuntimeBinding,
         expected: Option<&str>,
-        actor: &str,
+        actor: &RequestActor,
     ) -> Result<MutationResult> {
         validate_identifier("workspace_id", &proposed.workspace_id)?;
         validate_identifier("runtime_id", &proposed.runtime_id)?;
-        validate_identifier("actor_account_id", actor)?;
+        validate_identifier("actor_account_id", &actor.account_id)?;
+        validate_identifier("actor_user_id", &actor.user_id)?;
         validate_non_empty("runtime display_name", &proposed.display_name)?;
         validate_runtime_base_url(&proposed.base_url)?;
         validate_non_empty("updated_at", &proposed.updated_at)?;
         normalize_workspace_runtime_binding_key(&mut proposed)?;
         self.0
             .transact(async move |tx| {
+                require_current_owner(tx, &proposed.workspace_id, actor).await?;
+                let actor = actor.account_id.as_str();
                 let existing = lock_binding(tx, &proposed.workspace_id, &proposed.runtime_id).await?;
                 if let Some(existing) = existing {
                     return update_key(tx, existing, proposed, expected, actor).await;
@@ -77,15 +81,17 @@ impl PostgresProofStore {
         workspace: &str,
         runtime: &str,
         expected: &str,
-        actor: &str,
+        actor: &RequestActor,
         revoked_at: &str,
     ) -> Result<MutationResult> {
         validate_identifier("workspace_id", workspace)?;
         validate_identifier("runtime_id", runtime)?;
-        validate_identifier("actor_account_id", actor)?;
+        validate_identifier("actor_account_id", &actor.account_id)?;
+        validate_identifier("actor_user_id", &actor.user_id)?;
         validate_non_empty("revoked_at", revoked_at)?;
         self.0
             .transact(async |tx| {
+                require_current_owner(tx, workspace, actor).await?;
                 let mut existing =
                     lock_binding(tx, workspace, runtime).await?.ok_or_else(|| {
                         Error::RuntimeBindingNotFound {
@@ -114,7 +120,7 @@ impl PostgresProofStore {
                 audit(
                     tx,
                     &existing,
-                    actor,
+                    &actor.account_id,
                     Mutation::Revoked,
                     Some(&existing.public_key_fingerprint),
                 )
@@ -123,6 +129,59 @@ impl PostgresProofStore {
             })
             .await
     }
+}
+
+/// Mirror the Host's active user-owner policy, not membership or the audit FK.
+/// Check it before exposing even an unchanged binding or a CAS conflict. Take
+/// shared locks in catalog order and keep them through binding/audit commit;
+/// a different Runtime owned by the same actor can take those locks too.
+async fn require_current_owner(
+    tx: &Transaction<'_>,
+    workspace: &str,
+    actor: &RequestActor,
+) -> Result<()> {
+    let denied = || {
+        Error::WorkspacePermissionDenied(
+            "Runtime trust changes require the active Workspace owner account".into(),
+        )
+    };
+    tx.query_opt(
+        "SELECT 1 FROM workspaces
+         WHERE workspace_id = $1 AND owner_account_id = $2 AND state = 'active' FOR SHARE",
+        &[&workspace, &actor.account_id],
+    )
+    .await
+    .map_err(unavailable)?
+    .ok_or_else(denied)?;
+    tx.query_opt(
+        "SELECT 1 FROM accounts WHERE account_id = $1 AND kind = 'user' FOR SHARE",
+        &[&actor.account_id],
+    )
+    .await
+    .map_err(unavailable)?
+    .ok_or_else(denied)?;
+    tx.query_opt(
+        "SELECT 1 FROM users WHERE user_id = $1 AND account_id = $2 FOR SHARE",
+        &[&actor.user_id, &actor.account_id],
+    )
+    .await
+    .map_err(unavailable)?
+    .ok_or_else(denied)?;
+    // A READ COMMITTED statement that waited for the user lock still has its
+    // pre-wait snapshot for other rows. Read pending status in a new statement
+    // after acquiring that lock, which also fences new issuance until commit.
+    if tx
+        .query_opt(
+            "SELECT 1 FROM user_activations WHERE user_id = $1",
+            &[&actor.user_id],
+        )
+        .await
+        .map_err(unavailable)?
+        .is_some()
+    {
+        return Err(denied());
+    }
+    Ok(())
 }
 
 async fn lock_binding(
