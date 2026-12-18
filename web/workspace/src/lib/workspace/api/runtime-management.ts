@@ -151,6 +151,15 @@ export class RuntimeTrustRequestError extends Error {
   }
 }
 
+export class RuntimeRevocationObservationUnavailable extends Error {
+  constructor() {
+    super(
+      "Workspace trust was revoked, but current Runtime details are unavailable. Reload the page to see current trust.",
+    );
+    this.name = "RuntimeRevocationObservationUnavailable";
+  }
+}
+
 export type RuntimeTrustRouteOperation = Readonly<{
   runtimeId: string;
   generation: number;
@@ -889,10 +898,22 @@ async function finishMutation(
   response: Response,
   workspaceId: string,
   runtimeId: string,
+  operation: "update" | "revoke" = "update",
 ): Promise<WorkspaceRuntimeDetail> {
   await receiveControlProblem(response);
   const payload = await readBoundedJson(response);
   if (response.status === 409) throwRuntimeTrustConflict(payload);
+  if (operation === "revoke" && response.status === 500) {
+    let code: string | undefined;
+    try {
+      code = repositoryApiError(payload).error;
+    } catch {
+      // An invalid response cannot establish that the mutation was accepted.
+    }
+    if (code === "runtime_revocation_confirmed_observation_unavailable") {
+      throw new RuntimeRevocationObservationUnavailable();
+    }
+  }
   if (!response.ok) throw requestErrorFrom(payload, response.status);
   let detail: WorkspaceRuntimeDetail;
   try {
@@ -1200,7 +1221,7 @@ export async function revokeRuntimeTrustKey(
       }),
     },
   );
-  return await finishMutation(response, workspaceId, runtimeId);
+  return await finishMutation(response, workspaceId, runtimeId, "revoke");
 }
 
 const removalMessages: Record<RuntimeRemovalIssue, string> = {

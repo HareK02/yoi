@@ -12,6 +12,7 @@ import { sha256File } from "../../../../tools/web-ux/src/artifacts.ts";
 // --before は変更前buildの目視証拠だけを採取し、新機能の成功とは扱わない。
 Deno.test("Runtime trust distinguishes conflict and fresh reads", async () => {
   const before = Deno.args.includes("--before");
+  const focused = Deno.args.includes("--confirmed-revoke-only");
   const root = new URL("../../../../", import.meta.url).pathname;
   const output = `${root}target/web-ux/runtime-trust/${
     before ? "before" : "after"
@@ -47,6 +48,9 @@ Deno.test("Runtime trust distinguishes conflict and fresh reads", async () => {
       const [scenario, width, theme] of [
         ["replace", 1440, "light"],
         ["revoke", 390, "dark"],
+        ["confirmed-revoke", 1440, "light"],
+        ["confirmed-revoke-mobile", 390, "dark"],
+        ["revoke-session-lost", 768, "dark"],
         ["success", 768, "light"],
         ["failure", 390, "light"],
         ["member", 768, "dark"],
@@ -81,6 +85,10 @@ Deno.test("Runtime trust distinguishes conflict and fresh reads", async () => {
         ["during-reference", 1440, "light"],
       ] as const
     ) {
+      const revokedWithoutDetail = scenario.startsWith("confirmed-revoke") ||
+        scenario === "revoke-session-lost";
+      const losingSession = scenario === "revoke-session-lost";
+      if (focused && !revokedWithoutDetail) continue;
       const late = scenario === "late-replace" || scenario === "late-revoke";
       const parentWait = scenario.startsWith("parent-");
       const during = scenario.startsWith("during-");
@@ -157,7 +165,19 @@ Deno.test("Runtime trust distinguishes conflict and fresh reads", async () => {
         if (!url.pathname.startsWith("/api/")) return route.continue();
         if (req.method() !== "GET") {
           writes.push(`${req.method()} ${url.pathname}`);
-          if (late || overlap || parentWait) await hold.promise;
+          if (late || overlap || parentWait || losingSession) {
+            await hold.promise;
+          }
+          if (revokedWithoutDetail) {
+            return route.fulfill({
+              status: 500,
+              json: {
+                error: "runtime_revocation_confirmed_observation_unavailable",
+                message:
+                  "Revocation is confirmed, but Runtime details could not be confirmed.",
+              },
+            });
+          }
           if (earlierSuccess) {
             const next = detail();
             next.runtime.management.binding.binding_id = "successor";
@@ -322,6 +342,60 @@ Deno.test("Runtime trust distinguishes conflict and fresh reads", async () => {
         const button = (name: string) =>
           page.getByRole("button", { name, exact: true });
         const alerts = page.locator(".workspace-alert");
+        if (revokedWithoutDetail) {
+          const revoke = button("Revoke trust");
+          const isRevoke = (r: { method(): string; url(): string }) =>
+            r.method() === "DELETE" &&
+            new URL(r.url()).pathname.endsWith("/trust-key");
+          const request = page.waitForRequest(isRevoke);
+          const result = page.waitForResponse((response) =>
+            isRevoke(response.request())
+          );
+          await revoke.click();
+          await request;
+          if (losingSession) {
+            await switchAccount();
+            await region.getByText("SHA256:current", { exact: true }).first()
+              .waitFor({
+                state: "hidden",
+              });
+            hold.resolve();
+          }
+          assertEquals((await result).status(), 500);
+          await (await result).finished();
+          if (losingSession) {
+            await page.evaluate(() =>
+              new Promise<void>((resolve) =>
+                requestAnimationFrame(() =>
+                  requestAnimationFrame(() => resolve())
+                )
+              )
+            );
+            assert(!(await region.innerText()).includes("SHA256:current"));
+            assertEquals(await revoke.count(), 0);
+            assertEquals(
+              await page.getByText("Workspace trust was revoked,", {
+                exact: false,
+              }).count(),
+              0,
+            );
+          } else if (before) {
+            await has("Revocation is confirmed");
+            assertEquals(await revoke.count(), 1);
+          } else {
+            await alerts.getByText("Workspace trust was revoked,", {
+              exact: false,
+            }).waitFor();
+            assert(!(await region.innerText()).includes("SHA256:current"));
+            assertEquals(await revoke.count(), 0);
+            assertEquals(gets, []);
+          }
+          assertEquals(writes, [
+            "DELETE /api/w/home-owner/runtimes/arcadia/trust-key",
+          ]);
+          await capture("revocation-outcome");
+          continue;
+        }
         const unsent = scenario.startsWith("before-") ||
           scenario === "edit-change";
         if (settings || overlap) {

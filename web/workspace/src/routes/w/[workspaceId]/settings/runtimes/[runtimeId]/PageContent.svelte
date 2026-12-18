@@ -25,6 +25,7 @@
     revokeRuntimeTrustKey,
     updateRemoteRuntime,
     RuntimeTrustConflictError,
+    RuntimeRevocationObservationUnavailable,
     RuntimeTrustRouteFence,
     RuntimeRemovalError,
     removalNotice,
@@ -58,6 +59,11 @@
   let pendingRemoval = $state.raw<Registration | null>(null);
   const removalLocked = $derived(pendingRemoval !== null && matchesRegistration(pendingRemoval, data.runtimeDetail));
   let hiddenDetail = $state.raw<PageData | null>(null);
+  // An older GET can arrive after the revoke response. Hide only the retired
+  // binding of this authenticated route, not observations of a successor.
+  let revokedRegistration = $state.raw<(Registration & { generation: PageData['generation'] }) | null>(null);
+  const retiredDetail = $derived(revokedRegistration !== null && revokedRegistration.generation === data.generation &&
+    matchesRegistration(revokedRegistration, data.runtimeDetail));
   // 親が先行しても、その待機中に競合を検証し終えることがある。親の古い認可で
   // 上書きせず、後から読んだ別登録や失権とも両立しない場合はどちらも採用しない。
   const inconsistent = $derived.by(() => {
@@ -74,7 +80,7 @@
     }
   });
   // 表示中の通知の有無とは独立に、取得開始時の認証が失効した遅着詳細を除外する。
-  const unavailable = $derived(hiddenDetail === data || !sameSession(data) || inconsistent);
+  const unavailable = $derived(hiddenDetail === data || !sameSession(data) || inconsistent || retiredDetail);
   const title = $derived(unavailable ? 'Runtime' : data.runtimeDetail?.runtime.label ?? data.runtimeId);
   let disposed = false;
   onDestroy(() => { disposed = true; });
@@ -447,7 +453,13 @@
       successMessage = 'Workspace trust was revoked.';
       await reloadAuthority();
     } catch (error) {
-      if (!currentMutation(source)) return;
+      if (!isCurrentRoute(operation) || !currentMutation(source)) return;
+      if (error instanceof RuntimeRevocationObservationUnavailable) {
+        revokedRegistration = { workspaceId: source.workspaceId, runtimeId: source.runtimeId, binding: request.expected_binding_id, generation: source.generation };
+        if (data.workspace.permissions.manage_runtimes) reportDetail(error.message);
+        return;
+      }
+      if (!data.workspace.permissions.manage_runtimes) return;
       if (error instanceof RuntimeTrustConflictError) return await reloadTrust(error.conflict.error);
       requestError = error instanceof Error ? error.message : 'Runtime trust revoke failed.';
     } finally {
@@ -485,7 +497,7 @@
     // 通知はrouteの再取得・離脱時に破棄し、同一画面での詳細差替えでは残す。
     const source = routeData;
     const unsubscribe = browserSession.subscribe(() => {
-      if (!sameSession(source) && (detailAlert || browserSession.verifiedGeneration !== null)) {
+      if (!sameSession(source)) {
         clearDetailAlert();
         hiddenDetail = untrack(() => data);
       }

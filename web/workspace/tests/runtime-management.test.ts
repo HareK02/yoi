@@ -24,6 +24,7 @@ import {
   removeRemoteRuntime,
   revokeRuntimeTrustKey,
   RuntimeRemovalError,
+  RuntimeRevocationObservationUnavailable,
   RuntimeTrustConflictError,
   RuntimeTrustRequestError,
   RuntimeTrustRouteFence,
@@ -907,4 +908,62 @@ Deno.test("Runtime management generic diagnostics cannot carry a primary control
     () => parseWorkspaceRuntimeDetail(payload),
     "is not part of the wire contract",
   );
+});
+
+Deno.test("Runtime revoke recognizes only its typed confirmed outcome without reading or resending", async () => {
+  for (
+    const [status, body, confirmed] of [
+      [500, {
+        error: "runtime_revocation_confirmed_observation_unavailable",
+        message: "PRIVATE",
+      }, true],
+      [403, {
+        error: "runtime_revocation_confirmed_observation_unavailable",
+        message: "Forbidden",
+      }, false],
+      [500, {
+        error: "Internal Server Error",
+        message: "Workspace trust was revoked",
+      }, false],
+      [
+        500,
+        { error: "runtime_revocation_confirmed_observation_unavailable" },
+        false,
+      ],
+    ] as const
+  ) {
+    const methods: string[] = [];
+    const fingerprint = "SHA256:current";
+    let caught: unknown;
+    try {
+      await revokeRuntimeTrustKey(
+        "workspace-fixture",
+        "runtime-fixture",
+        { expected_binding_id: "binding-fixture" },
+        fingerprint,
+        fingerprint,
+        (_input, init) => {
+          methods.push(init?.method ?? "GET");
+          return Promise.resolve(Response.json(body, { status }));
+        },
+      );
+    } catch (cause) {
+      caught = cause;
+    }
+    assert(
+      caught instanceof Error,
+      "an unobservable detail must not be fabricated",
+    );
+    assert(
+      (caught instanceof RuntimeRevocationObservationUnavailable) === confirmed,
+      "closed confirmed-revocation outcome",
+    );
+    if (confirmed) {
+      assert(
+        !caught.message.includes("PRIVATE"),
+        "use a bounded local explanation",
+      );
+    }
+    assert(methods.join() === "DELETE", "one revoke and no extra reads");
+  }
 });
