@@ -13,7 +13,13 @@ import type {
   WorkspaceSigningIdentityResponse,
   WorkspaceSigningIdentityState,
 } from "#lib/generated/legacy-server-api.ts";
-import { readBoundedJson } from "#lib/workspace/api/http.ts";
+import { readBoundedJson, workspaceApiPath } from "#lib/workspace/api/http.ts";
+import { receiveHttpFailure } from "#lib/workspace/api/http-failure.ts";
+import { parseUnambiguousJson } from "#lib/workspace/failure/receive.ts";
+import {
+  discardBody,
+  readBoundedText,
+} from "#lib/workspace/api/response-body.ts";
 
 const MAX_PROFILE_RESPONSE_BYTES = 4 * 1024 * 1024;
 const MAX_PROFILE_ERROR_BYTES = 4 * 1024;
@@ -250,7 +256,10 @@ function parseWorkspaceProfileSourceSummary(
       502,
     );
   }
-  const sizeBytes = optionalByteCount(item.size_bytes, "Profile source catalog");
+  const sizeBytes = optionalByteCount(
+    item.size_bytes,
+    "Profile source catalog",
+  );
   if (sizeBytes === undefined || sizeBytes === null) {
     throw new ProfileApiError(
       "Profile source catalog returned an invalid response.",
@@ -533,18 +542,68 @@ export async function fetchWorkspaceSigningIdentity(
   );
 }
 
+function postWorkspaceSigningIdentity(
+  workspaceId: string,
+  redirect?: RequestRedirect,
+): Promise<Response> {
+  return fetch(
+    workspaceApiPath(workspaceId, "/settings/signing-identity/provision"),
+    {
+      method: "POST",
+      redirect,
+    },
+  );
+}
+
 export async function provisionWorkspaceSigningIdentity(
   workspaceId: string,
 ): Promise<WorkspaceSigningIdentityResponse> {
   return await parseResponse(
-    await fetch(
-      `/api/w/${
-        encodeURIComponent(workspaceId)
-      }/settings/signing-identity/provision`,
-      { method: "POST" },
-    ),
+    await postWorkspaceSigningIdentity(workspaceId),
     parseWorkspaceSigningIdentityResponse,
   );
+}
+
+export function isSigningAccessDenial(status?: number): boolean {
+  return status === 401 || status === 403 || status === 404;
+}
+
+/** Only the original provisioning response can confirm its outcome. */
+export async function provisionSigningIdentityForRuntimeSettings(
+  workspaceId: string,
+): Promise<"provisioned" | "denied" | "unknown"> {
+  try {
+    const response = await postWorkspaceSigningIdentity(workspaceId, "error");
+    if (!response.ok) {
+      const failure = await receiveHttpFailure(
+        response,
+        MAX_PROFILE_ERROR_BYTES,
+      );
+      // The current signing endpoint's canonical Forbidden response is a
+      // pre-provision permission refusal. A bare or malformed 403 is not.
+      return failure.status === 403 && failure.kind === "legacy_status"
+        ? "denied"
+        : "unknown";
+    }
+    if (
+      response.status !== 200 ||
+      response.headers.get("content-type")?.split(";")[0]?.trim()
+          .toLowerCase() !== "application/json"
+    ) {
+      await discardBody(response.body);
+      return "unknown";
+    }
+    const { identity } = parseWorkspaceSigningIdentityResponse(
+      parseUnambiguousJson(
+        await readBoundedText(response, MAX_PROFILE_RESPONSE_BYTES),
+      ),
+    );
+    return identity.workspace_id === workspaceId && identity.state === "active"
+      ? "provisioned"
+      : "unknown";
+  } catch {
+    return "unknown";
+  }
 }
 
 export async function fetchProfileSettings(
