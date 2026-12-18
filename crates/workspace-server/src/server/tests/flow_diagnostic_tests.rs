@@ -4,6 +4,7 @@
 //! Run: `cargo test -p yoi-workspace-server --lib flow_diagnostic_tests`.
 use super::*;
 use protocol::{Event, Method as WorkerMethod, Segment, submission_outcome::SubmissionOutcome};
+use server_api::flow_source_failure::FlowSourceFailureReason as Reason;
 use session_store::LogEntry;
 use std::time::Duration;
 use worker::{
@@ -327,10 +328,37 @@ async fn rejected_compile_returns_structured_diagnostics_without_changing_select
     assert_eq!(status, StatusCode::OK);
     let chosen: server_api::ResolvedFlowSource = serde_json::from_str(&body).unwrap();
     assert_eq!(chosen.content_digest, saved.content_digest);
+    assert_eq!(error.error, Reason::InvalidSource.code());
     assert!(
-        !error.diagnostics.is_empty(),
-        "authorized caller needs typed compiler diagnostics, not only a message"
+        error
+            .diagnostics
+            .iter()
+            .any(|item| item.code == "schema_decode")
     );
+}
+
+#[tokio::test]
+async fn put_storage_failure_is_distinct_from_compile_rejection() {
+    let fixture = FlowFixture::new().await;
+    let saved = fixture.save().await;
+    rusqlite::Connection::open(&fixture.api.config.database_path)
+        .unwrap()
+        .execute_batch(
+            "CREATE TRIGGER reject_flow_update BEFORE UPDATE ON flow_sources BEGIN
+          SELECT RAISE(ABORT, 'internal-store-test-marker'); END;",
+        )
+        .unwrap();
+    let replacement = SOURCE.replace("synthetic flow", "updated synthetic flow");
+    let (status, body) = read_wire(&fixture.app, fixture.put(&replacement)).await;
+    assert_eq!(status.as_u16(), Reason::StorageFailed.status());
+    let error: server_api::RepositoryApiError = serde_json::from_str(&body).unwrap();
+    assert_eq!(error.error, Reason::StorageFailed.code());
+    assert!(error.diagnostics.is_empty());
+    assert!(!body.contains(STORE_MARKER));
+    let (status, body) = fixture.resolve(&fixture.owner, SELECTOR).await;
+    assert_eq!(status, StatusCode::OK);
+    let observed: server_api::ResolvedFlowSource = serde_json::from_str(&body).unwrap();
+    assert_eq!(observed.content_digest, saved.content_digest);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -349,29 +377,25 @@ async fn submit_resolution_distinguishes_missing_selection_snapshot_builtin_and_
     let missing = fixture.submit("missing", SELECTOR, false).await;
 
     assert_eq!(absent.status, StatusCode::NOT_FOUND);
-    let mut codes = std::collections::BTreeSet::new();
-    let mut messages = std::collections::BTreeSet::new();
-    for observation in [&absent, &missing, &builtin, &store] {
-        assert!(!observation.status.is_success());
+    for (observation, reason) in [
+        (&absent, Reason::SelectorNotFound),
+        (&missing, Reason::SelectedContentMissing),
+        (&builtin, Reason::BuiltinEvaluationFailed),
+        (&store, Reason::StorageFailed),
+    ] {
+        assert_eq!(observation.status.as_u16(), reason.status());
         let error: server_api::RepositoryApiError =
             serde_json::from_str(&observation.body).unwrap();
-        codes.insert(error.error);
-        messages.insert(observation.event.as_deref().unwrap());
+        assert_eq!(error.error, reason.code());
+        assert!(error.diagnostics.is_empty());
+        let event = observation.event.as_deref().unwrap();
+        assert!(event.contains(reason.explanation()));
+        assert!(event.contains("No input was committed."));
         for marker in [STORE_MARKER, BUILTIN_MARKER] {
             assert!(!observation.body.contains(marker));
             assert!(!observation.event.as_deref().unwrap().contains(marker));
         }
     }
-    assert_eq!(
-        codes.len(),
-        4,
-        "typed HTTP domain causes must distinguish all resolution failures"
-    );
-    assert_eq!(
-        messages.len(),
-        4,
-        "public Submit notifications must explain the distinct failures"
-    );
 }
 
 #[tokio::test]
