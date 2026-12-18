@@ -12,12 +12,113 @@ use super::{PostgresProofStore, unavailable};
 use crate::{
     Error, Result,
     auth::{
-        auth_error, is_expired, new_id, normalize_handle, now_rfc3339, rfc3339_after, token_hash,
+        auth_error, is_expired, mint_secret, new_id, normalize_handle, now_rfc3339, rfc3339_after,
+        token_hash,
     },
-    store::{ActivationCodeIssue, PasskeyCredentialRecord, PasskeyRegistrationTarget, UserRecord},
+    store::{
+        ActivationCodeIssue, HostingAdminInitialBearer, HostingAdminSetup, PasskeyCredentialRecord,
+        PasskeyRegistrationTarget, UserRecord,
+    },
 };
 
 impl PostgresProofStore {
+    // This is an observation by user ID, not the transaction-local actor check.
+    pub(in crate::worker_source::runtime_request) async fn is_hosting_admin(
+        &self,
+        user: &str,
+    ) -> Result<bool> {
+        self.0.transact(async |tx| {
+            tx.query_one(
+                "SELECT EXISTS(SELECT 1 FROM hosting_administrators h JOIN users u USING(user_id)
+                  WHERE u.user_id=$1 AND NOT EXISTS(SELECT 1 FROM user_activations p WHERE p.user_id=u.user_id))",
+                &[&user],
+            ).await.map_err(unavailable)?.try_get(0).map_err(unavailable)
+        }).await
+    }
+
+    /// Existing-user branch of host-only setup; never issues a bearer.
+    pub(in crate::worker_source::runtime_request) async fn setup_existing_hosting_admin(
+        &self,
+        handle: &str,
+    ) -> Result<HostingAdminSetup> {
+        let handle = normalize_handle(handle)?;
+        let missing = || {
+            Error::Store("hosting-admin requires an existing user; use --create-user explicitly for a new user".into())
+        };
+        self.0
+            .transact(async |tx| {
+                let user = find_user(tx, &handle).await?.ok_or_else(missing)?;
+                if !lock_account(tx, &user.account_id).await? {
+                    return Err(missing());
+                }
+                let user = tx.query_opt(
+                "SELECT user_id,account_id,handle,display_name,created_at,updated_at FROM users
+                 WHERE user_id=$1 AND account_id=$2 AND handle=$3 FOR SHARE",
+                &[&user.user_id, &user.account_id, &handle],
+            ).await.map_err(unavailable)?.map(read_user).transpose()?.ok_or_else(missing)?;
+                if tx
+                    .query_opt(
+                        "SELECT 1 FROM user_activations WHERE user_id=$1",
+                        &[&user.user_id],
+                    )
+                    .await
+                    .map_err(unavailable)?
+                    .is_some()
+                {
+                    return Err(auth_error(
+                        "activation_required",
+                        "a first passkey must be registered before account use",
+                    ));
+                }
+                tx.execute(
+                    "INSERT INTO hosting_administrators(user_id,created_at) VALUES($1,$2)
+                 ON CONFLICT(user_id) DO NOTHING",
+                    &[&user.user_id, &now_rfc3339()],
+                )
+                .await
+                .map_err(unavailable)?;
+                Ok(HostingAdminSetup {
+                    user,
+                    initial_bearer: None,
+                })
+            })
+            .await
+    }
+
+    /// New-user branch of trusted host setup, not an HTTP or startup entry point.
+    /// The bearer is returned only after the account, user, token and grant commit.
+    pub(in crate::worker_source::runtime_request) async fn setup_new_hosting_admin(
+        &self,
+        handle: &str,
+    ) -> Result<HostingAdminSetup> {
+        let handle = normalize_handle(handle)?;
+        self.0
+            .transact(async |tx| {
+                let now = chrono::Utc::now();
+                // The catalog's handle constraints decide concurrent creation. Never
+                // convert a collision into existing-user selection or bearer reissue.
+                let user = insert_user_identity(tx, handle, now.to_rfc3339())
+                    .await
+                    .map_err(|error| identity_insert_error(error, hosting_create_conflict))?;
+                let access_token = mint_secret("yoi_api");
+                let expires_at = (now + chrono::Duration::minutes(15)).to_rfc3339();
+                tx.execute(
+                    "INSERT INTO api_tokens(token_id,token_hash,user_id,label,created_at,expires_at)
+                     VALUES($1,$2,$3,'initial hosting administrator passkey setup',$4,$5)",
+                    &[&new_id("api-token"), &token_hash(&access_token), &user.user_id, &user.created_at, &expires_at],
+                ).await.map_err(unavailable)?;
+                tx.execute(
+                    "INSERT INTO hosting_administrators(user_id,created_at) VALUES($1,$2)",
+                    &[&user.user_id, &user.created_at],
+                ).await.map_err(unavailable)?;
+                Ok(HostingAdminSetup {
+                    user,
+                    initial_bearer: Some(HostingAdminInitialBearer { access_token, expires_at }),
+                })
+            })
+            .await
+    }
+
     pub(in crate::worker_source::runtime_request) async fn create_provisional_user(
         &self,
         actor: &RequestActor,
@@ -44,25 +145,9 @@ impl PostgresProofStore {
                 if occupied {
                     return Err(handle_exists());
                 }
-                let now = now_rfc3339();
-                let user = UserRecord {
-                    user_id: new_id("user"),
-                    account_id: new_id("acct-user"),
-                    handle: handle.clone(),
-                    display_name: handle,
-                    created_at: now.clone(),
-                    updated_at: now,
-                };
-                tx.execute(
-                "INSERT INTO accounts(account_id,kind,handle,display_name,created_at,updated_at)
-                 VALUES($1,'user',$2,$2,$3,$3)",
-                &[&user.account_id, &user.handle, &user.created_at],
-            ).await.map_err(identity_insert_error)?;
-                tx.execute(
-                "INSERT INTO users(user_id,account_id,handle,display_name,created_at,updated_at)
-                 VALUES($1,$2,$3,$3,$4,$4)",
-                &[&user.user_id, &user.account_id, &user.handle, &user.created_at],
-            ).await.map_err(identity_insert_error)?;
+                let user = insert_user_identity(tx, handle, now_rfc3339())
+                    .await
+                    .map_err(|error| identity_insert_error(error, handle_exists))?;
                 issue(tx, user, Issue::New).await
             })
             .await
@@ -195,7 +280,44 @@ fn handle_exists() -> Error {
     auth_error("auth_handle_exists", "handle is already registered")
 }
 
-fn identity_insert_error(error: tokio_postgres::Error) -> Error {
+fn hosting_create_conflict() -> Error {
+    Error::Store("hosting-admin --create-user requires a new handle; no credentials issued".into())
+}
+
+async fn insert_user_identity(
+    tx: &Transaction<'_>,
+    handle: String,
+    created_at: String,
+) -> std::result::Result<UserRecord, tokio_postgres::Error> {
+    let user = UserRecord {
+        user_id: new_id("user"),
+        account_id: new_id("acct-user"),
+        display_name: handle.clone(),
+        handle,
+        updated_at: created_at.clone(),
+        created_at,
+    };
+    tx.execute(
+        "INSERT INTO accounts(account_id,kind,handle,display_name,created_at,updated_at)
+         VALUES($1,'user',$2,$2,$3,$3)",
+        &[&user.account_id, &user.handle, &user.created_at],
+    )
+    .await?;
+    tx.execute(
+        "INSERT INTO users(user_id,account_id,handle,display_name,created_at,updated_at)
+         VALUES($1,$2,$3,$3,$4,$4)",
+        &[
+            &user.user_id,
+            &user.account_id,
+            &user.handle,
+            &user.created_at,
+        ],
+    )
+    .await?;
+    Ok(user)
+}
+
+fn identity_insert_error(error: tokio_postgres::Error, on_handle_conflict: fn() -> Error) -> Error {
     if error.as_db_error().is_some_and(|db| {
         *db.code() == SqlState::UNIQUE_VIOLATION
             && matches!(
@@ -203,7 +325,7 @@ fn identity_insert_error(error: tokio_postgres::Error) -> Error {
                 Some("accounts_kind_handle_key" | "users_handle_key")
             )
     }) {
-        handle_exists()
+        on_handle_conflict()
     } else {
         unavailable(error)
     }

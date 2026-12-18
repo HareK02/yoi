@@ -9,6 +9,8 @@
 mod activation;
 #[path = "postgres_binding.rs"]
 mod binding;
+#[path = "postgres_membership.rs"]
+mod membership;
 
 use std::{sync::Mutex, time::Duration};
 
@@ -27,7 +29,11 @@ use super::{ProofBinding, RuntimeProofStorage};
 use crate::{Error, Result, store::validate_identifier};
 
 // Apply these only as part of versioned catalog initialization, in dependency order.
-pub(super) const AUTHORITY_SCHEMA: &str = include_str!("postgres_authority_schema.sql");
+pub(super) const AUTHORITY_SCHEMA: &str = concat!(
+    include_str!("postgres_authority_schema.sql"),
+    "\n",
+    include_str!("../../workspace_members_schema.sql")
+);
 // Neither opening a connection nor checking a proof creates or repairs tables.
 pub(super) const PROOF_SCHEMA: &str = include_str!("postgres_proof_schema.sql");
 

@@ -214,7 +214,7 @@ async fn race(reissue_first: bool) {
     fixture.stop();
 }
 
-async fn wait_in_statement(client: &Client, waiter: i32, blocker: i32, pattern: &str) {
+pub(super) async fn wait_in_statement(client: &Client, waiter: i32, blocker: i32, pattern: &str) {
     wait_for_blocker(client, waiter, blocker, false).await;
     assert!(
         client
@@ -274,5 +274,53 @@ async fn activation_and_runtime_binding_observe_same_owner_state() {
         assert_eq!(observe_activation(client,&issued.user.user_id).await,(0,1,1));
         assert_eq!(binding::read_audit(client).await.len(),1);
     }).await.expect("activation Runtime integration watchdog expired");
+    fixture.stop();
+}
+
+#[tokio::test]
+#[ignore = "requires the pinned PostgreSQL 17 distribution"]
+async fn activation_reissue_denies_admin_revoked_while_waiting_for_target() {
+    let mut fixture = PgFixture::start().await;
+    timeout(LIMIT * 3, async {
+        let observer = setup(&fixture).await;
+        let client = &observer.client;
+        seed_user(client, ADMIN_ACCOUNT, ADMIN_USER).await;
+        let admin = actor(ADMIN_ACCOUNT, ADMIN_USER);
+        let pg = fixture.config();
+        let store = PostgresProofStore::new(pg.clone(), 1, LIMIT).unwrap();
+        assert!(!store.is_hosting_admin(ADMIN_USER).await.unwrap());
+        let setup = store.setup_existing_hosting_admin(ADMIN_USER).await.unwrap();
+        assert_eq!(setup.user.account_id, ADMIN_ACCOUNT);
+        assert!(setup.initial_bearer.is_none());
+        assert!(store.is_hosting_admin(ADMIN_USER).await.unwrap());
+        let issued = store.create_provisional_user(&admin, HANDLE).await.unwrap();
+        auth_code(store.setup_existing_hosting_admin(HANDLE).await, "activation_required");
+        let user = &issued.user.user_id;
+        assert_eq!(client.execute("UPDATE user_activations SET failed_attempts=2 WHERE user_id=$1", &[user]).await.unwrap(), 1);
+        async fn pending(client: &Client, user: &str) -> (String, String, String, i32) {
+            let r = client.query_one("SELECT issuance_id,code_hash,expires_at,failed_attempts FROM user_activations WHERE user_id=$1", &[&user]).await.unwrap();
+            (r.get(0),r.get(1),r.get(2),r.get(3))
+        }
+        let before = pending(client,user).await;
+        let mut blocker = PgSession::connect(&pg).await.unwrap();
+        let gate_pid = pid(&blocker.client).await;
+        let waiter_pid = store.backend_pid().await.unwrap();
+        let gate = blocker.client.transaction().await.unwrap();
+        gate.query_one("SELECT 1 FROM users WHERE user_id=$1 FOR NO KEY UPDATE", &[user]).await.unwrap();
+        let mut reissue = Box::pin(store.reissue_activation_code(&admin, HANDLE));
+        tokio::select! {
+            _ = &mut reissue => panic!("reissue did not reach the target lock after its preflight"),
+            () = wait_in_statement(client, waiter_pid, gate_pid, "%AND handle=$3 FOR NO KEY UPDATE") => {},
+        }
+        // Fixture-only change: there is no product revoke-admin entry point.
+        // Autocommit on a third connection completes before the gate opens.
+        assert_eq!(client.execute("DELETE FROM hosting_administrators WHERE user_id=$1", &[&ADMIN_USER]).await.unwrap(), 1);
+        assert_eq!(pending(client,user).await, before);
+        gate.rollback().await.unwrap();
+        permission_denied(reissue.await);
+        assert_eq!(pending(client,user).await, before);
+        assert_eq!(observe_activation(client,user).await,(1,0,0));
+        assert!(!store.is_hosting_admin(ADMIN_USER).await.unwrap());
+    }).await.expect("admin revocation watchdog expired");
     fixture.stop();
 }

@@ -231,6 +231,7 @@ use crate::companion::{
     CompanionStatusResponse, CompanionTranscriptProjection,
 };
 use crate::config_source::ConfigCommitRequest;
+use crate::flow_source_failure::FlowSourceFailure;
 use crate::hosts::{
     EMBEDDED_RUNTIME_ID, EmbeddedWorkerRuntime, HostDiagnosticSeverity, InternalHostSummary,
     InternalWorkerImplementationSummary, InternalWorkerOperationState, InternalWorkerRestoreResult,
@@ -2300,6 +2301,8 @@ pub struct WorkspaceApi {
     pub(crate) config: ServerConfig,
     pub(crate) store: Arc<dyn ControlPlaneStore>,
     config_store: Arc<crate::SqliteWorkspaceStore>,
+    #[cfg(test)]
+    flow_builtin_fixture: Option<flow::BuiltinFlowSource>,
     repository_secrets: Arc<RepositorySecretService>,
     signing_identities: WorkspaceSigningIdentityService,
     config_schema_registry: crate::config_source::WorkspaceConfigSchemaRegistry,
@@ -5732,6 +5735,8 @@ impl WorkspaceApi {
             chat_changes: tokio::sync::broadcast::channel(128).0,
             user_notification_changes: tokio::sync::broadcast::channel(128).0,
             worker_projection,
+            #[cfg(test)]
+            flow_builtin_fixture: None,
             resource_broker,
             workdir_sessions: Arc::new(Mutex::new(WorkdirSessionRegistry::default())),
             external_workdir_providers: Arc::new(Mutex::new(ExternalProviderRegistry::default())),
@@ -16687,13 +16692,9 @@ async fn scoped_put_flow(
         .db_executor()
         .run(move || {
             validate_workspace_scope(&api, &path.workspace_id)?;
-            let definition = flow::compile_flow_source(&request.content).map_err(|error| {
-                Error::InvalidInput(format!(
-                    "invalid Flow source: {}",
-                    serde_json::to_string(&error.diagnostics)
-                        .unwrap_or_else(|_| "diagnostics unavailable".to_string())
-                ))
-            })?;
+            let definition = flow::compile_flow_source(&request.content)
+                .map_err(FlowSourceFailure::InvalidSource)
+                .map_err(Error::from)?;
             let expected_path = format!("flows/{}.dcdl", definition.name);
             if request.path != expected_path {
                 return Err(Error::InvalidInput(format!(
@@ -16702,13 +16703,17 @@ async fn scoped_put_flow(
                 .into());
             }
             let now = Utc::now().to_rfc3339_opts(SecondsFormat::Millis, true);
-            Ok(Json(api.store.put_flow_source_for_kind(
-                &path.workspace_id,
-                FlowSourceKind::Workspace,
-                &request.path,
-                &request.content,
-                &now,
-            )?))
+            let saved = api
+                .store
+                .put_flow_source_for_kind(
+                    &path.workspace_id,
+                    FlowSourceKind::Workspace,
+                    &request.path,
+                    &request.content,
+                    &now,
+                )
+                .map_err(FlowSourceFailure::from_storage)?;
+            Ok(Json(saved))
         })
         .await
 }
@@ -16724,14 +16729,19 @@ async fn scoped_resolve_flow_source(
             validate_workspace_scope(&api, &path.workspace_id)?;
             let resolved = match &request.selector {
                 flow::FlowSelector::Builtin { slug } => {
-                    let builtin = flow::builtin_flow_source(slug)
-                        .ok_or_else(|| Error::InvalidRecordId(request.selector.to_string()))?;
-                    let definition = builtin.compile().map_err(|error| {
-                        Error::Store(format!(
-                            "compile built-in Flow {slug:?}: {:?}",
-                            error.diagnostics
-                        ))
-                    })?;
+                    let builtin = flow::builtin_flow_source(slug);
+                    #[cfg(test)]
+                    let builtin = api
+                        .flow_builtin_fixture
+                        .filter(|source| source.slug == slug)
+                        .or(builtin);
+                    let builtin = builtin
+                        .ok_or(FlowSourceFailure::SelectorNotFound)
+                        .map_err(Error::from)?;
+                    let definition = builtin
+                        .compile()
+                        .map_err(FlowSourceFailure::BuiltinEvaluationFailed)
+                        .map_err(Error::from)?;
                     ResolvedFlowSource {
                         selector: request.selector.clone(),
                         workspace_id: path.workspace_id,
@@ -16747,21 +16757,18 @@ async fn scoped_resolve_flow_source(
                             &path.workspace_id,
                             FlowSourceKind::Workspace,
                             slug,
-                        )?
-                        .ok_or_else(|| Error::InvalidRecordId(request.selector.to_string()))?;
+                        )
+                        .map_err(FlowSourceFailure::from_storage)?
+                        .ok_or_else(|| Error::from(FlowSourceFailure::SelectorNotFound))?;
                     let content = api
                         .store
                         .get_flow_source_content(
                             &path.workspace_id,
                             &source.flow_id,
                             &source.content_digest,
-                        )?
-                        .ok_or_else(|| {
-                            Error::Store(format!(
-                                "resolved Flow content {}@{} is missing",
-                                source.flow_id, source.content_digest
-                            ))
-                        })?;
+                        )
+                        .map_err(FlowSourceFailure::from_storage)?
+                        .ok_or_else(|| Error::from(FlowSourceFailure::SelectedContentMissing))?;
                     ResolvedFlowSource {
                         selector: request.selector.clone(),
                         workspace_id: path.workspace_id,
@@ -39518,6 +39525,9 @@ impl ApiError {
     }
 
     fn into_repository_api_error(self) -> server_api::RepositoryApiError {
+        if let Error::FlowSource(failure) = &self.error {
+            return failure.public_error();
+        }
         if let Error::RemovalAttempt(conflict) = &self.error {
             return server_api::RepositoryApiError::from_removal_attempt(conflict.clone());
         }
@@ -39872,6 +39882,12 @@ fn api_error_response_message(error: &Error) -> String {
 
 impl IntoResponse for ApiError {
     fn into_response(self) -> Response {
+        if let Error::FlowSource(failure) = &self.error {
+            return api_macros::axum::http_error_response(
+                api_macros::axum::status(failure.reason().status()),
+                failure.public_error(),
+            );
+        }
         if matches!(&self.error, Error::WorkerCreateFailed { .. }) {
             let error = self.into_worker_create_api_error();
             return api_macros::axum::http_error_response(
@@ -40177,6 +40193,7 @@ mod tests {
     mod embedded_owned_execution_tests;
     mod external_checkout_tests;
     mod feature_initialization_connected_tests;
+    mod flow_diagnostic_tests;
     mod protocol_backpressure_tests;
     mod removal_lookup_tests;
     mod repository_http_contract_tests;

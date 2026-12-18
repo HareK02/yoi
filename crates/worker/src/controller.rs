@@ -3599,7 +3599,7 @@ where
                 if let Some(submission) = uncommitted_submission.take() {
                     let reason = match &result {
                         Err(WorkerError::FlowAlreadyActive) => protocol::SubmissionFailureReason::ActiveFlow,
-                        Err(WorkerError::FlowInput(_)) => protocol::SubmissionFailureReason::FlowResolution,
+                        Err(WorkerError::FlowInput(_) | WorkerError::FlowSourceResolution(_)) => protocol::SubmissionFailureReason::FlowResolution,
                         Err(WorkerError::FeatureInvocation(_)) => protocol::SubmissionFailureReason::InputValidation,
                         Err(WorkerError::Store(_)) => protocol::SubmissionFailureReason::Persistence,
                         _ => protocol::SubmissionFailureReason::InputPreparation,
@@ -3617,7 +3617,12 @@ where
                     });
                     let message = match reason {
                         protocol::SubmissionFailureReason::ActiveFlow => WorkerError::FlowAlreadyActive.to_string(),
-                        protocol::SubmissionFailureReason::FlowResolution => "New Flow start failed during resolution or validation; no input was committed.".into(),
+                        protocol::SubmissionFailureReason::FlowResolution => match &result {
+                            Err(WorkerError::FlowSourceResolution(reason)) => {
+                                format!("{} No input was committed.", reason.explanation())
+                            }
+                            _ => "New Flow start failed during resolution or validation; no input was committed.".into(),
+                        },
                         protocol::SubmissionFailureReason::InputValidation => "Submission input validation failed before input commit.".into(),
                         protocol::SubmissionFailureReason::Persistence => "Submission input could not be persisted; no input was committed.".into(),
                         protocol::SubmissionFailureReason::InputPreparation => "Submission preparation failed before input commit.".into(),

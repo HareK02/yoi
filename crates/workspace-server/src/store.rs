@@ -7146,12 +7146,8 @@ impl ControlPlaneStore for SqliteWorkspaceStore {
             ));
         }
         let name = flow_source_name(path)?;
-        let definition = compile_flow_source(content).map_err(|error| {
-            Error::Store(format!(
-                "compile Flow source {path:?}: {:?}",
-                error.diagnostics
-            ))
-        })?;
+        let definition = compile_flow_source(content)
+            .map_err(crate::flow_source_failure::FlowSourceFailure::InvalidSource)?;
         if definition.name != name {
             return Err(Error::Store(format!(
                 "Flow source name {:?} does not match path slug {name:?}",
