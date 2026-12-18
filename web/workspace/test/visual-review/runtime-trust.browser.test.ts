@@ -664,7 +664,7 @@ Deno.test("Runtime trust distinguishes conflict and fresh reads", async () => {
           }
           hold.resolve();
           const reply = await replied;
-          if ("finished" in reply) await reply.finished();
+          if ("finished" in reply && reply.status() !== 401 && reply.status() !== 403) await reply.finished();
           // Let the captured response settle while the parent read is still held/failed.
           await page.evaluate(() => new Promise<void>((done) => requestAnimationFrame(() => requestAnimationFrame(() => done()))));
           assertEquals(await region.getByText(/was revoked|outcome is unknown|was rejected/).count(), 0);

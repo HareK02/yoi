@@ -510,7 +510,7 @@ Deno.test("Runtime Settings separates a saved change from a lost response and cu
           await page.getByText("Workspace details could not be loaded").waitFor();
           hold.resolve();
           const reply = await response;
-          if ("finished" in reply) await reply.finished();
+          if ("finished" in reply && reply.status() !== 401 && reply.status() !== 403) await reply.finished();
           await page.evaluate(() => new Promise<void>((done) => requestAnimationFrame(() => requestAnimationFrame(() => done()))));
           recovered = true;
           await button("Retry").click();
