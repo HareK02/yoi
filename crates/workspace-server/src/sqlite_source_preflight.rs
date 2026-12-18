@@ -98,6 +98,29 @@ fn verify_allocators(conn: &Connection) -> Result<()> {
         ));
     }
 
+    // The next sequence can be free while its rendered key is occupied.
+    // Uniqueness is Workspace-wide, including retained keys of other kinds.
+    // A missing counter starts at 1 for the current Ticket/Worker allocators.
+    for kind in [WorkspaceResourceKind::Ticket, WorkspaceResourceKind::Worker] {
+        let key_taken: bool = conn.query_row(
+            "SELECT EXISTS(
+                 SELECT 1 FROM workspaces w
+                 LEFT JOIN workspace_resource_key_counters c
+                   ON c.workspace_id=w.workspace_id AND c.resource_kind=?1
+                 JOIN workspace_resource_keys k
+                   ON k.workspace_id=w.workspace_id
+                  AND k.resource_key = ?2 || '-' || COALESCE(c.next_sequence, 1)
+             )",
+            params![kind.as_str(), kind.prefix()],
+            |r| r.get(0),
+        )?;
+        if key_taken {
+            return Err(Error::Store(
+                "next Workspace resource key is already allocated".into(),
+            ));
+        }
+    }
+
     let mut tables = conn.prepare(
         "SELECT name FROM main.sqlite_schema
          WHERE type='table' AND instr(upper(sql),'AUTOINCREMENT')>0",

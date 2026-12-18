@@ -102,6 +102,10 @@ fn invalid_catalogs_stop_before_publishing_destination() {
           UPDATE sqlite_schema SET rootpage=(SELECT rootpage FROM sqlite_schema WHERE name='idx_browser_sessions_token_hash')
           WHERE name='idx_api_tokens_token_hash'; PRAGMA writable_schema=OFF", "integrity_check"),
         ("UPDATE workspace_resource_key_counters SET next_sequence=8", "allocation state"),
+        ("UPDATE workspace_resource_keys SET resource_key='T-18' WHERE resource_kind='ticket'",
+         "next Workspace resource key is already allocated"),
+        ("UPDATE workspace_resource_keys SET resource_key='W-1' WHERE resource_kind='ticket'",
+         "next Workspace resource key is already allocated"),
         ("INSERT INTO worker_registry_projection_diagnostics VALUES(4,'ws','runtime','worker','test','t0');
           DELETE FROM sqlite_sequence WHERE name='worker_registry_projection_diagnostics'", "missing SQLite AUTOINCREMENT"),
     ] {
