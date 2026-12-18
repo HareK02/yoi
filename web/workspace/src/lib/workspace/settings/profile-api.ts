@@ -538,11 +538,15 @@ export async function fetchWorkspaceSigningIdentity(
   );
 }
 
-function postWorkspaceSigningIdentity(workspaceId: string): Promise<Response> {
+function postWorkspaceSigningIdentity(
+  workspaceId: string,
+  redirect?: RequestRedirect,
+): Promise<Response> {
   return fetch(
     workspaceApiPath(workspaceId, "/settings/signing-identity/provision"),
     {
       method: "POST",
+      redirect,
     },
   );
 }
@@ -556,12 +560,16 @@ export async function provisionWorkspaceSigningIdentity(
   );
 }
 
+export function isSigningAccessDenial(status?: number): boolean {
+  return status === 401 || status === 403 || status === 404;
+}
+
 /** Only the original provisioning response can confirm its outcome. */
 export async function provisionSigningIdentityForRuntimeSettings(
   workspaceId: string,
 ): Promise<"provisioned" | "denied" | "unknown"> {
   try {
-    const response = await postWorkspaceSigningIdentity(workspaceId);
+    const response = await postWorkspaceSigningIdentity(workspaceId, "error");
     if (!response.ok) {
       const failure = await receiveHttpFailure(
         response,

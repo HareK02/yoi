@@ -47,8 +47,18 @@ Deno.test("Runtime signing results in the production Web shell (synthetic HTTP o
         ["revoked", 390, "light"],
         ["identity-denied", 390, "dark"],
         ["unverified", 390, "dark"],
+        ["redirect-get", 768, "light"],
+        ["redirect-post", 768, "dark"],
+        ["parent-fault", 1440, "light"],
+        ["runtime-denied-first", 390, "dark"],
+        ["pending-read", 768, "light"],
       ] as const
     ) {
+      if (
+        before &&
+        ["redirect-get", "redirect-post", "parent-fault", "runtime-denied-first", "pending-read"]
+          .includes(scenario)
+      ) continue;
       const context = await browser.newContext({
         viewport: { width, height: 900 },
         colorScheme,
@@ -95,6 +105,16 @@ Deno.test("Runtime signing results in the production Web shell (synthetic HTTP o
               return route.fulfill({ status: 403, body: "BODY_MUST_NOT_RENDER" });
             }
             provisioned = true;
+            if (scenario === "redirect-get" || scenario === "redirect-post") {
+              return route.fulfill({
+                status: scenario === "redirect-get" ? 303 : 307,
+                headers: {
+                  location: scenario === "redirect-get"
+                    ? "/api/w/signing-a/settings/signing-identity"
+                    : "/api/w/signing-a/synthetic-redirect-destination",
+                },
+              });
+            }
             if (scenario === "lost") return route.abort();
             return route.fulfill({ json: identityFixture(workspaceId) });
           }
@@ -103,6 +123,9 @@ Deno.test("Runtime signing results in the production Web shell (synthetic HTTP o
           if (pathname === "/api/workspaces") return route.fulfill({ json: [] });
           const isA = workspaceId === "signing-a";
           if (path === "/workspace") {
+            if (isA && posted && scenario === "parent-fault" && !recovered) {
+              return route.fulfill({ status: 503, body: "BODY_MUST_NOT_RENDER" });
+            }
             return route.fulfill({
               json: {
                 workspace_id: workspaceId,
@@ -136,6 +159,13 @@ Deno.test("Runtime signing results in the production Web shell (synthetic HTTP o
           if (path === "/runtime-enrollments") return route.fulfill({ json: { items: [] } });
           if (path === "/runtimes") {
             reads.push(`${workspaceId}:runtimes`);
+            if (isA && posted && scenario === "runtime-denied-first") {
+              return route.fulfill({ status: 403, body: "BODY_MUST_NOT_RENDER" });
+            }
+            if (!before && isA && posted && scenario === "revoked") {
+              refreshStarted.resolve();
+              await refresh.promise;
+            }
             if (isA && provisioned && scenario === "refresh" && !recovered) {
               refreshStarted.resolve();
               await refresh.promise;
@@ -153,13 +183,22 @@ Deno.test("Runtime signing results in the production Web shell (synthetic HTTP o
           }
           if (path === "/settings/signing-identity") {
             reads.push(`${workspaceId}:identity`);
+            if (isA && posted && scenario === "runtime-denied-first") {
+              refreshStarted.resolve();
+              await refresh.promise;
+            }
             if (isA && posted && scenario === "identity-denied") {
               return route.fulfill({ status: 403, body: "BODY_MUST_NOT_RENDER" });
             }
             if (isA && provisioned && scenario === "refresh" && !recovered) {
               return route.fulfill({ status: 503, body: "BODY_MUST_NOT_RENDER" });
             }
-            return route.fulfill({ json: identityFixture(workspaceId, !isA || !provisioned) });
+            return route.fulfill({
+              json: identityFixture(
+                workspaceId,
+                !isA || !provisioned || (scenario === "pending-read" && !recovered),
+              ),
+            });
           }
           return route.fulfill({ status: 404, json: { error: "fixture route not enabled" } });
         });
@@ -213,8 +252,12 @@ Deno.test("Runtime signing results in the production Web shell (synthetic HTTP o
             page.getByText("Updating…", { exact: true }).waitFor(),
           ]);
           if (before) await absent(success);
-          else await visible(success);
-          if (!before) await absent("Provision Workspace identity");
+          else {
+            await visible(success);
+            await visible("The current signing identity has not been read since provisioning.");
+            await absent("This Workspace does not have an active signing identity yet.");
+            await absent("Provision Workspace identity");
+          }
           refresh.resolve();
           if (before) {
             await page.getByRole("button", { name: "Register Runtime" }).waitFor();
@@ -246,6 +289,10 @@ Deno.test("Runtime signing results in the production Web shell (synthetic HTTP o
             await visible(unknown);
             const beforeRead = reads.length;
             if (scenario === "lost") {
+              await visible(
+                "The current signing identity has not been read since the provisioning request.",
+              );
+              await absent("This Workspace does not have an active signing identity yet.");
               await page.getByRole("button", { name: "Refresh Runtime settings" }).click();
               await visible("Copy Workspace public bundle");
               await visible(unknown);
@@ -257,21 +304,63 @@ Deno.test("Runtime signing results in the production Web shell (synthetic HTTP o
           await visible(before ? "BODY_MUST_NOT_RENDER" : denied);
           await absent(success);
           assertEquals(reads.length, 2);
-        } else if (scenario === "revoked") {
-          await page.getByRole("button", { name: "Add Runtime" }).waitFor({ state: "hidden" });
+        } else if (scenario === "parent-fault") {
+          await visible("Workspace details could not be loaded");
+          await absent(success);
+          await absent("Copy Workspace public bundle");
+          recovered = true;
+          await page.getByRole("button", { name: "Retry", exact: true }).click();
+          await visible(success);
+          await visible("No Runtimes are visible.");
+          await absent(refreshFailed);
+        } else if (scenario === "pending-read") {
+          await visible(success);
+          await visible("The latest read does not yet show the provisioned identity.");
+          await absent("This Workspace does not have an active signing identity yet.");
+          await absent("Provision Workspace identity");
+          recovered = true;
+          await page.getByRole("button", { name: "Refresh Runtime settings" }).click();
+          await visible("Copy Workspace public bundle");
+          await visible(success);
+          assertEquals(reads.length, 6);
+        } else if (scenario === "redirect-get" || scenario === "redirect-post") {
+          await visible(unknown);
+          await absent(success);
+          assertEquals(reads.length, 2);
+        } else if (scenario === "runtime-denied-first" || scenario === "revoked") {
+          if (!before) {
+            // This marker requires the held sibling request to have started;
+            // the assertions must pass BEFORE the request can finish.
+            await Promise.race([
+              refreshStarted.promise,
+              page.getByText("Updating…", { exact: true }).waitFor(),
+            ]);
+            await visible("Workspace signing identity is unavailable.");
+            await absent(success);
+            await absent("Provision Workspace identity");
+            await absent("Copy Workspace public bundle");
+            refresh.resolve();
+          }
+          if (scenario === "revoked") {
+            await page.getByRole("button", { name: "Add Runtime" }).waitFor({ state: "hidden" });
+          }
           if (before) await visible(success);
           else await absent(success);
           await absent("Copy Workspace public bundle");
         } else {
-          await visible("Workspace API request failed with HTTP 403");
-          if (before) await visible(success);
-          else await absent(success);
+          if (before) {
+            await visible("Workspace API request failed with HTTP 403");
+            await visible(success);
+          } else {
+            await visible("Workspace signing identity is unavailable.");
+            await absent(success);
+          }
           await absent("Copy Workspace public bundle");
         }
         if (!before) await absent("BODY_MUST_NOT_RENDER");
         assertEquals(writes, ["POST /api/w/signing-a/settings/signing-identity/provision"]);
         assertEquals(errors, []);
-        if (["normal", "lost"].includes(scenario)) {
+        if (["normal", "lost", "pending-read"].includes(scenario)) {
           await page.screenshot({
             path: `${output}${before ? "before" : "after"}-${scenario}.png`,
             fullPage: true,

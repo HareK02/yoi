@@ -1,48 +1,63 @@
-import { deferPage } from "#lib/workspace/navigation/deferred.ts";
+import { settle } from "#lib/workspace/navigation/deferred.ts";
 import { loadJson, workspaceApiPath } from "#lib/workspace/api/http.ts";
 import { loadRuntimeJson } from "#lib/workspace/failure/runtime-control.ts";
 import { parseWorkspaceRuntimeList } from "#lib/workspace/api/runtime-management.ts";
-import { parseWorkspaceSigningIdentityResponse } from "#lib/workspace/settings/profile-api.ts";
+import {
+  isSigningAccessDenial,
+  parseWorkspaceSigningIdentityResponse,
+} from "#lib/workspace/settings/profile-api.ts";
 import type { PageLoad } from "./$types";
 
-export const load = deferPage(
-  async ({ fetch, params }: Parameters<PageLoad>[0]) => {
-    const runtimes = await loadRuntimeJson(
+export const load = ({ fetch, params, parent }: Parameters<PageLoad>[0]) => {
+  const workspaceId = params.workspaceId;
+  const runtimes = parent().then(() =>
+    loadRuntimeJson(
       fetch,
-      workspaceApiPath(params.workspaceId, "/runtimes"),
+      workspaceApiPath(workspaceId, "/runtimes"),
       undefined,
       (value) => {
         const response = parseWorkspaceRuntimeList(value);
-        if (response.workspace_id !== params.workspaceId) {
+        if (response.workspace_id !== workspaceId) {
           throw new Error("Runtime list Workspace did not match the route");
         }
         return response;
       },
-    );
-
-    const signingIdentity = await loadJson(
+    )
+  );
+  const signingIdentity = runtimes.then(() =>
+    loadJson(
       fetch,
-      workspaceApiPath(params.workspaceId, "/settings/signing-identity"),
+      workspaceApiPath(workspaceId, "/settings/signing-identity"),
       undefined,
       (value) => {
         const response = parseWorkspaceSigningIdentityResponse(value);
-        if (response.identity.workspace_id !== params.workspaceId) {
+        if (response.identity.workspace_id !== workspaceId) {
           throw new Error("Workspace signing identity did not match the route");
         }
         return response;
       },
-    );
+    )
+  );
 
-    const accessDenied = (status?: number) =>
-      status === 401 || status === 403 || status === 404;
-    return {
-      signingAccessLost: accessDenied(signingIdentity.status) ||
-        accessDenied(runtimes.status),
-      workspaceId: params.workspaceId,
-      runtimes: runtimes.data,
-      runtimesError: runtimes.error,
-      signingIdentity: signingIdentity.data,
-      signingIdentityError: signingIdentity.error,
-    };
-  },
-);
+  // A definitive denial must not wait for the sibling read to settle.
+  const deferredRuntimeSigningDenial = runtimes.then(
+    async (result) =>
+      isSigningAccessDenial(result.status) ||
+      isSigningAccessDenial((await signingIdentity).status),
+    () => false,
+  );
+  return {
+    deferredRuntimeSigningDenial,
+    deferredPage: settle(
+      Promise.all([runtimes, signingIdentity]).then(([runtimes, identity]) => ({
+        signingAccessLost: isSigningAccessDenial(identity.status) ||
+          isSigningAccessDenial(runtimes.status),
+        workspaceId,
+        runtimes: runtimes.data,
+        runtimesError: runtimes.error,
+        signingIdentity: identity.data,
+        signingIdentityError: identity.error,
+      })),
+    ),
+  };
+};
