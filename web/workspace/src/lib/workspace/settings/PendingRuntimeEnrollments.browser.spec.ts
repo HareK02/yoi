@@ -64,6 +64,7 @@ for (const oldOutcome of ["approved", "lost-response"] as const) {
     const first = deferred<Response>();
     const second = deferred<Response>();
     let decisions = 0;
+    let showNext = false;
     const fetcher = vi.fn<typeof fetch>().mockImplementation(
       async (input, init) => {
         if (init?.method === "POST") {
@@ -72,21 +73,37 @@ for (const oldOutcome of ["approved", "lost-response"] as const) {
         const workspace = String(input).includes("/workspace-b/")
           ? "workspace-b"
           : "workspace-a";
-        return Response.json({ items: [pending(workspace)] });
+        return Response.json({
+          items: showNext
+            ? [pending(workspace), {
+              ...pending(workspace),
+              enrollment_id: "enrollment-next",
+              intent: {
+                ...pending(workspace).intent,
+                display_name: "Next Runtime",
+              },
+            }]
+            : [pending(workspace)],
+        });
       },
     );
     vi.stubGlobal("fetch", fetcher);
     const onDecision = vi.fn();
+    const owner = {
+      hasAccess: () => true,
+      onAccessDenied: vi.fn(),
+      onDecision,
+    };
     const view = render(PendingRuntimeEnrollments, {
       workspaceId: "workspace-a",
-      onDecision,
+      ...owner,
     });
     await screen.findByText("Build Runtime");
     await fireEvent.click(button("Approve"));
     await waitFor(() => expect(decisions).toBe(1));
-    await view.rerender({ workspaceId: "workspace-b", onDecision });
+    await view.rerender({ workspaceId: "workspace-b", ...owner });
     await waitFor(() => expect(button("Approve").disabled).toBe(false));
-    await view.rerender({ workspaceId: "workspace-a", onDecision });
+    await view.rerender({ workspaceId: "workspace-a", ...owner });
     await waitFor(() => expect(button("Approve").disabled).toBe(false));
     await fireEvent.click(button("Approve"));
     await waitFor(() => expect(decisions).toBe(2));
@@ -104,9 +121,12 @@ for (const oldOutcome of ["approved", "lost-response"] as const) {
     expect(screen.queryByRole("alert")).toBeNull();
     // Successful completion refreshes the list (advancing its generation), but
     // must still release its own busy state and never infer a successful ping.
+    showNext = true;
     await act(async () => {
       second.resolve(Response.json(approved()));
     });
+    await screen.findByText("Next Runtime");
+    expect(screen.queryByText("Build Runtime")).toBeNull();
     await waitFor(() => expect(button("Approve").disabled).toBe(false));
     expect(onDecision).toHaveBeenCalledTimes(1);
     expect(
@@ -130,7 +150,12 @@ test("lost decision response preserves exact intent and blocks mutation until a 
   );
   vi.stubGlobal("fetch", fetcher);
   const onDecision = vi.fn();
-  render(PendingRuntimeEnrollments, { workspaceId: "workspace-a", onDecision });
+  render(PendingRuntimeEnrollments, {
+    workspaceId: "workspace-a",
+    hasAccess: () => true,
+    onAccessDenied: vi.fn(),
+    onDecision,
+  });
   await screen.findByText("Build Runtime");
   expect(screen.getByText(pending().intent.endpoint)).toBeTruthy();
   expect(screen.getByText(pending().intent.public_bundle.public_key))
@@ -166,13 +191,15 @@ test("late list from a previous Workspace cannot expose controls after a forbidd
   );
   vi.stubGlobal("fetch", fetcher);
   const onDecision = vi.fn();
+  const onAccessDenied = vi.fn();
+  const owner = { hasAccess: () => true, onAccessDenied, onDecision };
   const view = render(PendingRuntimeEnrollments, {
     workspaceId: "workspace-a",
-    onDecision,
+    ...owner,
   });
   await waitFor(() => expect(fetcher).toHaveBeenCalledTimes(1));
-  await view.rerender({ workspaceId: "workspace-b", onDecision });
-  await screen.findByRole("alert");
+  await view.rerender({ workspaceId: "workspace-b", ...owner });
+  await waitFor(() => expect(onAccessDenied).toHaveBeenCalledTimes(1));
   await act(async () => {
     oldList.resolve(Response.json({ items: [pending()] }));
   });

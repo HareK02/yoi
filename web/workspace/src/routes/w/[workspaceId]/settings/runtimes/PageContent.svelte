@@ -36,13 +36,15 @@
   let endpoint = $state('');
   let runtimeFingerprint = $state<string | null>(null);
   let showAddRuntime = $state(false);
-  let busyRuntimeId = $state<string | null>(null);
+  type ManagementScope = { workspaceId: string; generation: number | null };
+  type ManagementOperation = { scope: ManagementScope; id: string };
+  let activeOperation = $state.raw<ManagementOperation | null>(null);
   let requestError = $state<string | null>(null);
   let registrationIssues = $state(new Map<string, RuntimeRegistrationUnresolved>());
-  let managementDenied = $state<{ workspaceId: string; generation: number | null; message: string } | null>(null);
+  let deniedScope = $state.raw<ManagementScope | null>(null);
   let requestNotice = $state<string | null>(null);
   let testResults = $state<Record<string, RuntimeConnectionTestResponse>>({});
-  let connectionTestGeneration = 0;
+  let authGeneration = $state(browserSession.verifiedGeneration);
 
   const signingScope = getContext<RuntimeSigningScope | undefined>(RUNTIME_SIGNING_SCOPE);
   let signingRefreshError = $state(false);
@@ -50,20 +52,72 @@
   let disposed = false;
   onDestroy(() => { disposed = true; });
 
-  // A same-session denial supersedes stale owner props until the view is re-entered.
-  const currentManagementDenial = $derived(managementDenied?.workspaceId === data.workspaceId &&
-    managementDenied.generation === browserSession.verifiedGeneration ? managementDenied : null);
-  const canManage = $derived(signingScope?.allowed === true && data.workspace.permissions.manage_runtimes && !currentManagementDenial);
-  const canShowSigning = $derived(canManage && !data.signingAccessLost);
+  onDestroy(browserSession.subscribe(() => { authGeneration = browserSession.verifiedGeneration; }));
 
+  // One owner UI scope for this visit, Workspace and verified auth generation.
+  // A newer route data snapshot is not evidence to lift an explicit denial.
+  const managementWorkspaceId = $derived(data.workspaceId);
+  const managementScope: ManagementScope = $derived({ workspaceId: managementWorkspaceId, generation: authGeneration });
+  const currentManagementDenial = $derived(deniedScope === managementScope);
+  const canManage = $derived(authGeneration !== null && signingScope?.allowed === true &&
+    data.workspace.permissions.manage_runtimes && !currentManagementDenial);
+  const canShowSigning = $derived(canManage && !data.signingAccessLost);
+  const busyRuntimeId = $derived(canManage && activeOperation?.scope === managementScope ? activeOperation.id : null);
+
+  function currentManagement(scope: ManagementScope): boolean {
+    return !disposed && scope === managementScope && scope.generation !== null &&
+      scope.generation === browserSession.verifiedGeneration && canManage;
+  }
+
+  function clearManagementObservations() {
+    clearRegistrationDraft();
+    registrationIssues = new Map();
+    requestNotice = null;
+    requestError = null;
+    testResults = {};
+    activeOperation = null;
+    signingRefreshError = false;
+    refreshingSigning = false;
+  }
+
+  let lastScope: ManagementScope | undefined;
   $effect(() => {
-    if (!canManage) {
-      clearRegistrationDraft();
-      registrationIssues = new Map();
-      requestNotice = null;
-      requestError = null;
-    }
+    const scope = managementScope;
+    if (!canManage || (lastScope && lastScope !== scope)) clearManagementObservations();
+    lastScope = scope;
   });
+
+  function withholdManagement(scope: ManagementScope) {
+    if (!currentManagement(scope)) return;
+    deniedScope = scope;
+    if (signingScope) signingScope.attempt = null;
+    clearManagementObservations();
+  }
+
+  function beginManagementOperation(id: string): ManagementOperation | null {
+    const scope = managementScope;
+    if (!currentManagement(scope) || busyRuntimeId !== null) return null;
+    const operation = { scope, id };
+    activeOperation = operation;
+    return operation;
+  }
+
+  function currentOperation(operation: ManagementOperation): boolean {
+    return activeOperation === operation && currentManagement(operation.scope);
+  }
+
+  function finishManagementOperation(operation: ManagementOperation) {
+    if (activeOperation === operation) activeOperation = null;
+  }
+
+  async function refreshAfterDecision(scope: ManagementScope): Promise<void> {
+    if (!currentManagement(scope)) return;
+    try {
+      await refreshPageData();
+    } catch {
+      if (currentManagement(scope)) requestError = 'Enrollment decision saved, but the registered Runtime list could not be refreshed. Reload this page to inspect the current binding.';
+    }
+  }
 
   function recordRegistrationIssue(runtimeId: string, issue: RuntimeRegistrationUnresolved) {
     registrationIssues = new Map(registrationIssues).set(runtimeId, issue);
@@ -77,14 +131,6 @@
     endpoint = '';
   }
 
-  onDestroy(browserSession.subscribe(() => {
-    if (browserSession.verifiedGeneration === null) {
-      clearRegistrationDraft();
-      registrationIssues = new Map();
-      requestNotice = null;
-      requestError = null;
-    }
-  }));
   const signing = $derived(canShowSigning ? signingScope?.attempt : null);
   const signingResult = $derived(signing?.result);
   const signingReadFailed = $derived(signingRefreshError || Boolean(data.signingIdentityError || data.runtimesError));
@@ -158,35 +204,40 @@
   }
 
   async function provisionSigningIdentity(): Promise<void> {
-    if (!signingScope || !canShowSigning || busyRuntimeId !== null || !pendingSigning ||
+    if (!signingScope || !canShowSigning || !pendingSigning ||
       (signingScope.attempt && (signingScope.attempt.result !== 'denied' || denialNeedsRead))) return;
+    const operation = beginManagementOperation('provision-workspace-identity');
+    if (!operation) return;
     requestError = null;
     requestNotice = null;
     signingRefreshError = false;
-    const attempt = new RuntimeSigningAttempt(data.workspaceId, data.deferredRuntimeSigningDenial);
+    const attempt = new RuntimeSigningAttempt(operation.scope.workspaceId, data.deferredRuntimeSigningDenial);
     signingScope.attempt = attempt;
-    busyRuntimeId = 'provision-workspace-identity';
     try {
-      const result = await provisionSigningIdentityForRuntimeSettings(data.workspaceId);
-      if (signingScope.attempt !== attempt) return;
+      const result = await provisionSigningIdentityForRuntimeSettings(operation.scope.workspaceId);
+      // The context intentionally retains this receipt across a same-route error
+      // boundary. Management denial synchronously discards the context attempt.
+      if (signingScope.attempt !== attempt || operation.scope.generation !== browserSession.verifiedGeneration) return;
       attempt.result = result;
-      if (result === 'provisioned' && !disposed && canShowSigning) {
+      if (result === 'provisioned' && currentManagement(operation.scope) && canShowSigning) {
         await refreshSigningSettings(attempt);
       }
     } finally {
-      if (!disposed) busyRuntimeId = null;
+      finishManagementOperation(operation);
     }
   }
 
   async function refreshSigningSettings(attempt: RuntimeSigningAttempt): Promise<void> {
-    if (refreshingSigning || !canShowSigning || signingScope?.attempt !== attempt) return;
+    const scope = managementScope;
+    const current = () => currentManagement(scope) && signingScope?.attempt === attempt;
+    if (!current() || refreshingSigning || !canShowSigning) return;
     refreshingSigning = true;
     const before = page.data?.deferredRuntimeSigningDenial;
     try {
       await refreshPageData();
       const refreshed = page.data?.deferredRuntimeSigningDenial;
       await tick();
-      if (!disposed && signingScope.attempt === attempt) {
+      if (current()) {
         signingRefreshError = false;
         // Only a completed read initiated after the refusal lifts this fence.
         // Do not use the render's previous data while the router is refreshing.
@@ -195,46 +246,48 @@
           canShowSigning && data.signingIdentity) attempt.denialRechecked = true;
       }
     } catch {
-      if (!disposed && signingScope.attempt === attempt) signingRefreshError = true;
+      if (current()) signingRefreshError = true;
     } finally {
-      if (!disposed) refreshingSigning = false;
+      if (current()) refreshingSigning = false;
     }
   }
 
   async function copyWorkspaceBundle(): Promise<void> {
-    if (!canShowSigning || denialNeedsRead) return;
+    const scope = managementScope;
+    if (!currentManagement(scope) || !canShowSigning || denialNeedsRead) return;
     requestError = null;
     try {
       await navigator.clipboard.writeText(workspacePublicBundle());
     } catch {
-      requestError = 'Workspace public bundle could not be copied';
+      if (currentManagement(scope) && canShowSigning) requestError = 'Workspace public bundle could not be copied';
     }
   }
 
   async function previewRuntimeFingerprint(): Promise<void> {
+    const operation = beginManagementOperation('preview');
+    if (!operation) return;
     requestError = null;
     runtimeFingerprint = null;
-    busyRuntimeId = 'preview';
+    const draft = runtimePublicBundle;
     try {
-      const bundle = parseRuntimePublicBundle(runtimePublicBundle);
-      runtimeFingerprint = await previewRuntimePublicKeyFingerprint(bundle.public_key);
+      const bundle = parseRuntimePublicBundle(draft);
+      const fingerprint = await previewRuntimePublicKeyFingerprint(bundle.public_key);
+      if (currentOperation(operation) && runtimePublicBundle === draft) runtimeFingerprint = fingerprint;
     } catch (error) {
-      requestError = error instanceof Error ? error.message : String(error);
+      if (currentOperation(operation)) requestError = error instanceof Error ? error.message : String(error);
     } finally {
-      busyRuntimeId = null;
+      finishManagementOperation(operation);
     }
   }
 
   async function addRuntime(event: SubmitEvent): Promise<void> {
     event.preventDefault();
-    const workspaceId = data.workspaceId;
-    const generation = browserSession.verifiedGeneration;
-    const current = () => !disposed && canManage && generation !== null &&
-      generation === browserSession.verifiedGeneration && workspaceId === data.workspaceId;
-    if (!current() || busyRuntimeId !== null) return;
+    const operation = beginManagementOperation('create');
+    if (!operation) return;
+    const { scope } = operation;
+    const current = () => currentOperation(operation);
     requestError = null;
     requestNotice = null;
-    busyRuntimeId = 'create';
     let runtimeId: string | undefined;
     try {
       const publicBundle = parseRuntimePublicBundle(runtimePublicBundle);
@@ -250,7 +303,7 @@
       if (expectedFingerprint !== currentFingerprint || runtimeFingerprint !== expectedFingerprint) {
         throw new Error('Preview the Runtime public key fingerprint before registration');
       }
-      await createRemoteRuntime(workspaceId, request);
+      await createRemoteRuntime(scope.workspaceId, request);
       if (!current()) return;
       clearRegistrationDraft();
       requestNotice = 'Runtime registered for this Workspace. Run Test to observe a signed ping.';
@@ -262,9 +315,7 @@
     } catch (error) {
       if (!current()) return;
       if (error instanceof RuntimeManagementAccessDenied) {
-        managementDenied = { workspaceId, generation, message: error.message };
-        testResults = {};
-        connectionTestGeneration += 1;
+        withholdManagement(scope);
       } else if (runtimeId !== undefined && (error instanceof RuntimeRegistrationUnresolved ||
         (error instanceof RuntimeControlHttpError && error.status >= 500))) {
         clearRegistrationDraft();
@@ -275,7 +326,7 @@
         requestError = error instanceof Error ? error.message : 'Runtime registration was not accepted.';
       }
     } finally {
-      busyRuntimeId = null;
+      finishManagementOperation(operation);
     }
   }
 
@@ -284,6 +335,7 @@
   ): RuntimeConnectionTestResponse | undefined {
     // 登録し直したRuntimeへ古い接続テストを流用しない。key一致やchecked_atではなく
     // 現在のWorkspaceとbinding identityを表示条件にする。
+    if (!canManage) return undefined;
     const result = testResults[runtime.runtime_id];
     return result?.workspace_id === data.workspaceId &&
       result?.binding_id === runtime.management?.binding?.binding_id
@@ -294,32 +346,25 @@
   async function testRuntime(runtime: WorkspaceRuntimeResource): Promise<void> {
     const bindingId = runtime.management?.binding?.binding_id;
     if (typeof bindingId !== 'string') return;
-    const workspaceId = data.workspaceId;
-    const generation = ++connectionTestGeneration;
+    const operation = beginManagementOperation(runtime.runtime_id);
+    if (!operation) return;
+    const current = () => currentOperation(operation);
     requestError = null;
     const { [runtime.runtime_id]: _previousResult, ...remainingResults } = testResults;
     testResults = remainingResults;
-    busyRuntimeId = runtime.runtime_id;
     try {
-      const result = await testRuntimeConnection(data.workspaceId, runtime.runtime_id);
-      if (
-        workspaceId !== data.workspaceId ||
-        generation !== connectionTestGeneration ||
-        result.binding_id !== bindingId
-      ) {
+      const result = await testRuntimeConnection(operation.scope.workspaceId, runtime.runtime_id);
+      if (!current()) return;
+      if (result.binding_id !== bindingId) {
         await refreshPageData();
         return;
       }
       testResults = { ...testResults, [runtime.runtime_id]: result };
       await refreshPageData();
     } catch (error) {
-      if (generation === connectionTestGeneration) {
-        requestError = error instanceof Error ? error.message : String(error);
-      }
+      if (current()) requestError = error instanceof Error ? error.message : String(error);
     } finally {
-      if (generation === connectionTestGeneration) {
-        busyRuntimeId = null;
-      }
+      finishManagementOperation(operation);
     }
   }
 </script>
@@ -336,7 +381,9 @@
       <p>Register and inspect the execution backends available to this Workspace.</p>
     </div>
     {#if canManage}
-      <button type="button" onclick={() => showAddRuntime = !showAddRuntime}>
+      <button type="button" onclick={() => {
+        if (currentManagement(managementScope)) showAddRuntime = !showAddRuntime;
+      }}>
         {showAddRuntime ? 'Close' : 'Add Runtime'}
       </button>
     {/if}
@@ -361,11 +408,15 @@
   {/if}
 
   {#if canManage}
-    <PendingRuntimeEnrollments workspaceId={data.workspaceId} hasAccess={() => canManage} onDecision={() => {
-      void refreshPageData().catch(() => {
-        if (canManage) requestError = 'Enrollment decision saved, but the registered Runtime list could not be refreshed. Reload this page to inspect the current binding.';
-      });
-    }} />
+    {@const scope = managementScope}
+    {#key scope}
+      <PendingRuntimeEnrollments
+        workspaceId={scope.workspaceId}
+        hasAccess={() => currentManagement(scope)}
+        onAccessDenied={() => withholdManagement(scope)}
+        onDecision={() => void refreshAfterDecision(scope)}
+      />
+    {/key}
   {/if}
 
   {#if showAddRuntime && canManage}
@@ -489,8 +540,8 @@
   {/if}
 
   {#if currentManagementDenial}
-    <p class="section-state error" role="alert">{currentManagementDenial.message}</p>
-  {:else if requestError}
+    <p class="section-state error" role="alert">Runtime management access denied. Managing Runtimes requires Workspace owner permission.</p>
+  {:else if canManage && requestError}
     <p class="section-state error">{requestError}</p>
   {/if}
   {#if canManage}
@@ -546,14 +597,13 @@
               </td>
               <td>
                 <div class="settings-action-row">
-                  {#if runtime.management?.config_managed && !runtime.management.binding?.revoked_at}
+                  {#if canManage && runtime.management?.config_managed && !runtime.management.binding?.revoked_at}
                     <button
                       type="button"
                       disabled={busyRuntimeId !== null}
                       onclick={() => testRuntime(runtime)}
                     >Test</button>
-                  {/if}
-                  {#if !runtime.management?.config_managed}
+                  {:else}
                     <span class="settings-muted-action">Test unavailable</span>
                   {/if}
                 </div>

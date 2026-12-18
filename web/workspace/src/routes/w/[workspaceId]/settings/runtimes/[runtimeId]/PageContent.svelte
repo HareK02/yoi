@@ -73,6 +73,7 @@
   };
   let lastTrustReceipt = $state.raw<TrustReceipt | null>(null);
   const trustReceipt = $derived(lastTrustReceipt && sameScope(lastTrustReceipt.scope, data) ? lastTrustReceipt : null);
+  let trustRejection = $state.raw<{ scope: OperationScope; message: string } | null>(null);
   let denied = $state.raw<{ scope: OperationScope; message: string } | null>(null);
   // A same-session denial outlives ordinary reads, including a late owner projection from the parent.
   const accessDenial = $derived(denied && sameScope(denied.scope, incoming) ? denied : null);
@@ -112,6 +113,8 @@
   const unavailable = $derived(authorityUnavailable || (trustReceipt !== null && !trustObservation));
   const manageAllowed = $derived(!accessDenial && incoming.workspace.permissions.manage_runtimes && data.workspace.permissions.manage_runtimes);
   const showTrustReceipt = $derived(trustReceipt !== null && !authorityUnavailable && manageAllowed);
+  const visibleTrustRejection = $derived(trustRejection && !authorityUnavailable && manageAllowed &&
+    sameScope(trustRejection.scope, incoming) && sameScope(trustRejection.scope, data) ? trustRejection : null);
   const title = $derived(unavailable ? 'Runtime' : data.runtimeDetail?.runtime.label ?? data.runtimeId);
   let disposed = false;
   onDestroy(() => { disposed = true; });
@@ -268,8 +271,8 @@
     return true;
   }
 
-  // 通常読取が変更応答の直前に完了しても、同じ本人の同じ登録が残っていれば
-  // 成功・競合のどちらも処理する。先行GETのオブジェクト差替えは登録交代ではない。
+  // 同じ本人の同じ登録なら、先行GETによるオブジェクト差替えは登録交代ではない。
+  // これは登録に紐づく表示・再確認の条件であり、書込み結果の帰属条件ではない。
   function currentMutation(sent: PageData): boolean {
     if (sent !== data) {
       const { workspaceId, runtimeId } = sent;
@@ -317,9 +320,19 @@
     reportDetail(`${message} Could not verify Runtime trust. Reload the page.`);
   }
 
-  async function reloadTrust(reason: RuntimeTrustConflictKind): Promise<void> {
+  async function handleTrustConflict(source: PageData, operation: RuntimeTrustRouteOperation,
+    action: TrustReceipt['action'], reason: RuntimeTrustConflictKind): Promise<void> {
+    if (!currentOperation(source, operation) || !manageAllowed) return;
     const message = reason === 'stale_binding'
       ? 'The Runtime binding changed.' : 'The key fingerprint is already in use.';
+    // The refusal belongs to the submitted operation. Only the sender's still-current
+    // binding needs the conflict recheck; never fence, re-read, or replace its successor here.
+    if (currentMutation(source)) return reloadTrust(message);
+    const change = action === 'revoke' ? 'revocation' : 'trust change';
+    trustRejection = { scope: scopeOf(source), message: `The earlier ${change} was rejected. ${message}` };
+  }
+
+  async function reloadTrust(message: string): Promise<void> {
     const read = { route: routeData, message, started: performance.now() };
     conflictRead = read;
     try {
@@ -414,6 +427,15 @@
     }
   }
 
+  function registrationUnresolved(error: unknown): RuntimeRegistrationUnresolved | null {
+    if (error instanceof RuntimeRegistrationUnresolved) return error;
+    // The verified Problem supplies a public cause, not proof of the POST's save outcome.
+    if (error instanceof RuntimeControlHttpError && error.status >= 500 && error.receipt.kind === 'problem') {
+      return new RuntimeRegistrationUnresolved('unknown', error.message);
+    }
+    return null;
+  }
+
   async function saveTrustKey(event: SubmitEvent): Promise<void> {
     event.preventDefault();
     if (!data.runtimeDetail || !canChangeTrust()) return;
@@ -452,6 +474,7 @@
     }
 
     const operation = routeFence.capture(source.runtimeId);
+    trustRejection = null;
     busyAction = 'trust';
     try {
       const observed = await createRemoteRuntime(source.workspaceId, {
@@ -471,12 +494,13 @@
         { binding: next.binding_id, status: 'active', fingerprint })) await refreshTrustObservation();
     } catch (error) {
       if (handleAccessDenial(error, source, operation)) return;
-      if (error instanceof RuntimeRegistrationUnresolved) {
-        settleTrust(source, operation, binding.binding_id, action, error.outcome === 'unknown' ? 'unknown' : 'confirmed', error.message);
+      if (error instanceof RuntimeTrustConflictError) return await handleTrustConflict(source, operation, action, error.conflict.error);
+      const unresolved = registrationUnresolved(error);
+      if (unresolved) {
+        settleTrust(source, operation, binding.binding_id, action, unresolved.outcome === 'unknown' ? 'unknown' : 'confirmed', unresolved.message);
         return;
       }
       if (!isCurrentRoute(operation) || !currentMutation(source) || !manageAllowed) return;
-      if (error instanceof RuntimeTrustConflictError) return await reloadTrust(error.conflict.error);
       if (error instanceof RuntimeTrustRequestError && error.field === 'public_key') {
         fieldError = error.message;
       } else {
@@ -504,6 +528,7 @@
     requestError = null;
     successMessage = null;
     const operation = routeFence.capture(data.runtimeId);
+    trustRejection = null;
     busyAction = 'revoke';
     const request: RevokeRuntimeTrustKeyRequest = {
       expected_binding_id: trust.binding_id,
@@ -517,6 +542,7 @@
         { binding: observed.trust_key.binding_id, status: 'revoked', fingerprint: trust.fingerprint })) await refreshTrustObservation();
     } catch (error) {
       if (handleAccessDenial(error, source, operation)) return;
+      if (error instanceof RuntimeTrustConflictError) return await handleTrustConflict(source, operation, 'revoke', error.conflict.error);
       if (error instanceof RuntimeRevocationObservationUnavailable) {
         settleTrust(source, operation, request.expected_binding_id, 'revoke', 'confirmed', 'Workspace trust was revoked.');
         return;
@@ -526,7 +552,6 @@
         return;
       }
       if (!isCurrentRoute(operation) || !currentMutation(source) || !manageAllowed) return;
-      if (error instanceof RuntimeTrustConflictError) return await reloadTrust(error.conflict.error);
       requestError = error instanceof Error ? error.message : 'Runtime trust revoke failed.';
     } finally {
       if (isCurrentRoute(operation)) busyAction = null;
@@ -716,6 +741,10 @@
       </a>
     {/if}
   </header>
+
+  {#if visibleTrustRejection}
+    <p class="section-state error" role="alert">{visibleTrustRejection.message}</p>
+  {/if}
 
   {#if showTrustReceipt && trustReceipt}
     <p class="section-state" class:success={trustReceipt.outcome === 'confirmed'} class:warning={trustReceipt.outcome === 'unknown'} role="status">{trustReceipt.message}</p>

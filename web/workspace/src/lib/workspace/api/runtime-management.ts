@@ -988,12 +988,16 @@ async function receiveMutationErrorCode(
 }
 
 export function canonicalRuntimeRegistrationId(runtimeId: string): string {
-  if (!runtimeId || runtimeId !== runtimeId.trim()) {
+  // Accept only the Server's public ID grammar on the original input. The same
+  // value must identify the request, the response, and any unresolved result.
+  if (
+    !runtimeId || runtimeId.length > 96 || /[^A-Za-z0-9._-]/.test(runtimeId)
+  ) {
     throw new RuntimeManagementValidationError(
-      "Enter a Runtime identity without leading or trailing whitespace.",
+      "Enter a Runtime identity of 1–96 ASCII letters, digits, periods, underscores, or hyphens.",
     );
   }
-  return boundedIdentity(runtimeId, "Runtime identity");
+  return runtimeId;
 }
 
 export async function createRemoteRuntime(

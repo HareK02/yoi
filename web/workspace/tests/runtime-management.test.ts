@@ -1250,8 +1250,22 @@ Deno.test("Runtime settings POST and DELETE fence access based on status before 
   }
 });
 
-Deno.test("Runtime create rejects whitespace aliases locally rather than submitting or misclassifying them", async () => {
-  for (const identity_id of [" arcadia", "arcadia ", "\u00a0arcadia\u00a0"]) {
+Deno.test("Runtime create never submits a non-canonical public identity", async () => {
+  for (
+    const identity_id of [
+      "",
+      " arcadia",
+      "arcadia ",
+      "arcadia\n",
+      "\u00a0arcadia\u00a0",
+      "\u0085arcadia",
+      "arca\u0085dia",
+      "arcadia\u0085",
+      "arcadia/other",
+      "arcadia-é",
+      "a".repeat(97),
+    ]
+  ) {
     let sends = 0;
     let outcome: unknown;
     try {
@@ -1267,9 +1281,29 @@ Deno.test("Runtime create rejects whitespace aliases locally rather than submitt
     }
     assert(
       outcome instanceof RuntimeManagementValidationError,
-      "a whitespace alias was not rejected locally",
+      "a non-canonical identity was not rejected locally",
     );
     assert(sends === 0, "a non-canonical identity was submitted");
+  }
+});
+
+Deno.test("Runtime create preserves canonical identities on the wire and on return", async () => {
+  for (const identity_id of ["arcadia", "A0._-".padEnd(96, "a")]) {
+    let sends = 0;
+    const saved = await createRemoteRuntime("workspace-a", {
+      public_bundle: { identity_id, public_key: "synthetic" },
+      endpoint: "https://example.test",
+    }, (_url, init) => {
+      sends += 1;
+      const input = JSON.parse(String(init?.body));
+      assert(input.public_bundle.identity_id === identity_id, "ID was changed");
+      return Promise.resolve(Response.json({
+        ...runtime(),
+        runtime_id: identity_id,
+      }, { status: 201 }));
+    });
+    assert(sends === 1, "expected exactly one registration request");
+    assert(saved.runtime_id === identity_id, "canonical receipt was not kept");
   }
 });
 

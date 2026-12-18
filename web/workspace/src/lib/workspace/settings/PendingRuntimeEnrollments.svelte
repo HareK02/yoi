@@ -5,14 +5,18 @@
   import { RuntimeControlHttpError } from '#lib/workspace/failure/runtime-control.ts';
   import { previewRuntimePublicKeyFingerprint } from '#lib/workspace/api/runtime-management.ts';
 
-  let { workspaceId, onDecision, hasAccess = () => true }: { workspaceId: string; onDecision: () => void; hasAccess?: () => boolean } = $props();
+  let { workspaceId, hasAccess, onAccessDenied, onDecision }: {
+    workspaceId: string;
+    hasAccess: () => boolean;
+    onAccessDenied: () => void;
+    onDecision: () => void;
+  } = $props();
   let rows = $state<{ enrollment: RuntimeEnrollment; fingerprint: string }[]>([]);
   let loading = $state(true);
   let activeDecision = $state.raw<{ enrollmentId: string } | null>(null);
   let busyId = $derived(activeDecision?.enrollmentId ?? null);
   let loadError = $state<string | null>(null);
   let decisionError = $state<string | null>(null);
-  let accessDenied = $state<string | null>(null);
   let notice = $state<string | null>(null);
   let needsRefresh = $state(false);
   let unconfirmedEnrollment: string | null = null;
@@ -36,12 +40,12 @@
     loading = false;
   }
 
-  function withholdEnrollments(denial: RuntimeEnrollmentAccessDenied) {
-    // The parent's permission snapshot may still say owner. Fence prior reads and
-    // decisions in this view even if the Workspace and auth session didn't change.
+  function withholdEnrollments() {
+    // Fence local results immediately and withdraw the shared owner UI without
+    // forwarding the response body or any error message.
     scopeGeneration += 1;
     clearObservations();
-    accessDenied = denial.message;
+    onAccessDenied();
   }
 
   function inScope(scope: number, id: string): boolean {
@@ -55,7 +59,6 @@
     untrack(() => {
       scopeGeneration += 1;
       clearObservations();
-      accessDenied = null;
       if (id !== null) void refresh(id);
     });
   });
@@ -83,7 +86,6 @@
       })));
       if (!currentRead()) return;
       rows = next.filter((row) => !settledIds.has(row.enrollment.enrollment_id));
-      accessDenied = null;
       if (unconfirmedEnrollment) {
         notice = next.some((row) => row.enrollment.enrollment_id === unconfirmedEnrollment)
           ? 'Pending list refreshed. Review the enrollment before deciding again.'
@@ -94,7 +96,7 @@
       needsRefresh = false;
     } catch (cause) {
       if (cause instanceof RuntimeEnrollmentAccessDenied && inScope(scope, id)) {
-        withholdEnrollments(cause);
+        withholdEnrollments();
       } else if (currentRead()) {
         rows = [];
         loadError = withReportedCause('Pending Runtime enrollments could not be refreshed.', cause);
@@ -104,8 +106,17 @@
     }
   }
 
+  function approvalBindingConcern(terminal: RuntimeEnrollment): string | null {
+    switch (terminal.follow_up) {
+      case 'local_registration_failed': return 'local registration did not finish.';
+      case 'binding_observation_unavailable': return 'the current Runtime binding could not be confirmed.';
+      case 'connection_observation_unavailable': return 'the connection observation is unavailable.';
+      default: return terminal.binding_current ? null : 'its binding is no longer current.';
+    }
+  }
+
   async function decide(enrollment: RuntimeEnrollment, decision: RuntimeEnrollmentDecision): Promise<void> {
-    if (loading || busyId || needsRefresh || accessDenied || !hasAccess() || settledIds.has(enrollment.enrollment_id)) return;
+    if (loading || busyId || needsRefresh || !hasAccess() || settledIds.has(enrollment.enrollment_id)) return;
     const scope = scopeGeneration;
     const id = workspaceId;
     const operation = { enrollmentId: enrollment.enrollment_id };
@@ -119,8 +130,7 @@
       } catch (cause) {
         if (!inScope(scope, id)) return;
         if (cause instanceof RuntimeEnrollmentAccessDenied) {
-          withholdEnrollments(cause);
-          heading?.focus();
+          withholdEnrollments();
         } else {
           // A list read started before this response cannot discharge the refresh requirement.
           refreshGeneration += 1;
@@ -140,22 +150,20 @@
       // A stale pending snapshot cannot undo the exact terminal observation.
       settledIds.add(terminal.enrollment_id);
       rows = rows.filter((row) => row.enrollment.enrollment_id !== terminal.enrollment_id);
+      const bindingConcern = terminal.state === 'approved' ? approvalBindingConcern(terminal) : null;
       if (result.kind === 'already_terminal') {
         notice = terminal.state === 'expired'
           ? 'This enrollment has already expired. This request did not change it.'
           : `This enrollment is already ${terminal.state}. This request did not change it.`;
+        if (bindingConcern) notice += ` For the earlier approval, ${bindingConcern}`;
         heading?.focus();
         // This was a terminal observation, not a saved decision to announce or refresh for.
         return;
       }
       if (terminal.state === 'rejected') {
         notice = 'Enrollment rejected. No binding was created.';
-      } else if (terminal.follow_up === 'local_registration_failed') {
-        notice = 'Enrollment approved, but local registration did not finish. Inspect the Runtime before continuing.';
-      } else if (terminal.follow_up) {
-        notice = 'Enrollment approved, but the current Runtime could not be confirmed. Inspect the Runtime before continuing.';
-      } else if (!terminal.binding_current) {
-        notice = 'Enrollment approved, but its binding is no longer current. Inspect the Runtime before continuing.';
+      } else if (bindingConcern) {
+        notice = `Enrollment approved, but ${bindingConcern} Inspect the Runtime before continuing.`;
       } else if (!terminal.connection_test) {
         notice = 'Enrollment approved. Binding registered; connection not tested.';
       } else if (terminal.connection_test.status === 'compatible') {
@@ -186,11 +194,10 @@
   </header>
   <p class="enrollment-help">Review the Runtime identity and endpoint before approving this Workspace binding. Pending requests are not connected. Rejecting a request does not revoke or remove a registered Runtime.</p>
   {#if notice}<p role="status" class="section-state">{notice}</p>{/if}
-  {#if accessDenied}<p role="alert" class="section-state error">{accessDenied}</p>{/if}
   {#if decisionError}<p role="alert" class="section-state error">{decisionError}</p>{/if}
   {#if loadError}<p role="alert" class="section-state error">{loadError}</p>{/if}
   {#if loading}<p role="status" class="section-state">Reading pending Runtime enrollments…</p>{/if}
-  {#if rows.length === 0 && !loading && !loadError && !accessDenied}
+  {#if rows.length === 0 && !loading && !loadError}
     <p class="section-state">No pending Runtime enrollments.</p>
   {/if}
   <ul class="enrollment-list">
