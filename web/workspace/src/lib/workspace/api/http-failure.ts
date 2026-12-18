@@ -73,6 +73,10 @@ const diagnostics = {
     400,
     "The Repository does not use an SSH source",
   ],
+  workspace_worker_retention_removal_conflict: [
+    409,
+    "Pin state was not changed because Worker removal blocks the update",
+  ],
   host_authorization_denied: [403, "Permission denied"],
   host_authorization_unconfirmed: [503, "Authorization could not be confirmed"],
   invalid_merge_request_limit: [400, "The Merge Request page size is invalid"],

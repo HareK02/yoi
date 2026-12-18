@@ -246,7 +246,11 @@
           const failure = await receiveHttpFailure(response);
           if (!scope.isCurrent()) return;
           const legacyRejection = failure.kind === 'legacy_status' && (failure.status === 404 || failure.status === 409);
-          if (legacyRejection || (failure.kind === 'diagnostic' && failure.code === 'host_authorization_denied')) {
+          const confirmedRejection = failure.kind === 'diagnostic' && (
+            failure.code === 'host_authorization_denied' ||
+            failure.code === 'workspace_worker_retention_removal_conflict'
+          );
+          if (legacyRejection || confirmedRejection) {
             invalidateCleanupPlans();
             notifyWorkerAction('error', `${worker.resource_key}: ${describeHttpFailure(failure, 'Worker pin')}`, { title: 'Worker pin change rejected' });
             return;

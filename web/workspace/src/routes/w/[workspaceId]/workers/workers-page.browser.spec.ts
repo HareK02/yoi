@@ -799,6 +799,34 @@ test.each([503, "transport", "different Worker", "unclassified 403", 403] as con
   },
 );
 
+test.each([true, false])("shows the removal refusal without reissuing the pin change (initially pinned: %s)", async (pinned) => {
+  const store = catalog();
+  const request = vi.fn(async (url: RequestInfo | URL, _init?: RequestInit) => {
+    if (!String(url).endsWith("/pin")) return Response.json(plan());
+    return Response.json({
+      error: "Conflict",
+      message: "fixture private body",
+      diagnostics: [{
+        code: "workspace_worker_retention_removal_conflict",
+        message: "fixture private detail",
+        severity: "error",
+      }],
+    }, { status: 409 });
+  });
+  vi.stubGlobal("fetch", request);
+  render(WorkspaceAlerts);
+  render(WorkersPage, { data: data() });
+  publish(store, [worker({ pinned, retention_state: pinned ? "pinned" : "normal" })]);
+  await fireEvent.click(await screen.findByRole("button", { name: pinned ? "Unpin Catalog worker" : "Pin Catalog worker" }));
+  await screen.findByText("Worker pin change rejected");
+  expect(screen.getByText(/^W-1: .*Pin state was not changed because Worker removal blocks the update/)).toBeTruthy();
+  expect(screen.queryByText("Worker pin change unconfirmed")).toBeNull();
+  expect(screen.queryByText(/fixture private/)).toBeNull();
+  expect(shared.refresh).not.toHaveBeenCalled();
+  expect(request.mock.calls.filter(([url]) => String(url).endsWith("/pin")).map(([, init]) => init?.method))
+    .toEqual([pinned ? "DELETE" : "PUT"]);
+});
+
 test("unpin remains confirmed when the subsequent cleanup plan fails", async () => {
   const store = catalog();
   const before = worker();

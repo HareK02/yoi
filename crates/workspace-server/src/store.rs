@@ -892,6 +892,13 @@ pub struct WorkerRegistryProjectionCommit {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+pub enum WorkerRetentionUpdate {
+    Updated(WorkerRegistryProjectionCommit),
+    WorkerMissing,
+    BlockedByRemoval,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct WorkerRemovalCommit {
     pub plan: crate::retention::WorkerRemovalPlan,
     pub catalog: WorkerRegistryProjectionCommit,
@@ -2348,7 +2355,7 @@ pub trait ControlPlaneStore: Send + Sync + WorkspaceDeletionStore {
         worker: &RuntimeWorkerRef,
         retention_state: &str,
         updated_at: &str,
-    ) -> Result<WorkerRegistryProjectionCommit>;
+    ) -> Result<WorkerRetentionUpdate>;
     fn delete_worker_registry(
         &self,
         workspace_id: &str,
@@ -9416,7 +9423,7 @@ impl ControlPlaneStore for SqliteWorkspaceStore {
         worker: &RuntimeWorkerRef,
         retention_state: &str,
         updated_at: &str,
-    ) -> Result<WorkerRegistryProjectionCommit> {
+    ) -> Result<WorkerRetentionUpdate> {
         self.with_conn_mut(|conn| {
             let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
             let changed = tx.execute(
@@ -9437,15 +9444,36 @@ impl ControlPlaneStore for SqliteWorkspaceStore {
                     updated_at
                 ],
             )?;
-            let changed_workers = if changed == 0 {
-                Vec::new()
-            } else {
-                vec![worker.clone()]
-            };
+            if changed == 0 {
+                // Classify the refusal against the same write transaction, not a
+                // later observation that could already see the Worker removed.
+                let removal_blocks_update = tx
+                    .query_row(
+                        r#"SELECT EXISTS (
+                            SELECT 1 FROM worker_removal_operations retention
+                            WHERE retention.workspace_id = ?1 AND retention.runtime_id = ?2
+                              AND retention.worker_id = ?3
+                              AND retention.state IN ('executing', 'failed')
+                        ) FROM worker_registry
+                        WHERE workspace_id = ?1 AND runtime_id = ?2 AND worker_id = ?3"#,
+                        params![workspace_id, worker.runtime_id, worker.worker_id],
+                        |row| row.get::<_, bool>(0),
+                    )
+                    .optional()?;
+                return match removal_blocks_update {
+                    Some(true) => Ok(WorkerRetentionUpdate::BlockedByRemoval),
+                    None => Ok(WorkerRetentionUpdate::WorkerMissing),
+                    Some(false) => Err(Error::RegistryInconsistency(
+                        "Worker retention update affected no rows despite admission".into(),
+                    )),
+                };
+            }
             let changes =
-                worker_catalog_upsert_changes(&tx, workspace_id, changed_workers.as_slice())?;
+                worker_catalog_upsert_changes(&tx, workspace_id, std::slice::from_ref(worker))?;
             tx.commit()?;
-            Ok(WorkerRegistryProjectionCommit { changes })
+            Ok(WorkerRetentionUpdate::Updated(
+                WorkerRegistryProjectionCommit { changes },
+            ))
         })
     }
 

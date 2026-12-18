@@ -143,6 +143,8 @@ pub enum Error {
     UnknownRuntime(String),
     #[error("unknown worker `{}` in runtime `{}`", worker.worker_id, worker.runtime_id)]
     UnknownWorker { worker: RuntimeWorkerRef },
+    #[error("Pin state was not changed because Worker removal blocks the update")]
+    WorkerRetentionRemovalConflict,
     #[error("invalid runtime {kind} `{value}`")]
     InvalidRuntimeIdentifier { kind: String, value: String },
     #[error("worker name is reserved for a dedicated Workspace service: {0}")]
