@@ -273,7 +273,7 @@ Deno.test("Runtime trust distinguishes conflict and fresh reads", async () => {
             } : pendingConflict ? {
               status: 409, json: { error: "stale_binding", message: "PRIVATE conflict", diagnostics: [] },
             } : {
-              status: 500, json: { error: "runtime_revocation_confirmed_observation_unavailable" },
+              status: 500, json: { error: "runtime_revocation_confirmed_observation_unavailable", message: "Fixture revocation saved" },
             });
           }
           if (denial) {

@@ -203,7 +203,7 @@ Deno.test("Runtime Settings separates a saved change from a lost response and cu
             await hold.promise;
             if (scenario.endsWith("-lost")) return route.abort("failed");
             if (scenario.endsWith("-denied")) return route.fulfill({ status: 403, body: reviewDenial });
-            return route.fulfill({ status: 500, json: { error: "runtime_registration_saved_local_registration_failed" } });
+            return route.fulfill({ status: 500, json: { error: "runtime_registration_saved_local_registration_failed", message: "Fixture local registration failed" } });
           }
           if (
             (ownerFence || testFault) && url.pathname === testPath && req.method() === "POST"
