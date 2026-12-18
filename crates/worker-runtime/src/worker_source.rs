@@ -556,6 +556,96 @@ impl RuntimeOwnedWorkspaceClient {
         Ok(response)
     }
 
+    fn execute_subjektiv_operation(
+        &self,
+        operation: WorkspaceServerOperation,
+    ) -> Result<WorkspaceResponse, WorkspaceClientError> {
+        use server_api::client_support::{ClientFailure as F, DecodeKind, encode_json};
+        let timeout = operation.subjektiv_timeout().or(self.request_timeout);
+        let (suffix, body) = match operation {
+            WorkspaceServerOperation::ChatWorker(request) => {
+                (&["chat", "worker"][..], encode_json(&request))
+            }
+            WorkspaceServerOperation::SubjektivMemory(request) => {
+                (&["memory"][..], encode_json(&request))
+            }
+            _ => unreachable!("only Conversation and Memory use this response boundary"),
+        };
+        let body = body.map_err(WorkspaceClientError::Http)?;
+        let segments = ["api", "w", self.workspace_id.as_str(), "subjektiv"]
+            .into_iter()
+            .chain(suffix.iter().copied())
+            .map(str::to_owned)
+            .collect::<Vec<_>>();
+        let headers = reqwest::header::HeaderMap::new();
+        let client = reqwest::Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
+            .retry(reqwest::retry::never())
+            .build()
+            .map_err(|_| WorkspaceClientError::Http(F::RequestEncoding))?;
+        let core = self
+            .request_client
+            .server_api_builder(
+                WORKSPACE_REQUEST_PERMISSION,
+                Some(self.worker_id.clone()),
+                headers.clone(),
+                timeout,
+                8 * 1024 * 1024,
+            )
+            .map_err(|_| WorkspaceClientError::Http(F::RequestEncoding))?
+            .client(client)
+            .build()
+            .map_err(|_| WorkspaceClientError::Http(F::RequestEncoding))?;
+        let url = core
+            .endpoint(&segments)
+            .map_err(WorkspaceClientError::Http)?;
+        // Keep the generated client's signed, bounded, single-attempt transport,
+        // but let the Host validate the original public response and its media.
+        std::thread::Builder::new()
+            .name("yoi-subjektiv-server-api".into())
+            .spawn(move || {
+                let runtime = tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                    .map_err(|_| WorkspaceClientError::Http(F::RequestEncoding))?;
+                let response = runtime
+                    .block_on(core.send(reqwest::Method::POST, url, headers, Some(body)))
+                    .map_err(WorkspaceClientError::Http)?;
+                let status = response.status().as_u16();
+                if status != 200 && !(400..=599).contains(&status) {
+                    return Err(WorkspaceClientError::Http(F::UnexpectedStatus {
+                        expected: 200,
+                        actual: status,
+                    }));
+                }
+                let content_type = response
+                    .content_type()
+                    .map_err(WorkspaceClientError::Http)?;
+                worker::subjektiv::validate_operation_response_media(status, Some(content_type))
+                    .map_err(WorkspaceClientError::Http)?;
+                let body = std::str::from_utf8(response.body())
+                    .map_err(|_| {
+                        WorkspaceClientError::Http(F::Decode {
+                            status,
+                            kind: if status == 200 {
+                                DecodeKind::Success
+                            } else {
+                                DecodeKind::PublicError
+                            },
+                        })
+                    })?
+                    .to_owned();
+                Ok(WorkspaceResponse {
+                    status,
+                    content_type: Some(content_type.to_owned()),
+                    body,
+                })
+            })
+            .map_err(|_| WorkspaceClientError::Http(F::RequestEncoding))?
+            .join()
+            .map_err(|_| WorkspaceClientError::Http(F::Transport))?
+    }
+
     fn execute_with_optional_timeout(
         &self,
         request: WorkspaceRequest,
@@ -862,6 +952,13 @@ impl WorkspaceClient for RuntimeOwnedWorkspaceClient {
         &self,
         operation: WorkspaceServerOperation,
     ) -> Result<WorkspaceResponse, WorkspaceClientError> {
+        // Retain the original response/media and never follow redirects or retry a write.
+        if matches!(
+            &operation,
+            WorkspaceServerOperation::ChatWorker(_) | WorkspaceServerOperation::SubjektivMemory(_)
+        ) {
+            return self.execute_subjektiv_operation(operation);
+        }
         let request_client = self.request_client.clone();
         let workspace_id = self.workspace_id.clone();
         let worker_id = self.worker_id.clone();
@@ -1018,15 +1115,8 @@ impl WorkspaceClient for RuntimeOwnedWorkspaceClient {
                                 client.subjektiv_record_session(workspace_id, request).await,
                             )
                         }
-                        WorkspaceServerOperation::ChatWorker(request) => {
-                            generated_workspace_response(
-                                client.chat_worker_operation(workspace_id, request).await,
-                            )
-                        }
-                        WorkspaceServerOperation::SubjektivMemory(request) => {
-                            generated_workspace_response(
-                                client.subjektiv_memory_backend(workspace_id, request).await,
-                            )
+                        WorkspaceServerOperation::ChatWorker(_) | WorkspaceServerOperation::SubjektivMemory(_) => {
+                            unreachable!("Conversation and Memory use single-attempt transport")
                         }
                         WorkspaceServerOperation::SubjektivSession(request) => {
                             generated_workspace_response(
@@ -1583,7 +1673,7 @@ mod tests {
 
     #[cfg(feature = "http-server")]
     #[test]
-    fn generated_chat_worker_transport_preserves_request_and_signed_worker_source() {
+    fn chat_worker_transport_preserves_request_and_signed_worker_source() {
         use crate::auth::{RuntimeRequestSourceExpectation, verify_runtime_request_source};
         let identity = RuntimeIdentityMaterial::generate("runtime-a").unwrap();
         let request = server_api::ChatWorkerRequest {
@@ -1645,6 +1735,197 @@ mod tests {
             },
         )
         .unwrap();
+    }
+
+    #[cfg(feature = "http-server")]
+    #[test]
+    fn subjektiv_host_signed_http_preserves_public_reason_and_observation() {
+        use server_api::client_support::ClientFailure as F;
+        use server_api::{
+            ChatSendMessageRequest, ChatWorkerOperation, SubjektivMemoryBackendOperation,
+            SubjektivMemoryQueryRequest,
+        };
+        use std::io::{Read, Write};
+        use worker::subjektiv::{
+            BackendSubjektivHost, SubjektivHostContext, SubjektivHostError as H,
+        };
+
+        fn reply(status: u16, media: &str, body: &str) -> Vec<u8> {
+            format!("HTTP/1.1 {status} Fixture\r\nContent-Type: {media}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).into_bytes()
+        }
+        fn conflict(code: &str) -> Vec<u8> {
+            reply(
+                409,
+                "application/json",
+                &serde_json::json!({
+                    "error":"Conflict", "message":"private-canary", "diagnostics":[{
+                        "code":code, "severity":"error", "message":"private-canary"
+                    }]
+                })
+                .to_string(),
+            )
+        }
+        let identity = RuntimeIdentityMaterial::generate("runtime-a").unwrap();
+        let mut config = manifest::ResolvedSubjektivFeatureConfig::default();
+        config.profile.enabled = true;
+        config
+            .bind_workspace_settings(manifest::SubjektivMemorySettingsSnapshot {
+                workspace_id: "workspace-a".into(),
+                language: "English".into(),
+            })
+            .unwrap();
+        let context = SubjektivHostContext {
+            worker_id: "worker-a".into(),
+            session_id: "session-a".into(),
+        };
+        let destination = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        destination.set_nonblocking(true).unwrap();
+        let redirect = |status| {
+            format!("HTTP/1.1 {status} Fixture\r\nLocation: http://{}/sink\r\nContent-Length: 0\r\nConnection: close\r\n\r\n", destination.local_addr().unwrap()).into_bytes()
+        };
+        let sent = |id| {
+            serde_json::json!({"kind":"sent","message":{
+            "id":"message-fixture","created_at":null,"conversation_id":"conversation-a","sequence":1,
+            "sender":{"kind":"subject","subject_id":"subject-a"},"text":if id == "original" { "synthetic" } else { "private-canary" },
+            "reply_to":null,"work_ref":null,"operation_id":id,"last_user_message_id":null
+        }}).to_string()
+        };
+        let valid = sent("original");
+        let no_media = |status, body: &str| {
+            format!("HTTP/1.1 {status} Fixture\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).into_bytes()
+        };
+        let forbidden = r#"{"error":"Forbidden","message":"private-canary"}"#;
+        let mut bad_header = reply(200, "application/x-private-canary", &valid);
+        let marker = bad_header.windows(3).position(|w| w == b"x-p").unwrap();
+        bad_header[marker] = 0xff;
+        for (conversation, wire, expected) in [
+            (true, redirect(307), "redirect-307"),
+            (true, redirect(308), "redirect-308"),
+            (false, redirect(307), "redirect-307"),
+            (false, redirect(308), "redirect-308"),
+            (true, reply(200, "application/json; charset=utf-8", &valid), "success"),
+            (true, reply(200, "application/x-private-canary", &valid), "invalid-media"),
+            (true, no_media(200, &valid), "missing-media"),
+            (true, reply(200, "application/json\r\nContent-Type: application/x-private-canary", &valid), "duplicate-media"),
+            (true, reply(200, "application/json; charset=", &valid), "invalid-media"),
+            (true, bad_header, "invalid-media"),
+            (true, reply(200, "application/json", "private-canary"), "invalid-success"),
+            (true, reply(200, "application/json", &sent("another-operation")), "mismatch"),
+            (false, reply(200, "application/json", r#"{"result":"receipt_status","data":{"receipt_id":"private-canary","status":"staged"}}"#), "mismatch"),
+            (true, conflict("chat_operation_conflict"), "chat_operation_conflict"),
+            (true, conflict("chat_user_input_changed"), "chat_user_input_changed"),
+            (false, conflict("stale_cursor"), "stale_cursor"),
+            (false, conflict("change_conflict"), "wrong-operation-conflict"),
+            (false, reply(200, "application/json", r#"{"result":"query","data":{"items":[],"has_more":false}}"#), "success"),
+            (true, reply(403, "application/json", forbidden), "denied"),
+            (false, reply(403, "application/json", r#"{"error":"Gateway Timeout","message":"private-canary","authorization":{"classification":"denied","reason":"host_authorization_denied","verification":"request_verified"}}"#), "unsupported"),
+            (false, reply(403, "application/json", r#"{"error":"Forbidden","message":"private-canary","authorization":{"classification":"denied","reason":"host_authorization_denied","verification":"request_verified"}}"#), "unsupported"),
+            (true, reply(403, "text/html", forbidden), "invalid-error-media"),
+            (true, no_media(403, forbidden), "missing-error-media"),
+            (true, reply(403, "application/json\r\nContent-Type: text/html", forbidden), "duplicate-error-media"),
+            (true, reply(403, "application/json", "private-canary"), "invalid"),
+            (true, reply(403, "application/json", r#"{"error":"Future reason","message":"private-canary"}"#), "unsupported"),
+            (false, {
+                    let mut bytes = b"HTTP/1.1 409 Fixture\r\nContent-Type: application/json\r\nContent-Length: 8388609\r\n\r\n".to_vec();
+                    bytes.resize(bytes.len() + 8388609, b'x');
+                    bytes
+                }, "budget"),
+            (false, b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 4096\r\n\r\nprivate-canary".to_vec(), "interrupted"),
+            (true, Vec::new(), "timeout"),
+        ] {
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            let url = format!("http://{}", listener.local_addr().unwrap());
+            let server_listener = listener.try_clone().unwrap();
+            let server = std::thread::spawn(move || {
+                // Two existing requests only: permission check, then one operation.
+                let requests = [
+                    reply(200, "application/json", r#"{"scope":{"kind":"subject","workspace_id":"workspace-a","subject_id":"subject-a"}}"#),
+                    wire,
+                ];
+                requests.map(|response| {
+                    let (mut stream, _) = server_listener.accept().unwrap();
+                    stream.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+                    stream.set_write_timeout(Some(Duration::from_secs(3))).unwrap();
+                    let mut head = Vec::new();
+                    while !head.ends_with(b"\r\n\r\n") {
+                        let mut byte = [0];
+                        stream.read_exact(&mut byte).unwrap();
+                        head.push(byte[0]);
+                        assert!(head.len() < 16 * 1024);
+                    }
+                    let head = String::from_utf8(head).unwrap();
+                    let bytes = head.lines().find_map(|line| {
+                        let (key, value) = line.split_once(':')?;
+                        key.eq_ignore_ascii_case("content-length").then(|| value.trim().parse::<usize>().unwrap())
+                    }).unwrap();
+                    let mut body = vec![0; bytes];
+                    stream.read_exact(&mut body).unwrap();
+                    if response.is_empty() {
+                        // Fixture has accepted the original input. Withhold all headers;
+                        // the client can observe only a timeout, never a saved result.
+                        assert_eq!(stream.read(&mut [0]).unwrap(), 0);
+                    } else {
+                        let _ = stream.write_all(&response);
+                    }
+                    (head.lines().next().unwrap().to_owned(), body)
+                })
+            });
+            let client = RuntimeOwnedWorkspaceClient::new("workspace-a", url, "runtime-a", "worker-a")
+                .with_runtime_request_source(&identity, "server-a")
+                .with_request_timeout(Some(Duration::from_millis(if expected == "timeout" { 400 } else { 1500 })));
+            let host = BackendSubjektivHost::from_resolved_config(&config, Arc::new(client)).unwrap().unwrap();
+            let result = if conversation {
+                host.chat(&context, ChatWorkerOperation::Send { request: ChatSendMessageRequest {
+                    conversation_id: "conversation-a".into(), operation_id: "original".into(), text: "synthetic".into(),
+                    reply_to: None, work_ref: None, expected_last_user_message_id: None,
+                }}).map(|_| ())
+            } else {
+                host.memory(&context, SubjektivMemoryBackendOperation::Query(SubjektivMemoryQueryRequest {
+                    query: None, kinds: None, states: None, limit: Some(1), cursor: Some("cursor-fixture".into()),
+                })).map(|_| ())
+            };
+            match (expected, result) {
+                ("success", Ok(())) => {},
+                ("redirect-307", Err(H::OperationHttp(F::UnexpectedStatus { expected: 200, actual: 307 }))) => {},
+                ("redirect-308", Err(H::OperationHttp(F::UnexpectedStatus { expected: 200, actual: 308 }))) => {},
+                ("invalid-success", Err(error @ H::OperationHttp(F::Decode { status: 200, kind: server_api::client_support::DecodeKind::Success })))
+                | ("missing-media", Err(error @ H::OperationHttp(F::MissingResponseHeader { status: 200, name: "content-type" })))
+                | ("missing-error-media", Err(error @ H::OperationHttp(F::MissingResponseHeader { status: 403, name: "content-type" })))
+                | ("duplicate-media", Err(error @ H::OperationHttp(F::DuplicateResponseHeader { status: 200, name: "content-type" })))
+                | ("duplicate-error-media", Err(error @ H::OperationHttp(F::DuplicateResponseHeader { status: 403, name: "content-type" })))
+                | ("invalid-media", Err(error @ H::OperationHttp(F::InvalidResponseHeader { status: 200, name: "content-type" })))
+                | ("invalid-error-media", Err(error @ H::OperationHttp(F::InvalidResponseHeader { status: 403, name: "content-type" })))
+                | ("invalid", Err(error @ H::OperationHttp(F::ErrorResponseDecode { status: 403 })))
+                | ("wrong-operation-conflict", Err(error @ H::OperationHttp(F::UnsupportedErrorResponse { status: 409 })))
+                | ("mismatch", Err(error @ H::OperationResponseMismatch)) => {
+                    let tool = agen::tool::ToolError::from(error);
+                    assert!(tool.to_string().contains("No outcome confirmed"));
+                    assert!(!format!("{tool:?} {tool}").contains("private-canary"));
+                },
+                ("denied", Err(H::OperationResponse { status: 403, reason: "permission_denied" })) => {},
+                ("unsupported", Err(H::OperationHttp(F::UnsupportedErrorResponse { status: 403 }))) => {},
+                ("budget", Err(H::OperationHttp(F::ResponseTooLarge { status: 409, limit: 8388608 }))) => {},
+                ("interrupted", Err(H::OperationHttp(F::BodyTransport { status: 200 }))) => {},
+                ("timeout", Err(error @ H::OperationHttp(F::Timeout))) => {
+                    assert!(error.to_string().contains("No outcome confirmed"));
+                },
+                (expected, Err(error @ H::Conflict { .. })) => {
+                    assert!(matches!(&error, H::Conflict { code, .. } if code == expected));
+                    assert!(!format!("{error:?} {error}").contains("private-canary"));
+                },
+                (expected, value) => panic!("unexpected result class for {expected}: {}", value.is_ok()),
+            }
+            let [preflight, operation] = server.join().unwrap();
+            assert_eq!(preflight.0, "POST /api/w/workspace-a/authorization/bound-check HTTP/1.1");
+            let path = if conversation { "chat/worker" } else { "memory" };
+            assert_eq!(operation.0, format!("POST /api/w/workspace-a/subjektiv/{path} HTTP/1.1"));
+            if conversation {
+                assert_eq!(serde_json::from_slice::<serde_json::Value>(&operation.1).unwrap()["operation"]["request"]["operation_id"], "original");
+            }
+            assert_eq!(destination.accept().unwrap_err().kind(), std::io::ErrorKind::WouldBlock);
+            listener.set_nonblocking(true).unwrap();
+            assert_eq!(listener.accept().unwrap_err().kind(), std::io::ErrorKind::WouldBlock);
+        }
     }
 
     #[cfg(feature = "http-server")]

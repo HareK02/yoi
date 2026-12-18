@@ -368,17 +368,28 @@ impl SubjektivSurfaceLifecycleTask {
                 .await
             {
                 Ok(output) => {
+                    if output.built_from_memory_fingerprint != generation.memory_fingerprint
+                        || output.snapshot_id.trim().is_empty()
+                    {
+                        return Err(surface_hook_error(
+                            SubjektivHostError::OperationResponseMismatch,
+                        ));
+                    }
                     return Ok(serde_json::json!({
                         "availability": "ready", "generation_id": generation.generation_id,
                         "memory_fingerprint": output.built_from_memory_fingerprint, "snapshot_id": output.snapshot_id,
                     }));
                 }
-                Err(SubjektivHostError::Conflict { .. })
-                    if attempt + 1 < MAX_GENERATION_ATTEMPTS =>
-                {
-                    continue;
-                }
                 Err(error) => {
+                    // Only a proved generation conflict allows rebuilding or
+                    // recording its failure. An error response can follow commit.
+                    if !matches!(&error, SubjektivHostError::Conflict { code, .. } if code == "change_conflict")
+                    {
+                        return Err(surface_hook_error(error));
+                    }
+                    if attempt + 1 < MAX_GENERATION_ATTEMPTS {
+                        continue;
+                    }
                     tracing::warn!(%error, "subject Memory surface publication failed");
                     return self
                         .record_failure(
@@ -788,6 +799,10 @@ fn safe_host_diagnostic(stage: &'static str, error: &SubjektivHostError) -> Stri
         SubjektivHostError::Conflict { .. } => "conflict",
         SubjektivHostError::InvalidArgument(_) => "invalid_argument",
         SubjektivHostError::PermissionDenied(_) => "permission_denied",
+        SubjektivHostError::OperationPreflight { .. } => "authorization_preflight",
+        SubjektivHostError::OperationResponse { reason, .. } => reason,
+        SubjektivHostError::OperationHttp(_) => "response_observation",
+        SubjektivHostError::OperationResponseMismatch => "response_mismatch",
         SubjektivHostError::Unavailable(_) => "unavailable",
     };
     format!("stage={stage} category={category}")
@@ -893,6 +908,8 @@ mod tests {
         failure_fingerprint: Mutex<Option<String>>,
         ready_snapshot: Mutex<Option<String>>,
         memory_body: Option<String>,
+        empty_memory: bool,
+        generation_id: Option<String>,
         publish_response: Mutex<Option<Result<WorkspaceResponse, WorkspaceClientError>>>,
     }
 
@@ -919,6 +936,8 @@ mod tests {
                 failure_fingerprint: Mutex::new(None),
                 ready_snapshot: Mutex::new(None),
                 memory_body: None,
+                empty_memory: false,
+                generation_id: None,
                 publish_response: Mutex::new(None),
             }
         }
@@ -940,7 +959,7 @@ mod tests {
 
         fn response(value: server_api::SubjektivMemoryBackendResponse) -> WorkspaceResponse {
             WorkspaceResponse {
-                content_type: None,
+                content_type: Some("application/json".into()),
                 status: 200,
                 body: serde_json::to_string(&value).unwrap(),
             }
@@ -974,8 +993,9 @@ mod tests {
             if request.path.ends_with("/workers/self/backend-job-result") {
                 assert!(
                     self.publish_calls.load(Ordering::SeqCst) > 0
-                        || !self.failure_reasons.lock().unwrap().is_empty(),
-                    "result must follow publication or recorded failure"
+                        || !self.failure_reasons.lock().unwrap().is_empty()
+                        || self.ready_snapshot.lock().unwrap().is_some(),
+                    "result must follow publication, recorded failure, or a current snapshot"
                 );
                 let mut results = self.job_results.lock().unwrap();
                 if let Some(body) = request.body {
@@ -998,12 +1018,19 @@ mod tests {
             match request.operation {
                 server_api::SubjektivMemoryBackendOperation::PrepareSurface(_) => {
                     let call = self.prepare_calls.fetch_add(1, Ordering::SeqCst) + 1;
-                    let mut prepared =
-                        generation(self.input_token_budget, vec![material("memory-1", 32)]);
+                    let materials = if self.empty_memory {
+                        Vec::new()
+                    } else {
+                        vec![material("memory-1", 32)]
+                    };
+                    let mut prepared = generation(self.input_token_budget, materials);
                     if let Some(body) = &self.memory_body {
                         prepared.materials[0].body_md = body.clone();
                     }
-                    prepared.generation_id = format!("generation-{call}");
+                    prepared.generation_id = self
+                        .generation_id
+                        .clone()
+                        .unwrap_or_else(|| format!("generation-{call}"));
                     prepared.memory_fingerprint = self.fingerprint(call);
                     prepared.current_snapshot_id = self.ready_snapshot.lock().unwrap().clone();
                     Ok(Self::response(
@@ -1011,16 +1038,16 @@ mod tests {
                     ))
                 }
                 server_api::SubjektivMemoryBackendOperation::PublishSurface(input) => {
-                    assert_eq!(input.points.len(), 1);
+                    assert_eq!(input.points.len(), usize::from(!self.empty_memory));
                     let call = self.publish_calls.fetch_add(1, Ordering::SeqCst) + 1;
                     if let Some(response) = self.publish_response.lock().unwrap().take() {
                         return response;
                     }
                     if call <= self.conflict_count {
                         return Ok(WorkspaceResponse {
-                            content_type: None,
+                            content_type: Some("application/json".into()),
                             status: 409,
-                            body: "store generation moved".into(),
+                            body: r#"{"error":"Conflict","message":"surface generation moved","diagnostics":[{"code":"change_conflict","severity":"error","message":"surface generation moved"}]}"#.into(),
                         });
                     }
                     Ok(Self::response(
@@ -1028,7 +1055,7 @@ mod tests {
                             server_api::SubjektivSurfacePublishResponse {
                                 snapshot_id: format!("surface-{call}"),
                                 built_from_memory_fingerprint: self.fingerprint(call),
-                                empty: false,
+                                empty: input.points.is_empty(),
                             },
                         ),
                     ))
@@ -1334,30 +1361,64 @@ permission = "write"
     }
 
     #[tokio::test]
-    async fn actual_publication_errors_do_not_persist_workspace_messages() {
-        for response in [
-            Ok(WorkspaceResponse {
-                content_type: None,
-                status: 403,
-                body: format!("{SECRET_URL} {SECRET_INPUT}\0"),
-            }),
-            Err(WorkspaceClientError::Request(format!(
-                "{SECRET_URL} {SECRET_INPUT}\0"
-            ))),
+    async fn unconfirmed_publication_does_not_record_a_failure_or_expose_workspace_messages() {
+        for (response, expected) in [
+            (
+                Ok(WorkspaceResponse {
+                    content_type: None,
+                    status: 403,
+                    body: format!("{SECRET_URL} {SECRET_INPUT}\0"),
+                }),
+                "No outcome confirmed",
+            ),
+            (
+                Err(WorkspaceClientError::Request(format!(
+                    "{SECRET_URL} {SECRET_INPUT}\0"
+                ))),
+                "No outcome confirmed",
+            ),
+            (
+                Ok(WorkspaceResponse {
+                    content_type: Some("application/json".into()),
+                    status: 504,
+                    body: serde_json::json!({"error":"Gateway Timeout","message":SECRET_INPUT})
+                        .to_string(),
+                }),
+                "HTTP 504, gateway_timeout. No successful outcome confirmed",
+            ),
+            (
+                Ok(WorkspaceResponse {
+                    content_type: Some("application/json".into()),
+                    status: 500,
+                    body:
+                        serde_json::json!({"error":"Internal Server Error","message":SECRET_INPUT})
+                            .to_string(),
+                }),
+                "HTTP 500, server_error. No successful outcome confirmed",
+            ),
+            (
+                Ok(WorkspaceResponse {
+                    content_type: Some("application/json".into()),
+                    status: 403,
+                    body: serde_json::json!({"error":"Forbidden","message":SECRET_INPUT})
+                        .to_string(),
+                }),
+                "HTTP 403, permission_denied. No successful outcome confirmed",
+            ),
         ] {
             let workspace = Arc::new(SurfaceWorkspaceClient::new(0));
             *workspace.publish_response.lock().unwrap() = Some(response);
-            *workspace.failure_status.lock().unwrap() = "failed_confirmed".into();
             let outcome = test_task(workspace.clone(), Arc::new(AtomicUsize::new(0)))
                 .generate(None, BackgroundTaskCancellation::default(), None)
                 .await
-                .unwrap();
-            assert_eq!(outcome["reason_code"], "publish_failed");
-            let details = workspace.failure_details.lock().unwrap();
-            let detail = details[0].as_deref().unwrap();
-            assert!(detail.starts_with("stage=publish category="));
-            assert!(!detail.contains("sentinel"));
-            assert!(!detail.contains("https://"));
+                .unwrap_err();
+            let detail = outcome.to_string();
+            assert!(detail.contains(expected), "{detail}");
+            assert!(!detail.contains(SECRET_URL));
+            assert!(!detail.contains(SECRET_INPUT));
+            assert_eq!(workspace.prepare_calls.load(Ordering::SeqCst), 1);
+            assert_eq!(workspace.publish_calls.load(Ordering::SeqCst), 1);
+            assert!(workspace.failure_details.lock().unwrap().is_empty());
         }
     }
 
@@ -1682,6 +1743,56 @@ permission = "write"
     }
 
     #[tokio::test]
+    async fn contradictory_error_envelopes_cannot_rebuild_or_fail_a_surface() {
+        let conflict = |code: &str| {
+            serde_json::json!({
+                "error": "Conflict", "message": "synthetic-canary",
+                "diagnostics": [{"severity": "error", "code": code, "message": "synthetic-canary"}],
+            })
+        };
+        let mut wrong_status = conflict("stale_cursor");
+        wrong_status["error"] = serde_json::json!("Service Unavailable");
+        let mut mixed_review = conflict("change_conflict");
+        mixed_review["review_attempt"] = serde_json::json!({
+            "request_event_id": "synthetic-canary", "subject_ref": "synthetic-canary",
+            "verdict": {"state": "not_saved"}, "grant": "issued",
+            "snapshot": "current", "next_action": "correct_input_or_continue_review",
+        });
+        let mut mixed_failure = conflict("change_conflict");
+        mixed_failure["failure"] = serde_json::json!("synthetic-canary");
+        for (status, body, reason) in [
+            (409, conflict("stale_cursor"), "contract was unsupported"),
+            (
+                409,
+                conflict("candidate_decision_conflict"),
+                "contract was unsupported",
+            ),
+            (503, wrong_status, "contract was unsupported"),
+            (409, mixed_review, "contract was unsupported"),
+            (409, mixed_failure, "contract was unsupported"),
+        ] {
+            let workspace = Arc::new(SurfaceWorkspaceClient::new(0));
+            *workspace.publish_response.lock().unwrap() = Some(Ok(WorkspaceResponse {
+                status,
+                content_type: Some("application/json".into()),
+                body: body.to_string(),
+            }));
+            let editor_calls = Arc::new(AtomicUsize::new(0));
+            let error = test_task(workspace.clone(), editor_calls.clone())
+                .generate(None, BackgroundTaskCancellation::default(), None)
+                .await
+                .unwrap_err();
+            assert!(error.to_string().contains("No outcome confirmed"));
+            assert!(error.to_string().contains(reason));
+            assert!(!error.to_string().contains("synthetic-canary"));
+            assert_eq!(workspace.prepare_calls.load(Ordering::SeqCst), 1);
+            assert_eq!(workspace.publish_calls.load(Ordering::SeqCst), 1);
+            assert_eq!(editor_calls.load(Ordering::SeqCst), 2);
+            assert!(workspace.failure_reasons.lock().unwrap().is_empty());
+        }
+    }
+
+    #[tokio::test]
     async fn lifecycle_bounds_conflict_retries_and_records_terminal_failure() {
         let workspace = Arc::new(SurfaceWorkspaceClient::new(MAX_GENERATION_ATTEMPTS));
         let editor_calls = Arc::new(AtomicUsize::new(0));
@@ -1795,6 +1906,75 @@ permission = "write"
     }
 
     #[tokio::test]
+    async fn job_submits_only_publication_bound_to_the_prepared_fingerprint() {
+        for (fingerprint, snapshot_id, extra, expected) in [
+            ("memory-set-1", "surface-1", None, true),
+            (
+                "synthetic-fingerprint-canary",
+                "synthetic-snapshot-canary",
+                None,
+                false,
+            ),
+            ("memory-set-1", "", None, false),
+            ("memory-set-1", "surface-1", Some("review_attempt"), false),
+            ("memory-set-1", "surface-1", Some("failure"), false),
+            ("memory-set-1", "surface-1", Some("diagnostics"), false),
+        ] {
+            let workspace = Arc::new(SurfaceWorkspaceClient::new(0));
+            let mut response = SurfaceWorkspaceClient::response(
+                server_api::SubjektivMemoryBackendResponse::SurfacePublished(
+                    server_api::SubjektivSurfacePublishResponse {
+                        snapshot_id: snapshot_id.into(),
+                        built_from_memory_fingerprint: fingerprint.into(),
+                        empty: false,
+                    },
+                ),
+            );
+            if let Some(field) = extra {
+                response.body =
+                    crate::subjektiv::mixed_memory_success_fixture(&response.body, field);
+            }
+            *workspace.publish_response.lock().unwrap() = Some(Ok(response));
+            let lifecycle = SubjektivSurfaceLifecycleFeature {
+                task: test_task(workspace.clone(), Arc::new(AtomicUsize::new(0))),
+            };
+            let mut pending = Vec::new();
+            let mut hooks = crate::hook::HookRegistryBuilder::default();
+            FeatureRegistryBuilder::new()
+                .with_module(
+                    crate::feature::builtin::backend_job_result::fixture(
+                        workspace.clone(),
+                        workspace.seal.path(),
+                    )
+                    .with_surface(lifecycle),
+                )
+                .install_into_pending(&mut pending, &mut hooks);
+            let (_, tool) = pending.remove(0)();
+            let result = tool
+                .execute(
+                    r#"{"result":{"subject_id":"subject-1","candidate_ids":["candidate-1"]}}"#,
+                    agen::tool::ToolExecutionContext::direct(),
+                )
+                .await;
+            if expected {
+                result.unwrap();
+                assert_eq!(
+                    workspace.job_results.lock().unwrap()[0]["result"]["surface"]["memory_fingerprint"],
+                    fingerprint
+                );
+            } else {
+                let error = result.unwrap_err().to_string();
+                assert!(error.contains("No outcome confirmed"));
+                assert!(!error.contains("-canary"));
+                assert!(workspace.job_results.lock().unwrap().is_empty());
+            }
+            assert_eq!(workspace.prepare_calls.load(Ordering::SeqCst), 1);
+            assert_eq!(workspace.publish_calls.load(Ordering::SeqCst), 1);
+            assert!(workspace.failure_reasons.lock().unwrap().is_empty());
+        }
+    }
+
+    #[tokio::test]
     async fn job_uses_backend_confirmed_current_surface_without_regeneration() {
         let workspace = Arc::new(SurfaceWorkspaceClient::new(0));
         *workspace.ready_snapshot.lock().unwrap() = Some("already-current".into());
@@ -1895,6 +2075,13 @@ permission = "write"
         assert!(workspace.failure_reasons.lock().unwrap().is_empty());
     }
     fn job_result_tool(workspace: Arc<SurfaceWorkspaceClient>) -> Arc<dyn agen::tool::Tool> {
+        job_result_tool_with_editor_calls(workspace, Arc::new(AtomicUsize::new(0)))
+    }
+
+    fn job_result_tool_with_editor_calls(
+        workspace: Arc<SurfaceWorkspaceClient>,
+        editor_calls: Arc<AtomicUsize>,
+    ) -> Arc<dyn agen::tool::Tool> {
         *workspace.failure_status.lock().unwrap() = "failed_confirmed".into();
         let mut pending = Vec::new();
         let mut hooks = crate::hook::HookRegistryBuilder::default();
@@ -1905,11 +2092,97 @@ permission = "write"
                     workspace.seal.path(),
                 )
                 .with_surface(SubjektivSurfaceLifecycleFeature {
-                    task: test_task(workspace, Arc::new(AtomicUsize::new(0))),
+                    task: test_task(workspace, editor_calls),
                 }),
             )
             .install_into_pending(&mut pending, &mut hooks);
         pending.remove(0)().1
+    }
+
+    #[tokio::test]
+    async fn job_requires_usable_surface_preparation_references() {
+        for (generation_id, fingerprint, snapshot_id, expected) in [
+            ("generation-1", "memory-set-1", "surface-current", true),
+            ("", "memory-set-1", "surface-current", false),
+            (" ", "memory-set-1", "surface-current", false),
+            ("generation-1", "", "surface-current", false),
+            ("generation-1", " ", "surface-current", false),
+            ("generation-1", "memory-set-1", "", false),
+            ("generation-1", "memory-set-1", " ", false),
+        ] {
+            let workspace = Arc::new(SurfaceWorkspaceClient {
+                generation_id: Some(generation_id.into()),
+                ..SurfaceWorkspaceClient::new(0)
+            });
+            *workspace.current_fingerprint.lock().unwrap() = Some(fingerprint.into());
+            *workspace.ready_snapshot.lock().unwrap() = Some(snapshot_id.into());
+            let editor_calls = Arc::new(AtomicUsize::new(0));
+            let tool = job_result_tool_with_editor_calls(workspace.clone(), editor_calls.clone());
+            let result = tool
+                .execute(CORRECT_RESULT, agen::tool::ToolExecutionContext::direct())
+                .await;
+            let results = workspace.job_results.lock().unwrap();
+            if expected {
+                result.unwrap();
+                assert_eq!(results.len(), 1);
+                assert_eq!(results[0]["result"]["surface"]["snapshot_id"], snapshot_id);
+            } else {
+                assert!(
+                    result
+                        .unwrap_err()
+                        .to_string()
+                        .contains("No outcome confirmed")
+                );
+                assert!(results.is_empty());
+            }
+            assert_eq!(workspace.prepare_calls.load(Ordering::SeqCst), 1);
+            assert_eq!(editor_calls.load(Ordering::SeqCst), 0);
+            assert_eq!(workspace.publish_calls.load(Ordering::SeqCst), 0);
+            assert!(workspace.failure_reasons.lock().unwrap().is_empty());
+        }
+    }
+
+    #[tokio::test]
+    async fn job_requires_publication_empty_flag_to_match_submitted_points() {
+        for empty_memory in [false, true] {
+            for empty in [false, true] {
+                let workspace = Arc::new(SurfaceWorkspaceClient {
+                    empty_memory,
+                    ..SurfaceWorkspaceClient::new(0)
+                });
+                *workspace.publish_response.lock().unwrap() =
+                    Some(Ok(SurfaceWorkspaceClient::response(
+                        server_api::SubjektivMemoryBackendResponse::SurfacePublished(
+                            server_api::SubjektivSurfacePublishResponse {
+                                snapshot_id: "surface-1".into(),
+                                built_from_memory_fingerprint: "memory-set-1".into(),
+                                empty,
+                            },
+                        ),
+                    )));
+                let tool = job_result_tool(workspace.clone());
+                let result = tool
+                    .execute(CORRECT_RESULT, agen::tool::ToolExecutionContext::direct())
+                    .await;
+                let results = workspace.job_results.lock().unwrap();
+                if empty == empty_memory {
+                    result.unwrap();
+                    assert_eq!(results.len(), 1);
+                    assert_eq!(results[0]["result"]["surface"]["snapshot_id"], "surface-1");
+                } else {
+                    assert!(
+                        result
+                            .unwrap_err()
+                            .to_string()
+                            .contains("No outcome confirmed")
+                    );
+                    assert!(results.is_empty());
+                }
+                assert_eq!(workspace.prepare_calls.load(Ordering::SeqCst), 1);
+                assert_eq!(workspace.publish_calls.load(Ordering::SeqCst), 1);
+                assert!(workspace.failure_reasons.lock().unwrap().is_empty());
+            }
+        }
     }
 
     const CORRECT_RESULT: &str =

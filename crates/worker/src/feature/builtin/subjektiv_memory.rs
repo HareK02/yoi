@@ -992,7 +992,7 @@ mod tests {
                 ));
             };
             Ok(WorkspaceResponse {
-                content_type: None,
+                content_type: Some("application/json".into()),
                 status: 200,
                 body: serde_json::to_string(&SubjektivMemoryBackendResponse::ReceiptStatus(
                     server_api::SubjektivMemoryReceiptStatusResponse {
@@ -1034,7 +1034,7 @@ mod tests {
                 return Ok(response);
             }
             Ok(WorkspaceResponse {
-                content_type: None,
+                content_type: Some("application/json".into()),
                 status: 409,
                 body: serde_json::to_string(&server_api::RepositoryApiError::new(
                     409,
@@ -1085,7 +1085,7 @@ mod tests {
                 SubjektivMemoryBackendOperation::Read(_)
             ));
             Ok(WorkspaceResponse {
-                content_type: None,
+                content_type: Some("application/json".into()),
                 status: 200,
                 body: serde_json::to_string(&SubjektivMemoryBackendResponse::Read(self.0.clone()))
                     .unwrap(),
@@ -1099,6 +1099,8 @@ mod tests {
         requests: Mutex<Vec<WorkspaceRequest>>,
         staged: Mutex<HashSet<String>>,
         fail_stages: AtomicUsize,
+        receipt_override: Mutex<Option<(SubjektivMemoryReceiptStatus, Option<String>)>>,
+        receipt_envelope_field: Mutex<Option<&'static str>>,
     }
 
     impl WorkspaceClient for RecordingWorkspaceClient {
@@ -1135,15 +1137,26 @@ mod tests {
             let response = match request.operation {
                 SubjektivMemoryBackendOperation::ReceiptStatus(input) => {
                     let staged = self.staged.lock().unwrap().contains(&input.receipt_id);
+                    let (status, candidate_id) = self
+                        .receipt_override
+                        .lock()
+                        .unwrap()
+                        .take()
+                        .unwrap_or_else(|| {
+                            if staged {
+                                (
+                                    SubjektivMemoryReceiptStatus::Staged,
+                                    Some(input.receipt_id.clone()),
+                                )
+                            } else {
+                                (SubjektivMemoryReceiptStatus::Missing, None)
+                            }
+                        });
                     SubjektivMemoryBackendResponse::ReceiptStatus(
                         server_api::SubjektivMemoryReceiptStatusResponse {
-                            receipt_id: input.receipt_id.clone(),
-                            status: if staged {
-                                SubjektivMemoryReceiptStatus::Staged
-                            } else {
-                                SubjektivMemoryReceiptStatus::Missing
-                            },
-                            candidate_id: staged.then_some(input.receipt_id),
+                            receipt_id: input.receipt_id,
+                            status,
+                            candidate_id,
                         },
                     )
                 }
@@ -1173,10 +1186,18 @@ mod tests {
                 }
                 other => panic!("unexpected test operation: {other:?}"),
             };
+            let mut body = serde_json::to_string(&response).unwrap();
+            if let Some(field) = self.receipt_envelope_field.lock().unwrap().take() {
+                assert!(matches!(
+                    response,
+                    SubjektivMemoryBackendResponse::ReceiptStatus(_)
+                ));
+                body = crate::subjektiv::mixed_memory_success_fixture(&body, field);
+            }
             Ok(WorkspaceResponse {
-                content_type: None,
+                content_type: Some("application/json".into()),
                 status: 200,
-                body: serde_json::to_string(&response).unwrap(),
+                body,
             })
         }
     }
@@ -1370,8 +1391,12 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn backend_conflict_discriminants_survive_as_structured_tool_output() {
-        for code in ["change_conflict", "stale_cursor"] {
+    async fn query_exposes_only_the_conflict_for_a_supplied_cursor() {
+        for (code, input, allowed) in [
+            ("stale_cursor", r#"{"cursor":"cursor-fixture"}"#, true),
+            ("stale_cursor", "{}", false),
+            ("change_conflict", r#"{"cursor":"cursor-fixture"}"#, false),
+        ] {
             let tool = SubjektivReadTool {
                 state: SubjektivMemoryState {
                     host: crate::subjektiv::test_connection(Arc::new(ConflictWorkspaceClient(
@@ -1381,10 +1406,16 @@ mod tests {
                 },
                 operation: ReadOperation::Query,
             };
-            let output = tool
-                .execute("{}", ToolExecutionContext::new("call", "batch", 0))
-                .await
-                .unwrap();
+            let result = tool
+                .execute(input, ToolExecutionContext::new("call", "batch", 0))
+                .await;
+            if !allowed {
+                let error = result.unwrap_err();
+                assert!(error.to_string().contains("No outcome confirmed"));
+                assert!(!error.to_string().contains(code));
+                continue;
+            }
+            let output = result.unwrap();
             let value: serde_json::Value =
                 serde_json::from_str(output.content.as_deref().unwrap()).unwrap();
             assert_eq!(value["status"], "error");
@@ -1648,6 +1679,48 @@ mod tests {
                 .status,
             SubjektivMemoryReceiptStatus::PendingCommit
         );
+
+        for (status, wrong_candidate) in [
+            (
+                SubjektivMemoryReceiptStatus::Missing,
+                Some("synthetic-private-candidate"),
+            ),
+            (SubjektivMemoryReceiptStatus::PendingCommit, None),
+            (SubjektivMemoryReceiptStatus::Staged, None),
+            (
+                SubjektivMemoryReceiptStatus::Staged,
+                Some("synthetic-private-candidate"),
+            ),
+        ] {
+            *client.receipt_override.lock().unwrap() =
+                Some((status, wrong_candidate.map(str::to_owned)));
+            client.requests.lock().unwrap().clear();
+            let error = replay_pending_committed_memory(&state).unwrap_err();
+            assert!(error.to_string().contains("No outcome confirmed"));
+            assert!(!format!("{error:?} {error}").contains("synthetic-private-candidate"));
+            let requests = client.requests.lock().unwrap();
+            let [only] = requests.as_slice() else {
+                panic!("receipt failure must not stage")
+            };
+            let request: SubjektivMemoryBackendRequest =
+                serde_json::from_str(only.body.as_deref().unwrap()).unwrap();
+            assert!(matches!(
+                request.operation,
+                SubjektivMemoryBackendOperation::ReceiptStatus(_)
+            ));
+        }
+        for field in ["review_attempt", "failure", "diagnostics"] {
+            *client.receipt_envelope_field.lock().unwrap() = Some(field);
+            client.requests.lock().unwrap().clear();
+            let error = replay_pending_committed_memory(&state)
+                .unwrap_err()
+                .to_string();
+            assert!(error.contains("No outcome confirmed"));
+            assert!(!error.contains("synthetic-canary"));
+            assert_eq!(client.requests.lock().unwrap().len(), 1);
+            assert!(client.staged.lock().unwrap().is_empty());
+        }
+        client.requests.lock().unwrap().clear();
 
         PendingRetryHook {
             state: state.clone(),

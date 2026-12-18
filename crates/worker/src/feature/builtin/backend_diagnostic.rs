@@ -115,6 +115,7 @@ impl Diagnostic {
                 WorkspaceClientError::Unavailable(_) => Reason::TransportUnavailable,
                 WorkspaceClientError::InvalidPath(_) => Reason::InvalidPath,
                 WorkspaceClientError::ResponseTooLarge { .. }
+                | WorkspaceClientError::Http(_)
                 | WorkspaceClientError::InvalidResponseEncoding { .. }
                 | WorkspaceClientError::ResponseInterrupted { .. }
                 | WorkspaceClientError::Request(_) => Reason::Communication,
