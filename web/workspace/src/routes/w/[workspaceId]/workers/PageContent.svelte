@@ -164,6 +164,11 @@
     }
   }
 
+  function invalidateCleanupPlans(): void {
+    cleanupPlans = {};
+    ++cleanupEpoch;
+  }
+
   async function refreshAfterWorkerAction(action: CleanupRefreshAction, runtimeId: string, scope: ReturnType<typeof actionScope>): Promise<void> {
     // The next accepted catalog observation owns the plan GET, even if the
     // subscription replaces the catalog GET started here.
@@ -225,8 +230,7 @@
     if (catalogAccessDenied || busyAction) return;
     const scope = workerActionScope();
     busyAction = { workerKey: workerKey(worker), kind: 'pin' };
-    cleanupPlans = {};
-    ++cleanupEpoch;
+    invalidateCleanupPlans();
     try {
       let result;
       try {
@@ -243,6 +247,7 @@
           if (!scope.isCurrent()) return;
           const legacyRejection = failure.kind === 'legacy_status' && (failure.status === 404 || failure.status === 409);
           if (legacyRejection || (failure.kind === 'diagnostic' && failure.code === 'host_authorization_denied')) {
+            invalidateCleanupPlans();
             notifyWorkerAction('error', `${worker.resource_key}: ${describeHttpFailure(failure, 'Worker pin')}`, { title: 'Worker pin change rejected' });
             return;
           }
@@ -254,11 +259,13 @@
         }
       } catch {
         if (scope.isCurrent()) {
+          invalidateCleanupPlans();
           notifyWorkerAction('error', `${worker.resource_key}: Reload Workers to check the current state. Do not repeat the pin change to verify it.`, { title: 'Worker pin change unconfirmed' });
         }
         return;
       }
       if (!scope.isCurrent()) return;
+      invalidateCleanupPlans();
       const title = result.pinned ? 'Worker pinned' : 'Worker unpinned';
       notifyWorkerAction('info', `${worker.resource_key}: ${title}. The list updates separately.`, { title });
       await refreshAfterWorkerAction('pin', worker.runtime_id, scope);
@@ -290,16 +297,19 @@
     if (catalogAccessDenied || !plan || busyAction || !canDeleteCandidate(worker, candidate) || cleanupCandidate(worker) !== candidate) return;
     const scope = workerActionScope();
     busyAction = { workerKey: workerKey(worker), kind: 'delete' };
-    cleanupPlans = {};
-    ++cleanupEpoch;
+    invalidateCleanupPlans();
     try {
       const outcome = await executeWorkerDeletion(scope.workspaceId, worker, plan, candidate);
       if (!scope.isCurrent()) return;
+      // A subscription can have fetched or installed a plan during the command.
+      // Only observations after this result may restore cleanup eligibility.
+      invalidateCleanupPlans();
       notifyWorkerDeletion(outcome, worker.resource_key, notifyWorkerAction);
       if ('status' in outcome) return;
       await refreshAfterWorkerAction('delete', worker.runtime_id, scope);
     } catch (error) {
       if (!scope.isCurrent()) return;
+      invalidateCleanupPlans();
       const notice = deletionErrorNotice(error, worker.resource_key);
       notifyWorkerAction('error', notice.message, { title: notice.title });
     } finally {

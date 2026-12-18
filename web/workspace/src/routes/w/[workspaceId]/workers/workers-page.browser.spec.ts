@@ -27,6 +27,7 @@ import {
 } from "#lib/workspace/alerts/store.ts";
 import { canDeleteSidebarWorker } from "#lib/workspace/sidebar/worker-actions.ts";
 import {
+  cleanupConflict,
   deletionCases,
   deletionResponse,
   removalConflictProblem,
@@ -1223,6 +1224,69 @@ test.each(["deleted", "lost", "rejected", "not_started", "unknown"])(
     }
   },
 );
+
+test.each([
+  ["stale deletion", "before"], ["stale deletion", "after"],
+  ["lost deletion", "after"], ["lost pin", "after"], ["successful deletion", "after"],
+] as const)("%s fences plan observations arriving %s its response", async (scenario, arrival) => {
+  const store = catalog();
+  const item = worker({ pinned: false, retention_state: "normal" });
+  const old = plan();
+  const fresh = plan("fresh");
+  const response = deferred<Response | null>();
+  const stale = deferred<Response>();
+  let reads = 0;
+  const request = vi.fn(async (url: RequestInfo | URL, _init?: RequestInit) => {
+    if (String(url).endsWith("/cleanup-plan")) {
+      if (++reads === 1) return Response.json(old);
+      if (reads === 2) return stale.promise;
+      return Response.json(fresh);
+    }
+    const received = await response.promise;
+    if (received === null) throw new Error("synthetic transport failure");
+    return received;
+  });
+  vi.stubGlobal("fetch", request);
+  render(WorkspaceAlerts);
+  render(WorkersPage, { data: data("page-test", item) });
+  publish(store, [item]);
+  await screen.findByRole("button", { name: "Delete Catalog worker" });
+  await fireEvent.click(screen.getByRole("button", { name: scenario === "lost pin" ? "Pin Catalog worker" : "Delete Catalog worker" }));
+  publish(store, [item]); // A normal subscription refresh arrives while the command is outstanding.
+  await waitFor(() => expect(reads).toBe(2));
+  if (arrival === "before") {
+    stale.resolve(Response.json(old));
+    const busyDelete = await screen.findByRole<HTMLButtonElement>("button", { name: "Delete Catalog worker" });
+    expect(busyDelete.disabled).toBe(true);
+  }
+  if (scenario === "successful deletion") {
+    shared.refresh.mockImplementationOnce(async () => publish(store, [item]));
+    response.resolve(Response.json({
+      workspace_id: "page-test", runtime_id: "runtime-a", executed_at: old.generated_at,
+      results: [{ target_id: old.workers[0].target_id, action: "worker_delete", status: "deleted", message: "" }],
+      plan_after: old, diagnostics: [],
+    }));
+    await screen.findByText("Worker deleted");
+    const action = await screen.findByRole<HTMLButtonElement>("button", { name: "Delete Catalog worker" });
+    await waitFor(() => expect(action.disabled).toBe(false));
+    expect(reads).toBe(3);
+  } else {
+    response.resolve(scenario === "stale deletion" ? Response.json(cleanupConflict(), { status: 409 }) : null);
+    const title = scenario === "stale deletion" ? "Worker deletion rejected"
+      : scenario === "lost deletion" ? "Worker deletion unconfirmed" : "Worker pin change unconfirmed";
+    await screen.findByText(title);
+    if (arrival === "after") stale.resolve(Response.json(old));
+    await new Promise((done) => setTimeout(done, 0));
+    expect(screen.queryByRole("button", { name: "Delete Catalog worker" })).toBeNull();
+    expect(shared.refresh).not.toHaveBeenCalled();
+    expect(reads).toBe(2);
+    publish(store, [item]); // An independently triggered new observation restores current eligibility.
+    await screen.findByRole("button", { name: "Delete Catalog worker" });
+    expect(reads).toBe(3);
+  }
+  stale.resolve(Response.json(old));
+  expect(request.mock.calls.filter(([, init]) => init?.method === (scenario === "lost pin" ? "PUT" : "POST"))).toHaveLength(1);
+});
 
 test("Delete remains confirmed when only the subsequent cleanup-plan GET fails", async () => {
   const store = catalog();
