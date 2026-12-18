@@ -3247,7 +3247,7 @@ impl SqliteTicketBackend {
     ) -> Result<TicketRelationView> {
         let relations = self.all_relations(conn)?;
         let states = self.state_index(conn)?;
-        Ok(relation_view_from_records(meta, &relations, &states))
+        Ok(relation_view_from_records(&meta.id, &relations, &states))
     }
 }
 
@@ -4078,14 +4078,15 @@ fn transitive_dependency_blockers(
     Ok(blockers.into_values().collect())
 }
 
-fn relation_view_from_records(
-    meta: &TicketMeta,
+/// Derive inverses, blockers and notices from forward relations and current case states.
+pub fn relation_view_from_records(
+    ticket_id: &str,
     records: &[TicketRelation],
     states: &HashMap<String, TicketState>,
 ) -> TicketRelationView {
     let mut view = TicketRelationView::default();
     for relation in records {
-        if relation.ticket_id == meta.id {
+        if relation.ticket_id == ticket_id {
             view.outgoing.push(relation.clone());
             if relation.kind == TicketRelationKind::DependsOn {
                 let state = states
@@ -4106,7 +4107,7 @@ fn relation_view_from_records(
                 view.notices.push(notice);
             }
         }
-        if relation.target == meta.id {
+        if relation.target == ticket_id {
             view.incoming.push(DerivedTicketRelation {
                 source_ticket: relation.ticket_id.clone(),
                 inverse_kind: relation_inverse_kind(relation.kind).to_string(),

@@ -748,7 +748,7 @@ async fn v2_ticket_upgrade_preserves_workspace_and_rolls_back_late_ddl_failure()
         "INSERT INTO accounts VALUES ('owner','user','v2-owner','Owner','1','1');
          INSERT INTO workspaces VALUES ('existing','Retained Workspace','active','1','1','owner');
          INSERT INTO workspace_resource_key_counters VALUES ('existing','ticket',1);
-         CREATE TABLE typed_ticket_service_outbox (fixture_blocker BOOL);",
+         CREATE TABLE workspace_tags (fixture_blocker BOOL);",
     )
     .await
     .unwrap();
@@ -773,9 +773,7 @@ async fn v2_ticket_upgrade_preserves_workspace_and_rolls_back_late_ddl_failure()
     };
     assert!(matches!(open().await, Err(Error::DbExecutorUnavailable)));
     assert_eq!(observe().await, (2, false, 1));
-    db.batch_execute("DROP TABLE typed_ticket_service_outbox")
-        .await
-        .unwrap();
+    db.batch_execute("DROP TABLE workspace_tags").await.unwrap();
     let catalog = open().await.unwrap();
     assert_eq!(observe().await, (3, true, 1));
     assert_eq!(

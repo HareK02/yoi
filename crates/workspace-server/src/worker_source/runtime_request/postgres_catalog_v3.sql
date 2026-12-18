@@ -131,3 +131,72 @@ CREATE TABLE typed_ticket_service_outbox (
     causation_id TEXT NOT NULL CHECK (octet_length(causation_id) BETWEEN 1 AND 512)
 );
 CREATE INDEX typed_ticket_service_outbox_workspace_sequence ON typed_ticket_service_outbox(workspace_id, sequence);
+
+-- Ticket-owned sources used by detail. Keep the forward relation only;
+-- inverses, blockers and notices are projections, not persisted facts.
+CREATE TABLE typed_ticket_relations (
+    workspace_id TEXT NOT NULL,
+    ticket_id TEXT COLLATE "C" NOT NULL,
+    kind TEXT NOT NULL CHECK (kind IN ('depends_on', 'blocks', 'related', 'supersedes', 'duplicate_of')),
+    target TEXT COLLATE "C" NOT NULL,
+    note TEXT,
+    author TEXT NOT NULL,
+    at TEXT NOT NULL,
+    PRIMARY KEY (workspace_id, ticket_id, kind, target),
+    FOREIGN KEY (workspace_id, ticket_id) REFERENCES typed_tickets ON DELETE CASCADE
+);
+CREATE INDEX typed_ticket_relations_workspace_target_kind ON typed_ticket_relations(workspace_id, target, kind, ticket_id);
+
+CREATE TABLE typed_ticket_parent_links (
+    workspace_id TEXT NOT NULL,
+    ticket_id TEXT COLLATE "C" NOT NULL,
+    parent_ticket_id TEXT COLLATE "C",
+    last_operation_key TEXT NOT NULL CHECK (length(last_operation_key) > 0),
+    PRIMARY KEY (workspace_id, ticket_id),
+    FOREIGN KEY (workspace_id, ticket_id) REFERENCES typed_tickets ON DELETE CASCADE,
+    FOREIGN KEY (workspace_id, parent_ticket_id) REFERENCES typed_tickets (workspace_id, ticket_id),
+    CHECK (parent_ticket_id IS NULL OR parent_ticket_id <> ticket_id)
+);
+CREATE INDEX typed_ticket_parent_links_children ON typed_ticket_parent_links(workspace_id, parent_ticket_id, ticket_id);
+
+CREATE TABLE workspace_tags (
+    workspace_id TEXT NOT NULL REFERENCES workspaces ON DELETE CASCADE,
+    tag_id TEXT COLLATE "C" NOT NULL,
+    name TEXT NOT NULL,
+    normalized_name TEXT COLLATE "C" NOT NULL,
+    last_operation_key TEXT NOT NULL,
+    deleted BOOLEAN NOT NULL,
+    PRIMARY KEY (workspace_id, tag_id)
+);
+CREATE UNIQUE INDEX workspace_tags_active_name ON workspace_tags(workspace_id, normalized_name) WHERE NOT deleted;
+
+CREATE TABLE typed_ticket_tags (
+    workspace_id TEXT NOT NULL,
+    ticket_id TEXT COLLATE "C" NOT NULL,
+    tag_id TEXT COLLATE "C" NOT NULL,
+    PRIMARY KEY (workspace_id, ticket_id, tag_id),
+    FOREIGN KEY (workspace_id, ticket_id) REFERENCES typed_tickets ON DELETE CASCADE,
+    FOREIGN KEY (workspace_id, tag_id) REFERENCES workspace_tags ON DELETE RESTRICT
+);
+CREATE INDEX typed_ticket_tags_workspace_tag ON typed_ticket_tags(workspace_id, tag_id, ticket_id);
+
+CREATE TABLE typed_ticket_event_references (
+    workspace_id TEXT NOT NULL,
+    ticket_id TEXT COLLATE "C" NOT NULL,
+    event_index BIGINT NOT NULL,
+    ordinal BIGINT NOT NULL,
+    kind TEXT NOT NULL,
+    target TEXT NOT NULL,
+    PRIMARY KEY (workspace_id, ticket_id, event_index, ordinal),
+    FOREIGN KEY (workspace_id, ticket_id, event_index) REFERENCES typed_ticket_events ON DELETE CASCADE
+);
+
+-- These are the bytes owned by the shared Ticket store, not Workdir files.
+CREATE TABLE typed_ticket_artifacts (
+    workspace_id TEXT NOT NULL,
+    ticket_id TEXT COLLATE "C" NOT NULL,
+    relative_path TEXT COLLATE "C" NOT NULL,
+    content BYTEA NOT NULL,
+    PRIMARY KEY (workspace_id, ticket_id, relative_path),
+    FOREIGN KEY (workspace_id, ticket_id) REFERENCES typed_tickets ON DELETE CASCADE
+);

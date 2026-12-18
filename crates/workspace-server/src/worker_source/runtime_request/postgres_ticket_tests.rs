@@ -382,3 +382,170 @@ async fn ticket_core_reopens_with_current_workspace_scope_and_persisted_initial_
     ));
     pg.stop();
 }
+
+#[tokio::test]
+#[ignore = "requires the pinned PostgreSQL 17 distribution; run via nix shell .#postgresql-test"]
+async fn ticket_graph_reopens_from_forward_relations_parent_observation_and_active_tags() {
+    let mut pg = PgFixture::start().await;
+    let config = pg.config();
+    let catalog = catalog(&config).await;
+    let db = connect(&config).await;
+    let actor = seed(&db.client).await;
+    let subject = catalog
+        .create_ticket(A, &actor, NewTicket::new("Subject"))
+        .await
+        .unwrap();
+    let blocker = catalog
+        .create_ticket(A, &actor, NewTicket::new("Blocker"))
+        .await
+        .unwrap();
+    let parent = catalog
+        .create_ticket(A, &actor, new_closed())
+        .await
+        .unwrap();
+    let other = catalog
+        .create_ticket(B, &actor, NewTicket::new("Unrelated Workspace"))
+        .await
+        .unwrap();
+    let empty = catalog
+        .read_ticket_core(A, &actor, &subject.id)
+        .await
+        .unwrap();
+    assert_eq!(
+        empty.parent_link.observation,
+        ticket::TicketParentObservation::default()
+    );
+    assert!(empty.parent_link.parent.is_none());
+    assert!(empty.tags.is_empty());
+    assert!(empty.relations().outgoing.is_empty());
+    assert!(empty.initial_post.references.is_empty());
+    assert!(empty.artifacts.is_empty());
+
+    // Populate the canonical source rows, not a browser detail receipt. Public
+    // writes for these features remain outside the create/read slice.
+    db.client
+        .execute(
+            "INSERT INTO typed_ticket_relations VALUES
+            ($1,$2,'depends_on',$3,'Open prerequisite','fixture',$5),
+            ($1,$4,'related',$2,'Parent relation','fixture',$5)",
+            &[&A, &subject.id, &blocker.id, &parent.id, &AT],
+        )
+        .await
+        .unwrap();
+    db.client
+        .execute(
+            "INSERT INTO typed_ticket_parent_links VALUES ($1,$2,$3,'parent-set')",
+            &[&A, &subject.id, &parent.id],
+        )
+        .await
+        .unwrap();
+    db.client
+        .batch_execute(
+            "INSERT INTO workspace_tags VALUES
+            ('ticket-a','tag-1','Visible tag','visible tag','tag-rename',FALSE),
+            ('ticket-a','tag-2','Deleted tag','deleted tag','tag-delete',TRUE),
+            ('ticket-b','tag-1','Other workspace tag','other workspace tag','tag-create-b',FALSE)",
+        )
+        .await
+        .unwrap();
+    db.client
+        .execute(
+            "INSERT INTO typed_ticket_tags VALUES ($1,$2,'tag-1'),($1,$2,'tag-2'),($3,$4,'tag-1')",
+            &[&A, &subject.id, &B, &other.id],
+        )
+        .await
+        .unwrap();
+    db.client
+        .execute(
+            "INSERT INTO typed_ticket_event_references VALUES ($1,$2,-1,0,'ticket',$3)",
+            &[&A, &subject.id, &blocker.id],
+        )
+        .await
+        .unwrap();
+    db.client
+        .execute(
+            "INSERT INTO typed_ticket_artifacts VALUES ($1,$2,'fixture.txt',decode('61','hex'))",
+            &[&A, &subject.id],
+        )
+        .await
+        .unwrap();
+    drop(catalog);
+
+    let reopened = open_catalog(&config, OpenCatalog::Existing).await;
+    let detail = reopened.read_ticket_core(A, &actor, "T-1").await.unwrap();
+    assert_eq!(detail.id, subject.id);
+    assert_eq!(detail.tags.len(), 1);
+    assert_eq!(detail.tags[0].name, "Visible tag");
+    assert_eq!(detail.tags[0].last_operation_key, "tag-rename");
+    assert_eq!(detail.artifacts, ["fixture.txt"]);
+    assert_eq!(detail.initial_post.references[0].target, blocker.id);
+    assert_eq!(
+        detail.parent_link.observation.last_operation_key.as_deref(),
+        Some("parent-set")
+    );
+    let parent_detail = detail.parent_link.parent.unwrap();
+    assert_eq!(parent_detail.id, parent.id);
+    assert_eq!(parent_detail.resource_key, "T-3");
+    assert_eq!(parent_detail.state, ticket::TicketState::Closed);
+    let shared_parent = reopened.read_ticket_core(A, &actor, "T-3").await.unwrap();
+    let ticket::TicketCaseAction::Close { reason } = &shared_parent.case_history[0].action else {
+        panic!("closed parent must have the retained judgment");
+    };
+    assert_eq!(parent_detail.closure_reason.as_ref(), Some(reason));
+    let edges = reopened
+        .read_ticket_core(A, &actor, "T-1")
+        .await
+        .unwrap()
+        .relations();
+    assert_eq!(edges.outgoing.len(), 1);
+    assert_eq!(
+        edges.outgoing[0].target_resource_key.as_deref(),
+        Some("T-2")
+    );
+    assert_eq!(edges.incoming.len(), 1);
+    assert_eq!(
+        edges.incoming[0].source_resource_key.as_deref(),
+        Some("T-3")
+    );
+    assert_eq!(edges.blockers.len(), 1);
+    assert_eq!(edges.blockers[0].blocking_ticket, blocker.id);
+    assert_eq!(edges.blockers[0].blocking_state, "open");
+    let other_detail = reopened.read_ticket_core(B, &actor, "T-1").await.unwrap();
+    assert_eq!(other_detail.id, other.id);
+    assert_eq!(other_detail.tags[0].name, "Other workspace tag");
+    assert!(other_detail.relations().blockers.is_empty());
+    assert!(other_detail.parent_link.parent.is_none());
+
+    db.client.execute(
+        "UPDATE typed_ticket_parent_links SET parent_ticket_id=NULL,last_operation_key='parent-unlink'
+         WHERE workspace_id=$1 AND ticket_id=$2", &[&A,&subject.id],
+    ).await.unwrap();
+    let unlinked = reopened.read_ticket_core(A, &actor, "T-1").await.unwrap();
+    assert!(unlinked.parent_link.parent.is_none());
+    assert_eq!(
+        unlinked
+            .parent_link
+            .observation
+            .last_operation_key
+            .as_deref(),
+        Some("parent-unlink")
+    );
+
+    db.client
+        .batch_execute("ALTER TABLE typed_ticket_relations RENAME TO fixture_unavailable_relations")
+        .await
+        .unwrap();
+    assert!(matches!(
+        reopened.read_ticket_core(A, &actor, "T-1").await,
+        Err(Error::DbExecutorUnavailable)
+    ));
+    db.client
+        .batch_execute("UPDATE workspaces SET state='deleting' WHERE workspace_id='ticket-a'")
+        .await
+        .unwrap();
+    assert!(matches!(
+        reopened.read_ticket_core(A, &actor, "T-1").await,
+        Err(Error::Ticket(TicketError::Conflict(_)))
+    ));
+    pg.stop();
+}
