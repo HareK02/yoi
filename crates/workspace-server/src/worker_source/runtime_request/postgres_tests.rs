@@ -19,13 +19,15 @@ use worker_runtime::auth::{
 
 use super::{
     RuntimeProofStorage, RuntimeRequestStoreCause,
-    postgres::{PROOF_SCHEMA, PgSession, PostgresProofStore},
+    postgres::{AUTHORITY_SCHEMA, PROOF_SCHEMA, PgSession, PostgresProofStore},
     verify_and_consume_proof,
 };
 use crate::{Error, server::ServerConfig, store::WorkspaceRecord};
 
 const LIMIT: Duration = Duration::from_secs(10);
 const WORKSPACE: &str = "synthetic-workspace";
+const OWNER: &str = "synthetic-owner";
+const OWNER_USER: &str = "synthetic-owner-user";
 const ISSUER: &str = "synthetic-runtime";
 const AUDIENCE: &str = "synthetic-server";
 const PATH: &str = "/api/runtime/v1/resources/fetch";
@@ -68,7 +70,7 @@ async fn postgres_signed_jti_is_visible_before_ticket_commit() {
 
 async fn compare_catalogs(fixture: &PgFixture) {
     let pg = fixture.config();
-    let observer = PgSession::connect(&pg).await.unwrap();
+    let observer = setup(fixture).await;
     let listen: String = observer
         .client
         .query_one("SHOW listen_addresses", &[])
@@ -77,14 +79,11 @@ async fn compare_catalogs(fixture: &PgFixture) {
         .get(0);
     assert!(listen.is_empty(), "fixture must not listen on TCP");
     observer.client.batch_execute(
-        "CREATE TABLE accounts (account_id text PRIMARY KEY);
-         CREATE TABLE workspaces (workspace_id text PRIMARY KEY);
-         CREATE TABLE tickets (id text PRIMARY KEY, content_digest text NOT NULL, state text NOT NULL, closure_key text);
+        "CREATE TABLE tickets (id text PRIMARY KEY, content_digest text NOT NULL, state text NOT NULL, closure_key text);
          CREATE TABLE ticket_history (ticket_id text NOT NULL REFERENCES tickets, operation_key text PRIMARY KEY);
          CREATE TABLE ticket_outbox (ticket_id text NOT NULL REFERENCES tickets, operation_key text PRIMARY KEY REFERENCES ticket_history);
          INSERT INTO tickets VALUES ('ticket', 'initial', 'open', NULL);",
     ).await.unwrap();
-    observer.client.batch_execute(PROOF_SCHEMA).await.unwrap();
     let identity = RuntimeIdentityMaterial::generate(ISSUER).unwrap();
     seed_binding(&observer.client, &identity.public_key).await;
     let signer = RuntimeRequestSourceSigner::from_identity(&identity);
@@ -107,7 +106,7 @@ async fn compare_catalogs(fixture: &PgFixture) {
         ".",
         WorkspaceRecord {
             workspace_id: WORKSPACE.into(),
-            owner_account_id: "owner".into(),
+            owner_account_id: OWNER.into(),
             display_name: "Synthetic".into(),
             state: "active".into(),
             created_at: "1".into(),
@@ -253,11 +252,36 @@ async fn compare_catalogs(fixture: &PgFixture) {
     );
 }
 
-async fn seed_binding(client: &Client, public_key: &str) {
+async fn seed_user(client: &Client, account: &str, user: &str) {
     client
-        .execute("INSERT INTO workspaces VALUES ($1)", &[&WORKSPACE])
+        .execute(
+            "INSERT INTO accounts (account_id, kind, handle, display_name, created_at, updated_at)
+         VALUES ($1, 'user', $1, $1, '1', '1')",
+            &[&account],
+        )
         .await
         .unwrap();
+    client
+        .execute(
+            "INSERT INTO users (user_id, account_id, handle, display_name, created_at, updated_at)
+         VALUES ($1, $2, $1, $1, '1', '1')",
+            &[&user, &account],
+        )
+        .await
+        .unwrap();
+}
+
+async fn seed_workspace(client: &Client) {
+    seed_user(client, OWNER, OWNER_USER).await;
+    client.execute(
+        "INSERT INTO workspaces (workspace_id, display_name, state, created_at, updated_at, owner_account_id)
+         VALUES ($1, 'Synthetic', 'active', '1', '1', $2)",
+        &[&WORKSPACE, &OWNER],
+    ).await.unwrap();
+}
+
+async fn seed_binding(client: &Client, public_key: &str) {
+    seed_workspace(client).await;
     client.execute(
         "INSERT INTO workspace_runtime_bindings (workspace_id, runtime_id, display_name, base_url,
              public_key, public_key_fingerprint, binding_id, authentication_mode, created_at, updated_at)
@@ -271,7 +295,7 @@ async fn setup(fixture: &PgFixture) -> PgSession {
     let observer = PgSession::connect(&fixture.config()).await.unwrap();
     observer
         .client
-        .batch_execute("CREATE TABLE accounts (account_id text PRIMARY KEY); CREATE TABLE workspaces (workspace_id text PRIMARY KEY)")
+        .batch_execute(AUTHORITY_SCHEMA)
         .await
         .unwrap();
     observer.client.batch_execute(PROOF_SCHEMA).await.unwrap();
