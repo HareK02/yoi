@@ -933,6 +933,7 @@ async fn host_overwrites_forged_result_context_and_omits_unpublished_cross_domai
             | WipOperationError::OutcomeUnknownWithFailure { message, .. } => {
                 panic!("read unknown: {message}")
             }
+            WipOperationError::ProviderNotDispatched(_) => panic!("read not dispatched"),
             WipOperationError::ExecutionFailure(output)
             | WipOperationError::Cancelled(output)
             | WipOperationError::Interrupted(output) => panic!(
