@@ -597,6 +597,7 @@ impl_openapi_schema!(
     RepositorySshConnectionProbeRequest,
     RepositorySshConnectionProbeResponse,
     ConfirmRepositorySshHostTrustRequest,
+    RepositorySshHostTrustConfirmation,
     RepositoryLogQuery,
     RepositoryLogResponse,
     HostListResponse,
@@ -3415,7 +3416,7 @@ pub trait ServerApi {
         #[path] workspace_id: String,
         #[path] repository_key: String,
         #[body] request: ConfirmRepositorySshHostTrustRequest,
-    ) -> Result<RepositorySshHostTrust, RepositoryApiError>;
+    ) -> Result<RepositorySshHostTrustConfirmation, RepositoryApiError>;
 
     #[get(
         "/api/w/{workspace_id}/repositories/{repository_key}/log",
@@ -7855,6 +7856,21 @@ pub struct ConfirmRepositorySshHostTrustRequest {
     pub runtime_id: String,
     pub host_key: String,
     pub expected_host_key_fingerprint: Option<String>,
+}
+
+/// Result of the requested Repository confirmation, not a read of current host trust.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct RepositorySshHostTrustConfirmation {
+    pub operation_id: String,
+    pub workspace_id: String,
+    pub repository_key: String,
+    pub runtime_id: String,
+    pub host_trust_id: String,
+    pub hostname: String,
+    pub port: u16,
+    pub host_key: String,
+    pub fingerprint: String,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq, JsonSchema)]
