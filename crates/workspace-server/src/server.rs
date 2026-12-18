@@ -2300,6 +2300,8 @@ pub struct WorkspaceApi {
     pub(crate) config: ServerConfig,
     pub(crate) store: Arc<dyn ControlPlaneStore>,
     config_store: Arc<crate::SqliteWorkspaceStore>,
+    #[cfg(test)]
+    flow_builtin_fixture: Option<flow::BuiltinFlowSource>,
     repository_secrets: Arc<RepositorySecretService>,
     signing_identities: WorkspaceSigningIdentityService,
     config_schema_registry: crate::config_source::WorkspaceConfigSchemaRegistry,
@@ -5730,6 +5732,8 @@ impl WorkspaceApi {
             chat_changes: tokio::sync::broadcast::channel(128).0,
             user_notification_changes: tokio::sync::broadcast::channel(128).0,
             worker_projection,
+            #[cfg(test)]
+            flow_builtin_fixture: None,
             resource_broker,
             workdir_sessions: Arc::new(Mutex::new(WorkdirSessionRegistry::default())),
             external_workdir_providers: Arc::new(Mutex::new(ExternalProviderRegistry::default())),
@@ -16703,7 +16707,13 @@ async fn scoped_resolve_flow_source(
             validate_workspace_scope(&api, &path.workspace_id)?;
             let resolved = match &request.selector {
                 flow::FlowSelector::Builtin { slug } => {
-                    let builtin = flow::builtin_flow_source(slug)
+                    let builtin = flow::builtin_flow_source(slug);
+                    #[cfg(test)]
+                    let builtin = api
+                        .flow_builtin_fixture
+                        .filter(|source| source.slug == slug)
+                        .or(builtin);
+                    let builtin = builtin
                         .ok_or_else(|| Error::InvalidRecordId(request.selector.to_string()))?;
                     let definition = builtin.compile().map_err(|error| {
                         Error::Store(format!(
@@ -40098,6 +40108,7 @@ mod tests {
     mod embedded_owned_execution_tests;
     mod external_checkout_tests;
     mod feature_initialization_connected_tests;
+    mod flow_diagnostic_tests;
     mod protocol_backpressure_tests;
     mod removal_lookup_tests;
     mod repository_http_contract_tests;
