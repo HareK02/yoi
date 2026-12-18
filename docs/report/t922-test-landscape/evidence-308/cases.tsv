@@ -5491,7 +5491,7 @@ id	p304_stdout_start_line	p305_stdout_start_line	diag_stdout_end_line	status_all
 399	13	14	25	ok	1.004518902		standalone_restore_recovers_only_a_proven_stale_lease
 399	14	13	26	ok	1.236575829		restore_migrates_disabled_memory_only_after_acquiring_its_execution_lease
 399	15	15	27	ok	2.943735594		standalone_restore_preserves_history_tasks_notifications_and_cwd_scope
-400	18	18	11	ok	0.000113032		subject_process_child
+400	3	3	11	ok	0.000113032		subject_process_child
 400	4	4	12	ok	0.926080345		operator_subject_catalog_survives_close_and_reopen
 400	5	5	13	ok	1.03019114		enabled_profile_without_subject_is_inert_and_disabled_selection_is_rejected
 400	15	12	20	ok	3.10469103		normal_extract_stages_committed_sources_and_consolidates_through_generic_job
