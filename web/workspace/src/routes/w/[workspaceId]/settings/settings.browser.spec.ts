@@ -20,9 +20,36 @@ vi.mock(
   "$app/navigation",
   () => ({ goto: vi.fn(async () => {}), invalidate: vi.fn(async () => {}) }),
 );
+const auth = vi.hoisted(() => ({
+  authentication: "fixture-session",
+  listeners: new Set<() => void>(),
+}));
+vi.mock("#lib/workspace/auth/session-state.ts", () => ({
+  browserSession: {
+    verifiedGeneration: 0,
+    get snapshot() {
+      return {
+        kind: "ready",
+        value: { authentication_reference: auth.authentication },
+      };
+    },
+    subscribe: (listener: () => void) => {
+      auth.listeners.add(listener);
+      listener();
+      return () => {
+        auth.listeners.delete(listener);
+      };
+    },
+  },
+}));
 vi.mock(
   "#lib/workspace/multiplexer.ts",
-  () => ({ disposeWorkspaceMultiplexer: vi.fn() }),
+  () => ({
+    disposeWorkspaceMultiplexer: vi.fn(),
+    workspaceMultiplexer: () => ({
+      observeSettingsPermissionDenial: () => () => {},
+    }),
+  }),
 );
 vi.mock(
   "#lib/workspace/sidebar/worker-subscription.ts",
@@ -42,6 +69,11 @@ function mount(value = data()) {
   return render(Settings, {
     props: {
       data: value,
+      identityAccess: Promise.resolve({
+        allowed: true,
+        generation: 0,
+        authentication: auth.authentication,
+      }),
     },
   });
 }
@@ -95,6 +127,7 @@ function operation(state = "succeeded", operationId = "op-test") {
 }
 afterEach(() => {
   cleanup();
+  auth.authentication = "fixture-session";
   sessionStorage.clear();
   vi.unstubAllGlobals();
   vi.clearAllMocks();
@@ -169,9 +202,9 @@ test("failed save preserves the draft and saved name; Reload saved name recovers
   const input = await openName();
   await fireEvent.input(input, { target: { value: "Keep draft" } });
   await fireEvent.click(screen.getByRole("button", { name: "Save name" }));
-  expect((await screen.findByRole("alert")).textContent).toBe(
-    "Metadata conflict",
-  );
+  const failure = (await screen.findByRole("alert")).textContent;
+  expect(failure).toContain("HTTP 409");
+  expect(failure).not.toContain("Metadata conflict");
   expect(input.value).toBe("Keep draft");
   expect(screen.getByText(`Current: ${metadataFixture().display_name}`))
     .toBeTruthy();
@@ -219,7 +252,8 @@ test("metadata and public identity load independently and offer scoped retries",
   );
   mount();
   await screen.findByText("Active", { exact: true });
-  await screen.findByText("Name unavailable");
+  expect((await screen.findByRole("alert")).textContent).toContain("HTTP 503");
+  expect(screen.queryByText("Name unavailable")).toBeNull();
   expect(screen.queryByRole("button", { name: "Edit name" })).toBeNull();
   failName = false;
   await fireEvent.click(screen.getByRole("button", { name: "Retry name" }));
@@ -235,7 +269,7 @@ test("identity failure does not block name editing or masquerade as pending prov
   );
   mount();
   await screen.findByRole("button", { name: "Edit name" });
-  await screen.findByText("Identity unavailable");
+  await screen.findByText("Public identity could not be read.");
   expect(screen.queryByRole("button", { name: "Provision identity" }))
     .toBeNull();
   fail = false;
@@ -560,7 +594,7 @@ test("name editing and deletion confirmation cannot overlap", async () => {
   ).toBe(false);
 });
 
-test("untrusted names and errors remain text, not interpreted HTML", async () => {
+test("untrusted names remain text and raw signing errors are not displayed", async () => {
   const name = "<img src=x onerror=alert(1)>";
   mockApi((request) =>
     request.url.endsWith("/settings")
@@ -572,7 +606,97 @@ test("untrusted names and errors remain text, not interpreted HTML", async () =>
   mount();
   await screen.findByText(name);
   expect((await screen.findByRole("alert")).textContent).toBe(
-    "<script>bad()</script>",
+    "Public identity could not be read.",
   );
+  expect(screen.queryByText("<script>bad()</script>")).toBeNull();
   expect(document.querySelector("img, script")).toBeNull();
+});
+
+test("a delayed provisioning response is discarded when the same Workspace loses owner authority", async () => {
+  const reply = Promise.withResolvers<Response>();
+  const started = Promise.withResolvers<void>();
+  const api = mockApi((request) => {
+    if (!request.url.endsWith("/signing-identity/provision")) return null;
+    started.resolve();
+    return reply.promise;
+  });
+  const view = mount(data("home-empty"));
+  await fireEvent.click(
+    await screen.findByRole("button", { name: "Provision identity" }),
+  );
+  await started.promise;
+  expect(screen.queryByText("Not provisioned")).toBeNull();
+  await view.rerender({ data: data("home-empty", false) });
+  reply.resolve(Response.json(identityFixture("home-empty")));
+  await screen.findByRole("button", { name: "Edit name" });
+  expect(screen.queryByRole("heading", { name: "Public identity" })).toBeNull();
+  expect(screen.queryByRole("button", { name: "Copy bundle" })).toBeNull();
+  expect(screen.queryByText("Provisioning confirmed.")).toBeNull();
+  expect(api.mock.calls.filter(([, init]) => init?.method === "POST"))
+    .toHaveLength(1);
+});
+
+test("confirmed layout denial fences signing before the combined page data updates", async () => {
+  const pending = Promise.withResolvers<
+    { allowed: boolean; generation: number; authentication: string }
+  >();
+  const reply = Promise.withResolvers<Response>();
+  mockApi((request) =>
+    request.url.endsWith("/signing-identity") ? reply.promise : null
+  );
+  const view = mount();
+  await screen.findByText("Loading identity…");
+  pending.resolve({
+    allowed: false,
+    generation: 0,
+    authentication: auth.authentication,
+  });
+  await view.rerender({ data: data(), identityAccess: pending.promise });
+  await screen.findByText("Public identity is not accessible.");
+  reply.resolve(Response.json(identityFixture()));
+  await view.rerender({
+    data: data(),
+    identityAccess: pending.promise,
+  });
+  expect(screen.queryByText("Active", { exact: true })).toBeNull();
+  expect(screen.queryByRole("button", { name: "Copy bundle" })).toBeNull();
+});
+
+test("a different verified browser session needs its own Workspace owner observation before rereading", async () => {
+  const prior = Promise.withResolvers<Response>();
+  let reads = 0;
+  mockApi((request) =>
+    request.url.endsWith("/signing-identity") && ++reads === 1
+      ? prior.promise
+      : null
+  );
+  const view = mount();
+  await waitFor(() => expect(reads).toBe(1));
+  auth.authentication = "new-fixture-session";
+  for (const listener of auth.listeners) listener();
+  await screen.findByText("Workspace owner access is not verified.");
+  prior.resolve(Response.json(identityFixture()));
+  await view.rerender({
+    data: data(),
+    identityAccess: Promise.resolve({
+      allowed: true,
+      generation: 0,
+      authentication: "fixture-session",
+    }),
+  });
+  expect(screen.queryByRole("button", { name: "Retry identity" })).toBeNull();
+  expect(screen.queryByRole("button", { name: "Copy bundle" })).toBeNull();
+  await view.rerender({
+    data: data(),
+    identityAccess: Promise.resolve({
+      allowed: true,
+      generation: 0,
+      authentication: auth.authentication,
+    }),
+  });
+  const retry = await screen.findByRole("button", { name: "Retry identity" });
+  expect(reads).toBe(1);
+  await fireEvent.click(retry);
+  await screen.findByRole("button", { name: "Copy bundle" });
+  expect(reads).toBe(2);
 });
