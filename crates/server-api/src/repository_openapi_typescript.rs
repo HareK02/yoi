@@ -778,7 +778,7 @@ fn validate_repository_operations(
             method: "put",
             operation_id: "repository_ssh_host_trust_confirm",
             request: Some("ConfirmRepositorySshHostTrustRequest"),
-            successes: &[("200", "RepositorySshHostTrust")],
+            successes: &[("200", "RepositorySshHostTrustConfirmation")],
         },
         OperationContract {
             error: "RepositoryApiError",

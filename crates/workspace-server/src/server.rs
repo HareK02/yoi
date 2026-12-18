@@ -15020,8 +15020,10 @@ impl server_api::ServerApi for ServerApiContractService {
         workspace_id: String,
         repository_key: String,
         request: server_api::ConfirmRepositorySshHostTrustRequest,
-    ) -> std::result::Result<server_api::RepositorySshHostTrust, server_api::RepositoryApiError>
-    {
+    ) -> std::result::Result<
+        server_api::RepositorySshHostTrustConfirmation,
+        server_api::RepositoryApiError,
+    > {
         let Json(response) = scoped_confirm_repository_ssh_host_trust(
             State(self.workspace_api()?.clone()),
             AxumPath(ScopedRepositoryPath {
@@ -26026,13 +26028,32 @@ async fn scoped_repository_detail(
     repository_detail(State(api), AxumPath(path.repository_key)).await
 }
 
+async fn require_repository_ssh_connection_access(
+    api: &WorkspaceApi,
+    workspace_id: &str,
+    actor: &RequestActor,
+) -> ApiResult<()> {
+    require_manage_repository_secrets(api, workspace_id, actor)
+        .await
+        .map_err(|mut failure| {
+            if matches!(failure.error, Error::WorkspacePermissionDenied(_)) {
+                failure.diagnostics.push(settings_diagnostic(
+                    "repository_ssh_manage_secrets_denied",
+                    HostDiagnosticSeverity::Error,
+                    "Current Workspace permission to manage repository secrets is required",
+                ));
+            }
+            failure
+        })
+}
+
 async fn scoped_probe_repository_ssh_connection(
     State(api): State<WorkspaceApi>,
     AxumPath(path): AxumPath<ScopedRepositoryPath>,
     Extension(actor): Extension<RequestActor>,
     Json(request): Json<RepositorySshConnectionProbeRequest>,
 ) -> ApiResult<Json<RepositorySshConnectionProbeResponse>> {
-    require_manage_repository_secrets(&api, &path.workspace_id, &actor).await?;
+    require_repository_ssh_connection_access(&api, &path.workspace_id, &actor).await?;
     require_active_workspace_runtime_binding(&api, &request.runtime_id).await?;
     api.host_executors
         .host()?
@@ -26045,8 +26066,8 @@ async fn scoped_confirm_repository_ssh_host_trust(
     AxumPath(path): AxumPath<ScopedRepositoryPath>,
     Extension(actor): Extension<RequestActor>,
     Json(request): Json<ConfirmRepositorySshHostTrustRequest>,
-) -> ApiResult<Json<RepositorySshHostTrust>> {
-    require_manage_repository_secrets(&api, &path.workspace_id, &actor).await?;
+) -> ApiResult<Json<server_api::RepositorySshHostTrustConfirmation>> {
+    require_repository_ssh_connection_access(&api, &path.workspace_id, &actor).await?;
     require_active_workspace_runtime_binding(&api, &request.runtime_id).await?;
     api.host_executors
         .host()?
@@ -26063,14 +26084,21 @@ async fn scoped_confirm_repository_ssh_host_trust(
                     )
                 })?;
             if request.expected_host_key_fingerprint != probe.expected_host_key_fingerprint {
-                return Err(ApiError::from(Error::WorkspaceConfigConflict(
-                    "SSH host trust fingerprint changed after the connection test".to_string(),
-                )));
+                const MESSAGE: &str =
+                    "SSH host trust fingerprint changed after the connection test";
+                return Err(ApiError::with_diagnostics(
+                    Error::WorkspaceConfigConflict(MESSAGE.to_string()),
+                    vec![settings_diagnostic(
+                        "repository_ssh_host_key_changed",
+                        HostDiagnosticSeverity::Error,
+                        MESSAGE,
+                    )],
+                ));
             }
             let host_trust = api.repository_secrets.put_host_trust(
                 &path.workspace_id,
                 PutRepositorySshHostTrustRequest {
-                    operation_id: request.operation_id,
+                    operation_id: request.operation_id.clone(),
                     host_trust_id: probe.host_trust_id,
                     hostname: probe.hostname,
                     port: probe.port,
@@ -26079,7 +26107,17 @@ async fn scoped_confirm_repository_ssh_host_trust(
                 },
                 &actor.account_id,
             )?;
-            Ok(Json(host_trust))
+            Ok(Json(server_api::RepositorySshHostTrustConfirmation {
+                operation_id: request.operation_id,
+                workspace_id: host_trust.workspace_id,
+                repository_key: probe.repository_key,
+                runtime_id: probe.runtime_id,
+                host_trust_id: host_trust.host_trust_id,
+                hostname: host_trust.hostname,
+                port: host_trust.port,
+                host_key: host_trust.host_key,
+                fingerprint: host_trust.fingerprint,
+            }))
         })
         .await
 }

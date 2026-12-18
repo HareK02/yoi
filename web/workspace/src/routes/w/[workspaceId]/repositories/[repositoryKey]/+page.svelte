@@ -8,6 +8,9 @@
 
 <DeferredPage {data} title="Repository">
   {#snippet children(resolved)}
-    <PageContent data={resolved} />
+    {#key JSON.stringify([resolved.workspaceId, resolved.repositoryKey, resolved.repository?.registration_id,
+      resolved.repository?.item.source_fingerprint, resolved.generation, resolved.authentication])}
+      <PageContent data={resolved} />
+    {/key}
   {/snippet}
 </DeferredPage>

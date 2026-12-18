@@ -1,7 +1,13 @@
 import { error } from "@sveltejs/kit";
-import { loadJson, workspaceApiPath } from "#lib/workspace/api/http.ts";
+import {
+  type ApiResult,
+  loadJson,
+  workspaceApiPath,
+} from "#lib/workspace/api/http.ts";
 import { loadWorkspaceRepositoryList } from "#lib/workspace/api/repositories.ts";
+import type { WorkspaceResponse } from "#lib/generated/legacy-server-api.ts";
 import { parseWorkspaceResponse } from "#lib/workspace/api/workspace-model.ts";
+import { isSigningAccessDenial } from "#lib/workspace/settings/profile-api.ts";
 import { settle } from "#lib/workspace/navigation/deferred.ts";
 import type { LayoutLoad } from "./$types";
 
@@ -10,27 +16,38 @@ export const load = async (
 ) => {
   await parent();
   const workspaceId = params.workspaceId;
-  return { deferredWorkspace: settle(loadWorkspace(fetch, workspaceId)) };
+  const workspaceResult = loadJson(
+    fetch,
+    workspaceApiPath(workspaceId, "/workspace"),
+    undefined,
+    parseWorkspaceResponse,
+    { diagnosticLabel: "Workspace API", maxResponseBytes: 1024 * 1024 },
+  );
+  const repositories = loadWorkspaceRepositoryList(fetch, workspaceId);
+  return {
+    deferredWorkspace: settle(loadWorkspace(workspaceResult, repositories)),
+    // Permission loss must not wait for the independent repository read.
+    deferredWorkspaceSettingsAccess: workspaceResult.then((result) =>
+      result.data?.workspace_id === workspaceId
+        ? result.data.permissions.manage_runtimes
+        : isSigningAccessDenial(result.status)
+        ? false
+        : null
+    ),
+  };
 };
 
 async function loadWorkspace(
-  fetch: Parameters<LayoutLoad>[0]["fetch"],
-  workspaceId: string,
+  workspace: Promise<ApiResult<WorkspaceResponse>>,
+  repositoriesResult: ReturnType<typeof loadWorkspaceRepositoryList>,
 ) {
   const [workspaceResult, repositoryResult] = await Promise.all([
-    loadJson(
-      fetch,
-      workspaceApiPath(workspaceId, "/workspace"),
-      undefined,
-      parseWorkspaceResponse,
-      { diagnosticLabel: "Workspace API", maxResponseBytes: 1024 * 1024 },
-    ),
-    loadWorkspaceRepositoryList(fetch, workspaceId),
+    workspace,
+    repositoriesResult,
   ]);
-
-  const workspace = workspaceResult.data;
+  const workspaceData = workspaceResult.data;
   const workspaceError = workspaceResult.error;
-  if (!workspace) {
+  if (!workspaceData) {
     const message = workspaceError ?? "Workspace details could not be loaded";
     const status = workspaceResult.status;
     if (status !== undefined && status >= 400 && status <= 599) {
@@ -44,7 +61,7 @@ async function loadWorkspace(
   const repositoriesError = repositoryResult.error;
 
   return {
-    workspace,
+    workspace: workspaceData,
     workspaceError: null,
     repositories,
     repositoriesError,

@@ -57,6 +57,22 @@ const diagnostics = {
     [403, 500],
     "The edit transaction succeeded, but Ticket detail could not be displayed. Read the current post; do not edit again to verify",
   ],
+  repository_ssh_manage_secrets_denied: [
+    403,
+    "Current Workspace permission to manage repository secrets is required",
+  ],
+  repository_ssh_host_key_changed: [
+    409,
+    "SSH host trust changed after the connection test",
+  ],
+  repository_ssh_host_key_not_observed: [
+    400,
+    "The target Runtime did not present the required SSH host key",
+  ],
+  repository_ssh_connection_test_not_applicable: [
+    400,
+    "The Repository does not use an SSH source",
+  ],
   host_authorization_denied: [403, "Permission denied"],
   host_authorization_unconfirmed: [503, "Authorization could not be confirmed"],
   invalid_merge_request_limit: [400, "The Merge Request page size is invalid"],
@@ -76,10 +92,11 @@ function diagnostic(text: string, status: number): HttpFailure {
       !["error", "message", "diagnostics"].includes(key)
     )
   ) return { status, kind: "unsupported" };
-  // Some RepositoryApiError responses carry no machine cause. Distinguish
-  // their exact wire form from arbitrary JSON without inferring an outcome.
+  // Some legacy errors carry no machine cause. Recognize the envelope without
+  // inferring an operation outcome from it.
   if (raw.diagnostics.length === 0) {
-    const matches = (status === 409 && raw.error === "Conflict") ||
+    const matches = (status === 403 && raw.error === "Forbidden") ||
+      (status === 409 && raw.error === "Conflict") ||
       (status === 404 && raw.error === "Not Found");
     return {
       status,
