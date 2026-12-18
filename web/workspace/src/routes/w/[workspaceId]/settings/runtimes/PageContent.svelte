@@ -22,6 +22,7 @@
     previewRuntimePublicKeyFingerprint,
     RuntimeManagementAccessDenied,
     RuntimeRegistrationUnresolved,
+    RuntimeTrustConflictError,
   } from '#lib/workspace/api/runtime-management.ts';
   import { RuntimeControlHttpError } from '#lib/workspace/failure/runtime-control.ts';
   import { testRuntimeConnection } from '#lib/workspace/api/runtime-connection.ts';
@@ -141,8 +142,10 @@
 
   function testAllowed(runtimeId: string) {
     const registration = visit?.registrations.get(runtimeId);
-    return (enrollmentApproval?.runtimeId !== runtimeId || enrollmentObservation === 'matching') &&
-      (!registration || registration.kind === 'saved' && registrationObservation(runtimeId, registration) === 'matching');
+    const approved = visit?.enrollments.approvalFor(runtimeId);
+    return (!approved || (data.listReadStarted > approved.settledAt &&
+      observeBinding(data.runtimes?.items, runtimeId, approved.binding) === 'matching')) &&
+      (!registration || registration.kind === 'rejected' || registration.kind === 'saved' && registrationObservation(runtimeId, registration) === 'matching');
   }
 
   function clearRegistrationDraft() {
@@ -301,6 +304,12 @@
     }
   }
 
+  function blocksRegistration(owner: RuntimeManagementVisit, runtimeId: string): boolean {
+    const previous = owner.registrations.get(runtimeId);
+    return (!!previous && (previous.kind !== 'rejected' || !data.runtimes || data.listReadStarted <= previous.settledAt)) ||
+      owner.enrollments.approvalFor(runtimeId) !== undefined;
+  }
+
   async function addRuntime(event: SubmitEvent): Promise<void> {
     event.preventDefault();
     const operation = beginManagementOperation('create');
@@ -315,16 +324,21 @@
     try {
       const publicBundle = parseRuntimePublicBundle(runtimePublicBundle);
       runtimeId = publicBundle.identity_id;
-      if (owner.registrations.has(runtimeId) || enrollmentApproval?.runtimeId === runtimeId) {
+      if (blocksRegistration(owner, runtimeId)) {
         requestError = 'Check the previous registration result for this Runtime before registering it again.';
         return;
       }
       const expectedFingerprint = runtimeFingerprint;
       const request = { public_bundle: publicBundle, display_name: displayName || null, endpoint, expected_binding_id: null };
       const currentFingerprint = await previewRuntimePublicKeyFingerprint(publicBundle.public_key);
-      if (!current()) return;
+      if (!current() || !showOwnerContent) return;
       if (expectedFingerprint !== currentFingerprint || runtimeFingerprint !== expectedFingerprint) {
         throw new Error('Preview the Runtime public key fingerprint before registration');
+      }
+      // No await between checking both paths to a receipt and reserving the send.
+      if (blocksRegistration(owner, runtimeId)) {
+        requestError = 'Check the previous registration result for this Runtime before registering it again.';
+        return;
       }
       if (owner.registrationPending.has(runtimeId)) {
         requestError = 'Registration for this Runtime is still pending.';
@@ -348,6 +362,9 @@
         recordRegistration(owner, sentId, { kind: 'unresolved', issue: error instanceof RuntimeRegistrationUnresolved
           ? error
           : new RuntimeRegistrationUnresolved('unknown', error.message) });
+      } else if (sentId !== undefined && ownsResult() && error instanceof RuntimeTrustConflictError) {
+        if (current()) clearRegistrationDraft();
+        recordRegistration(owner, sentId, { kind: 'rejected', message: `Registration was rejected. ${error.message}`, settledAt: performance.now() });
       } else if (current()) {
         requestError = error instanceof Error ? error.message : 'Runtime registration was not accepted.';
       }
@@ -582,6 +599,8 @@
     {#each Array.from(visit.registrations) as [runtimeId, receipt] (runtimeId)}
       {#if receipt.kind === 'unresolved'}
         <p class="section-state error" role="alert"><strong>{runtimeId}</strong> — {receipt.issue.message}</p>
+      {:else if receipt.kind === 'rejected'}
+        <p class="section-state error" role="alert"><strong>{runtimeId}</strong> — {receipt.message}</p>
       {:else}
         {@const observation = registrationObservation(runtimeId, receipt)}
         <p class="section-state" role="status"><strong>{runtimeId}</strong> — Runtime registered for this Workspace.

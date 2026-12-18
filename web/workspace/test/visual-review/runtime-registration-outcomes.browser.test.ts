@@ -51,6 +51,9 @@ Deno.test("Runtime Settings separates a saved change from a lost response and cu
     for (
       const [scenario, width, theme] of [
         ["registration-late-local", 1440, "light"],
+        ["registration-late-digest", 768, "light"],
+        ["registration-late-digest-approval", 390, "dark"],
+        ["registration-late-conflict", 768, "dark"],
         ["registration-late-lost", 390, "dark"],
         ["registration-late-denied", 768, "light"],
         ["registration-late-new-auth-denied", 390, "dark"],
@@ -87,6 +90,7 @@ Deno.test("Runtime Settings separates a saved change from a lost response and cu
     ) {
       const lateVisit = scenario.includes("-late-");
       const lateEnrollment = scenario === "enrollment-late-denied";
+      const digestApproval = scenario === "registration-late-digest-approval";
       if ((lateVisitOnly && !lateVisit) || (before && lateVisit)) continue;
       let decisionSent = false;
       const reject = scenario.startsWith("rejection-") || lateVisit;
@@ -196,12 +200,18 @@ Deno.test("Runtime Settings separates a saved change from a lost response and cu
         if (req.method() !== "GET") {
           writes.push(`${req.method()} ${url.pathname}`);
           if (lateVisit && url.pathname === decisionPath) {
+            if (digestApproval) return route.fulfill({ json: {
+              ...pending, state: "approved", binding_current: true, binding_id: "approved-binding",
+            } });
             decisionSent = true;
             return route.fulfill({ json: { ...pending, state: "rejected" } });
           }
           if (lateVisit && url.pathname === `${base}/runtimes`) {
             admitted.resolve();
             await hold.promise;
+            if (scenario.endsWith("-conflict")) return route.fulfill({
+              status: 409, json: { error: "stale_binding", message: "PRIVATE registration conflict", diagnostics: [] },
+            });
             if (scenario.endsWith("-lost")) return route.abort("failed");
             if (scenario.endsWith("-denied")) return route.fulfill({ status: 403, body: reviewDenial });
             return route.fulfill({ status: 500, json: { error: "runtime_registration_saved_local_registration_failed", message: "Fixture local registration failed" } });
@@ -495,6 +505,31 @@ Deno.test("Runtime Settings separates a saved change from a lost response and cu
             await page.getByLabel("Endpoint", { exact: true }).fill(pending.intent.endpoint);
             await button("Preview fingerprint").click();
           };
+          const holdRegistrationDigest = async () => {
+            await page.evaluate(() => {
+              // Pause only the next registration digest, after its preview finished.
+              const digest = SubtleCrypto.prototype.digest;
+              SubtleCrypto.prototype.digest = async function (...args) {
+                SubtleCrypto.prototype.digest = digest;
+                await new Promise<void>((resolve) => Object.assign(window, { releaseRegistrationDigest: resolve }));
+                return digest.apply(this, args);
+              };
+            });
+            await button("Register Runtime").click();
+            await page.waitForFunction(() => Reflect.has(window, "releaseRegistrationDigest"));
+          };
+          if (digestApproval) {
+            await fill();
+            await button("Register Runtime").and(page.locator(":enabled")).waitFor();
+            await holdRegistrationDigest();
+            await button("Approve").click();
+            await page.getByText(/Enrollment approved/).waitFor();
+            await page.evaluate(() => Reflect.get(window, "releaseRegistrationDigest")());
+            await page.getByText(/Check the previous registration result/).waitFor();
+            assertEquals(writes, [`POST ${decisionPath}`]);
+            await capture(documentResponse?.status());
+            continue;
+          }
           const response = scenario.endsWith("-lost")
             ? page.waitForEvent("requestfailed", (r) => r.method() === "POST" && r.url().endsWith(`${base}/runtimes`))
             : page.waitForResponse((r) => lateEnrollment
@@ -509,6 +544,14 @@ Deno.test("Runtime Settings separates a saved change from a lost response and cu
           await button("Reject").click();
           if (lateEnrollment) await enrollmentReadHeld.promise;
           await page.getByText("Workspace details could not be loaded").waitFor();
+          const digestRace = scenario === "registration-late-digest";
+          if (digestRace) {
+            recovered = true;
+            await button("Retry").click();
+            await fill();
+            await button("Register Runtime").and(page.locator(":enabled")).waitFor();
+            await holdRegistrationDigest();
+          }
           const newAuth = scenario === "registration-late-new-auth-denied";
           if (newAuth) {
             const peer = await context.newPage();
@@ -521,9 +564,16 @@ Deno.test("Runtime Settings separates a saved change from a lost response and cu
           if ("finished" in reply && reply.status() !== 401 && reply.status() !== 403) await reply.finished();
           await page.evaluate(() => new Promise<void>((done) => requestAnimationFrame(() => requestAnimationFrame(() => done()))));
           recovered = true;
-          await button("Retry").click();
+          if (!digestRace) await button("Retry").click();
           await page.getByText("No Runtimes are visible.").waitFor();
-          if (newAuth) {
+          if (digestRace) {
+            await page.getByText(/saved, but local registration/i).waitFor();
+            await page.evaluate(() => Reflect.get(window, "releaseRegistrationDigest")());
+            await page.getByText(/Check the previous registration result/).waitFor();
+          } else if (scenario.endsWith("-conflict")) {
+            await page.getByText(/Registration was rejected.*binding changed/i).waitFor();
+            assertEquals(await page.getByText(/PRIVATE registration conflict/).count(), 0);
+          } else if (newAuth) {
             await button("Add Runtime").waitFor();
             assertEquals(await page.getByText(/registration outcome is unknown|registration saved/i).count(), 0);
           } else if (scenario.endsWith("-denied")) {

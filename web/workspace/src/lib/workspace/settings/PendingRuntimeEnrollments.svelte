@@ -17,55 +17,57 @@
     receipts?: ReturnType<typeof enrollmentReceipts>;
     ownsReceipts?: () => boolean;
   } = $props();
-  let rows = $state<{ enrollment: RuntimeEnrollment; fingerprint: string }[]>([]);
+  type Receipts = ReturnType<typeof enrollmentReceipts>;
+  let rows = $state.raw<{ enrollment: RuntimeEnrollment; fingerprint: string }[]>([]);
+  // Also hide rows from a snapshot already rendered in a remounted child.
+  let visibleRows = $derived(rows.filter((row) => !receipts.has(row.enrollment.enrollment_id)));
   let loading = $state(true);
-  let activeDecision = $state.raw<{ enrollmentId: string } | null>(null);
-  let busyId = $derived(activeDecision?.enrollmentId ?? null);
+  let busyId = $derived(receipts.active?.enrollmentId ?? null);
   let loadError = $state<string | null>(null);
-  let decisionError = $state<string | null>(null);
   let notice = $state<string | null>(null);
-  let needsRefresh = $state(false);
-  let unconfirmedEnrollment: string | null = null;
+  let observedRevision = $state<number | null>(null);
+  let needsRefresh = $derived(observedRevision !== receipts.readRevision || receipts.issue !== null);
   let scopeGeneration = 0;
   let refreshGeneration = 0;
   let activeWorkspace: string | null = null;
+  let activeReceipts: Receipts | null = null;
   let heading = $state<HTMLHeadingElement>();
   let refreshButton = $state<HTMLButtonElement>();
-  onDestroy(() => { scopeGeneration += 1; });
+  onDestroy(() => { scopeGeneration += 1; activeWorkspace = null; });
 
   function clearObservations() {
     rows = [];
-    if (receipts === localReceipts) localReceipts.clear();
     notice = null;
-    unconfirmedEnrollment = null;
-    activeDecision = null;
     loadError = null;
-    decisionError = null;
-    needsRefresh = true;
+    observedRevision = null;
     loading = false;
   }
 
-  function withholdEnrollments(local: boolean) {
-    // Fence local results immediately and withdraw the shared owner UI without
-    // forwarding the response body or any error message.
+  function withholdEnrollments(store: Receipts, local: boolean, notify: () => void) {
+    // Fence the affected visit immediately without forwarding the denial body.
     if (local) {
       scopeGeneration += 1;
-      receipts.clear();
+      activeWorkspace = null;
       clearObservations();
     }
-    onAccessDenied();
+    store.clear();
+    notify();
   }
 
-  function inScope(scope: number, id: string): boolean {
-    return scope === scopeGeneration && id === workspaceId && hasAccess();
+  function inScope(scope: number, id: string, store: Receipts): boolean {
+    return scope === scopeGeneration && id === activeWorkspace && id === workspaceId &&
+      store === activeReceipts && store === receipts && hasAccess();
   }
 
   $effect(() => {
     const id = hasAccess() ? workspaceId : null;
-    if (activeWorkspace === id) return;
+    const store = receipts;
+    if (activeWorkspace === id && activeReceipts === store) return;
     activeWorkspace = id;
+    activeReceipts = store;
     untrack(() => {
       scopeGeneration += 1;
+      localReceipts.clear();
       clearObservations();
       if (id !== null) void refresh(id);
     });
@@ -78,14 +80,19 @@
   }
 
   async function refresh(id = workspaceId): Promise<void> {
-    if (id !== workspaceId || !hasAccess()) return;
     const scope = scopeGeneration;
+    const store = receipts;
     const owns = ownsReceipts;
+    const notifyDenied = onAccessDenied;
+    const local = () => inScope(scope, id, store);
+    const ownsVisit = () => owns ? owns() : local();
+    if (!local() || !ownsVisit()) return;
     const request = ++refreshGeneration;
-    const currentRead = () => request === refreshGeneration && inScope(scope, id);
+    const revision = store.readRevision;
+    const currentRead = () => request === refreshGeneration && local() && ownsVisit();
     loading = true;
     loadError = null;
-    needsRefresh = true;
+    observedRevision = null;
     try {
       const response = await listRuntimeEnrollments(id);
       if (!currentRead()) return;
@@ -94,19 +101,17 @@
         fingerprint: await previewRuntimePublicKeyFingerprint(enrollment.intent.public_bundle.public_key),
       })));
       if (!currentRead()) return;
-      rows = next.filter((row) => !receipts.has(row.enrollment.enrollment_id));
-      if (unconfirmedEnrollment) {
-        notice = next.some((row) => row.enrollment.enrollment_id === unconfirmedEnrollment)
+      rows = next;
+      observedRevision = revision;
+      const previous = store.observeRead(revision);
+      if (previous?.kind === 'unknown') {
+        notice = next.some((row) => row.enrollment.enrollment_id === previous.enrollmentId)
           ? 'Pending list refreshed. Review the enrollment before deciding again.'
           : 'Enrollment is no longer pending. The previous decision outcome was not confirmed. Check CLI status for that enrollment; the current Runtime binding does not prove the earlier decision.';
-        unconfirmedEnrollment = null;
-        decisionError = null;
       }
-      needsRefresh = false;
     } catch (cause) {
       if (cause instanceof RuntimeEnrollmentAccessDenied) {
-        const local = inScope(scope, id);
-        if (local || owns?.()) withholdEnrollments(local);
+        if (ownsVisit()) withholdEnrollments(store, local(), notifyDenied);
       } else if (currentRead()) {
         rows = [];
         loadError = withReportedCause('Pending Runtime enrollments could not be refreshed.', cause);
@@ -126,51 +131,49 @@
   }
 
   async function decide(enrollment: RuntimeEnrollment, decision: RuntimeEnrollmentDecision): Promise<void> {
-    if (!visible || loading || busyId || needsRefresh || !hasAccess() || receipts.has(enrollment.enrollment_id)) return;
     const scope = scopeGeneration;
     const id = workspaceId;
     const owns = ownsReceipts;
-    const sentReceipts = receipts;
-    const operation = { enrollmentId: enrollment.enrollment_id };
-    activeDecision = operation;
-    decisionError = null;
+    const store = receipts;
+    const notifyDenied = onAccessDenied;
+    const local = () => inScope(scope, id, store);
+    const ownsVisit = () => owns ? owns() : local();
+    if (!visible || loading || !local() || !ownsVisit() || observedRevision === null ||
+      !rows.some((row) => row.enrollment === enrollment)) return;
+    // Recheck the reviewed snapshot, terminal receipt and reservation synchronously
+    // before the POST; a disabled control alone does not fence stale handlers.
+    const operation = store.reserve(enrollment.enrollment_id, observedRevision);
+    if (!operation) return;
     notice = null;
     try {
       let result: RuntimeEnrollmentDecisionResult;
       try {
         result = await decideRuntimeEnrollment(id, enrollment, decision);
       } catch (cause) {
+        if (!ownsVisit() || store.active !== operation) return;
         if (cause instanceof RuntimeEnrollmentAccessDenied) {
-          const local = inScope(scope, id);
-          if (local || owns?.()) withholdEnrollments(local);
-        } else if (inScope(scope, id)) {
-          // A list read started before this response cannot discharge the refresh requirement.
-          refreshGeneration += 1;
-          loading = false;
-          needsRefresh = true;
-          if (cause instanceof RuntimeEnrollmentDecisionConflict) {
-            decisionError = cause.message;
-          } else {
-            unconfirmedEnrollment = enrollment.enrollment_id;
-            decisionError = withReportedCause('Enrollment decision outcome is unknown. Refresh enrollments before another decision. A failed response does not prove the decision was not saved.', cause);
-          }
+          withholdEnrollments(store, local(), notifyDenied);
+        } else if (cause instanceof RuntimeEnrollmentDecisionConflict) {
+          store.requireRefresh(operation, { kind: 'conflict', message: cause.message });
+        } else {
+          store.requireRefresh(operation, {
+            kind: 'unknown',
+            message: withReportedCause('Enrollment decision outcome is unknown. Refresh enrollments before another decision. A failed response does not prove the decision was not saved.', cause),
+          });
         }
         return;
       }
-      const local = inScope(scope, id);
-      if (!local && !owns?.()) return;
+      if (!ownsVisit() || store.active !== operation) return;
       const { enrollment: terminal } = result;
-      // A stale pending snapshot cannot undo the exact terminal observation.
       let terminalNotice: string;
-      if (local) rows = rows.filter((row) => row.enrollment.enrollment_id !== terminal.enrollment_id);
       const bindingConcern = terminal.state === 'approved' ? approvalBindingConcern(terminal) : null;
       if (result.kind === 'already_terminal') {
         terminalNotice = terminal.state === 'expired'
           ? 'This enrollment has already expired. This request did not change it.'
           : `This enrollment is already ${terminal.state}. This request did not change it.`;
         if (bindingConcern) terminalNotice += ` For the earlier approval, ${bindingConcern}`;
-        sentReceipts.add(terminal.enrollment_id, { notice: terminalNotice, approval: null });
-        if (local) heading?.focus();
+        store.add(terminal.enrollment_id, { notice: terminalNotice, approval: null });
+        if (local()) heading?.focus();
         // This was a terminal observation, not a saved decision to announce or refresh for.
         return;
       }
@@ -185,7 +188,7 @@
       } else {
         terminalNotice = `Enrollment approved. Connection test failed (${terminal.connection_test.failure_kind}); this is not a successful connection.`;
       }
-      sentReceipts.add(terminal.enrollment_id, {
+      store.add(terminal.enrollment_id, {
         notice: terminalNotice,
         approval: terminal.state === 'approved' && terminal.binding_id ? {
           runtimeId: terminal.intent.public_bundle.identity_id,
@@ -193,16 +196,16 @@
           settledAt: performance.now(),
         } : null,
       });
-      if (!inScope(scope, id)) return;
+      if (!local()) return;
       heading?.focus();
       onDecision();
       await refresh(id);
     } finally {
-      // Cleanup still belongs only to this decision, never a later one after Workspace A→B→A.
-      if (activeDecision === operation) activeDecision = null;
-      if (inScope(scope, id) && needsRefresh) {
+      // Only release our own reservation, even after Workspace A→B→A.
+      store.release(operation);
+      if (local() && needsRefresh) {
         await tick();
-        if (inScope(scope, id)) refreshButton?.focus();
+        if (local()) refreshButton?.focus();
       }
     }
   }
@@ -218,14 +221,14 @@
   </header>
   <p class="enrollment-help">Review the Runtime identity and endpoint before approving this Workspace binding. Pending requests are not connected. Rejecting a request does not revoke or remove a registered Runtime.</p>
   {#if notice || receipts.last}<p role="status" class="section-state">{notice ?? receipts.last?.notice}</p>{/if}
-  {#if decisionError}<p role="alert" class="section-state error">{decisionError}</p>{/if}
+  {#if receipts.issue}<p role="alert" class="section-state error">{receipts.issue.message}</p>{/if}
   {#if loadError}<p role="alert" class="section-state error">{loadError}</p>{/if}
   {#if loading}<p role="status" class="section-state">Reading pending Runtime enrollments…</p>{/if}
-  {#if rows.length === 0 && !loading && !loadError}
+  {#if visibleRows.length === 0 && !loading && !loadError}
     <p class="section-state">No pending Runtime enrollments.</p>
   {/if}
   <ul class="enrollment-list">
-    {#each rows as { enrollment, fingerprint } (enrollment.enrollment_id)}
+    {#each visibleRows as { enrollment, fingerprint } (enrollment.enrollment_id)}
       <li>
         <h3>{enrollment.intent.display_name || enrollment.intent.public_bundle.identity_id}</h3>
         <p class="pending-state">Pending · Not connected</p>

@@ -29,7 +29,8 @@ export type TrustReceipt = {
 
 export type RegistrationReceipt =
   | { kind: 'saved'; binding: string; settledAt: number }
-  | { kind: 'unresolved'; issue: RuntimeRegistrationUnresolved };
+  | { kind: 'unresolved'; issue: RuntimeRegistrationUnresolved }
+  | { kind: 'rejected'; message: string; settledAt: number };
 
 export function observeBinding(
   items: WorkspaceRuntimeResource[] | undefined,

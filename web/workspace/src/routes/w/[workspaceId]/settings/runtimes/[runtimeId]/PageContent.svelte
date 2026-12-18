@@ -356,21 +356,26 @@
     }
     // The refusal belongs to the submitted operation. Only the sender's still-current
     // binding needs the conflict recheck; never fence, re-read, or replace its successor here.
-    if (currentMutation(source)) return reloadTrust(message);
+    if (currentMutation(source)) {
+      // Retain the rejection before starting the existing read sequence. Its
+      // response may arrive after the layout has destroyed this component.
+      settleTrust(write, senderBinding, action, 'rejected', rejected, null, senderBinding);
+      return reloadTrust(message, write);
+    }
     trustRejection = { scope: scopeOf(source), message: rejected };
   }
 
-  async function reloadTrust(message: string): Promise<void> {
+  async function reloadTrust(message: string, write: TrustWrite): Promise<void> {
     const read = { route: routeData, message, started: performance.now() };
     conflictRead = read;
     try {
-      await verifyTrust(data, message);
+      await verifyTrust(data, message, write);
     } finally {
-      conflictRead = { ...read, finished: performance.now() };
+      if (!disposed) conflictRead = { ...read, finished: performance.now() };
     }
   }
 
-  async function verifyTrust(source: PageData, message: string): Promise<void> {
+  async function verifyTrust(source: PageData, message: string, write: TrustWrite): Promise<void> {
     const { workspaceId, runtimeId } = source;
     hiddenDetail = source;
     publicKey = '';
@@ -385,13 +390,24 @@
     // 全体のinvalidate（catalog・repositoriesを含む）を重ねず、失敗した時点で打ち切る。
     const init: RequestInit = { cache: 'no-store', signal: AbortSignal.timeout(30000) };
     const readStarted = performance.now();
-    const detail = (await _loadRuntimeDetail(fetch, workspaceId, runtimeId, init)).data;
+    const denied = (status?: number) => {
+      if (status !== 401 && status !== 403) return false;
+      if (!write.current()) return true;
+      if (currentResult(source)) reportDetail('Could not verify Runtime trust: access denied. Reload the page.');
+      write.owner.deny({ detail: true });
+      return true;
+    };
+    const detailResult = await _loadRuntimeDetail(fetch, workspaceId, runtimeId, init);
+    if (denied(detailResult.status)) return;
+    const detail = detailResult.data;
     if (!currentResult(source)) return;
     if (!detail || detail.trust_key.binding_id !== detail.runtime.management.binding?.binding_id) return reportTrustFailure(message);
-    const workspace = (await loadJson(
+    const workspaceResult = await loadJson(
       fetch, workspaceApiPath(workspaceId, '/workspace'), init, parseWorkspaceResponse,
       { diagnosticLabel: 'Workspace API', maxResponseBytes: 1024 * 1024 },
-    )).data;
+    );
+    if (denied(workspaceResult.status)) return;
+    const workspace = workspaceResult.data;
     if (!currentResult(source)) return;
     if (workspace?.workspace_id !== workspaceId) return reportTrustFailure(message);
     const session = await loadWhoami(init.signal ?? undefined).catch(() => null);

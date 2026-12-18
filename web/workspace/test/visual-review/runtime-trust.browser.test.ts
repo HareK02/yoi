@@ -91,6 +91,8 @@ Deno.test("Runtime trust distinguishes conflict and fresh reads", async () => {
         ["visit-revoke-denied", 768, "light"],
         ["visit-move-before-denied", 390, "light"],
         ["visit-revoke-conflict", 768, "dark"],
+        ["visit-conflict-read-denied", 768, "light"],
+        ["visit-conflict-read-unavailable", 390, "dark"],
         ["confirmed-revoke", 1440, "light"],
         ["confirmed-revoke-mobile", 390, "dark"],
         ["revoke-session-lost", 768, "dark"],
@@ -144,6 +146,8 @@ Deno.test("Runtime trust distinguishes conflict and fresh reads", async () => {
       const visitRace = scenario.startsWith("visit-");
       if ((lateVisitOnly && !visitRace) || (before && visitRace)) continue;
       const pendingConflict = scenario === "visit-revoke-conflict";
+      const conflictReadRace = scenario.startsWith("visit-conflict-read-");
+      const conflictReadDenied = scenario === "visit-conflict-read-denied";
       const moveBeforeDenial = scenario === "visit-move-before-denied";
       const savedAfterFault = scenario === "visit-revoke-saved";
       const lateKey = scenario === "visit-key-unknown";
@@ -267,13 +271,13 @@ Deno.test("Runtime trust distinguishes conflict and fresh reads", async () => {
             denial || overlapKey || late || overlap || parentWait ||
             losingSession || lostOverlap || review11 || visitRace
           ) {
-            await hold.promise;
+            if (!conflictReadRace) await hold.promise;
           }
           if (visitRace) {
             if (lateKey) return route.abort("failed");
-            return route.fulfill(scenario.endsWith("-denied") ? {
+            return route.fulfill(scenario.endsWith("-denied") && !conflictReadRace ? {
               status: 403, body: "PRIVATE denial",
-            } : pendingConflict ? {
+            } : pendingConflict || conflictReadRace ? {
               status: 409, json: { error: "stale_binding", message: "PRIVATE conflict", diagnostics: [] },
             } : {
               status: 500, json: { error: "runtime_revocation_confirmed_observation_unavailable", message: "Fixture revocation saved" },
@@ -466,7 +470,11 @@ Deno.test("Runtime trust distinguishes conflict and fresh reads", async () => {
           json.trust_key.fingerprint = fingerprint;
           return route.fulfill({ json });
         }
-        if (read > (savedAfterFault ? 3 : 2) && visitRace) {
+        if (read === 2 && conflictReadRace) {
+          await hold.promise;
+          return route.fulfill({ status: conflictReadDenied ? 403 : 503, body: "PRIVATE recheck" });
+        }
+        if (read > (savedAfterFault ? 3 : conflictReadRace ? 4 : 2) && visitRace) {
           json.runtime.label = "Active successor";
           json.runtime.management.binding.binding_id = "successor";
           json.trust_key.binding_id = "successor";
@@ -642,6 +650,30 @@ Deno.test("Runtime trust distinguishes conflict and fresh reads", async () => {
           );
           assert(!/SHA256:current|PRIVATE/.test(await region.innerText()));
         };
+        if (conflictReadRace) {
+          const reread = page.waitForRequest(isDetailRead);
+          await button("Revoke trust").click();
+          const held = await reread;
+          const reply = page.waitForResponse((r) => r.request() === held);
+          void reply.catch(() => {});
+          await refresh("between-conflict-and-recheck");
+          await page.getByText("Workspace details could not be loaded").waitFor();
+          hold.resolve();
+          assertEquals((await reply).status(), conflictReadDenied ? 403 : 503);
+          await page.evaluate(() => new Promise<void>((done) => requestAnimationFrame(() => requestAnimationFrame(() => done()))));
+          parentRecovered = true;
+          await page.getByRole("button", { name: "Retry", exact: true }).click();
+          await region.waitFor();
+          if (conflictReadDenied) {
+            await assertFenced();
+            assertEquals(await region.getByText(/was rejected|PRIVATE/).count(), 0);
+          } else {
+            await has("The earlier revocation was rejected.");
+          }
+          assertEquals(writes, [`DELETE ${revokePath}`]);
+          await capture("late-conflict-recheck");
+          continue;
+        }
         if (visitRace) {
           const writePath = lateKey ? "/api/w/home-owner/runtimes" : revokePath;
           if (lateKey) {
