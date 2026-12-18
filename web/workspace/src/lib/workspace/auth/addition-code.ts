@@ -25,7 +25,8 @@ export class AdditionCodeError extends Error {
       | "rejected"
       | "saved"
       | "unconfirmed"
-      | "session-changed",
+      | "session-changed"
+      | "status-access-unconfirmed",
   ) {
     super(
       kind === "saved"
@@ -36,6 +37,8 @@ export class AdditionCodeError extends Error {
         ? "Verify your identity with a passkey, then generate the code."
         : kind === "session-changed"
         ? "The signed-in account or session changed. Refresh before continuing."
+        : kind === "status-access-unconfirmed"
+        ? "Could not confirm access to code status. Refresh your session before continuing."
         : kind === "rejected"
         ? "The request was rejected. Check the code, account ID and destination, or generate a new code."
         : "The result could not be confirmed. Check the current code or registered keys in Account. Do not repeat an uncertain request.",
@@ -127,6 +130,7 @@ async function owned<T>(
       expected_authentication_reference: string;
     },
   ) => Promise<T>,
+  statusRead?: { expectedAuthenticationReference?: string },
 ): Promise<T> {
   const check = guard(signal);
   try {
@@ -135,7 +139,10 @@ async function owned<T>(
     if (
       !before.actor || !before.authentication_reference ||
       before.actor.auth_method !== "browser_session" ||
-      !sameOwner(before.actor, owner)
+      !sameOwner(before.actor, owner) ||
+      (statusRead?.expectedAuthenticationReference !== undefined &&
+        before.authentication_reference !==
+          statusRead.expectedAuthenticationReference)
     ) throw new AdditionCodeError("session-changed");
     const result = await operation({
       expected_user_id: owner.user_id,
@@ -151,6 +158,16 @@ async function owned<T>(
     ) throw new AdditionCodeError("session-changed");
     return result;
   } catch (error) {
+    if (statusRead) {
+      check();
+      // Withholding a prior result is not evidence that the write was rejected.
+      if (
+        error instanceof AuthRequestError &&
+        [400, 401, 403, 404].includes(error.status)
+      ) {
+        throw new AdditionCodeError("status-access-unconfirmed");
+      }
+    }
     throw error instanceof AdditionCodeError
       ? error
       : new AdditionCodeError("unconfirmed");
@@ -159,18 +176,20 @@ async function owned<T>(
 export async function loadAdditionCodeStatus(
   owner: Owner,
   signal: AbortSignal,
+  expectedAuthenticationReference?: string,
 ): Promise<CodeStatus> {
   return await owned(owner, signal, async () => {
     const r = record(await request("/api/auth/passkeys/addition-code", signal));
     const user = parseAuthUser(r.user);
+    if (!sameOwner(user, owner)) throw new AdditionCodeError("session-changed");
     if (
-      !sameOwner(user, owner) || !Array.isArray(r.public_urls) ||
+      !Array.isArray(r.public_urls) ||
       r.public_urls.length > 100
     ) throw new Error();
     const public_urls = r.public_urls.map(origin);
     const active = r.active === null ? null : metadata(r.active);
     return { user, public_urls, active };
-  });
+  }, { expectedAuthenticationReference });
 }
 export async function issueAdditionCode(
   owner: Owner,
@@ -196,7 +215,7 @@ export async function revokeAdditionCode(
   owner: Owner,
   issuance_id: string,
   signal: AbortSignal,
-): Promise<boolean> {
+): Promise<{ revoked: boolean; authenticationReference: string }> {
   return await owned(owner, signal, async (binding) => {
     const r = record(
       await request("/api/auth/passkeys/addition-code/revoke", signal, {
@@ -205,7 +224,10 @@ export async function revokeAdditionCode(
       }),
     );
     if (typeof r.revoked !== "boolean") throw new Error();
-    return r.revoked;
+    return {
+      revoked: r.revoked,
+      authenticationReference: binding.expected_authentication_reference,
+    };
   });
 }
 

@@ -87,7 +87,7 @@ Deno.test("addition code owner mutations bind live identity, use dedicated paths
       } else if (action === "revoke") {
         equal(
           await revokeAdditionCode(authUser, meta.issuance_id, signal),
-          true,
+          { revoked: true, authenticationReference: "fixture-authentication" },
         );
       } else {equal(
           (await loadAdditionCodeStatus(authUser, signal)).active,
