@@ -86,6 +86,7 @@ export function disposeWorkspaceMultiplexer(workspaceId: string): void {
 export class WorkspaceMultiplexer {
   readonly #workspaceId: string;
   readonly #subscriptions = new Map<string, ActiveSubscription>();
+  readonly #accessDenialObservers = new Set<() => void>();
   readonly #requests = new Map<string, string>();
   readonly #runtimeSubscriptions = new Map<string, string>();
   readonly #messaging = new Map<string, MessagingListener>();
@@ -100,6 +101,12 @@ export class WorkspaceMultiplexer {
 
   constructor(workspaceId: string) {
     this.#workspaceId = workspaceId;
+  }
+
+  // Passive observers reuse the existing reconnect check. They are not socket clients.
+  observeAccessDenial(listener: () => void): () => void {
+    this.#accessDenialObservers.add(listener);
+    return () => { this.#accessDenialObservers.delete(listener); };
   }
 
   subscribe(
@@ -265,6 +272,7 @@ export class WorkspaceMultiplexer {
     this.#accessCheck = null;
     if (this.#closed || !this.#hasClients()) return;
     if (status === 401 || status === 403 || status === 404) {
+      for (const observe of this.#accessDenialObservers) observe();
       this.#notifyAuthorizationFailure({
         kind: "authorization",
         message: status === 401
@@ -448,6 +456,7 @@ export class WorkspaceMultiplexer {
     this.#accessCheck?.abort();
     this.#accessCheck = null;
     this.#authorizationFailure = null;
+    this.#accessDenialObservers.clear();
     if (this.#reconnectTimer) {
       clearTimeout(this.#reconnectTimer);
       this.#reconnectTimer = null;

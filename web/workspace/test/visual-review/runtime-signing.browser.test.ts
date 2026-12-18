@@ -1,6 +1,6 @@
 /// <reference lib="dom" />
 import { assert, assertEquals } from "jsr:@std/assert@1.0.19";
-import { chromium } from "npm:playwright@1.59.1";
+import { chromium, type WebSocketRoute } from "npm:playwright@1.59.1";
 import { identityFixture } from "../../src/lib/workspace/settings/identity.test-fixtures.ts";
 import { authenticatedFixtureResponse } from "../../../../tools/web-ux/browser-tests/authenticated_fixture.ts";
 
@@ -52,6 +52,9 @@ Deno.test("Runtime signing results in the production Web shell (synthetic HTTP o
         ["parent-fault", 1440, "light"],
         ["runtime-denied-first", 390, "dark"],
         ["pending-read", 768, "light"],
+        ["reconnect-denied", 1440, "dark"],
+        ["duplicate-state", 768, "light"],
+        ["duplicate-target", 390, "dark"],
       ] as const
     ) {
       if (
@@ -76,7 +79,13 @@ Deno.test("Runtime signing results in the production Web shell (synthetic HTTP o
       const post = Promise.withResolvers<void>();
       const refresh = Promise.withResolvers<void>();
       const refreshStarted = Promise.withResolvers<void>();
+      const socket = Promise.withResolvers<WebSocketRoute>();
+      let reconnecting = false;
       try {
+        await page.routeWebSocket(
+          "**/api/w/signing-a/protocol/ws",
+          (route) => socket.resolve(route),
+        );
         await page.route("**/*", async (route) => {
           const request = route.request();
           const url = new URL(request.url());
@@ -116,6 +125,19 @@ Deno.test("Runtime signing results in the production Web shell (synthetic HTTP o
               });
             }
             if (scenario === "lost") return route.abort();
+            if (scenario === "duplicate-state" || scenario === "duplicate-target") {
+              const normal = JSON.stringify(identityFixture(workspaceId));
+              const body = scenario === "duplicate-state"
+                ? normal.replace(
+                  '"state":"active"',
+                  '"state":"pending_provisioning","state":"active"',
+                )
+                : normal.replace(
+                  '"workspace_id":"signing-a"',
+                  '"workspace_id":"signing-b","workspace_id":"signing-a"',
+                );
+              return route.fulfill({ contentType: "application/json", body });
+            }
             return route.fulfill({ json: identityFixture(workspaceId) });
           }
           const auth = authenticatedFixtureResponse(new Request(request.url()));
@@ -123,6 +145,11 @@ Deno.test("Runtime signing results in the production Web shell (synthetic HTTP o
           if (pathname === "/api/workspaces") return route.fulfill({ json: [] });
           const isA = workspaceId === "signing-a";
           if (path === "/workspace") {
+            if (isA && reconnecting && scenario === "reconnect-denied") {
+              refreshStarted.resolve();
+              await refresh.promise;
+              return route.fulfill({ status: 403, body: "BODY_MUST_NOT_RENDER" });
+            }
             if (isA && posted && scenario === "parent-fault" && !recovered) {
               return route.fulfill({ status: 503, body: "BODY_MUST_NOT_RENDER" });
             }
@@ -235,6 +262,27 @@ Deno.test("Runtime signing results in the production Web shell (synthetic HTTP o
           await absent(unknown);
           await absent("Copy Workspace public bundle");
           if (!before) assertEquals(reads, readsBeforeResponse);
+        } else if (scenario === "reconnect-denied") {
+          await visible(success);
+          await visible("Copy Workspace public bundle");
+          const beforeReconnect = reads.length;
+          reconnecting = true;
+          const connected = await Promise.race([socket.promise, page.waitForEvent("pageerror")]);
+          assert("close" in connected);
+          await connected.close({ code: 1000 });
+          // A socket close alone is not a permission decision.
+          await visible(success);
+          await visible("Copy Workspace public bundle");
+          const denial = page.waitForResponse((response) =>
+            response.url().endsWith("/workspace") && response.status() === 403
+          );
+          refresh.resolve();
+          await denial;
+          await visible("Workspace signing identity is unavailable.");
+          await absent(success);
+          await absent("Copy Workspace public bundle");
+          await absent("synthetic-public-key");
+          assertEquals(reads.length, beforeReconnect);
         } else if (scenario === "normal") {
           await visible(success);
           await visible("Copy Workspace public bundle");
@@ -304,6 +352,15 @@ Deno.test("Runtime signing results in the production Web shell (synthetic HTTP o
           await visible(before ? "BODY_MUST_NOT_RENDER" : denied);
           await absent(success);
           assertEquals(reads.length, 2);
+          if (!before) {
+            await absent("This Workspace does not have an active signing identity yet.");
+            await absent("Provision Workspace identity");
+            await absent("Copy Workspace public bundle");
+            await page.getByRole("button", { name: "Refresh Runtime settings" }).click();
+            await page.getByRole("button", { name: "Provision Workspace identity" }).waitFor();
+            await visible(denied);
+            assertEquals(reads.length, 4);
+          }
         } else if (scenario === "parent-fault") {
           await visible("Workspace details could not be loaded");
           await absent(success);
@@ -323,7 +380,10 @@ Deno.test("Runtime signing results in the production Web shell (synthetic HTTP o
           await visible("Copy Workspace public bundle");
           await visible(success);
           assertEquals(reads.length, 6);
-        } else if (scenario === "redirect-get" || scenario === "redirect-post") {
+        } else if (
+          scenario === "redirect-get" || scenario === "redirect-post" ||
+          scenario === "duplicate-state" || scenario === "duplicate-target"
+        ) {
           await visible(unknown);
           await absent(success);
           assertEquals(reads.length, 2);
@@ -360,7 +420,7 @@ Deno.test("Runtime signing results in the production Web shell (synthetic HTTP o
         if (!before) await absent("BODY_MUST_NOT_RENDER");
         assertEquals(writes, ["POST /api/w/signing-a/settings/signing-identity/provision"]);
         assertEquals(errors, []);
-        if (["normal", "lost", "pending-read"].includes(scenario)) {
+        if (["normal", "lost", "pending-read", "reconnect-denied", "denied"].includes(scenario)) {
           await page.screenshot({
             path: `${output}${before ? "before" : "after"}-${scenario}.png`,
             fullPage: true,

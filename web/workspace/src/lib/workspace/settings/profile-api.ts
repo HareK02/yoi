@@ -15,7 +15,11 @@ import type {
 } from "#lib/generated/legacy-server-api.ts";
 import { readBoundedJson, workspaceApiPath } from "#lib/workspace/api/http.ts";
 import { receiveHttpFailure } from "#lib/workspace/api/http-failure.ts";
-import { discardBody } from "#lib/workspace/api/response-body.ts";
+import { parseUnambiguousJson } from "#lib/workspace/failure/receive.ts";
+import {
+  discardBody,
+  readBoundedText,
+} from "#lib/workspace/api/response-body.ts";
 
 const MAX_PROFILE_RESPONSE_BYTES = 4 * 1024 * 1024;
 const MAX_PROFILE_ERROR_BYTES = 4 * 1024;
@@ -590,7 +594,9 @@ export async function provisionSigningIdentityForRuntimeSettings(
       return "unknown";
     }
     const { identity } = parseWorkspaceSigningIdentityResponse(
-      await readBoundedJson(response, MAX_PROFILE_RESPONSE_BYTES),
+      parseUnambiguousJson(
+        await readBoundedText(response, MAX_PROFILE_RESPONSE_BYTES),
+      ),
     );
     return identity.workspace_id === workspaceId && identity.state === "active"
       ? "provisioned"

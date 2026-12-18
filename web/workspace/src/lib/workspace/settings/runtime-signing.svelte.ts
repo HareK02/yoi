@@ -1,8 +1,11 @@
 import { afterNavigate } from "$app/navigation";
 import { navigating, page } from "$app/state";
 import { onDestroy, setContext } from "svelte";
+import { workspaceMultiplexer } from "../multiplexer.ts";
 import { browserSession } from "../auth/session-state.ts";
 import type { provisionSigningIdentityForRuntimeSettings } from "./profile-api.ts";
+
+const runtimeSettingsRoute = "/w/[workspaceId]/settings/runtimes";
 
 export const RUNTIME_SIGNING_SCOPE = Symbol("runtime signing scope");
 
@@ -14,10 +17,14 @@ export class RuntimeSigningAttempt {
     "sending",
   );
 
+  beforeRead = $state.raw<Promise<boolean> | undefined>();
+
   constructor(
     readonly workspaceId: string,
-    readonly beforeRead: Promise<boolean> | undefined,
-  ) {}
+    beforeRead: Promise<boolean> | undefined,
+  ) {
+    this.beforeRead = beforeRead;
+  }
 }
 
 export interface RuntimeSigningScope {
@@ -31,6 +38,7 @@ export function provideRuntimeSigningScope(
 ): void {
   let attempt = $state.raw<RuntimeSigningAttempt | null>(null);
   let workspaceAccess = $state<boolean | null>(null);
+  let deniedRead: Promise<boolean | null> | undefined;
   let workspaceAccessGeneration = $state<number | null>(null);
   let runtimeDenied = $state(false);
   let authGeneration = $state(browserSession.verifiedGeneration);
@@ -53,7 +61,9 @@ export function provideRuntimeSigningScope(
     const generation = browserSession.verifiedGeneration;
     let active = true;
     void pending.then((allowed) => {
-      if (!active || pending !== readWorkspaceAccess()) return;
+      if (
+        !active || pending !== readWorkspaceAccess() || pending === deniedRead
+      ) return;
       workspaceAccess = allowed;
       workspaceAccessGeneration = generation;
       if (allowed === false) attempt = null;
@@ -80,10 +90,25 @@ export function provideRuntimeSigningScope(
     };
   });
 
+  $effect(() => {
+    const workspaceId = page.params.workspaceId;
+    if (!workspaceId || page.route?.id !== runtimeSettingsRoute) return;
+    return workspaceMultiplexer(workspaceId).observeAccessDenial(() => {
+      if (
+        page.params.workspaceId !== workspaceId ||
+        page.route?.id !== runtimeSettingsRoute
+      ) return;
+      // An older layout read must not revive access after this newer denial.
+      deniedRead = readWorkspaceAccess();
+      workspaceAccess = false;
+      attempt = null;
+    });
+  });
+
   setContext<RuntimeSigningScope>(RUNTIME_SIGNING_SCOPE, {
     get attempt() {
       return attempt?.workspaceId === page.params.workspaceId &&
-          page.route.id === "/w/[workspaceId]/settings/runtimes"
+          page.route?.id === runtimeSettingsRoute
         ? attempt
         : null;
     },
@@ -94,7 +119,7 @@ export function provideRuntimeSigningScope(
       return workspaceAccess === true && !runtimeDenied &&
         authGeneration !== null &&
         authGeneration === workspaceAccessGeneration &&
-        authGeneration === browserSession.verifiedGeneration && !navigating.to;
+        authGeneration === browserSession.verifiedGeneration && !navigating?.to;
     },
   });
 }
