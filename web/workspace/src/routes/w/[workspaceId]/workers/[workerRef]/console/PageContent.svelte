@@ -75,7 +75,7 @@
         validateAttachmentFile,
         type ComposerAttachment,
     } from "#lib/workspace/console/composer-attachments.ts";
-    import { pushWorkspaceAlert } from "#lib/workspace/alerts/store.ts";
+    import { dismissWorkspaceAlert, pushWorkspaceAlert } from "#lib/workspace/alerts/store.ts";
     import {
         boundedConsoleReason,
         displayedConsoleSource,
@@ -189,8 +189,9 @@
     }
 
     function retryAdmission() {
+        if (protocolState !== "open") return;
         const retry = admissions.retry(activeComposerTargetKey);
-        if (!retry || protocolState !== "open") return;
+        if (!retry) return;
         syncAdmission();
         try {
             sendProtocolMethod(retry.method);
@@ -214,9 +215,14 @@
     const modelSettings = new WorkerModelSettings(
         configClient,
         (snapshot) => { modelConfig = snapshot; },
-        (message) => pushWorkspaceAlert("error", message, { id: controlAlertId + ":model", title: "Worker model" }),
+        (message) => pushWorkspaceAlert("error", message, { id: controlAlertId + ":model", title: "Model settings" }),
     );
     let modelConfig = $state.raw<ModelSettingsSnapshot>(modelSettings.snapshot());
+    $effect(() => {
+        if (protocolState !== "open") return;
+        const id = controlAlertId + ":model";
+        return () => dismissWorkspaceAlert(id);
+    });
     let pendingSubmissions = $state<PendingSubmissionsSnapshot>({
 
         notification_count: 0,
@@ -979,8 +985,8 @@
         cancellations = next;
     }
 
-    async function sendWorkerControl(command: "pause" | "cancel" | "resume") {
-        if (command === "resume" && !workerPaused) return;
+    function sendWorkerControl(command: "pause" | "cancel" | "resume") {
+        if (command === "resume" && (!workerPaused || protocolState !== "open")) return;
         if (command === "cancel") {
             void startCancellation();
             return;

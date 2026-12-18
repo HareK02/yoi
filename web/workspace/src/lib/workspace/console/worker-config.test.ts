@@ -73,7 +73,7 @@ function fixture(timeoutMs = 10000) {
   return { alerts, sent, client, model, reply, read, reconcile };
 }
 
-Deno.test("correlated list/get and a successful write without optimistic effective state", async () => {
+Deno.test("correlated list/get and a successful write do not optimistically change the effective model", async () => {
   const f = fixture();
   const refreshing = f.model.refresh();
   await Promise.resolve();
@@ -300,10 +300,12 @@ Deno.test("read-only/catalog restrictions prevent local writes; owner failures n
   equal(f.sent.length, afterRead);
   await f.read({ ...initial, failure: "Client preparation failed" });
   equal(f.model.snapshot().ready, true);
+  equal(f.model.snapshot().current?.failure, "Client preparation failed");
   equal(f.model.snapshot().current?.effective, "catalog/first");
   match(f.alerts.at(-1)!, /preparation failed/);
   await f.read({ ...initial, failure: "" });
   equal(f.model.snapshot().ready, true);
+  equal(f.model.snapshot().current?.failure, "");
   await f.read({ ...initial, state_sequence: Number.MAX_SAFE_INTEGER + 1 });
   equal(f.model.snapshot().ready, false);
   match(f.model.snapshot().error!, /state sequence/);
@@ -326,6 +328,7 @@ Deno.test("a committed change during a write triggers a fresh read after reconci
     pending: "catalog/second",
   });
   await setting;
+  // The event-triggered read follows the write.
   await Promise.resolve();
   f.reply(f.sent.at(-1)!, {
     kind: "value",
@@ -334,6 +337,7 @@ Deno.test("a committed change during a write triggers a fresh read after reconci
   f.reply(f.sent.at(-2)!, { kind: "listed", settings: [descriptor] });
   await Promise.resolve();
   await Promise.resolve();
+  equal(f.model.snapshot().ready, true);
   equal(f.model.snapshot().current?.effective, "catalog/second");
   equal(f.model.snapshot().current?.pending, null);
 });
@@ -350,6 +354,7 @@ Deno.test("an old acceptance receipt cannot replace newer state before a fresh g
   await Promise.resolve();
   equal(f.model.snapshot().current?.state_sequence, 4);
   equal(f.model.snapshot().ready, false);
+  equal(f.model.snapshot().busy, true);
   await f.reconcile({
     ...initial,
     state_sequence: 5,

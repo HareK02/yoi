@@ -211,7 +211,7 @@ Deno.test("Worker model settings in the actual isolated Console", async () => {
                 socket.send(JSON.stringify(incoming));
               });
               const apply = () => {
-                if (!config.pending) return;
+                if (!config.pending || config.failure !== null) return;
                 const entry = {
                   ...applied[0],
                   entry_id: `config-live-${config.state_sequence}`,
@@ -296,31 +296,32 @@ Deno.test("Worker model settings in the actual isolated Console", async () => {
                     "reasoning",
                     "ref",
                   ]);
+                  if (mode === "reject") {
+                    result({
+                      kind: "rejected",
+                      code: "conflict",
+                      message:
+                        "Another UI updated the model. Refresh before selecting again.",
+                    });
+                    return;
+                  }
+                  // Hold the receipt, not the accepted write. A run can apply
+                  // the pair first and a later read must win over the receipt.
+                  const value = method.params.value;
+                  config = {
+                    ...config,
+                    state_sequence: config.state_sequence + 1,
+                    pending: value.ref === config.effective.ref &&
+                        value.reasoning === config.effective.reasoning
+                      ? null : value,
+                    failure: mode === "failure"
+                      ? "Model client preparation failed; no new-model request was made."
+                      : null,
+                  };
+                  const accepted = config;
                   const respond = () => {
                     trace.push("config_set_result");
-                    if (mode === "reject") {
-                      result({
-                        kind: "rejected",
-                        code: "conflict",
-                        message:
-                          "Another UI updated the model. Refresh before selecting again.",
-                      });
-                    } else {
-                      config = {
-                        ...config,
-                        state_sequence: config.state_sequence + 1,
-                        pending:
-                          method.params.value.ref === config.effective.ref &&
-                            method.params.value.reasoning ===
-                              config.effective.reasoning
-                            ? null
-                            : method.params.value,
-                        failure: mode === "failure"
-                          ? "Model client preparation failed; no new-model request was made."
-                          : null,
-                      };
-                      result({ kind: "value", state: config });
-                    }
+                    result({ kind: "value", state: accepted });
                   };
                   if (mode === "hold") release = respond;
                   else respond();
@@ -364,7 +365,16 @@ Deno.test("Worker model settings in the actual isolated Console", async () => {
             await page.locator(".cm-content[contenteditable=true]").waitFor();
             await page.getByText("Ready. Choose a Feature", { exact: false })
               .waitFor();
+            const modelAlert = page.locator(".workspace-alert.error").filter({
+              hasText: "Model settings",
+            });
             async function capture(state: string) {
+              if (!before) {
+                assertEquals(
+                  await page.locator("#worker-model-status").count(),
+                  0,
+                );
+              }
               const filename = `${theme}-${width}-${state}.png`;
               await page.screenshot({
                 path: `${output}/${filename}`,
@@ -420,8 +430,9 @@ Deno.test("Worker model settings in the actual isolated Console", async () => {
               await editor.click();
               await page.keyboard.type("Send now");
               await page.keyboard.press("Control+Enter");
-              await page.getByRole("button", { name: "Retry admission" })
-                .waitFor({ state: "hidden" });
+              await page.waitForFunction(() =>
+                document.querySelector(".cm-content")?.textContent === ""
+              );
             }
             await trigger.waitFor();
             await capture("idle");
@@ -481,6 +492,7 @@ Deno.test("Worker model settings in the actual isolated Console", async () => {
               assertEquals(await slider.count(), 0);
               await capture("unsupported");
               mode = "hold";
+              const receipts = trace.filter((m) => m === "config_set_result").length;
               await select(second);
               await panel.getByText("Requesting…").waitFor();
               await capture("requesting-before-submit");
@@ -493,13 +505,29 @@ Deno.test("Worker model settings in the actual isolated Console", async () => {
               await retry.waitFor({ state: "hidden" });
               assertEquals(submits.length, 2);
               assertEquals(submits[1], submits[0]);
+              assertEquals(trace.filter((m) => m === "config_set_result").length, receipts);
+              assertEquals(config.effective, { ref: second, reasoning: null });
+              await capture("submitted-before-setting-reply");
               assert(release);
               (release as () => void)();
               await page.getByText("Model applied", { exact: true }).nth(1)
                 .waitFor();
               await open();
+              assertEquals(await chooser.getAttribute("aria-label"), `Choose model: ${second}`);
+              assertEquals(await pending.count(), 0);
+              mode = "accept";
+              emit({
+                event: "worker_state",
+                data: { snapshot: {
+                  state_sequence: Date.now(),
+                  last_command_id: 0,
+                  flow: { kind: "none" },
+                  state: { kind: "busy", state: { kind: "run", state: "running" } },
+                } },
+              });
+              await page.getByRole("button", { name: "Cancel current turn" }).waitFor();
+              await select("catalog/plain");
               await pending.waitFor();
-              assertEquals(config.pending, { ref: second, reasoning: null });
               await capture("running-pending");
               config = {
                 ...config,
@@ -513,7 +541,7 @@ Deno.test("Worker model settings in the actual isolated Console", async () => {
                   result: { kind: "value", state: config },
                 },
               });
-              await page.getByText(/Unsolicited preparation failure/).waitFor();
+              await modelAlert.getByText("Unsolicited preparation failure", { exact: false }).waitFor();
               await capture("unsolicited-failure");
               emit({
                 event: "worker_state",
@@ -530,6 +558,7 @@ Deno.test("Worker model settings in the actual isolated Console", async () => {
                 },
               });
               release = null;
+              const receiptsBeforeContinue = trace.filter((m) => m === "config_set_result").length;
               await select(first);
               await panel.getByText("Requesting…").waitFor();
               await capture("paused-before-continue");
@@ -538,26 +567,44 @@ Deno.test("Worker model settings in the actual isolated Console", async () => {
               await page.getByRole("button", { name: "Cancel current turn" })
                 .waitFor();
               assertEquals(trace.filter((m) => m === "resume").length, 1);
+              assertEquals(trace.filter((m) => m === "config_set_result").length, receiptsBeforeContinue);
+              assertEquals(config.effective, { ref: first, reasoning: null });
+              await capture("continued-before-setting-reply");
               assert(release);
               (release as () => void)();
               mode = "reject";
               await open();
-              await pending.waitFor();
+              assertEquals(await pending.count(), 0);
               await select(second);
-              await page.getByText(/Another UI updated/).waitFor();
+              await modelAlert.getByText(/Another UI updated/).waitFor();
               await chooser.waitFor();
               assertEquals(
                 await chooser.getAttribute("aria-label"),
                 `Choose model: ${first}`,
               );
               await capture("rejected");
+              emit({
+                event: "worker_state",
+                data: { snapshot: {
+                  state_sequence: Date.now(),
+                  last_command_id: 0,
+                  flow: { kind: "none" },
+                  state: { kind: "idle" },
+                } },
+              });
+              await page.getByRole("button", { name: "Cancel current turn" })
+                .waitFor({ state: "hidden" });
+              await submit();
+              assertEquals(submits.length, 3);
+              await open();
               mode = "failure";
               await select(second);
-              await page.getByText(/Model client preparation failed/).waitFor();
+              await modelAlert.getByText(/Model client preparation failed/).waitFor();
               await capture("application-failure");
+              await submit();
+              assertEquals(submits.length, 4);
               await page.reload();
               await open();
-              await chooser.waitFor();
               assertEquals(
                 await chooser.getAttribute("aria-label"),
                 `Choose model: ${second}`,
@@ -572,23 +619,22 @@ Deno.test("Worker model settings in the actual isolated Console", async () => {
                 await chooser.waitFor();
                 await capture("timeout");
                 await submit();
-                assertEquals(submits.length, 3);
+                assertEquals(submits.length, 5);
                 assert(release);
                 (release as () => void)();
                 await open();
-                await panel.getByRole("button", {
-                  name: `Choose model: ${first}`,
-                }).waitFor();
+                await chooser.waitFor();
+                assertEquals(await chooser.getAttribute("aria-label"), `Choose model: ${first}`);
               }
               if (width === 768 && theme === "dark") {
                 await submit();
-                assertEquals(submits.length, 3);
+                assertEquals(submits.length, 4);
                 holdRead = true;
                 release = null;
                 await trigger.click();
                 await panel.getByText("Reading…").waitFor();
                 await submit();
-                assertEquals(submits.length, 4);
+                assertEquals(submits.length, 6);
                 assert(release);
                 holdRead = false;
                 (release as () => void)();

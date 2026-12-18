@@ -1,5 +1,5 @@
 //! A read view of the original lifecycle intent, not a second writer owner.
-//! Release keeps live pinned originals; removal supplies the same scope from an archive.
+//! Release admits live pinned originals; legacy removal archives permit pin cleanup only.
 use super::*;
 use crate::store::{
     SubjectReleaseInputHandoffProgress, WorkerInputHandoffBinding, WorkerInputHandoffMember,
@@ -8,14 +8,8 @@ use crate::store::{
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) enum RetainedSourceOrigin {
-    Removal {
-        operation_id: String,
-        input_fingerprint: String,
-        archive_id: String,
-    },
-    Release {
-        operation_id: String,
-    },
+    Removal { archive_id: String },
+    Release { operation_id: String },
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -37,8 +31,6 @@ impl RetainedSourceProgress {
                 .clone()
                 .ok_or_else(|| Error::Store("Retained scope absent".into()))?,
             origin: RetainedSourceOrigin::Removal {
-                operation_id: progress.operation_id.clone(),
-                input_fingerprint: progress.input_fingerprint.clone(),
                 archive_id: progress
                     .metadata
                     .released_input_handoff
@@ -78,6 +70,16 @@ impl RetainedSourceProgress {
         })
     }
 
+    pub(super) fn require_release_admission(&self) -> Result<()> {
+        match &self.origin {
+            RetainedSourceOrigin::Release { .. } => Ok(()),
+            RetainedSourceOrigin::Removal { .. } => Err(Error::RepositoryConflict(
+                "Worker removal input capture and admission are no longer supported; retain legacy originals"
+                    .into(),
+            )),
+        }
+    }
+
     pub(super) fn capture(
         &self,
         api: &WorkspaceApi,
@@ -91,19 +93,10 @@ impl RetainedSourceProgress {
             byte_offset: offset,
         };
         let slice = match &self.origin {
-            RetainedSourceOrigin::Removal { operation_id, .. } => {
-                api.runtime.capture_worker_removal_session(
-                    &self.worker,
-                    runtime_api::WorkerRemovalSessionCaptureRequest {
-                        workspace_id: api.workspace_id().into(),
-                        operation_id: operation_id.clone(),
-                        session_id: member.session_id,
-                        active_segment_id: member.active_segment_id,
-                        start,
-                        max_entries: MAX_JOURNAL_RANGES,
-                        max_serialized_bytes: budget,
-                    },
-                )
+            RetainedSourceOrigin::Removal { .. } => {
+                return Err(Error::RepositoryConflict(
+                    "Worker removal capture is no longer supported".into(),
+                ));
             }
             RetainedSourceOrigin::Release { operation_id } => {
                 api.runtime.capture_subject_release_session(
@@ -229,8 +222,8 @@ pub(super) fn recover_release_input_handoffs(api: &WorkspaceApi) -> Result<()> {
             )?;
         for progress in &page {
             let outcome = (|| {
-                // A subsequent ordinary removal owns transfer and unpinning. Do not
-                // race its archive publication or revive a second recording drain.
+                // Only legacy removal archives supersede release admission.
+                // New removal intents wait for these existing recording Jobs.
                 if let Some(prepared) = api
                     .config_store
                     .recover_worker_removal_plan(api.workspace_id(), &progress.worker)
@@ -296,15 +289,15 @@ fn recover_release_original_pin_cleanup(api: &WorkspaceApi) -> Result<()> {
         for progress in &page {
             let outcome = (|| {
                 let mut source = RetainedSourceProgress::release(progress);
-                // Ordinary removal may have transferred the same pins to its
-                // archive. Never address a removed producer or race publication.
+                // Legacy removal may own archive pins. New removal releases live
+                // pins before recording Released, so cleanup can settle afterward.
                 if let Some(plan) = api
                     .config_store
                     .recover_worker_removal_plan(api.workspace_id(), &progress.worker)
                     .map_err(|error| Error::Store(error.to_string()))?
                 {
                     let Some(removal) = api.store.get_worker_input_handoff_for_plan(&plan)? else {
-                        return Ok(()); // removal has not published its fixed archive yet
+                        return Ok(()); // removal has not fixed its recording scope yet
                     };
                     if removal.metadata.binding.subject_id != progress.handoff.binding.subject_id
                         || removal.metadata.binding.database != progress.handoff.binding.database
@@ -317,6 +310,14 @@ fn recover_release_original_pin_cleanup(api: &WorkspaceApi) -> Result<()> {
                         ));
                     }
                     let Some(handoff) = &removal.metadata.released_input_handoff else {
+                        if matches!(
+                            removal.metadata.phase,
+                            crate::store::WorkerInputHandoffPhase::Released
+                                | crate::store::WorkerInputHandoffPhase::Completed
+                        ) {
+                            api.config_store
+                                .complete_release_original_pin_cleanup(progress)?;
+                        }
                         return Ok(());
                     };
                     if handoff.handoff_status == crate::store::InputHandoffStatus::Pending {
@@ -337,5 +338,39 @@ fn recover_release_original_pin_cleanup(api: &WorkspaceApi) -> Result<()> {
             return Ok(());
         }
         after = page.last().map(|progress| progress.operation_id.clone());
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn legacy_removal_scope_rejects_admission_even_without_materialized_members() {
+        let mut source = RetainedSourceProgress {
+            worker: RuntimeWorkerRef::new("runtime", "worker"),
+            binding: WorkerInputHandoffBinding {
+                subject_id: "subject".into(),
+                writer_session_id: "session".into(),
+                writer_binding_id: "binding".into(),
+                database: feature_storage::DatabaseIdentity {
+                    scope: "workspace".into(),
+                    feature: "subjektiv".into(),
+                    physical: "physical".into(),
+                },
+            },
+            members: Vec::new(),
+            origin: RetainedSourceOrigin::Removal {
+                archive_id: "archive".into(),
+            },
+        };
+        assert!(matches!(
+            source.require_release_admission(),
+            Err(Error::RepositoryConflict(_))
+        ));
+        source.origin = RetainedSourceOrigin::Release {
+            operation_id: "release".into(),
+        };
+        assert!(source.require_release_admission().is_ok());
     }
 }

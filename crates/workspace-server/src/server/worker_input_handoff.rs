@@ -1,6 +1,6 @@
-//! Physical removal retains frozen input only until finite Host Job admission.
-//! Legacy removal/release JSON is imported once; it never drains checkpoints,
-//! follows child completion or manufactures subsequent recording work.
+//! Physical removal waits for existing Journal recording and Job effects to end.
+//! Frozen scope belongs to the existing removal intent; removal never copies or
+//! admits input. Legacy admitted handoffs retain only their pin cleanup obligation.
 
 use super::*;
 use crate::retention::PreparedWorkerRemoval;
@@ -292,6 +292,7 @@ pub(in crate::server) fn advance_worker_removal(
     runtime: &RuntimeRegistry,
     target: &RuntimeWorkerRef,
     prepared: &PreparedWorkerRemoval,
+    discard_unrecorded: bool,
 ) -> Result<Option<worker::WorkspaceResponse>> {
     let api = service.journal_dispatch_api.upgrade();
     if let Some(api) = &api
@@ -299,7 +300,23 @@ pub(in crate::server) fn advance_worker_removal(
     {
         return Ok(None);
     }
-    let saved = service.store.get_worker_input_handoff(prepared)?;
+    let mut saved = service.store.get_worker_input_handoff(prepared)?;
+    if discard_unrecorded {
+        if let Some(progress) = &saved {
+            saved = Some(
+                service
+                    .store
+                    .approve_worker_removal_unrecorded_discard(prepared, progress)?,
+            );
+        }
+    }
+    if saved.as_ref().is_some_and(|progress| {
+        matches!(progress.metadata.phase, Phase::Released | Phase::Completed)
+    }) {
+        // The exact intent already closed its writer and settled source retention.
+        // Runtime may have consumed the originals before the catalog commit retry.
+        return Ok(None);
+    }
     if saved.is_none()
         && !service
             .store
@@ -362,15 +379,6 @@ pub(in crate::server) fn advance_worker_removal(
     if store.journal_session_erased(&host).map_err(domain)? {
         return Ok(None);
     }
-    if saved.as_ref().is_some_and(|progress| {
-        matches!(progress.metadata.phase, Phase::Released | Phase::Completed)
-            && progress.metadata.released_input_handoff.is_some()
-    }) {
-        // The handoff is durable. Replaying physical removal must not freeze or
-        // republish a producer already removed by this exact operation. The
-        // retention receipt and catalog commit still validate the saved scope.
-        return Ok(None);
-    }
     if saved.is_none()
         && prepared.prior_failure_category.as_deref() == Some("metadata_commit_failed")
         && prepared.runtime_request.session_disposition
@@ -383,7 +391,7 @@ pub(in crate::server) fn advance_worker_removal(
     {
         // Pre-upgrade ordinary Purge may already have consumed the originals.
         // Reconcile that issued operation/receipt, not a newly fabricated frozen
-        // scope or Journal-completed observation. New Subject plans use Archive.
+        // scope or Journal-completed observation.
         let _storage = database
             .guard(database.identity())
             .map_err(Error::SubjektivStorage)?;
@@ -402,6 +410,11 @@ pub(in crate::server) fn advance_worker_removal(
             database: database.identity().clone(),
         },
     )?;
+    if discard_unrecorded && !progress.metadata.discard_unrecorded {
+        progress = service
+            .store
+            .approve_worker_removal_unrecorded_discard(prepared, &progress)?;
+    }
     let freeze = match runtime.freeze_worker_removal(target, prepared.runtime_request.clone()) {
         Ok(freeze) => freeze,
         Err(error) => {
@@ -453,55 +466,6 @@ pub(in crate::server) fn advance_worker_removal(
             Cause::OwnershipUnknown,
         );
     }
-    for member in &freeze.members {
-        if member.materialized {
-            let session = member_attribution(&store, prepared, &attr.subject_id, member)?;
-            if let Err(original) = retain_source(
-                runtime,
-                api.workspace_id(),
-                &session,
-                runtime_api::SessionPublicSource::Retained {
-                    worker_id: prepared.runtime_request.worker_id,
-                },
-                false,
-            ) {
-                let archive_id = prepared
-                    .runtime_request
-                    .archive_id
-                    .clone()
-                    .ok_or(original)?;
-                retain_source(
-                    runtime,
-                    api.workspace_id(),
-                    &session,
-                    runtime_api::SessionPublicSource::Archived { archive_id },
-                    false,
-                )?;
-            }
-        }
-    }
-    let archive = match runtime
-        .publish_worker_removal_archive(target, prepared.runtime_request.clone())
-    {
-        Ok(archive) => archive,
-        Err(error) => {
-            tracing::warn!(operation_id=%prepared.plan.operation_id, ?error, "Frozen original archive publication unconfirmed");
-            return waiting(
-                service,
-                prepared,
-                &progress,
-                progress.metadata.phase,
-                Cause::SourceUnavailable,
-            );
-        }
-    };
-    require_archive_scope(&progress, &archive)?;
-    progress =
-        service
-            .store
-            .retain_released_input_handoff(prepared, &progress, &archive.archive_id)?;
-    // The archive shares the Session pin namespace with the producer. Never
-    // release those pins here: successful finite input admission or erasure owns them.
     let gate = lifecycle_lock(&api, &attr.subject_id)?;
     let _gate = gate
         .lock()
@@ -509,47 +473,97 @@ pub(in crate::server) fn advance_worker_removal(
     let _storage = database
         .guard(&progress.metadata.binding.database)
         .map_err(Error::SubjektivStorage)?;
-    for member in &freeze.members {
-        let session = member_attribution(&store, prepared, &attr.subject_id, member)?;
-        let host = JournalHostContext::validated_session(&store, session).map_err(domain)?;
-        if store.journal_session_erased(&host).map_err(domain)? {
-            return Err(Error::RepositoryConflict(
-                "Session erased during recording handoff".into(),
-            ));
-        }
-    }
-    store
-        .release_retained_journal_writer(&JournalWriterBinding {
-            subject_id: attr.subject_id.clone(),
-            runtime_id: attr.runtime_id.clone(),
-            worker_id: attr.worker_id.clone(),
-            binding_id: progress.metadata.binding.writer_binding_id.clone(),
-        })
-        .map_err(domain)?;
-    if progress.metadata.phase != Phase::Released {
-        service.store.update_worker_input_handoff_progress(
+    let recording = if progress.metadata.discard_unrecorded {
+        require_removal_effects_ended(&api, &store, &attr, &freeze.members)
+    } else {
+        require_removal_recording_complete(&api, &store, &attr, &freeze.members)
+    };
+    if let Err(error) = recording {
+        let cause = match &error {
+            Error::WorkspacePermissionDenied(_) => Cause::OwnershipUnknown,
+            Error::SubjektivStorage(_) => Cause::StorageUnavailable,
+            Error::RepositoryConflict(_) => Cause::JobPending,
+            _ => Cause::ExecutionUnconfirmed,
+        };
+        tracing::info!(operation_id=%progress.operation_id, %error,
+            "Worker removal waits for existing Journal recording and Job completion");
+        return waiting(
+            service,
             prepared,
             &progress,
-            Phase::Released,
-            None,
-        )?;
+            Phase::AwaitingEffectsEnd,
+            cause,
+        );
     }
-    drop(_storage);
-    drop(_gate);
-    if let Err(error) = recover_input_handoffs(&api) {
-        tracing::warn!(operation_id=%progress.operation_id, %error, "Retained recording continuation deferred");
+    let release = if progress.metadata.discard_unrecorded {
+        abandon_removal_recording(&api, &store, &attr, &freeze.members)
+    } else {
+        store
+            .release_journal_writer(&JournalWriterBinding {
+                subject_id: attr.subject_id.clone(),
+                runtime_id: attr.runtime_id.clone(),
+                worker_id: attr.worker_id.clone(),
+                binding_id: progress.metadata.binding.writer_binding_id.clone(),
+            })
+            .map_err(domain)
+    };
+    if let Err(error) = release {
+        let cause = match &error {
+            Error::WorkspacePermissionDenied(_) => Cause::OwnershipUnknown,
+            Error::SubjektivStorage(_) => Cause::StorageUnavailable,
+            _ => Cause::JobPending,
+        };
+        tracing::warn!(operation_id=%progress.operation_id, %error,
+            "Worker removal writer release remains blocked");
+        return waiting(
+            service,
+            prepared,
+            &progress,
+            Phase::AwaitingEffectsEnd,
+            cause,
+        );
     }
+    for member in &freeze.members {
+        if !member.materialized {
+            continue;
+        }
+        let session = member_attribution(&store, prepared, &attr.subject_id, member)?;
+        if let Err(error) = retain_source(
+            runtime,
+            api.workspace_id(),
+            &session,
+            runtime_api::SessionPublicSource::Retained {
+                worker_id: prepared.runtime_request.worker_id,
+            },
+            true,
+        ) {
+            tracing::warn!(operation_id=%progress.operation_id, %error,
+                "Worker removal source pin release remains unconfirmed");
+            return waiting(
+                service,
+                prepared,
+                &progress,
+                Phase::AwaitingEffectsEnd,
+                Cause::SourceUnavailable,
+            );
+        }
+    }
+    service.store.update_worker_input_handoff_progress(
+        prepared,
+        &progress,
+        Phase::Released,
+        None,
+    )?;
     Ok(None)
 }
 
-/// Import the *whole* frozen view, including already reflected legacy prefixes.
-/// Starting at a checkpoint or accepted prefix loses legacy child input ownership
-/// and makes crash replay depend on a moving cursor. A stable [0,end) snapshot
-/// instead replays the same finite Job admission even after application advances.
+/// Admit the normal Subject-release scope, never a legacy removal archive.
+/// The fixed [0,end) release view keeps admission idempotent across recovery.
 pub(super) fn admit_retained_input(
     api: &WorkspaceApi,
     progress: &RetainedSourceProgress,
 ) -> Result<InputHandoffStatus> {
+    progress.require_release_admission()?;
     let gate = lifecycle_lock(api, &progress.binding.subject_id)?;
     let _guard = gate
         .lock()
@@ -700,51 +714,11 @@ pub(super) fn release_original_pins(
     Ok(())
 }
 
-/// Import only unfinished input handoffs, including legacy completed recordings.
-/// This never reopens physical removal, restores a producer or waits for a Job.
+/// Recover ordinary Subject release and clean up already-admitted legacy pins.
+/// Pending removal archives remain retained without creating recording Jobs.
 pub(super) fn recover_input_handoffs(api: &WorkspaceApi) -> Result<()> {
-    let mut after = None;
-    loop {
-        let page = api.store.list_pending_released_input_handoffs(
-            api.workspace_id(),
-            after.as_deref(),
-            100,
-        )?;
-        for progress in &page {
-            let outcome = subjektiv_deletion::pending(api, &progress.metadata.binding.subject_id)
-                .and_then(|deleted| {
-                    if deleted {
-                        Ok(InputHandoffStatus::SubjectDeleted)
-                    } else {
-                        RetainedSourceProgress::removal(progress)
-                            .and_then(|source| admit_retained_input(api, &source))
-                    }
-                });
-            let (status, cause) = match outcome {
-                Ok(status) => (status, None),
-                Err(error) => {
-                    let cause = match &error {
-                        Error::WorkspacePermissionDenied(_) => Cause::OwnershipUnknown,
-                        Error::SubjektivStorage(_) => Cause::StorageUnavailable,
-                        _ => Cause::SourceUnavailable,
-                    };
-                    tracing::warn!(operation_id=%progress.operation_id, %error, "Retained Journal recording awaits recovery");
-                    (InputHandoffStatus::Pending, Some(cause))
-                }
-            };
-            if let Err(error) = api
-                .store
-                .update_released_input_handoff(progress, status, cause)
-            {
-                tracing::debug!(operation_id=%progress.operation_id, %error, "Input handoff changed during import");
-            }
-        }
-        if page.len() < 100 {
-            recover_removal_original_pin_cleanup(api)?;
-            return retained::recover_release_input_handoffs(api);
-        }
-        after = page.last().map(|p| p.operation_id.clone());
-    }
+    recover_removal_original_pin_cleanup(api)?;
+    retained::recover_release_input_handoffs(api)
 }
 
 fn recover_removal_original_pin_cleanup(api: &WorkspaceApi) -> Result<()> {
@@ -814,7 +788,7 @@ pub(in crate::server) fn resume_removals(api: &WorkspaceApi) -> Result<()> {
                 let result = run_host_workflow(executor, async move {
                     let owner = Mutex::new(Some((operation_id, fingerprint)));
                     service.execute_target_removal_on_host_checked(
-                        &runtime, &target, "Resume saved Journal removal", None, Some(&owner), None,
+                        &runtime, &target, "Resume saved Journal removal", None, Some(&owner), None, false,
                     ).await
                 }).await;
                 if let Err(error) = result {

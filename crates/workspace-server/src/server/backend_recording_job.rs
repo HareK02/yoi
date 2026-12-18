@@ -479,6 +479,35 @@ pub(super) fn step(api: &WorkspaceApi, id: &str) -> Result<bool> {
     ) {
         return Ok(true);
     }
+    // Approval is a permanent admission fence, not a successful recording result.
+    // Inspect it under lifecycle ownership before retrying a child or continuing
+    // any prefix. Cleanup and receipt consumption above remain recoverable.
+    let discarded = api.config_store.with_conn(|connection| {
+        crate::store::recording_body_discard_approved(
+            connection,
+            api.workspace_id(),
+            &input.scope.subject_id,
+            &input.scope.worker,
+            &input.scope.binding_id,
+        )
+    })?;
+    if discarded {
+        if job.state != BackendJobState::Pending
+            || !session_executions_released(api, &input.scope.session_id)?
+        {
+            return Ok(false);
+        }
+        api.config_store.finish_backend_job_recording(
+            api.workspace_id(),
+            id,
+            &BackendJobRecordingOutcome::Failed {
+                category: "recording_discard_approved".into(),
+                detail: "Source body discard was approved; original recording input and checkpoints remain retained".into(),
+            },
+            &now(),
+        )?;
+        return Ok(true);
+    }
     if let Some(child) = &input.current_child_job_id {
         let child = api
             .store

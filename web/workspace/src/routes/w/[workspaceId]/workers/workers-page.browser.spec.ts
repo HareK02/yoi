@@ -616,6 +616,7 @@ test("superseding a deletion catalog GET with a subscription refresh still repor
     await screen.findByRole("button", { name: "Delete Catalog worker" });
     const action = screen.getByRole<HTMLButtonElement>("button", { name: "Pin Catalog worker" });
     await fireEvent.click(screen.getByRole("button", { name: "Delete Catalog worker" }));
+    await fireEvent.click(screen.getByRole("button", { name: "Delete Worker" }));
     await waitFor(() => expect(workerReads).toBe(2));
     shared.workerFrames.get(workspaceId)!({
       protocol_version: 2, frame: "response", message: { result: "subscribed", payload: {
@@ -728,6 +729,7 @@ test.each([403, 503])("a confirmed deletion is hidden only on access denial or r
   const view = render(WorkersPage, { data: data(workspaceId, item) });
   try {
     await fireEvent.click(await screen.findByRole("button", { name: "Delete Catalog worker" }));
+    await fireEvent.click(screen.getByRole("button", { name: "Delete Worker" }));
     await screen.findByText("Worker catalog unavailable");
     expect(Boolean(screen.queryByText("Worker deleted"))).toBe(status === 503);
     expect(screen.getByText("Unrelated notice")).toBeTruthy();
@@ -907,6 +909,7 @@ test.each([
     await fireEvent.click(
       await screen.findByRole("button", { name: `${availability === "unavailable" ? "Retry deletion" : "Delete"} Catalog worker` }),
     );
+    await fireEvent.click(screen.getByRole("button", { name: "Delete Worker" }));
     const execution = request.mock.calls.find(([url]) =>
       String(url).endsWith("/cleanup-executions")
     );
@@ -1024,9 +1027,14 @@ test.each([
   },
 );
 
-test.each(["unavailable", "observed"] as const)(
-  "%s deletion submits only the installed cleanup digest and target, then refreshes observations",
-  async (availability) => {
+test.each([
+  { availability: "unavailable", force: false },
+  { availability: "unavailable", force: true },
+  { availability: "observed", force: false },
+  { availability: "observed", force: true },
+] as const)(
+  "$availability deletion submits only the installed cleanup digest and target (force=$force), then refreshes observations",
+  async ({ availability, force }) => {
     const store = catalog();
     const cleanupPlan = plan("saved-removal");
     cleanupPlan.workers[0].removal_operation_id = availability === "unavailable" ? "canonical-saved-operation" : null;
@@ -1057,6 +1065,11 @@ test.each(["unavailable", "observed"] as const)(
     const action = await screen.findByRole("button", { name });
     expect((action as HTMLButtonElement).disabled).toBe(false);
     await fireEvent.click(action);
+    expect(request.mock.calls.filter(([url]) => String(url).endsWith("/cleanup-executions"))).toHaveLength(0);
+    const choice = screen.getByRole("checkbox", { name: "Force delete and discard unrecorded Session history" }) as HTMLInputElement;
+    expect(choice.checked).toBe(false);
+    if (force) await fireEvent.click(choice);
+    await fireEvent.click(screen.getByRole("button", { name: force ? "Force delete Worker" : "Delete Worker" }));
     await waitFor(() => expect(shared.refresh).toHaveBeenCalledWith("page-test"));
     await screen.findByRole("button", { name });
     const operations = request.mock.calls.filter(([url]) => String(url).endsWith("/cleanup-executions"));
@@ -1068,12 +1081,77 @@ test.each(["unavailable", "observed"] as const)(
       worker_target_ids: [cleanupPlan.workers[0].target_id],
       workdir_target_ids: [],
       confirm_dirty_discard_target_ids: [],
+      ...(force ? { confirm_unrecorded_discard_target_ids: [cleanupPlan.workers[0].target_id] } : {}),
     });
     expect(request.mock.calls.filter(([url]) => String(url).endsWith("/cleanup-plan"))).toHaveLength(2);
     // acceptedの復旧receiptは削除完了ではなく、catalog行を保持する。
     expect(screen.getByText("Catalog worker")).toBeTruthy();
   },
 );
+
+test.each(["cancel", "escape", "refresh", "target", "workspace"] as const)(
+  "Workers page resets discard confirmation after %s and never carries it to a new candidate",
+  async (dismissal) => {
+    const store = catalog();
+    const nextStore = catalog("next-workspace");
+    let cleanupPlan = plan("initial");
+    const request = vi.fn(async (_input: RequestInfo | URL, _init?: RequestInit) => Response.json(cleanupPlan));
+    vi.stubGlobal("fetch", request);
+    const item = worker({ pinned: false });
+    const view = render(WorkersPage, { data: data("page-test", item) });
+    publish(store, [item]);
+    await fireEvent.click(await screen.findByRole("button", { name: "Delete Catalog worker" }));
+    await fireEvent.click(screen.getByRole("checkbox", { name: "Force delete and discard unrecorded Session history" }));
+    if (dismissal === "cancel") await fireEvent.click(screen.getByRole("button", { name: "Cancel" }));
+    if (dismissal === "escape") await fireEvent(screen.getByRole("dialog"), new Event("cancel", { cancelable: true }));
+    if (dismissal === "refresh") {
+      store.update((previous) => ({ ...previous, catalogRefreshing: true }));
+      await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
+      cleanupPlan = plan("fresh");
+      publish(store, [item]);
+    }
+    if (dismissal === "target") {
+      cleanupPlan = plan("other-worker");
+      cleanupPlan.workers[0].runtime_worker_id = "worker-b";
+      cleanupPlan.workers[0].worker_id = "W-2";
+      publish(store, [worker({ pinned: false, worker_id: "worker-b", resource_key: "W-2" })]);
+    }
+    if (dismissal === "workspace") {
+      cleanupPlan = { ...plan("new-workspace"), workspace_id: "next-workspace" };
+      await view.rerender({ data: data("next-workspace", item) });
+      publish(nextStore, [item]);
+    }
+    await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
+    await fireEvent.click(await screen.findByRole("button", { name: "Delete Catalog worker" }));
+    expect((screen.getByRole("checkbox", { name: "Force delete and discard unrecorded Session history" }) as HTMLInputElement).checked).toBe(false);
+    expect(screen.getByRole("button", { name: "Delete Worker" })).toBeTruthy();
+    expect(request.mock.calls.every(([url]) => String(url).endsWith("/cleanup-plan"))).toBe(true);
+  },
+);
+
+test("Workers page force confirmation cannot duplicate a pending submission or retry an error", async () => {
+  const store = catalog();
+  const pending = deferred<Response>();
+  const request = vi.fn((input: RequestInfo | URL, _init?: RequestInit) =>
+    String(input).endsWith("/cleanup-executions") ? pending.promise : Promise.resolve(Response.json(plan("fresh")))
+  );
+  vi.stubGlobal("fetch", request);
+  render(WorkersPage, { data: data() });
+  publish(store, [worker({ pinned: false })]);
+  await fireEvent.click(await screen.findByRole("button", { name: "Delete Catalog worker" }));
+  await fireEvent.click(screen.getByRole("checkbox", { name: "Force delete and discard unrecorded Session history" }));
+  const submit = screen.getByRole("button", { name: "Force delete Worker" });
+  await fireEvent.click(submit);
+  await fireEvent.click(submit);
+  expect(request.mock.calls.filter(([url]) => String(url).endsWith("/cleanup-executions"))).toHaveLength(1);
+  pending.resolve(Response.json({ message: "Deletion refused" }, { status: 409 }));
+  await waitFor(() => expect(screen.getByRole("button", { name: "Pin Catalog worker" }).hasAttribute("disabled")).toBe(false));
+  expect(request.mock.calls.filter(([url]) => String(url).endsWith("/cleanup-executions"))).toHaveLength(1);
+  expect(shared.refresh).not.toHaveBeenCalled();
+  publish(store, [worker({ pinned: false })]);
+  await fireEvent.click(await screen.findByRole("button", { name: "Delete Catalog worker" }));
+  expect((screen.getByRole("checkbox", { name: "Force delete and discard unrecorded Session history" }) as HTMLInputElement).checked).toBe(false);
+});
 
 test.each(
   [
@@ -1249,6 +1327,7 @@ test.each([
   const unsubscribe = workspaceAlerts.subscribe((value) => { alerts = value; });
   try {
     await fireEvent.click(await screen.findByRole("button", { name: "Delete Catalog worker" }));
+    await fireEvent.click(screen.getByRole("button", { name: "Delete Worker" }));
     await waitFor(() => expect(alerts).toEqual([expect.objectContaining({
       level: "error",
       title: "W-1: deletion unconfirmed",
@@ -1288,6 +1367,7 @@ test.each(["deleted", "lost", "rejected", "not_started", "unknown"])(
     const unsubscribe = workspaceAlerts.subscribe((value) => { alerts = value; });
     try {
       await fireEvent.click(await screen.findByRole("button", { name: "Delete Catalog worker" }));
+      await fireEvent.click(screen.getByRole("button", { name: "Delete Worker" }));
       const expected = status === "deleted"
         ? expect.objectContaining({ title: "Worker deleted", level: "info", message: expect.stringContaining("W-1") })
         : expect.objectContaining({
@@ -1336,6 +1416,7 @@ test.each([
   publish(store, [item]);
   await screen.findByRole("button", { name: "Delete Catalog worker" });
   await fireEvent.click(screen.getByRole("button", { name: scenario === "lost pin" ? "Pin Catalog worker" : "Delete Catalog worker" }));
+  if (scenario !== "lost pin") await fireEvent.click(screen.getByRole("button", { name: "Delete Worker" }));
   publish(store, [item]); // A normal subscription refresh arrives while the command is outstanding.
   await waitFor(() => expect(reads).toBe(2));
   if (arrival === "before") {
@@ -1392,6 +1473,7 @@ test("Delete remains confirmed when only the subsequent cleanup-plan GET fails",
   const unsubscribe = workspaceAlerts.subscribe((value) => { alerts = value; });
   try {
     await fireEvent.click(await screen.findByRole("button", { name: "Delete Catalog worker" }));
+    await fireEvent.click(screen.getByRole("button", { name: "Delete Worker" }));
     await waitFor(() => expect(alerts).toEqual([
       expect.objectContaining({ title: "Worker deleted" }),
       expect.objectContaining({ level: "warning", title: "Cleanup plan refresh failed" }),
@@ -1420,6 +1502,7 @@ test.each(deletionCases)("Workers Delete: $scenario preserves the operation outc
   const unsubscribe = workspaceAlerts.subscribe((value) => { alerts = value; });
   try {
     await fireEvent.click(await screen.findByRole("button", { name: "Delete Catalog worker" }));
+    await fireEvent.click(screen.getByRole("button", { name: "Delete Worker" }));
     await waitFor(() => expect(alerts).toEqual([
       expect.objectContaining({ title: example.title, message: expect.stringContaining(example.message) }),
       ...("warning" in example ? [expect.objectContaining({

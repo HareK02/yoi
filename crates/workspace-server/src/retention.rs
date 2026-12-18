@@ -69,6 +69,10 @@ pub struct WorkerRemovalPlanRequest {
 }
 
 const ERASED_JOURNAL_POLICY_ID: &str = "backend-journal-erased-session-v1";
+// Retained only to identify saved operations/receipts. Never resolve this retired
+// override into a policy: recovery must not authorize another automatic copy or
+// replace an uncertain Runtime result with a newly fingerprinted Purge.
+const RETIRED_SUBJECT_ARCHIVE_POLICY_ID: &str = "backend-subject-removal-archive-v1";
 
 /// Monotonic domain erasure proof, bound to the exact source Worker and Session.
 /// The only constructor rereads the Journal tombstone; ordinary Purge grants no erase authority.
@@ -361,7 +365,17 @@ impl SqliteWorkspaceStore {
                 tx.commit()?;
                 return Ok(plan);
             }
-            let policy=load_removal_policy(&tx,&req.workspace_id,&req.worker,erased_journal,true)?.ok_or_else(|| StoreError::InvalidInput(format!("policy-missing:{}",req.workspace_id)))?;
+            let retired_plan: Option<String> = tx.query_row(
+                "SELECT plan_id FROM worker_removal_operations WHERE workspace_id=?1 AND runtime_id=?2 AND worker_id=?3 AND policy_id=?4 AND state IN ('planned','executing','failed','stale') ORDER BY created_at,operation_id LIMIT 1",
+                params![req.workspace_id,req.worker.runtime_id,req.worker.worker_id,RETIRED_SUBJECT_ARCHIVE_POLICY_ID], |row| row.get(0),
+            ).optional()?;
+            if let Some(plan_id) = retired_plan {
+                let plan = load_plan(&tx, &plan_id)?.ok_or_else(||StoreError::Store("retired removal plan disappeared".into()))?;
+                require_current_subject_deletion_plan(&tx, &plan)?;
+                tx.commit()?;
+                return Ok(plan);
+            }
+            let policy=load_removal_policy(&tx,&req.workspace_id,&req.worker,erased_journal)?.ok_or_else(|| StoreError::InvalidInput(format!("policy-missing:{}",req.workspace_id)))?;
             let worker=match load_worker(&tx,&req.workspace_id,&req.worker)? {
                 Some(v)=>v,
                 None=>{
@@ -425,7 +439,10 @@ impl SqliteWorkspaceStore {
             if !plan.blockers.is_empty(){return Err(StoreError::InvalidInput(format!("blocked:{}",serde_json::to_string(&plan.blockers).unwrap())));}
             let reconciliation=crate::store::subject_deletion_removal_matches(&tx,workspace_id,&plan.worker,&plan.operation_id,&plan.input_fingerprint)?;
             if !reconciliation {
-                let policy=load_removal_policy(&tx,workspace_id,&plan.worker,plan.policy_id==ERASED_JOURNAL_POLICY_ID,plan.policy_id=="backend-subject-removal-archive-v1")?.ok_or_else(||StoreError::InvalidInput(format!("policy-missing:{workspace_id}")))?;
+                if plan.policy_id == RETIRED_SUBJECT_ARCHIVE_POLICY_ID {
+                    return Err(stale_error(&plan,"retired Subject archive policy; reconcile the original Runtime receipt before removal"));
+                }
+                let policy=load_removal_policy(&tx,workspace_id,&plan.worker,plan.policy_id==ERASED_JOURNAL_POLICY_ID)?.ok_or_else(||StoreError::InvalidInput(format!("policy-missing:{workspace_id}")))?;
                 if policy.policy_id!=plan.policy_id||policy.policy_digest!=plan.policy_digest{
                     if !journal_pinned {mark_stale(&tx,&plan,"policy content changed")?;}tx.commit()?;
                     return Err(stale_error(&plan,"policy content changed"));
@@ -506,6 +523,8 @@ impl SqliteWorkspaceStore {
     /// Observe the selected canonical plan without reconstructing a Runtime request.
     /// Completed metadata Purge receipts remain observable without a tombstone;
     /// observing a plan does not authorize execution or invent source identity.
+    /// Retired Subject archive inputs remain visible across registry observations
+    /// so an uncertain receipt is not replaced by the current Workspace policy.
     pub fn recover_worker_removal_plan(
         &self,
         workspace_id: &str,
@@ -516,9 +535,10 @@ impl SqliteWorkspaceStore {
             conn.query_row(
                 "SELECT plan_id FROM worker_removal_operations
                  WHERE workspace_id=?1 AND runtime_id=?2 AND worker_id=?3
-                   AND state IN ('planned','executing','failed','succeeded')
+                   AND (state IN ('planned','executing','failed','succeeded')
+                        OR (policy_id=?4 AND state='stale'))
                    AND (
-                     state='succeeded' OR journal_removal_json IS NOT NULL OR EXISTS(
+                     state='succeeded' OR policy_id=?4 OR journal_removal_json IS NOT NULL OR EXISTS(
                        SELECT 1 FROM subject_deletion_removals d
                        WHERE d.workspace_id=worker_removal_operations.workspace_id
                          AND d.runtime_id=worker_removal_operations.runtime_id
@@ -531,7 +551,7 @@ impl SqliteWorkspaceStore {
                    )
                  ORDER BY CASE WHEN EXISTS(SELECT 1 FROM subject_deletion_workers d WHERE d.workspace_id=worker_removal_operations.workspace_id AND d.runtime_id=worker_removal_operations.runtime_id AND d.worker_id=worker_removal_operations.worker_id AND d.prior_removal_operation_id=worker_removal_operations.operation_id) THEN 0 WHEN EXISTS(SELECT 1 FROM subject_deletion_removals d WHERE d.workspace_id=worker_removal_operations.workspace_id AND d.runtime_id=worker_removal_operations.runtime_id AND d.worker_id=worker_removal_operations.worker_id AND d.operation_id=worker_removal_operations.operation_id) THEN 1 WHEN journal_removal_json IS NOT NULL AND state IN ('planned','executing','failed') THEN 2 WHEN state='succeeded' THEN 3 ELSE 4 END,
                           created_at DESC,operation_id DESC LIMIT 1",
-                params![workspace_id, worker.runtime_id, worker.worker_id],
+                params![workspace_id, worker.runtime_id, worker.worker_id, RETIRED_SUBJECT_ARCHIVE_POLICY_ID],
                 |row| row.get::<_, String>(0),
             )
             .optional()
@@ -1124,12 +1144,13 @@ fn load_worker(c: &Connection, w: &str, r: &RuntimeWorkerRef) -> crate::Result<O
 /// A saved erasure plan retains the monotonic decision across restart, but creates
 /// no Runtime erase authority: the domain/physical tombstones must already exist.
 /// This plan-local policy never changes the Workspace conversation policy.
+/// Ordinary Subject bodies use that Workspace policy; Journal completion admission
+/// belongs to the Server and is not replaced by an automatic history copy.
 fn load_removal_policy(
     c: &Connection,
     w: &str,
     worker: &RuntimeWorkerRef,
     erased_journal: bool,
-    preserve_subject_history: bool,
 ) -> crate::Result<Option<WorkerRetentionPolicy>> {
     let Some(mut policy) = load_policy(c, w)? else {
         return Ok(None);
@@ -1197,25 +1218,6 @@ fn load_removal_policy(
         policy.archive_retention = update.archive_retention;
         policy.diagnostics_disposition = update.diagnostics_disposition;
         policy.diagnostics_retention_seconds = None;
-    } else if preserve_subject_history && policy.session_disposition == SessionDisposition::Purge && c.query_row(
-        "SELECT EXISTS(SELECT 1 FROM worker_create_reservations WHERE workspace_id=?1 AND runtime_id=?2 AND worker_id=?3 AND substr(singleton_key,1,10)='subjektiv:')",
-        params![w, worker.runtime_id, worker.worker_id],
-        |r| r.get::<_, bool>(0),
-    )? {
-        // Removing a Subject body releases occupancy, not its original history.
-        // A configured Purge must not silently erase an unfinished Journal. Explicit
-        // Session erasure uses the separate, proof-bound branch above.
-        let update = WorkerRetentionPolicyUpdate {
-            policy_id: "backend-subject-removal-archive-v1".into(),
-            session_disposition: SessionDisposition::Archive,
-            metadata_disposition: policy.metadata_disposition,
-            archive_retention: policy.archive_retention,
-            diagnostics_disposition: policy.diagnostics_disposition,
-            diagnostics_retention_seconds: policy.diagnostics_retention_seconds,
-        };
-        policy.policy_id = update.policy_id.clone();
-        policy.policy_digest = worker_retention_policy_digest(&update);
-        policy.session_disposition = update.session_disposition;
     }
     Ok(Some(policy))
 }
@@ -1248,7 +1250,7 @@ fn require_current_subject_deletion_plan(
         return Ok(());
     }
     if crate::store::subject_deletion_worker_kind(c, &plan.workspace_id, &plan.worker)?.is_some() {
-        let current = load_removal_policy(c, &plan.workspace_id, &plan.worker, false, true)?
+        let current = load_removal_policy(c, &plan.workspace_id, &plan.worker, false)?
             .ok_or_else(|| StoreError::InvalidInput("Subject deletion policy missing".into()))?;
         if plan.session_disposition != current.session_disposition
             || plan.metadata_disposition != current.metadata_disposition
@@ -1810,6 +1812,11 @@ mod tests {
                 .init_worker_input_handoff(&wrong, &binding)
                 .is_err()
         );
+        assert!(
+            authority
+                .update_worker_input_handoff_progress(&prepared, &initial, Phase::Released, None)
+                .is_err()
+        );
         let members = vec![frozen_journal_member(&temp.path().join("history"))];
         let frozen = authority
             .freeze_worker_input_handoff(&prepared, &initial, &members)
@@ -1838,11 +1845,6 @@ mod tests {
         assert!(
             authority
                 .update_worker_input_handoff_progress(&prepared, &held, Phase::Completed, None)
-                .is_err()
-        );
-        assert!(
-            authority
-                .update_worker_input_handoff_progress(&prepared, &held, Phase::Released, None)
                 .is_err()
         );
         store
@@ -1975,16 +1977,8 @@ mod tests {
                 None,
             )
             .unwrap();
-        // These are store observations only, not a Runtime archive publication proof.
-        let retained = store
-            .retain_released_input_handoff(
-                &prepared,
-                &effects,
-                prepared.runtime_request.archive_id.as_deref().unwrap(),
-            )
-            .unwrap();
         let released = store
-            .update_worker_input_handoff_progress(&prepared, &retained, Phase::Released, None)
+            .update_worker_input_handoff_progress(&prepared, &effects, Phase::Released, None)
             .unwrap();
         store.with_conn(|conn| {
             conn.execute_batch("CREATE TRIGGER reject_failure_cause BEFORE UPDATE OF journal_removal_json ON worker_removal_operations WHEN json_extract(NEW.journal_removal_json,'$.cause')='execution_unconfirmed' BEGIN SELECT RAISE(ABORT,'injected cause save failure'); END;")?;
@@ -2853,6 +2847,159 @@ mod tests {
                 },
             )
             .unwrap();
+    }
+
+    #[test]
+    fn ordinary_subject_removal_respects_workspace_purge_and_explicit_archive() {
+        for disposition in [SessionDisposition::Purge, SessionDisposition::Archive] {
+            let store = setup();
+            let current = store.worker_retention_policy("w").unwrap().unwrap();
+            let policy = store
+                .update_worker_retention_policy(
+                    "w",
+                    &current.policy_digest,
+                    &WorkerRetentionPolicyUpdate {
+                        policy_id: format!("workspace-{}", sess(disposition)),
+                        session_disposition: disposition,
+                        metadata_disposition: MetadataDisposition::Purge,
+                        archive_retention: ArchiveRetention::ForSeconds { seconds: 3600 },
+                        diagnostics_disposition: DiagnosticsDisposition::Retain,
+                        diagnostics_retention_seconds: Some(3600),
+                    },
+                )
+                .unwrap();
+            let (request, inventory) =
+                subject_removal_source(&store, "subject", Some("subjektiv:subject"));
+            let plan = store.plan_worker_removal(&request, &inventory).unwrap();
+            assert_eq!(plan.policy_id, policy.policy_id);
+            assert_eq!(plan.policy_digest, policy.policy_digest);
+            assert_eq!(plan.session_disposition, disposition);
+            assert_eq!(plan.metadata_disposition, policy.metadata_disposition);
+            assert_eq!(plan.archive_retention, policy.archive_retention);
+            assert_eq!(plan.diagnostics_disposition, policy.diagnostics_disposition);
+            assert_eq!(
+                plan.diagnostics_retention_seconds,
+                policy.diagnostics_retention_seconds
+            );
+            assert_eq!(
+                plan.archive_id.is_some(),
+                disposition == SessionDisposition::Archive
+            );
+            let prepared = store
+                .prepare_worker_removal_execution("w", &plan.plan_id, &plan.input_fingerprint)
+                .unwrap();
+            assert_eq!(prepared.runtime_request.session_disposition, disposition);
+            assert_eq!(prepared.runtime_request.archive_id, plan.archive_id);
+            assert_eq!(
+                prepared.runtime_request.input_fingerprint,
+                plan.input_fingerprint
+            );
+        }
+    }
+
+    #[test]
+    fn retired_subject_archive_is_observable_but_cannot_restart_or_refingerprint() {
+        for state in ["planned", "executing", "failed", "stale"] {
+            let store = setup();
+            use_purge_policy(&store);
+            let (mut request, inventory) =
+                subject_removal_source(&store, "subject", Some("subjektiv:subject"));
+            // Seed the old saved contract directly; current planning must never
+            // resolve this override or need it installed as a Workspace policy.
+            let saved = store
+                .with_conn(|conn| {
+                    let mut policy = load_policy(conn, "w")?.unwrap();
+                    let update = WorkerRetentionPolicyUpdate {
+                        policy_id: RETIRED_SUBJECT_ARCHIVE_POLICY_ID.into(),
+                        session_disposition: SessionDisposition::Archive,
+                        metadata_disposition: policy.metadata_disposition,
+                        archive_retention: policy.archive_retention,
+                        diagnostics_disposition: policy.diagnostics_disposition,
+                        diagnostics_retention_seconds: policy.diagnostics_retention_seconds,
+                    };
+                    policy.policy_id = update.policy_id.clone();
+                    policy.policy_digest = worker_retention_policy_digest(&update);
+                    policy.session_disposition = update.session_disposition;
+                    let worker = load_worker(conn, "w", &request.worker)?.unwrap();
+                    let fp = fingerprint(&request, &worker.updated_at, &inventory, &policy, &[])?;
+                    let plan_id = stable("wrp", &fp);
+                    let operation_id = stable("wro", &fp);
+                    let archive_id = stable("wra", &fp);
+                    let now = Utc::now().to_rfc3339();
+                    conn.execute(
+                        "INSERT INTO worker_removal_operations(
+                            operation_id,plan_id,input_fingerprint,workspace_id,runtime_id,worker_id,
+                            worker_updated_at,policy_id,policy_digest,session_disposition,
+                            metadata_disposition,archive_retention_kind,diagnostics_disposition,
+                            archive_id,blockers_json,state,reason,created_at,updated_at)
+                         VALUES(?1,?2,?3,'w','r',?4,?5,?6,?7,'archive',
+                                'tombstone','forever','purge',?8,'[]',?9,?10,?11,?11)",
+                        params![
+                            operation_id,
+                            plan_id,
+                            fp,
+                            request.worker.worker_id,
+                            worker.updated_at,
+                            policy.policy_id,
+                            policy.policy_digest,
+                            archive_id,
+                            state,
+                            request.reason,
+                            now
+                        ],
+                    )?;
+                    Ok(load_plan(conn, &plan_id)?.unwrap())
+                })
+                .unwrap();
+            request.reason = "retry after upgrade".into();
+            store
+                .with_conn(|conn| {
+                    conn.execute(
+                        "UPDATE worker_registry SET updated_at='new observation' WHERE workspace_id='w' AND runtime_id='r' AND worker_id=?1",
+                        [&request.worker.worker_id],
+                    )?;
+                    Ok(())
+                })
+                .unwrap();
+            assert_eq!(
+                store.plan_worker_removal(&request, &inventory).unwrap(),
+                saved
+            );
+            assert!(matches!(
+                store.prepare_worker_removal_execution("w", &saved.plan_id, &saved.input_fingerprint),
+                Err(WorkerRetentionError::StalePlan { plan_id, .. }) if plan_id == saved.plan_id
+            ));
+            let recovered = store
+                .recover_worker_removal_execution("w", &request.worker)
+                .unwrap()
+                .unwrap();
+            assert_eq!(recovered.plan, saved);
+            assert_eq!(recovered.runtime_request.operation_id, saved.operation_id);
+            assert_eq!(
+                recovered.runtime_request.input_fingerprint,
+                saved.input_fingerprint
+            );
+            assert_eq!(recovered.runtime_request.archive_id, saved.archive_id);
+            assert_eq!(recovered.runtime_request.policy_id, saved.policy_id);
+            assert_eq!(
+                recovered.runtime_request.session_disposition,
+                SessionDisposition::Archive
+            );
+            let count: u64 = store
+                .with_conn(|conn| {
+                    conn.query_row(
+                        "SELECT COUNT(*) FROM worker_removal_operations",
+                        [],
+                        |row| row.get(0),
+                    )
+                    .map_err(StoreError::from)
+                })
+                .unwrap();
+            assert_eq!(
+                count, 1,
+                "retired input must not be replaced by a Purge operation"
+            );
+        }
     }
 
     // Compare full rows, including Worker provenance and immutable result payloads.
@@ -3994,7 +4141,7 @@ mod tests {
                 .is_err()
         );
         let fresh = store
-            .with_conn(|c| load_removal_policy(c, "w", &req().worker, false, true))
+            .with_conn(|c| load_removal_policy(c, "w", &req().worker, false))
             .unwrap()
             .unwrap();
         assert_eq!(fresh.session_disposition, SessionDisposition::Purge);

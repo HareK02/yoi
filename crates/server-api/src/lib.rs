@@ -10535,6 +10535,10 @@ pub struct ExecuteRuntimeCleanupRequest {
     pub workdir_target_ids: Vec<String>,
     #[serde(default)]
     pub confirm_dirty_discard_target_ids: Vec<String>,
+    /// Explicitly abandon unfinished Journal recording for selected Worker targets.
+    /// Runtime retention, authorization, pins and execution-end checks still apply.
+    #[serde(default)]
+    pub confirm_unrecorded_discard_target_ids: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, JsonSchema)]

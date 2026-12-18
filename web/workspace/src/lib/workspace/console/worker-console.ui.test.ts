@@ -260,7 +260,8 @@ Deno.test("workspace Worker list lives on the dedicated Workers page", async () 
       workersPage.includes("workers-table") &&
       workersPage.includes("workerDisplayName") &&
       workersPage.includes("worker.resource_key") &&
-      workersPage.includes("Delete ${workerDisplayName}"),
+      workersPage.includes("'Retry deletion' : 'Delete'} ${workerDisplayName}") &&
+      workersPage.includes("'Force delete Worker' : 'Delete Worker'"),
     "dedicated Workers page should expose a table, canonical Worker link target, and icon actions per Worker",
   );
   assert(
@@ -876,7 +877,9 @@ Deno.test("Worker Console removes redundant chrome and uses shared alerts", asyn
         "padding: var(--space-3) var(--space-6) var(--space-4)",
       ) &&
       !page.includes("margin-inline: calc(-1 * var(--space-6))") &&
-      page.includes("import { pushWorkspaceAlert }") &&
+      page.includes('from "#lib/workspace/alerts/store.ts"') &&
+      page.includes('title: "Model settings"') &&
+      !page.includes("composer-model-status") &&
       page.includes('title: "Worker control"') &&
       !page.includes('aria-label="Rewind targets"') &&
       page.includes('pushWorkspaceAlert("error"') &&

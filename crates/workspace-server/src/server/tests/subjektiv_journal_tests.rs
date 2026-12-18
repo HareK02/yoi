@@ -3548,10 +3548,7 @@ impl SubjectRemovalFixture {
         registry.profile = Some("builtin:default".into());
         self.api.store.upsert_worker_registry(&registry).unwrap();
     }
-    /// Seed the historical release boundary for retention-recovery component tests.
-    /// This deterministic stopped-Worker fixture has no Controller and does NOT
-    /// prove disconnect. The connected test below exercises actual release proof.
-    async fn seed_completed_release_for_archive_recovery(&self) {
+    async fn record_fixture_history(&self) {
         // Retention fixtures need a genuinely checkpointed original, not just a
         // historical release flag. This is a deterministic Job component path;
         // connected removal tests separately exercise the real model/Controller.
@@ -3639,6 +3636,13 @@ impl SubjectRemovalFixture {
         })
         .await
         .expect("checkpoint fixture Job must finish finalization");
+    }
+
+    /// Seed the historical release boundary for retention-recovery component tests.
+    /// This deterministic stopped-Worker fixture has no Controller and does NOT
+    /// prove disconnect. The connected test exercises actual release proof.
+    async fn seed_completed_release_for_archive_recovery(&self) {
+        self.record_fixture_history().await;
         let lease = self
             .api
             .store
@@ -3737,6 +3741,29 @@ impl SubjectRemovalFixture {
             .archive_id
     }
 
+    fn assert_source_held(&self) {
+        self.assert_occupied();
+        assert!(self.api.runtime.worker(&self.target).is_ok());
+        assert!(session_root(self.dir.path(), &self.target).exists());
+        assert!(
+            !self
+                .store
+                .journal_worker_was_released(
+                    &self.attr.subject_id,
+                    &self.target.runtime_id,
+                    &self.target.worker_id
+                )
+                .unwrap()
+        );
+        assert!(
+            self.api
+                .config_store
+                .worker_session_archive(TEST_WORKSPACE_ID, &self.target, &self.attr.session_id)
+                .unwrap()
+                .is_none()
+        );
+    }
+
     fn assert_occupied(&self) {
         let key = crate::subjektiv::subject_worker_singleton_key(&self.attr.subject_id).unwrap();
         assert_eq!(
@@ -3800,7 +3827,7 @@ async fn subject_release_never_substitutes_catalog_idle_or_stopped_for_controlle
 }
 
 #[tokio::test]
-async fn stopped_subject_removal_hands_off_originals_while_job_is_pending() {
+async fn stopped_subject_removal_holds_originals_while_job_is_pending() {
     let f = SubjectRemovalFixture::new().await;
     let reserved = f.pending_journal();
     let grant = reserved
@@ -3811,16 +3838,8 @@ async fn stopped_subject_removal_hands_off_originals_while_job_is_pending() {
         .as_ref()
         .unwrap();
     let before = f.store.read_journal(&f.host, &grant.journal_id).unwrap();
-    let response = f.remove();
-    assert_eq!(
-        response.status,
-        StatusCode::OK.as_u16(),
-        "{}",
-        response.body
-    );
-    let body: serde_json::Value = serde_json::from_str(&response.body).unwrap();
-    assert_eq!(body["removed"], true);
-    f.assert_removed_with_history();
+    removal::assert_waiting(&f.remove());
+    f.assert_source_held();
     let prepared = f
         .api
         .config_store
@@ -3833,15 +3852,8 @@ async fn stopped_subject_removal_hands_off_originals_while_job_is_pending() {
         .get_worker_input_handoff(&prepared)
         .unwrap()
         .unwrap();
-    assert!(
-        progress
-            .metadata
-            .released_input_handoff
-            .as_ref()
-            .unwrap()
-            .handoff_status
-            == crate::store::InputHandoffStatus::Admitted
-    );
+    assert!(progress.metadata.released_input_handoff.is_none());
+    assert!(!progress.metadata.discard_unrecorded);
     let host = JournalHostContext::validated_session(&f.store, f.attr.clone()).unwrap();
     let after = f.store.read_journal(&host, &grant.journal_id).unwrap();
     assert_eq!(
@@ -3860,15 +3872,8 @@ async fn stopped_subject_removal_hands_off_originals_while_job_is_pending() {
         job.load_executable_request().unwrap().input,
         reserved.job.request.input
     );
-    // Worker control no longer resolves the removed target; the saved removal
-    // identity remains available independently and must not be replaced.
-    let replay = f.remove();
-    assert_eq!(
-        replay.status,
-        StatusCode::NOT_FOUND.as_u16(),
-        "{}",
-        replay.body
-    );
+    removal::assert_waiting(&f.remove());
+    f.assert_source_held();
     let replay = f
         .api
         .config_store
@@ -3880,7 +3885,7 @@ async fn stopped_subject_removal_hands_off_originals_while_job_is_pending() {
         replay.plan.input_fingerprint,
         prepared.plan.input_fingerprint
     );
-    f.assert_removed_with_history();
+    f.assert_source_held();
 }
 
 #[tokio::test]
@@ -3924,14 +3929,8 @@ async fn subject_removal_failed_job_keeps_unrecorded_input_after_cleanup_without
         BackendJobWorkerCleanupState::Failed,
     )
     .await;
-    let response = f.remove();
-    assert_eq!(
-        response.status,
-        StatusCode::OK.as_u16(),
-        "{}",
-        response.body
-    );
-    f.assert_removed_with_history();
+    removal::assert_waiting(&f.remove());
+    f.assert_source_held();
     assert_eq!(
         f.api
             .store
@@ -4002,12 +4001,12 @@ async fn subject_removal_failed_job_keeps_unrecorded_input_after_cleanup_without
     );
     assert!(f.store.journal_retention_required(&f.host).unwrap());
     assert_eq!(job.failure_category.as_deref(), Some("execution_timeout"));
-    assert_eq!(f.remove().status, StatusCode::NOT_FOUND.as_u16());
-    f.assert_removed_with_history();
+    removal::assert_waiting(&f.remove());
+    f.assert_source_held();
 }
 
 #[tokio::test]
-async fn retained_journal_handoff_allows_unrecorded_removal_and_bodyless_new_job() {
+async fn legacy_removal_handoff_revalidates_policy_without_authorizing_new_job() {
     use crate::store::{
         WorkerInputHandoffBinding, WorkerInputHandoffMember, WorkerInputHandoffPhase,
     };
@@ -4118,14 +4117,18 @@ async fn retained_journal_handoff_allows_unrecorded_removal_and_bodyless_new_job
         .is_err()
     );
     let mut committed = false;
-    subjektiv_journal::finish_worker_removal(&service, &f.target, &prepared, &result, || {
-        committed = true;
-    })
-    .unwrap();
     assert!(
-        committed,
-        "recording checkpoint is not a producer removal gate"
+        subjektiv_journal::finish_worker_removal(&service, &f.target, &prepared, &result, || {
+            committed = true;
+        })
+        .is_err()
     );
+    assert!(
+        !committed,
+        "legacy release does not authorize a new unrecorded removal"
+    );
+    // Model the already-retired catalog of a pre-upgrade producer for read-only
+    // diagnosis. This is not a successful commit under the current policy.
     f.api
         .store
         .delete_worker_registry(TEST_WORKSPACE_ID, &f.target)
@@ -4175,52 +4178,22 @@ async fn retained_journal_handoff_allows_unrecorded_removal_and_bodyless_new_job
     );
     assert!(f.store.journal_for_session(&f.host).unwrap().is_none());
     grant_journal_operations(&f.api, &f.attr.subject_id);
-    let id = guarded
-        .accept_journal_sources(&source, "retained", &ranges)
-        .unwrap();
-    let start = session_store::capture::RecordingPosition::default();
-    let (end, chunks) =
-        backend_recording_job::capture_scope(start, Some(freeze.members[0].end), capture).unwrap();
-    let host_job = backend_recording_job::admit(
-        &f.api,
-        crate::store::BackendJobRecordingScope {
-            subject_id: f.attr.subject_id.clone(),
-            session_id: f.attr.session_id.clone(),
-            worker: f.target.clone(),
-            binding_id: f.host.writer_binding_id().unwrap().into(),
-            database: f
-                .api
-                .feature_storage
-                .existing_identity(&f.api.subjektiv_registration)
-                .unwrap(),
-            start,
-            end,
-        },
-        &chunks,
-    )
-    .unwrap();
-    backend_recording_job::step(&f.api, &host_job).unwrap();
-    let jobs = f
-        .api
-        .store
-        .list_backend_journal_jobs(TEST_WORKSPACE_ID, &f.attr.session_id, None, 100)
-        .unwrap();
-    assert_eq!(jobs.len(), 1);
-    let input =
-        subjektiv::journal::recording::JournalInput::decode(&jobs[0].request.input).unwrap();
-    assert_eq!(input.capture, original);
-    assert_eq!(jobs[0].request.source_worker.as_ref(), Some(&f.target));
+    let progress = subjektiv_journal::retained_source_progress(&f.api, &f.attr).unwrap();
     assert_eq!(
-        jobs[0]
-            .request
-            .grants
-            .subjektiv_journal
-            .as_ref()
-            .unwrap()
-            .binding_id,
-        f.host.writer_binding_id().unwrap(),
-        "the released body's identity remains provenance, not active authority"
+        progress.material_source().unwrap(),
+        runtime_api::SessionPublicSource::Archived {
+            archive_id: archive.archive_id
+        }
     );
+    assert!(progress.require_release_admission().is_err());
+    assert!(
+        f.api
+            .store
+            .list_backend_journal_jobs(TEST_WORKSPACE_ID, &f.attr.session_id, None, 100)
+            .unwrap()
+            .is_empty()
+    );
+    assert!(f.store.journal_for_session(&f.host).unwrap().is_none());
     f.store
         .erase_journal_session(&f.host, "erase-retained-source")
         .unwrap();
@@ -4235,6 +4208,7 @@ async fn retained_journal_handoff_allows_unrecorded_removal_and_bodyless_new_job
 #[tokio::test]
 async fn subject_removal_erasure_between_runtime_receipt_and_commit_requires_reconciliation() {
     let f = SubjectRemovalFixture::new().await;
+    f.record_fixture_history().await;
     let inventory = f.api.runtime.worker_retention_inventory(&f.target).unwrap();
     let plan = f
         .api
@@ -4255,6 +4229,17 @@ async fn subject_removal_erasure_between_runtime_receipt_and_commit_requires_rec
         .prepare_worker_removal_execution(TEST_WORKSPACE_ID, &plan.plan_id, &plan.input_fingerprint)
         .unwrap();
     let service = WorkerRemovalService::new(&f.api);
+    assert!(
+        subjektiv_journal::advance_worker_removal(
+            &service,
+            &f.api.runtime,
+            &f.target,
+            &prepared,
+            false
+        )
+        .unwrap()
+        .is_none()
+    );
     subjektiv_journal::validate_removal_retention(&service, &f.target, &prepared).unwrap();
     let result = f
         .api
@@ -4348,7 +4333,7 @@ async fn subject_removal_prior_archive_policy_receipt_remains_recoverable() {
     assert_eq!(prepared.plan.policy_digest, recovered.plan.policy_digest);
 }
 
-async fn assert_unbound_pending_snapshot_preserves_job_after_source_removal(completed: bool) {
+async fn assert_unbound_pending_snapshot_holds_source_and_preserves_job(completed: bool) {
     let f = SubjectRemovalFixture::new().await;
     let reserved = f.pending_journal();
     let grant = reserved
@@ -4420,16 +4405,8 @@ async fn assert_unbound_pending_snapshot_preserves_job_after_source_removal(comp
             &Utc::now().to_rfc3339(),
         )
         .unwrap();
-    let response = f.remove();
-    assert_eq!(
-        response.status,
-        StatusCode::OK.as_u16(),
-        "{}",
-        response.body
-    );
-    let response_body: Value = serde_json::from_str(&response.body).unwrap();
-    assert_eq!(response_body["removed"], true);
-    f.assert_removed_with_history();
+    removal::assert_waiting(&f.remove());
+    f.assert_source_held();
     let job = f
         .api
         .store
@@ -4441,13 +4418,13 @@ async fn assert_unbound_pending_snapshot_preserves_job_after_source_removal(comp
 }
 
 #[tokio::test]
-async fn subject_removal_hands_off_unbound_checkpoint_without_claiming_job_completion() {
-    assert_unbound_pending_snapshot_preserves_job_after_source_removal(true).await;
+async fn subject_removal_holds_unbound_checkpoint_without_claiming_job_completion() {
+    assert_unbound_pending_snapshot_holds_source_and_preserves_job(true).await;
 }
 
 #[tokio::test]
-async fn subject_removal_hands_off_unbound_pending_without_claiming_job_completion() {
-    assert_unbound_pending_snapshot_preserves_job_after_source_removal(false).await;
+async fn subject_removal_holds_unbound_pending_without_claiming_job_completion() {
+    assert_unbound_pending_snapshot_holds_source_and_preserves_job(false).await;
 }
 
 #[tokio::test]
@@ -4647,46 +4624,75 @@ async fn assert_prior_purge_receipt(stale_catalog: bool, missing_shutdown: bool)
 }
 
 #[tokio::test]
-async fn failed_finite_job_admission_retains_originals_after_removal_and_recovery() {
+async fn failed_finite_job_admission_retains_originals_during_removal_and_recovery() {
     let f = SubjectRemovalFixture::new().await;
     // Fail the actual ownership transaction, not the later Worker execution policy.
     // Recovery must retain the original snapshot until a finite Job owns its bytes.
     let conn = rusqlite::Connection::open(&f.api.config.database_path).unwrap();
     conn.execute_batch("CREATE TRIGGER deny_finite_input BEFORE INSERT ON backend_job_recording_inputs BEGIN SELECT RAISE(ABORT,'injected input admission failure'); END;").unwrap();
     assert!(f.store.journal_for_session(&f.host).unwrap().is_none());
-    let response = f.remove();
-    assert_eq!(
-        response.status,
-        StatusCode::OK.as_u16(),
-        "{}",
-        response.body
-    );
-    f.assert_removed_with_history();
+    let start = session_store::capture::RecordingPosition::default();
+    let (end, chunks) =
+        backend_recording_job::capture_scope(start, None, |order, offset, budget| {
+            subjektiv_journal::capture_input(&f.api, &f.attr, order, offset, budget)
+        })
+        .unwrap();
+    let error = backend_recording_job::admit(
+        &f.api,
+        crate::store::BackendJobRecordingScope {
+            subject_id: f.attr.subject_id.clone(),
+            session_id: f.attr.session_id.clone(),
+            worker: f.target.clone(),
+            binding_id: f.host.writer_binding_id().unwrap().into(),
+            database: f
+                .api
+                .feature_storage
+                .existing_identity(&f.api.subjektiv_registration)
+                .unwrap(),
+            start,
+            end,
+        },
+        &chunks,
+    )
+    .unwrap_err();
+    assert!(matches!(error, Error::Sqlite(_)));
+    removal::assert_waiting(&f.remove());
+    f.assert_source_held();
+    let retention = source_retention(f.dir.path());
+    let session = f.attr.session_id.parse().unwrap();
+    assert!(!retention.pins(session).unwrap().is_empty());
     let prepared = f
         .api
         .config_store
         .recover_worker_removal_execution(TEST_WORKSPACE_ID, &f.target)
         .unwrap()
         .unwrap();
-    let retention = source_retention(f.dir.path());
-    let session = f.attr.session_id.parse().unwrap();
-    assert!(!retention.pins(session).unwrap().is_empty());
     subjektiv_journal::recover(&f.api).unwrap();
-    let progress = f
-        .api
-        .store
-        .get_worker_input_handoff(&prepared)
-        .unwrap()
-        .unwrap();
+    removal::assert_waiting(&f.remove());
+    f.assert_source_held();
     assert!(
-        progress
-            .metadata
-            .released_input_handoff
+        f.api
+            .config_store
+            .list_session_backend_job_recording_ids(
+                TEST_WORKSPACE_ID,
+                &f.attr.session_id,
+                None,
+                100
+            )
             .unwrap()
-            .handoff_status
-            == crate::store::InputHandoffStatus::Pending
+            .is_empty()
     );
     assert!(f.store.journal_for_session(&f.host).unwrap().is_none());
+    assert_eq!(
+        f.api
+            .config_store
+            .recover_worker_removal_execution(TEST_WORKSPACE_ID, &f.target)
+            .unwrap()
+            .unwrap()
+            .plan
+            .operation_id,
+        prepared.plan.operation_id
+    );
     assert!(
         !retention.pins(session).unwrap().is_empty(),
         "failed finite Job admission cannot release the original pin"
@@ -4694,9 +4700,10 @@ async fn failed_finite_job_admission_retains_originals_after_removal_and_recover
 }
 
 #[tokio::test]
-async fn disabled_source_profile_does_not_block_retained_history_handoff() {
+async fn disabled_source_profile_does_not_block_already_recorded_history_retention() {
     let f = SubjectRemovalFixture::new().await;
     let before = subjektiv_journal::capture_input(&f.api, &f.attr, 0, 0, 48 * 1024).unwrap();
+    f.record_fixture_history().await;
     f.disable();
     let response = f.remove();
     assert_eq!(
@@ -4706,24 +4713,6 @@ async fn disabled_source_profile_does_not_block_retained_history_handoff() {
         response.body
     );
     let archive_id = f.assert_removed_with_history();
-    let prepared = f
-        .api
-        .config_store
-        .recover_worker_removal_execution(TEST_WORKSPACE_ID, &f.target)
-        .unwrap()
-        .unwrap();
-    let progress = f
-        .api
-        .store
-        .get_worker_input_handoff(&prepared)
-        .unwrap()
-        .unwrap();
-    let retained = progress.metadata.released_input_handoff.unwrap();
-    assert_eq!(retained.archive_id, archive_id);
-    assert!(
-        retained.handoff_status == crate::store::InputHandoffStatus::Admitted,
-        "handoff is not recording completion"
-    );
     let runtime_api::SessionRecordingCaptureAvailability::Captured { slice } = f
         .api
         .runtime
@@ -4749,7 +4738,8 @@ async fn disabled_source_profile_does_not_block_retained_history_handoff() {
 }
 
 #[tokio::test]
-async fn disabled_source_profile_handoff_preserves_checkpoint_and_unadmitted_originals() {
+async fn disabled_source_profile_removal_holds_source_and_preserves_checkpoint_and_unadmitted_originals()
+ {
     let f = SubjectRemovalFixture::new().await;
     let runtime_api::SessionMaterialCatalogAvailability::Page { page } = f
         .api
@@ -4805,14 +4795,8 @@ async fn disabled_source_profile_handoff_preserves_checkpoint_and_unadmitted_ori
     let before = f.store.read_journal(&f.host, &id).unwrap();
     let source_before = subjektiv_journal::capture_input(&f.api, &f.attr, 0, 0, 48 * 1024).unwrap();
     f.disable();
-    let response = f.remove();
-    assert_eq!(
-        response.status,
-        StatusCode::OK.as_u16(),
-        "{}",
-        response.body
-    );
-    let archive_id = f.assert_removed_with_history();
+    removal::assert_waiting(&f.remove());
+    f.assert_source_held();
     let after = f.store.read_journal(&f.host, &id).unwrap();
     assert_eq!(
         (after.process_order, after.process_byte),
@@ -4832,7 +4816,9 @@ async fn disabled_source_profile_handoff_preserves_checkpoint_and_unadmitted_ori
             &f.target.runtime_id,
             runtime_api::SessionRecordingCaptureRequest {
                 workspace_id: TEST_WORKSPACE_ID.into(),
-                source: runtime_api::SessionPublicSource::Archived { archive_id },
+                source: runtime_api::SessionPublicSource::Retained {
+                    worker_id: f.target.worker_id.parse().unwrap(),
+                },
                 expected_session_id: f.attr.session_id.clone(),
                 start: session_store::capture::RecordingPosition {
                     canonical_order: 0,
@@ -4844,7 +4830,7 @@ async fn disabled_source_profile_handoff_preserves_checkpoint_and_unadmitted_ori
         )
         .unwrap()
     else {
-        panic!("ordinary removal retains readable originals")
+        panic!("protected producer retains readable originals")
     };
     assert_eq!(
         slice.capture, source_before,
@@ -5307,9 +5293,8 @@ async fn assert_erased_archive_plan_replans_without_republishing_sources(
     }
     assert_ne!(f.remove().status, StatusCode::OK.as_u16());
     if stage != "planned" {
-        // Archive handoff failure now retains an executing removal with a held
-        // recording cause. Exercise the separate physical-removal failure-save
-        // boundary explicitly rather than pretending the handoff consumed input.
+        // Preserve the physical-retention failure-save boundary independently
+        // of the already completed Journal recording.
         let prepared = f
             .api
             .config_store
