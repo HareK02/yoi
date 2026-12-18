@@ -49,8 +49,8 @@ const removed = new Map();
 const observed = dirs.map(() => ({}));
 const nonRust = dirs.map(() => ({}));
 const rows = [];
-const revision284 = text(evidence, 'server-cases.tsv').trimEnd().split('\n').slice(1).map(line => line.split('\t'));
-const shard284 = new Map(revision284.map(([id, , , , name]) => [name, id]));
+const serverCases284 = text(evidence, 'server-cases.tsv').trimEnd().split('\n').slice(1).map(line => line.split('\t'));
+const shard284 = new Map(serverCases284.map(([id, , , , name]) => [name, id]));
 assert.equal(shard284.size, 2451);
 let artifactSettings;
 const projectArtifact = ({ target, features, profile, executable, package_id }) =>
