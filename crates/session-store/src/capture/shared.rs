@@ -468,35 +468,45 @@ impl BoundedText {
         }
     }
     pub(super) fn finish(self) -> RenderedText {
-        let truncated = self.truncated;
-        let text = if self.truncated {
-            let marker = "… [truncated]";
-            let keep = self.limit.saturating_sub(marker.len());
-            let mut text = self.text;
+        let Self {
+            mut text,
+            limit,
+            truncated,
+        } = self;
+        let marker = "… [truncated]";
+        if truncated {
+            let keep = limit.saturating_sub(marker.len());
             let mut end = keep.min(text.len());
             while !text.is_char_boundary(end) {
                 end -= 1;
             }
             text.truncate(end);
-            if self.limit >= marker.len() {
-                text.push_str(marker);
-            }
-            text
-        } else {
-            self.text
-        };
-        RenderedText { text, truncated }
+        }
+        let projection_prefix_bytes = text.len();
+        if truncated && limit >= marker.len() {
+            text.push_str(marker);
+        }
+        RenderedText {
+            text,
+            truncated,
+            projection_prefix_bytes,
+            tool_body: None,
+        }
     }
 }
 impl std::fmt::Write for BoundedText {
     fn write_str(&mut self, text: &str) -> std::fmt::Result {
+        // A later field must not fill the gap left by a split UTF-8 character.
+        if self.truncated {
+            return Ok(());
+        }
         let remaining = self.limit.saturating_sub(self.text.len());
         let mut end = text.len().min(remaining);
         while !text.is_char_boundary(end) {
             end -= 1;
         }
         self.text.push_str(&text[..end]);
-        self.truncated |= end < text.len();
+        self.truncated = end < text.len();
         Ok(())
     }
 }
@@ -504,6 +514,8 @@ impl std::fmt::Write for BoundedText {
 pub(super) struct RenderedText {
     pub(super) text: String,
     pub(super) truncated: bool,
+    pub(super) projection_prefix_bytes: usize,
+    pub(super) tool_body: Option<super::ToolBodyProjection>,
 }
 
 impl SessionCapture {

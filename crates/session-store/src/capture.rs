@@ -235,6 +235,15 @@ impl Default for ReadOptions {
     }
 }
 
+/// Whether Tool arguments/content are selected before applying the text budget.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ToolBodyProjection {
+    Selected,
+    OmittedByMode,
+    NotInProjection,
+}
+
 #[derive(Debug, Clone)]
 pub struct ReadEntry {
     pub id: SessionEntryRef,
@@ -245,6 +254,9 @@ pub struct ReadEntry {
     pub entry_range: [u64; 2],
     pub label: String,
     pub text: String,
+    /// Bytes from the selected projection, excluding the inserted truncation marker.
+    pub projection_prefix_bytes: usize,
+    pub tool_body: Option<ToolBodyProjection>,
 }
 
 #[derive(Debug, Clone)]
@@ -992,6 +1004,8 @@ impl SessionCapture {
                 entry_range: entry.entry_range,
                 label: entry.label.clone(),
                 text,
+                projection_prefix_bytes: rendered.projection_prefix_bytes,
+                tool_body: rendered.tool_body,
             });
             if truncated {
                 break;
@@ -1102,12 +1116,13 @@ fn render_item(
 ) -> RenderedText {
     use std::fmt::Write as _;
     let mut out = BoundedText::new(max_bytes);
-    match item {
+    let tool_body = match item {
         Item::Message { role, content, .. } => {
             let _ = write!(out, "[{} {role:?}] ", entry.id);
             for part in content {
                 let _ = out.write_str(part.as_text());
             }
+            None
         }
         Item::ToolCall {
             name, arguments, ..
@@ -1121,6 +1136,10 @@ fn render_item(
                     let _ = write!(out, "\narguments: {arguments}");
                 }
             }
+            Some(match detail {
+                ReadDetail::Compact => ToolBodyProjection::OmittedByMode,
+                ReadDetail::Full => ToolBodyProjection::Selected,
+            })
         }
         Item::ToolResult {
             summary,
@@ -1141,10 +1160,18 @@ fn render_item(
             if entry.attachment_count > 0 {
                 let _ = write!(out, "\nattachments: {} image(s)", entry.attachment_count);
             }
+            Some(match (detail, content) {
+                (_, None) => ToolBodyProjection::NotInProjection,
+                (ReadDetail::Compact, Some(_)) => ToolBodyProjection::OmittedByMode,
+                (ReadDetail::Full, Some(_)) => ToolBodyProjection::Selected,
+            })
         }
-        _ => {}
+        _ => None,
+    };
+    RenderedText {
+        tool_body,
+        ..out.finish()
     }
-    out.finish()
 }
 
 fn truncate_chars(text: &str, max_chars: usize) -> String {
