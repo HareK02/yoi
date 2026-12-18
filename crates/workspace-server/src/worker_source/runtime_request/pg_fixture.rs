@@ -91,45 +91,45 @@ impl PgFixture {
     }
 
     pub(super) fn stop(&mut self) {
-        let Some(mut server) = self.server.take() else {
-            return;
-        };
-        let shutdown = (|| -> Result<(), String> {
-            if server
-                .0
-                .try_wait()
-                .map_err(|err| err.to_string())?
-                .is_some()
-            {
-                return Ok(());
-            }
-            let dir = self.dir.path();
-            let data = dir.join("data");
-            // Don't let pg_ctl signal anything other than the child we still own.
-            let pidfile = fs::read_to_string(data.join("postmaster.pid"))
-                .map_err(|err| format!("reading postmaster.pid: {err}"))?;
-            let pid = pidfile
-                .lines()
-                .next()
-                .and_then(|pid| pid.parse::<u32>().ok());
-            if pid != Some(server.0.id()) {
-                return Err("postmaster.pid does not name the owned child".into());
-            }
-            let mut ctl = command(&self.pg_ctl, dir);
-            // Fast shutdown disconnects clients and rolls back transactions cleanly.
-            // Wait on our own Child, not on pg_ctl's view of the pidfile.
-            ctl.arg("-D").arg(data).args(["-m", "fast", "-W", "stop"]);
-            run(ctl, &dir.join("stop.log"), CONTROL)?;
-            let status = server.wait_for(CONTROL).map_err(|err| err.to_string())?;
-            if !status.success() {
-                return Err(format!("postgres exited during shutdown: {status}"));
-            }
-            Ok(())
-        })();
-        if let Err(err) = shutdown {
-            drop(server); // Kill and reap before reporting failure.
+        if let Err(err) = self.shutdown() {
             self.fail(&format!("graceful shutdown failed: {err}"));
         }
+    }
+
+    fn shutdown(&mut self) -> Result<(), String> {
+        let Some(mut server) = self.server.take() else {
+            return Ok(());
+        };
+        if server
+            .0
+            .try_wait()
+            .map_err(|err| err.to_string())?
+            .is_some()
+        {
+            return Ok(());
+        }
+        let dir = self.dir.path();
+        let data = dir.join("data");
+        // Don't let pg_ctl signal anything other than the child we still own.
+        let pidfile = fs::read_to_string(data.join("postmaster.pid"))
+            .map_err(|err| format!("reading postmaster.pid: {err}"))?;
+        let pid = pidfile
+            .lines()
+            .next()
+            .and_then(|pid| pid.parse::<u32>().ok());
+        if pid != Some(server.0.id()) {
+            return Err("postmaster.pid does not name the owned child".into());
+        }
+        let mut ctl = command(&self.pg_ctl, dir);
+        // Fast shutdown disconnects clients and rolls back transactions cleanly.
+        // Wait on our own Child, not on pg_ctl's view of the pidfile.
+        ctl.arg("-D").arg(data).args(["-m", "fast", "-W", "stop"]);
+        run(ctl, &dir.join("stop.log"), CONTROL)?;
+        let status = server.wait_for(CONTROL).map_err(|err| err.to_string())?;
+        if !status.success() {
+            return Err(format!("postgres exited during shutdown: {status}"));
+        }
+        Ok(())
     }
 
     fn launch() -> Self {
@@ -141,6 +141,7 @@ impl PgFixture {
             .expect("resolve Workdir for PostgreSQL fixture");
         let dir = tempfile::Builder::new()
             .prefix(".pg-")
+            .permissions(fs::Permissions::from_mode(0o700))
             .tempdir_in(&root)
             .unwrap_or_else(|err| panic!("create PostgreSQL fixture in {}: {err}", root.display()));
         let path = dir.path();
@@ -247,6 +248,16 @@ impl PgFixture {
             self.dir.path().display(),
             tail(&log),
         );
+    }
+}
+
+impl Drop for PgFixture {
+    fn drop(&mut self) {
+        // On panic or the async watchdog, attempt the same owned shutdown.
+        // OwnedChild still kills and reaps on shutdown errors. Do not panic twice.
+        if let Err(err) = self.shutdown() {
+            eprintln!("PostgreSQL fixture shutdown during cleanup: {err}");
+        }
     }
 }
 

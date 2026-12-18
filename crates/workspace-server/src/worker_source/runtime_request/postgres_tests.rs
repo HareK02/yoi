@@ -160,6 +160,13 @@ async fn postgres_signed_jti_is_visible_before_ticket_commit() {
 async fn compare_catalogs(fixture: &PgFixture) {
     let pg = fixture.config();
     let observer = PgConnection::open(&pg).await.unwrap();
+    let listen: String = observer
+        .client
+        .query_one("SHOW listen_addresses", &[])
+        .await
+        .unwrap()
+        .get(0);
+    assert!(listen.is_empty(), "fixture must not listen on TCP");
     observer.client.batch_execute(
         "CREATE TABLE tickets (id text PRIMARY KEY, content_digest text NOT NULL, state text NOT NULL, closure_key text);
          CREATE TABLE ticket_history (ticket_id text NOT NULL REFERENCES tickets, operation_key text PRIMARY KEY);
@@ -225,6 +232,11 @@ async fn compare_catalogs(fixture: &PgFixture) {
 
     let mut writer = PgConnection::open(&pg).await.unwrap();
     let tx = writer.client.transaction().await.unwrap();
+    let writer_pid: i32 = tx
+        .query_one("SELECT pg_backend_pid()", &[])
+        .await
+        .unwrap()
+        .get(0);
     assert_eq!(close_ticket(&tx, "first").await, 1);
     let staged = Instant::now();
     assert_eq!(observe(&observer.client).await, ("open".into(), 0, 0, 0));
@@ -248,6 +260,7 @@ async fn compare_catalogs(fixture: &PgFixture) {
         .await
         .unwrap()
         .get(0);
+    let contender_submitted = Instant::now();
     let second = tokio::spawn(async move {
         let tx = contender.client.transaction().await.unwrap();
         let changed = close_ticket(&tx, "second").await;
@@ -259,8 +272,8 @@ async fn compare_catalogs(fixture: &PgFixture) {
             let row = observer
                 .client
                 .query_one(
-                    "SELECT cardinality(pg_blocking_pids($1)) > 0",
-                    &[&contender_pid],
+                    "SELECT $2 = ANY(pg_blocking_pids($1))",
+                    &[&contender_pid, &writer_pid],
                 )
                 .await
                 .unwrap();
@@ -276,13 +289,17 @@ async fn compare_catalogs(fixture: &PgFixture) {
     })
     .await
     .expect("same-version contender never entered a database lock wait");
+    let lock_seen = Instant::now();
     tx.commit().await.unwrap();
     let released = Instant::now();
     assert_eq!(second.await.unwrap(), 0);
+    let contender_done = Instant::now();
     assert_eq!(observe(&observer.client).await, ("closed".into(), 1, 1, 1));
 
     let duplicate = sign();
+    let replay_submitted = Instant::now();
     let (a, b) = tokio::join!(verify(&duplicate), verify(&duplicate));
+    let replay_resolved = Instant::now();
     let rejected = match (a, b) {
         (Ok(_), Err(error)) | (Err(error), Ok(_)) => error,
         _ => panic!("a fresh JTI must be accepted exactly once across sessions"),
@@ -317,5 +334,11 @@ async fn compare_catalogs(fixture: &PgFixture) {
         accepted.duration_since(request_started),
         visible.duration_since(accepted),
         released.duration_since(visible)
+    );
+    eprintln!(
+        "PostgreSQL sample: contender submit→writer lock observed {:?}; Ticket commit ack→contender ack {:?}; same-JTI race end-to-end {:?}",
+        lock_seen.duration_since(contender_submitted),
+        contender_done.duration_since(released),
+        replay_resolved.duration_since(replay_submitted)
     );
 }
