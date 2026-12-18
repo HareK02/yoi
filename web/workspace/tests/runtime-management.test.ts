@@ -23,6 +23,8 @@ import {
   removalNotice,
   removeRemoteRuntime,
   revokeRuntimeTrustKey,
+  RuntimeManagementAccessDenied,
+  RuntimeManagementValidationError,
   RuntimeRegistrationUnresolved,
   RuntimeRemovalError,
   RuntimeRevocationObservationUnavailable,
@@ -638,7 +640,12 @@ Deno.test("Runtime trust replacement recognizes RepositoryApiError conflicts wit
           `binding conflict was hidden: ${String(error)}`,
         );
         assert(
-          error.message === conflict.message &&
+          !error.message.includes(conflict.message) &&
+            error.message.includes(
+              errorKind === "stale_binding"
+                ? "binding changed"
+                : "fingerprint is already in use",
+            ) &&
             JSON.stringify(error.conflict) === JSON.stringify(conflict),
           "RepositoryApiError conflict was changed",
         );
@@ -1187,5 +1194,114 @@ Deno.test("Runtime revoke separates matching revoked observation from contradict
       );
     }
     assert(calls === 1, "revoke was retried or followed by a read");
+  }
+});
+
+Deno.test("Runtime settings POST and DELETE fence access based on status before reading the response body", async () => {
+  const workspace = "workspace-a";
+  const identity = "arcadia";
+  const request = {
+    public_bundle: { identity_id: identity, public_key: "synthetic" },
+    endpoint: "https://example.test",
+  };
+  for (const status of [401, 403] as const) {
+    let reads = 0;
+    const stream = () =>
+      new ReadableStream<Uint8Array>({
+        pull() {
+          reads += 1;
+        },
+      }, { highWaterMark: 0 });
+    for (
+      const perform of [
+        (fetcher: typeof fetch) =>
+          createRemoteRuntime(workspace, request, fetcher),
+        (fetcher: typeof fetch) =>
+          updateRemoteRuntime(workspace, identity, {
+            display_name: "Synthetic",
+            endpoint: "https://example.test",
+          }, fetcher),
+        (fetcher: typeof fetch) =>
+          revokeRuntimeTrustKey(
+            workspace,
+            identity,
+            { expected_binding_id: "binding-3" },
+            "key",
+            "key",
+            fetcher,
+          ),
+      ]
+    ) {
+      let outcome: unknown;
+      try {
+        await perform(() =>
+          Promise.resolve(new Response(stream(), { status }))
+        );
+      } catch (error) {
+        outcome = error;
+      }
+      assert(
+        outcome instanceof RuntimeManagementAccessDenied &&
+          outcome.status === status,
+        "management denial was not classified from its status",
+      );
+    }
+    assert(reads === 0, "a denial body was read");
+  }
+});
+
+Deno.test("Runtime create rejects whitespace aliases locally rather than submitting or misclassifying them", async () => {
+  for (const identity_id of [" arcadia", "arcadia ", "\u00a0arcadia\u00a0"]) {
+    let sends = 0;
+    let outcome: unknown;
+    try {
+      await createRemoteRuntime("workspace-a", {
+        public_bundle: { identity_id, public_key: "synthetic" },
+        endpoint: "https://example.test",
+      }, () => {
+        sends += 1;
+        return Promise.resolve(Response.json(runtime()));
+      });
+    } catch (error) {
+      outcome = error;
+    }
+    assert(
+      outcome instanceof RuntimeManagementValidationError,
+      "a whitespace alias was not rejected locally",
+    );
+    assert(sends === 0, "a non-canonical identity was submitted");
+  }
+});
+
+Deno.test("Runtime revoke keeps a trusted 502 cause separate from the unknown durable change", async () => {
+  const publicCause = "The Runtime endpoint could not be reached.";
+  const problem = controlProblem("connection_failed", publicCause, 502);
+  problem.yoi_failure.category = "dependency";
+  for (const valid of [true, false]) {
+    let outcome: unknown;
+    try {
+      await revokeRuntimeTrustKey(
+        "workspace-a",
+        "arcadia",
+        { expected_binding_id: "binding-3" },
+        "key",
+        "key",
+        () =>
+          Promise.resolve(
+            valid ? controlProblemResponse(problem) : new Response("{", {
+              status: 502,
+              headers: { "content-type": "application/problem+json" },
+            }),
+          ),
+      );
+    } catch (error) {
+      outcome = error;
+    }
+    assert(
+      outcome instanceof RuntimeRevocationUnresolved &&
+        outcome.message.includes("outcome is unknown") &&
+        outcome.message.includes(publicCause) === valid,
+      "trusted cause and durable result were conflated",
+    );
   }
 });

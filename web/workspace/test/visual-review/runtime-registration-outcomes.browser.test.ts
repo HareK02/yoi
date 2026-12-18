@@ -49,6 +49,7 @@ Deno.test("Runtime Settings separates a saved change from a lost response and cu
         ["registration-saved", 1440, "light"],
         ["registration-lost", 390, "dark"],
         ["registration-session-lost", 768, "dark"],
+        ["registration-denied", 768, "light"],
         ["approval-local", 390, "dark"],
         ["approval-unobserved", 1440, "light"],
         ["approval-lost", 768, "dark"],
@@ -57,11 +58,15 @@ Deno.test("Runtime Settings separates a saved change from a lost response and cu
         ["approval-denied", 768, "light"],
         ["approval-fingerprint-conflict", 390, "light"],
         ["approval-stale-conflict", 1440, "dark"],
+        ["approval-prior-rejected", 390, "light"],
+        ["approval-prior-expired", 1440, "dark"],
+        ["rejection-prior-approved", 768, "light"],
       ] as const
     ) {
       if (
         before &&
-        (scenario === "approval-denied" || scenario.endsWith("-conflict"))
+        (scenario.endsWith("-denied") || scenario.endsWith("-conflict") ||
+          scenario.includes("-prior-"))
       ) continue;
       const registration = scenario.startsWith("registration");
       const switching = scenario.endsWith("session-lost");
@@ -151,6 +156,12 @@ Deno.test("Runtime Settings separates a saved change from a lost response and cu
           if (scenario.endsWith("-lost") && !switching) {
             return route.abort("failed");
           }
+          if (scenario === "registration-denied") {
+            return route.fulfill({
+              status: 403,
+              body: "PRIVATE malformed registration denial",
+            });
+          }
           if (registration) {
             return route.fulfill({
               status: 500,
@@ -165,6 +176,17 @@ Deno.test("Runtime Settings separates a saved change from a lost response and cu
             return route.fulfill({
               status: 403,
               json: { error: "forbidden", message: "PRIVATE fixture denial" },
+            });
+          }
+          if (
+            scenario === "approval-prior-rejected" ||
+            scenario === "approval-prior-expired"
+          ) {
+            return route.fulfill({
+              json: {
+                ...pending,
+                state: scenario.endsWith("rejected") ? "rejected" : "expired",
+              },
             });
           }
           if (scenario.endsWith("-conflict")) {
@@ -219,7 +241,8 @@ Deno.test("Runtime Settings separates a saved change from a lost response and cu
           }
           return route.fulfill({
             json: {
-              items: registration || (sent && scenario === "approval-lost")
+              items: (registration && scenario !== "registration-denied") ||
+                  (sent && scenario === "approval-lost")
                 ? []
                 : [pending],
             },
@@ -245,7 +268,13 @@ Deno.test("Runtime Settings separates a saved change from a lost response and cu
           );
           await button("Preview fingerprint").click();
         }
-        const action = button(registration ? "Register Runtime" : "Approve");
+        const action = button(
+          registration
+            ? "Register Runtime"
+            : scenario === "rejection-prior-approved"
+            ? "Reject"
+            : "Approve",
+        );
         const result = scenario.endsWith("-lost") && !switching
           ? page.waitForEvent("requestfailed", (req) => req.method() === "POST")
           : page.waitForResponse((r) => r.request().method() === "POST");
@@ -279,6 +308,19 @@ Deno.test("Runtime Settings separates a saved change from a lost response and cu
               0,
             );
           }
+        } else if (scenario === "registration-denied") {
+          await page.getByText("Runtime management access denied.", {
+            exact: false,
+          }).waitFor();
+          await button("Add Runtime").waitFor({ state: "hidden" });
+          await page.getByText("Synthetic pending Runtime", { exact: true })
+            .waitFor({ state: "hidden" });
+          assertEquals(
+            await page.getByLabel("Runtime public bundle").count(),
+            0,
+          );
+          assertEquals(await page.getByText(/PRIVATE malformed/).count(), 0);
+          assertEquals(runtimeReadsAfterSend, 0);
         } else if (registration) {
           await page.getByText(
             scenario === "registration-lost"
@@ -292,6 +334,16 @@ Deno.test("Runtime Settings separates a saved change from a lost response and cu
           if (!before) {
             await button("Add Runtime").click();
             const bundleInput = page.getByLabel("Runtime public bundle");
+            await bundleInput.fill(
+              JSON.stringify({
+                ...bundle,
+                identity_id: " " + bundle.identity_id + " ",
+              }),
+            );
+            await button("Preview fingerprint").click();
+            await page.getByText(/without leading or trailing whitespace/)
+              .waitFor();
+            assertEquals(registrationTargets, [bundle.identity_id]);
             await bundleInput.fill(JSON.stringify(bundle));
             await page.getByLabel("Endpoint", { exact: true }).fill(
               pending.intent.endpoint,
@@ -358,6 +410,22 @@ Deno.test("Runtime Settings separates a saved change from a lost response and cu
             "Pending Runtime enrollments could not be refreshed.",
           ).waitFor();
           assertEquals(await action.count(), 0);
+        } else if (scenario.includes("-prior-")) {
+          const earlierState = scenario.split("-prior-")[1];
+          await page.getByText(
+            new RegExp(
+              "already[^.]*" + earlierState + "|" + earlierState +
+                "[^.]*already",
+              "i",
+            ),
+          ).first().waitFor();
+          await page.waitForFunction(() =>
+            document.querySelector(".enrollments")?.getAttribute(
+              "aria-busy",
+            ) === "false"
+          );
+          assertEquals(await action.count(), 0);
+          assertEquals(await page.getByText(/outcome is unknown/).count(), 0);
         } else if (scenario === "approval-lost") {
           await page.getByText(/Refresh enrollments before another decision/)
             .waitFor();
@@ -387,7 +455,10 @@ Deno.test("Runtime Settings separates a saved change from a lost response and cu
         }
         assertEquals(
           writes.length,
-          registration && !switching && !before ? 2 : 1,
+          registration && !switching && !before &&
+            scenario !== "registration-denied"
+            ? 2
+            : 1,
         );
         assertEquals(pageErrors, []);
         assertEquals(

@@ -34,6 +34,8 @@ import {
   RuntimeEnrollmentAccessDenied,
   RuntimeEnrollmentDecisionConflict,
 } from "../src/lib/workspace/api/runtime-enrollments.ts";
+import { RuntimeControlHttpError } from "../src/lib/workspace/failure/runtime-control.ts";
+import { controlProblem } from "../src/lib/workspace/failure/runtime-control.test-fixtures.ts";
 
 const workspaceId = "workspace/encoded ?#";
 function enrollment() {
@@ -119,8 +121,9 @@ Deno.test("enrollment decision sends only the decision to the exact encoded immu
       );
     }) as typeof fetch,
   );
-  assertEquals(result.state, "approved");
-  assertEquals(result.connection_test, null);
+  assertEquals(result.kind, "requested_state");
+  assertEquals(result.enrollment.state, "approved");
+  assertEquals(result.enrollment.connection_test, null);
   assertEquals(calls, [{
     url: `/api/w/${encodeURIComponent(workspaceId)}/runtime-enrollments/${
       encodeURIComponent(observed.enrollment_id)
@@ -130,14 +133,14 @@ Deno.test("enrollment decision sends only the decision to the exact encoded immu
   }]);
   for (
     const response of [
-      { ...enrollment(), enrollment_id: "another", state: "rejected" },
+      { ...enrollment(), enrollment_id: "another", state: "expired" },
       {
         ...enrollment(),
         intent: {
           ...enrollment().intent,
           endpoint: "https://changed.example.test",
         },
-        state: "rejected",
+        state: "expired",
       },
       {
         ...enrollment(),
@@ -159,6 +162,66 @@ Deno.test("enrollment decision sends only the decision to the exact encoded immu
         observed,
         "reject",
         (() => Promise.resolve(Response.json(response))) as typeof fetch,
+      )
+    );
+  }
+});
+
+Deno.test("exact decision receipts distinguish a matching state from prior approval, rejection, or expiry", async () => {
+  const observed = parseRuntimeEnrollment(enrollment(), workspaceId);
+  for (
+    const [decision, state, kind] of [
+      ["reject", "rejected", "requested_state"],
+      ["reject", "approved", "already_terminal"],
+      ["approve", "rejected", "already_terminal"],
+      ["approve", "expired", "already_terminal"],
+      ["reject", "expired", "already_terminal"],
+    ] as const
+  ) {
+    const terminal = {
+      ...observed,
+      state,
+      ...(state === "approved" ? { binding_id: "old-binding" } : {}),
+    };
+    let calls = 0;
+    const result = await decideRuntimeEnrollment(
+      workspaceId,
+      observed,
+      decision,
+      () => {
+        calls += 1;
+        return Promise.resolve(Response.json(terminal));
+      },
+    );
+    assertEquals(calls, 1);
+    assertEquals(result.kind, kind);
+    assertEquals(result.enrollment, terminal);
+  }
+});
+
+Deno.test("an ambiguous decision receipt cannot confirm the same enrollment or terminal state", async () => {
+  const observed = parseRuntimeEnrollment(enrollment(), workspaceId);
+  const encoded = JSON.stringify({ ...observed, state: "expired" });
+  for (
+    const body of [
+      encoded.replace(
+        '"enrollment_id":',
+        '"enrollment_id":"another","enrollment_id":',
+      ),
+      encoded.replace('"state":', '"state":"pending","state":'),
+    ]
+  ) {
+    await assertRejects(() =>
+      decideRuntimeEnrollment(
+        workspaceId,
+        observed,
+        "approve",
+        () =>
+          Promise.resolve(
+            new Response(body, {
+              headers: { "content-type": "application/json" },
+            }),
+          ),
       )
     );
   }
@@ -251,7 +314,14 @@ Deno.test("enrollment authorization denial is typed before either route reads th
               return new Promise<void>(() => {});
             },
           }),
-          { status, headers: { "content-type": "text/html" } },
+          {
+            status,
+            headers: {
+              "content-type": status === 401
+                ? "text/html"
+                : "application/problem+json",
+            },
+          },
         ),
       );
     };
@@ -272,6 +342,102 @@ Deno.test("enrollment authorization denial is typed before either route reads th
       );
     }
     assertEquals(canceled, 2);
+  }
+});
+
+Deno.test("list and decision retain a validated public Problem as a typed HTTP error, not a result", async () => {
+  const observed = parseRuntimeEnrollment(enrollment(), workspaceId);
+  const explanation = "The Runtime could not complete the request.";
+  const problem = controlProblem("execution_failed", explanation, 500);
+  problem.yoi_failure.category = "internal";
+  let calls = 0;
+  const fail: typeof fetch = () => {
+    calls += 1;
+    return Promise.resolve(Response.json(problem, {
+      status: 500,
+      headers: { "content-type": "application/problem+json; charset=utf-8" },
+    }));
+  };
+  for (
+    const request of [
+      () => listRuntimeEnrollments(workspaceId, fail),
+      () => decideRuntimeEnrollment(workspaceId, observed, "approve", fail),
+    ]
+  ) {
+    const error = await assertRejects(request);
+    if (
+      !(error instanceof RuntimeControlHttpError) ||
+      error.receipt.kind !== "problem"
+    ) {
+      throw new Error("Expected a validated Runtime Problem");
+    }
+    assertEquals(error.status, 500);
+    assertEquals(error.receipt.problem.yoi_failure.reason, "execution_failed");
+    assertEquals(error.receipt.problem.yoi_failure.details, "execution_failed");
+    assertEquals(error.message, explanation);
+  }
+  assertEquals(calls, 2);
+});
+
+Deno.test("list and decision never surface unvalidated Problem explanations", async () => {
+  const observed = parseRuntimeEnrollment(enrollment(), workspaceId);
+  const untrusted = "Unvalidated response text";
+  const problem = controlProblem("execution_failed", untrusted, 500);
+  problem.yoi_failure.category = "internal";
+  for (
+    const [body, media, kind] of [
+      [
+        JSON.stringify({ ...problem, status: 502 }),
+        "application/problem+json",
+        "invalid",
+      ],
+      [
+        JSON.stringify({ ...problem, detail: "Mismatched detail" }),
+        "application/problem+json",
+        "invalid",
+      ],
+      [
+        JSON.stringify({
+          ...problem,
+          yoi_failure: { ...problem.yoi_failure, details: "worker_missing" },
+        }),
+        "application/problem+json",
+        "invalid",
+      ],
+      [
+        JSON.stringify(problem).replace(
+          '"status":500',
+          '"status":502,"status":500',
+        ),
+        "application/problem+json",
+        "invalid",
+      ],
+      [JSON.stringify(problem), "application/json", null],
+    ] as const
+  ) {
+    const fail: typeof fetch = () =>
+      Promise.resolve(
+        new Response(body, {
+          status: 500,
+          headers: { "content-type": media },
+        }),
+      );
+    for (
+      const request of [
+        () => listRuntimeEnrollments(workspaceId, fail),
+        () => decideRuntimeEnrollment(workspaceId, observed, "reject", fail),
+      ]
+    ) {
+      const error = await assertRejects(request);
+      assertEquals(
+        error instanceof RuntimeControlHttpError ? error.receipt.kind : null,
+        kind,
+      );
+      assertEquals(
+        error instanceof Error && error.message.includes(untrusted),
+        false,
+      );
+    }
   }
 });
 
@@ -378,9 +544,10 @@ Deno.test("known approval keeps follow-up failure distinct from an unconfirmed d
     "approve",
     () => Promise.resolve(Response.json(partial)),
   );
-  assertEquals(decision.state, "approved");
-  assertEquals(decision.follow_up, "local_registration_failed");
-  assertEquals(decision.connection_test, null);
+  assertEquals(decision.kind, "requested_state");
+  assertEquals(decision.enrollment.state, "approved");
+  assertEquals(decision.enrollment.follow_up, "local_registration_failed");
+  assertEquals(decision.enrollment.connection_test, null);
   assertThrows(() =>
     parseRuntimeEnrollment({ ...partial, follow_up: "unexpected" }, workspaceId)
   );

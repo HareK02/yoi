@@ -1,7 +1,8 @@
 <script lang="ts">
   import { onDestroy, tick, untrack } from 'svelte';
-  import type { RuntimeEnrollment, RuntimeEnrollmentDecision } from '#lib/workspace/api/runtime-enrollments.ts';
+  import type { RuntimeEnrollment, RuntimeEnrollmentDecision, RuntimeEnrollmentDecisionResult } from '#lib/workspace/api/runtime-enrollments.ts';
   import { listRuntimeEnrollments, decideRuntimeEnrollment, RuntimeEnrollmentAccessDenied, RuntimeEnrollmentDecisionConflict } from '#lib/workspace/api/runtime-enrollments.ts';
+  import { RuntimeControlHttpError } from '#lib/workspace/failure/runtime-control.ts';
   import { previewRuntimePublicKeyFingerprint } from '#lib/workspace/api/runtime-management.ts';
 
   let { workspaceId, onDecision, hasAccess = () => true }: { workspaceId: string; onDecision: () => void; hasAccess?: () => boolean } = $props();
@@ -59,6 +60,12 @@
     });
   });
 
+  function withReportedCause(message: string, cause: unknown): string {
+    return cause instanceof RuntimeControlHttpError && cause.receipt.kind === 'problem'
+      ? `${message} Server reported: ${cause.message}`
+      : message;
+  }
+
   async function refresh(id = workspaceId): Promise<void> {
     if (id !== workspaceId || !hasAccess()) return;
     const scope = scopeGeneration;
@@ -90,7 +97,7 @@
         withholdEnrollments(cause);
       } else if (currentRead()) {
         rows = [];
-        loadError = 'Pending Runtime enrollments could not be refreshed.';
+        loadError = withReportedCause('Pending Runtime enrollments could not be refreshed.', cause);
       }
     } finally {
       if (currentRead()) loading = false;
@@ -106,7 +113,7 @@
     decisionError = null;
     notice = null;
     try {
-      let result: RuntimeEnrollment;
+      let result: RuntimeEnrollmentDecisionResult;
       try {
         result = await decideRuntimeEnrollment(id, enrollment, decision);
       } catch (cause) {
@@ -123,29 +130,38 @@
             decisionError = cause.message;
           } else {
             unconfirmedEnrollment = enrollment.enrollment_id;
-            decisionError = 'Enrollment decision outcome is unknown. Refresh enrollments before another decision. A failed response does not prove the decision was not saved.';
+            decisionError = withReportedCause('Enrollment decision outcome is unknown. Refresh enrollments before another decision. A failed response does not prove the decision was not saved.', cause);
           }
         }
         return;
       }
       if (!inScope(scope, id)) return;
-      // A stale pending snapshot cannot undo the exact decision receipt.
-      settledIds.add(result.enrollment_id);
-      rows = rows.filter((row) => row.enrollment.enrollment_id !== result.enrollment_id);
-      if (result.state === 'rejected') {
+      const { enrollment: terminal } = result;
+      // A stale pending snapshot cannot undo the exact terminal observation.
+      settledIds.add(terminal.enrollment_id);
+      rows = rows.filter((row) => row.enrollment.enrollment_id !== terminal.enrollment_id);
+      if (result.kind === 'already_terminal') {
+        notice = terminal.state === 'expired'
+          ? 'This enrollment has already expired. This request did not change it.'
+          : `This enrollment is already ${terminal.state}. This request did not change it.`;
+        heading?.focus();
+        // This was a terminal observation, not a saved decision to announce or refresh for.
+        return;
+      }
+      if (terminal.state === 'rejected') {
         notice = 'Enrollment rejected. No binding was created.';
-      } else if (result.follow_up === 'local_registration_failed') {
+      } else if (terminal.follow_up === 'local_registration_failed') {
         notice = 'Enrollment approved, but local registration did not finish. Inspect the Runtime before continuing.';
-      } else if (result.follow_up) {
+      } else if (terminal.follow_up) {
         notice = 'Enrollment approved, but the current Runtime could not be confirmed. Inspect the Runtime before continuing.';
-      } else if (!result.binding_current) {
+      } else if (!terminal.binding_current) {
         notice = 'Enrollment approved, but its binding is no longer current. Inspect the Runtime before continuing.';
-      } else if (!result.connection_test) {
+      } else if (!terminal.connection_test) {
         notice = 'Enrollment approved. Binding registered; connection not tested.';
-      } else if (result.connection_test.status === 'compatible') {
+      } else if (terminal.connection_test.status === 'compatible') {
         notice = 'Enrollment approved. Signed ping succeeded at the recorded test time; each request authenticates independently.';
       } else {
-        notice = `Enrollment approved. Connection test failed (${result.connection_test.failure_kind}); this is not a successful connection.`;
+        notice = `Enrollment approved. Connection test failed (${terminal.connection_test.failure_kind}); this is not a successful connection.`;
       }
       heading?.focus();
       onDecision();

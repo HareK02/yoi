@@ -39865,6 +39865,12 @@ fn api_error_response_message(error: &Error) -> String {
         Error::RuntimeOperationFailed { code, message, .. } => {
             format!("{code}: {}", sanitize_backend_error(message))
         }
+        Error::RuntimeBindingIdConflict { .. } => {
+            "the Runtime trust binding changed; inspect current trust before making a new change".into()
+        }
+        Error::RuntimeBindingFingerprintConflict { .. } => {
+            "the public key is already bound to another Runtime in this Workspace".into()
+        }
         _ => sanitize_backend_error(&error.to_string()),
     }
 }

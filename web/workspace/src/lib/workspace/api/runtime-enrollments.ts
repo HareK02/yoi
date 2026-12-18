@@ -11,6 +11,7 @@ export type {
   RuntimeEnrollmentListResponse,
 } from "#lib/generated/runtime-api.ts";
 import { parseUnambiguousJson } from "#lib/workspace/failure/receive.ts";
+import { runtimeControlHttpError } from "#lib/workspace/failure/runtime-control.ts";
 import { readBoundedJson, readBoundedText, workspaceApiPath } from "./http.ts";
 import { parseRuntimeConnectionTestResponse } from "./runtime-connection.ts";
 
@@ -170,9 +171,20 @@ async function receive(
   response: Response,
   operation: "list" | "decision",
 ): Promise<unknown> {
-  if (response.ok) return readBoundedJson(response, MAX_RESPONSE_BYTES);
+  if (response.ok) {
+    return operation === "decision"
+      ? parseUnambiguousJson(
+        await readBoundedText(response, MAX_RESPONSE_BYTES),
+      )
+      : readBoundedJson(response, MAX_RESPONSE_BYTES);
+  }
 
   const { status } = response;
+  // Do not wait for a denial body before withholding enrollment details.
+  if (status === 401 || status === 403) {
+    void response.body?.cancel().catch(() => {});
+    throw new RuntimeEnrollmentAccessDenied(status);
+  }
   const media = response.headers.get("content-type")?.split(";")[0]?.trim()
     .toLowerCase();
   if (
@@ -191,12 +203,12 @@ async function receive(
     if (body.error === "fingerprint_in_use" || body.error === "stale_binding") {
       throw new RuntimeEnrollmentDecisionConflict(body.error);
     }
+  } else if (media === "application/problem+json") {
+    // Preserve only the shared, validated public failure contract. A Problem
+    // describes the failure response, not whether the decision was saved.
+    throw await runtimeControlHttpError(response);
   } else {
-    // Do not wait for a denial body before withholding enrollment details.
     void response.body?.cancel().catch(() => {});
-    if (status === 401 || status === 403) {
-      throw new RuntimeEnrollmentAccessDenied(status);
-    }
   }
   throw new Error(`Runtime enrollment request failed (HTTP ${status}).`);
 }
@@ -229,12 +241,27 @@ function sameIntent(
     a.public_bundle.public_key === b.public_bundle.public_key;
 }
 
+type TerminalRuntimeEnrollment = RuntimeEnrollment & {
+  state: Exclude<RuntimeEnrollment["state"], "pending">;
+};
+
+// A matching state does not tell us whether this POST or a competing decision saved it.
+export type RuntimeEnrollmentDecisionResult =
+  | {
+    kind: "requested_state";
+    enrollment: TerminalRuntimeEnrollment & { state: "approved" | "rejected" };
+  }
+  | {
+    kind: "already_terminal";
+    enrollment: TerminalRuntimeEnrollment;
+  };
+
 export async function decideRuntimeEnrollment(
   workspaceId: string,
   observed: RuntimeEnrollment,
   decision: RuntimeEnrollmentDecision,
   fetchImpl: typeof fetch = fetch,
-): Promise<RuntimeEnrollment> {
+): Promise<RuntimeEnrollmentDecisionResult> {
   if (
     observed.state !== "pending" ||
     observed.intent.workspace_id !== workspaceId ||
@@ -262,11 +289,13 @@ export async function decideRuntimeEnrollment(
     ),
     workspaceId,
   );
-  // 応答が別の申請やidentityへすり替わっても成功表示へ進まない。
+  const { state } = result;
+  // A different terminal state is authoritative only for the exact reviewed intent.
   if (
     result.enrollment_id !== observed.enrollment_id ||
-    !sameIntent(result.intent, observed.intent) ||
-    result.state !== (decision === "approve" ? "approved" : "rejected")
+    !sameIntent(result.intent, observed.intent) || state === "pending"
   ) invalid();
-  return result;
+  return state === (decision === "approve" ? "approved" : "rejected")
+    ? { kind: "requested_state", enrollment: { ...result, state } }
+    : { kind: "already_terminal", enrollment: { ...result, state } };
 }

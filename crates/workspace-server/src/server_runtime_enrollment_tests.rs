@@ -709,61 +709,100 @@ async fn post_commit_enrollment_failures_preserve_decision_and_signed_status() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn enrollment_fingerprint_conflict_does_not_disclose_the_other_binding() {
-    let (_dir, api, app, owner) = enrollment_fixture().await;
-    let runtime = RuntimeIdentityMaterial::generate("fingerprint-candidate").unwrap();
-    let (_stub, submit, pending, request) = submit_outcome_fixture(&api, &app, &runtime).await;
-    let now = Utc::now().to_rfc3339();
-    let (_, other) = api
-        .store
-        .put_workspace_runtime_binding_key(
-            WorkspaceRuntimeBinding {
-                workspace_id: api.workspace_id().to_owned(),
-                runtime_id: "fixture-other-fingerprint-holder".to_owned(),
-                display_name: "Other fixture Runtime".to_owned(),
-                base_url: request.intent.endpoint,
-                public_key: runtime.public_key,
-                public_key_fingerprint: String::new(),
-                binding_id: "synthetic-binding".to_owned(),
-                authentication_mode: StoredRuntimeAuthenticationMode::WorkspaceIdentity,
-                created_at: now.clone(),
-                updated_at: now,
-                revoked_at: None,
-            },
-            None,
-            &test_owner_actor().account_id,
-        )
-        .await
-        .unwrap();
-    let (code, body) = enrollment_http(
-        &app,
-        Method::POST,
-        &format!("{submit}s/{}/decision", pending.enrollment_id),
-        Some(&owner),
-        serde_json::json!({"decision": "approve"}),
-    )
-    .await;
-    assert_eq!(code, StatusCode::CONFLICT);
-    assert_eq!(body["error"], "fingerprint_in_use");
-    let json = body.to_string();
-    assert!(!json.contains(&other.runtime_id));
-    assert!(!json.contains(&other.binding_id));
-    assert!(!json.contains(&other.public_key));
-    assert_eq!(
-        api.config_store
-            .get_runtime_enrollment(api.workspace_id(), &pending.enrollment_id)
-            .unwrap()
-            .unwrap()
-            .state,
-        RuntimeEnrollmentState::Pending,
-    );
-    assert!(
-        api.store
+async fn runtime_binding_conflicts_preserve_safe_causes_without_binding_details() {
+    for (stale, error, message) in [
+        (
+            true,
+            "stale_binding",
+            "the Runtime trust binding changed; inspect current trust before making a new change",
+        ),
+        (
+            false,
+            "fingerprint_in_use",
+            "the public key is already bound to another Runtime in this Workspace",
+        ),
+    ] {
+        let (_dir, api, app, owner) = enrollment_fixture().await;
+        let runtime = RuntimeIdentityMaterial::generate("conflict-candidate").unwrap();
+        let (_stub, submit, pending, request) = submit_outcome_fixture(&api, &app, &runtime).await;
+        let stored_runtime_id = if stale {
+            runtime.identity_id.as_str()
+        } else {
+            "fixture-other-fingerprint-holder"
+        };
+        let now = Utc::now().to_rfc3339();
+        let (_, stored) = api
+            .store
+            .put_workspace_runtime_binding_key(
+                WorkspaceRuntimeBinding {
+                    workspace_id: api.workspace_id().to_owned(),
+                    runtime_id: stored_runtime_id.to_owned(),
+                    display_name: "Existing fixture Runtime".to_owned(),
+                    base_url: request.intent.endpoint.clone(),
+                    public_key: runtime.public_key.clone(),
+                    public_key_fingerprint: String::new(),
+                    binding_id: "synthetic-binding".to_owned(),
+                    authentication_mode: StoredRuntimeAuthenticationMode::WorkspaceIdentity,
+                    created_at: now.clone(),
+                    updated_at: now,
+                    revoked_at: None,
+                },
+                None,
+                &test_owner_actor().account_id,
+            )
+            .await
+            .unwrap();
+        let stale_id = "superseded-fixture-binding";
+        for (path, payload) in [
+            (
+                format!("/api/w/{}/runtimes", api.workspace_id()),
+                serde_json::json!({
+                    "public_bundle": request.intent.public_bundle,
+                    "display_name": request.intent.display_name,
+                    "endpoint": request.intent.endpoint,
+                    "expected_binding_id": stale.then_some(stale_id),
+                }),
+            ),
+            (
+                format!("{submit}s/{}/decision", pending.enrollment_id),
+                serde_json::json!({"decision": "approve"}),
+            ),
+        ] {
+            let (code, body) =
+                enrollment_http(&app, Method::POST, &path, Some(&owner), payload).await;
+            assert_eq!(code, StatusCode::CONFLICT, "{path}: {body}");
+            assert_eq!(body["error"], error, "{path}");
+            assert_eq!(body["message"], message, "{path}");
+            let json = body.to_string();
+            for value in [
+                stored.binding_id.as_str(),
+                stored.public_key_fingerprint.as_str(),
+                stored.public_key.as_str(),
+                if stale { stale_id } else { stored_runtime_id },
+            ] {
+                assert!(!json.contains(value), "{path} exposed binding details");
+            }
+        }
+        assert_eq!(
+            api.config_store
+                .get_runtime_enrollment(api.workspace_id(), &pending.enrollment_id)
+                .unwrap()
+                .unwrap()
+                .state,
+            RuntimeEnrollmentState::Pending,
+        );
+        let candidate_binding = api
+            .store
             .get_workspace_runtime_binding(api.workspace_id(), &runtime.identity_id)
             .await
-            .unwrap()
-            .is_none()
-    );
+            .unwrap();
+        assert_eq!(
+            candidate_binding
+                .as_ref()
+                .map(|binding| binding.binding_id.as_str()),
+            stale.then_some(stored.binding_id.as_str()),
+        );
+    }
 }
 
 // Each branch sends at most one revoke. The fault affects the observation, not

@@ -24,6 +24,7 @@
     revealRuntimeTrustKey,
     revokeRuntimeTrustKey,
     updateRemoteRuntime,
+    RuntimeManagementAccessDenied,
     RuntimeTrustConflictError,
     RuntimeRevocationObservationUnavailable,
     RuntimeRevocationUnresolved,
@@ -60,30 +61,36 @@
   // 不明な結果の再DELETEと、世代条件のない設定更新は当該登録だけで抑止する。
   let pendingRemoval = $state.raw<Registration | null>(null);
   const removalLocked = $derived(pendingRemoval !== null && matchesRegistration(pendingRemoval, data.runtimeDetail));
-  let unresolvedRegistration = $state.raw<(Registration & { generation: PageData['generation'] }) | null>(null);
-  const registrationUnresolved = $derived(unresolvedRegistration !== null && unresolvedRegistration.generation === data.generation &&
-    matchesRegistration(unresolvedRegistration, data.runtimeDetail));
-  let hiddenDetail = $state.raw<PageData | null>(null);
-  type Revocation = Omit<Registration, 'binding'> & {
-    generation: PageData['generation'];
+  type OperationScope = Pick<PageData, 'workspaceId' | 'runtimeId' | 'generation' | 'authentication' | 'actor'>;
+  type TrustReceipt = {
+    scope: OperationScope;
+    action: TrustAction | 'revoke';
     retiredBindings: ReadonlySet<string>;
     settledAt: number;
     outcome: 'confirmed' | 'unknown';
-    observedRevokedBinding: string | null;
+    message: string;
+    direct: { binding: string; status: 'active' | 'revoked'; fingerprint: string } | null;
   };
-  let lastRevocation = $state.raw<Revocation | null>(null);
-  const revocation = $derived(lastRevocation && lastRevocation.generation === data.generation &&
-    lastRevocation.workspaceId === data.workspaceId && lastRevocation.runtimeId === data.runtimeId ? lastRevocation : null);
-  // GET is only a current observation, never a receipt. No read begun before
-  // settlement may restore controls, and the submitted binding stays retired.
-  const revocationObservation = $derived.by(() => {
+  let lastTrustReceipt = $state.raw<TrustReceipt | null>(null);
+  const trustReceipt = $derived(lastTrustReceipt && sameScope(lastTrustReceipt.scope, data) ? lastTrustReceipt : null);
+  let denied = $state.raw<{ scope: OperationScope; message: string } | null>(null);
+  // A same-session denial outlives ordinary reads, including a late owner projection from the parent.
+  const accessDenial = $derived(denied && sameScope(denied.scope, incoming) ? denied : null);
+  let hiddenDetail = $state.raw<PageData | null>(null);
+
+  // GET establishes current detail only. It cannot settle an unknown outcome or revive a retired sender.
+  const trustObservation = $derived.by(() => {
     const detail = data.runtimeDetail;
     const binding = detail?.runtime.management.binding;
-    if (!revocation || !detail || !binding || data.runtimeDetailError || data.readStarted <= revocation.settledAt ||
-        revocation.retiredBindings.has(binding.binding_id) ||
-        !matchesRegistration({ ...revocation, binding: binding.binding_id }, detail)) return null;
-    if (binding.binding_id !== revocation.observedRevokedBinding) return 'different';
-    return detail.trust_key.status === 'revoked' && binding.revoked_at && detail.trust_key.revoked_at ? 'revoked' : null;
+    if (!trustReceipt || !detail || !binding || data.runtimeDetailError || data.readStarted <= trustReceipt.settledAt ||
+        trustReceipt.retiredBindings.has(binding.binding_id) ||
+        !matchesRegistration({ ...trustReceipt.scope, binding: binding.binding_id }, detail)) return null;
+    const key = detail.trust_key;
+    if (key.status === 'unconfigured' ||
+        (key.status === 'revoked' ? !key.revoked_at || key.revoked_at !== binding.revoked_at : binding.revoked_at != null)) return null;
+    const direct = trustReceipt.direct;
+    if (binding.binding_id !== direct?.binding) return 'different';
+    return key.status === direct.status && key.fingerprint === direct.fingerprint ? 'matching' : null;
   });
   // 親が先行しても、その待機中に競合を検証し終えることがある。親の古い認可で
   // 上書きせず、後から読んだ別登録や失権とも両立しない場合はどちらも採用しない。
@@ -101,10 +108,10 @@
     }
   });
   // 表示中の通知の有無とは独立に、取得開始時の認証が失効した遅着詳細を除外する。
-  const authorityUnavailable = $derived(hiddenDetail === data || !sameSession(data) || inconsistent);
-  const unavailable = $derived(authorityUnavailable || (revocation !== null && !!data.runtimeDetail && !revocationObservation));
-  const showRevocationReceipt = $derived(revocation !== null && !authorityUnavailable &&
-    incoming.workspace.permissions.manage_runtimes && data.workspace.permissions.manage_runtimes);
+  const authorityUnavailable = $derived(accessDenial !== null || hiddenDetail === data || !sameSession(data) || inconsistent);
+  const unavailable = $derived(authorityUnavailable || (trustReceipt !== null && !trustObservation));
+  const manageAllowed = $derived(!accessDenial && incoming.workspace.permissions.manage_runtimes && data.workspace.permissions.manage_runtimes);
+  const showTrustReceipt = $derived(trustReceipt !== null && !authorityUnavailable && manageAllowed);
   const title = $derived(unavailable ? 'Runtime' : data.runtimeDetail?.runtime.label ?? data.runtimeId);
   let disposed = false;
   onDestroy(() => { disposed = true; });
@@ -113,7 +120,7 @@
   let publicKey = $state('');
   let draft = $state<(Registration & { displayName: string; endpoint: string }) | null>(null);
   let deleteRuntimeConfirmation = $state('');
-  let busyAction = $state<'metadata' | 'trust' | 'revoke' | 'reveal' | 'copy' | 'delete' | 'test' | null>(null);
+  let busyAction = $state<'metadata' | 'trust' | 'revoke' | 'reveal' | 'copy' | 'delete' | 'test' | 'trust-check' | null>(null);
   let fieldError = $state<string | null>(null);
   let requestError = $state<string | null>(null);
   let successMessage = $state<string | null>(null);
@@ -135,10 +142,10 @@
     const continuing = sameTarget && sameSession(from) && sameSession(data);
     const binding = from?.runtimeDetail?.runtime.management.binding?.binding_id;
     if (continuing && !unavailable && binding && from.runtimeDetail?.trust_key.binding_id === binding &&
-        data.workspace.permissions.manage_runtimes &&
+        manageAllowed &&
         matchesRegistration({ workspaceId: from.workspaceId, runtimeId: from.runtimeId, binding }, data.runtimeDetail)) return;
     if (!sameTarget) busyAction = null;
-    if (!continuing) successMessage = null;
+    if (!continuing || !manageAllowed) successMessage = null;
     fingerprintGeneration += 1;
     connectionResult = null;
     connectionError = null;
@@ -199,19 +206,21 @@
 
   async function testConnection(): Promise<void> {
     const bindingId = data.runtimeDetail?.runtime.management.binding?.binding_id;
-    if (busyAction !== null || !bindingId) return;
-    const operation = routeFence.capture(data.runtimeId);
-    const workspaceId = data.workspaceId;
+    if (!bindingId || !canSend('The connection test was not sent. Reload the page.')) return;
+    const source = data;
+    const operation = routeFence.capture(source.runtimeId);
+    const workspaceId = source.workspaceId;
     busyAction = 'test';
     connectionResult = null;
     connectionError = null;
     try {
       const result = await testRuntimeConnection(workspaceId, operation.runtimeId);
-      if (!isCurrentRoute(operation) || workspaceId !== data.workspaceId ||
-        result.binding_id !== data.runtimeDetail?.runtime.management.binding?.binding_id) return;
+      if (!isCurrentRoute(operation) || !currentMutation(source) || unavailable || !manageAllowed ||
+        result.binding_id !== bindingId) return;
       connectionResult = result;
     } catch (error) {
-      if (isCurrentRoute(operation) && workspaceId === data.workspaceId) {
+      if (handleAccessDenial(error, source, operation)) return;
+      if (isCurrentRoute(operation) && currentMutation(source) && !unavailable && manageAllowed) {
         connectionError = error instanceof Error ? error.message : String(error);
       }
     } finally {
@@ -228,7 +237,7 @@
   }
 
   function currentResult(source: PageData): boolean {
-    if (disposed || source !== data) return false;
+    if (disposed || source !== data || accessDenial) return false;
     if (sameSession(source)) return true;
     hiddenDetail = source;
     reportDetail('Your session changed. Reload the page.');
@@ -236,12 +245,13 @@
   }
 
   function canSend(message: string): boolean {
-    if (busyAction !== null || unavailable || !data.workspace.permissions.manage_runtimes) return false;
+    if (busyAction !== null || !manageAllowed) return false;
     if (!sameSession(data)) {
       hiddenDetail = data;
       reportDetail(message);
       return false;
     }
+    if (unavailable) return false;
     clearDetailAlert();
     return true;
   }
@@ -268,6 +278,39 @@
           !matchesRegistration({ workspaceId, runtimeId, binding }, data.runtimeDetail)) return false;
     }
     return currentResult(data);
+  }
+
+  function scopeOf({ workspaceId, runtimeId, generation, authentication, actor }: PageData): OperationScope {
+    return { workspaceId, runtimeId, generation, authentication, actor };
+  }
+
+  function sameScope(a: OperationScope, b: OperationScope): boolean {
+    return a.workspaceId === b.workspaceId && a.runtimeId === b.runtimeId &&
+      a.generation === b.generation && a.authentication === b.authentication &&
+      a.actor?.account_id === b.actor?.account_id && a.actor?.user_id === b.actor?.user_id;
+  }
+
+  function currentOperation(source: PageData, operation: RuntimeTrustRouteOperation): boolean {
+    return isCurrentRoute(operation) && sameScope(source, incoming) && sameScope(source, data) && sameSession(source);
+  }
+
+  function handleAccessDenial(error: unknown, source: PageData, operation: RuntimeTrustRouteOperation): boolean {
+    let message: string;
+    if (error instanceof RuntimeManagementAccessDenied) message = error.message;
+    else if ((error instanceof RuntimeControlHttpError || error instanceof RuntimeRemovalError) &&
+      (error.status === 401 || error.status === 403)) message = 'Access denied. Reload the page to verify Runtime management access.';
+    else return false;
+    if (currentOperation(source, operation)) denied = { scope: scopeOf(source), message };
+    return true;
+  }
+
+  function settleTrust(source: PageData, operation: RuntimeTrustRouteOperation, senderBinding: string,
+    action: TrustReceipt['action'], outcome: TrustReceipt['outcome'], message: string, direct: TrustReceipt['direct'] = null): boolean {
+    if (!currentOperation(source, operation) || accessDenial) return false;
+    const retiredBindings = new Set(trustReceipt?.retiredBindings);
+    if (senderBinding !== direct?.binding) retiredBindings.add(senderBinding);
+    lastTrustReceipt = { scope: scopeOf(source), action, retiredBindings, settledAt: performance.now(), outcome, message, direct };
+    return showTrustReceipt;
   }
 
   function reportTrustFailure(message: string) {
@@ -300,6 +343,7 @@
     // 詳細だけでは管理権限は分からず、どちらの応答にも認証参照はない。
     // 全体のinvalidate（catalog・repositoriesを含む）を重ねず、失敗した時点で打ち切る。
     const init: RequestInit = { cache: 'no-store', signal: AbortSignal.timeout(30000) };
+    const readStarted = performance.now();
     const detail = (await _loadRuntimeDetail(fetch, workspaceId, runtimeId, init)).data;
     if (!currentResult(source)) return;
     if (!detail || detail.trust_key.binding_id !== detail.runtime.management.binding?.binding_id) return reportTrustFailure(message);
@@ -316,13 +360,14 @@
       reportDetail('Your session changed. Reload the page.');
       return;
     }
-    data = { ...source, workspace, runtimeDetail: detail, runtimeDetailError: null };
+    data = { ...source, workspace, readStarted, detailStarted: readStarted, runtimeDetail: detail, runtimeDetailError: null };
   }
 
   function editRuntimeMetadata(): void {
     const { workspaceId, runtimeId, runtimeDetail } = data;
     const binding = runtimeDetail?.runtime.management.binding?.binding_id;
-    if (!runtimeDetail || !binding || binding !== runtimeDetail.trust_key.binding_id || removalLocked) return;
+    if (!runtimeDetail || !binding || binding !== runtimeDetail.trust_key.binding_id || removalLocked ||
+        unavailable || !manageAllowed || !sameSession(data) || busyAction !== null) return;
     draft = { workspaceId, runtimeId, binding, displayName: runtimeDetail.runtime.label, endpoint: runtimeDetail.endpoint ?? '' };
   }
 
@@ -362,7 +407,7 @@
       draft = null;
       await reloadAuthority();
     } catch (error) {
-      if (!currentMutation(source)) return;
+      if (handleAccessDenial(error, source, operation) || !currentMutation(source) || !manageAllowed) return;
       requestError = error instanceof Error ? error.message : 'Runtime settings update failed.';
     } finally {
       if (isCurrentRoute(operation)) busyAction = null;
@@ -371,7 +416,8 @@
 
   async function saveTrustKey(event: SubmitEvent): Promise<void> {
     event.preventDefault();
-    if (!data.runtimeDetail || registrationUnresolved || !canChangeTrust()) return;
+    if (!data.runtimeDetail || !canChangeTrust()) return;
+    const detail = data.runtimeDetail;
     const source = data;
 
     fieldError = null;
@@ -396,44 +442,40 @@
       return;
     }
 
-    const trust = data.runtimeDetail.trust_key;
+    const trust = detail.trust_key;
     const action = trustAction(trust.status);
+    const fingerprint = replacementFingerprint;
+    const binding = detail.runtime.management.binding;
+    if (!binding || !detail.endpoint) {
+      requestError = 'The Runtime binding and authoritative endpoint are required.';
+      return;
+    }
 
-    const operation = routeFence.capture(data.runtimeId);
+    const operation = routeFence.capture(source.runtimeId);
     busyAction = 'trust';
     try {
-      const binding = data.runtimeDetail.runtime.management.binding;
-      if (!binding || !data.runtimeDetail.endpoint) {
-        throw new RuntimeTrustRequestError(
-          'The Runtime binding and authoritative endpoint are required.',
-        );
-      }
-      await createRemoteRuntime(data.workspaceId, {
-        public_bundle: {
-          identity_id: operation.runtimeId,
-          public_key: key,
-        },
-        display_name: data.runtimeDetail.runtime.label,
-        endpoint: data.runtimeDetail.endpoint,
+      const observed = await createRemoteRuntime(source.workspaceId, {
+        public_bundle: { identity_id: operation.runtimeId, public_key: key },
+        display_name: detail.runtime.label,
+        endpoint: detail.endpoint,
         expected_binding_id: binding.binding_id,
       });
-      if (!currentMutation(source)) return;
-      publicKey = '';
-      showPublicKey = false;
-      revealedPublicKey = null;
-      successMessage = action === 'create'
-        ? 'Workspace trust was created.'
-        : action === 'replace'
-        ? 'The trusted Runtime key was replaced.'
+      const next = observed.management.binding;
+      const unchanged = action === 'replace' && next?.binding_id === binding.binding_id && trust.fingerprint === fingerprint;
+      if (!next || (next.binding_id === binding.binding_id && !unchanged)) throw new RuntimeRegistrationUnresolved('unknown');
+      const message = unchanged ? 'Workspace trust was already using this key.'
+        : action === 'create' ? 'Workspace trust was created.'
+        : action === 'replace' ? 'The trusted Runtime key was replaced.'
         : 'Workspace trust was reactivated.';
-      await reloadAuthority();
+      if (settleTrust(source, operation, binding.binding_id, action, 'confirmed', message,
+        { binding: next.binding_id, status: 'active', fingerprint })) await refreshTrustObservation();
     } catch (error) {
-      if (!isCurrentRoute(operation) || !currentMutation(source) || !data.workspace.permissions.manage_runtimes) return;
-      if (error instanceof RuntimeRegistrationUnresolved && source.runtimeDetail?.runtime.management.binding) {
-        unresolvedRegistration = { workspaceId: source.workspaceId, runtimeId: source.runtimeId, binding: source.runtimeDetail.runtime.management.binding.binding_id, generation: source.generation };
-        reportDetail(error.message);
+      if (handleAccessDenial(error, source, operation)) return;
+      if (error instanceof RuntimeRegistrationUnresolved) {
+        settleTrust(source, operation, binding.binding_id, action, error.outcome === 'unknown' ? 'unknown' : 'confirmed', error.message);
         return;
       }
+      if (!isCurrentRoute(operation) || !currentMutation(source) || !manageAllowed) return;
       if (error instanceof RuntimeTrustConflictError) return await reloadTrust(error.conflict.error);
       if (error instanceof RuntimeTrustRequestError && error.field === 'public_key') {
         fieldError = error.message;
@@ -467,68 +509,44 @@
       expected_binding_id: trust.binding_id,
     };
 
-    // Bind the receipt to the sent request, not to the object identity or binding
-    // returned by an intervening GET. A different session/route cannot adopt it.
-    function recordRevocation(outcome: Revocation['outcome'], observedRevokedBinding: string | null): boolean {
-      if (!isCurrentRoute(operation) || source.workspaceId !== data.workspaceId ||
-          !currentResult(data) || !sameSession(source)) return false;
-      lastRevocation = {
-        workspaceId: source.workspaceId,
-        runtimeId: source.runtimeId,
-        generation: source.generation,
-        retiredBindings: new Set([...(revocation?.retiredBindings ?? []), request.expected_binding_id]),
-        settledAt: performance.now(),
-        outcome,
-        observedRevokedBinding,
-      };
-      return showRevocationReceipt;
-    }
-
     try {
-      let observed: Awaited<ReturnType<typeof revokeRuntimeTrustKey>>;
-      try {
-        observed = await revokeRuntimeTrustKey(
-          source.workspaceId,
-          operation.runtimeId,
-          request,
-          trust.fingerprint,
-          trust.fingerprint,
-        );
-      } catch (error) {
-        if (error instanceof RuntimeRevocationObservationUnavailable) {
-          recordRevocation('confirmed', null);
-          return;
-        }
-        if (error instanceof RuntimeRevocationUnresolved) {
-          recordRevocation('unknown', null);
-          return;
-        }
-        if (!isCurrentRoute(operation) || !currentMutation(source) || !data.workspace.permissions.manage_runtimes) return;
-        if (error instanceof RuntimeTrustConflictError) return await reloadTrust(error.conflict.error);
-        requestError = error instanceof Error ? error.message : 'Runtime trust revoke failed.';
+      const observed = await revokeRuntimeTrustKey(
+        source.workspaceId, operation.runtimeId, request, trust.fingerprint, trust.fingerprint,
+      );
+      if (settleTrust(source, operation, request.expected_binding_id, 'revoke', 'confirmed', 'Workspace trust was revoked.',
+        { binding: observed.trust_key.binding_id, status: 'revoked', fingerprint: trust.fingerprint })) await refreshTrustObservation();
+    } catch (error) {
+      if (handleAccessDenial(error, source, operation)) return;
+      if (error instanceof RuntimeRevocationObservationUnavailable) {
+        settleTrust(source, operation, request.expected_binding_id, 'revoke', 'confirmed', 'Workspace trust was revoked.');
         return;
       }
-      if (recordRevocation('confirmed', observed.trust_key.binding_id)) await refreshRevocationObservation();
+      if (error instanceof RuntimeRevocationUnresolved) {
+        settleTrust(source, operation, request.expected_binding_id, 'revoke', 'unknown', error.message);
+        return;
+      }
+      if (!isCurrentRoute(operation) || !currentMutation(source) || !manageAllowed) return;
+      if (error instanceof RuntimeTrustConflictError) return await reloadTrust(error.conflict.error);
+      requestError = error instanceof Error ? error.message : 'Runtime trust revoke failed.';
     } finally {
       if (isCurrentRoute(operation)) busyAction = null;
     }
   }
 
-  async function refreshRevocationObservation(): Promise<void> {
+  async function refreshTrustObservation(): Promise<void> {
     try {
       await reloadAuthority();
     } catch {
-      // A failed or superseded read cannot erase the receipt or re-admit a
-      // retired detail. The page reports the missing current observation.
+      // A failed or superseded read cannot erase a receipt or re-admit a retired binding.
     }
   }
 
   async function checkCurrentTrust(): Promise<void> {
-    if (busyAction !== null || !showRevocationReceipt || !sameSession(data)) return;
+    if (busyAction !== null || !showTrustReceipt || !sameSession(data)) return;
     const operation = routeFence.capture(data.runtimeId);
-    busyAction = 'revoke';
+    busyAction = 'trust-check';
     try {
-      await refreshRevocationObservation();
+      await refreshTrustObservation();
     } finally {
       if (isCurrentRoute(operation)) busyAction = null;
     }
@@ -563,19 +581,20 @@
   $effect(() => {
     // 通知はrouteの再取得・離脱時に破棄し、同一画面での詳細差替えでは残す。
     const source = routeData;
+    const denial = accessDenial;
     const unsubscribe = browserSession.subscribe(() => {
       if (!sameSession(source)) {
-        clearDetailAlert();
         hiddenDetail = untrack(() => data);
+        reportDetail('Your session changed. Reload the page.');
       }
     });
-    if (!sameSession(source)) reportDetail('Your session changed. Reload the page.');
+    if (sameSession(source) && denial) reportDetail(denial.message);
     return () => { unsubscribe(); clearDetailAlert(); };
   });
 
   async function deleteRegistration(): Promise<void> {
     if (busyAction !== null || removalLocked || unavailable || !data.runtimeDetail ||
-        !data.workspace.permissions.manage_runtimes || data.runtimeDetail.runtime.management.built_in ||
+        !manageAllowed || data.runtimeDetail.runtime.management.built_in ||
         deleteRuntimeConfirmation.trim() !== data.runtimeId) return;
     const source = data;
     const { workspaceId, runtimeId } = source;
@@ -598,6 +617,7 @@
       return false;
     }
     clearDetailAlert();
+    const operation = routeFence.capture(runtimeId);
     busyAction = 'delete';
     pendingRemoval = { workspaceId, runtimeId, binding: trust.binding_id };
     try {
@@ -608,12 +628,9 @@
           expected_binding_id: trust.binding_id,
         });
       } catch (error) {
-        if (!current()) return;
+        if (handleAccessDenial(error, source, operation) || !current()) return;
         // 登録交代後は世代条件のない設定更新も後継登録に届くため、旧詳細を使わせない。
-        if (error instanceof RuntimeRemovalError || error instanceof RuntimeControlHttpError) {
-          if (error.status === 401 || error.status === 403 ||
-              (error instanceof RuntimeRemovalError && error.issue === 'stale_binding')) hiddenDetail = source;
-        }
+        if (error instanceof RuntimeRemovalError && error.issue === 'stale_binding') hiddenDetail = source;
         // 一般の拒否は既定Runtimeの検査など、登録世代の照合前にも返る。
         // Workerによる拒否の両経路だけはexpected_binding_idの照合後に到達する。
         if (error instanceof RuntimeRemovalError && error.issue === 'active_workers') pendingRemoval = null;
@@ -628,7 +645,7 @@
         if (current()) reportRemoval('Registration removed. Could not open the Runtime list. Use the Runtimes link.');
       }
     } finally {
-      if (!disposed && source === data) busyAction = null;
+      if (isCurrentRoute(operation)) busyAction = null;
     }
   }
 
@@ -638,7 +655,7 @@
       revealedPublicKey = null;
       return;
     }
-    if (busyAction !== null || !currentResult(data)) return;
+    if (!canSend('The public key was not requested. Reload the page.')) return;
     const source = data;
     const operation = routeFence.capture(data.runtimeId);
     busyAction = 'reveal';
@@ -646,11 +663,11 @@
     successMessage = null;
     try {
       const response = await revealRuntimeTrustKey(data.workspaceId, operation.runtimeId);
-      if (!currentResult(source)) return;
+      if (!currentResult(source) || unavailable || !manageAllowed) return;
       revealedPublicKey = response.public_key;
       showPublicKey = true;
     } catch (error) {
-      if (!currentResult(source)) return;
+      if (handleAccessDenial(error, source, operation) || !currentResult(source) || !manageAllowed) return;
       requestError = error instanceof Error ? error.message : 'Public key reveal failed.';
     } finally {
       if (isCurrentRoute(operation)) busyAction = null;
@@ -658,7 +675,7 @@
   }
 
   async function copyPublicKey(): Promise<void> {
-    if (busyAction !== null || !currentResult(data)) return;
+    if (!canSend('The public key was not requested. Reload the page.')) return;
     const source = data;
     const operation = routeFence.capture(data.runtimeId);
     busyAction = 'copy';
@@ -666,12 +683,12 @@
     successMessage = null;
     try {
       const response = await revealRuntimeTrustKey(data.workspaceId, operation.runtimeId);
-      if (!currentResult(source)) return;
+      if (!currentResult(source) || unavailable || !manageAllowed) return;
       await navigator.clipboard.writeText(response.public_key);
-      if (!currentResult(source)) return;
+      if (!currentResult(source) || unavailable || !manageAllowed) return;
       successMessage = 'Public key copied.';
     } catch (error) {
-      if (!currentResult(source)) return;
+      if (handleAccessDenial(error, source, operation) || !currentResult(source) || !manageAllowed) return;
       requestError = error instanceof Error
         ? error.message
         : 'The browser could not copy the public key.';
@@ -700,21 +717,15 @@
     {/if}
   </header>
 
-  {#if showRevocationReceipt && revocation}
-    {#if revocation.outcome === 'confirmed'}
-      <p class="section-state success" role="status">Workspace trust was revoked.</p>
-    {:else}
-      <p class="section-state warning" role="status">
-        The outcome of revoking Workspace trust is unknown. Check current Runtime details instead of retrying the revocation.
-      </p>
-    {/if}
-    {#if revocationObservation === 'different'}
-      <p class="section-state">Current details are for a different Runtime binding, not evidence of the earlier revocation.</p>
-    {:else if !revocationObservation}
-      {#if busyAction === 'revoke'}
+  {#if showTrustReceipt && trustReceipt}
+    <p class="section-state" class:success={trustReceipt.outcome === 'confirmed'} class:warning={trustReceipt.outcome === 'unknown'} role="status">{trustReceipt.message}</p>
+    {#if trustObservation === 'different'}
+      <p class="section-state">Current details are for a different Runtime binding, not evidence of the earlier {trustReceipt.action === 'revoke' ? 'revocation' : 'trust change'}.</p>
+    {:else if !trustObservation}
+      {#if busyAction !== null}
         <p class="section-state" role="status">Checking current Runtime details…</p>
-      {:else if !data.runtimeDetailError}
-        <p class="section-state">Current Runtime details could not be verified.</p>
+      {:else}
+        <p class="section-state" class:error={!!data.runtimeDetailError}>Current Runtime details could not be verified.</p>
       {/if}
       <button type="button" class="secondary" disabled={busyAction !== null} onclick={checkCurrentTrust}>
         Check current Runtime details
@@ -748,7 +759,7 @@
         <div><dt>Updated</dt><dd>{formatTimestamp(trust.updated_at)}</dd></div>
         <div><dt>Revoked</dt><dd>{formatTimestamp(trust.revoked_at)}</dd></div>
       </dl>
-      {#if runtime.management.config_managed && !runtime.management.binding?.revoked_at}
+      {#if manageAllowed && runtime.management.config_managed && !runtime.management.binding?.revoked_at}
         <div class="settings-action-row">
           <button type="button" disabled={busyAction !== null} onclick={testConnection}>
             {busyAction === 'test' ? 'Testing…' : 'Test'}
@@ -778,7 +789,7 @@
       {/if}
     </section>
 
-    {#if data.workspace.permissions.manage_runtimes && !runtime.management.built_in}
+    {#if manageAllowed && !runtime.management.built_in}
       <section class="runtime-detail-section" aria-labelledby="runtime-settings-heading">
         <h2 id="runtime-settings-heading">Runtime settings</h2>
         {#if draft && matchesRegistration(draft, detail)}
@@ -876,7 +887,7 @@
             <p id="runtime-public-key-error" class="field-error">{fieldError}</p>
           {/if}
           <div class="settings-action-row">
-            <button type="submit" disabled={busyAction !== null || registrationUnresolved}>
+            <button type="submit" disabled={busyAction !== null}>
               {busyAction === 'trust' ? 'Saving…' : actionLabel(currentAction)}
             </button>
           </div>
@@ -929,7 +940,7 @@
       {/if}
     </section>
 
-    {#if data.workspace.permissions.manage_runtimes && !runtime.management.built_in}
+    {#if manageAllowed && !runtime.management.built_in}
       <section class="runtime-detail-section runtime-danger-zone" aria-labelledby="runtime-delete-heading">
         <h2 id="runtime-delete-heading">Delete Runtime registration</h2>
         <p>

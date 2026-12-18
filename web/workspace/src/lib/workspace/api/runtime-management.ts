@@ -133,11 +133,31 @@ export class RuntimeManagementValidationError extends Error {
   }
 }
 
+export class RuntimeManagementAccessDenied extends Error {
+  constructor(readonly status: 401 | 403) {
+    super(
+      "Runtime management access denied. Managing Runtimes requires Workspace owner permission.",
+    );
+    this.name = "RuntimeManagementAccessDenied";
+  }
+}
+
+function requireRuntimeManagementAccess(response: Response): void {
+  if (response.status === 401 || response.status === 403) {
+    void response.body?.cancel().catch(() => {});
+    throw new RuntimeManagementAccessDenied(response.status);
+  }
+}
+
 export class RuntimeTrustConflictError extends Error {
   readonly conflict: RuntimeTrustConflictResponse;
 
   constructor(conflict: RuntimeTrustConflictResponse) {
-    super(conflict.message);
+    super(
+      conflict.error === "stale_binding"
+        ? "The Runtime binding changed. Inspect current trust before making another change."
+        : "The public key fingerprint is already in use by another Runtime in this Workspace.",
+    );
     this.name = "RuntimeTrustConflictError";
     this.conflict = conflict;
   }
@@ -948,6 +968,7 @@ async function finishMutation(
   workspaceId: string,
   runtimeId: string,
 ): Promise<WorkspaceRuntimeDetail> {
+  requireRuntimeManagementAccess(response);
   await receiveControlProblem(response);
   const payload = await readBoundedJson(response);
   if (response.status === 409) throwRuntimeTrustConflict(payload);
@@ -966,11 +987,23 @@ async function receiveMutationErrorCode(
   }
 }
 
+export function canonicalRuntimeRegistrationId(runtimeId: string): string {
+  if (!runtimeId || runtimeId !== runtimeId.trim()) {
+    throw new RuntimeManagementValidationError(
+      "Enter a Runtime identity without leading or trailing whitespace.",
+    );
+  }
+  return boundedIdentity(runtimeId, "Runtime identity");
+}
+
 export async function createRemoteRuntime(
   workspaceId: string,
   request: CreateRemoteRuntimeRequest,
   fetchImpl: typeof fetch = fetch,
 ): Promise<WorkspaceRuntimeResource> {
+  const runtimeId = canonicalRuntimeRegistrationId(
+    request.public_bundle.identity_id,
+  );
   let response: Response;
   try {
     response = await fetchImpl(workspaceApiPath(workspaceId, "/runtimes"), {
@@ -981,6 +1014,7 @@ export async function createRemoteRuntime(
   } catch {
     throw new RuntimeRegistrationUnresolved("unknown");
   }
+  requireRuntimeManagementAccess(response);
   if (isControlProblem(response)) {
     const failure = await runtimeControlHttpError(response);
     if (failure.status < 500 || failure.receipt.kind === "problem") {
@@ -1012,7 +1046,7 @@ export async function createRemoteRuntime(
     );
     const binding = runtime.management.binding;
     if (
-      runtime.runtime_id === request.public_bundle.identity_id &&
+      runtime.runtime_id === runtimeId &&
       binding && binding.revoked_at == null
     ) return runtime;
   } catch {
@@ -1214,6 +1248,7 @@ export async function revealRuntimeTrustKey(
       `/runtimes/${encodeURIComponent(runtimeId)}/trust-key`,
     ),
   );
+  requireRuntimeManagementAccess(response);
   await receiveControlProblem(response);
   const payload = await readBoundedJson(response);
   if (!response.ok) throw requestErrorFrom(payload, response.status);
@@ -1290,6 +1325,7 @@ export async function revokeRuntimeTrustKey(
   } catch {
     throw new RuntimeRevocationUnresolved();
   }
+  requireRuntimeManagementAccess(response);
   if (isControlProblem(response)) {
     const failure = await runtimeControlHttpError(response);
     if (failure.status < 500) throw failure;

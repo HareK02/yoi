@@ -13,8 +13,10 @@
     WorkspaceRuntimeResource,
   } from '#lib/generated/runtime-api.ts';
   import {
+    canonicalRuntimeRegistrationId,
     createRemoteRuntime,
     previewRuntimePublicKeyFingerprint,
+    RuntimeManagementAccessDenied,
     RuntimeRegistrationUnresolved,
   } from '#lib/workspace/api/runtime-management.ts';
   import { RuntimeControlHttpError } from '#lib/workspace/failure/runtime-control.ts';
@@ -37,6 +39,7 @@
   let busyRuntimeId = $state<string | null>(null);
   let requestError = $state<string | null>(null);
   let registrationIssues = $state(new Map<string, RuntimeRegistrationUnresolved>());
+  let managementDenied = $state<{ workspaceId: string; generation: number | null; message: string } | null>(null);
   let requestNotice = $state<string | null>(null);
   let testResults = $state<Record<string, RuntimeConnectionTestResponse>>({});
   let connectionTestGeneration = 0;
@@ -47,7 +50,10 @@
   let disposed = false;
   onDestroy(() => { disposed = true; });
 
-  const canManage = $derived(signingScope?.allowed === true && data.workspace.permissions.manage_runtimes);
+  // A same-session denial supersedes stale owner props until the view is re-entered.
+  const currentManagementDenial = $derived(managementDenied?.workspaceId === data.workspaceId &&
+    managementDenied.generation === browserSession.verifiedGeneration ? managementDenied : null);
+  const canManage = $derived(signingScope?.allowed === true && data.workspace.permissions.manage_runtimes && !currentManagementDenial);
   const canShowSigning = $derived(canManage && !data.signingAccessLost);
 
   $effect(() => {
@@ -138,7 +144,7 @@
     ) {
       throw new Error('Runtime public bundle must contain only identity_id and public_key');
     }
-    return { identity_id: item.identity_id, public_key: item.public_key };
+    return { identity_id: canonicalRuntimeRegistrationId(item.identity_id), public_key: item.public_key };
   }
 
   function workspacePublicBundle(): string {
@@ -255,7 +261,11 @@
       }
     } catch (error) {
       if (!current()) return;
-      if (runtimeId !== undefined && (error instanceof RuntimeRegistrationUnresolved ||
+      if (error instanceof RuntimeManagementAccessDenied) {
+        managementDenied = { workspaceId, generation, message: error.message };
+        testResults = {};
+        connectionTestGeneration += 1;
+      } else if (runtimeId !== undefined && (error instanceof RuntimeRegistrationUnresolved ||
         (error instanceof RuntimeControlHttpError && error.status >= 500))) {
         clearRegistrationDraft();
         recordRegistrationIssue(runtimeId, error instanceof RuntimeRegistrationUnresolved
@@ -478,7 +488,9 @@
     </form>
   {/if}
 
-  {#if requestError}
+  {#if currentManagementDenial}
+    <p class="section-state error" role="alert">{currentManagementDenial.message}</p>
+  {:else if requestError}
     <p class="section-state error">{requestError}</p>
   {/if}
   {#if canManage}
