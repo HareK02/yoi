@@ -29,8 +29,8 @@
   let scopeGeneration = 0;
   let refreshGeneration = 0;
   let activeWorkspace: string | null = null;
-  let heading: HTMLHeadingElement | undefined;
-  let refreshButton: HTMLButtonElement | undefined;
+  let heading = $state<HTMLHeadingElement>();
+  let refreshButton = $state<HTMLButtonElement>();
   onDestroy(() => { scopeGeneration += 1; });
 
   function clearObservations() {

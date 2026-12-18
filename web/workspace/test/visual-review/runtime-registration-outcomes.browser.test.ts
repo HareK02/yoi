@@ -470,7 +470,7 @@ Deno.test("Runtime Settings separates a saved change from a lost response and cu
             await ownerAlert.waitFor();
             assertEquals(Object.values(await ownerUi()).every((count) => count === 0), true);
           } else {
-            await page.getByRole("alert").filter({ hasText: /503/ }).waitFor();
+            await page.getByRole("alert").filter({ hasText: /operation result has not been confirmed/ }).waitFor();
             await pendingRow.waitFor();
             assertEquals(await draft.inputValue(), JSON.stringify(bundle));
           }

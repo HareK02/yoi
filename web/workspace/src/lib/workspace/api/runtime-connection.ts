@@ -1,4 +1,4 @@
-import { runtimeControlHttpError } from "#lib/workspace/failure/runtime-control.ts";
+import { RuntimeControlHttpError, runtimeControlHttpError } from "#lib/workspace/failure/runtime-control.ts";
 import { readBoundedJson } from "./http.ts";
 import type {
   Diagnostic,
@@ -132,6 +132,10 @@ export async function testRuntimeConnection(
     }/connection-tests`,
     { method: "POST" },
   );
+  if (response.status === 401 || response.status === 403) {
+    void response.body?.cancel().catch(() => {});
+    throw new RuntimeControlHttpError(response.status, { kind: 'invalid' });
+  }
   if (!response.ok) {
     throw await runtimeControlHttpError(response);
   }

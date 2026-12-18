@@ -49,7 +49,7 @@ export class RuntimeManagementVisit {
   enrollments = enrollmentReceipts();
   denied = $state(false);
 
-  constructor(readonly session: string) {}
+  constructor(readonly session: string, readonly workspaceId: string, readonly runtimeId?: string) {}
 
   deny() {
     this.denied = true;
@@ -71,7 +71,7 @@ export function provideRuntimeManagementScope(readAccess: () => RuntimeManagemen
   onDestroy(browserSession.subscribe(() => { session = runtimeManagementSession(); }));
   const path = $derived(page.route?.id === listRoute || page.route?.id === `${listRoute}/[runtimeId]`
     ? page.url.pathname : null);
-  const visit = $derived(path && session ? new RuntimeManagementVisit(session) : null);
+  const visit = $derived(path && session ? new RuntimeManagementVisit(session, page.params.workspaceId!, page.params.runtimeId) : null);
   let verified = $state.raw<{ visit: RuntimeManagementVisit; read: RuntimeManagementAccess } | null>(null);
 
   $effect(() => {

@@ -64,7 +64,8 @@
   const removalLocked = $derived(pendingRemoval !== null && matchesRegistration(pendingRemoval, data.runtimeDetail));
   type OperationScope = Pick<PageData, 'workspaceId' | 'runtimeId' | 'generation' | 'authentication' | 'actor'>;
   const management = getContext<RuntimeManagementScope>(RUNTIME_MANAGEMENT_SCOPE);
-  const ownerVisit = $derived(management.visit);
+  const ownerVisit = $derived(management.visit?.workspaceId === incoming.workspaceId &&
+    management.visit.runtimeId === incoming.runtimeId ? management.visit : null);
   const trustReceipt = $derived(sameSession(data) ? ownerVisit?.trust ?? null : null);
   let trustRejection = $state.raw<{ scope: OperationScope; message: string } | null>(null);
   let denied = $state.raw<{ scope: OperationScope; message: string } | null>(null);
@@ -104,7 +105,7 @@
   // 表示中の通知の有無とは独立に、取得開始時の認証が失効した遅着詳細を除外する。
   const authorityUnavailable = $derived(accessDenial !== null || ownerVisit?.denied === true || incoming.runtimeDetailDenied || hiddenDetail === data || !sameSession(data) || inconsistent);
   const unavailable = $derived(authorityUnavailable || (trustReceipt !== null && !trustObservation));
-  const manageAllowed = $derived(management.ready && !accessDenial && !incoming.runtimeDetailDenied && incoming.workspace.permissions.manage_runtimes && data.workspace.permissions.manage_runtimes);
+  const manageAllowed = $derived(ownerVisit !== null && management.ready && !accessDenial && !incoming.runtimeDetailDenied && incoming.workspace.permissions.manage_runtimes && data.workspace.permissions.manage_runtimes);
   const showTrustReceipt = $derived(trustReceipt !== null && !authorityUnavailable && manageAllowed);
   const visibleTrustRejection = $derived(trustRejection && !authorityUnavailable && manageAllowed &&
     sameScope(trustRejection.scope, incoming) && sameScope(trustRejection.scope, data) ? trustRejection : null);
@@ -233,7 +234,7 @@
   }
 
   function currentResult(source: PageData): boolean {
-    if (disposed || source !== data || authorityUnavailable) return false;
+    if (disposed || source !== data || accessDenial || ownerVisit?.denied || incoming.runtimeDetailDenied) return false;
     if (sameSession(source)) return true;
     hiddenDetail = source;
     reportDetail('Your session changed. Reload the page.');

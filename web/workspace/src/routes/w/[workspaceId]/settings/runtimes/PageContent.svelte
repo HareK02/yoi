@@ -64,8 +64,8 @@
   const managementScope: ManagementScope = $derived({ workspaceId: managementWorkspaceId, generation: authGeneration, visit });
   const currentManagementDenial = $derived(deniedScope === managementScope);
   const canManage = $derived(authGeneration !== null && signingScope?.allowed === true &&
-    data.workspace.permissions.manage_runtimes && visit && !visit.denied && !currentManagementDenial);
-  const showOwnerContent = $derived(canManage && management?.ready);
+    data.workspace.permissions.manage_runtimes && !!visit && !visit.denied && !currentManagementDenial);
+  const showOwnerContent = $derived(canManage && management?.ready === true);
   const canShowSigning = $derived(canManage && !data.signingAccessLost);
   const busyRuntimeId = $derived(canManage && activeOperation?.scope === managementScope ? activeOperation.id : null);
 
