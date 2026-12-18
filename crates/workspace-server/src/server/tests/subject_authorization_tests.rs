@@ -4240,6 +4240,19 @@ async fn connected_worker_request(
     path: &str,
     body: &Value,
 ) -> (StatusCode, Value) {
+    try_connected_worker_request(base_url, identity, source, method, path, body)
+        .await
+        .unwrap()
+}
+
+async fn try_connected_worker_request(
+    base_url: &str,
+    identity: &RuntimeIdentityMaterial,
+    source: &RuntimeWorkerRef,
+    method: &str,
+    path: &str,
+    body: &Value,
+) -> reqwest::Result<(StatusCode, Value)> {
     let bytes = serde_json::to_vec(body).unwrap();
     let proof = worker_runtime::auth::RuntimeRequestSourceSigner::from_identity(identity)
         .issue(
@@ -4269,13 +4282,12 @@ async fn connected_worker_request(
         )
         .body(bytes)
         .send()
-        .await
-        .unwrap();
+        .await?;
     let status = StatusCode::from_u16(response.status().as_u16()).unwrap();
-    let bytes = response.bytes().await.unwrap();
+    let bytes = response.bytes().await?;
     let body = serde_json::from_slice(&bytes)
         .unwrap_or_else(|_| json!({"text":String::from_utf8_lossy(&bytes)}));
-    (status, body)
+    Ok((status, body))
 }
 
 // The Runtime HTTP boundary owns synchronous lifecycle handlers. Give it an
