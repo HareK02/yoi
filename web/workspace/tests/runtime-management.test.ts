@@ -23,6 +23,7 @@ import {
   removalNotice,
   removeRemoteRuntime,
   revokeRuntimeTrustKey,
+  RuntimeRegistrationUnresolved,
   RuntimeRemovalError,
   RuntimeRevocationObservationUnavailable,
   RuntimeTrustConflictError,
@@ -965,5 +966,53 @@ Deno.test("Runtime revoke recognizes only its typed confirmed outcome without re
       );
     }
     assert(methods.join() === "DELETE", "one revoke and no extra reads");
+  }
+});
+
+Deno.test("Runtime create separates saved follow-up failures from an unknown result without resending", async () => {
+  const fixtures = [
+    [
+      500,
+      "runtime_registration_saved_local_registration_failed",
+      "local_registration_failed",
+    ],
+    [
+      500,
+      "runtime_registration_saved_observation_unavailable",
+      "observation_unavailable",
+    ],
+    [502, "runtime_registration_saved_observation_unavailable", "unknown"],
+    [500, "internal", "unknown"],
+    [200, "malformed-success-body", "unknown"],
+    [0, "response lost", "unknown"],
+  ] as const;
+  for (const [status, code, outcome] of fixtures) {
+    const methods: string[] = [];
+    try {
+      await createRemoteRuntime("fixture", {
+        public_bundle: { identity_id: "synthetic", public_key: "synthetic" },
+        endpoint: "https://runtime.example.test",
+      }, (_input, init) => {
+        methods.push(init?.method ?? "GET");
+        if (!status) return Promise.reject(new TypeError("private fixture"));
+        return Promise.resolve(
+          Response.json({ error: code, message: "private fixture" }, {
+            status,
+          }),
+        );
+      });
+      throw new Error("No successful current observation should be returned");
+    } catch (cause) {
+      assert(
+        cause instanceof RuntimeRegistrationUnresolved &&
+          cause.outcome === outcome,
+        "closed registration result",
+      );
+      assert(
+        !cause.message.includes("private fixture"),
+        "use local bounded copy",
+      );
+    }
+    assert(methods.join() === "POST", "one POST, no extra reads");
   }
 });

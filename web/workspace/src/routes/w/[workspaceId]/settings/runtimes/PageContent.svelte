@@ -1,5 +1,6 @@
 <script lang="ts">
   import { getContext, onDestroy, tick } from 'svelte';
+  import { browserSession } from '#lib/workspace/auth/session-state.ts';
   import { page } from '$app/state';
   import {
     RUNTIME_SIGNING_SCOPE, RuntimeSigningAttempt, type RuntimeSigningScope,
@@ -14,7 +15,7 @@
   import {
     createRemoteRuntime,
     previewRuntimePublicKeyFingerprint,
-    RuntimeTrustRequestError,
+    RuntimeRegistrationUnresolved,
   } from '#lib/workspace/api/runtime-management.ts';
   import { testRuntimeConnection } from '#lib/workspace/api/runtime-connection.ts';
   import { provisionSigningIdentityForRuntimeSettings } from '#lib/workspace/settings/profile-api.ts';
@@ -34,6 +35,7 @@
   let showAddRuntime = $state(false);
   let busyRuntimeId = $state<string | null>(null);
   let requestError = $state<string | null>(null);
+  let registrationIssue = $state<RuntimeRegistrationUnresolved | null>(null);
   let requestNotice = $state<string | null>(null);
   let testResults = $state<Record<string, RuntimeConnectionTestResponse>>({});
   let connectionTestGeneration = 0;
@@ -44,8 +46,25 @@
   let disposed = false;
   onDestroy(() => { disposed = true; });
 
-  const canShowSigning = $derived(signingScope?.allowed === true &&
-    data.workspace.permissions.manage_runtimes && !data.signingAccessLost);
+  const canManage = $derived(signingScope?.allowed === true && data.workspace.permissions.manage_runtimes);
+  const canShowSigning = $derived(canManage && !data.signingAccessLost);
+
+  function clearRegistrationDraft() {
+    showAddRuntime = false;
+    runtimePublicBundle = '';
+    runtimeFingerprint = null;
+    displayName = '';
+    endpoint = '';
+  }
+
+  onDestroy(browserSession.subscribe(() => {
+    if (browserSession.verifiedGeneration === null) {
+      clearRegistrationDraft();
+      registrationIssue = null;
+      requestNotice = null;
+      requestError = null;
+    }
+  }));
   const signing = $derived(canShowSigning ? signingScope?.attempt : null);
   const signingResult = $derived(signing?.result);
   const signingReadFailed = $derived(signingRefreshError || Boolean(data.signingIdentityError || data.runtimesError));
@@ -188,32 +207,40 @@
 
   async function addRuntime(event: SubmitEvent): Promise<void> {
     event.preventDefault();
+    const workspaceId = data.workspaceId;
+    const generation = browserSession.verifiedGeneration;
+    const current = () => !disposed && canManage && generation !== null &&
+      generation === browserSession.verifiedGeneration && workspaceId === data.workspaceId;
+    if (!current() || busyRuntimeId !== null || registrationIssue) return;
     requestError = null;
     requestNotice = null;
     busyRuntimeId = 'create';
     try {
       const publicBundle = parseRuntimePublicBundle(runtimePublicBundle);
+      const expectedFingerprint = runtimeFingerprint;
+      const request = { public_bundle: publicBundle, display_name: displayName || null, endpoint, expected_binding_id: null };
       const currentFingerprint = await previewRuntimePublicKeyFingerprint(publicBundle.public_key);
-      if (runtimeFingerprint !== currentFingerprint) {
+      if (!current()) return;
+      if (expectedFingerprint !== currentFingerprint || runtimeFingerprint !== expectedFingerprint) {
         throw new Error('Preview the Runtime public key fingerprint before registration');
       }
-      await createRemoteRuntime(data.workspaceId, {
-        public_bundle: publicBundle,
-        display_name: displayName || null,
-        endpoint,
-        expected_binding_id: null,
-      });
-      runtimePublicBundle = '';
-      runtimeFingerprint = null;
-      displayName = '';
-      endpoint = '';
-      showAddRuntime = false;
+      await createRemoteRuntime(workspaceId, request);
+      if (!current()) return;
+      clearRegistrationDraft();
       requestNotice = 'Runtime registered for this Workspace. Run Test to observe a signed ping.';
-      await refreshPageData();
+      try {
+        await refreshPageData();
+      } catch {
+        if (current()) registrationIssue = new RuntimeRegistrationUnresolved('observation_unavailable');
+      }
     } catch (error) {
-      requestError = error instanceof RuntimeTrustRequestError || error instanceof Error
-        ? error.message
-        : String(error);
+      if (!current()) return;
+      if (error instanceof RuntimeRegistrationUnresolved) {
+        clearRegistrationDraft();
+        registrationIssue = error;
+      } else {
+        requestError = error instanceof Error ? error.message : 'Runtime registration was not accepted.';
+      }
     } finally {
       busyRuntimeId = null;
     }
@@ -275,7 +302,7 @@
       <h1 id="runtimes-heading">Runtimes</h1>
       <p>Register and inspect the execution backends available to this Workspace.</p>
     </div>
-    {#if data.workspace.permissions.manage_runtimes}
+    {#if canManage && !registrationIssue}
       <button type="button" onclick={() => showAddRuntime = !showAddRuntime}>
         {showAddRuntime ? 'Close' : 'Add Runtime'}
       </button>
@@ -300,15 +327,15 @@
     {/if}
   {/if}
 
-  {#if data.workspace.permissions.manage_runtimes}
-    <PendingRuntimeEnrollments workspaceId={data.workspaceId} onDecision={() => {
+  {#if canManage}
+    <PendingRuntimeEnrollments workspaceId={data.workspaceId} hasAccess={() => canManage} onDecision={() => {
       void refreshPageData().catch(() => {
-        requestError = 'Enrollment decision saved, but the registered Runtime list could not be refreshed. Reload this page to inspect the current binding.';
+        if (canManage) requestError = 'Enrollment decision saved, but the registered Runtime list could not be refreshed. Reload this page to inspect the current binding.';
       });
     }} />
   {/if}
 
-  {#if showAddRuntime && data.workspace.permissions.manage_runtimes}
+  {#if showAddRuntime && canManage && !registrationIssue}
     <form class="settings-runtime-form" onsubmit={addRuntime}>
       <header>
         <h2>Connect a remote Runtime</h2>
@@ -431,8 +458,10 @@
   {#if requestError}
     <p class="section-state error">{requestError}</p>
   {/if}
-  {#if requestNotice}
-    <p class="section-state">{requestNotice}</p>
+  {#if canManage && registrationIssue}
+    <p class="section-state error" role="alert">{registrationIssue.message}</p>
+  {:else if canManage && requestNotice}
+    <p class="section-state" role="status">{requestNotice}</p>
   {/if}
 
   {#if data.runtimesError}

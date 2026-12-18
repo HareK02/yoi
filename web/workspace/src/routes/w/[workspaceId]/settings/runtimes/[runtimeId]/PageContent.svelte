@@ -26,6 +26,7 @@
     updateRemoteRuntime,
     RuntimeTrustConflictError,
     RuntimeRevocationObservationUnavailable,
+    RuntimeRegistrationUnresolved,
     RuntimeTrustRouteFence,
     RuntimeRemovalError,
     removalNotice,
@@ -58,6 +59,9 @@
   // 不明な結果の再DELETEと、世代条件のない設定更新は当該登録だけで抑止する。
   let pendingRemoval = $state.raw<Registration | null>(null);
   const removalLocked = $derived(pendingRemoval !== null && matchesRegistration(pendingRemoval, data.runtimeDetail));
+  let unresolvedRegistration = $state.raw<(Registration & { generation: PageData['generation'] }) | null>(null);
+  const registrationUnresolved = $derived(unresolvedRegistration !== null && unresolvedRegistration.generation === data.generation &&
+    matchesRegistration(unresolvedRegistration, data.runtimeDetail));
   let hiddenDetail = $state.raw<PageData | null>(null);
   // An older GET can arrive after the revoke response. Hide only the retired
   // binding of this authenticated route, not observations of a successor.
@@ -347,7 +351,7 @@
 
   async function saveTrustKey(event: SubmitEvent): Promise<void> {
     event.preventDefault();
-    if (!data.runtimeDetail || !canChangeTrust()) return;
+    if (!data.runtimeDetail || registrationUnresolved || !canChangeTrust()) return;
     const source = data;
 
     fieldError = null;
@@ -404,7 +408,12 @@
         : 'Workspace trust was reactivated.';
       await reloadAuthority();
     } catch (error) {
-      if (!currentMutation(source)) return;
+      if (!isCurrentRoute(operation) || !currentMutation(source) || !data.workspace.permissions.manage_runtimes) return;
+      if (error instanceof RuntimeRegistrationUnresolved && source.runtimeDetail?.runtime.management.binding) {
+        unresolvedRegistration = { workspaceId: source.workspaceId, runtimeId: source.runtimeId, binding: source.runtimeDetail.runtime.management.binding.binding_id, generation: source.generation };
+        reportDetail(error.message);
+        return;
+      }
       if (error instanceof RuntimeTrustConflictError) return await reloadTrust(error.conflict.error);
       if (error instanceof RuntimeTrustRequestError && error.field === 'public_key') {
         fieldError = error.message;
@@ -787,7 +796,7 @@
             <p id="runtime-public-key-error" class="field-error">{fieldError}</p>
           {/if}
           <div class="settings-action-row">
-            <button type="submit" disabled={busyAction !== null}>
+            <button type="submit" disabled={busyAction !== null || registrationUnresolved}>
               {busyAction === 'trust' ? 'Saving…' : actionLabel(currentAction)}
             </button>
           </div>

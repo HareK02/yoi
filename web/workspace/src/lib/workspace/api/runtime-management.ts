@@ -151,6 +151,26 @@ export class RuntimeTrustRequestError extends Error {
   }
 }
 
+export class RuntimeRegistrationUnresolved extends Error {
+  constructor(
+    readonly outcome:
+      | "local_registration_failed"
+      | "observation_unavailable"
+      | "unknown",
+  ) {
+    const explanation = outcome === "local_registration_failed"
+      ? "Runtime registration saved, but local registration did not finish."
+      : outcome === "observation_unavailable"
+      ? "Runtime registration saved, but current details are unavailable."
+      : "Registration outcome is unknown.";
+    super(
+      explanation +
+        " Inspect current Runtime settings before making another change. Do not register the Runtime again to check the result.",
+    );
+    this.name = "RuntimeRegistrationUnresolved";
+  }
+}
+
 export class RuntimeRevocationObservationUnavailable extends Error {
   constructor() {
     super(
@@ -937,25 +957,51 @@ export async function createRemoteRuntime(
   request: CreateRemoteRuntimeRequest,
   fetchImpl: typeof fetch = fetch,
 ): Promise<WorkspaceRuntimeResource> {
-  const response = await fetchImpl(
-    workspaceApiPath(workspaceId, "/runtimes"),
-    {
+  let response: Response;
+  try {
+    response = await fetchImpl(workspaceApiPath(workspaceId, "/runtimes"), {
       method: "POST",
       headers: { "content-type": "application/json" },
       body: JSON.stringify(request),
-    },
-  );
-  await receiveControlProblem(response);
-  const payload = await readBoundedJson(response);
-  if (response.status === 409) throwRuntimeCreationConflict(payload);
-  if (!response.ok) throw requestErrorFrom(payload, response.status);
-  const runtime = runtimeResource(payload, "Runtime create response");
-  if (runtime.runtime_id !== request.public_bundle.identity_id) {
-    throw new RuntimeTrustRequestError(
-      "Runtime create response did not match the submitted public bundle",
+    });
+  } catch {
+    throw new RuntimeRegistrationUnresolved("unknown");
+  }
+  if (response.status >= 500) {
+    let code: string | undefined;
+    try {
+      if (response.status === 500) {
+        code = repositoryApiError(await readBoundedJson(response)).error;
+      }
+    } catch {
+      // An invalid error body cannot establish that this POST committed.
+    }
+    throw new RuntimeRegistrationUnresolved(
+      code === "runtime_registration_saved_local_registration_failed"
+        ? "local_registration_failed"
+        : code === "runtime_registration_saved_observation_unavailable"
+        ? "observation_unavailable"
+        : "unknown",
     );
   }
-  return runtime;
+  await receiveControlProblem(response);
+  if (!response.ok) {
+    const payload = await readBoundedJson(response);
+    if (response.status === 409) throwRuntimeCreationConflict(payload);
+    throw requestErrorFrom(payload, response.status);
+  }
+  try {
+    const runtime = runtimeResource(
+      await readBoundedJson(response),
+      "Runtime create response",
+    );
+    if (runtime.runtime_id === request.public_bundle.identity_id) {
+      return runtime;
+    }
+  } catch {
+    // An invalid success body does not prove that nothing was saved.
+  }
+  throw new RuntimeRegistrationUnresolved("unknown");
 }
 
 export async function updateRemoteRuntime(

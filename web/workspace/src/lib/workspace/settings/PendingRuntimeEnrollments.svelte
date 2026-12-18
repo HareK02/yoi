@@ -4,7 +4,7 @@
   import { listRuntimeEnrollments, decideRuntimeEnrollment } from '#lib/workspace/api/runtime-enrollments.ts';
   import { previewRuntimePublicKeyFingerprint } from '#lib/workspace/api/runtime-management.ts';
 
-  let { workspaceId, onDecision }: { workspaceId: string; onDecision: () => void } = $props();
+  let { workspaceId, onDecision, hasAccess = () => true }: { workspaceId: string; onDecision: () => void; hasAccess?: () => boolean } = $props();
   let rows = $state<{ enrollment: RuntimeEnrollment; fingerprint: string }[]>([]);
   let loading = $state(true);
   let activeDecision = $state.raw<{ enrollmentId: string } | null>(null);
@@ -13,6 +13,7 @@
   let notice = $state<string | null>(null);
   let needsRefresh = $state(false);
   let unconfirmedEnrollment: string | null = null;
+  const settledIds = new Set<string>();
   let generation = 0;
   let activeWorkspace: string | null = null;
   let heading: HTMLHeadingElement | undefined;
@@ -25,6 +26,7 @@
     activeWorkspace = id;
     untrack(() => {
       rows = [];
+      settledIds.clear();
       notice = null;
       unconfirmedEnrollment = null;
       activeDecision = null;
@@ -33,6 +35,7 @@
   });
 
   async function refresh(id = workspaceId): Promise<void> {
+    if (!hasAccess()) return;
     const request = ++generation;
     loading = true;
     error = null;
@@ -43,24 +46,27 @@
         enrollment,
         fingerprint: await previewRuntimePublicKeyFingerprint(enrollment.intent.public_bundle.public_key),
       })));
-      if (request !== generation) return;
-      rows = next;
+      if (request !== generation || id !== workspaceId || !hasAccess()) return;
+      rows = next.filter((row) => !settledIds.has(row.enrollment.enrollment_id));
       if (unconfirmedEnrollment) {
         notice = next.some((row) => row.enrollment.enrollment_id === unconfirmedEnrollment)
           ? 'Pending list refreshed. Review the enrollment before deciding again.'
-          : 'Enrollment is no longer pending. The previous decision outcome was not confirmed. Check the Runtime binding or CLI status.';
+          : 'Enrollment is no longer pending. The previous decision outcome was not confirmed. Check CLI status for that enrollment; the current Runtime binding does not prove the earlier decision.';
         unconfirmedEnrollment = null;
       }
       needsRefresh = false;
     } catch (cause) {
-      if (request === generation) error = cause instanceof Error ? cause.message : 'Enrollments could not be loaded.';
+      if (request === generation && id === workspaceId && hasAccess()) {
+        rows = [];
+        error = cause instanceof Error ? cause.message : 'Enrollments could not be loaded.';
+      }
     } finally {
       if (request === generation) loading = false;
     }
   }
 
   async function decide(enrollment: RuntimeEnrollment, decision: RuntimeEnrollmentDecision): Promise<void> {
-    if (loading || busyId || needsRefresh) return;
+    if (loading || busyId || needsRefresh || !hasAccess() || settledIds.has(enrollment.enrollment_id)) return;
     const request = generation;
     const id = workspaceId;
     const operation = { enrollmentId: enrollment.enrollment_id };
@@ -69,7 +75,9 @@
     notice = null;
     try {
       const result = await decideRuntimeEnrollment(id, enrollment, decision);
-      if (request !== generation) return;
+      if (request !== generation || id !== workspaceId || !hasAccess()) return;
+      // A stale pending snapshot cannot undo the exact decision receipt.
+      settledIds.add(result.enrollment_id);
       rows = rows.filter((row) => row.enrollment.enrollment_id !== result.enrollment_id);
       if (result.state === 'rejected') {
         notice = 'Enrollment rejected. No binding was created.';
@@ -90,7 +98,7 @@
       onDecision();
       await refresh(id);
     } catch (cause) {
-      if (request === generation) {
+      if (request === generation && id === workspaceId && hasAccess()) {
         needsRefresh = true;
         unconfirmedEnrollment = enrollment.enrollment_id;
         error = `${cause instanceof Error ? cause.message : 'Decision outcome is unknown.'} Refresh enrollments before another decision. A failed response does not prove the decision was not saved.`;
