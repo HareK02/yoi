@@ -437,7 +437,7 @@ async fn exercise_removal(scenario: Scenario) {
     for (offset, (mode, expected)) in cleanup_cases.into_iter().enumerate() {
         index.store(mode, SeqCst);
         let error = WorkerRemovalService::new(&api)
-            .execute_cleanup_removal(&candidate)
+            .execute_cleanup_removal(&candidate, false)
             .await
             .unwrap_err()
             .into_repository_api_error();
@@ -881,7 +881,7 @@ async fn detach_store(
     let mut resume = candidate.clone();
     resume.removal_operation_id = Some(attempt.operation_id.clone());
     let error = WorkerRemovalService::new(api)
-        .execute_cleanup_removal(&resume)
+        .execute_cleanup_removal(&resume, false)
         .await
         .unwrap_err()
         .into_repository_api_error();

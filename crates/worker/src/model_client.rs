@@ -378,6 +378,7 @@ mod tests {
         // API-key policy remains distinct; this never resolves or reads credentials.
         let api_config = ModelConfig {
             auth: AuthRef::ApiKey { file: None },
+            base_url: None,
             ..config
         };
         let api_scheme = responses_scheme(&api_config);

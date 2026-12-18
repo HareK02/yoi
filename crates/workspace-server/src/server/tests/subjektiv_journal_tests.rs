@@ -4062,11 +4062,8 @@ async fn legacy_removal_handoff_revalidates_policy_without_authorizing_new_job()
         .store
         .freeze_worker_input_handoff(&prepared, &progress, &members)
         .unwrap();
-    let archive = f
-        .api
-        .runtime
-        .publish_worker_removal_archive(&f.target, prepared.runtime_request.clone())
-        .unwrap();
+    let budget = subjektiv::journal::recording::JournalInput::capture_budget();
+    let original = subjektiv_journal::capture_input(&f.api, &f.attr, 0, 0, budget).unwrap();
     let result = f
         .api
         .runtime
@@ -4078,10 +4075,35 @@ async fn legacy_removal_handoff_revalidates_policy_without_authorizing_new_job()
             .is_err(),
         "archive alone is not retained recording responsibility"
     );
+    let archive = result.archive.as_ref().expect("Runtime archive receipt");
+    // Seed the obsolete field in this fixture's saved intent. Current removal
+    // may read this evidence but must not create a new legacy handoff.
+    let mut metadata = serde_json::to_value(&progress.metadata).unwrap();
+    metadata["retained_recording"] = serde_json::json!({
+        "archive_id": &archive.archive_id,
+        "completed": false,
+        "cause": null,
+    });
+    let conn = rusqlite::Connection::open(&f.api.config.database_path).unwrap();
+    assert_eq!(
+        conn.execute(
+            "UPDATE worker_removal_operations SET journal_removal_json=?1
+             WHERE workspace_id=?2 AND operation_id=?3",
+            rusqlite::params![
+                metadata.to_string(),
+                TEST_WORKSPACE_ID,
+                prepared.plan.operation_id
+            ],
+        )
+        .unwrap(),
+        1
+    );
+    drop(conn);
     let progress = f
         .api
         .store
-        .retain_released_input_handoff(&prepared, &progress, &archive.archive_id)
+        .get_worker_input_handoff(&prepared)
+        .unwrap()
         .unwrap();
     assert!(
         subjektiv_journal::retained_source_store(&f.api, &f.attr).is_err(),
@@ -4127,40 +4149,42 @@ async fn legacy_removal_handoff_revalidates_policy_without_authorizing_new_job()
         !committed,
         "legacy release does not authorize a new unrecorded removal"
     );
-    // Model the already-retired catalog of a pre-upgrade producer for read-only
-    // diagnosis. This is not a successful commit under the current policy.
+    // Materialize the already-retired catalog of a pre-upgrade producer. This
+    // fixture-only store commit is not a successful Journal removal today.
     f.api
-        .store
-        .delete_worker_registry(TEST_WORKSPACE_ID, &f.target)
+        .config_store
+        .commit_worker_removal(
+            TEST_WORKSPACE_ID,
+            &prepared.plan.operation_id,
+            &prepared.plan.input_fingerprint,
+            &result,
+        )
         .unwrap();
-    let capture = |order, offset, budget| {
-        f.api
-            .runtime
-            .capture_worker_removal_session(
-                &f.target,
-                runtime_api::WorkerRemovalSessionCaptureRequest {
-                    workspace_id: TEST_WORKSPACE_ID.into(),
-                    operation_id: prepared.plan.operation_id.clone(),
-                    session_id: freeze.members[0].session_id,
-                    active_segment_id: freeze.members[0].active_segment_id,
-                    start: session_store::capture::RecordingPosition {
-                        canonical_order: order,
-                        byte_offset: offset,
-                    },
-                    max_entries: MAX_JOURNAL_RANGES,
-                    max_serialized_bytes: budget,
+    let archive_id = f.assert_removed_with_history();
+    assert_eq!(archive_id, archive.archive_id);
+    let runtime_api::SessionRecordingCaptureAvailability::Captured { slice } = f
+        .api
+        .runtime
+        .session_recording_capture(
+            &f.target.runtime_id,
+            runtime_api::SessionRecordingCaptureRequest {
+                workspace_id: TEST_WORKSPACE_ID.into(),
+                source: runtime_api::SessionPublicSource::Archived { archive_id },
+                expected_session_id: f.attr.session_id.clone(),
+                start: session_store::capture::RecordingPosition {
+                    canonical_order: 0,
+                    byte_offset: 0,
                 },
-            )
-            .map(|slice| slice.capture)
-            .map_err(RuntimeRegistryError::into_error)
+                max_entries: MAX_JOURNAL_RANGES,
+                max_serialized_bytes: budget,
+            },
+        )
+        .unwrap()
+    else {
+        panic!("historical originals must remain readable");
     };
-    let original = capture(
-        0,
-        0,
-        subjektiv::journal::recording::JournalInput::capture_budget(),
-    )
-    .unwrap();
-    let ranges = subjektiv::journal::recording::capture_ranges(&original).unwrap();
+    assert_eq!(slice.capture, original);
+    let ranges = subjektiv::journal::recording::capture_ranges(&slice.capture).unwrap();
     assert!(!ranges.is_empty());
     let guarded = subjektiv_journal::retained_source_store(&f.api, &f.attr).unwrap();
     let source = JournalHostContext::validated_recording_source(&guarded, f.attr.clone()).unwrap();
@@ -4171,21 +4195,37 @@ async fn legacy_removal_handoff_revalidates_policy_without_authorizing_new_job()
         Default::default(),
     );
     assert!(
-        guarded
-            .accept_journal_sources(&source, "retained", &ranges)
-            .is_err(),
+        matches!(
+            guarded.accept_journal_sources(&source, "retained", &ranges),
+            Err(JournalError::PermissionDenied(message))
+                if message == "Retained Journal source or current policy changed"
+        ),
         "prechecked store must revalidate policy at persistence"
     );
     assert!(f.store.journal_for_session(&f.host).unwrap().is_none());
     grant_journal_operations(&f.api, &f.attr.subject_id);
-    let progress = subjektiv_journal::retained_source_progress(&f.api, &f.attr).unwrap();
+    let diagnosed = subjektiv_journal::retained_source_progress(&f.api, &f.attr).unwrap();
+    assert_eq!(diagnosed.worker, f.target);
+    assert_eq!(diagnosed.binding, progress.metadata.binding);
+    assert_eq!(diagnosed.members, members);
+    subjektiv_journal::resume_removals(&f.api).unwrap();
+    let pending = f
+        .api
+        .store
+        .list_pending_released_input_handoffs(TEST_WORKSPACE_ID, None, 100)
+        .unwrap();
+    assert_eq!(pending.len(), 1);
+    assert_eq!(pending[0].operation_id, prepared.plan.operation_id);
     assert_eq!(
-        progress.material_source().unwrap(),
-        runtime_api::SessionPublicSource::Archived {
-            archive_id: archive.archive_id
-        }
+        pending[0]
+            .metadata
+            .released_input_handoff
+            .as_ref()
+            .unwrap()
+            .archive_id,
+        archive.archive_id,
+        "legacy handoff stays available for diagnosis, not admission"
     );
-    assert!(progress.require_release_admission().is_err());
     assert!(
         f.api
             .store
