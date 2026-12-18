@@ -257,9 +257,8 @@ pub(super) fn execute_value(
                     json!(request).to_string(),
                 ),
                 |event| {
+                    // The public receipt does not contain the server's owner fence.
                     event.operation_id == request.operation_id
-                        && event.owner_operation_id.as_deref()
-                            == Some(request.expected_owner_operation_id.as_str())
                         && event.approval_event_id == request.approval_event_id
                         && event.approved_source_ref == request.expected_source_ref
                 },

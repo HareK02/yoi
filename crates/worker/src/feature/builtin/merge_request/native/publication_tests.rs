@@ -4,7 +4,7 @@ use super::tests::runtime;
 use super::*;
 
 fn merge_receipt() -> Value {
-    json!({"event_id":"merge-1", "sequence":1, "operation_id":"comment-1", "owner_operation_id":"owner-1", "approval_event_id":"approval-1",
+    json!({"event_id":"merge-1", "sequence":1, "operation_id":"comment-1", "approval_event_id":"approval-1",
         "approved_source_ref":"approved-source", "target_ref_before":"before", "target_ref_after":"approved-source",
         "strategy":"fast_forward", "resolution":"none", "merged_by":{"runtime_id":"runtime-1","worker_id":"worker-1"},
         "created_at":"2026-12-11T00:00:00Z"})
@@ -294,7 +294,6 @@ async fn typed_mutation_receipts_for_other_requests_are_unknown_without_disclosu
             merge_receipt(),
             vec![
                 ("operation_id", json!("fixture-private")),
-                ("owner_operation_id", json!("fixture-private")),
                 ("approval_event_id", json!("fixture-private")),
                 ("approved_source_ref", json!("fixture-private")),
             ],
