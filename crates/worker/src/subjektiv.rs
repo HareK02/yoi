@@ -459,6 +459,7 @@ enum OperationConflictScope {
     MemoryCursor,
     MemoryChange,
     MemoryDecision,
+    MemoryOther,
 }
 
 impl OperationConflictScope {
@@ -474,7 +475,7 @@ impl OperationConflictScope {
                     Self::MemoryChange
                 }
                 M::DecideCandidate(_) => Self::MemoryDecision,
-                _ => Self::None,
+                _ => Self::MemoryOther,
             },
             _ => Self::None,
         }
@@ -549,7 +550,14 @@ fn decode_conversation_or_memory<T: serde::de::DeserializeOwned>(
     }
     let error: RepositoryApiError = serde_json::from_str(&response.body).map_err(|_| invalid())?;
     let unsupported = || observation(F::UnsupportedErrorResponse { status });
+    // Other routes use the same envelope for evidence of unrelated operations.
+    if error.review_attempt.is_some() || error.failure.is_some() {
+        return Err(unsupported());
+    }
     if let Some(diagnostic) = error.authorization {
+        if !error.diagnostics.is_empty() {
+            return Err(unsupported());
+        }
         use workdir::authorization::HostAuthorizationClassification as C;
         // The proof diagnostic is separately scoped. Preserve only the safe
         // public class; do not expose its verification details or reference.
@@ -577,7 +585,7 @@ fn decode_conversation_or_memory<T: serde::de::DeserializeOwned>(
         (504, "Gateway Timeout") => "gateway_timeout",
         _ => return Err(unsupported()),
     };
-    if reason == "conflict" && !error.diagnostics.is_empty() {
+    if !error.diagnostics.is_empty() {
         let [diagnostic] = error.diagnostics.as_slice() else {
             return Err(unsupported());
         };
@@ -585,6 +593,18 @@ fn decode_conversation_or_memory<T: serde::de::DeserializeOwned>(
             return Err(unsupported());
         }
         use OperationConflictScope as S;
+        if status == 403
+            && diagnostic.code == "subject_scope_mismatch"
+            && !matches!(conflict_scope, S::None | S::ChatSend)
+        {
+            return Err(SubjektivHostError::OperationResponse {
+                status,
+                reason: "subject_scope_mismatch",
+            });
+        }
+        if status != 409 {
+            return Err(unsupported());
+        }
         let (code, explanation) = match (conflict_scope, diagnostic.code.as_str()) {
             (S::ChatSend, "chat_operation_conflict") => (
                 "chat_operation_conflict",

@@ -368,24 +368,28 @@ impl SubjektivSurfaceLifecycleTask {
                 .await
             {
                 Ok(output) => {
+                    if output.built_from_memory_fingerprint != generation.memory_fingerprint
+                        || output.snapshot_id.trim().is_empty()
+                    {
+                        return Err(surface_hook_error(
+                            SubjektivHostError::OperationResponseMismatch,
+                        ));
+                    }
                     return Ok(serde_json::json!({
                         "availability": "ready", "generation_id": generation.generation_id,
                         "memory_fingerprint": output.built_from_memory_fingerprint, "snapshot_id": output.snapshot_id,
                     }));
                 }
-                Err(SubjektivHostError::Conflict { code, .. })
-                    if code == "change_conflict" && attempt + 1 < MAX_GENERATION_ATTEMPTS =>
-                {
-                    continue;
-                }
-                Err(
-                    error @ (SubjektivHostError::OperationHttp(_)
-                    | SubjektivHostError::OperationResponseMismatch),
-                ) => {
-                    // An unconfirmed publication is not a failed generation.
-                    return Err(surface_hook_error(error));
-                }
                 Err(error) => {
+                    // Only a proved generation conflict allows rebuilding or
+                    // recording its failure. An error response can follow commit.
+                    if !matches!(&error, SubjektivHostError::Conflict { code, .. } if code == "change_conflict")
+                    {
+                        return Err(surface_hook_error(error));
+                    }
+                    if attempt + 1 < MAX_GENERATION_ATTEMPTS {
+                        continue;
+                    }
                     tracing::warn!(%error, "subject Memory surface publication failed");
                     return self
                         .record_failure(
@@ -1346,15 +1350,49 @@ permission = "write"
 
     #[tokio::test]
     async fn unconfirmed_publication_does_not_record_a_failure_or_expose_workspace_messages() {
-        for response in [
-            Ok(WorkspaceResponse {
-                content_type: None,
-                status: 403,
-                body: format!("{SECRET_URL} {SECRET_INPUT}\0"),
-            }),
-            Err(WorkspaceClientError::Request(format!(
-                "{SECRET_URL} {SECRET_INPUT}\0"
-            ))),
+        for (response, expected) in [
+            (
+                Ok(WorkspaceResponse {
+                    content_type: None,
+                    status: 403,
+                    body: format!("{SECRET_URL} {SECRET_INPUT}\0"),
+                }),
+                "No outcome confirmed",
+            ),
+            (
+                Err(WorkspaceClientError::Request(format!(
+                    "{SECRET_URL} {SECRET_INPUT}\0"
+                ))),
+                "No outcome confirmed",
+            ),
+            (
+                Ok(WorkspaceResponse {
+                    content_type: Some("application/json".into()),
+                    status: 504,
+                    body: serde_json::json!({"error":"Gateway Timeout","message":SECRET_INPUT})
+                        .to_string(),
+                }),
+                "HTTP 504, gateway_timeout. No successful outcome confirmed",
+            ),
+            (
+                Ok(WorkspaceResponse {
+                    content_type: Some("application/json".into()),
+                    status: 500,
+                    body:
+                        serde_json::json!({"error":"Internal Server Error","message":SECRET_INPUT})
+                            .to_string(),
+                }),
+                "HTTP 500, server_error. No successful outcome confirmed",
+            ),
+            (
+                Ok(WorkspaceResponse {
+                    content_type: Some("application/json".into()),
+                    status: 403,
+                    body: serde_json::json!({"error":"Forbidden","message":SECRET_INPUT})
+                        .to_string(),
+                }),
+                "HTTP 403, permission_denied. No successful outcome confirmed",
+            ),
         ] {
             let workspace = Arc::new(SurfaceWorkspaceClient::new(0));
             *workspace.publish_response.lock().unwrap() = Some(response);
@@ -1363,9 +1401,11 @@ permission = "write"
                 .await
                 .unwrap_err();
             let detail = outcome.to_string();
-            assert!(detail.contains("No outcome confirmed"));
+            assert!(detail.contains(expected), "{detail}");
             assert!(!detail.contains(SECRET_URL));
             assert!(!detail.contains(SECRET_INPUT));
+            assert_eq!(workspace.prepare_calls.load(Ordering::SeqCst), 1);
+            assert_eq!(workspace.publish_calls.load(Ordering::SeqCst), 1);
             assert!(workspace.failure_details.lock().unwrap().is_empty());
         }
     }
@@ -1691,16 +1731,39 @@ permission = "write"
     }
 
     #[tokio::test]
-    async fn conflict_from_a_different_operation_cannot_rebuild_or_fail_a_surface() {
-        for code in ["stale_cursor", "candidate_decision_conflict"] {
+    async fn contradictory_error_envelopes_cannot_rebuild_or_fail_a_surface() {
+        let conflict = |code: &str| {
+            serde_json::json!({
+                "error": "Conflict", "message": "synthetic-canary",
+                "diagnostics": [{"severity": "error", "code": code, "message": "synthetic-canary"}],
+            })
+        };
+        let mut wrong_status = conflict("stale_cursor");
+        wrong_status["error"] = serde_json::json!("Service Unavailable");
+        let mut mixed_review = conflict("change_conflict");
+        mixed_review["review_attempt"] = serde_json::json!({
+            "request_event_id": "synthetic-canary", "subject_ref": "synthetic-canary",
+            "verdict": {"state": "not_saved"}, "grant": "issued",
+            "snapshot": "current", "next_action": "correct_input_or_continue_review",
+        });
+        let mut mixed_failure = conflict("change_conflict");
+        mixed_failure["failure"] = serde_json::json!("synthetic-canary");
+        for (status, body, reason) in [
+            (409, conflict("stale_cursor"), "contract was unsupported"),
+            (
+                409,
+                conflict("candidate_decision_conflict"),
+                "contract was unsupported",
+            ),
+            (503, wrong_status, "contract was unsupported"),
+            (409, mixed_review, "contract was unsupported"),
+            (409, mixed_failure, "JSON was malformed"),
+        ] {
             let workspace = Arc::new(SurfaceWorkspaceClient::new(0));
             *workspace.publish_response.lock().unwrap() = Some(Ok(WorkspaceResponse {
-                status: 409,
+                status,
                 content_type: Some("application/json".into()),
-                body: serde_json::json!({
-                    "error": "Conflict", "message": "synthetic-canary",
-                    "diagnostics": [{"severity": "error", "code": code, "message": "synthetic-canary"}],
-                }).to_string(),
+                body: body.to_string(),
             }));
             let editor_calls = Arc::new(AtomicUsize::new(0));
             let error = test_task(workspace.clone(), editor_calls.clone())
@@ -1708,6 +1771,7 @@ permission = "write"
                 .await
                 .unwrap_err();
             assert!(error.to_string().contains("No outcome confirmed"));
+            assert!(error.to_string().contains(reason));
             assert!(!error.to_string().contains("synthetic-canary"));
             assert_eq!(workspace.prepare_calls.load(Ordering::SeqCst), 1);
             assert_eq!(workspace.publish_calls.load(Ordering::SeqCst), 1);
@@ -1826,6 +1890,67 @@ permission = "write"
                 .await
                 .is_err()
             );
+        }
+    }
+
+    #[tokio::test]
+    async fn job_submits_only_publication_bound_to_the_prepared_fingerprint() {
+        for (fingerprint, snapshot_id, expected) in [
+            ("memory-set-1", "surface-1", true),
+            (
+                "synthetic-fingerprint-canary",
+                "synthetic-snapshot-canary",
+                false,
+            ),
+            ("memory-set-1", "", false),
+        ] {
+            let workspace = Arc::new(SurfaceWorkspaceClient::new(0));
+            *workspace.publish_response.lock().unwrap() =
+                Some(Ok(SurfaceWorkspaceClient::response(
+                    server_api::SubjektivMemoryBackendResponse::SurfacePublished(
+                        server_api::SubjektivSurfacePublishResponse {
+                            snapshot_id: snapshot_id.into(),
+                            built_from_memory_fingerprint: fingerprint.into(),
+                            empty: false,
+                        },
+                    ),
+                )));
+            let lifecycle = SubjektivSurfaceLifecycleFeature {
+                task: test_task(workspace.clone(), Arc::new(AtomicUsize::new(0))),
+            };
+            let mut pending = Vec::new();
+            let mut hooks = crate::hook::HookRegistryBuilder::default();
+            FeatureRegistryBuilder::new()
+                .with_module(
+                    crate::feature::builtin::backend_job_result::fixture(
+                        workspace.clone(),
+                        workspace.seal.path(),
+                    )
+                    .with_surface(lifecycle),
+                )
+                .install_into_pending(&mut pending, &mut hooks);
+            let (_, tool) = pending.remove(0)();
+            let result = tool
+                .execute(
+                    r#"{"result":{"subject_id":"subject-1","candidate_ids":["candidate-1"]}}"#,
+                    agen::tool::ToolExecutionContext::direct(),
+                )
+                .await;
+            if expected {
+                result.unwrap();
+                assert_eq!(
+                    workspace.job_results.lock().unwrap()[0]["result"]["surface"]["memory_fingerprint"],
+                    fingerprint
+                );
+            } else {
+                let error = result.unwrap_err().to_string();
+                assert!(error.contains("No outcome confirmed"));
+                assert!(!error.contains("-canary"));
+                assert!(workspace.job_results.lock().unwrap().is_empty());
+            }
+            assert_eq!(workspace.prepare_calls.load(Ordering::SeqCst), 1);
+            assert_eq!(workspace.publish_calls.load(Ordering::SeqCst), 1);
+            assert!(workspace.failure_reasons.lock().unwrap().is_empty());
         }
     }
 
