@@ -275,7 +275,8 @@ impl<const N: usize> Table<N> {
 
     async fn insert(&self, tx: &Transaction<'_>, row: &TextRow<N>) -> Result<()> {
         let placeholders: Vec<_> = (1..=N).map(|i| format!("${i}")).collect();
-        let args: [&(dyn ToSql + Sync); N] = std::array::from_fn(|i| &row[i]);
+        let args: [&(dyn ToSql + Sync); N] =
+            std::array::from_fn(|i| &row[i] as &(dyn ToSql + Sync));
         tx.execute(
             &format!(
                 "INSERT INTO yoi_catalog.{} ({}) VALUES ({})",

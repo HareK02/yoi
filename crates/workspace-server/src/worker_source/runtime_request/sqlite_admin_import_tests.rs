@@ -54,6 +54,10 @@ async fn unsupported_source_stops_before_contacting_target() {
             CONSUMED,
             "unsupported nonempty SQLite table: auth_challenges",
         ),
+        (
+            "INSERT INTO sqlite_sequence(name,seq) VALUES ('worker_registry_projection_diagnostics',19)",
+            "unsupported nonempty SQLite table: sqlite_sequence",
+        ),
         // No Workspace or binding remains to point to this consumption row.
         (
             "INSERT INTO worker_mutation_source_proof_jtis VALUES ('gone-ws','gone-runtime','proof',9999999999,'t0')",
