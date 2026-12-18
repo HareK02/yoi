@@ -521,6 +521,90 @@ test("superseding a pin catalog GET with a subscription refresh still reports th
   }
 });
 
+function denied(): Response {
+  return Response.json({
+    error: "Forbidden",
+    message: "private-canary",
+    diagnostics: [{ code: "host_authorization_denied", severity: "error", message: "private-canary" }],
+  }, { status: 403 });
+}
+
+test("a formal catalog denial hides cached Workers and pin notices until an authorized observation", async () => {
+  const workspaceId = "page-test";
+  const item = worker({ pinned: false, retention_state: "normal" });
+  let observation: "initial" | "denied" | "unavailable" | "recovered" = "initial";
+  const request = vi.fn(async (url: RequestInfo | URL, _init?: RequestInit) => {
+    const path = String(url);
+    if (path.endsWith("/pin")) {
+      observation = "denied";
+      return Response.json({ workspace_id: workspaceId, runtime_id: "runtime-a", worker_id: "worker-a", pinned: true, retention_state: "pinned" });
+    }
+    if (path.endsWith("/workers")) {
+      if (observation === "denied") return denied();
+      if (observation === "unavailable") return new Response(null, { status: 503 });
+      return Response.json({ workspace_id: workspaceId, source: "fixture", limit: 100,
+        items: [observation === "initial" ? item : { ...item, pinned: true, retention_state: "pinned" }],
+      });
+    }
+    if (path.endsWith("/cleanup-plan")) return Response.json(plan());
+    if (path.endsWith("/working-directories")) return Response.json({ workspace_id: workspaceId, items: [], diagnostics: [] });
+    throw new Error(`Unexpected fixture request: ${path}`);
+  });
+  vi.stubGlobal("fetch", request);
+  render(WorkspaceAlerts);
+  const view = render(WorkersPage, { data: data(workspaceId, item) });
+  try {
+    await screen.findByRole("button", { name: "Delete Catalog worker" });
+    await fireEvent.click(screen.getByRole("button", { name: "Pin Catalog worker" }));
+    await screen.findByText(/HTTP 403: Permission denied/);
+    expect(screen.queryByText("Worker pinned")).toBeNull();
+    expect(screen.queryByText("Catalog worker")).toBeNull();
+    expect(screen.queryByRole("button", { name: "Pin Catalog worker" })).toBeNull();
+    expect(screen.queryByText("Worker pin change rejected")).toBeNull();
+    expect(screen.queryByText(/private-canary/)).toBeNull();
+    expect(request.mock.calls.filter(([url]) => String(url).endsWith("/cleanup-plan"))).toHaveLength(1);
+
+    observation = "unavailable";
+    await refreshWorkspaceWorkers(workspaceId);
+    await screen.findByText(/HTTP 503/);
+    expect(screen.queryByText("Catalog worker")).toBeNull();
+    observation = "recovered";
+    await refreshWorkspaceWorkers(workspaceId);
+    await screen.findByRole("button", { name: "Unpin Catalog worker" });
+    expect(screen.queryByText("Worker pinned")).toBeNull();
+    expect(screen.queryByText("Worker catalog unavailable")).toBeNull();
+    expect(request.mock.calls.filter(([, init]) => init?.method === "PUT")).toHaveLength(1);
+  } finally {
+    view.unmount();
+    disposeWorkspaceWorkersStore(workspaceId);
+  }
+});
+
+test("unconfirmed and rejected pin commands identify their distinct visible Workers", async () => {
+  const store = catalog();
+  const first = worker();
+  const second = worker({ worker_id: "worker-b", resource_key: "W-2", display_name: "Second Worker" });
+  const request = vi.fn(async (url: RequestInfo | URL, _init?: RequestInit) => {
+    const path = String(url);
+    if (path.endsWith("/worker-a/pin")) throw new Error("private-canary");
+    if (path.endsWith("/worker-b/pin")) return denied();
+    return Response.json(plan());
+  });
+  vi.stubGlobal("fetch", request);
+  render(WorkspaceAlerts);
+  render(WorkersPage, { data: data() });
+  publish(store, [first, second]);
+  await fireEvent.click(await screen.findByRole("button", { name: "Unpin Catalog worker" }));
+  await screen.findByText("Worker pin change unconfirmed");
+  await fireEvent.click(screen.getByRole("button", { name: "Unpin Second Worker" }));
+  await screen.findByText("Worker pin change rejected");
+  expect(screen.getByText(/^W-1: Reload Workers/)).toBeTruthy();
+  expect(screen.getByText(/^W-2: Worker pin request failed.*Permission denied/)).toBeTruthy();
+  expect(screen.queryByText(/private-canary/)).toBeNull();
+  expect(request.mock.calls.filter(([, init]) => init?.method === "DELETE")).toHaveLength(2);
+  expect(shared.refresh).not.toHaveBeenCalled();
+});
+
 test.each([503, "transport", "different Worker", 403] as const)(
   "pin change with %s never reports success or refreshes automatically",
   async (failure) => {

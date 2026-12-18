@@ -33,6 +33,8 @@
 
   let lifetime = 0;
   let cleanupEpoch = 0;
+  let workerAccessEpoch = 0;
+  let catalogAccessDenied = $state(false);
   const pendingPinPlans = new Set<string>();
   const pinAlerts = new Set<string>();
   let catalogRefreshing = $state(true);
@@ -44,11 +46,21 @@
     return { workspaceId: id, isCurrent: () => lifetime === epoch && workspaceId === id };
   }
 
+  function workerActionScope() {
+    const scope = actionScope();
+    const accessEpoch = workerAccessEpoch;
+    return {
+      ...scope,
+      isCurrent: () => scope.isCurrent() && accessEpoch === workerAccessEpoch && !catalogAccessDenied,
+    };
+  }
+
   $effect(() => {
     const id = workspaceId;
     lifetime++;
     cleanupEpoch++;
     busyAction = null;
+    catalogAccessDenied = false;
     restoreRetries = {};
     catalogReady = false;
     const initial = untrack(() => data);
@@ -73,7 +85,22 @@
         cleanupPlans = {};
         ++cleanupEpoch;
       }
+      if (state.catalogAccessDenied) {
+        if (!catalogAccessDenied) {
+          ++workerAccessEpoch;
+          ++cleanupEpoch;
+          catalogAccessDenied = true;
+          busyAction = null;
+          workers = [];
+          cleanupPlans = {};
+          restoreRetries = {};
+          pendingPinPlans.clear();
+          clearPinAlerts();
+        }
+        return;
+      }
       if (state.catalogWorkers === null) return;
+      catalogAccessDenied = false;
       catalogReady = true;
       workers = state.catalogWorkers;
       // Subscription overlays stay visible during the GET, but cleanup must wait
@@ -99,8 +126,7 @@
       cleanupEpoch++;
       unsubscribe();
       pendingPinPlans.clear();
-      for (const id of pinAlerts) dismissWorkspaceAlert(id);
-      pinAlerts.clear();
+      clearPinAlerts();
     };
   });
 
@@ -114,6 +140,11 @@
 
   function actionsDisabled(): boolean {
     return busyAction !== null;
+  }
+
+  function clearPinAlerts(): void {
+    for (const id of pinAlerts) dismissWorkspaceAlert(id);
+    pinAlerts.clear();
   }
 
   function notifyPin(level: WorkspaceAlertLevel, title: string, message: string): void {
@@ -143,8 +174,8 @@
 
   async function restoreWorker(worker: Worker, retry = false): Promise<void> {
     const key = workerKey(worker);
-    if (busyAction || (retry ? !restoreRetries[key] : restoreRetries[key] || !canRestoreWorker(worker))) return;
-    const scope = actionScope();
+    if (catalogAccessDenied || busyAction || (retry ? !restoreRetries[key] : restoreRetries[key] || !canRestoreWorker(worker))) return;
+    const scope = workerActionScope();
     const request = retry ? restoreRetries[key] : createRestoreRequest(worker);
     busyAction = { workerKey: key, kind: 'restore' };
     cleanupPlans = {};
@@ -171,8 +202,8 @@
   }
 
   async function setPinned(worker: Worker, pinned: boolean): Promise<void> {
-    if (busyAction) return;
-    const scope = actionScope();
+    if (catalogAccessDenied || busyAction) return;
+    const scope = workerActionScope();
     busyAction = { workerKey: workerKey(worker), kind: 'pin' };
     cleanupPlans = {};
     ++cleanupEpoch;
@@ -191,7 +222,7 @@
           const failure = await receiveHttpFailure(response);
           if (!scope.isCurrent()) return;
           if (failure.kind === 'legacy_status' || (failure.kind === 'diagnostic' && failure.code === 'host_authorization_denied')) {
-            notifyPin('error', 'Worker pin change rejected', describeHttpFailure(failure, 'Worker pin'));
+            notifyPin('error', 'Worker pin change rejected', `${worker.resource_key}: ${describeHttpFailure(failure, 'Worker pin')}`);
             return;
           }
           throw new Error('Pin response unconfirmed');
@@ -202,7 +233,7 @@
         }
       } catch {
         if (scope.isCurrent()) {
-          notifyPin('error', 'Worker pin change unconfirmed', 'Reload Workers to check the current state. Do not repeat the pin change to verify it.');
+          notifyPin('error', 'Worker pin change unconfirmed', `${worker.resource_key}: Reload Workers to check the current state. Do not repeat the pin change to verify it.`);
         }
         return;
       }
@@ -243,8 +274,8 @@
 
   async function deleteWorker(worker: Worker, candidate: CleanupWorkerCandidate): Promise<void> {
     const plan = cleanupPlans?.[worker.runtime_id];
-    if (!plan || busyAction || !canDeleteCandidate(worker, candidate) || cleanupCandidate(worker) !== candidate) return;
-    const scope = actionScope();
+    if (catalogAccessDenied || !plan || busyAction || !canDeleteCandidate(worker, candidate) || cleanupCandidate(worker) !== candidate) return;
+    const scope = workerActionScope();
     busyAction = { workerKey: workerKey(worker), kind: 'delete' };
     cleanupPlans = {};
     ++cleanupEpoch;
@@ -312,7 +343,9 @@
     <a class="section-action" href={`/w/${data.workspaceId}/workers/new`}>New Worker</a>
   </header>
 
-  {#if !catalogReady && data.workersError}
+  {#if catalogAccessDenied}
+    <p class="section-state error">You do not have access to the Worker list.</p>
+  {:else if !catalogReady && data.workersError}
     <p class="section-state error">{data.workersError}</p>
   {:else if !catalogReady && !data.workers}
     <p class="section-state">Loading Workers…</p>
