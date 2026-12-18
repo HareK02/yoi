@@ -221,7 +221,8 @@
         if (!response.ok) {
           const failure = await receiveHttpFailure(response);
           if (!scope.isCurrent()) return;
-          if (failure.kind === 'legacy_status' || (failure.kind === 'diagnostic' && failure.code === 'host_authorization_denied')) {
+          const legacyRejection = failure.kind === 'legacy_status' && (failure.status === 404 || failure.status === 409);
+          if (legacyRejection || (failure.kind === 'diagnostic' && failure.code === 'host_authorization_denied')) {
             notifyPin('error', 'Worker pin change rejected', `${worker.resource_key}: ${describeHttpFailure(failure, 'Worker pin')}`);
             return;
           }

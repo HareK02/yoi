@@ -605,19 +605,16 @@ test("unconfirmed and rejected pin commands identify their distinct visible Work
   expect(shared.refresh).not.toHaveBeenCalled();
 });
 
-test.each([503, "transport", "different Worker", 403] as const)(
+test.each([503, "transport", "different Worker", "unclassified 403", 403] as const)(
   "pin change with %s never reports success or refreshes automatically",
   async (failure) => {
     const store = catalog();
     const request = vi.fn(async (url: RequestInfo | URL, _init?: RequestInit) => {
       if (!String(url).endsWith("/pin")) return Response.json(plan());
       if (failure === "transport") throw new Error("private-canary");
-      if (failure === 403) {
-        return Response.json({
-          error: "Forbidden",
-          message: "private-canary",
-          diagnostics: [{ code: "host_authorization_denied", severity: "error", message: "private-canary" }],
-        }, { status: failure });
+      if (failure === 403) return denied();
+      if (failure === "unclassified 403") {
+        return Response.json({ error: "Forbidden", message: "private-canary", diagnostics: [] }, { status: 403 });
       }
       if (typeof failure === "number") return new Response(null, { status: failure });
       return Response.json({
