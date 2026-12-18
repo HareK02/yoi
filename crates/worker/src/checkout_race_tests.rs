@@ -23,12 +23,14 @@ type ObserveHook = Box<dyn FnOnce(&WorkdirPath) + Send>;
 
 /// Shared local provider with a one-shot, synchronous observation boundary.
 /// Take the callback out of the lock before invoking it: it may call the router.
-struct HookedSession {
+pub(crate) struct HookedSession {
     local: LocalWorkdirSession,
     observe_hook: Mutex<Option<ObserveHook>>,
     stall_path: Mutex<Option<WorkdirPath>>,
     stalled_observations: AtomicUsize,
     searches: AtomicUsize,
+    writes: AtomicUsize,
+    lose_write_reply: bool,
 }
 
 impl std::fmt::Debug for HookedSession {
@@ -43,6 +45,10 @@ impl std::fmt::Debug for HookedSession {
 
 impl HookedSession {
     fn new(dir: &TempDir) -> Arc<Self> {
+        Self::with_write_reply_loss(dir, false)
+    }
+
+    pub(crate) fn with_write_reply_loss(dir: &TempDir, lose_write_reply: bool) -> Arc<Self> {
         Arc::new(Self {
             local: LocalWorkdirSession::materialized(
                 dir.path().to_path_buf(),
@@ -54,7 +60,13 @@ impl HookedSession {
             stall_path: Mutex::new(None),
             stalled_observations: AtomicUsize::new(0),
             searches: AtomicUsize::new(0),
+            writes: AtomicUsize::new(0),
+            lose_write_reply,
         })
+    }
+
+    pub(crate) fn writes(&self) -> usize {
+        self.writes.load(Ordering::SeqCst)
     }
 
     fn on_next_observe(&self, hook: impl FnOnce(&WorkdirPath) + Send + 'static) {
@@ -124,7 +136,17 @@ impl WorkdirSession for HookedSession {
         &self,
         request: CheckoutRequest,
     ) -> Result<CheckoutResult, WorkdirError> {
-        self.local.checkout_execute(request).await
+        let write = matches!(&request.operation, workdir::CheckoutOperation::Write { .. });
+        if write {
+            self.writes.fetch_add(1, Ordering::SeqCst);
+        }
+        let result = self.local.checkout_execute(request).await?;
+        if write && self.lose_write_reply {
+            return Err(WorkdirError::OutcomeUnknown(
+                "synthetic-private-provider-detail".into(),
+            ));
+        }
+        Ok(result)
     }
 
     async fn checkout_search(

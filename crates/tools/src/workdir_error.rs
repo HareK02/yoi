@@ -121,6 +121,11 @@ impl WorkdirToolError {
             ToolFailureBoundary::Execution
         };
         let guidance = match source {
+            WorkdirError::Unavailable(_)
+                if matches!(code, Some(CheckoutCode::CheckoutNotDispatched)) =>
+            {
+                " The checkout operation was not dispatched to the provider."
+            }
             WorkdirError::OutcomeUnknown(_) => {
                 " Outcome unknown; do not automatically resend; inspect current state before deciding recovery."
             }

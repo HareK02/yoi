@@ -226,6 +226,8 @@ pub enum WipOperationError {
     ExecutionFailure(ToolOutput),
     Cancelled(ToolOutput),
     Interrupted(ToolOutput),
+    /// The WIP handler ran, but the provider never received the operation.
+    ProviderNotDispatched(Option<ToolOutput>),
     OutcomeUnknown(String),
     /// Cause disclosure does not settle the operation or authorize another attempt.
     OutcomeUnknownWithFailure {
@@ -2342,6 +2344,7 @@ pub enum WipAuditOutcome {
     Success,
     ExecutionFailed,
     Rejected,
+    ProviderNotDispatched,
     Cancelled,
     Interrupted,
     Disconnected,
@@ -2888,6 +2891,15 @@ impl WipRuntime {
                     WipAuditOutcome::Interrupted,
                 ))
             }
+            Err(WipOperationError::ProviderNotDispatched(failure)) => self
+                .protocol_failure_response(
+                    protocol_error(
+                        ProtocolErrorCode::Internal,
+                        "operation was not dispatched to the provider",
+                    ),
+                    failure.map(ToolError::ExecutionFailure),
+                    WipAuditOutcome::ProviderNotDispatched,
+                ),
             Err(WipOperationError::OutcomeUnknown(message)) => {
                 let tool_error = ToolError::ExecutionFailed(format!(
                     "WIP operation outcome unknown; do not retry automatically: {message}"
@@ -3228,6 +3240,7 @@ impl WipRuntime {
 #[cfg(test)]
 mod tests {
     use super::*;
+    mod checkout_dispatch_tests;
     use agen::llm_client::client::LlmClient;
     use agen::llm_client::{ClientError, Request as LlmRequest, ResponseStream};
     use futures::stream;
