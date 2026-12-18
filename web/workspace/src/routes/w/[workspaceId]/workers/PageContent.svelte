@@ -392,6 +392,7 @@
             {@const recovery = cleanup && isDeletionRecovery(worker, cleanup)}
             {@const anyActionDisabled = actionsDisabled()}
             {@const workerDisplayName = worker.display_name || worker.label}
+            {@const workdirIncomplete = worker.diagnostics?.some(({ code }) => code === 'worker_workdir_observation_incomplete')}
             <tr>
               <td>
                 {#if canOpenWorkerConsole(worker) && worker.resource_key}
@@ -408,7 +409,14 @@
                 {#if worker.removal}<WorkerRemovalStatus removal={worker.removal} />{/if}
               </td>
               <td><span class="pill {worker.pinned ? 'success' : 'muted'}">{worker.retention_state ?? 'normal'}</span></td>
-              <td>{workerDirectory(worker)}</td>
+              <td>
+                {#if !workdirIncomplete || worker.workdir_attachments?.length}
+                  {workerDirectory(worker)}
+                {/if}
+                {#if workdirIncomplete}
+                  <small>Workdir information could not be fully verified.</small>
+                {/if}
+              </td>
               <td>
                 <div class="worker-actions" aria-label={`Actions for ${workerDisplayName}`}>
                   <button

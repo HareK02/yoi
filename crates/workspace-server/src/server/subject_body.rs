@@ -109,11 +109,7 @@ pub(super) fn snapshot(api: &WorkspaceApi, subject: &str) -> ApiResult<SubjectBo
                     .ok_or_else(|| Error::UnknownWorker {
                         worker: lease.worker.clone(),
                     })?;
-                let links = api
-                    .store
-                    .list_worker_workdir_links(api.workspace_id(), &lease.worker)?;
-                let workdirs = api.store.list_workdir_registry(api.workspace_id(), 500)?;
-                project_worker_registry_projection(api, Some(&live), &record, links, &workdirs)
+                project_worker_registry_projection(api, Some(&live), &record)
             };
             match observe() {
                 Ok(worker) => SubjectBodyObservation::Available { worker },
