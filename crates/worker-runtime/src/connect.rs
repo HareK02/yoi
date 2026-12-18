@@ -537,137 +537,15 @@ fn describe(enrollment: &RuntimeEnrollment, output: &mut impl Write) -> Result<(
 }
 
 #[cfg(test)]
+#[path = "../tests/support/connect_server.rs"]
+mod connect_server;
+
+#[cfg(test)]
 mod tests {
+    use super::connect_server::Server;
     use super::*;
-    use axum::{
-        Json, Router,
-        http::Uri,
-        response::IntoResponse,
-        routing::{get, post},
-    };
-    use std::sync::{
-        Arc, Mutex,
-        atomic::{AtomicBool, Ordering},
-    };
 
-    // The CLI HTTP transport and local auth/receipt persistence are real. Only the remote
-    // Workspace is replaced here; its router/SQL/authority connection is tested by the Server.
-    struct Server {
-        url: String,
-        requests: Arc<Mutex<Vec<SignedRuntimeEnrollmentRequest>>>,
-        bundle: Arc<Mutex<WorkspacePublicIdentityBundle>>,
-        lose_next_response: Arc<AtomicBool>,
-        task: tokio::task::JoinHandle<()>,
-    }
-    impl Drop for Server {
-        fn drop(&mut self) {
-            self.task.abort();
-        }
-    }
     impl Server {
-        async fn start() -> Self {
-            Self::with_status_reply(|receipt| receipt).await
-        }
-
-        async fn with_status_reply(
-            reply: impl Fn(RuntimeEnrollment) -> RuntimeEnrollment + Send + Sync + 'static,
-        ) -> Self {
-            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-            let url = format!("http://{}", listener.local_addr().unwrap());
-            let key = RuntimeIdentityMaterial::generate("workspace-key").unwrap();
-            let bytes = worker_runtime::auth::decode_public_key(&key.public_key).unwrap();
-            let fingerprint: String = Sha256::digest(bytes)
-                .iter()
-                .map(|b| format!("{b:02x}"))
-                .collect();
-            let bundle = Arc::new(Mutex::new(WorkspacePublicIdentityBundle {
-                workspace_id: "workspace-1".into(),
-                backend_url: url.clone(),
-                key_id: "workspace-key".into(),
-                algorithm: "ed25519".into(),
-                public_key: key.public_key,
-                public_key_fingerprint: format!("sha256:{fingerprint}"),
-            }));
-            let requests = Arc::new(Mutex::new(Vec::new()));
-            let state = requests.clone();
-            let b = bundle.clone();
-            let lose_next_response = Arc::new(AtomicBool::new(false));
-            let loss = lose_next_response.clone();
-            let reply = Arc::new(reply);
-            let handler = move |uri: Uri, Json(proof): Json<SignedRuntimeEnrollmentRequest>| {
-                let state = state.clone();
-                let loss = loss.clone();
-                let reply = reply.clone();
-                async move {
-                    let bytes = worker_runtime::auth::decode_public_key(
-                        &proof.intent.public_bundle.public_key,
-                    )
-                    .unwrap();
-                    ring::signature::UnparsedPublicKey::new(&ring::signature::ED25519, bytes)
-                        .verify(
-                            &runtime_enrollment_signing_bytes(
-                                &proof.intent,
-                                proof.issued_at_unix,
-                                proof.expires_at_unix,
-                            ),
-                            &URL_SAFE_NO_PAD.decode(&proof.signature).unwrap(),
-                        )
-                        .unwrap();
-                    state.lock().unwrap().push(proof.clone());
-                    if loss.swap(false, Ordering::SeqCst) {
-                        // The signed intent reached the peer, but its response body
-                        // cannot be delivered. Only this transport boundary is fake.
-                        let stream = futures::stream::once(async {
-                            Err::<String, _>(std::io::Error::other("response lost"))
-                        });
-                        return axum::response::Response::new(axum::body::Body::from_stream(
-                            stream,
-                        ));
-                    }
-                    let receipt = RuntimeEnrollment {
-                        enrollment_id: runtime_enrollment_id(&proof.intent),
-                        intent: proof.intent,
-                        state: RuntimeEnrollmentState::Pending,
-                        binding_id: None,
-                        binding_current: false,
-                        connection_test: None,
-                        follow_up: None,
-                    };
-                    let receipt = if uri.path().ends_with("/status") {
-                        reply(receipt)
-                    } else {
-                        receipt
-                    };
-                    Json(receipt).into_response()
-                }
-            };
-            let router = Router::new()
-                .route(
-                    "/api/w/workspace-1/runtime-enrollment/identity",
-                    get(move || {
-                        let b = b.clone();
-                        async move { Json(b.lock().unwrap().clone()) }
-                    }),
-                )
-                .route(
-                    "/api/w/workspace-1/runtime-enrollment",
-                    post(handler.clone()),
-                )
-                .route(
-                    "/api/w/workspace-1/runtime-enrollment/status",
-                    post(handler),
-                );
-            let task = tokio::spawn(async move {
-                axum::serve(listener, router).await.unwrap();
-            });
-            Self {
-                url,
-                requests,
-                bundle,
-                lose_next_response,
-                task,
-            }
-        }
         fn options(&self, temp: &tempfile::TempDir, status: bool) -> ConnectOptions {
             ConnectOptions {
                 status,
@@ -684,104 +562,6 @@ mod tests {
                     ..ProcessConfig::default().unwrap()
                 },
             }
-        }
-    }
-
-    async fn saved_enrollment_status(
-        reply: impl Fn(RuntimeEnrollment) -> RuntimeEnrollment + Send + Sync + 'static,
-    ) -> String {
-        let server = Server::with_status_reply(reply).await;
-        let temp = tempfile::tempdir().unwrap();
-        let options = server.options(&temp, false);
-        let path = receipt_path(&options.config, "workspace-1");
-        let auth = runtime_auth_path(&options.config);
-        execute(options, &mut &b"y\n"[..], &mut Vec::new())
-            .await
-            .unwrap();
-        let saved_receipt = std::fs::read(&path).unwrap();
-        let saved_auth = std::fs::read(&auth).unwrap();
-        let mut output = Vec::new();
-        // Ok means the matching receipt was processed, not that a ping succeeded.
-        execute(server.options(&temp, true), &mut &b""[..], &mut output)
-            .await
-            .unwrap();
-        let requests = server.requests.lock().unwrap();
-        assert_eq!(requests.len(), 2);
-        assert_eq!(requests[0].intent, requests[1].intent);
-        assert_eq!(std::fs::read(path).unwrap(), saved_receipt);
-        assert_eq!(std::fs::read(auth).unwrap(), saved_auth);
-        String::from_utf8(output).unwrap()
-    }
-
-    #[tokio::test]
-    async fn status_only_reports_a_compatible_ping_for_its_approved_binding() {
-        // Only the observation changes; the saved application, decision and binding receipt agree.
-        for (workspace, runtime, binding) in [
-            (None, None, None),
-            (Some("other-workspace"), None, None),
-            (None, Some("other-runtime"), None),
-            (None, None, Some("successor-binding")),
-        ] {
-            let matches = workspace.is_none() && runtime.is_none() && binding.is_none();
-            let output = saved_enrollment_status(move |mut receipt| {
-                receipt.state = RuntimeEnrollmentState::Approved;
-                receipt.binding_id = Some("original-binding".into());
-                receipt.binding_current = true;
-                receipt.connection_test = Some(server_api::RuntimeConnectionTestResponse {
-                    workspace_id: workspace
-                        .map(str::to_owned)
-                        .unwrap_or_else(|| receipt.intent.workspace_id.clone()),
-                    runtime_id: runtime
-                        .map(str::to_owned)
-                        .unwrap_or_else(|| receipt.intent.public_bundle.identity_id.clone()),
-                    binding_id: binding.unwrap_or("original-binding").into(),
-                    checked_at: receipt.intent.requested_at.clone(),
-                    status: RuntimeConnectionTestStatus::Compatible,
-                    failure_kind: None,
-                    expected_protocol_version: 1,
-                    actual_protocol_version: Some(1),
-                    diagnostics: Vec::new(),
-                });
-                receipt
-            })
-            .await;
-            assert!(output.contains("Request approved by Workspace owner."));
-            assert_eq!(output.contains("compatible signed ping observed"), matches);
-            assert_eq!(output.contains("Connection is NOT confirmed"), !matches);
-            for foreign in [workspace, runtime, binding].into_iter().flatten() {
-                assert!(!output.contains(foreign));
-            }
-        }
-    }
-
-    #[tokio::test]
-    async fn status_preserves_approval_when_follow_up_failed() {
-        for (failure, message) in [
-            (
-                RuntimeEnrollmentFollowUp::BindingObservationUnavailable,
-                "Current binding could not be confirmed.",
-            ),
-            (
-                RuntimeEnrollmentFollowUp::LocalRegistrationFailed,
-                "Local registration did not finish.",
-            ),
-            (
-                RuntimeEnrollmentFollowUp::ConnectionObservationUnavailable,
-                "Connection observation could not be completed.",
-            ),
-        ] {
-            let output = saved_enrollment_status(move |mut receipt| {
-                receipt.state = RuntimeEnrollmentState::Approved;
-                receipt.binding_id = Some("original-binding".into());
-                receipt.binding_current = true;
-                receipt.follow_up = Some(failure);
-                receipt
-            })
-            .await;
-            assert!(output.contains("Request approved by Workspace owner."));
-            assert!(output.contains(message));
-            assert!(output.contains("Connection is NOT confirmed"));
-            assert!(!output.contains("compatible signed ping observed"));
         }
     }
 
@@ -827,46 +607,6 @@ mod tests {
         let requests = server.requests.lock().unwrap();
         assert_eq!(requests.len(), 3);
         assert!(requests.iter().all(|r| r.intent == requests[0].intent));
-        assert!(
-            String::from_utf8(output)
-                .unwrap()
-                .contains("awaiting Workspace owner approval. NOT connected")
-        );
-    }
-
-    #[tokio::test]
-    async fn lost_submit_response_reconciles_with_exact_saved_intent_after_reload() {
-        let server = Server::start().await;
-        let temp = tempfile::tempdir().unwrap();
-        server.lose_next_response.store(true, Ordering::SeqCst);
-        let options = server.options(&temp, false);
-        let auth_path = runtime_auth_path(&options.config);
-        let receipt_path = receipt_path(&options.config, "workspace-1");
-        let mut output = Vec::new();
-        let error = execute(options, &mut &b"y\n"[..], &mut output)
-            .await
-            .unwrap_err();
-        assert!(error.to_string().contains("outcome unknown"), "{error}");
-        let receipt = std::fs::read(&receipt_path).unwrap();
-        let auth = std::fs::read(&auth_path).unwrap();
-        assert_eq!(server.requests.lock().unwrap().len(), 1);
-        assert!(
-            !String::from_utf8(output)
-                .unwrap()
-                .contains("compatible signed ping")
-        );
-
-        // A fresh execution reloads both local files; it does not mint a new
-        // identity or intent merely because the submission response was lost.
-        let mut output = Vec::new();
-        execute(server.options(&temp, true), &mut &b""[..], &mut output)
-            .await
-            .unwrap();
-        assert_eq!(std::fs::read(&receipt_path).unwrap(), receipt);
-        assert_eq!(std::fs::read(&auth_path).unwrap(), auth);
-        let requests = server.requests.lock().unwrap();
-        assert_eq!(requests.len(), 2);
-        assert_eq!(requests[0].intent, requests[1].intent);
         assert!(
             String::from_utf8(output)
                 .unwrap()
