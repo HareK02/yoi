@@ -109,6 +109,44 @@ impl WorkspaceCatalogService {
                 "Workspace owner must be a user account".to_string(),
             ));
         }
+        let intent = WorkspaceCreateIntent::new(request, owner_account_id, requested_workspace_id)?;
+        let (signing_identity, reservation_key) =
+            self.signing_identities.prepare_workspace_creation(
+                &intent.operation_key,
+                &intent.fingerprint,
+                &intent.proposed_workspace_id,
+                &intent.owner_account_id,
+            )?;
+        let bootstrap = intent.into_bootstrap(signing_identity.workspace_id.clone());
+        let result = self.store.create_workspace_bootstrap(
+            &bootstrap,
+            &signing_identity,
+            &reservation_key,
+        )?;
+        Ok(WorkspaceCreateResult {
+            workspace: result.workspace,
+            repository: result.repository,
+            request_fingerprint: bootstrap.request_fingerprint,
+            replayed: result.replayed,
+        })
+    }
+}
+
+pub(crate) struct WorkspaceCreateIntent {
+    pub(crate) operation_key: String,
+    pub(crate) fingerprint: String,
+    pub(crate) proposed_workspace_id: String,
+    pub(crate) owner_account_id: String,
+    display_name: String,
+    repository_intent: Option<(String, RepositorySource, String)>,
+}
+
+impl WorkspaceCreateIntent {
+    pub(crate) fn new(
+        request: WorkspaceCreateRequest,
+        owner_account_id: String,
+        requested_workspace_id: Option<String>,
+    ) -> Result<Self> {
         let operation_key = normalize_required(
             "operation_key",
             request.operation_key,
@@ -151,53 +189,54 @@ impl WorkspaceCatalogService {
                 (key.as_str(), source.uri.as_str(), selector.as_str())
             }),
         );
-        let now = Utc::now().to_rfc3339_opts(SecondsFormat::Millis, true);
-        let (signing_identity, identity_provisioning_operation_key) =
-            self.signing_identities.prepare_workspace_creation(
-                &operation_key,
-                &fingerprint,
-                &proposed_workspace_id,
-                &owner_account_id,
-            )?;
-        let workspace_id = signing_identity.workspace_id.clone();
-        let result = self.store.create_workspace_bootstrap(
-            &WorkspaceBootstrapRecord {
-                operation_key,
-                request_fingerprint: fingerprint.clone(),
-                workspace: WorkspaceRecord {
-                    workspace_id: workspace_id.clone(),
-                    owner_account_id,
-                    display_name,
-                    state: "active".to_string(),
-                    created_at: now.clone(),
-                    updated_at: now.clone(),
-                },
-                repository: repository_intent.map(
-                    |(repository_key, repository_source, default_ref)| RepositoryRecord {
-                        workspace_id,
-                        repository_id: Uuid::now_v7().to_string(),
-                        repository_key: repository_key.clone(),
-                        kind: "git".to_string(),
-                        provider: Some("git".to_string()),
-                        source: repository_source.clone(),
-                        default_ref: Some(default_ref),
-                        source_fingerprint: repository_source_fingerprint(&repository_source),
-                        observed_status: RepositoryObservedStatus::Unverified,
-                        observed_at: None,
-                        created_at: now.clone(),
-                        updated_at: now,
-                    },
-                ),
-            },
-            &signing_identity,
-            &identity_provisioning_operation_key,
-        )?;
-        Ok(WorkspaceCreateResult {
-            workspace: result.workspace,
-            repository: result.repository,
-            request_fingerprint: fingerprint,
-            replayed: result.replayed,
+        Ok(Self {
+            operation_key,
+            fingerprint,
+            proposed_workspace_id,
+            owner_account_id,
+            display_name,
+            repository_intent,
         })
+    }
+
+    pub(crate) fn into_bootstrap(self, workspace_id: String) -> WorkspaceBootstrapRecord {
+        let Self {
+            operation_key,
+            fingerprint,
+            owner_account_id,
+            display_name,
+            repository_intent,
+            ..
+        } = self;
+        let now = Utc::now().to_rfc3339_opts(SecondsFormat::Millis, true);
+        WorkspaceBootstrapRecord {
+            operation_key,
+            request_fingerprint: fingerprint,
+            workspace: WorkspaceRecord {
+                workspace_id: workspace_id.clone(),
+                owner_account_id,
+                display_name,
+                state: "active".to_string(),
+                created_at: now.clone(),
+                updated_at: now.clone(),
+            },
+            repository: repository_intent.map(
+                |(repository_key, repository_source, default_ref)| RepositoryRecord {
+                    workspace_id,
+                    repository_id: Uuid::now_v7().to_string(),
+                    repository_key,
+                    kind: "git".to_string(),
+                    provider: Some("git".to_string()),
+                    source: repository_source.clone(),
+                    default_ref: Some(default_ref),
+                    source_fingerprint: repository_source_fingerprint(&repository_source),
+                    observed_status: RepositoryObservedStatus::Unverified,
+                    observed_at: None,
+                    created_at: now.clone(),
+                    updated_at: now,
+                },
+            ),
+        }
     }
 }
 

@@ -5,7 +5,6 @@ use super::pg_fixture::PgFixture;
 use crate::{
     Error,
     auth::token_hash,
-    hosts::merge_workspace_runtime_bindings,
     worker_source::runtime_request::postgres::{
         PgSession,
         catalog::{CatalogEndpoint, OpenCatalog, PostgresCatalog},
@@ -105,7 +104,7 @@ async fn catalog_open_does_not_adopt_or_reinitialize() {
 
     observer
         .client
-        .batch_execute("UPDATE yoi_catalog.catalog_identity SET schema_version = 2")
+        .batch_execute("UPDATE yoi_catalog.catalog_identity SET schema_version = 3")
         .await
         .unwrap();
     assert!(matches!(
@@ -122,7 +121,7 @@ async fn catalog_open_does_not_adopt_or_reinitialize() {
             .await
             .unwrap()
             .get::<_, i32>(0),
-        2
+        3
     );
     fixture.stop();
 }
@@ -172,14 +171,10 @@ async fn catalog_startup_queries_preserve_workspace_scope_and_surface_errors() {
             .collect::<Vec<_>>(),
         ["workspace-a", "workspace-b"]
     );
-    let mut sources = Vec::new();
-    for workspace in workspaces {
-        let bindings = catalog
-            .list_startup_bindings(&workspace.workspace_id)
-            .await
-            .unwrap();
-        merge_workspace_runtime_bindings(&mut sources, bindings).unwrap();
-    }
+    let catalog = std::sync::Arc::new(catalog);
+    let sources = crate::server::postgres_runtime_sources(catalog.clone())
+        .await
+        .unwrap();
     assert_eq!(sources.len(), 2);
     for (source, (workspace, url)) in sources.iter().zip([
         ("workspace-a", "http://127.0.0.1:101"),
@@ -214,5 +209,375 @@ async fn catalog_startup_queries_preserve_workspace_scope_and_surface_errors() {
         catalog.resumable_workspace_deletion_operation_ids().await,
         Err(Error::DbExecutorUnavailable)
     ));
+    fixture.stop();
+}
+
+#[tokio::test]
+#[ignore = "requires the pinned PostgreSQL 17 distribution; run via nix shell .#postgresql-test"]
+async fn catalog_migrates_only_matching_v1_identity_and_rolls_back_failed_ddl() {
+    use super::{AUTHORITY_SCHEMA, PROOF_SCHEMA};
+
+    let mut fixture = PgFixture::start().await;
+    let config = fixture.config();
+    let observer = PgSession::connect(&config).await.unwrap();
+    let db = &observer.client;
+    db.batch_execute("CREATE SCHEMA yoi_catalog; SET search_path = yoi_catalog;")
+        .await
+        .unwrap();
+    db.batch_execute(AUTHORITY_SCHEMA).await.unwrap();
+    db.batch_execute(PROOF_SCHEMA).await.unwrap();
+    db.batch_execute(include_str!("postgres_catalog_v1.sql"))
+        .await
+        .unwrap();
+    db.execute(
+        "INSERT INTO catalog_identity VALUES (TRUE, $1, 1)",
+        &[&CATALOG_ID.to_string()],
+    )
+    .await
+    .unwrap();
+    db.batch_execute(
+        "INSERT INTO accounts VALUES ('owner', 'user', 'fixture-owner', 'Fixture', '1', '1');
+         INSERT INTO workspaces VALUES ('v1-workspace', 'V1', 'active', '1', '1', 'owner');",
+    )
+    .await
+    .unwrap();
+
+    assert!(matches!(
+        PostgresCatalog::open(endpoint(&config, Uuid::from_u128(2)), OpenCatalog::Existing).await,
+        Err(Error::Config(_))
+    ));
+    let version_and_new_table = async || {
+        let row = db.query_one(
+            "SELECT schema_version, to_regclass('yoi_catalog.repositories') IS NOT NULL FROM catalog_identity",
+            &[],
+        ).await.unwrap();
+        (row.get::<_, i32>(0), row.get::<_, bool>(1))
+    };
+    assert_eq!(version_and_new_table().await, (1, false));
+    db.batch_execute("CREATE TABLE workspace_resource_key_counters (fixture_blocker BOOL)")
+        .await
+        .unwrap();
+    let open = || PostgresCatalog::open(endpoint(&config, CATALOG_ID), OpenCatalog::Existing);
+    assert!(matches!(open().await, Err(Error::DbExecutorUnavailable)));
+    assert_eq!(version_and_new_table().await, (1, false));
+    db.batch_execute("DROP TABLE workspace_resource_key_counters")
+        .await
+        .unwrap();
+
+    let (first, second) = tokio::join!(open(), open());
+    let first = first.unwrap();
+    second.unwrap();
+    assert_eq!(version_and_new_table().await, (2, true));
+    let workspaces = first.list_visible_workspaces("owner", 10).await.unwrap();
+    assert_eq!(workspaces.len(), 1);
+    assert_eq!(workspaces[0].workspace_id, "v1-workspace");
+    fixture.stop();
+}
+
+#[tokio::test]
+#[ignore = "requires the pinned PostgreSQL 17 distribution; run via nix shell .#postgresql-test"]
+async fn workspace_bootstrap_rolls_back_atomically_and_replays_reserved_identity() {
+    use std::sync::Arc;
+
+    use server_api::{InitialRepositoryIntent, WorkspaceCreateRequest};
+
+    use crate::workspace_signing_identity::FsWorkspaceSigningMaterialStore;
+
+    let mut fixture = PgFixture::start().await;
+    let config = fixture.config();
+    let catalog =
+        PostgresCatalog::open(endpoint(&config, CATALOG_ID), OpenCatalog::InitializeEmpty)
+            .await
+            .unwrap();
+    let db = PgSession::connect(&config).await.unwrap();
+    db.client.batch_execute(
+        "SET search_path = yoi_catalog;
+         INSERT INTO accounts VALUES
+           ('owner', 'user', 'fixture-owner', 'Owner', '1', '1'),
+           ('member', 'user', 'fixture-member', 'Member', '1', '1'),
+           ('org', 'organization', 'fixture-org', 'Organization', '1', '1');
+         INSERT INTO users VALUES
+           ('owner-user', 'owner', 'fixture-owner', 'Owner', '1', '1'),
+           ('member-user', 'member', 'fixture-member', 'Member', '1', '1');
+         ALTER TABLE workspace_create_operations ADD CONSTRAINT injected_late_failure CHECK (FALSE);",
+    ).await.unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let materials = Arc::new(FsWorkspaceSigningMaterialStore::new(
+        dir.path().join("keys"),
+    ));
+    let request = WorkspaceCreateRequest {
+        display_name: "  Workspace A  ".into(),
+        operation_key: "create-a".into(),
+        repository: Some(InitialRepositoryIntent {
+            repository_key: "first".into(),
+            uri: "https://example.test/org/repo".into(),
+            default_ref: None,
+        }),
+    };
+    let create = async |catalog: &PostgresCatalog, request: WorkspaceCreateRequest, owner: &str| {
+        catalog
+            .create_workspace(request, owner.into(), materials.clone())
+            .await
+    };
+    assert!(matches!(
+        create(&catalog, request.clone(), "owner").await,
+        Err(Error::DbExecutorUnavailable)
+    ));
+    let tables = [
+        "workspaces",
+        "repositories",
+        "workspace_create_operations",
+        "workspace_signing_identities",
+        "workspace_signing_identity_audit",
+        "subjektiv_memory_settings",
+        "workspace_resource_key_counters",
+        "workspace_config_trees",
+        "workspace_config_entries",
+        "workspace_config_tree_history",
+    ];
+    for table in tables {
+        let row = db
+            .client
+            .query_one(&format!("SELECT COUNT(*) FROM {table}"), &[])
+            .await
+            .unwrap();
+        assert_eq!(row.get::<_, i64>(0), 0, "partially published {table}");
+    }
+    let original_reservation = db.client.query_one(
+        "SELECT workspace_id, key_id, private_material_ref, created_at, state, completed_at
+         FROM workspace_signing_identity_provisioning_operations WHERE operation_key = 'workspace-create:create-a'",
+        &[],
+    ).await.unwrap();
+    assert_eq!(original_reservation.get::<_, &str>(4), "pending");
+    assert_eq!(original_reservation.get::<_, Option<String>>(5), None);
+    db.client
+        .batch_execute(
+            "ALTER TABLE workspace_create_operations DROP CONSTRAINT injected_late_failure",
+        )
+        .await
+        .unwrap();
+    assert!(matches!(
+        create(&catalog, request.clone(), "member").await,
+        Err(Error::WorkspaceConfigConflict(_))
+    ));
+
+    let (one, two) = tokio::join!(
+        create(&catalog, request.clone(), "owner"),
+        create(&catalog, request.clone(), "owner"),
+    );
+    let one = one.unwrap();
+    let two = two.unwrap();
+    assert_ne!(one.replayed, two.replayed);
+    assert_eq!(one.workspace, two.workspace);
+    assert_eq!(
+        one.workspace.workspace_id,
+        original_reservation.get::<_, &str>(0)
+    );
+    assert_eq!(one.workspace.display_name, "Workspace A");
+    assert_eq!(one.repository, two.repository);
+    assert_eq!(
+        one.repository.as_ref().unwrap().default_ref.as_deref(),
+        Some("HEAD")
+    );
+    assert_eq!(one.request_fingerprint, two.request_fingerprint);
+    let row = db.client.query_one(
+        "SELECT key_id, private_material_ref, created_at, state, completed_at IS NOT NULL,
+                (SELECT count(*) FROM workspace_signing_identity_audit),
+                (SELECT count(*) FROM workspace_config_tree_history),
+                (SELECT count(*) FROM workspace_config_entries),
+                (SELECT count(*) FROM workspace_resource_key_counters WHERE next_sequence = 1),
+                (SELECT language FROM subjektiv_memory_settings)
+         FROM workspace_signing_identity_provisioning_operations WHERE operation_key = 'workspace-create:create-a'",
+        &[],
+    ).await.unwrap();
+    for i in 0_usize..3 {
+        assert_eq!(
+            row.get::<_, &str>(i),
+            original_reservation.get::<_, &str>(i + 1)
+        );
+    }
+    assert_eq!(row.get::<_, &str>(3), "completed");
+    assert!(row.get::<_, bool>(4));
+    assert_eq!(row.get::<_, i64>(5), 1);
+    assert_eq!(row.get::<_, i64>(6), 1);
+    assert_eq!(row.get::<_, i64>(7), 1);
+    assert_eq!(row.get::<_, i64>(8), 2);
+    assert_eq!(row.get::<_, &str>(9), "English");
+    db.client
+        .execute(
+            "UPDATE workspaces SET display_name = 'Current' WHERE workspace_id = $1",
+            &[&one.workspace.workspace_id],
+        )
+        .await
+        .unwrap();
+    db.client
+        .execute(
+            "UPDATE repositories SET repository_key = 'renamed' WHERE workspace_id = $1",
+            &[&one.workspace.workspace_id],
+        )
+        .await
+        .unwrap();
+    drop(catalog);
+    let catalog = PostgresCatalog::open(endpoint(&config, CATALOG_ID), OpenCatalog::Existing)
+        .await
+        .unwrap();
+    let replay = create(&catalog, request, "owner").await.unwrap();
+    assert!(replay.replayed);
+    assert_eq!(replay.workspace.display_name, "Current");
+    assert_eq!(replay.repository, None);
+
+    let other_request = WorkspaceCreateRequest {
+        display_name: "No initial Repository".into(),
+        operation_key: "create-b".into(),
+        repository: None,
+    };
+    let other = create(&catalog, other_request, "owner").await.unwrap();
+    assert!(other.repository.is_none());
+    assert!(
+        catalog
+            .list_visible_workspaces("member", 200)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    db.client.execute(
+        "INSERT INTO workspace_members (workspace_id, account_id, membership_key) VALUES ($1, 'member', 'grant')",
+        &[&other.workspace.workspace_id],
+    ).await.unwrap();
+    db.client
+        .execute(
+            "UPDATE workspaces SET state = 'deleting' WHERE workspace_id = $1",
+            &[&replay.workspace.workspace_id],
+        )
+        .await
+        .unwrap();
+    for account in ["owner", "member"] {
+        assert_eq!(
+            catalog.list_visible_workspaces(account, 0).await.unwrap(),
+            [other.workspace.clone()]
+        );
+    }
+    assert!(
+        catalog
+            .list_visible_workspaces("org", 200)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    db.client
+        .batch_execute(
+            "INSERT INTO user_activations (user_id, issuance_id, code_hash, expires_at)
+         VALUES ('member-user', 'fixture-activation', 'hash', 'future')",
+        )
+        .await
+        .unwrap();
+    assert!(
+        catalog
+            .list_visible_workspaces("member", 200)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    fixture.stop();
+}
+
+#[tokio::test]
+#[ignore = "requires the pinned PostgreSQL 17 distribution; run via nix shell .#postgresql-test"]
+async fn workspace_bootstrap_rechecks_owner_after_material_preparation() {
+    use std::sync::{Arc, Mutex, mpsc};
+
+    use server_api::WorkspaceCreateRequest;
+    use tokio::{sync::oneshot, time::timeout};
+
+    use crate::{
+        Result,
+        workspace_signing_identity::{
+            InMemoryWorkspaceSigningMaterialStore, WorkspaceSigningMaterialStore,
+            WorkspaceSigningPrivateMaterial,
+        },
+    };
+
+    struct PauseMaterialLoad {
+        inner: InMemoryWorkspaceSigningMaterialStore,
+        signal: Mutex<Option<oneshot::Sender<()>>>,
+        resume: Mutex<mpsc::Receiver<()>>,
+    }
+
+    impl WorkspaceSigningMaterialStore for PauseMaterialLoad {
+        fn load(&self, material_ref: &str) -> Result<Option<WorkspaceSigningPrivateMaterial>> {
+            if let Some(signal) = self.signal.lock().unwrap().take() {
+                signal.send(()).unwrap();
+                self.resume.lock().unwrap().recv().unwrap();
+            }
+            self.inner.load(material_ref)
+        }
+
+        fn put_if_absent(
+            &self,
+            material_ref: &str,
+            material: &WorkspaceSigningPrivateMaterial,
+        ) -> Result<WorkspaceSigningPrivateMaterial> {
+            self.inner.put_if_absent(material_ref, material)
+        }
+
+        fn delete(&self, material_ref: &str) -> Result<()> {
+            self.inner.delete(material_ref)
+        }
+    }
+
+    let mut fixture = PgFixture::start().await;
+    let config = fixture.config();
+    let catalog =
+        PostgresCatalog::open(endpoint(&config, CATALOG_ID), OpenCatalog::InitializeEmpty)
+            .await
+            .unwrap();
+    let db = PgSession::connect(&config).await.unwrap();
+    db.client
+        .batch_execute(
+            "SET search_path = yoi_catalog;
+         INSERT INTO accounts VALUES ('owner', 'user', 'fixture-owner', 'Owner', '1', '1');
+         INSERT INTO users VALUES ('owner-user', 'owner', 'fixture-owner', 'Owner', '1', '1');",
+        )
+        .await
+        .unwrap();
+    let (hit, wait) = oneshot::channel();
+    let (release, resume) = mpsc::channel();
+    let materials = Arc::new(PauseMaterialLoad {
+        inner: InMemoryWorkspaceSigningMaterialStore::default(),
+        signal: Mutex::new(Some(hit)),
+        resume: Mutex::new(resume),
+    });
+    let make_pending = async move {
+        timeout(std::time::Duration::from_secs(10), wait)
+            .await
+            .unwrap()
+            .unwrap();
+        db.client
+            .batch_execute(
+                "INSERT INTO user_activations (user_id, issuance_id, code_hash, expires_at)
+             VALUES ('owner-user', 'fixture-activation', 'hash', 'future')",
+            )
+            .await
+            .unwrap();
+        release.send(()).unwrap();
+    };
+    let request = WorkspaceCreateRequest {
+        operation_key: "owner-became-pending".into(),
+        display_name: "Workspace".into(),
+        repository: None,
+    };
+    let (result, ()) = tokio::join!(
+        catalog.create_workspace(request, "owner".into(), materials),
+        make_pending,
+    );
+    assert_eq!(
+        result.unwrap_err().to_string(),
+        crate::auth::auth_error(
+            "activation_required",
+            "a pending account cannot own a Workspace"
+        )
+        .to_string(),
+    );
+    assert!(catalog.list_workspaces().await.unwrap().is_empty());
     fixture.stop();
 }

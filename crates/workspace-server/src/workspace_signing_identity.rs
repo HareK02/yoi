@@ -147,24 +147,13 @@ impl WorkspaceSigningIdentityService {
         proposed_workspace_id: &str,
         actor_account_id: &str,
     ) -> Result<(WorkspaceSigningIdentityActivation, String)> {
-        let now = Utc::now().to_rfc3339_opts(SecondsFormat::Millis, true);
-        let proposed_key_id = format!("WK-{}", uuid::Uuid::now_v7().simple());
-        let proposed_material_ref =
-            format!("workspace-signing/{proposed_workspace_id}/{proposed_key_id}");
-        let operation_key = format!("workspace-create:{workspace_create_operation_key}");
         let operation = self.store.reserve_workspace_signing_identity_provisioning(
-            &WorkspaceSigningIdentityProvisioningOperation {
-                operation_key: operation_key.clone(),
-                request_fingerprint: request_fingerprint.to_string(),
-                operation_kind: "workspace_create".to_string(),
-                workspace_id: proposed_workspace_id.to_string(),
-                key_id: proposed_key_id,
-                private_material_ref: proposed_material_ref,
-                actor_account_id: actor_account_id.to_string(),
-                state: "pending".to_string(),
-                created_at: now,
-                completed_at: None,
-            },
+            &workspace_create_reservation(
+                workspace_create_operation_key,
+                request_fingerprint,
+                proposed_workspace_id,
+                actor_account_id,
+            ),
         )?;
         let activation = self.prepare_material(&operation)?;
         Ok((activation, operation.operation_key))
@@ -275,28 +264,7 @@ impl WorkspaceSigningIdentityService {
         &self,
         operation: &WorkspaceSigningIdentityProvisioningOperation,
     ) -> Result<WorkspaceSigningIdentityActivation> {
-        let material = match self.materials.load(&operation.private_material_ref)? {
-            Some(material) => material,
-            None => {
-                let generated = WorkspaceSigningPrivateMaterial::generate(
-                    &operation.workspace_id,
-                    &operation.key_id,
-                )?;
-                self.materials
-                    .put_if_absent(&operation.private_material_ref, &generated)?
-            }
-        };
-        let public_key =
-            material.validate_and_public_key(&operation.workspace_id, &operation.key_id)?;
-        let public_key_fingerprint = public_key_fingerprint(&public_key)?;
-        Ok(WorkspaceSigningIdentityActivation {
-            workspace_id: operation.workspace_id.clone(),
-            key_id: operation.key_id.clone(),
-            public_key,
-            public_key_fingerprint,
-            private_material_ref: operation.private_material_ref.clone(),
-            provisioned_at: Utc::now().to_rfc3339_opts(SecondsFormat::Millis, true),
-        })
+        prepare_signing_material(self.materials.as_ref(), operation)
     }
 
     fn select_signing_key(
@@ -355,6 +323,60 @@ impl WorkspaceSigningIdentityService {
         }
         Ok(signing_key)
     }
+}
+
+pub(crate) fn workspace_create_reservation(
+    operation_key: &str,
+    request_fingerprint: &str,
+    proposed_workspace_id: &str,
+    actor_account_id: &str,
+) -> WorkspaceSigningIdentityProvisioningOperation {
+    let key_id = format!("WK-{}", uuid::Uuid::now_v7().simple());
+    WorkspaceSigningIdentityProvisioningOperation {
+        operation_key: format!("workspace-create:{operation_key}"),
+        request_fingerprint: request_fingerprint.into(),
+        operation_kind: "workspace_create".into(),
+        workspace_id: proposed_workspace_id.into(),
+        private_material_ref: format!("workspace-signing/{proposed_workspace_id}/{key_id}"),
+        key_id,
+        actor_account_id: actor_account_id.into(),
+        state: "pending".into(),
+        created_at: Utc::now().to_rfc3339_opts(SecondsFormat::Millis, true),
+        completed_at: None,
+    }
+}
+
+pub(crate) fn prepare_signing_material(
+    materials: &dyn WorkspaceSigningMaterialStore,
+    operation: &WorkspaceSigningIdentityProvisioningOperation,
+) -> Result<WorkspaceSigningIdentityActivation> {
+    let material = match materials.load(&operation.private_material_ref)? {
+        Some(material) => material,
+        None if operation.state == "completed" => {
+            return Err(identity_error(
+                "workspace_signing_identity_material_missing",
+                "Completed Workspace signing provisioning has no private material",
+            ));
+        }
+        None => {
+            let generated = WorkspaceSigningPrivateMaterial::generate(
+                &operation.workspace_id,
+                &operation.key_id,
+            )?;
+            materials.put_if_absent(&operation.private_material_ref, &generated)?
+        }
+    };
+    let public_key =
+        material.validate_and_public_key(&operation.workspace_id, &operation.key_id)?;
+    let public_key_fingerprint = public_key_fingerprint(&public_key)?;
+    Ok(WorkspaceSigningIdentityActivation {
+        workspace_id: operation.workspace_id.clone(),
+        key_id: operation.key_id.clone(),
+        public_key,
+        public_key_fingerprint,
+        private_material_ref: operation.private_material_ref.clone(),
+        provisioned_at: Utc::now().to_rfc3339_opts(SecondsFormat::Millis, true),
+    })
 }
 
 pub(crate) fn provisioning_fingerprint(

@@ -4734,6 +4734,12 @@ async fn enforce_server_cookie_mutation_origin(
     request: Request,
     next: axum::middleware::Next,
 ) -> Response {
+    // The shared catalog create route authenticates and enforces its own origin policy.
+    if request.method() == Method::POST
+        && request.uri().path() == <server_api::server_api_operations::WorkspaceCatalogCreate as api_macros::Operation>::METADATA.path
+    {
+        return next.run(request).await;
+    }
     let bound_check = request.uri().path().ends_with("/authorization/bound-check");
     let started = std::time::Instant::now();
     if bound_check {
@@ -5021,6 +5027,8 @@ mod catalog_hosting_routes;
 #[path = "catalog_startup.rs"]
 mod catalog_startup;
 pub use catalog_startup::CatalogLaunch;
+#[cfg(all(test, unix))]
+pub(crate) use catalog_startup::postgres_runtime_sources;
 
 fn workspace_server_router(api: WorkspaceServerApi) -> Router {
     let contract_service = ServerApiContractService::Server(api.clone());
@@ -5032,6 +5040,7 @@ fn workspace_server_router(api: WorkspaceServerApi) -> Router {
             auth_cookie_name(&api.template).into(),
         ))
         .merge(generated_auth_contract_router(contract_service.clone()))
+        .merge(catalog_hosting_routes::WorkspaceCatalogRoutes::Current(api.clone()).router())
         .merge(generated_workspace_catalog_contract_router(
             contract_service,
         ))
@@ -8545,12 +8554,6 @@ async fn append_session_marker_cookie(
 fn generated_workspace_catalog_contract_router(service: ServerApiContractService) -> Router {
     let service = Arc::new(service);
     Router::new()
-        .merge(server_api::server_api_axum::workspace_catalog_list(
-            service.clone(),
-        ))
-        .merge(server_api::server_api_axum::workspace_catalog_create(
-            service.clone(),
-        ))
         .merge(server_api::server_api_axum::workspace_deletion_preflight(
             service.clone(),
         ))
@@ -10171,41 +10174,9 @@ impl server_api::ServerApi for ServerApiContractService {
         context: server_api::ServerRequestContext,
         query: server_api::WorkspaceListQuery,
     ) -> std::result::Result<WorkspaceCatalogListResponse, server_api::RepositoryApiError> {
-        let api = self.server_api()?;
-        let Some(actor) = context.actor else {
-            let catalog = api.catalog.clone();
-            return if api
-                .store
-                .db_executor()
-                .run(move || catalog.is_empty())
-                .await
-                .map_err(|error| ApiError::from(error).into_repository_api_error())?
-            {
-                Ok(WorkspaceCatalogListResponse(Vec::new()))
-            } else {
-                Err(server_api::RepositoryApiError::new(
-                    StatusCode::UNAUTHORIZED.as_u16(),
-                    "Unauthorized",
-                    "authentication required",
-                    Vec::new(),
-                ))
-            };
-        };
-        let catalog = api.catalog.clone();
-        let workspaces = api
-            .store
-            .db_executor()
-            .run(move || {
-                catalog.list(
-                    &actor.account_id,
-                    query.limit.unwrap_or(100).try_into().unwrap_or(200),
-                )
-            })
+        catalog_hosting_routes::WorkspaceCatalogRoutes::Current(self.server_api()?.clone())
+            .list(context.actor, query)
             .await
-            .map_err(|error| ApiError::from(error).into_repository_api_error())?;
-        Ok(WorkspaceCatalogListResponse(
-            workspaces.into_iter().map(workspace_summary).collect(),
-        ))
     }
 
     async fn workspace_catalog_create(
@@ -10213,26 +10184,9 @@ impl server_api::ServerApi for ServerApiContractService {
         context: server_api::ServerRequestContext,
         request: WorkspaceCreateRequest,
     ) -> std::result::Result<WorkspaceCreateResponse, server_api::RepositoryApiError> {
-        let api = self.server_api()?;
-        let actor = context.actor.ok_or_else(|| {
-            server_api::RepositoryApiError::new(
-                StatusCode::FORBIDDEN.as_u16(),
-                "Forbidden",
-                "Workspace creation requires an authenticated owner",
-                Vec::new(),
-            )
-        })?;
-        let catalog = api.catalog.clone();
-        let created = api
-            .store
-            .db_executor()
-            .run(move || catalog.create(request, actor.account_id))
+        catalog_hosting_routes::WorkspaceCatalogRoutes::Current(self.server_api()?.clone())
+            .create(context.actor, request)
             .await
-            .map_err(|error| ApiError::from(error).into_repository_api_error())?;
-        api.router_for_workspace(&created.workspace.workspace_id)
-            .await
-            .map_err(|error| ApiError::from(error).into_repository_api_error())?;
-        Ok(workspace_create_response(created))
     }
 
     async fn workspace_deletion_preflight(

@@ -272,7 +272,7 @@ async fn lock_owned_workspace(
     Ok(())
 }
 
-async fn lock_identities(tx: &Transaction<'_>, actor: &str, target: Option<&str>) -> Result<()> {
+pub(super) async fn lock_identities(tx: &Transaction<'_>, actor: &str, target: Option<&str>) -> Result<()> {
     // Match activation's account -> user order, including ordering multiple IDs.
     tx.query(
         "SELECT account_id FROM accounts WHERE account_id IN ($1,$2) ORDER BY account_id FOR SHARE",

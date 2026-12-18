@@ -687,17 +687,7 @@ pub(crate) fn load_state(
             },
         )
         .optional()?;
-    let Some((
-        stored_digest,
-        schema_version,
-        entrypoints_json,
-        decodal_version,
-        import_policy_version,
-        schema_bundle_json,
-        fingerprint,
-        projection_digest,
-    )) = header
-    else {
+    let Some(header) = header else {
         return Ok(None);
     };
     let mut statement = conn.prepare(
@@ -712,7 +702,29 @@ pub(crate) fn load_state(
             let stored_entry_digest = row.get::<_, String>(3)?;
             Ok((path, content_type, content, stored_entry_digest))
         })?
-        .collect::<std::result::Result<Vec<_>, _>>()?
+        .collect::<std::result::Result<Vec<_>, _>>()?;
+    decode_materialized_state(workspace_id, header, entries).map(Some)
+}
+
+pub(crate) type StoredConfigHeader = (String, u32, String, String, u32, String, String, String);
+pub(crate) type StoredConfigEntry = (String, String, String, String);
+
+pub(crate) fn decode_materialized_state(
+    workspace_id: &str,
+    header: StoredConfigHeader,
+    entries: Vec<StoredConfigEntry>,
+) -> Result<WorkspaceConfigState> {
+    let (
+        stored_digest,
+        schema_version,
+        entrypoints_json,
+        decodal_version,
+        import_policy_version,
+        schema_bundle_json,
+        fingerprint,
+        projection_digest,
+    ) = header;
+    let entries = entries
         .into_iter()
         .map(|(path, content_type, content, stored_entry_digest)| {
             let path = VirtualPath::parse(path).map_err(config_error)?;
@@ -740,7 +752,7 @@ pub(crate) fn load_state(
             .map_err(|error| Error::RegistryInconsistency(error.to_string()))?;
     // Loading preserves the saved evaluation even after an evaluator update or
     // failed reevaluation. The owner must still be able to retrieve and repair source.
-    Ok(Some(WorkspaceConfigState {
+    Ok(WorkspaceConfigState {
         snapshot,
         contract: ToolchainContract {
             contract_version: config_source::CONFIG_SOURCE_CONTRACT_VERSION,
@@ -752,7 +764,7 @@ pub(crate) fn load_state(
             fingerprint,
         },
         projection_digest,
-    }))
+    })
 }
 
 pub(crate) fn initial_state() -> Result<WorkspaceConfigState> {
@@ -912,7 +924,7 @@ fn ensure_main_entrypoint(snapshot: &ConfigTreeSnapshot) -> Result<()> {
     }
 }
 
-fn content_type_label(value: ConfigContentType) -> &'static str {
+pub(crate) fn content_type_label(value: ConfigContentType) -> &'static str {
     match value {
         ConfigContentType::Decodal => "decodal",
         ConfigContentType::Text => "text",

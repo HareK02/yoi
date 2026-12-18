@@ -10,6 +10,16 @@ use crate::{
 };
 
 impl PostgresCatalog {
+    pub(crate) async fn resolve_request_actor(
+        &self,
+        bearer: Option<String>,
+        session: Option<String>,
+    ) -> Result<Option<server_api::RequestActor>> {
+        self.pool()
+            .transact(async |tx| Ok(authenticate(tx, bearer, session).await?))
+            .await
+    }
+
     pub(crate) async fn hosting_access(
         &self,
         bearer: Option<String>,
@@ -17,14 +27,7 @@ impl PostgresCatalog {
     ) -> Result<Option<bool>> {
         self.pool()
             .transact(async |tx| {
-                let Some((actor, _)) = resolve_credentials(
-                    &TransactionCredentials(tx),
-                    bearer,
-                    session,
-                    chrono::Utc::now,
-                )
-                .await?
-                else {
+                let Some(actor) = authenticate(tx, bearer, session).await? else {
                     return Ok(None);
                 };
                 // The role observation and bearer usage must commit together. A
@@ -39,6 +42,21 @@ impl PostgresCatalog {
             })
             .await
     }
+}
+
+async fn authenticate(
+    tx: &Transaction<'_>,
+    bearer: Option<String>,
+    session: Option<String>,
+) -> Result<Option<server_api::RequestActor>> {
+    Ok(resolve_credentials(
+        &TransactionCredentials(tx),
+        bearer,
+        session,
+        chrono::Utc::now,
+    )
+    .await?
+    .map(|(actor, _)| actor))
 }
 
 struct TransactionCredentials<'tx, 'conn>(&'tx Transaction<'conn>);

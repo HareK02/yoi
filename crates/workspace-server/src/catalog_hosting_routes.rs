@@ -88,3 +88,212 @@ pub(super) fn health_router() -> Router {
 pub(super) fn catalog_router(store: CatalogStore, cookie_name: String) -> Router {
     health_router().merge(access_router(store, cookie_name))
 }
+
+/// Only the catalog capabilities whose storage has been wired are routable.
+/// Full Workspace APIs still require the full Workspace server and stores.
+#[derive(Clone)]
+pub(super) enum WorkspaceCatalogRoutes {
+    Current(WorkspaceServerApi),
+    #[cfg(unix)]
+    Postgres {
+        store: Arc<crate::worker_source::PostgresCatalog>,
+        signing_materials: Arc<dyn WorkspaceSigningMaterialStore>,
+    },
+}
+
+impl WorkspaceCatalogRoutes {
+    fn store(&self) -> CatalogStore {
+        match self {
+            Self::Current(api) => CatalogStore::Current(api.store.clone()),
+            #[cfg(unix)]
+            Self::Postgres { store, .. } => CatalogStore::Postgres(store.clone()),
+        }
+    }
+
+    async fn actor(&self, headers: &HeaderMap) -> Result<Option<RequestActor>> {
+        match self {
+            Self::Current(api) => resolve_server_actor(api, headers).await,
+            #[cfg(unix)]
+            Self::Postgres { store, .. } => {
+                let bearer = crate::auth::parse_bearer(headers);
+                let session = parse_cookie(headers, crate::config::DEFAULT_AUTH_COOKIE_NAME);
+                if bearer.is_none() && session.is_none() {
+                    return Ok(None);
+                }
+                store.resolve_request_actor(bearer, session).await
+            }
+        }
+    }
+
+    pub(super) async fn list(
+        &self,
+        actor: Option<RequestActor>,
+        query: server_api::WorkspaceListQuery,
+    ) -> std::result::Result<WorkspaceCatalogListResponse, server_api::RepositoryApiError> {
+        let Some(actor) = actor else {
+            return if self
+                .store()
+                .workspaces()
+                .await
+                .map_err(contract_error)?
+                .is_empty()
+            {
+                Ok(WorkspaceCatalogListResponse(Vec::new()))
+            } else {
+                Err(server_api::RepositoryApiError::new(
+                    StatusCode::UNAUTHORIZED.as_u16(),
+                    "Unauthorized",
+                    "authentication required",
+                    Vec::new(),
+                ))
+            };
+        };
+        let limit = query.limit.unwrap_or(100).try_into().unwrap_or(200);
+        let workspaces = match self {
+            Self::Current(api) => {
+                let catalog = api.catalog.clone();
+                api.store
+                    .db_executor()
+                    .run(move || catalog.list(&actor.account_id, limit))
+                    .await
+            }
+            #[cfg(unix)]
+            Self::Postgres { store, .. } => {
+                store
+                    .list_visible_workspaces(&actor.account_id, limit)
+                    .await
+            }
+        }
+        .map_err(contract_error)?;
+        Ok(WorkspaceCatalogListResponse(
+            workspaces.into_iter().map(workspace_summary).collect(),
+        ))
+    }
+
+    pub(super) async fn create(
+        &self,
+        actor: Option<RequestActor>,
+        request: WorkspaceCreateRequest,
+    ) -> std::result::Result<WorkspaceCreateResponse, server_api::RepositoryApiError> {
+        let actor = actor.ok_or_else(|| {
+            server_api::RepositoryApiError::new(
+                StatusCode::FORBIDDEN.as_u16(),
+                "Forbidden",
+                "Workspace creation requires an authenticated owner",
+                Vec::new(),
+            )
+        })?;
+        let created = match self {
+            Self::Current(api) => {
+                let catalog = api.catalog.clone();
+                let created = api
+                    .store
+                    .db_executor()
+                    .run(move || catalog.create(request, actor.account_id))
+                    .await
+                    .map_err(contract_error)?;
+                api.router_for_workspace(&created.workspace.workspace_id)
+                    .await
+                    .map_err(contract_error)?;
+                created
+            }
+            #[cfg(unix)]
+            Self::Postgres {
+                store,
+                signing_materials,
+            } => store
+                .create_workspace(request, actor.account_id, signing_materials.clone())
+                .await
+                .map_err(contract_error)?,
+        };
+        Ok(workspace_create_response(created))
+    }
+
+    pub(super) fn router(self) -> Router {
+        use server_api::server_api_operations::{WorkspaceCatalogCreate, WorkspaceCatalogList};
+        Router::new()
+            .route(
+                WorkspaceCatalogList::METADATA.path,
+                axum::routing::get(list_workspaces),
+            )
+            .route(
+                WorkspaceCatalogCreate::METADATA.path,
+                axum::routing::post(create_workspace),
+            )
+            .layer(middleware::from_fn_with_state(
+                self.clone(),
+                authenticate_catalog,
+            ))
+            .with_state(self)
+    }
+}
+
+fn contract_error(error: Error) -> server_api::RepositoryApiError {
+    ApiError::from(error).into_repository_api_error()
+}
+
+fn catalog_error_response(error: server_api::RepositoryApiError) -> Response {
+    let status = api_macros::HttpError::status_code(&error);
+    api_macros::axum::http_error_response(api_macros::axum::status(status), error)
+}
+
+#[derive(Clone)]
+struct CatalogActor(Option<RequestActor>);
+
+async fn authenticate_catalog(
+    State(catalog): State<WorkspaceCatalogRoutes>,
+    mut request: Request,
+    next: Next,
+) -> Response {
+    let actor = match catalog.actor(request.headers()).await {
+        Ok(actor) => actor,
+        Err(error) => return server_error_response(error),
+    };
+    if request.method() == Method::POST
+        && actor
+            .as_ref()
+            .is_some_and(|actor| matches!(actor.auth_method, ActorAuthMethod::BrowserSession))
+    {
+        let origin_allowed = match &catalog {
+            WorkspaceCatalogRoutes::Current(api) => {
+                allowed_request_origin(&api.template, request.headers())
+            }
+            // The isolated catalog has no configured browser origin. This is
+            // the same denial as an empty product origin allowlist.
+            #[cfg(unix)]
+            WorkspaceCatalogRoutes::Postgres { .. } => false,
+        };
+        if !origin_allowed {
+            return forbidden_server_response(
+                "cookie-authenticated mutations require the configured Browser origin",
+            );
+        }
+    }
+    request.extensions_mut().insert(CatalogActor(actor));
+    next.run(request).await
+}
+
+async fn list_workspaces(
+    State(routes): State<WorkspaceCatalogRoutes>,
+    axum::Extension(CatalogActor(actor)): axum::Extension<CatalogActor>,
+    axum::extract::Query(query): axum::extract::Query<server_api::WorkspaceListQuery>,
+) -> Response {
+    match routes.list(actor, query).await {
+        Ok(body) => api_macros::axum::json_response(StatusCode::OK, body),
+        Err(error) => catalog_error_response(error),
+    }
+}
+
+async fn create_workspace(
+    State(routes): State<WorkspaceCatalogRoutes>,
+    axum::Extension(CatalogActor(actor)): axum::Extension<CatalogActor>,
+    Json(request): Json<WorkspaceCreateRequest>,
+) -> Response {
+    match routes.create(actor, request).await {
+        Ok(body) => api_macros::axum::json_response(
+            api_macros::axum::status(api_macros::HttpSuccess::status_code(&body)),
+            body,
+        ),
+        Err(error) => catalog_error_response(error),
+    }
+}

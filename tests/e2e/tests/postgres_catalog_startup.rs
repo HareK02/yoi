@@ -14,8 +14,8 @@ use std::{
 };
 
 use pg_fixture::PgFixture;
-use reqwest::{Client, StatusCode};
-use serde_json::Value;
+use reqwest::{Client, RequestBuilder, StatusCode};
+use serde_json::{Value, json};
 use tokio_postgres::{Config, NoTls, config::Host};
 use yoi_e2e::{ProcessFixture, ProductCliProcess};
 use yoi_workspace_server::auth::token_hash;
@@ -23,6 +23,7 @@ use yoi_workspace_server::auth::token_hash;
 const WAIT: Duration = Duration::from_secs(12);
 const CATALOG_ID: &str = "45459a6e-4424-47c6-a0a5-3b90c5af975e";
 const ACCESS: &str = "/api/hosting/access";
+const WORKSPACES: &str = "/api/workspaces";
 
 struct Product {
     fixture: ProcessFixture,
@@ -49,6 +50,15 @@ impl Product {
         }
     }
 
+    fn signing_material_dir(&self, id: &str) -> PathBuf {
+        self.fixture
+            .root()
+            .canonicalize()
+            .unwrap()
+            .join("signing-material")
+            .join(id)
+    }
+
     fn config(&self, filename: &str, pg: &Config, id: &str) -> PathBuf {
         let [Host::Unix(socket)] = pg.get_hosts() else {
             panic!("expected fixture socket");
@@ -72,6 +82,10 @@ impl Product {
                 toml::Value::String(pg.get_user().unwrap().into()),
             ),
             ("catalog_id".to_string(), toml::Value::String(id.into())),
+            (
+                "signing_material_dir".to_string(),
+                toml::Value::String(self.signing_material_dir(id).to_str().unwrap().into()),
+            ),
         ]);
         fs::write(&path, document.to_string()).unwrap();
         path
@@ -95,6 +109,25 @@ impl Product {
             args.push("--initialize-empty-catalog");
         }
         self.command(&args)
+    }
+
+    fn hosting_admin(&self, config: &Path, handle: &str) -> Value {
+        let output = self
+            .command(&[
+                "hosting-admin",
+                "--catalog-validation",
+                config.to_str().unwrap(),
+                "--handle",
+                handle,
+                "--create-user",
+            ])
+            .collect_private_output(WAIT)
+            .unwrap();
+        assert!(output.status.success(), "hosting-admin failed for {handle}");
+        let json: Value =
+            serde_json::from_slice(&output.stdout).expect("expected hosting-admin JSON");
+        assert_eq!(json["hosting_admin"], true);
+        json
     }
 
     fn refused(&self, process: ProductCliProcess, reason: &str) {
@@ -145,6 +178,26 @@ async fn ready(child: &ProductCliProcess, http: &Client) -> String {
     url
 }
 
+async fn workspace_json(request: RequestBuilder, expected_status: StatusCode) -> Value {
+    let response = request.send().await.unwrap();
+    let status = response.status();
+    assert_eq!(status, expected_status);
+    response.json().await.unwrap()
+}
+
+async fn assert_workspace_catalog(http: &Client, url: &str, token: &str, expected: &[&Value]) {
+    let body = workspace_json(
+        http.get(format!("{url}{WORKSPACES}")).bearer_auth(token),
+        StatusCode::OK,
+    )
+    .await;
+    let items = body.as_array().expect("expected a Workspace summary array");
+    assert_eq!(items.len(), expected.len(), "unexpected catalog: {body}");
+    for workspace in expected {
+        assert!(items.contains(workspace), "missing Workspace: {workspace}");
+    }
+}
+
 async fn last_used(db: &tokio_postgres::Client, hash: &str) -> Option<String> {
     db.query_one(
         "SELECT last_used_at FROM yoi_catalog.api_tokens WHERE token_hash = $1",
@@ -185,29 +238,11 @@ async fn product_bootstrap_and_restart_authenticate_against_one_catalog() {
     );
     let first = product.serve(&config, true);
     ready(&first, &http).await;
-    let (token, expiry, user) = {
-        let output = product
-            .command(&[
-                "hosting-admin",
-                "--catalog-validation",
-                path,
-                "--handle",
-                "first-admin",
-                "--create-user",
-            ])
-            .collect_private_output(WAIT)
-            .unwrap();
-        assert!(output.status.success(), "hosting-admin failed");
-        let json: Value =
-            serde_json::from_slice(&output.stdout).expect("expected hosting-admin JSON");
-        assert_eq!(json["hosting_admin"], true);
-        (
-            json["access_token"].as_str().unwrap().to_owned(),
-            json["expires_at"].as_str().unwrap().to_owned(),
-            json["user"]["user_id"].as_str().unwrap().to_owned(),
-        )
-    };
-    let hash = token_hash(&token);
+    let admin = product.hosting_admin(&config, "first-admin");
+    let token = admin["access_token"].as_str().unwrap();
+    let expiry = admin["expires_at"].as_str().unwrap();
+    let user = admin["user"]["user_id"].as_str().unwrap();
+    let hash = token_hash(token);
     first.shutdown().unwrap();
     assert!(last_used(&db, &hash).await.is_none());
 
@@ -215,7 +250,7 @@ async fn product_bootstrap_and_restart_authenticate_against_one_catalog() {
     let url = ready(&second, &http).await;
     let response = http
         .get(format!("{url}{ACCESS}"))
-        .bearer_auth(&token)
+        .bearer_auth(token)
         .send()
         .await
         .unwrap();
@@ -235,7 +270,7 @@ async fn product_bootstrap_and_restart_authenticate_against_one_catalog() {
         .unwrap();
     let response = http
         .get(format!("{url}{ACCESS}"))
-        .bearer_auth(&token)
+        .bearer_auth(token)
         .send()
         .await
         .unwrap();
@@ -267,7 +302,7 @@ async fn product_bootstrap_and_restart_authenticate_against_one_catalog() {
     let response = http
         .get(format!("{url}{ACCESS}"))
         .header(reqwest::header::COOKIE, cookie)
-        .bearer_auth(&token)
+        .bearer_auth(token)
         .send()
         .await
         .unwrap();
@@ -275,7 +310,7 @@ async fn product_bootstrap_and_restart_authenticate_against_one_catalog() {
     db.execute("UPDATE yoi_catalog.api_tokens SET expires_at = $2, revoked_at = 'fixture' WHERE token_hash = $1", &[&hash, &expiry]).await.unwrap();
     let response = http
         .get(format!("{url}{ACCESS}"))
-        .bearer_auth(&token)
+        .bearer_auth(token)
         .send()
         .await
         .unwrap();
@@ -303,6 +338,159 @@ async fn product_bootstrap_and_restart_authenticate_against_one_catalog() {
         .unwrap();
     assert_eq!(response.status(), StatusCode::NOT_FOUND);
     second.shutdown().unwrap();
+    drop(db);
+    driver.abort();
+    pg.stop();
+    product.finish();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn product_creates_and_lists_workspaces_across_restart() {
+    let mut pg = PgFixture::start().await;
+    let pg_config = pg.config();
+    let (db, connection) = pg_config.connect(NoTls).await.unwrap();
+    let driver = tokio::spawn(connection);
+    let product = Product::new();
+    let config = product.config("catalog.toml", &pg_config, CATALOG_ID);
+    let http = Client::builder()
+        .timeout(WAIT)
+        .no_proxy()
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
+        .unwrap();
+
+    let first = product.serve(&config, true);
+    let url = ready(&first, &http).await;
+    let endpoint = format!("{url}{WORKSPACES}");
+    assert_eq!(
+        workspace_json(http.get(&endpoint), StatusCode::OK).await,
+        json!([])
+    );
+
+    let admin = product.hosting_admin(&config, "catalog-admin");
+    let owner = product.hosting_admin(&config, "catalog-owner");
+    let member = product.hosting_admin(&config, "catalog-member");
+    let nonmember = product.hosting_admin(&config, "catalog-nonmember");
+    // Provision fixture credentials using the existing CLI, then keep only the
+    // separate administrator's hosting role. Hosting is not Workspace access.
+    for ordinary in [&owner, &member, &nonmember] {
+        let user_id = ordinary["user"]["user_id"].as_str().unwrap();
+        assert_eq!(
+            db.execute(
+                "DELETE FROM yoi_catalog.hosting_administrators WHERE user_id = $1",
+                &[&user_id],
+            )
+            .await
+            .unwrap(),
+            1
+        );
+    }
+    let owner_token = owner["access_token"].as_str().unwrap();
+    let owner_id = owner["user"]["account_id"].as_str().unwrap();
+    let member_id = member["user"]["account_id"].as_str().unwrap();
+    let requests = [
+        json!({
+            "operation_key": "create-empty-workspace",
+            "display_name": "Empty Workspace"
+        }),
+        json!({
+            "operation_key": "create-repository-workspace",
+            "display_name": "Workspace with Repository",
+            "repository": {
+                "repository_key": "fixture",
+                "uri": "https://example.invalid/catalog-fixture.git",
+                "default_ref": "develop"
+            }
+        }),
+    ];
+    let anonymous_create = http
+        .post(&endpoint)
+        .json(&requests[0])
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(anonymous_create.status(), StatusCode::FORBIDDEN);
+    assert_workspace_catalog(&http, &url, owner_token, &[]).await;
+
+    let mut created = Vec::new();
+    for request in &requests {
+        let response = workspace_json(
+            http.post(&endpoint)
+                .bearer_auth(owner_token)
+                .json(request),
+            StatusCode::CREATED,
+        )
+        .await;
+        assert_eq!(response["replayed"], false);
+        assert_eq!(response["workspace"]["owner_account_id"], owner_id);
+        assert_eq!(response["workspace"]["display_name"], request["display_name"]);
+        assert_eq!(response["workspace"]["state"], "active");
+        assert!(!response["request_fingerprint"].as_str().unwrap().is_empty());
+        created.push(response);
+    }
+    let empty = &created[0]["workspace"];
+    let with_repository = &created[1]["workspace"];
+    let repository = &created[1]["repository"];
+    let workspace_id = with_repository["workspace_id"].as_str().unwrap();
+    assert_ne!(empty["workspace_id"].as_str().unwrap(), workspace_id);
+    assert_eq!(created[0].get("repository"), Some(&Value::Null));
+    assert_eq!(repository["workspace_id"], workspace_id);
+    assert_eq!(repository["repository_key"], "fixture");
+    assert_eq!(repository["source"]["uri"], requests[1]["repository"]["uri"]);
+    assert_eq!(repository["default_ref"], "develop");
+    assert_workspace_catalog(&http, &url, owner_token, &[empty, with_repository]).await;
+    db.execute(
+        "INSERT INTO yoi_catalog.workspace_members (workspace_id, account_id, membership_key)
+         VALUES ($1, $2, 'fixture-membership')",
+        &[&workspace_id, &member_id],
+    )
+    .await
+    .unwrap();
+    first.shutdown().unwrap();
+
+    let restarted = product.serve(&config, false);
+    let url = ready(&restarted, &http).await;
+    let endpoint = format!("{url}{WORKSPACES}");
+    assert_workspace_catalog(&http, &url, owner_token, &[empty, with_repository]).await;
+    assert_workspace_catalog(
+        &http,
+        &url,
+        member["access_token"].as_str().unwrap(),
+        &[with_repository],
+    )
+    .await;
+    for unrelated in [&nonmember, &admin] {
+        assert_workspace_catalog(&http, &url, unrelated["access_token"].as_str().unwrap(), &[])
+            .await;
+    }
+    let response = http.get(&endpoint).send().await.unwrap();
+    assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+
+    let mut conflict = requests[1].clone();
+    conflict["repository"]["uri"] = json!("https://example.invalid/different.git");
+    let error = workspace_json(
+        http.post(&endpoint)
+            .bearer_auth(owner_token)
+            .json(&conflict),
+        StatusCode::CONFLICT,
+    )
+    .await;
+    assert_eq!(error["error"], "Conflict");
+    for (request, original) in requests.iter().zip(&created) {
+        let replay = workspace_json(
+            http.post(&endpoint)
+                .bearer_auth(owner_token)
+                .json(request),
+            StatusCode::OK,
+        )
+        .await;
+        let mut expected = original.clone();
+        expected["replayed"] = json!(true);
+        assert_eq!(replay, expected);
+    }
+    assert_workspace_catalog(&http, &url, owner_token, &[empty, with_repository]).await;
+
+    restarted.shutdown().unwrap();
     drop(db);
     driver.abort();
     pg.stop();
@@ -396,12 +584,46 @@ async fn product_refuses_wrong_endpoint_version_and_unexecutable_recovery() {
         product.serve(&config, false),
         "Workspace deletion execution is not available",
     );
-    assert_eq!(db.query_one("SELECT state FROM yoi_catalog.workspace_deletion_operations WHERE operation_id = 'operation'", &[]).await.unwrap().get::<_, String>(0), "queued");
-    db.batch_execute("UPDATE yoi_catalog.workspace_deletion_operations SET state = 'failed';
-        INSERT INTO yoi_catalog.workspaces VALUES ('workspace', 'Fixture', 'active', '1', '1', 'owner')").await.unwrap();
+    assert_eq!(
+        db.query_one(
+            "SELECT state FROM yoi_catalog.workspace_deletion_operations WHERE operation_id = 'operation'",
+            &[],
+        )
+        .await
+        .unwrap()
+        .get::<_, String>(0),
+        "queued"
+    );
+    db.batch_execute(
+        "UPDATE yoi_catalog.workspace_deletion_operations SET state = 'failed';
+         INSERT INTO yoi_catalog.workspaces VALUES ('workspace', 'Fixture', 'active', '1', '1', 'owner')",
+    )
+    .await
+    .unwrap();
+    let provisioned = product.serve(&config, false);
+    ready(&provisioned, &http).await;
+    provisioned.shutdown().unwrap();
+
+    // A populated catalog must scan runtime bindings. Restore that table before
+    // breaking the deletion scan so each refusal identifies its own cause.
+    db.batch_execute(
+        "ALTER TABLE yoi_catalog.workspace_runtime_bindings RENAME TO unavailable_bindings",
+    )
+    .await
+    .unwrap();
     product.refused(
         product.serve(&config, false),
-        "Workspace startup is not available",
+        "PostgreSQL Workspace Runtime binding lookup failed",
+    );
+    db.batch_execute(
+        "ALTER TABLE yoi_catalog.unavailable_bindings RENAME TO workspace_runtime_bindings;
+         ALTER TABLE yoi_catalog.workspace_deletion_operations RENAME TO unavailable_deletions",
+    )
+    .await
+    .unwrap();
+    product.refused(
+        product.serve(&config, false),
+        "PostgreSQL Workspace deletion lookup failed",
     );
 
     drop(db);

@@ -24,9 +24,10 @@ struct CatalogConfig {
     database: String,
     user: String,
     catalog_id: String,
+    signing_material_dir: Option<PathBuf>,
 }
 
-async fn open(path: &Path, mode: OpenCatalog) -> Result<PostgresCatalog> {
+fn read_config(path: &Path) -> Result<(CatalogConfig, Uuid)> {
     let raw = std::fs::read_to_string(path)
         .map_err(|_| Error::Config("cannot read catalog validation configuration".into()))?;
     let config: CatalogConfig = toml::from_str(&raw)
@@ -34,6 +35,14 @@ async fn open(path: &Path, mode: OpenCatalog) -> Result<PostgresCatalog> {
     let catalog_id = Uuid::parse_str(&config.catalog_id).map_err(|_| {
         Error::Config("invalid PostgreSQL catalog identity in configuration".into())
     })?;
+    Ok((config, catalog_id))
+}
+
+async fn open(
+    config: &CatalogConfig,
+    catalog_id: Uuid,
+    mode: OpenCatalog,
+) -> Result<PostgresCatalog> {
     PostgresCatalog::open(
         CatalogEndpoint {
             socket_dir: &config.socket_dir,
@@ -52,7 +61,8 @@ pub(super) async fn setup_admin(
     handle: &str,
     create_user: bool,
 ) -> Result<HostingAdminSetup> {
-    open(path, OpenCatalog::Existing)
+    let (config, id) = read_config(path)?;
+    open(&config, id, OpenCatalog::Existing)
         .await?
         .setup_hosting_admin(handle, create_user)
         .await
@@ -76,6 +86,45 @@ pub(super) async fn select_for_serve(
     } else {
         OpenCatalog::Existing
     };
-    let catalog = open(path, mode).await?;
-    Ok((CatalogLaunch::isolated_postgres(catalog), listener))
+    let (config, id) = read_config(path)?;
+    let config_path = path
+        .canonicalize()
+        .map_err(|_| Error::Config("cannot resolve catalog validation configuration".into()))?;
+    let base = config_path
+        .parent()
+        .expect("canonical file path has a parent");
+    let material_dir = config.signing_material_dir.clone().unwrap_or_else(|| {
+        base.join("workspace-signing-identities")
+            .join(id.to_string())
+    });
+    if !material_dir.is_absolute()
+        || !material_dir.starts_with(base)
+        || material_dir == base
+        || material_dir
+            .components()
+            .any(|c| matches!(c, std::path::Component::ParentDir))
+    {
+        return Err(Error::Config(
+            "isolated catalog signing material directory must be below the configuration directory"
+                .into(),
+        ));
+    }
+    // The catalog needs the existing file-backed signing material authority,
+    // not a fallback database. Refuse existing symlinks along that tree.
+    for directory in material_dir.ancestors().take_while(|dir| *dir != base) {
+        match std::fs::symlink_metadata(directory) {
+            Ok(metadata) if metadata.is_dir() => {}
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            _ => {
+                return Err(Error::Config(
+                    "invalid isolated catalog signing material directory".into(),
+                ));
+            }
+        }
+    }
+    let catalog = open(&config, id, mode).await?;
+    Ok((
+        CatalogLaunch::isolated_postgres(catalog, material_dir),
+        listener,
+    ))
 }

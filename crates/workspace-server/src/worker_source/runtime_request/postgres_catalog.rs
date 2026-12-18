@@ -5,7 +5,7 @@
 
 use std::{os::unix::fs::PermissionsExt, path::Path, time::Duration};
 
-use tokio_postgres::{Config, GenericClient, Transaction, config::SslMode};
+use tokio_postgres::{Config, GenericClient, Row, Transaction, config::SslMode};
 use uuid::Uuid;
 
 use super::{AUTHORITY_SCHEMA, PROOF_SCHEMA, PgPool, PostgresProofStore, unavailable};
@@ -15,8 +15,9 @@ use crate::{
 };
 
 // Incompatible DDL changes require a new version and explicit migration.
-const VERSION: i32 = 1;
+const VERSION: i32 = 2;
 const STARTUP_SCHEMA: &str = include_str!("postgres_catalog_v1.sql");
+const WORKSPACE_BOOTSTRAP_SCHEMA: &str = include_str!("postgres_catalog_v2.sql");
 // Scope this lock to cooperative initialize/open, not normal updates.
 const CATALOG_LOCK: i64 = 0x596f69436174616c;
 
@@ -85,7 +86,7 @@ impl PostgresCatalog {
                     .await
                     .map_err(unavailable)?;
                 match mode {
-                    OpenCatalog::Existing => check_catalog(tx, &id).await,
+                    OpenCatalog::Existing => migrate_catalog(tx, &id).await,
                     OpenCatalog::InitializeEmpty => initialize_catalog(tx, &id).await,
                 }
             })
@@ -123,16 +124,39 @@ impl PostgresCatalog {
                      FROM workspaces ORDER BY workspace_id COLLATE \"C\"",
                     &[],
                 ).await.map_err(unavailable)?;
-                rows.into_iter().map(|row| {
-                    Ok(WorkspaceRecord {
-                        workspace_id: row.try_get(0).map_err(unavailable)?,
-                        owner_account_id: row.try_get(1).map_err(unavailable)?,
-                        display_name: row.try_get(2).map_err(unavailable)?,
-                        state: row.try_get(3).map_err(unavailable)?,
-                        created_at: row.try_get(4).map_err(unavailable)?,
-                        updated_at: row.try_get(5).map_err(unavailable)?,
-                    })
-                }).collect()
+                rows.into_iter().map(read_workspace).collect()
+            })
+            .await
+    }
+
+    pub(crate) async fn list_visible_workspaces(
+        &self,
+        account: &str,
+        limit: usize,
+    ) -> Result<Vec<WorkspaceRecord>> {
+        let limit = limit.clamp(1, 200) as i64;
+        self.pool()
+            .transact(async |tx| {
+                // One statement observes both membership authority and returned rows.
+                // Match workspace_members::access, including its pending-account gate.
+                tx.query(
+                    "SELECT w.workspace_id, w.owner_account_id, w.display_name, w.state,
+                            w.created_at, w.updated_at
+                     FROM workspaces w JOIN accounts a ON a.account_id = $1 AND a.kind = 'user'
+                     WHERE w.state = 'active' AND (w.owner_account_id = $1 OR EXISTS (
+                         SELECT 1 FROM workspace_members m
+                         WHERE m.workspace_id = w.workspace_id AND m.account_id = $1
+                     )) AND NOT EXISTS (
+                         SELECT 1 FROM users u JOIN user_activations p USING (user_id)
+                         WHERE u.account_id = $1
+                     ) ORDER BY w.workspace_id COLLATE \"C\" LIMIT $2",
+                    &[&account, &limit],
+                )
+                .await
+                .map_err(unavailable)?
+                .into_iter()
+                .map(read_workspace)
+                .collect()
             })
             .await
     }
@@ -181,7 +205,49 @@ impl PostgresCatalog {
     }
 }
 
+pub(super) fn read_workspace(row: Row) -> Result<WorkspaceRecord> {
+    Ok(WorkspaceRecord {
+        workspace_id: row.try_get(0).map_err(unavailable)?,
+        owner_account_id: row.try_get(1).map_err(unavailable)?,
+        display_name: row.try_get(2).map_err(unavailable)?,
+        state: row.try_get(3).map_err(unavailable)?,
+        created_at: row.try_get(4).map_err(unavailable)?,
+        updated_at: row.try_get(5).map_err(unavailable)?,
+    })
+}
+
 pub(super) async fn check_catalog(tx: &impl GenericClient, expected_id: &str) -> Result<()> {
+    match catalog_version(tx, expected_id).await? {
+        VERSION => Ok(()),
+        _ => Err(unsupported_version()),
+    }
+}
+
+fn unsupported_version() -> Error {
+    Error::Config("unsupported PostgreSQL catalog schema version".into())
+}
+
+// The caller holds CATALOG_LOCK and commits the schema and version atomically.
+async fn migrate_catalog(tx: &Transaction<'_>, expected_id: &str) -> Result<()> {
+    match catalog_version(tx, expected_id).await? {
+        VERSION => Ok(()),
+        1 => {
+            tx.batch_execute(WORKSPACE_BOOTSTRAP_SCHEMA)
+                .await
+                .map_err(unavailable)?;
+            tx.execute(
+                "UPDATE yoi_catalog.catalog_identity SET schema_version = $1 WHERE singleton",
+                &[&VERSION],
+            )
+            .await
+            .map_err(unavailable)?;
+            Ok(())
+        }
+        _ => Err(unsupported_version()),
+    }
+}
+
+async fn catalog_version(tx: &impl GenericClient, expected_id: &str) -> Result<i32> {
     let marker_exists: bool = tx
         .query_one(
             "SELECT to_regclass('yoi_catalog.catalog_identity') IS NOT NULL",
@@ -211,12 +277,7 @@ pub(super) async fn check_catalog(tx: &impl GenericClient, expected_id: &str) ->
     if row.try_get::<_, &str>(0).map_err(unavailable)? != expected_id {
         return Err(Error::Config("PostgreSQL catalog identity mismatch".into()));
     }
-    if row.try_get::<_, i32>(1).map_err(unavailable)? != VERSION {
-        return Err(Error::Config(
-            "unsupported PostgreSQL catalog schema version".into(),
-        ));
-    }
-    Ok(())
+    row.try_get(1).map_err(unavailable)
 }
 
 async fn initialize_catalog(tx: &Transaction<'_>, catalog_id: &str) -> Result<()> {
@@ -252,6 +313,9 @@ async fn initialize_catalog(tx: &Transaction<'_>, catalog_id: &str) -> Result<()
         .map_err(unavailable)?;
     tx.batch_execute(PROOF_SCHEMA).await.map_err(unavailable)?;
     tx.batch_execute(STARTUP_SCHEMA)
+        .await
+        .map_err(unavailable)?;
+    tx.batch_execute(WORKSPACE_BOOTSTRAP_SCHEMA)
         .await
         .map_err(unavailable)?;
     tx.execute(
