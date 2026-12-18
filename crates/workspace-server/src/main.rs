@@ -1205,6 +1205,43 @@ mod tests {
             .build()
             .unwrap();
         let route = format!("{origin}/api/w/{}/runtimes", workspace.workspace_id);
+        let list = client
+            .get(&route)
+            .bearer_auth(bearer)
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap()
+            .json::<server_api::WorkspaceRuntimeListResponse>()
+            .await
+            .unwrap();
+        let find = |id: &str| {
+            list.items
+                .iter()
+                .find(|item| item.runtime.runtime_id == id)
+                .unwrap()
+        };
+        let current = find("runtime-startup");
+        assert_eq!(
+            current.management.binding.as_ref().unwrap().binding_id,
+            successor.binding_id
+        );
+        let inactive = find("runtime-revoked");
+        assert_eq!(
+            inactive.runtime.source.status,
+            server_api::RuntimeSourceStatus::Reserved
+        );
+        assert!(
+            inactive
+                .management
+                .binding
+                .as_ref()
+                .unwrap()
+                .revoked_at
+                .is_some()
+        );
+        assert!(!inactive.runtime.worker_creation_available);
         let live = client
             .post(format!("{route}/runtime-startup/connection-tests"))
             .bearer_auth(bearer)
@@ -1232,7 +1269,7 @@ mod tests {
             .send()
             .await
             .unwrap();
-        assert_eq!(revoked.status(), reqwest::StatusCode::NOT_FOUND);
+        assert_eq!(revoked.status(), reqwest::StatusCode::CONFLICT);
         stop_catalog.send(()).unwrap();
         catalog.await.unwrap().unwrap();
         stop_peer.send(()).unwrap();
