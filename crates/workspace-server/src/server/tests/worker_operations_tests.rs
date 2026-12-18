@@ -929,6 +929,182 @@ async fn generic_management_aliases_cannot_bypass_worker_grants_or_target_bound_
     );
 }
 
+#[tokio::test]
+async fn worker_retention_routes_distinguish_removal_from_absence_and_write_failure() {
+    use crate::retention::{
+        WorkerRemovalBlocker, WorkerRemovalPlanRequest, WorkerRemovalPlanState,
+    };
+    use axum::body::{Body, to_bytes};
+    use tower::ServiceExt;
+    use worker_runtime::retention::WorkerRetentionInventory;
+
+    let workspace = tempfile::tempdir().unwrap();
+    let config = test_server_config(workspace.path());
+    let store = Arc::new(SqliteWorkspaceStore::open_api_fixture(&config.database_path).unwrap());
+    let api = WorkspaceApi::new_with_execution_backend(
+        config,
+        store.clone(),
+        Arc::new(DeterministicExecutionBackend::default()),
+    )
+    .await
+    .unwrap();
+    let (context, token_hash) = browser_operation_context(&api).await;
+    let WorkerOperationContext::Browser { headers, .. } = context else {
+        unreachable!();
+    };
+    let router = build_router(api.clone());
+    let request = |method: Method, worker: &RuntimeWorkerRef| {
+        let mut request = Request::builder()
+            .method(method)
+            .uri(format!(
+                "/api/w/{TEST_WORKSPACE_ID}/runtimes/{}/workers/{}/pin",
+                worker.runtime_id, worker.worker_id,
+            ))
+            .body(Body::empty())
+            .unwrap();
+        *request.headers_mut() = headers.clone();
+        let router = router.clone();
+        async move {
+            let response = router.oneshot(request).await.unwrap();
+            let status = response.status();
+            let body = to_bytes(response.into_body(), 32 * 1024).await.unwrap();
+            (status, body)
+        }
+    };
+    let seed = || {
+        let worker = RuntimeWorkerRef::new("retention-fixture", Uuid::now_v7().to_string());
+        seed_worker_source_member(&api, &worker.runtime_id, &worker.worker_id);
+        worker
+    };
+    let plan_removal = |worker: &RuntimeWorkerRef| {
+        store
+            .plan_worker_removal(
+                &WorkerRemovalPlanRequest {
+                    workspace_id: TEST_WORKSPACE_ID.into(),
+                    worker: worker.clone(),
+                    reason: "isolated retention fixture".into(),
+                    journal_erasure: None,
+                },
+                &WorkerRetentionInventory {
+                    workspace_id: TEST_WORKSPACE_ID.into(),
+                    runtime_id: worker.runtime_id.clone(),
+                    worker_id: worker.worker_id.parse().unwrap(),
+                    session_id: Some("fixture-session".into()),
+                    segment_ids: Vec::new(),
+                    session_bytes: 0,
+                    diagnostics_bytes: 0,
+                },
+            )
+            .unwrap()
+    };
+    let assert_conflict = |response: (StatusCode, axum::body::Bytes)| {
+        assert_eq!(response.0, StatusCode::CONFLICT, "{:?}", response.1);
+        let error: server_api::RepositoryApiError = serde_json::from_slice(&response.1).unwrap();
+        assert_eq!(error.error, "workspace_worker_retention_removal_conflict");
+        assert_eq!(
+            error.message,
+            "Pin state was not changed because Worker removal blocks the update"
+        );
+        assert!(error.diagnostics.is_empty());
+    };
+
+    let held = seed();
+    let (status, body) = request(Method::PUT, &held).await;
+    assert_eq!(status, StatusCode::OK, "{body:?}");
+    let pinned: WorkerRetentionResponse = serde_json::from_slice(&body).unwrap();
+    assert!(pinned.pinned);
+    assert_eq!(pinned.retention_state, "pinned");
+    let blocked = plan_removal(&held);
+    assert_eq!(blocked.state, WorkerRemovalPlanState::Blocked);
+    assert_eq!(blocked.blockers, vec![WorkerRemovalBlocker::Hold]);
+    assert!(
+        store
+            .begin_worker_removal(
+                TEST_WORKSPACE_ID,
+                &blocked.plan_id,
+                &blocked.input_fingerprint
+            )
+            .is_err()
+    );
+    let (status, body) = request(Method::DELETE, &held).await;
+    assert_eq!(status, StatusCode::OK, "{body:?}");
+    let unpinned: WorkerRetentionResponse = serde_json::from_slice(&body).unwrap();
+    assert!(!unpinned.pinned);
+    assert_eq!(unpinned.retention_state, "normal");
+
+    let mut refused_targets = Vec::new();
+    for method in [Method::PUT, Method::DELETE] {
+        for failed in [false, true] {
+            let worker = seed();
+            let plan = plan_removal(&worker);
+            let executing = store
+                .begin_worker_removal(TEST_WORKSPACE_ID, &plan.plan_id, &plan.input_fingerprint)
+                .unwrap();
+            assert_eq!(executing.state, WorkerRemovalPlanState::Executing);
+            if failed {
+                store
+                    .fail_worker_removal(
+                        TEST_WORKSPACE_ID,
+                        &plan.operation_id,
+                        &plan.input_fingerprint,
+                        "fixture-private-failure",
+                    )
+                    .unwrap();
+            }
+            let before = store
+                .get_worker_registry(TEST_WORKSPACE_ID, &worker)
+                .unwrap()
+                .unwrap();
+            assert_conflict(request(method.clone(), &worker).await);
+            let after = store
+                .get_worker_registry(TEST_WORKSPACE_ID, &worker)
+                .unwrap()
+                .unwrap();
+            assert_eq!(after.retention_state, before.retention_state);
+            assert_eq!(after.updated_at, before.updated_at);
+            refused_targets.push((method.clone(), worker));
+        }
+        let missing = RuntimeWorkerRef::new("retention-fixture", Uuid::now_v7().to_string());
+        let (status, body) = request(method.clone(), &missing).await;
+        assert_eq!(status, StatusCode::NOT_FOUND, "{body:?}");
+    }
+
+    let write_failure = seed();
+    // One isolated DB; this injects a write failure, not an empty change set.
+    store.with_conn(|conn| {
+        conn.execute_batch("CREATE TRIGGER fixture_retention_write_failure BEFORE UPDATE OF retention_state ON worker_registry BEGIN SELECT RAISE(ABORT, 'injected retention storage failure'); END;")?;
+        Ok(())
+    }).unwrap();
+    for method in [Method::PUT, Method::DELETE] {
+        let (status, body) = request(method, &write_failure).await;
+        assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR, "{body:?}");
+    }
+    assert_eq!(
+        store
+            .get_worker_registry(TEST_WORKSPACE_ID, &write_failure)
+            .unwrap()
+            .unwrap()
+            .retention_state,
+        "normal"
+    );
+
+    assert!(
+        store
+            .revoke_browser_session(&token_hash, &now_registry_timestamp())
+            .unwrap()
+    );
+    for (method, worker) in refused_targets {
+        let (status, body) = request(method, &worker).await;
+        assert!(
+            matches!(status, StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN),
+            "{status}: {body:?}"
+        );
+        assert!(
+            !String::from_utf8_lossy(&body).contains("workspace_worker_retention_removal_conflict")
+        );
+    }
+}
+
 #[test]
 fn uncertain_unary_input_preserves_typed_disposition_without_claiming_acceptance() {
     let evidence = protocol::WorkerCommandResult::Unconfirmed {

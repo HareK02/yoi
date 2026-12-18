@@ -31,6 +31,7 @@
 //! digests have separate verifying owners, not a shared success criterion or replay contract.
 //! Internal SubWorkers are parent Worker sessions, outside this Workspace registry handle.
 use super::*;
+use crate::store::WorkerRetentionUpdate;
 
 /// Caller authority supplied by authenticated Server adapters, never public JSON/identity hints.
 /// The unchecked Backend variant exists only for lower-level regression fixtures.
@@ -917,7 +918,12 @@ impl WorkspaceWorker {
     ) -> ApiResult<WorkerRetentionResponse> {
         let guard = self.authorize_operation(context, "pin").await?;
         let worker = self.clone();
-        self.api
+        let controller = match context {
+            WorkerOperationContext::WorkerControl { controller } => Some(controller.clone()),
+            _ => None,
+        };
+        let result = self
+            .api
             .store
             .db_executor()
             .run(move || -> ApiResult<WorkerRetentionResponse> {
@@ -925,25 +931,41 @@ impl WorkspaceWorker {
                 // work retains control admission through commit and publication.
                 let _guard = guard;
                 let retention_state = if pinned { "pinned" } else { "normal" };
-                let changed = worker.api.worker_projection.publish_ordered(|| {
-                    worker
-                        .api
-                        .store
-                        .update_worker_retention(
+                let update = worker
+                    .api
+                    .worker_projection
+                    .publish_ordered(|| -> ApiResult<_> {
+                        match worker.api.store.update_worker_retention(
                             worker.api.workspace_id(),
                             &worker.identity,
                             retention_state,
                             now_registry_timestamp().as_str(),
-                        )
-                        .map(|commit| (!commit.changes.is_empty(), commit))
-                })?;
-                if !changed {
-                    return Err(cleanup_api_error(
-                        &worker.identity.runtime_id,
-                        "workspace_worker_retention_unknown_worker",
-                        "Worker is not known to the Backend registry",
-                    ));
+                        )? {
+                            WorkerRetentionUpdate::Updated(commit) => Ok(((), commit)),
+                            WorkerRetentionUpdate::WorkerMissing => Err(Error::UnknownWorker {
+                                worker: worker.identity.clone(),
+                            }
+                            .into()),
+                            WorkerRetentionUpdate::BlockedByRemoval => {
+                                Err(Error::WorkerRetentionRemovalConflict.into())
+                            }
+                        }
+                    });
+                // Only disclose the classified refusal if current authority still
+                // permits action on the target. Do not retry or re-read retention.
+                if let Err(error) = &update
+                    && matches!(error.error, Error::WorkerRetentionRemovalConflict)
+                    && let Some(controller) = controller.as_ref()
+                {
+                    authorize_known_worker_permission(
+                        &worker.api,
+                        worker.api.workspace_id(),
+                        controller,
+                        &worker.identity,
+                        "pin",
+                    )?;
                 }
+                update?;
                 Ok(WorkerRetentionResponse {
                     workspace_id: worker.api.workspace_id().to_owned(),
                     runtime_id: worker.identity.runtime_id.clone(),
@@ -952,7 +974,14 @@ impl WorkspaceWorker {
                     retention_state: retention_state.into(),
                 })
             })
-            .await
+            .await;
+        if let Err(error) = &result
+            && matches!(error.error, Error::WorkerRetentionRemovalConflict)
+        {
+            // Account admission is async; do not hold the DB lane across it.
+            context.authorize_workspace(&self.api).await?;
+        }
+        result
     }
 
     /// The caller owns the full cleanup-plan digest check. The removal service
