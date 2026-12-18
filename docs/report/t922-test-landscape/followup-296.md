@@ -49,3 +49,55 @@ metadata→build→列挙→doc準備は直列、本体は最大16枠。表の�
 6. **失敗:** 固定版の通常失敗0。具体的に再現した現行の未修理・欠落は今回なし。旧原因16行の証拠不足、通知判断行欠落・自然発生Stop 409、除外Bの元経路は[台帳](failures-279.md)と[#287](followup-287.md)の留保を維持。通常の再成功は過去の因果修理ではない。
 
 一次資料は #295結果 `01a28777-8faf-7783-855b-72aa56723bcf` と専用Workdirの `target/p295/`。`{prep,normal}.meta/.load` と `prep.out/.err` が境界・資源・freshの根拠。`normal.id` → `target/normal-tests/2026-12-18T04-32-20.633Z-bdbebbc7-9035-4051-b741-54b45090a8f5/` の `summary.json`・`inventory.json`・`build.stdout`・各 `.result.json`／stdout・stderrが実行の正本。検算は `inventoryRef` で各分割・名前の終端を突き合わせ、延べは `executionSeconds ?? seconds` の和、終了推定は `wallSeconds + (mtime(result) − mtime(summary))/1000`、開始は終了−経過。#282は `target/p282/{A1,B1,A2,B2,A3,B3,A4,B4}.out` の `results` 中 `shard == 290` と `wallSeconds` で部分比較、`{A-normal,B-normal,B-reverse,A-reverse}.id` の各summaryの `executionSeconds`・`buildSeconds`・`wallSeconds` で全体差引き。#287は[検算索引](evidence-287/README.md)を使用。生ログはGit非同梱。
+
+## 5a232a151
+
+**#302–306 の追補（2026-12-18）：ビルド済みの通常16枠は619.095秒と625.861秒（約10分19～26秒）。** この2走における待ち時間であり、性能保証や他の版との速度差ではない。測定対象は当時の `main:hare/develop` `5a232a151ab288b10a0505453273b93d4157b96c` / tree `b89e6306e7e50e7c2cdede80c00ebece472bc8d0`。上記#295の測定は別版の履歴。
+
+### 何に何秒かかったか
+
+Linux 7.3.8 x86_64・24論理CPU、Rust 1.99.1 / Cargo 1.99.0 / Deno 2.9.8。既定features、通常の隔離・計時で `env -u LD_LIBRARY_PATH deno task test --jobs 16`。3走とも `RUSTC_WRAPPER='' CARGO_INCREMENTAL=0 CARGO_BUILD_JOBS=1 CARGO_PROFILE_TEST_DEBUG=0 CARGO_PROFILE_TEST_STRIP=symbols CARGO_PROFILE_DEV_DEBUG=0 CARGO_NET_OFFLINE=true TMPDIR=$PWD/target/t`。
+
+|走|runner wall（監視込み）|直列準備：metadata / 外側build / Rust列挙 / doc Cargo準備|本体（最大16枠）|外側buildの状態|
+|---|---:|---:|---:|---|
+|#302|1534.115（1535.431）|0.037 / 934.256 / 0.785 / 0.955|598.045|Server lib testだけ再build。全面coldではない|
+|#304|619.095（621.006）|0.035 / 1.077 / 0.703 / 0.908|616.332|140/140 test実行物fresh|
+|#305|625.861（627.369）|0.035 / 1.042 / 0.734 / 0.910|623.105|140/140 test実行物fresh|
+
+秒は丸め。準備済み2走とも全artifactは896/897 fresh（非freshは補助Wasm）。外側freshはテスト内のCargo/cacheが同一という意味ではない。doc Cargo準備の後に他suiteも起動し、個別doctestのcompile・実行は本体に含む。Server libの各分割内は1 thread、Cargoの1 jobは本体16枠とは別。
+
+|走|外側metadata/build：外部／同cgroup／標本数|本体：外部／同cgroup／標本数|本体：外部RSS和の最大 / 1分load範囲（中央値） / MemAvailable最低|
+|---|---|---|---|
+|#302|35 / 308 / 309|117 / 9 / 197|8.530 GiB / 4.71–33.98（19.18） / 34.666 GiB|
+|#304|1 / 0 / 1|203 / 8 / 204|8.906 GiB / 2.49–34.07（18.86） / 33.039 GiB|
+|#305|0 / 0 / 1|199 / 8 / 206|2.115 GiB / 1.93–32.21（19.70） / 38.941 GiB|
+
+約3秒ごとのコンパイラ・リンカの存在。両側が同じ標本に入ることがあり、端点と列挙/doc準備は表外（#302の全工程では外部154/509）。#305は起動直前に外部非検出でも本体中は検出した。CPU時間・lock待ちや負荷の因果は測っていない。**この版の外部ビルド非検出の準備済み全件値はない。** #260の対照にも3走間の改善率にも使わない。
+
+**本体はServer libが大半を占めるが、最後はMR store。** 延べは本体のタスク経過の和（CPU秒でも直列wallでもない）。終了はrunner開始からの推定秒。
+
+|走|Server lib 307分割の延べ／全588タスクの延べ（枠秒）|Server libの最終終了 → 全件終了までの残り|MR store `509` とSubjektiv第2 `464` の重なり／終端差|
+|---|---:|---:|---:|
+|#302|8068.882 / 9459.017|1476.357 → 57.758秒|16.641 / 0.984秒|
+|#304|8399.135 / 9737.452|560.778 → 58.317秒|16.287 / 1.248秒|
+|#305|8505.199 / 9838.597|569.466 → 56.395秒|17.543 / 0.833秒|
+
+最長分割は3走とも `126`（Server第122、78.889～83.460秒）、全体の末尾ではない。後続の投入と並行区間があるため、個別の短縮量をそのまま全体から引かない。旧約1200秒の[8枠時系列](time-old-245.md)と[旧8/16枠のon/off](followup-279.md)は#17–18の診断。別版・異なる選択や失敗を含む。さらに[#287の3群一括除外](followup-287.md)では97.230／210.070秒短く観測されたが、選択と投入時刻が変わり、Bで残した引継ぎ検査が失敗。個別群の純粋な寄与や同じ保証での短縮ではない。
+
+### 確認できた短縮と、次に見るならどこか
+
+- [#282 外部grant](followup-282.md)：不要なGit/Workdir準備を省き、同選択16枠の4組で第290が1.512～8.252秒短縮。通常全件の順逆各1組は578.215→576.518秒／582.000→577.875秒（runner内build差は+0.017／+0.013秒）。#299の標本ではこの4走の外部コンパイラは非検出。別枠準備・cold費用と他負荷まで同じではなく、現版へ秒差を移さない。署名・世代/失効、独立DB、別実sessionと回収を維持。
+- [他の反復と非採用例](followup-279.md#採用済みの短縮と適用範囲秒)：別版同一選択の12→16枠は710.516→568.662／706.062→577.596秒（434/434、後続の早い投入）。旧535行の一括準備はTicket第3分割で25.760～30.429→12.360～13.106秒（3組、実移行とrollback/reopen維持）。管理器共用の通常全体は順逆で−13.369／+3.369秒。[初回DB](start-257.md)の効果も再openには付け替えない。局所差を足した累積改善率は出せない。
+- **優先はServerの反復準備、次いで重なる末尾。** [#284–285の別版診断](followup-285.md)ではService代表の44.569秒中fixture/owner準備26.397秒。実接続・独立DB・queue中の認可/失効を保ち、契約に不要な準備を先に比較する。末尾の[#281の段階計時](followup-282.md)ではMRの20回の実DB準備14.480秒、Subjektivの1,000 bind 15.358秒。両方を計測し、独立2接続の競合と上限超過・失効は残す。Ticket 22.431秒・Journal 27.910秒の区間は処理と観測待ちを含む。同期や子回収を削る根拠はなく、[確定後の検出が2～4msの第122](followup-273.md)ではpoll短縮を優先しない。これらは現版の分割内訳や実現済みの短縮量ではない。
+
+### 保証、未実行、過去の不明点
+
+**3走とも588/588、欠落・重複・失敗・timeout・取消なし。** 140実行物・583 Rust分割・8,931選択名（8,873成功＋既存58 ignored）は分割コマンドまで一致。doctestは13成功＋既存21 ignored、Web unit/component・UX・toolsは990/975/29/35成功。明示Server/Runtime E2E、browser、描画目視、他OS/CIは未実行で、通常Web/UXの成功で代えない。runnerの[列挙・timeout・取消と同一process group内の回収](build-runner.md)の検証範囲は別。
+
+- [旧49 suite・55行の意図と対処](../t921-history55-20261216.md)と[後発の台帳](failures-279.md)を照合。55主担当（同名51・後継F06/07/10/53）＋補足18＋追加境界5＝78/78。F06/07のRestoreと失効後の供給拒否、F16–21/27/42の削除在庫・旧計画失効・Purge後の非再公開は、別Ticketの結論ではなく現行検査で判断する。旧503の内側など16行の原因資料不足や、後発の自然発生Stop 409の順序はなお不明。
+- **Job通知判断行の#305照合**：旧 `c9056120` の `QueryReturnedNoRows` は読取時点の行なしであって通知消失ではない。既存 `d5e028623` で対象cleanup処理が戻ってから固定IDの判断・永続request・ACKなしと不明受理を検査。現版ではcleanup前の最終化拒否（`128`）、通知source書込失敗で完了もrollback（`090`）、準備失敗でRuntime未受理→同一ID再開（`028`）、ACK喪失時の再送（`029`）と元の検査（`131`）が成功。旧ログから当時の書込順までは復元できない。[#232のstaging/FIFO](accept-251.md)と[#275/#277の待機・Stop回収](followup-275.md)とは分ける。
+- **#302は診断だけ**：引継ぎの重なり・期限・停止と回収を変更せず、失敗時だけ経過・到達段階・終了種別を固定ラベルで記録する。純粋診断検査と引継ぎ3件は成功し、通常3走で実失敗時の発火は未観測。#287除外BのHTTPとACKの期限順・起動終了種別は旧ログから不明であり、原因を修理したとはしない。
+
+### 検算入口
+
+T-921の保存結果：#302 `01a288bf-d4ec-7242-9fe9-06e40ff4a558`、#304 `01a288d4-9854-76a0-81aa-ccaf4f752ffc`、#305 `01a288ea-f7eb-7792-98c9-a4e23aba6e9d`。専用Workdirの `target/p302/`、`target/p304/`、`target/p305/` にある `normal.id` → `target/normal-tests/<run-id>/`（生ログはGit非同梱）。`normal.meta` はsource/tree・条件・監視wallと**runnerのexit 0**。後続の集計コマンドの終了値とは別。`summary.json` で直列準備と本体を、`build.stdout` のCargo artifactでfreshを、`inventory.json` と各list・result・終端で対象を検算する。上記#295と同じmtime式で末尾を推定し、2区間の共通部分を重なりとする。`normal.load` を `mtime(build.result.json)` と `mtime(summary.json) − executionSeconds`（時刻単位を揃える）で分ければ、外側と本体の標本を再集計できる。mtime推定は個別caseの時計ではない。#282の再計算先はこの資料の#295節末尾、旧55行と追加境界の対応は#304/305の結果と `audit.out` を参照。
