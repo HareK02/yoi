@@ -2,7 +2,14 @@ use super::tests::{RecordingWorkspaceClient, response};
 use super::*;
 
 fn page() -> Value {
-    json!({"items":[{"summary":{"merge_request_id":"MR-1","state":{"kind":"integration"}},"ticket_ids":["T-1"]}],"next_cursor":"page-token"})
+    json!({"items":[{"summary":{
+        "merge_request_id":"MR-1", "repository_key":"main", "state":{"kind":"integration","started_by":"review-1"},
+        "review_status":"approved", "selector_from":"work", "selector_to":"develop", "updated_at":"2026-12-11T00:00:00Z",
+        "current_subject_ref":"source-1", "source_ref_observation":{"status":"observed"},
+        "integration_evidence_error":null, "review_subject_ref":null, "review_requested_at":null,
+        "review_submitted_at":null, "review_excerpt":null
+    }, "worker_assignment":null, "worker_resource_key":null, "ticket_ids":["T-1"], "thread_event_count":0}],
+    "next_cursor":"page-token"})
 }
 
 #[tokio::test]
