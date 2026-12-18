@@ -1382,8 +1382,12 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn backend_conflict_discriminants_survive_as_structured_tool_output() {
-        for code in ["change_conflict", "stale_cursor"] {
+    async fn query_exposes_only_the_conflict_for_a_supplied_cursor() {
+        for (code, input, allowed) in [
+            ("stale_cursor", r#"{"cursor":"cursor-fixture"}"#, true),
+            ("stale_cursor", "{}", false),
+            ("change_conflict", r#"{"cursor":"cursor-fixture"}"#, false),
+        ] {
             let tool = SubjektivReadTool {
                 state: SubjektivMemoryState {
                     host: crate::subjektiv::test_connection(Arc::new(ConflictWorkspaceClient(
@@ -1393,10 +1397,16 @@ mod tests {
                 },
                 operation: ReadOperation::Query,
             };
-            let output = tool
-                .execute("{}", ToolExecutionContext::new("call", "batch", 0))
-                .await
-                .unwrap();
+            let result = tool
+                .execute(input, ToolExecutionContext::new("call", "batch", 0))
+                .await;
+            if !allowed {
+                let error = result.unwrap_err();
+                assert!(error.to_string().contains("No outcome confirmed"));
+                assert!(!error.to_string().contains(code));
+                continue;
+            }
+            let output = result.unwrap();
             let value: serde_json::Value =
                 serde_json::from_str(output.content.as_deref().unwrap()).unwrap();
             assert_eq!(value["status"], "error");
