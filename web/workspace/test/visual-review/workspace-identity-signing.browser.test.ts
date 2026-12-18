@@ -99,6 +99,11 @@ Deno.test("Workspace Identity signing through the production settings page and s
         "auth-changed-get",
         "auth-changed-post",
         "auth-changed-visible",
+        "auth-changed-metadata",
+        "metadata-get-denied",
+        "metadata-put-denied",
+        "metadata-put-unavailable",
+        "metadata-put-conflict",
       ] as const
     ) {
       if (before && scenario !== "lost" && scenario !== "normal") continue;
@@ -129,6 +134,12 @@ Deno.test("Workspace Identity signing through the production settings page and s
         const authChanged = scenario.startsWith("auth-changed-");
         const authChangedPost = scenario === "auth-changed-post";
         const authChangedGet = scenario === "auth-changed-get";
+        const authChangedMetadata = scenario === "auth-changed-metadata";
+        const metadataCheck = scenario.startsWith("metadata-");
+        const metadataGetDenied = scenario === "metadata-get-denied";
+        const ownerDenied = deletionOwnerDenied || metadataGetDenied ||
+          scenario === "metadata-put-denied";
+        let metadataReads = 0;
         const ownerDemoted = scenario === "reconnect-owner-demoted" ||
           layoutDemotion;
         const context = await browser!.newContext({
@@ -145,6 +156,7 @@ Deno.test("Workspace Identity signing through the production settings page and s
         });
         const late = Promise.withResolvers<void>();
         const delayedRequest = Promise.withResolvers<void>();
+        const metadataStarted = Promise.withResolvers<void>();
         const repositoryStarted = Promise.withResolvers<void>();
         const releaseRepository = Promise.withResolvers<void>();
         const socket = Promise.withResolvers<WebSocketRoute>();
@@ -280,6 +292,33 @@ Deno.test("Workspace Identity signing through the production settings page and s
                 },
               });
             }
+            if (
+              id === "fixture-a" && path === "/settings" && method === "PUT" &&
+              (metadataCheck || authChangedMetadata)
+            ) {
+              writes.push("PUT fixture-a/settings");
+              if (authChangedMetadata) {
+                metadataStarted.resolve();
+                await late.promise;
+              }
+              const status = scenario === "metadata-put-unavailable"
+                ? 503
+                : scenario === "metadata-put-conflict"
+                ? 409
+                : 403;
+              return route.fulfill({
+                status,
+                json: {
+                  error: status === 503
+                    ? "Service Unavailable"
+                    : status === 409
+                    ? "Conflict"
+                    : "Forbidden",
+                  message: marker,
+                  diagnostics: [],
+                },
+              });
+            }
             if (method !== "GET") {
               writes.push(`${method} ${id}${path}`);
               if (
@@ -310,7 +349,7 @@ Deno.test("Workspace Identity signing through the production settings page and s
               active = scenario !== "pending-after-loss";
               if (
                 (reconnect && !reconnectPost) || layoutDemotion ||
-                authChangedGet || preflight || deletionStart ||
+                authChangedGet || preflight || deletionStart || metadataCheck ||
                 ["lost", "revoked", "read-recovery", "pending-after-loss"]
                   .includes(scenario)
               ) return route.abort();
@@ -400,6 +439,19 @@ Deno.test("Workspace Identity signing through the production settings page and s
               });
             }
             if (path === "/settings") {
+              metadataReads++;
+              if (metadataGetDenied && id === "fixture-a") {
+                return route.fulfill({
+                  status: metadataReads === 1 ? 503 : 403,
+                  json: {
+                    error: metadataReads === 1
+                      ? "Service Unavailable"
+                      : "Forbidden",
+                    message: marker,
+                    diagnostics: [],
+                  },
+                });
+              }
               return route.fulfill({
                 json: { ...metadataFixture(id), display_name: id },
               });
@@ -414,7 +466,7 @@ Deno.test("Workspace Identity signing through the production settings page and s
               if (
                 posted &&
                 (reconnect || layoutDemotion || authChangedGet || preflight ||
-                  deletionStart)
+                  deletionStart || metadataCheck)
               ) {
                 delayedRequest.resolve();
                 await late.promise;
@@ -508,6 +560,15 @@ Deno.test("Workspace Identity signing through the production settings page and s
               await checks(activeText).toBeVisible();
               await checks(copy).toBeFocused();
             }
+            if (authChangedMetadata) {
+              await page.getByRole("button", { name: "Edit name" }).click();
+              await page.getByLabel("New display name").fill("Renamed fixture");
+              await page.getByRole("button", { name: "Save name" }).click();
+              await waitFor(
+                metadataStarted.promise,
+                "old authentication metadata PUT",
+              );
+            }
             const priorWhoamiReads = whoamiReads;
             await page.evaluate(() => {
               window.addEventListener("yoi:clear-auth-return", () => {
@@ -565,6 +626,15 @@ Deno.test("Workspace Identity signing through the production settings page and s
                 "late session reply render",
               );
             }
+            if (authChangedMetadata) {
+              late.resolve();
+              await checks(
+                page.getByRole("region", { name: "Display name" }).getByRole(
+                  "alert",
+                ),
+              ).toBeVisible();
+              await checks(section.getByRole("alert")).toHaveCount(0);
+            }
             await checks(unverified).toBeVisible();
             for (
               const element of [
@@ -582,16 +652,38 @@ Deno.test("Workspace Identity signing through the production settings page and s
             if (authChangedGet) {
               await page.screenshot({ path: output + "auth-unverified.png" });
             }
-          } else if (preflight || deletionStart) {
+          } else if (preflight || deletionStart || metadataCheck) {
             await checks(outcome).toBeVisible();
             await retry.click();
             await waitFor(
               delayedRequest.promise,
               "held Identity recovery read",
             );
-            await page.getByText("Delete Workspace", { exact: true }).click();
-            await page.getByRole("button", { name: "Review deletion impact" })
-              .click();
+            if (metadataCheck) {
+              const name = page.getByRole("region", { name: "Display name" });
+              if (metadataGetDenied) {
+                await name.getByRole("button", { name: "Retry name" }).click();
+                await checks(name.getByRole("alert")).toContainText("403");
+              } else {
+                await name.getByRole("button", { name: "Edit name" }).click();
+                await name.getByLabel("New display name").fill(
+                  "Renamed fixture",
+                );
+                await name.getByRole("button", { name: "Save name" }).click();
+                await checks(name.getByRole("alert")).toContainText(
+                  scenario === "metadata-put-denied"
+                    ? "403"
+                    : scenario === "metadata-put-unavailable"
+                    ? "503"
+                    : "409",
+                );
+              }
+              assertEquals(metadataReads, metadataGetDenied ? 2 : 1);
+            } else {
+              await page.getByText("Delete Workspace", { exact: true }).click();
+              await page.getByRole("button", { name: "Review deletion impact" })
+                .click();
+            }
             if (deletionStart) {
               await page.getByLabel("Type fixture-a to confirm").fill(
                 "fixture-a",
@@ -624,7 +716,7 @@ Deno.test("Workspace Identity signing through the production settings page and s
                 request.expected_workspace_updated_at,
                 "2026-01-01T00:00:00Z",
               );
-            } else {
+            } else if (preflight) {
               const deletionResult = scenario === "preflight-blocked"
                 ? page.getByText("This is the last accessible Workspace.", {
                   exact: true,
@@ -632,7 +724,7 @@ Deno.test("Workspace Identity signing through the production settings page and s
                 : page.getByRole("button", { name: "Retry deletion check" });
               await checks(deletionResult).toBeVisible();
             }
-            assertEquals(deletionReads, 1);
+            assertEquals(deletionReads, metadataCheck ? 0 : 1);
             const inaccessible = section.getByText(
               "Public identity is not accessible.",
               { exact: true },
@@ -642,7 +734,7 @@ Deno.test("Workspace Identity signing through the production settings page and s
             );
             late.resolve();
             await (await response).finished();
-            if (deletionOwnerDenied) {
+            if (ownerDenied) {
               // Let the held response reach the render/focus boundary before
               // asserting absence; a check against a still-pending read can pass.
               await waitFor(
@@ -657,7 +749,9 @@ Deno.test("Workspace Identity signing through the production settings page and s
               );
               await page.screenshot({
                 path: output +
-                  (preflightDenied
+                  (metadataCheck
+                    ? scenario + ".png"
+                    : preflightDenied
                     ? "preflight-denied.png"
                     : "deletion-start-denied.png"),
               });
@@ -877,7 +971,10 @@ Deno.test("Workspace Identity signing through the production settings page and s
           const postId = scenario === "late-read" ? "fixture-b" : "fixture-a";
           assertEquals(writes, [
             `POST ${postId}/settings/signing-identity/provision`,
-            ...(layoutDemotion ? ["PUT fixture-a/settings"] : []),
+            ...(layoutDemotion || authChangedMetadata ||
+                (metadataCheck && !metadataGetDenied)
+              ? ["PUT fixture-a/settings"]
+              : []),
           ]);
           const expected = scenario === "late-read" || scenario === "late-post"
             ? ["fixture-a", "fixture-b"]

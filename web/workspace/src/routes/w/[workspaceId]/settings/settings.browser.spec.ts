@@ -202,9 +202,9 @@ test("failed save preserves the draft and saved name; Reload saved name recovers
   const input = await openName();
   await fireEvent.input(input, { target: { value: "Keep draft" } });
   await fireEvent.click(screen.getByRole("button", { name: "Save name" }));
-  expect((await screen.findByRole("alert")).textContent).toBe(
-    "Metadata conflict",
-  );
+  const failure = (await screen.findByRole("alert")).textContent;
+  expect(failure).toContain("HTTP 409");
+  expect(failure).not.toContain("Metadata conflict");
   expect(input.value).toBe("Keep draft");
   expect(screen.getByText(`Current: ${metadataFixture().display_name}`))
     .toBeTruthy();
@@ -252,7 +252,8 @@ test("metadata and public identity load independently and offer scoped retries",
   );
   mount();
   await screen.findByText("Active", { exact: true });
-  await screen.findByText("Name unavailable");
+  expect((await screen.findByRole("alert")).textContent).toContain("HTTP 503");
+  expect(screen.queryByText("Name unavailable")).toBeNull();
   expect(screen.queryByRole("button", { name: "Edit name" })).toBeNull();
   failName = false;
   await fireEvent.click(screen.getByRole("button", { name: "Retry name" }));

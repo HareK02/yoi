@@ -83,6 +83,7 @@
   async function loadMetadata() {
     loading = true;
     metadataError = null;
+    const requestSession = verifiedSession();
     try {
       const response = await fetchWorkspaceMetadata(workspaceId);
       if (disposed) return;
@@ -90,7 +91,9 @@
       displayNameDraft = response.display_name;
       diagnostics = response.diagnostics;
     } catch (error) {
-      if (!disposed) metadataError = errorText(error, 'Workspace settings unavailable.');
+      if (disposed) return;
+      observeOwnerDenial(requestSession, error);
+      metadataError = errorText(error, 'Workspace settings unavailable.');
     } finally {
       if (!disposed) loading = false;
     }
@@ -106,6 +109,14 @@
     identityAccessLost = true;
     clearIdentity();
     identityError = 'inaccessible';
+  }
+  // Only owner-gated settings calls for this Workspace bind a denial to this session.
+  function observeOwnerDenial(requestSession: IdentitySession | null, error: unknown) {
+    if (!disposed && requestSession && sameSession(requestSession, verifiedSession()) &&
+        (error instanceof ProfileApiError || error instanceof WorkspaceDeletionApiError) &&
+        (error.status === 401 || error.status === 403)) {
+      loseIdentityAccess();
+    }
   }
   function ownsIdentityReply(requestSession: IdentitySession | null): boolean {
     // The getter also checks the browser's auth stamp before notification arrives.
@@ -178,6 +189,7 @@
     if (!workspaceMetadata || submitting || !displayNameDraft.trim()) return;
     submitting = true;
     nameError = nameNotice = null;
+    const requestSession = verifiedSession();
     try {
       const response = await updateWorkspaceMetadata(workspaceId, {
         display_name: displayNameDraft, expected_updated_at: workspaceMetadata.updated_at,
@@ -191,7 +203,9 @@
       try { await invalidate(workspaceApiPath(workspaceId, '/workspace')); }
       catch { if (!disposed) nameNotice = 'Workspace name saved. Reload the page to update navigation.'; }
     } catch (error) {
-      if (!disposed) nameError = errorText(error, 'Workspace name could not be saved.');
+      if (disposed) return;
+      observeOwnerDenial(requestSession, error);
+      nameError = errorText(error, 'Workspace name could not be saved.');
     } finally {
       if (!disposed) submitting = false;
     }
@@ -226,12 +240,6 @@
     }
   }
 
-  function observeDeletionOwnerDenial(requestSession: IdentitySession | null, error: unknown) {
-    if (!disposed && requestSession && sameSession(requestSession, verifiedSession()) &&
-        error instanceof WorkspaceDeletionApiError && (error.status === 401 || error.status === 403)) {
-      loseIdentityAccess();
-    }
-  }
   async function openDeletionConfirmation() {
     if (!canDelete || editing || submitting || provisioningIdentity || deletionLoading || deletionSubmitting) return;
     deletionOpen = true;
@@ -246,7 +254,7 @@
       if (!disposed) deletionPreflight = response;
     } catch (error) {
       if (disposed) return;
-      observeDeletionOwnerDenial(requestSession, error);
+      observeOwnerDenial(requestSession, error);
       deletionError = errorText(error, 'Workspace deletion preflight failed.');
     } finally {
       if (!disposed) deletionLoading = false;
@@ -329,7 +337,7 @@
       deletionRequest = request;
       sessionStorage.setItem(deletionStorageKey(), JSON.stringify(request));
       const operation = await startWorkspaceDeletion(workspaceId, request).catch((error: unknown) => {
-        observeDeletionOwnerDenial(ownerCheckSession, error);
+        observeOwnerDenial(ownerCheckSession, error);
         throw error;
       });
       if (disposed) return;

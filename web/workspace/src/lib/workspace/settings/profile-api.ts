@@ -14,7 +14,10 @@ import type {
   WorkspaceSigningIdentityState,
 } from "#lib/generated/legacy-server-api.ts";
 import { readBoundedJson, workspaceApiPath } from "#lib/workspace/api/http.ts";
-import { receiveHttpFailure } from "#lib/workspace/api/http-failure.ts";
+import {
+  describeHttpFailure,
+  receiveHttpFailure,
+} from "#lib/workspace/api/http-failure.ts";
 import { parseUnambiguousJson } from "#lib/workspace/failure/receive.ts";
 import {
   discardBody,
@@ -505,10 +508,24 @@ async function parseResponse<T>(
   return parser(await readBoundedJson(response, MAX_PROFILE_RESPONSE_BYTES));
 }
 
+async function parseWorkspaceMetadataResponse<T>(
+  response: Response,
+  parse: (value: unknown) => T,
+): Promise<T> {
+  if (!response.ok) {
+    const failure = await receiveHttpFailure(response, MAX_PROFILE_ERROR_BYTES);
+    throw new ProfileApiError(
+      describeHttpFailure(failure, "Workspace settings"),
+      failure.status,
+    );
+  }
+  return parse(await readBoundedJson(response, MAX_PROFILE_RESPONSE_BYTES));
+}
+
 export async function fetchWorkspaceMetadata(
   workspaceId: string,
 ): Promise<WorkspaceMetadataSettingsResponse> {
-  return await parseResponse(
+  return await parseWorkspaceMetadataResponse(
     await fetch(`/api/w/${encodeURIComponent(workspaceId)}/settings`),
     parseWorkspaceMetadataSettingsResponse,
   );
@@ -518,7 +535,7 @@ export async function updateWorkspaceMetadata(
   workspaceId: string,
   request: UpdateWorkspaceMetadataRequest,
 ): Promise<WorkspaceMetadataMutationResponse> {
-  return await parseResponse(
+  return await parseWorkspaceMetadataResponse(
     await fetch(
       `/api/w/${encodeURIComponent(workspaceId)}/settings`,
       {
