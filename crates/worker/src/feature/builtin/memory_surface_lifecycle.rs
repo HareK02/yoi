@@ -1895,26 +1895,34 @@ permission = "write"
 
     #[tokio::test]
     async fn job_submits_only_publication_bound_to_the_prepared_fingerprint() {
-        for (fingerprint, snapshot_id, expected) in [
-            ("memory-set-1", "surface-1", true),
+        for (fingerprint, snapshot_id, extra, expected) in [
+            ("memory-set-1", "surface-1", None, true),
             (
                 "synthetic-fingerprint-canary",
                 "synthetic-snapshot-canary",
+                None,
                 false,
             ),
-            ("memory-set-1", "", false),
+            ("memory-set-1", "", None, false),
+            ("memory-set-1", "surface-1", Some("review_attempt"), false),
+            ("memory-set-1", "surface-1", Some("failure"), false),
+            ("memory-set-1", "surface-1", Some("diagnostics"), false),
         ] {
             let workspace = Arc::new(SurfaceWorkspaceClient::new(0));
-            *workspace.publish_response.lock().unwrap() =
-                Some(Ok(SurfaceWorkspaceClient::response(
-                    server_api::SubjektivMemoryBackendResponse::SurfacePublished(
-                        server_api::SubjektivSurfacePublishResponse {
-                            snapshot_id: snapshot_id.into(),
-                            built_from_memory_fingerprint: fingerprint.into(),
-                            empty: false,
-                        },
-                    ),
-                )));
+            let mut response = SurfaceWorkspaceClient::response(
+                server_api::SubjektivMemoryBackendResponse::SurfacePublished(
+                    server_api::SubjektivSurfacePublishResponse {
+                        snapshot_id: snapshot_id.into(),
+                        built_from_memory_fingerprint: fingerprint.into(),
+                        empty: false,
+                    },
+                ),
+            );
+            if let Some(field) = extra {
+                response.body =
+                    crate::subjektiv::mixed_memory_success_fixture(&response.body, field);
+            }
+            *workspace.publish_response.lock().unwrap() = Some(Ok(response));
             let lifecycle = SubjektivSurfaceLifecycleFeature {
                 task: test_task(workspace.clone(), Arc::new(AtomicUsize::new(0))),
             };

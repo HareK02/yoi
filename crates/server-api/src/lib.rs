@@ -7248,7 +7248,12 @@ pub struct SubjektivMemoryStageExplicitResponse {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
-#[serde(tag = "result", content = "data", rename_all = "snake_case")]
+#[serde(
+    tag = "result",
+    content = "data",
+    rename_all = "snake_case",
+    deny_unknown_fields
+)]
 pub enum SubjektivMemoryBackendResponse {
     ResidentSummary(memory::subject::MemoryResidentSummaryOutput),
     ResidentContext(SubjektivResidentContextOutput),

@@ -1100,6 +1100,7 @@ mod tests {
         staged: Mutex<HashSet<String>>,
         fail_stages: AtomicUsize,
         receipt_override: Mutex<Option<(SubjektivMemoryReceiptStatus, Option<String>)>>,
+        receipt_envelope_field: Mutex<Option<&'static str>>,
     }
 
     impl WorkspaceClient for RecordingWorkspaceClient {
@@ -1185,10 +1186,18 @@ mod tests {
                 }
                 other => panic!("unexpected test operation: {other:?}"),
             };
+            let mut body = serde_json::to_string(&response).unwrap();
+            if let Some(field) = self.receipt_envelope_field.lock().unwrap().take() {
+                assert!(matches!(
+                    response,
+                    SubjektivMemoryBackendResponse::ReceiptStatus(_)
+                ));
+                body = crate::subjektiv::mixed_memory_success_fixture(&body, field);
+            }
             Ok(WorkspaceResponse {
                 content_type: Some("application/json".into()),
                 status: 200,
-                body: serde_json::to_string(&response).unwrap(),
+                body,
             })
         }
     }
@@ -1699,6 +1708,17 @@ mod tests {
                 request.operation,
                 SubjektivMemoryBackendOperation::ReceiptStatus(_)
             ));
+        }
+        for field in ["review_attempt", "failure", "diagnostics"] {
+            *client.receipt_envelope_field.lock().unwrap() = Some(field);
+            client.requests.lock().unwrap().clear();
+            let error = replay_pending_committed_memory(&state)
+                .unwrap_err()
+                .to_string();
+            assert!(error.contains("No outcome confirmed"));
+            assert!(!error.contains("synthetic-canary"));
+            assert_eq!(client.requests.lock().unwrap().len(), 1);
+            assert!(client.staged.lock().unwrap().is_empty());
         }
         client.requests.lock().unwrap().clear();
 

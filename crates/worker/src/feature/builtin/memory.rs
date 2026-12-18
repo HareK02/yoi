@@ -942,11 +942,6 @@ mod tests {
     }
 
     fn repository_error_client(status: u16, code: &str) -> Arc<dyn WorkspaceClient> {
-        use std::io::{Read, Write};
-        use std::net::TcpListener;
-
-        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-        let addr = listener.local_addr().unwrap();
         let body = serde_json::json!({
             "error": if status == 403 { "Forbidden" } else { "Conflict" },
             "message": format!("{code}: retry after reread"),
@@ -957,6 +952,15 @@ mod tests {
             }],
         })
         .to_string();
+        repository_response_client(status, body)
+    }
+
+    fn repository_response_client(status: u16, body: String) -> Arc<dyn WorkspaceClient> {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
         std::thread::spawn(move || {
             loop {
                 let (mut stream, _) = listener.accept().unwrap();
@@ -1464,6 +1468,75 @@ permission = "write"
             assert_eq!(content["status"], "error");
             assert_eq!(content["error"]["code"], code);
             assert!(output.summary.contains("requires reread"));
+        }
+    }
+
+    #[tokio::test]
+    async fn subjektiv_candidate_decision_confirms_only_matching_receipts() {
+        use serde_json::json;
+        let reference = json!({"memory_id":"memory-1","change_id":"change-1"});
+        let draft = json!({"kind":"lesson","state":"active","claim":"synthetic","body_md":"synthetic",
+            "why_useful":"synthetic","change_reason":"synthetic"});
+        let close =
+            json!({"kind":"close","action":"already_covered","affected_memory":[reference]});
+        let revise = json!({"kind":"apply","target":{"kind":"revise","memory_id":"memory-1","expected_change_id":"change-0"},"memory":draft});
+        let create = json!({"kind":"apply","target":{"kind":"create"},"memory":draft});
+        for (decision, action, operation) in [
+            (close, "already_covered", "reference"),
+            (revise, "applied", "revise"),
+            (create, "applied", "create"),
+        ] {
+            let applied = action == "applied";
+            let input = json!({"request_id":"request-1","candidate_id":"candidate-1","reason":"decided","decision":decision});
+            let normal = json!({"result":"candidate_decided","data":{
+                "request_id":"request-1","candidate_id":"candidate-1","action":action,"reason":"decided",
+                "affected_memory":[{"memory_id":"memory-1","change_id":"change-1","operation":operation}],
+                "memory":if applied { reference.clone() } else { serde_json::Value::Null },
+                "memory_fingerprint":"fingerprint-1","surface_dirty":applied,
+            }});
+            let mut wrong_action = normal.clone();
+            wrong_action["data"]["action"] = json!("invalid");
+            let mut wrong_reason = normal.clone();
+            wrong_reason["data"]["reason"] = json!("reason-canary");
+            let mut wrong_affected = normal.clone();
+            wrong_affected["data"]["affected_memory"][0]["change_id"] = json!("target-canary");
+            let mut wrong_shape = normal.clone();
+            wrong_shape["data"]["surface_dirty"] = json!(!applied);
+            let mut cases = vec![
+                (normal.clone(), true),
+                (wrong_action, false),
+                (wrong_reason, false),
+                (wrong_affected, false),
+                (wrong_shape, false),
+            ];
+            if operation == "revise" {
+                let mut wrong_target = normal.clone();
+                wrong_target["data"]["memory"]["memory_id"] = json!("target-canary");
+                wrong_target["data"]["affected_memory"][0]["memory_id"] = json!("target-canary");
+                let mut old_change = normal.clone();
+                old_change["data"]["memory"]["change_id"] = json!("change-0");
+                old_change["data"]["affected_memory"][0]["change_id"] = json!("change-0");
+                cases.extend([(wrong_target, false), (old_change, false)]);
+            }
+            for (reply, expected) in cases {
+                let tool = SubjectConsolidationTool {
+                    host: crate::subjektiv::test_connection(repository_response_client(
+                        200,
+                        reply.to_string(),
+                    )),
+                    operation: SubjectConsolidationOperation::DecideCandidate,
+                };
+                let result = tool
+                    .execute(&input.to_string(), ToolExecutionContext::direct())
+                    .await;
+                if expected {
+                    assert!(result.unwrap().summary.contains("committed"));
+                } else {
+                    let error = result.unwrap_err().to_string();
+                    assert!(error.contains("No outcome confirmed"));
+                    assert!(!error.contains("-canary"));
+                }
+            }
         }
     }
 

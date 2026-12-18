@@ -458,7 +458,7 @@ enum OperationConflictScope {
     ChatSend,
     MemoryCursor,
     MemoryChange,
-    MemoryDecision,
+    MemoryDecision { revises_memory: bool },
     MemoryOther,
 }
 
@@ -474,7 +474,16 @@ impl OperationConflictScope {
                 M::ValidateProposal(_) | M::PublishSurface(_) | M::FailSurface(_) => {
                     Self::MemoryChange
                 }
-                M::DecideCandidate(_) => Self::MemoryDecision,
+                M::StageExplicit(input) if input.proposal.is_some() => Self::MemoryChange,
+                M::DecideCandidate(input) => Self::MemoryDecision {
+                    revises_memory: matches!(
+                        input.decision,
+                        SubjektivMemoryCandidateDecision::Apply {
+                            target: SubjektivMemoryApplyTarget::Revise { .. },
+                            ..
+                        }
+                    ),
+                },
                 _ => Self::MemoryOther,
             },
             _ => Self::None,
@@ -551,26 +560,8 @@ fn decode_conversation_or_memory<T: serde::de::DeserializeOwned>(
     let error: RepositoryApiError = serde_json::from_str(&response.body).map_err(|_| invalid())?;
     let unsupported = || observation(F::UnsupportedErrorResponse { status });
     // Other routes use the same envelope for evidence of unrelated operations.
-    if error.review_attempt.is_some() || error.failure.is_some() {
+    if error.review_attempt.is_some() || error.failure.is_some() || error.authorization.is_some() {
         return Err(unsupported());
-    }
-    if let Some(diagnostic) = error.authorization {
-        if !error.diagnostics.is_empty() {
-            return Err(unsupported());
-        }
-        use workdir::authorization::HostAuthorizationClassification as C;
-        // The proof diagnostic is separately scoped. Preserve only the safe
-        // public class; do not expose its verification details or reference.
-        let reason = match (status, diagnostic.classification) {
-            (401 | 403, C::Denied) => "permission_denied",
-            (503, C::Unavailable) => "authorization_unavailable",
-            (500, C::RequestFailed) => "authorization_request_failed",
-            _ => return Err(unsupported()),
-        };
-        if !diagnostic.is_consistent() {
-            return Err(invalid());
-        }
-        return Err(SubjektivHostError::OperationResponse { status, reason });
     }
     let reason = match (status, error.error.as_str()) {
         (400, "Bad Request") => "invalid_request",
@@ -616,11 +607,17 @@ fn decode_conversation_or_memory<T: serde::de::DeserializeOwned>(
                 "stale_cursor",
                 "Memory changed since this cursor was issued.",
             ),
-            (S::MemoryChange | S::MemoryDecision, "change_conflict") => (
+            (
+                S::MemoryChange
+                | S::MemoryDecision {
+                    revises_memory: true,
+                },
+                "change_conflict",
+            ) => (
                 "change_conflict",
                 "The Memory change conflicts with current state.",
             ),
-            (S::MemoryDecision, "candidate_decision_conflict") => (
+            (S::MemoryDecision { .. }, "candidate_decision_conflict") => (
                 "candidate_decision_conflict",
                 "The Memory candidate decision conflicts with current state.",
             ),
@@ -710,7 +707,7 @@ enum MemoryResponseBinding {
     ),
     ListCandidates,
     ReadCandidate(String),
-    DecideCandidate(String, String),
+    DecideCandidate(CandidateDecisionBinding),
     PrepareSurface,
     PublishSurface,
     FailSurface,
@@ -743,9 +740,7 @@ impl MemoryResponseBinding {
             ),
             O::ListCandidates(_) => Self::ListCandidates,
             O::ReadCandidate(r) => Self::ReadCandidate(r.candidate_id.clone()),
-            O::DecideCandidate(r) => {
-                Self::DecideCandidate(r.request_id.clone(), r.candidate_id.clone())
-            }
+            O::DecideCandidate(r) => Self::DecideCandidate(CandidateDecisionBinding::from(r)),
             O::PrepareSurface(_) => Self::PrepareSurface,
             O::PublishSurface(_) => Self::PublishSurface,
             O::FailSurface(_) => Self::FailSurface,
@@ -791,10 +786,107 @@ impl MemoryResponseBinding {
                     }
             }
             (Self::ReadCandidate(candidate), R::Candidate(r)) => r.candidate_id == *candidate,
-            (Self::DecideCandidate(request, candidate), R::CandidateDecided(r)) => {
-                r.request_id == *request && r.candidate_id == *candidate
-            }
+            (Self::DecideCandidate(expected), R::CandidateDecided(r)) => expected.matches(r),
             _ => false,
+        }
+    }
+}
+
+struct CandidateDecisionBinding {
+    request_id: String,
+    candidate_id: String,
+    reason: String,
+    expected: DecisionResultBinding,
+}
+
+enum DecisionResultBinding {
+    Applied(SubjektivMemoryApplyTarget),
+    Closed(
+        SubjektivMemoryCandidateResolutionAction,
+        Vec<SubjektivMemoryChangeRef>,
+    ),
+}
+
+impl From<&SubjektivMemoryCandidateDecisionRequest> for CandidateDecisionBinding {
+    fn from(request: &SubjektivMemoryCandidateDecisionRequest) -> Self {
+        use SubjektivMemoryCandidateCloseAction as C;
+        use SubjektivMemoryCandidateDecision as D;
+        use SubjektivMemoryCandidateResolutionAction as A;
+        Self {
+            request_id: request.request_id.clone(),
+            candidate_id: request.candidate_id.clone(),
+            reason: request.reason.clone(),
+            expected: match &request.decision {
+                D::Apply { target, .. } => DecisionResultBinding::Applied(target.clone()),
+                D::Close {
+                    action,
+                    affected_memory,
+                } => DecisionResultBinding::Closed(
+                    match action {
+                        C::Discarded => A::Discarded,
+                        C::Invalid => A::Invalid,
+                        C::Duplicate => A::Duplicate,
+                        C::AlreadyCovered => A::AlreadyCovered,
+                    },
+                    affected_memory.clone(),
+                ),
+            },
+        }
+    }
+}
+
+impl CandidateDecisionBinding {
+    fn matches(&self, response: &SubjektivMemoryCandidateDecisionResponse) -> bool {
+        use SubjektivMemoryAffectedOperation as O;
+        use SubjektivMemoryApplyTarget as T;
+        use SubjektivMemoryCandidateResolutionAction as A;
+        if response.request_id != self.request_id
+            || response.candidate_id != self.candidate_id
+            || response.reason != self.reason
+            || response.memory_fingerprint.trim().is_empty()
+        {
+            return false;
+        }
+        match &self.expected {
+            DecisionResultBinding::Applied(target) => {
+                let (Some(memory), [affected]) =
+                    (&response.memory, response.affected_memory.as_slice())
+                else {
+                    return false;
+                };
+                response.action == A::Applied
+                    && response.surface_dirty
+                    && !memory.memory_id.trim().is_empty()
+                    && !memory.change_id.trim().is_empty()
+                    && affected.memory_id == memory.memory_id
+                    && affected.change_id == memory.change_id
+                    && match target {
+                        T::Create => affected.operation == O::Create,
+                        T::Revise {
+                            memory_id,
+                            expected_change_id,
+                        } => {
+                            affected.operation == O::Revise
+                                && memory.memory_id == *memory_id
+                                && memory.change_id != *expected_change_id
+                        }
+                    }
+            }
+            DecisionResultBinding::Closed(action, refs) => {
+                response.action == *action
+                    && !response.surface_dirty
+                    && response.memory.is_none()
+                    && response.affected_memory.len() == refs.len()
+                    && response
+                        .affected_memory
+                        .iter()
+                        .zip(refs)
+                        .all(|(actual, expected)| {
+                            actual.operation == O::Reference
+                                && actual.memory_id == expected.memory_id
+                                && actual.change_id == expected.change_id
+                        })
+            }
         }
     }
 }
@@ -1264,6 +1356,20 @@ impl SubjektivHostConnection {
             )),
         }
     }
+}
+
+#[cfg(test)]
+pub(crate) fn mixed_memory_success_fixture(body: &str, extra_field: &str) -> String {
+    let mut envelope: serde_json::Value = serde_json::from_str(body).unwrap();
+    envelope[extra_field] = match extra_field {
+        "diagnostics" => {
+            serde_json::json!([{"code":"stale_cursor","severity":"error","message":"synthetic-canary"}])
+        }
+        "review_attempt" => serde_json::json!({"request_event_id":"synthetic-canary"}),
+        "failure" => serde_json::json!("synthetic-canary"),
+        _ => unreachable!(),
+    };
+    envelope.to_string()
 }
 
 #[cfg(test)]

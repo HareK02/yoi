@@ -1818,6 +1818,8 @@ mod tests {
             (false, conflict("change_conflict"), "wrong-operation-conflict"),
             (false, reply(200, "application/json", r#"{"result":"query","data":{"items":[],"has_more":false}}"#), "success"),
             (true, reply(403, "application/json", forbidden), "denied"),
+            (false, reply(403, "application/json", r#"{"error":"Gateway Timeout","message":"private-canary","authorization":{"classification":"denied","reason":"host_authorization_denied","verification":"request_verified"}}"#), "unsupported"),
+            (false, reply(403, "application/json", r#"{"error":"Forbidden","message":"private-canary","authorization":{"classification":"denied","reason":"host_authorization_denied","verification":"request_verified"}}"#), "unsupported"),
             (true, reply(403, "text/html", forbidden), "invalid-error-media"),
             (true, no_media(403, forbidden), "missing-error-media"),
             (true, reply(403, "application/json\r\nContent-Type: text/html", forbidden), "duplicate-error-media"),
