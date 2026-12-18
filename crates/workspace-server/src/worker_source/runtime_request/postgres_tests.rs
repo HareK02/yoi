@@ -1,7 +1,6 @@
-//! Opt-in PostgreSQL comparison (`nix shell .#postgresql-test`). It exercises
-//! the Server's production Runtime-only signature, trust, and replay decision
-//! against real transactional storage. Neither HTTP/Worker authority nor the
-//! complete Ticket schema is ported; this prototype is compiled only for tests.
+//! Opt-in tests for PostgreSQL proof storage and connection ownership. The
+//! T-1092 comparison still uses a reduced Ticket transaction, but now routes
+//! signed proof verification through the product storage component.
 
 #[path = "pg_fixture.rs"]
 mod pg_fixture;
@@ -9,15 +8,19 @@ mod pg_fixture;
 use std::time::{Duration, Instant};
 
 use pg_fixture::PgFixture;
-use tokio::{sync::Semaphore, task::JoinHandle, time::timeout};
-use tokio_postgres::{Client, Config, NoTls, Transaction, error::SqlState};
+use tokio::time::timeout;
+use tokio_postgres::{Client, Transaction, error::SqlState};
 use worker_runtime::auth::{
     BACKEND_RESOURCE_FETCH_PERMISSION, RuntimeIdentityMaterial, RuntimeRequestSourceSigner,
     request_body_digest,
 };
 
-use super::{ProofBinding, RuntimeProofStorage, verify_and_consume_proof};
-use crate::{Error, Result, server::ServerConfig, store::WorkspaceRecord};
+use super::{
+    RuntimeProofStorage, RuntimeRequestStoreCause,
+    postgres::{PROOF_SCHEMA, PgSession, PostgresProofStore},
+    verify_and_consume_proof,
+};
+use crate::{Error, server::ServerConfig, store::WorkspaceRecord};
 
 const LIMIT: Duration = Duration::from_secs(10);
 const WORKSPACE: &str = "synthetic-workspace";
@@ -25,102 +28,6 @@ const ISSUER: &str = "synthetic-runtime";
 const AUDIENCE: &str = "synthetic-server";
 const PATH: &str = "/api/runtime/v1/resources/fetch";
 const NOW: i64 = 1_700_000_000;
-
-struct PgConnection {
-    client: Client,
-    driver: JoinHandle<()>,
-}
-
-impl PgConnection {
-    async fn open(config: &Config) -> Result<Self> {
-        let (client, connection) = config.connect(NoTls).await.map_err(pg_unavailable)?;
-        let driver = tokio::spawn(async move {
-            let _ = connection.await;
-        });
-        Ok(Self { client, driver })
-    }
-}
-
-impl Drop for PgConnection {
-    fn drop(&mut self) {
-        self.driver.abort();
-    }
-}
-
-fn pg_unavailable(_: tokio_postgres::Error) -> Error {
-    Error::Store("PostgreSQL proof fixture storage unavailable".into())
-}
-
-// The SQLite adapter schedules synchronous operations on its existing DB lane.
-// This prototype admits at most two native async DB operations, each with its
-// own session; it does not put a connection mutex or a shared one-worker FIFO
-// around Ticket and replay writes. No transport failure is retried here.
-struct PgProofStore {
-    config: Config,
-    slots: Semaphore,
-}
-
-#[async_trait::async_trait]
-impl RuntimeProofStorage for PgProofStore {
-    async fn trusted_binding(
-        &self,
-        workspace: &str,
-        runtime: &str,
-    ) -> Result<Option<ProofBinding>> {
-        let _slot = self
-            .slots
-            .try_acquire()
-            .map_err(|_| Error::DbCapacityExceeded)?;
-        let connection = PgConnection::open(&self.config).await?;
-        let row = connection.client.query_opt(
-            "SELECT public_key, binding_id FROM runtime_trust WHERE workspace_id = $1 AND runtime_id = $2 AND NOT revoked",
-            &[&workspace, &runtime],
-        ).await.map_err(pg_unavailable)?;
-        row.map(|row| {
-            Ok(ProofBinding {
-                public_key: row.try_get(0).map_err(pg_unavailable)?,
-                binding_id: row.try_get(1).map_err(pg_unavailable)?,
-            })
-        })
-        .transpose()
-    }
-
-    async fn consume_jti(
-        &self,
-        workspace: &str,
-        runtime: &str,
-        jti: &str,
-        expires: u64,
-        now: u64,
-        consumed_at: &str,
-    ) -> Result<bool> {
-        let _slot = self
-            .slots
-            .try_acquire()
-            .map_err(|_| Error::DbCapacityExceeded)?;
-        let expires =
-            i64::try_from(expires).map_err(|_| Error::Store("proof expiry out of range".into()))?;
-        let now =
-            i64::try_from(now).map_err(|_| Error::Store("proof clock out of range".into()))?;
-        let mut connection = PgConnection::open(&self.config).await?;
-        let transaction = connection
-            .client
-            .transaction()
-            .await
-            .map_err(pg_unavailable)?;
-        transaction
-            .execute("DELETE FROM replay_jti WHERE expires_at < $1", &[&now])
-            .await
-            .map_err(pg_unavailable)?;
-        let inserted = transaction.execute(
-            "INSERT INTO replay_jti (workspace_id, runtime_id, jti, expires_at, consumed_at) VALUES ($1, $2, $3, $4, $5)
-             ON CONFLICT (workspace_id, runtime_id, jti) DO NOTHING",
-            &[&workspace, &runtime, &jti, &expires, &consumed_at],
-        ).await.map_err(pg_unavailable)?;
-        transaction.commit().await.map_err(pg_unavailable)?;
-        Ok(inserted == 1)
-    }
-}
 
 // Representative case/receipt/outbox transaction, not a port of the Ticket
 // backend. The first writer that matches all three CAS fields owns the change.
@@ -140,7 +47,7 @@ async fn close_ticket(tx: &Transaction<'_>, operation: &str) -> u64 {
 async fn observe(client: &Client) -> (String, i64, i64, i64) {
     let row = client.query_one(
         "SELECT state, (SELECT COUNT(*) FROM ticket_history), (SELECT COUNT(*) FROM ticket_outbox),
-                        (SELECT COUNT(*) FROM replay_jti) FROM tickets WHERE id = 'ticket'", &[],
+                        (SELECT COUNT(*) FROM worker_mutation_source_proof_jtis) FROM tickets WHERE id = 'ticket'", &[],
     ).await.unwrap();
     (row.get(0), row.get(1), row.get(2), row.get(3))
 }
@@ -159,7 +66,7 @@ async fn postgres_signed_jti_is_visible_before_ticket_commit() {
 
 async fn compare_catalogs(fixture: &PgFixture) {
     let pg = fixture.config();
-    let observer = PgConnection::open(&pg).await.unwrap();
+    let observer = PgSession::connect(&pg).await.unwrap();
     let listen: String = observer
         .client
         .query_one("SHOW listen_addresses", &[])
@@ -168,20 +75,15 @@ async fn compare_catalogs(fixture: &PgFixture) {
         .get(0);
     assert!(listen.is_empty(), "fixture must not listen on TCP");
     observer.client.batch_execute(
-        "CREATE TABLE tickets (id text PRIMARY KEY, content_digest text NOT NULL, state text NOT NULL, closure_key text);
+        "CREATE TABLE workspaces (workspace_id text PRIMARY KEY);
+         CREATE TABLE tickets (id text PRIMARY KEY, content_digest text NOT NULL, state text NOT NULL, closure_key text);
          CREATE TABLE ticket_history (ticket_id text NOT NULL REFERENCES tickets, operation_key text PRIMARY KEY);
          CREATE TABLE ticket_outbox (ticket_id text NOT NULL REFERENCES tickets, operation_key text PRIMARY KEY REFERENCES ticket_history);
-         CREATE TABLE runtime_trust (workspace_id text NOT NULL, runtime_id text NOT NULL, public_key text NOT NULL,
-             binding_id text NOT NULL, revoked boolean NOT NULL DEFAULT false, PRIMARY KEY (workspace_id, runtime_id));
-         CREATE TABLE replay_jti (workspace_id text NOT NULL, runtime_id text NOT NULL, jti text NOT NULL,
-             expires_at bigint NOT NULL, consumed_at text NOT NULL, PRIMARY KEY (workspace_id, runtime_id, jti));
          INSERT INTO tickets VALUES ('ticket', 'initial', 'open', NULL);",
     ).await.unwrap();
+    observer.client.batch_execute(PROOF_SCHEMA).await.unwrap();
     let identity = RuntimeIdentityMaterial::generate(ISSUER).unwrap();
-    observer.client.execute(
-        "INSERT INTO runtime_trust (workspace_id, runtime_id, public_key, binding_id) VALUES ($1, $2, $3, 'binding')",
-        &[&WORKSPACE, &ISSUER, &identity.public_key],
-    ).await.unwrap();
+    seed_binding(&observer.client, &identity.public_key).await;
     let signer = RuntimeRequestSourceSigner::from_identity(&identity);
     let sign = || {
         signer
@@ -210,10 +112,8 @@ async fn compare_catalogs(fixture: &PgFixture) {
         },
     );
     config.backend_base_url = Some(AUDIENCE.into());
-    let store = PgProofStore {
-        config: pg.clone(),
-        slots: Semaphore::new(2),
-    };
+    let store = PostgresProofStore::new(pg.clone(), 2, LIMIT).unwrap();
+    let proof_pid = store.backend_pid().await.unwrap();
     let digest = request_body_digest(b"{}");
     let verify = async |proof: &str| {
         verify_and_consume_proof(
@@ -230,7 +130,7 @@ async fn compare_catalogs(fixture: &PgFixture) {
         .await
     };
 
-    let mut writer = PgConnection::open(&pg).await.unwrap();
+    let mut writer = PgSession::connect(&pg).await.unwrap();
     let tx = writer.client.transaction().await.unwrap();
     let writer_pid: i32 = tx
         .query_one("SELECT pg_backend_pid()", &[])
@@ -250,10 +150,11 @@ async fn compare_catalogs(fixture: &PgFixture) {
     assert_eq!(source.runtime_id, ISSUER);
     assert_eq!(source.binding_id, "binding");
     assert!(source.worker_id.is_none());
+    assert_eq!(store.backend_pid().await.unwrap(), proof_pid);
     assert_eq!(observe(&observer.client).await, ("open".into(), 0, 0, 1));
     let visible = Instant::now();
 
-    let mut contender = PgConnection::open(&pg).await.unwrap();
+    let mut contender = PgSession::connect(&pg).await.unwrap();
     let contender_pid: i32 = contender
         .client
         .query_one("SELECT pg_backend_pid()", &[])
@@ -321,13 +222,19 @@ async fn compare_catalogs(fixture: &PgFixture) {
     // validation. The Server must not return an authenticated Runtime source.
     observer
         .client
-        .batch_execute("ALTER TABLE replay_jti RENAME TO unavailable_replay_jti")
+        .batch_execute(
+            "ALTER TABLE worker_mutation_source_proof_jtis RENAME TO unavailable_replay_jti",
+        )
         .await
         .unwrap();
     let error = verify(&sign()).await.unwrap_err();
     assert!(error.is_availability_error());
     assert_eq!(error.reason, "replay_authority_unavailable");
     assert_eq!(error.verification, "request_verified");
+    assert_eq!(
+        error.store_cause,
+        Some(RuntimeRequestStoreCause::DbExecutorUnavailable)
+    );
     eprintln!(
         "PostgreSQL sample: staged→JTI visible {:?}; JTI submit→accepted {:?}; accepted→third read {:?}; third read→Ticket commit {:?}",
         visible.duration_since(staged),
@@ -341,4 +248,234 @@ async fn compare_catalogs(fixture: &PgFixture) {
         contender_done.duration_since(released),
         replay_resolved.duration_since(replay_submitted)
     );
+}
+
+async fn seed_binding(client: &Client, public_key: &str) {
+    client
+        .execute("INSERT INTO workspaces VALUES ($1)", &[&WORKSPACE])
+        .await
+        .unwrap();
+    client.execute(
+        "INSERT INTO workspace_runtime_bindings (workspace_id, runtime_id, display_name, base_url,
+             public_key, public_key_fingerprint, binding_id, authentication_mode, created_at, updated_at)
+         VALUES ($1, $2, 'Synthetic Runtime', 'in-process://synthetic', $3, 'fixture-fingerprint',
+             'binding', 'workspace_identity', '1', '1')",
+        &[&WORKSPACE, &ISSUER, &public_key],
+    ).await.unwrap();
+}
+
+async fn setup(fixture: &PgFixture) -> PgSession {
+    let observer = PgSession::connect(&fixture.config()).await.unwrap();
+    observer
+        .client
+        .batch_execute("CREATE TABLE workspaces (workspace_id text PRIMARY KEY)")
+        .await
+        .unwrap();
+    observer.client.batch_execute(PROOF_SCHEMA).await.unwrap();
+    observer
+}
+
+#[tokio::test]
+#[ignore = "requires the pinned PostgreSQL 17 distribution"]
+async fn postgres_current_trust_and_replay_lifetime() {
+    let mut fixture = PgFixture::start().await;
+    timeout(LIMIT, async {
+        let observer = setup(&fixture).await;
+        let client = &observer.client;
+        let store = PostgresProofStore::new(fixture.config(), 1, LIMIT).unwrap();
+        seed_binding(client, "fixture-public-key").await;
+        assert!(store.trusted_binding("another-workspace", ISSUER).await.unwrap().is_none());
+        assert!(store.trusted_binding(WORKSPACE, "another-runtime").await.unwrap().is_none());
+        let binding = store.trusted_binding(WORKSPACE, ISSUER).await.unwrap().unwrap();
+        assert_eq!(binding.binding_id, "binding");
+        assert_eq!(binding.public_key, "fixture-public-key");
+        assert!(store.consume_jti(WORKSPACE, ISSUER, "used", 10, 1, "first").await.unwrap());
+        assert!(store.consume_jti(WORKSPACE, ISSUER, "expired-unrelated", 9, 1, "first").await.unwrap());
+        assert!(store.consume_jti("another-workspace", ISSUER, "used", 20, 1, "first").await.unwrap());
+        assert!(store.consume_jti(WORKSPACE, "another-runtime", "used", 20, 1, "first").await.unwrap());
+        client.batch_execute("UPDATE workspace_runtime_bindings SET revoked_at = '2'").await.unwrap();
+        assert!(store.trusted_binding(WORKSPACE, ISSUER).await.unwrap().is_none());
+        client.batch_execute("UPDATE workspace_runtime_bindings SET binding_id = 'replacement', revoked_at = NULL").await.unwrap();
+        assert_eq!(store.trusted_binding(WORKSPACE, ISSUER).await.unwrap().unwrap().binding_id, "replacement");
+        assert_eq!(store.prune_expired(10, 1).await.unwrap(), 1);
+        assert!(!store.consume_jti(WORKSPACE, ISSUER, "used", 20, 10, "replay").await.unwrap());
+        assert!(store.consume_jti(WORKSPACE, ISSUER, "used", 20, 11, "replacement").await.unwrap());
+        assert_eq!(store.prune_expired(20, 10).await.unwrap(), 0);
+        assert_eq!(store.prune_expired(21, 2).await.unwrap(), 2);
+        assert_eq!(store.prune_expired(21, 2).await.unwrap(), 1);
+    }).await.expect("proof lifetime watchdog expired");
+    fixture.stop();
+}
+
+// Observe the actual database wait, not a delay guessed to be long enough.
+async fn wait_for_blocker(observer: &Client, waiter: i32, blocker: i32, committing: bool) {
+    timeout(LIMIT, async {
+        loop {
+            let row = observer
+                .query_opt(
+                    "SELECT $2 = ANY(pg_blocking_pids(pid)) AND (NOT $3 OR query = 'COMMIT')
+                 FROM pg_stat_activity WHERE pid = $1",
+                    &[&waiter, &blocker, &committing],
+                )
+                .await
+                .unwrap();
+            if row.is_some_and(|row| row.get::<_, bool>(0)) {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("proof never entered the expected database lock wait");
+}
+
+async fn pid(client: &Client) -> i32 {
+    client
+        .query_one("SELECT pg_backend_pid()", &[])
+        .await
+        .unwrap()
+        .get(0)
+}
+
+async fn assert_missing(client: &Client, jti: &str) {
+    let exists: bool = client
+        .query_one(
+            "SELECT EXISTS (SELECT 1 FROM worker_mutation_source_proof_jtis WHERE jti = $1)",
+            &[&jti],
+        )
+        .await
+        .unwrap()
+        .get(0);
+    assert!(!exists);
+}
+
+#[tokio::test]
+#[ignore = "requires the pinned PostgreSQL 17 distribution"]
+async fn postgres_pool_admission_cancellation_and_reuse() {
+    let mut fixture = PgFixture::start().await;
+    timeout(LIMIT * 3, async {
+        let observer = setup(&fixture).await;
+        let pg = fixture.config();
+        let store = PostgresProofStore::new(pg.clone(), 2, LIMIT).unwrap();
+        let first_pid = store.backend_pid().await.unwrap();
+        let peer = PostgresProofStore::new(pg.clone(), 1, LIMIT).unwrap();
+        let mut holder = PgSession::connect(&pg).await.unwrap();
+        let holder_pid = pid(&holder.client).await;
+        assert!(
+            peer.consume_jti(WORKSPACE, ISSUER, "old", 1, 1, "old")
+                .await
+                .unwrap()
+        );
+        let held = holder.client.transaction().await.unwrap();
+        // Lock a committed expired row. Neither pruning nor a different JTI
+        // should wait for that row. The two pending proof writes wait on
+        // distinct keys so neither can queue behind the other.
+        held.batch_execute(
+            "SELECT jti FROM worker_mutation_source_proof_jtis WHERE jti = 'old' FOR UPDATE;
+             INSERT INTO worker_mutation_source_proof_jtis VALUES
+             ('synthetic-workspace', 'synthetic-runtime', 'blocked', 30, 'held'),
+             ('synthetic-workspace', 'synthetic-runtime', 'blocked-peer', 30, 'held')",
+        )
+        .await
+        .unwrap();
+        let mut pending =
+            Box::pin(store.consume_jti(WORKSPACE, ISSUER, "blocked", 40, 2, "pending"));
+        tokio::select! {
+            result = &mut pending => panic!("blocked JTI finished before release: {result:?}"),
+            () = wait_for_blocker(&observer.client, first_pid, holder_pid, false) => {},
+        }
+        let second_pid = store.backend_pid().await.unwrap();
+        assert_ne!(first_pid, second_pid);
+        assert!(
+            store
+                .consume_jti(WORKSPACE, ISSUER, "independent", 40, 2, "other")
+                .await
+                .unwrap()
+        );
+        assert_eq!(store.backend_pid().await.unwrap(), second_pid);
+        assert_eq!(peer.prune_expired(2, 2).await.unwrap(), 0);
+
+        // Hold the second slot on the other key, then observe a third request's
+        // typed rejection. Dropping both futures must discard both sessions.
+        let mut other =
+            Box::pin(store.consume_jti(WORKSPACE, ISSUER, "blocked-peer", 40, 2, "other pending"));
+        tokio::select! {
+            result = &mut other => panic!("second blocked JTI finished before release: {result:?}"),
+            () = wait_for_blocker(&observer.client, second_pid, holder_pid, false) => {},
+        }
+        assert!(matches!(
+            store.trusted_binding(WORKSPACE, ISSUER).await,
+            Err(Error::DbCapacityExceeded)
+        ));
+        drop(other);
+        drop(pending);
+        assert_ne!(store.backend_pid().await.unwrap(), first_pid);
+        assert_ne!(store.backend_pid().await.unwrap(), second_pid);
+        held.rollback().await.unwrap();
+        // After the former waiters are gone, neither abandoned write exists.
+        timeout(LIMIT, async {
+            while observer
+                .client
+                .query_one(
+                    "SELECT EXISTS (SELECT 1 FROM pg_stat_activity WHERE pid IN ($1, $2))",
+                    &[&first_pid, &second_pid],
+                )
+                .await
+                .unwrap()
+                .get::<_, bool>(0)
+            {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap();
+        assert_missing(&observer.client, "blocked").await;
+        assert_missing(&observer.client, "blocked-peer").await;
+    })
+    .await
+    .expect("pool admission watchdog expired");
+    fixture.stop();
+}
+
+#[tokio::test]
+#[ignore = "requires the pinned PostgreSQL 17 distribution"]
+async fn postgres_commit_disconnect_fails_closed_without_reuse() {
+    let mut fixture = PgFixture::start().await;
+    timeout(LIMIT * 3, async {
+        let observer = setup(&fixture).await;
+        let pg = fixture.config();
+        let store = PostgresProofStore::new(pg.clone(), 1, LIMIT).unwrap();
+        let store_pid = store.backend_pid().await.unwrap();
+        let mut holder = PgSession::connect(&pg).await.unwrap();
+        let holder_pid = pid(&holder.client).await;
+        observer.client.batch_execute(
+            "CREATE FUNCTION fixture_commit_wait() RETURNS trigger LANGUAGE plpgsql AS $$
+             BEGIN PERFORM pg_advisory_xact_lock(123); RETURN NEW; END $$;
+             CREATE CONSTRAINT TRIGGER fixture_commit_wait AFTER INSERT
+             ON worker_mutation_source_proof_jtis DEFERRABLE INITIALLY DEFERRED
+             FOR EACH ROW EXECUTE FUNCTION fixture_commit_wait();",
+        ).await.unwrap();
+        let held = holder.client.transaction().await.unwrap();
+        held.batch_execute("SELECT pg_advisory_xact_lock(123)").await.unwrap();
+        let mut writing = Box::pin(store.consume_jti(WORKSPACE, ISSUER, "interrupted", 30, 1, "attempt"));
+        tokio::select! {
+            result = &mut writing => panic!("COMMIT finished before the deferred check: {result:?}"),
+            () = wait_for_blocker(&observer.client, store_pid, holder_pid, true) => {},
+        }
+        assert!(observer.client.query_one("SELECT pg_terminate_backend($1, 5000)", &[&store_pid])
+            .await.unwrap().get::<_, bool>(0));
+        assert!(matches!(writing.await, Err(Error::DbOperationOutcomeUnknown)));
+        held.rollback().await.unwrap();
+        // This is a separate database observation for this fixture, not a
+        // guarantee of rollback on production transport/ack loss.
+        assert_missing(&observer.client, "interrupted").await;
+        assert_ne!(store.backend_pid().await.unwrap(), store_pid);
+        assert!(store.consume_jti(WORKSPACE, ISSUER, "new-request", 30, 1, "another").await.unwrap());
+    }).await.expect("commit disconnect watchdog expired");
+    fixture.stop();
+    let store = PostgresProofStore::new(fixture.config(), 1, LIMIT).unwrap();
+    assert!(matches!(
+        store.trusted_binding(WORKSPACE, ISSUER).await,
+        Err(Error::DbExecutorUnavailable)
+    ));
 }
