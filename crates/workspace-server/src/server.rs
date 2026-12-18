@@ -15020,8 +15020,10 @@ impl server_api::ServerApi for ServerApiContractService {
         workspace_id: String,
         repository_key: String,
         request: server_api::ConfirmRepositorySshHostTrustRequest,
-    ) -> std::result::Result<server_api::RepositorySshHostTrust, server_api::RepositoryApiError>
-    {
+    ) -> std::result::Result<
+        server_api::RepositorySshHostTrustConfirmation,
+        server_api::RepositoryApiError,
+    > {
         let Json(response) = scoped_confirm_repository_ssh_host_trust(
             State(self.workspace_api()?.clone()),
             AxumPath(ScopedRepositoryPath {
@@ -26045,7 +26047,7 @@ async fn scoped_confirm_repository_ssh_host_trust(
     AxumPath(path): AxumPath<ScopedRepositoryPath>,
     Extension(actor): Extension<RequestActor>,
     Json(request): Json<ConfirmRepositorySshHostTrustRequest>,
-) -> ApiResult<Json<RepositorySshHostTrust>> {
+) -> ApiResult<Json<server_api::RepositorySshHostTrustConfirmation>> {
     require_manage_repository_secrets(&api, &path.workspace_id, &actor).await?;
     require_active_workspace_runtime_binding(&api, &request.runtime_id).await?;
     api.host_executors
@@ -26070,7 +26072,7 @@ async fn scoped_confirm_repository_ssh_host_trust(
             let host_trust = api.repository_secrets.put_host_trust(
                 &path.workspace_id,
                 PutRepositorySshHostTrustRequest {
-                    operation_id: request.operation_id,
+                    operation_id: request.operation_id.clone(),
                     host_trust_id: probe.host_trust_id,
                     hostname: probe.hostname,
                     port: probe.port,
@@ -26079,7 +26081,17 @@ async fn scoped_confirm_repository_ssh_host_trust(
                 },
                 &actor.account_id,
             )?;
-            Ok(Json(host_trust))
+            Ok(Json(server_api::RepositorySshHostTrustConfirmation {
+                operation_id: request.operation_id,
+                workspace_id: host_trust.workspace_id,
+                repository_key: probe.repository_key,
+                runtime_id: probe.runtime_id,
+                host_trust_id: host_trust.host_trust_id,
+                hostname: host_trust.hostname,
+                port: host_trust.port,
+                host_key: host_trust.host_key,
+                fingerprint: host_trust.fingerprint,
+            }))
         })
         .await
 }

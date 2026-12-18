@@ -12788,6 +12788,54 @@
         ],
         "type": "object"
       },
+      "RepositorySshHostTrustConfirmation": {
+        "additionalProperties": false,
+        "description": "Result of the requested Repository confirmation, not a read of current host trust.",
+        "properties": {
+          "fingerprint": {
+            "type": "string"
+          },
+          "host_key": {
+            "type": "string"
+          },
+          "host_trust_id": {
+            "type": "string"
+          },
+          "hostname": {
+            "type": "string"
+          },
+          "operation_id": {
+            "type": "string"
+          },
+          "port": {
+            "format": "uint16",
+            "maximum": 65535,
+            "minimum": 0,
+            "type": "integer"
+          },
+          "repository_key": {
+            "type": "string"
+          },
+          "runtime_id": {
+            "type": "string"
+          },
+          "workspace_id": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "operation_id",
+          "workspace_id",
+          "repository_key",
+          "runtime_id",
+          "host_trust_id",
+          "hostname",
+          "port",
+          "host_key",
+          "fingerprint"
+        ],
+        "type": "object"
+      },
       "RepositorySshHostTrustMutationResponse": {
         "additionalProperties": false,
         "description": "Public metadata for an explicitly pinned SSH host key.",
@@ -26655,7 +26703,7 @@
   "info": {
     "title": "Yoi Server API",
     "version": "0.1.0",
-    "x-yoi-source-digest": "sha256:ec57d6f2bac7d683132ba1d507a046a755be2f4573d0bc9332c7098a700e021f"
+    "x-yoi-source-digest": "sha256:24103977c23c096a5b97ddad0c229404fd24ca54ff36bf57a9558898843eff26"
   },
   "openapi": "3.1.0",
   "paths": {
@@ -39511,7 +39559,7 @@
             "content": {
               "application/json": {
                 "schema": {
-                  "$ref": "#/components/schemas/RepositorySshHostTrust"
+                  "$ref": "#/components/schemas/RepositorySshHostTrustConfirmation"
                 }
               }
             },

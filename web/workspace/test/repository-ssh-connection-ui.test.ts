@@ -141,8 +141,8 @@ Deno.test("Repository SSH connection test requires an explicit host-key confirma
       "candidate.fingerprint",
       "Confirm and trust selected host key",
       "expected_host_key_fingerprint",
-      "requestConnectionTest('POST'",
-      "requestConnectionTest('PUT'",
+      "connectionTestPath, 'POST'",
+      "connectionTestPath, 'PUT'",
     ]
   ) {
     assert(pageSource.includes(token), `missing SSH connection flow ${token}`);
