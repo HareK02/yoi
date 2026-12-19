@@ -225,7 +225,14 @@ fn own(api: &WorkspaceApi, id: &str) {
             };
             drop(admission);
             match result {
-                Ok(true)=>break,
+                Ok(true) => {
+                    // Removal also waits for the finite parent, not just its
+                    // child execution. Notify after the guarded step returned.
+                    if let Err(error) = wake_source_removal(&api, &id).await {
+                        tracing::warn!(job_id=%id, %error, "Saved Journal removal wakeup remains unconfirmed");
+                    }
+                    break;
+                }
                 Ok(false)=>failures=failures.saturating_add(1),
                 Err(error)=>{
                     failures=failures.saturating_add(1);
@@ -240,6 +247,25 @@ fn own(api: &WorkspaceApi, id: &str) {
         api.backend_job_recovery.running.lock().unwrap_or_else(|p|p.into_inner()).remove(&key);
         api.backend_job_recovery.changed.notify_waiters();
     });
+}
+
+async fn wake_source_removal(api: &WorkspaceApi, id: &str) -> Result<()> {
+    let reader = api.clone();
+    let id = id.to_owned();
+    let source = api
+        .host_executors
+        .host()?
+        .run(move || {
+            Ok(reader
+                .config_store
+                .get_backend_job_recording_input(reader.workspace_id(), &id)?
+                .map(|input| input.scope.worker))
+        })
+        .await?;
+    if let Some(source) = source {
+        subjektiv_journal::wake_removal_for_worker(api, &source).await?;
+    }
+    Ok(())
 }
 
 fn domain_store(

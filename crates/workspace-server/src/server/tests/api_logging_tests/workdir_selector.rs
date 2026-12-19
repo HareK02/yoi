@@ -7,6 +7,23 @@ async fn self_workdir_operations_use_connection_capabilities_not_ticket_targets_
  {
     use workdir::WorkdirSessionCapabilities as Caps;
     let mut fixture = attached_worker_fixture().await;
+    // Restrict the retained connection, not the provider or the Ticket target.
+    let store = &fixture.api.store;
+    let mut links: Vec<_> = store
+        .list_worker_workdir_links(TEST_WORKSPACE_ID, &fixture.worker)
+        .unwrap()
+        .into_iter()
+        .filter(|link| link.unlinked_at.is_none())
+        .collect();
+    links
+        .iter_mut()
+        .find(|link| link.alias == "docs" && link.workdir_id == fixture.docs_workdir_id)
+        .expect("active docs connection")
+        .capabilities = Caps::READ_ONLY;
+    store
+        .replace_worker_workdir_link_capabilities(TEST_WORKSPACE_ID, &fixture.worker, &links)
+        .unwrap();
+
     for id in [&fixture.main_workdir_id, &fixture.docs_workdir_id] {
         let mut record = fixture
             .api

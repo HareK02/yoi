@@ -748,8 +748,7 @@ fn recover_removal_original_pin_cleanup(api: &WorkspaceApi) -> Result<()> {
     }
 }
 
-/// Startup and exact Job-cleanup completion both resume saved parent intentions.
-/// No retry timer blindly resubmits failures; the same operation is reconciled.
+/// Startup and reconnect reconcile saved removal intentions.
 pub(in crate::server) fn resume_removals(api: &WorkspaceApi) -> Result<()> {
     recover_input_handoffs(api)?;
     let handle =
@@ -762,43 +761,76 @@ pub(in crate::server) fn resume_removals(api: &WorkspaceApi) -> Result<()> {
             100,
         )?;
         for intent in &page {
-            let progress = match &intent.preparation {
-                Ok(prepared) => prepared,
-                Err(error) => {
-                    tracing::warn!(operation_id=%intent.operation_id,
-                        runtime_id=%intent.worker.runtime_id, worker_id=%intent.worker.worker_id,
-                        %error, "Journal removal intent remains held; continuing independent intents");
-                    continue;
-                }
-            };
-            // Recovery runs from the cycle-free dispatch snapshot, whose own
-            // journal_dispatch_owner is empty. Retain this invocation's owner
-            // until the continuation returns rather than upgrading an absent weak link.
-            let dispatch_owner = Arc::new(api.clone());
-            let mut service = WorkerRemovalService::new(api);
-            service.journal_dispatch_api = Arc::downgrade(&dispatch_owner);
-            let runtime = api.runtime.clone();
-            let target = progress.plan.worker.clone();
-            let operation_id = progress.plan.operation_id.clone();
-            let fingerprint = progress.plan.input_fingerprint.clone();
-            let executor = service.host_executors.host()?;
-            handle.spawn(async move {
-                let _dispatch_owner = dispatch_owner;
-                let correlation = operation_id.clone();
-                let result = run_host_workflow(executor, async move {
-                    let owner = Mutex::new(Some((operation_id, fingerprint)));
-                    service.execute_target_removal_on_host_checked(
-                        &runtime, &target, "Resume saved Journal removal", None, Some(&owner), None, false,
-                    ).await
-                }).await;
-                if let Err(error) = result {
-                    tracing::warn!(operation_id=%correlation, %error, "Journal removal continuation remains retained");
-                }
-            });
+            spawn_removal_continuation(api, &handle, intent)?;
         }
         if page.len() < 100 {
             return Ok(());
         }
         after = page.last().map(|intent| intent.operation_id.clone());
     }
+}
+
+/// Job settlement wakes only the producer's saved, unfailed removal intent.
+/// This is a notification, not authorization or evidence that removal is ready.
+pub(in crate::server) async fn wake_removal_for_worker(
+    api: &WorkspaceApi,
+    worker: &RuntimeWorkerRef,
+) -> Result<()> {
+    let handle = tokio::runtime::Handle::current();
+    let reader = api.clone();
+    let worker = worker.clone();
+    let intents = api
+        .host_executors
+        .host()?
+        .run(move || {
+            reader
+                .config_store
+                .pending_worker_removal_intents_for_worker(reader.workspace_id(), &worker)
+        })
+        .await?;
+    for intent in &intents {
+        spawn_removal_continuation(api, &handle, intent)?;
+    }
+    Ok(())
+}
+
+fn spawn_removal_continuation(
+    api: &WorkspaceApi,
+    handle: &tokio::runtime::Handle,
+    intent: &crate::store::PendingWorkerRemovalIntent,
+) -> Result<()> {
+    let progress = match &intent.preparation {
+        Ok(prepared) => prepared,
+        Err(error) => {
+            tracing::warn!(operation_id=%intent.operation_id,
+                runtime_id=%intent.worker.runtime_id, worker_id=%intent.worker.worker_id,
+                %error, "Journal removal intent remains held; continuing independent intents");
+            return Ok(());
+        }
+    };
+    // Recovery runs from the cycle-free dispatch snapshot, whose own
+    // journal_dispatch_owner is empty. Retain this invocation's owner
+    // until the continuation returns rather than upgrading an absent weak link.
+    let dispatch_owner = Arc::new(api.clone());
+    let mut service = WorkerRemovalService::new(api);
+    service.journal_dispatch_api = Arc::downgrade(&dispatch_owner);
+    let runtime = api.runtime.clone();
+    let target = progress.plan.worker.clone();
+    let operation_id = progress.plan.operation_id.clone();
+    let fingerprint = progress.plan.input_fingerprint.clone();
+    let executor = service.host_executors.host()?;
+    handle.spawn(async move {
+        let _dispatch_owner = dispatch_owner;
+        let correlation = operation_id.clone();
+        let result = run_host_workflow(executor, async move {
+            let owner = Mutex::new(Some((operation_id, fingerprint)));
+            service.execute_target_removal_on_host_checked(
+                &runtime, &target, "Resume saved Journal removal", None, Some(&owner), None, false,
+            ).await
+        }).await;
+        if let Err(error) = result {
+            tracing::warn!(operation_id=%correlation, %error, "Journal removal continuation remains retained");
+        }
+    });
+    Ok(())
 }

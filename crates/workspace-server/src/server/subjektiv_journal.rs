@@ -12,7 +12,9 @@ use subjektiv::journal::{self, *};
 mod removal;
 #[path = "retained_input_source.rs"]
 mod retained;
-pub(super) use removal::{advance_worker_removal, removal_observation, resume_removals};
+pub(super) use removal::{
+    advance_worker_removal, removal_observation, resume_removals, wake_removal_for_worker,
+};
 pub(super) use retained::RetainedSourceProgress;
 
 pub(super) fn domain(error: JournalError) -> Error {

@@ -4057,8 +4057,7 @@ async fn legacy_removal_handoff_revalidates_policy_without_authorizing_new_job()
         .iter()
         .map(WorkerInputHandoffMember::from)
         .collect();
-    let progress = f
-        .api
+    f.api
         .store
         .freeze_worker_input_handoff(&prepared, &progress, &members)
         .unwrap();
@@ -4077,9 +4076,9 @@ async fn legacy_removal_handoff_revalidates_policy_without_authorizing_new_job()
     );
     let archive = result.archive.as_ref().expect("Runtime archive receipt");
     // Seed the obsolete field in this fixture's saved intent. Current removal
-    // may read this evidence but must not create a new legacy handoff.
-    let mut metadata = serde_json::to_value(&progress.metadata).unwrap();
-    metadata["retained_recording"] = serde_json::json!({
+    // may read this evidence but must not create a new legacy handoff. Patch
+    // only that field so the immutable binding and members keep their encoding.
+    let retained_recording = serde_json::json!({
         "archive_id": &archive.archive_id,
         "completed": false,
         "cause": null,
@@ -4087,10 +4086,11 @@ async fn legacy_removal_handoff_revalidates_policy_without_authorizing_new_job()
     let conn = rusqlite::Connection::open(&f.api.config.database_path).unwrap();
     assert_eq!(
         conn.execute(
-            "UPDATE worker_removal_operations SET journal_removal_json=?1
+            "UPDATE worker_removal_operations
+             SET journal_removal_json=json_set(journal_removal_json, '$.retained_recording', json(?1))
              WHERE workspace_id=?2 AND operation_id=?3",
             rusqlite::params![
-                metadata.to_string(),
+                retained_recording.to_string(),
                 TEST_WORKSPACE_ID,
                 prepared.plan.operation_id
             ],
@@ -4672,11 +4672,17 @@ async fn failed_finite_job_admission_retains_originals_during_removal_and_recove
     conn.execute_batch("CREATE TRIGGER deny_finite_input BEFORE INSERT ON backend_job_recording_inputs BEGIN SELECT RAISE(ABORT,'injected input admission failure'); END;").unwrap();
     assert!(f.store.journal_for_session(&f.host).unwrap().is_none());
     let start = session_store::capture::RecordingPosition::default();
-    let (end, chunks) =
+    let capture = || {
         backend_recording_job::capture_scope(start, None, |order, offset, budget| {
             subjektiv_journal::capture_input(&f.api, &f.attr, order, offset, budget)
         })
-        .unwrap();
+        .unwrap()
+    };
+    let (end, chunks) = capture();
+    assert!(
+        !chunks.is_empty(),
+        "fixture must have original recording input"
+    );
     let error = backend_recording_job::admit(
         &f.api,
         crate::store::BackendJobRecordingScope {
@@ -4696,11 +4702,19 @@ async fn failed_finite_job_admission_retains_originals_during_removal_and_recove
     )
     .unwrap_err();
     assert!(matches!(error, Error::Sqlite(_)));
+    // Removal must keep the original bodies readable while admission is failing,
+    // regardless of whether a transitional pin exists.
+    let assert_originals_retained = || {
+        let (retained_end, retained_chunks) = capture();
+        assert_eq!(retained_end, end);
+        assert!(
+            retained_chunks == chunks,
+            "original capture must remain intact"
+        );
+    };
     removal::assert_waiting(&f.remove());
     f.assert_source_held();
-    let retention = source_retention(f.dir.path());
-    let session = f.attr.session_id.parse().unwrap();
-    assert!(!retention.pins(session).unwrap().is_empty());
+    assert_originals_retained();
     let prepared = f
         .api
         .config_store
@@ -4733,10 +4747,7 @@ async fn failed_finite_job_admission_retains_originals_during_removal_and_recove
             .operation_id,
         prepared.plan.operation_id
     );
-    assert!(
-        !retention.pins(session).unwrap().is_empty(),
-        "failed finite Job admission cannot release the original pin"
-    );
+    assert_originals_retained();
 }
 
 #[tokio::test]

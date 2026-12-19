@@ -614,7 +614,7 @@ impl RemovalFixture {
     fn seed_retained(
         &self,
         history: Vec<session_store::LoggedHistoryEntry>,
-    ) -> crate::subjektiv::SubjectSessionAttribution {
+    ) -> (crate::subjektiv::SubjectSessionAttribution, Uuid) {
         let session = session_store::new_session_id();
         let segment = Uuid::new_v4();
         let retention = session_store::retention::SessionRetentionStore::new(
@@ -689,11 +689,12 @@ impl RemovalFixture {
         )
         .unwrap();
         subjektiv_journal::bind_host_session(self.api(), attr.clone()).unwrap();
-        open_subjektiv_store(self.api())
+        let saved = open_subjektiv_store(self.api())
             .unwrap()
             .session_attribution(&attr.session_id)
             .unwrap()
-            .unwrap()
+            .unwrap();
+        (saved, segment)
     }
     fn set_retention(&self, disposition: worker_runtime::retention::SessionDisposition) {
         let policy = self
@@ -1086,7 +1087,8 @@ fn record_scope_until(
         &chunks,
     )
     .unwrap();
-    backend_recording_job::step(f.api(), &id).unwrap();
+    // Admission starts the production recovery owner. A direct step here would
+    // race that owner and could authorize against a stale recording-input row.
     id
 }
 
@@ -1727,7 +1729,7 @@ async fn multisession_multisegment_utf8_history_chains_bounded_jobs_before_remov
     // below: the real Job/HTTP/Controller teardown chain is still exercised.
     let long = "界\\\"\n".repeat(10_000);
     f.seed_active(vec![RemovalFixture::history("active", &long)]);
-    let retained = f.seed_retained(vec![
+    let (retained, detached_segment) = f.seed_retained(vec![
         RemovalFixture::history("repeated-original", &long),
         RemovalFixture::history(
             &format!("metadata-{}", "m".repeat(100)),
@@ -1775,8 +1777,8 @@ async fn multisession_multisegment_utf8_history_chains_bounded_jobs_before_remov
             .unwrap()
             .end
             .canonical_order,
-        3,
-        "the active prefix plus detached originals excludes repeated stable history"
+        2,
+        "ordinary removal uses the inherited seed and new active entry, not the detached tail"
     );
     let (first_job_id, first_input) = f.model.inputs.lock().unwrap()[0].clone();
     let selected = first_input.selected_ranges.last().unwrap();
@@ -1930,10 +1932,14 @@ async fn multisession_multisegment_utf8_history_chains_bounded_jobs_before_remov
                 archive
                     .segment_ids
                     .contains(&descriptor.identity.segment_id.to_string()),
-                "archive must also preserve detached original Segments, not only active prefixes"
+                "archive must preserve the source Segment of each frozen descriptor"
             );
         }
     }
+    assert!(
+        archive.segment_ids.contains(&detached_segment.to_string()),
+        "physical retention preserves the prior Segment independently of the Journal cutoff"
+    );
     let inputs = f.model.inputs.lock().unwrap();
     assert!(
         inputs.len() > 2,
@@ -2584,7 +2590,7 @@ async fn archived_removal_rejects_wrong_receipts_and_restarts_original_catalog_c
         "catalog-cut",
         "real checkpoint before removal and failed catalog commit",
     )]);
-    let retained = f.seed_retained(vec![RemovalFixture::history(
+    let (retained, _) = f.seed_retained(vec![RemovalFixture::history(
         "catalog-retained",
         "retained Session must survive the same receipt",
     )]);
@@ -2834,9 +2840,22 @@ async fn pending_original_model_and_accepted_queue_are_not_stopped_or_discarded_
         "{}",
         response.body
     );
+    let error_contract::DecodeFailure::Known(problem) =
+        error_contract::problem::decode_problem_details::<
+            protocol::control_failure::RuntimeControlCause,
+        >(
+            response.body.as_bytes(),
+            response.status,
+            response.content_type.as_deref().unwrap_or(""),
+            &server_api::control_failure::ControlBoundary,
+            error_contract::Budget::new(16384, 16384),
+        )
+    else {
+        panic!("Remove must report a typed control failure for the running Worker");
+    };
     assert_eq!(
-        serde_json::from_str::<Value>(&response.body).unwrap()["code"],
-        "worker_not_stopped"
+        *problem.facts().cause(),
+        protocol::control_failure::RuntimeControlCause::RemovalNotStopped
     );
     assert!(
         f.api()
@@ -3383,7 +3402,7 @@ async fn unadmitted_session_tail_blocks_without_copy_or_new_job_and_restart_keep
         "recorded-prefix",
         "already recorded active Session",
     )]);
-    let retained = f.seed_retained(vec![RemovalFixture::history(
+    let (retained, _) = f.seed_retained(vec![RemovalFixture::history(
         "unadmitted-tail",
         "未受付の別Session末尾",
     )]);

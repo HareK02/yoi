@@ -593,6 +593,24 @@ impl SqliteWorkspaceStore {
         after_operation_id: Option<&str>,
         limit: usize,
     ) -> Result<Vec<PendingWorkerRemovalIntent>> {
+        self.pending_worker_removal_intents(workspace_id, after_operation_id, limit, None)
+    }
+
+    pub(crate) fn pending_worker_removal_intents_for_worker(
+        &self,
+        workspace_id: &str,
+        worker: &RuntimeWorkerRef,
+    ) -> Result<Vec<PendingWorkerRemovalIntent>> {
+        self.pending_worker_removal_intents(workspace_id, None, 1, Some(worker))
+    }
+
+    fn pending_worker_removal_intents(
+        &self,
+        workspace_id: &str,
+        after_operation_id: Option<&str>,
+        limit: usize,
+        worker: Option<&RuntimeWorkerRef>,
+    ) -> Result<Vec<PendingWorkerRemovalIntent>> {
         if !(1..=100).contains(&limit) {
             return Err(invalid("Worker removal page limit must be 1..=100"));
         }
@@ -606,6 +624,8 @@ impl SqliteWorkspaceStore {
                  FROM worker_removal_operations removal
                  WHERE removal.workspace_id=?1 AND removal.state IN ('planned','executing','failed')
                    AND (?2 IS NULL OR removal.operation_id>?2)
+                   AND (?4 IS NULL OR (removal.runtime_id=?4 AND removal.worker_id=?5
+                                       AND removal.state IN ('planned','executing')))
                    AND EXISTS(SELECT 1 FROM worker_create_reservations lease
                        WHERE lease.workspace_id=removal.workspace_id
                          AND lease.runtime_id=removal.runtime_id AND lease.worker_id=removal.worker_id
@@ -613,7 +633,8 @@ impl SqliteWorkspaceStore {
                          AND length(lease.singleton_key)>10 AND lease.singleton_generation>0
                          AND lease.state!='removed')
                  ORDER BY removal.operation_id LIMIT ?3",
-            )?.query_map(params![workspace_id, after_operation_id, limit as i64], |row| {
+            )?.query_map(params![workspace_id, after_operation_id, limit as i64,
+                worker.map(|worker| worker.runtime_id.as_str()), worker.map(|worker| worker.worker_id.as_str())], |row| {
                 Ok((row.get::<_,String>(0)?,row.get::<_,String>(1)?,
                     RuntimeWorkerRef { runtime_id: row.get(2)?, worker_id: row.get(3)? }, row.get::<_,u64>(4)?))
             })?.collect::<rusqlite::Result<Vec<_>>>().map_err(Error::from)
