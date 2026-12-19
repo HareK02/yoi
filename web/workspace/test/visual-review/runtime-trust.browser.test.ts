@@ -93,6 +93,9 @@ Deno.test("Runtime trust distinguishes conflict and fresh reads", async () => {
         ["visit-revoke-conflict", 768, "dark"],
         ["visit-conflict-read-denied", 768, "light"],
         ["visit-conflict-read-unavailable", 390, "dark"],
+        ["visit-conflict-role-workspace", 768, "light"],
+        ["visit-conflict-role-whoami", 390, "dark"],
+        ["visit-conflict-role-other", 768, "dark"],
         ["confirmed-revoke", 1440, "light"],
         ["confirmed-revoke-mobile", 390, "dark"],
         ["revoke-session-lost", 768, "dark"],
@@ -149,6 +152,9 @@ Deno.test("Runtime trust distinguishes conflict and fresh reads", async () => {
       const pendingConflict = scenario === "visit-revoke-conflict";
       const conflictReadRace = scenario.startsWith("visit-conflict-read-");
       const conflictReadDenied = scenario === "visit-conflict-read-denied";
+      const roleReadRace = scenario.startsWith("visit-conflict-role-");
+      const holdRoleIdentity = scenario === "visit-conflict-role-whoami";
+      const movedBeforeRole = scenario === "visit-conflict-role-other";
       const moveBeforeDenial = scenario === "visit-move-before-denied";
       const savedAfterFault = scenario === "visit-revoke-saved";
       const lateKey = scenario === "visit-key-unknown";
@@ -248,6 +254,9 @@ Deno.test("Runtime trust distinguishes conflict and fresh reads", async () => {
       const hold = Promise.withResolvers<void>();
       const earlier = Promise.withResolvers<void>();
       const conflictRecheckStarted = Promise.withResolvers<void>();
+      const roleResponseServed = Promise.withResolvers<void>();
+      let readRole = false;
+      let readRoleIdentity = false;
       const writes: string[] = [];
       const replace = scenario === "parent-fingerprint" ||
         scenario === "earlier-replace" ||
@@ -273,13 +282,13 @@ Deno.test("Runtime trust distinguishes conflict and fresh reads", async () => {
             denial || overlapKey || late || overlap || parentWait ||
             losingSession || lostOverlap || review11 || visitRace
           ) {
-            if (!conflictReadRace) await hold.promise;
+            if (!conflictReadRace && !roleReadRace) await hold.promise;
           }
           if (visitRace) {
             if (lateKey) return route.abort("failed");
             return route.fulfill(scenario.endsWith("-denied") && !conflictReadRace ? {
               status: 403, body: "PRIVATE denial",
-            } : pendingConflict || conflictReadRace ? {
+            } : pendingConflict || conflictReadRace || roleReadRace ? {
               status: 409, json: { error: "stale_binding", message: "PRIVATE conflict", diagnostics: [] },
             } : {
               status: 500, json: { error: "runtime_revocation_confirmed_observation_unavailable", message: "Fixture revocation saved" },
@@ -384,7 +393,26 @@ Deno.test("Runtime trust distinguishes conflict and fresh reads", async () => {
           json.authentication_reference = "second-session";
           return route.fulfill({ json });
         }
+        if (roleReadRace && holdRoleIdentity && readRole && !readRoleIdentity &&
+          url.pathname.endsWith("/whoami")) {
+          readRoleIdentity = true;
+          conflictRecheckStarted.resolve();
+          await hold.promise;
+          return route.continue();
+        }
         if (url.pathname.endsWith("/workspace") && writes.length) {
+          if (roleReadRace && !readRole) {
+            readRole = true;
+            const json = await (await route.fetch()).json();
+            json.permissions.manage_runtimes = false;
+            if (!holdRoleIdentity) {
+              conflictRecheckStarted.resolve();
+              await hold.promise;
+            }
+            await route.fulfill({ json });
+            roleResponseServed.resolve();
+            return;
+          }
           if (visitRace && !parentRecovered) {
             if (pendingConflict) await earlier.promise;
             else return route.fulfill({ status: 503, body: "fixture parent unavailable" });
@@ -487,6 +515,7 @@ Deno.test("Runtime trust distinguishes conflict and fresh reads", async () => {
           }
           return route.fulfill({ json });
         }
+        if (roleReadRace) return route.fulfill({ json });
         if (read > (savedAfterFault ? 3 : 2) && visitRace) {
           json.runtime.label = "Active successor";
           json.runtime.management.binding.binding_id = "successor";
@@ -696,6 +725,48 @@ Deno.test("Runtime trust distinguishes conflict and fresh reads", async () => {
           assertEquals(reads, 4);
           assertEquals(writes, [`DELETE ${revokePath}`]);
           await capture("late-conflict-recheck");
+          continue;
+        }
+        if (roleReadRace) {
+          await button("Revoke trust").click();
+          await conflictRecheckStarted.promise;
+          await refresh("between-conflict-and-role-recheck");
+          await page.getByText("Workspace details could not be loaded").waitFor();
+          assertEquals(await region.getByText(/was rejected|PRIVATE/).count(), 0);
+          parentRecovered = true;
+          if (movedBeforeRole) {
+            await page.evaluate(() => {
+              const link = document.createElement("a");
+              link.href = location.pathname.replace(/arcadia$/, "other");
+              document.body.append(link);
+              link.click();
+              link.remove();
+            });
+            await region.getByRole("heading", { name: "Other", exact: true }).waitFor();
+          } else {
+            await page.getByRole("button", { name: "Retry", exact: true }).click();
+            await has("The earlier revocation was rejected.");
+            assert(await button("Revoke trust").isDisabled());
+          }
+          const beforeRelease = gets.length;
+          hold.resolve();
+          await roleResponseServed.promise;
+          if (movedBeforeRole) {
+            await page.evaluate(() => new Promise<void>((done) =>
+              requestAnimationFrame(() => requestAnimationFrame(() => done()))));
+            assert(await button("Revoke trust").isEnabled());
+          } else {
+            await button("Revoke trust").waitFor({ state: "detached" });
+            await region.getByRole("heading", { name: "Identity and binding", exact: true }).waitFor();
+            assertEquals(await button("Edit Runtime").count(), 0);
+            assertEquals(await button("Test").count(), 0);
+          }
+          assertEquals(await region.getByText(/was rejected|PRIVATE/).count(), 0);
+          assertEquals(gets.slice(beforeRelease),
+            holdRoleIdentity || movedBeforeRole ? [] : ["/api/auth/whoami"]);
+          assertEquals(reads, movedBeforeRole ? 3 : 4);
+          assertEquals(writes, ["DELETE " + revokePath]);
+          await capture("late-read-only");
           continue;
         }
         if (visitRace) {

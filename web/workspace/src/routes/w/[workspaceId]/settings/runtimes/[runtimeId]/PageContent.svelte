@@ -407,23 +407,29 @@
       { diagnosticLabel: 'Workspace API', maxResponseBytes: 1024 * 1024 },
     );
     if (denied(workspaceResult.status)) return;
+    const canRenderWorkspace = currentResult(source);
+    if (!write.current()) return;
     const workspace = workspaceResult.data;
-    if (!currentResult(source)) return;
-    if (workspace?.workspace_id !== workspaceId) return reportTrustFailure(message);
+    if (workspace?.workspace_id !== workspaceId) {
+      if (canRenderWorkspace) reportTrustFailure(message);
+      return;
+    }
+    const accessLost = !workspace.permissions.manage_runtimes;
+    // A read-only response must be attributed to the sending visit even if
+    // the old UI was destroyed. Never continue a positive projection for it.
+    if (!accessLost && !canRenderWorkspace) return;
     const session = await loadWhoami(init.signal ?? undefined).catch((error: unknown) => {
       if (error instanceof AuthRequestError) denied(error.status);
       return null;
     });
-    if (!currentResult(source)) return;
+    const render = currentResult(source);
+    if (!write.current()) return;
+    const sameSender = session !== null && sameActor(source, session);
+    if (accessLost && sameSender) write.owner.deny();
+    if (!render) return;
     if (!session) return reportDetail('Could not verify Runtime management access. Reload the page.');
-    if (!sameActor(source, session)) {
-      reportDetail('Your session changed. Reload the page.');
-      return;
-    }
-    if (!workspace.permissions.manage_runtimes && write.current()) {
-      write.owner.deny();
-      reportDetail('Runtime management access is no longer available.');
-    }
+    if (!sameSender) return reportDetail('Your session changed. Reload the page.');
+    if (accessLost) reportDetail('Runtime management access is no longer available.');
     data = { ...source, workspace, readStarted, detailStarted: readStarted, runtimeDetail: detail, runtimeDetailError: null };
   }
 
