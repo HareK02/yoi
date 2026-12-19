@@ -13641,6 +13641,7 @@
         "additionalProperties": false,
         "properties": {
           "binding_current": {
+            "description": "The last successful binding observation, not a promise of continued authority.",
             "type": "boolean"
           },
           "binding_id": {
@@ -13661,6 +13662,17 @@
           },
           "enrollment_id": {
             "type": "string"
+          },
+          "follow_up": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/RuntimeEnrollmentFollowUp"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "A later step failed; the enrollment decision is still authoritative."
           },
           "intent": {
             "$ref": "#/components/schemas/RuntimeEnrollmentIntent"
@@ -13695,6 +13707,14 @@
           "decision"
         ],
         "type": "object"
+      },
+      "RuntimeEnrollmentFollowUp": {
+        "enum": [
+          "binding_observation_unavailable",
+          "local_registration_failed",
+          "connection_observation_unavailable"
+        ],
+        "type": "string"
       },
       "RuntimeEnrollmentIntent": {
         "additionalProperties": false,
@@ -26711,7 +26731,7 @@
   "info": {
     "title": "Yoi Server API",
     "version": "0.1.0",
-    "x-yoi-source-digest": "sha256:7672bb169f3d871a993c7075c241285b26b26e1ea3988a41d6e8278de89ba443"
+    "x-yoi-source-digest": "sha256:5fa756d16b1684723899c8d1fd51823d5cd2b20f8287036d7dac3576f37bdb5d"
   },
   "openapi": "3.1.0",
   "paths": {

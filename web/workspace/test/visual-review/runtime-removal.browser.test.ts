@@ -473,7 +473,11 @@ Deno.test("Runtime removal uses one DELETE and reports only failures", async () 
           await peer.evaluate(() =>
             localStorage.setItem("yoi.browser-auth-generation", "second")
           );
-          await alerts.waitFor({ state: "detached" });
+          await alerts.filter({ hasText: "No response" }).waitFor({
+            state: "detached",
+          });
+          await alerts.getByText("Your session changed. Reload the page.")
+            .waitFor();
           assertEquals(await remove.count(), 0);
           assert(!(await region.innerText()).includes("SHA256:current"));
           await capture("hidden");

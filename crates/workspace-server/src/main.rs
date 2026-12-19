@@ -1048,6 +1048,234 @@ mod tests {
             "unknown serve option `--frontend=/tmp/web`"
         );
     }
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn sqlite_catalog_startup_observes_current_runtime_without_reviving_revoked_binding() {
+        use axum::{Json, Router, http::HeaderMap, routing::get};
+        use server_api::{RuntimeConnectionTestResponse, RuntimeConnectionTestStatus};
+        use tokio::sync::oneshot;
+        use worker_runtime::auth::RuntimeIdentityMaterial;
+
+        let dir = tempfile::tempdir().unwrap();
+        let database_path = dir.path().join("catalog.sqlite");
+        let store = Arc::new(SqliteWorkspaceStore::open(&database_path).unwrap());
+        let now = Utc::now().to_rfc3339();
+        let owner = "account-catalog-startup";
+        let user_id = "user-catalog-startup";
+        let bearer = "catalog-startup-fixture-only";
+        store
+            .upsert_account(&AccountRecord {
+                account_id: owner.into(),
+                kind: "user".into(),
+                handle: "startup-owner".into(),
+                display_name: "Startup owner".into(),
+                created_at: now.clone(),
+                updated_at: now.clone(),
+            })
+            .unwrap();
+        store
+            .upsert_user(&UserRecord {
+                user_id: user_id.into(),
+                account_id: owner.into(),
+                handle: "startup-owner".into(),
+                display_name: "Startup owner".into(),
+                created_at: now.clone(),
+                updated_at: now.clone(),
+            })
+            .unwrap();
+        store
+            .create_api_token(&ApiTokenRecord {
+                token_hash: yoi_workspace_server::auth::token_hash(bearer),
+                token_id: "startup-token".into(),
+                user_id: user_id.into(),
+                label: "synthetic startup test".into(),
+                created_at: now.clone(),
+                expires_at: None,
+                last_used_at: None,
+                revoked_at: None,
+            })
+            .unwrap();
+        let workspace = WorkspaceRecord {
+            workspace_id: "workspace-catalog-startup".into(),
+            owner_account_id: owner.into(),
+            display_name: "Startup workspace".into(),
+            state: "active".into(),
+            created_at: now.clone(),
+            updated_at: now.clone(),
+        };
+        store.upsert_workspace(&workspace).await.unwrap();
+        // Real pings need an active Workspace signing identity. The table seed
+        // alone leaves that identity pending, so provision it in the temp catalog.
+        use yoi_workspace_server::workspace_signing_identity::{
+            FsWorkspaceSigningMaterialStore, WorkspaceSigningIdentityService,
+            workspace_signing_material_root,
+        };
+        let materials =
+            FsWorkspaceSigningMaterialStore::new(workspace_signing_material_root(&database_path));
+        WorkspaceSigningIdentityService::new(store.clone(), Arc::new(materials))
+            .provision_existing(&workspace.workspace_id, owner)
+            .unwrap();
+
+        let runtime = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let successor_endpoint = format!("http://{}", runtime.local_addr().unwrap());
+        // A distinct held loopback port, with no HTTP service. A stale source
+        // cannot accidentally receive the successor's successful ping.
+        let retired = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let retired_endpoint = format!("http://{}", retired.local_addr().unwrap());
+        let binding = |runtime_id: &str, base_url: String| WorkspaceRuntimeBinding {
+            workspace_id: workspace.workspace_id.clone(),
+            runtime_id: runtime_id.into(),
+            display_name: runtime_id.into(),
+            base_url,
+            public_key: RuntimeIdentityMaterial::generate(runtime_id)
+                .unwrap()
+                .public_key,
+            public_key_fingerprint: String::new(),
+            binding_id: String::new(),
+            authentication_mode: WorkspaceRuntimeAuthenticationMode::WorkspaceIdentity,
+            created_at: now.clone(),
+            updated_at: now.clone(),
+            revoked_at: None,
+        };
+        let (_, original) = store
+            .put_workspace_runtime_binding_key(
+                binding("runtime-startup", retired_endpoint.clone()),
+                None,
+                owner,
+            )
+            .unwrap();
+        let (_, successor) = store
+            .put_workspace_runtime_binding_key(
+                binding("runtime-startup", successor_endpoint),
+                Some(&original.binding_id),
+                owner,
+            )
+            .unwrap();
+        store
+            .upsert_workspace_runtime_binding(binding("runtime-revoked", retired_endpoint), false)
+            .unwrap();
+        assert!(
+            store
+                .revoke_workspace_runtime_binding(&workspace.workspace_id, "runtime-revoked", &now)
+                .unwrap()
+        );
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let origin = format!("http://{}", listener.local_addr().unwrap());
+        let host: ServerHostConfigFile = serde_json::from_value(serde_json::json!({
+            "browser": { "public_urls": [origin] },
+        }))
+        .unwrap();
+        let mut config =
+            ResolvedWorkspaceBackendConfig::local_dev(dir.path(), workspace.clone(), &host)
+                .unwrap()
+                .with_backend_base_url(&origin)
+                .server;
+        config.database_path = database_path;
+        config.data_root = dir.path().to_path_buf();
+
+        let peer = Router::new().route(
+            "/v1/ping",
+            get(|headers: HeaderMap| async move {
+                assert_eq!(headers["x-yoi-workspace-id"], "workspace-catalog-startup");
+                assert!(headers.contains_key("authorization"));
+                Json(serde_json::json!({
+                    "runtime_id": "runtime-startup",
+                    "protocol_version": worker_runtime::http_server::RUNTIME_HTTP_PROTOCOL_VERSION,
+                }))
+            }),
+        );
+        let (stop_peer, peer_shutdown) = oneshot::channel::<()>();
+        let peer = tokio::spawn(async move {
+            axum::serve(runtime, peer)
+                .with_graceful_shutdown(async {
+                    let _ = peer_shutdown.await;
+                })
+                .await
+        });
+        let (stop_catalog, catalog_shutdown) = oneshot::channel::<()>();
+        let catalog = tokio::spawn(CatalogLaunch::workspace(config, store).serve(
+            listener,
+            async {
+                let _ = catalog_shutdown.await;
+            },
+        ));
+        let client = reqwest::Client::builder()
+            .no_proxy()
+            .timeout(std::time::Duration::from_secs(20))
+            .build()
+            .unwrap();
+        let route = format!("{origin}/api/w/{}/runtimes", workspace.workspace_id);
+        let list = client
+            .get(&route)
+            .bearer_auth(bearer)
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap()
+            .json::<server_api::WorkspaceRuntimeListResponse>()
+            .await
+            .unwrap();
+        let find = |id: &str| {
+            list.items
+                .iter()
+                .find(|item| item.runtime.runtime_id == id)
+                .unwrap()
+        };
+        let current = find("runtime-startup");
+        assert_eq!(
+            current.management.binding.as_ref().unwrap().binding_id,
+            successor.binding_id
+        );
+        let inactive = find("runtime-revoked");
+        assert_eq!(
+            inactive.runtime.source.status,
+            server_api::RuntimeSourceStatus::Reserved
+        );
+        assert!(
+            inactive
+                .management
+                .binding
+                .as_ref()
+                .unwrap()
+                .revoked_at
+                .is_some()
+        );
+        assert!(!inactive.runtime.worker_creation_available);
+        let live = client
+            .post(format!("{route}/runtime-startup/connection-tests"))
+            .bearer_auth(bearer)
+            .json(&serde_json::json!({}))
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap()
+            .json::<RuntimeConnectionTestResponse>()
+            .await
+            .unwrap();
+        assert_eq!(
+            live.status,
+            RuntimeConnectionTestStatus::Compatible,
+            "{:?}",
+            live.failure_kind
+        );
+        assert_eq!(live.binding_id, successor.binding_id);
+        assert_ne!(live.binding_id, original.binding_id);
+        let revoked = client
+            .post(format!("{route}/runtime-revoked/connection-tests"))
+            .bearer_auth(bearer)
+            .json(&serde_json::json!({}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(revoked.status(), reqwest::StatusCode::CONFLICT);
+        stop_catalog.send(()).unwrap();
+        catalog.await.unwrap().unwrap();
+        stop_peer.send(()).unwrap();
+        peer.await.unwrap().unwrap();
+    }
+
     #[test]
     fn runtime_startup_rejects_legacy_server_issuer_bindings() {
         let binding = WorkspaceRuntimeBinding {

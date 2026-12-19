@@ -1,6 +1,6 @@
-// Production local/catalog authorization, enrollment routes, SQL and connection test are
-// connected here. Only the remote Runtime HTTP response is substituted with a loopback
-// server; it deliberately rejects authentication so observation cannot imply a grant.
+// Production local/catalog authorization, Runtime management routes and temporary SQLite
+// are connected in the Server lib tests. Remote HTTP is an isolated loopback that refuses
+// authentication. Outcome cases additionally inject failures at named post-SQL boundaries.
 use super::*;
 use axum::http::header::AUTHORIZATION;
 use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
@@ -66,6 +66,23 @@ async fn enrollment_http(
     token: Option<&str>,
     body: serde_json::Value,
 ) -> (StatusCode, serde_json::Value) {
+    let response = enrollment_response(app, method, path, token, body).await;
+    let status = response.status();
+    let bytes = to_bytes(response.into_body(), 64 * 1024).await.unwrap();
+    (
+        status,
+        serde_json::from_slice(&bytes)
+            .unwrap_or_else(|_| serde_json::json!({"text":String::from_utf8_lossy(&bytes)})),
+    )
+}
+
+async fn enrollment_response(
+    app: &Router,
+    method: Method,
+    path: &str,
+    token: Option<&str>,
+    body: serde_json::Value,
+) -> axum::response::Response {
     let mut request = Request::builder()
         .method(method)
         .uri(path)
@@ -73,7 +90,7 @@ async fn enrollment_http(
     if let Some(token) = token {
         request = request.header(AUTHORIZATION, format!("Bearer {token}"));
     }
-    let response = tokio::time::timeout(
+    tokio::time::timeout(
         std::time::Duration::from_secs(15),
         app.clone().oneshot(
             request
@@ -83,14 +100,7 @@ async fn enrollment_http(
     )
     .await
     .expect("enrollment HTTP request timed out")
-    .unwrap();
-    let status = response.status();
-    let bytes = to_bytes(response.into_body(), 64 * 1024).await.unwrap();
-    (
-        status,
-        serde_json::from_slice(&bytes)
-            .unwrap_or_else(|_| serde_json::json!({"text":String::from_utf8_lossy(&bytes)})),
-    )
+    .unwrap()
 }
 
 async fn enrollment_catalog(api: &WorkspaceApi) -> Router {
@@ -108,8 +118,15 @@ async fn enrollment_catalog(api: &WorkspaceApi) -> Router {
 }
 
 async fn enrollment_fixture() -> (tempfile::TempDir, WorkspaceApi, Router, String) {
+    enrollment_fixture_with_fault(None).await
+}
+
+async fn enrollment_fixture_with_fault(
+    fault: Option<RuntimeOutcomeFault>,
+) -> (tempfile::TempDir, WorkspaceApi, Router, String) {
     let dir = tempfile::tempdir().unwrap();
-    let api = test_api(dir.path()).await;
+    let mut api = test_api(dir.path()).await;
+    api.runtime_outcome_fault = fault;
     let owner = seed_test_owner_api_token(&api, "enrollment-owner");
     let app = enrollment_catalog(&api).await;
     (dir, api, app, owner)
@@ -573,4 +590,430 @@ async fn enrollment_owner_approval_is_exact_and_status_observes_only_current_bin
         .unwrap();
     assert!(after.revoked_at.is_some());
     assert_eq!(after.binding_id, revoked_binding.binding_id);
+}
+
+// Baseline characterization: keep the SQL receipt and the public response separate.
+// The fault is per temporary WorkspaceApi and never changes the transaction.
+async fn submit_outcome_fixture(
+    api: &WorkspaceApi,
+    app: &Router,
+    runtime: &RuntimeIdentityMaterial,
+) -> (
+    AuthorizationCallbackServer,
+    String,
+    RuntimeEnrollment,
+    SignedRuntimeEnrollmentRequest,
+) {
+    api.signing_identities
+        .provision_existing(api.workspace_id(), &test_owner_actor().account_id)
+        .unwrap();
+    let submit = format!("/api/w/{}/runtime-enrollment", api.workspace_id());
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let request = signed_enrollment(
+        api,
+        runtime,
+        format!("http://{}", listener.local_addr().unwrap()),
+    );
+    let server = AuthorizationCallbackServer::start(
+        listener,
+        Router::new().fallback(|| async { StatusCode::UNAUTHORIZED }),
+    );
+    let (code, body) = enrollment_http(
+        app,
+        Method::POST,
+        &submit,
+        None,
+        serde_json::to_value(&request).unwrap(),
+    )
+    .await;
+    assert_eq!(code, StatusCode::OK);
+    let pending: RuntimeEnrollment = serde_json::from_value(body).unwrap();
+    assert_eq!(pending.state, RuntimeEnrollmentState::Pending);
+    (server, submit, pending, request)
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn post_commit_enrollment_failures_preserve_decision_and_signed_status() {
+    for fault in [
+        RuntimeOutcomeFault::EnrollmentBindingRead,
+        RuntimeOutcomeFault::LocalRegistration,
+        RuntimeOutcomeFault::EnrollmentStatusObservation,
+    ] {
+        let (_dir, api, app, owner) = enrollment_fixture_with_fault(Some(fault)).await;
+        let runtime = RuntimeIdentityMaterial::generate("enrollment-outcome").unwrap();
+        let (_stub, submit, pending, request) = submit_outcome_fixture(&api, &app, &runtime).await;
+        let decision = format!("{submit}s/{}/decision", pending.enrollment_id);
+        let (code, body) = enrollment_http(
+            &app,
+            Method::POST,
+            &decision,
+            Some(&owner),
+            serde_json::json!({"decision": "approve"}),
+        )
+        .await;
+        assert_eq!(code, StatusCode::OK);
+        assert_eq!(body["state"], "approved");
+        let decided: RuntimeEnrollment = serde_json::from_value(body).unwrap();
+        assert_eq!(decided.enrollment_id, pending.enrollment_id);
+        assert_eq!(
+            decided.follow_up,
+            match fault {
+                RuntimeOutcomeFault::EnrollmentBindingRead =>
+                    Some(server_api::RuntimeEnrollmentFollowUp::BindingObservationUnavailable),
+                RuntimeOutcomeFault::LocalRegistration =>
+                    Some(server_api::RuntimeEnrollmentFollowUp::LocalRegistrationFailed),
+                _ => None,
+            }
+        );
+        assert!(decided.connection_test.is_none());
+        let (code, body) = enrollment_http(
+            &app,
+            Method::POST,
+            &format!("{submit}/status"),
+            None,
+            serde_json::to_value(&request).unwrap(),
+        )
+        .await;
+        assert_eq!(code, StatusCode::OK);
+        let approved: RuntimeEnrollment = serde_json::from_value(body).unwrap();
+        let binding = api
+            .store
+            .get_workspace_runtime_binding(api.workspace_id(), &runtime.identity_id)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(approved.enrollment_id, pending.enrollment_id);
+        assert_eq!(approved.state, RuntimeEnrollmentState::Approved);
+        assert_eq!(
+            approved.binding_id.as_deref(),
+            Some(binding.binding_id.as_str())
+        );
+        assert!(approved.binding_current);
+        assert_eq!(approved.binding_id, decided.binding_id);
+        if fault == RuntimeOutcomeFault::EnrollmentStatusObservation {
+            assert_eq!(
+                approved.follow_up,
+                Some(server_api::RuntimeEnrollmentFollowUp::BindingObservationUnavailable)
+            );
+            assert!(approved.connection_test.is_none());
+        }
+        // Publication can get as far as the local expectation without registering a client.
+        assert_eq!(
+            api.runtime_binding_expectations
+                .read()
+                .unwrap()
+                .contains_key(&(api.workspace_id().to_owned(), runtime.identity_id.clone(),)),
+            fault != RuntimeOutcomeFault::EnrollmentBindingRead,
+        );
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn runtime_binding_conflicts_preserve_safe_causes_without_binding_details() {
+    for (stale, error, message) in [
+        (
+            true,
+            "stale_binding",
+            "the Runtime trust binding changed; inspect current trust before making a new change",
+        ),
+        (
+            false,
+            "fingerprint_in_use",
+            "the public key is already bound to another Runtime in this Workspace",
+        ),
+    ] {
+        let (_dir, api, app, owner) = enrollment_fixture().await;
+        let runtime = RuntimeIdentityMaterial::generate("conflict-candidate").unwrap();
+        let (_stub, submit, pending, request) = submit_outcome_fixture(&api, &app, &runtime).await;
+        let stored_runtime_id = if stale {
+            runtime.identity_id.as_str()
+        } else {
+            "fixture-other-fingerprint-holder"
+        };
+        let now = Utc::now().to_rfc3339();
+        let (_, stored) = api
+            .store
+            .put_workspace_runtime_binding_key(
+                WorkspaceRuntimeBinding {
+                    workspace_id: api.workspace_id().to_owned(),
+                    runtime_id: stored_runtime_id.to_owned(),
+                    display_name: "Existing fixture Runtime".to_owned(),
+                    base_url: request.intent.endpoint.clone(),
+                    public_key: runtime.public_key.clone(),
+                    public_key_fingerprint: String::new(),
+                    binding_id: "synthetic-binding".to_owned(),
+                    authentication_mode: StoredRuntimeAuthenticationMode::WorkspaceIdentity,
+                    created_at: now.clone(),
+                    updated_at: now,
+                    revoked_at: None,
+                },
+                None,
+                &test_owner_actor().account_id,
+            )
+            .await
+            .unwrap();
+        let stale_id = "superseded-fixture-binding";
+        for (path, payload) in [
+            (
+                format!("/api/w/{}/runtimes", api.workspace_id()),
+                serde_json::json!({
+                    "public_bundle": request.intent.public_bundle,
+                    "display_name": request.intent.display_name,
+                    "endpoint": request.intent.endpoint,
+                    "expected_binding_id": stale.then_some(stale_id),
+                }),
+            ),
+            (
+                format!("{submit}s/{}/decision", pending.enrollment_id),
+                serde_json::json!({"decision": "approve"}),
+            ),
+        ] {
+            let (code, body) =
+                enrollment_http(&app, Method::POST, &path, Some(&owner), payload).await;
+            assert_eq!(code, StatusCode::CONFLICT, "{path}: {body}");
+            assert_eq!(body["error"], error, "{path}");
+            assert_eq!(body["message"], message, "{path}");
+            let json = body.to_string();
+            for value in [
+                stored.binding_id.as_str(),
+                stored.public_key_fingerprint.as_str(),
+                stored.public_key.as_str(),
+                if stale { stale_id } else { stored_runtime_id },
+            ] {
+                assert!(!json.contains(value), "{path} exposed binding details");
+            }
+        }
+        assert_eq!(
+            api.config_store
+                .get_runtime_enrollment(api.workspace_id(), &pending.enrollment_id)
+                .unwrap()
+                .unwrap()
+                .state,
+            RuntimeEnrollmentState::Pending,
+        );
+        let candidate_binding = api
+            .store
+            .get_workspace_runtime_binding(api.workspace_id(), &runtime.identity_id)
+            .await
+            .unwrap();
+        assert_eq!(
+            candidate_binding
+                .as_ref()
+                .map(|binding| binding.binding_id.as_str()),
+            stale.then_some(stored.binding_id.as_str()),
+        );
+    }
+}
+
+// Each branch sends at most one revoke. The fault affects the observation, not
+// the existing owner/CAS/audit checks. The no-fault branches are the controls.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn revoke_observation_failures_preserve_commit_or_stale_refusal() {
+    for (stale, fault) in [
+        (false, None),
+        (false, Some(RuntimeOutcomeFault::RevocationDetail)),
+        (true, None),
+        (true, Some(RuntimeOutcomeFault::ConflictObservation)),
+    ] {
+        let (_dir, api, app, owner) = enrollment_fixture_with_fault(fault).await;
+        let runtime = RuntimeIdentityMaterial::generate("revocation-outcome").unwrap();
+        let (_stub, submit, pending, _) = submit_outcome_fixture(&api, &app, &runtime).await;
+        let (code, result) = enrollment_http(
+            &app,
+            Method::POST,
+            &format!("{submit}s/{}/decision", pending.enrollment_id),
+            Some(&owner),
+            serde_json::json!({"decision": "approve"}),
+        )
+        .await;
+        assert_eq!(code, StatusCode::OK);
+        let original_id = result["binding_id"].as_str().unwrap();
+        let runtime_path = format!(
+            "/api/w/{}/runtimes/{}",
+            api.workspace_id(),
+            runtime.identity_id
+        );
+        let (code, body) = enrollment_http(
+            &app,
+            Method::DELETE,
+            &format!("{runtime_path}/trust-key"),
+            Some(&owner),
+            serde_json::json!({"expected_binding_id": if stale { "superseded-fixture-binding" } else { original_id }}),
+        ).await;
+        match (stale, fault) {
+            (false, Some(_)) => {
+                assert_eq!(code, StatusCode::INTERNAL_SERVER_ERROR);
+                assert_eq!(
+                    body["error"],
+                    "runtime_revocation_confirmed_observation_unavailable"
+                );
+                assert!(body.get("trust_key").is_none());
+            }
+            (true, _) => {
+                assert_eq!(code, StatusCode::CONFLICT);
+                assert_eq!(body["error"], "stale_binding");
+                if fault.is_none() {
+                    assert_eq!(body["current_binding_id"], original_id);
+                } else {
+                    assert!(body.get("current_binding_id").is_none());
+                    assert!(body.get("current_fingerprint").is_none());
+                }
+            }
+            (false, None) => {
+                assert_eq!(code, StatusCode::OK);
+                assert_eq!(body["trust_key"]["status"], "revoked");
+            }
+        }
+        let (code, detail) = enrollment_http(
+            &app,
+            Method::GET,
+            &runtime_path,
+            Some(&owner),
+            serde_json::Value::Null,
+        )
+        .await;
+        assert_eq!(code, StatusCode::OK);
+        let trust = &detail["trust_key"];
+        assert_eq!(trust["status"], if stale { "active" } else { "revoked" });
+        assert_eq!(trust["binding_id"] == original_id, stale);
+        let observations = api.runtime_binding_expectations.read().unwrap();
+        assert_eq!(
+            observations.contains_key(&(api.workspace_id().to_owned(), runtime.identity_id)),
+            stale
+        );
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn discarded_approval_response_is_not_inferred_from_replacement_binding() {
+    let (_dir, api, app, owner) = enrollment_fixture().await;
+    let runtime = RuntimeIdentityMaterial::generate("lost-enrollment-response").unwrap();
+    let (_stub, submit, pending, request) = submit_outcome_fixture(&api, &app, &runtime).await;
+    // Simulate a client that receives no result. This does not test socket abort timing.
+    drop(
+        enrollment_response(
+            &app,
+            Method::POST,
+            &format!("{submit}s/{}/decision", pending.enrollment_id),
+            Some(&owner),
+            serde_json::json!({"decision": "approve"}),
+        )
+        .await,
+    );
+    let original = api
+        .store
+        .get_workspace_runtime_binding(api.workspace_id(), &runtime.identity_id)
+        .await
+        .unwrap()
+        .unwrap();
+    // Distinct synthetic mutation: replace by exact CAS, without resending approval.
+    let next_identity = RuntimeIdentityMaterial::generate(&runtime.identity_id).unwrap();
+    let (_, replacement) = api
+        .store
+        .put_workspace_runtime_binding_key(
+            WorkspaceRuntimeBinding {
+                public_key: next_identity.public_key,
+                public_key_fingerprint: String::new(),
+                ..original.clone()
+            },
+            Some(&original.binding_id),
+            &test_owner_actor().account_id,
+        )
+        .await
+        .unwrap();
+    assert_ne!(original.binding_id, replacement.binding_id);
+    let (code, body) = enrollment_http(
+        &app,
+        Method::POST,
+        &format!("{submit}/status"),
+        None,
+        serde_json::to_value(&request).unwrap(),
+    )
+    .await;
+    assert_eq!(code, StatusCode::OK);
+    let receipt: RuntimeEnrollment = serde_json::from_value(body).unwrap();
+    assert_eq!(receipt.enrollment_id, pending.enrollment_id);
+    assert_eq!(receipt.state, RuntimeEnrollmentState::Approved);
+    assert_eq!(
+        receipt.binding_id.as_deref(),
+        Some(original.binding_id.as_str())
+    );
+    assert!(!receipt.binding_current);
+    assert!(receipt.connection_test.is_none());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn manual_registration_failures_leave_the_committed_binding_observable() {
+    for fault in [
+        None,
+        Some(RuntimeOutcomeFault::LocalRegistration),
+        Some(RuntimeOutcomeFault::RegistrationResource),
+    ] {
+        let (_dir, api, app, owner) = enrollment_fixture_with_fault(fault).await;
+        api.signing_identities
+            .provision_existing(api.workspace_id(), &test_owner_actor().account_id)
+            .unwrap();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let endpoint = format!("http://{}", listener.local_addr().unwrap());
+        let _stub = AuthorizationCallbackServer::start(
+            listener,
+            Router::new().fallback(|| async { StatusCode::UNAUTHORIZED }),
+        );
+        let runtime = RuntimeIdentityMaterial::generate("manual-registration-outcome").unwrap();
+        let path = format!("/api/w/{}/runtimes", api.workspace_id());
+        let (code, body) = enrollment_http(
+            &app,
+            Method::POST,
+            &path,
+            Some(&owner),
+            serde_json::json!({
+                "public_bundle": { "identity_id": runtime.identity_id, "public_key": runtime.public_key },
+                "display_name": "Manual Runtime fixture",
+                "endpoint": endpoint,
+            }),
+        ).await;
+        let (detail_code, detail) = enrollment_http(
+            &app,
+            Method::GET,
+            &format!("{path}/{}", runtime.identity_id),
+            Some(&owner),
+            serde_json::Value::Null,
+        )
+        .await;
+        assert_eq!(detail_code, StatusCode::OK);
+        assert_eq!(detail["trust_key"]["status"], "active");
+        let canonical = api
+            .store
+            .get_workspace_runtime_binding(api.workspace_id(), &runtime.identity_id)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(detail["trust_key"]["binding_id"], canonical.binding_id);
+        match fault {
+            None => {
+                assert_eq!(code, StatusCode::CREATED);
+                assert_eq!(
+                    body["management"]["binding"]["binding_id"],
+                    canonical.binding_id
+                );
+            }
+            Some(fault) => {
+                assert_eq!(code, StatusCode::INTERNAL_SERVER_ERROR);
+                assert_eq!(
+                    body["error"],
+                    if fault == RuntimeOutcomeFault::LocalRegistration {
+                        "runtime_registration_saved_local_registration_failed"
+                    } else {
+                        "runtime_registration_saved_observation_unavailable"
+                    }
+                );
+                assert!(body.get("management").is_none());
+                assert!(
+                    !body
+                        .to_string()
+                        .contains("synthetic Runtime outcome boundary failure")
+                );
+            }
+        }
+    }
 }

@@ -9,6 +9,7 @@ import {
 import type { PageLoad } from "./$types";
 
 export const load = ({ fetch, params, parent }: Parameters<PageLoad>[0]) => {
+  const listReadStarted = performance.now();
   const workspaceId = params.workspaceId;
   const runtimes = parent().then(() =>
     loadRuntimeJson(
@@ -48,6 +49,8 @@ export const load = ({ fetch, params, parent }: Parameters<PageLoad>[0]) => {
   );
   return {
     deferredRuntimeSigningDenial,
+    deferredRuntimeManagementDenial: deferredRuntimeSigningDenial,
+    listReadStarted,
     deferredPage: settle(
       Promise.all([runtimes, signingIdentity]).then(([runtimes, identity]) => ({
         signingAccessLost: isSigningAccessDenial(identity.status) ||

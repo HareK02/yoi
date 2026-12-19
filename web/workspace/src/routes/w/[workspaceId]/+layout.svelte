@@ -24,12 +24,14 @@
   import '#lib/workspace/styles/workers.css';
   import type { LayoutProps } from './$types';
 
+  import { provideRuntimeManagementScope } from '#lib/workspace/settings/runtime-management-visit.svelte.ts';
   import { provideRuntimeSigningScope } from '#lib/workspace/settings/runtime-signing.svelte.ts';
   import { observeDeferred } from '#lib/workspace/navigation/observe-deferred.svelte.ts';
   import { invalidateAll } from '$app/navigation';
 
   let { data, children, params }: LayoutProps = $props();
-  provideRuntimeSigningScope(() => data.deferredWorkspaceSettingsAccess);
+  const management = provideRuntimeManagementScope(() => data.deferredRuntimeManagementAccess);
+  provideRuntimeSigningScope(() => data.deferredWorkspaceSettingsAccess, () => management.visit?.deny());
   const loaded = observeDeferred(() => data.deferredWorkspace, () => params.workspaceId);
   const workspace = $derived(loaded.data?.workspace ?? null);
   const workspaceError = $derived(loaded.failure?.message ?? null);

@@ -172,6 +172,12 @@ fn enrollment_retains_binding_and_connection_test_observation() {
         }
     });
     assert_closed_roundtrip::<RuntimeEnrollment>(approved.clone());
+    let mut partial = approved.clone();
+    partial["connection_test"] = json!(null);
+    partial["follow_up"] = json!("binding_observation_unavailable");
+    assert_closed_roundtrip::<RuntimeEnrollment>(partial.clone());
+    partial["follow_up"] = json!("unspecified_follow_up");
+    assert!(serde_json::from_value::<RuntimeEnrollment>(partial).is_err());
     let mut unknown = approved;
     unknown["connection_test"]["unexpected"] = json!(true);
     assert!(serde_json::from_value::<RuntimeEnrollment>(unknown).is_err());

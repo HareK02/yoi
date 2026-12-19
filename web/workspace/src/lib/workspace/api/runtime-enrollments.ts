@@ -10,13 +10,38 @@ export type {
   RuntimeEnrollmentDecision,
   RuntimeEnrollmentListResponse,
 } from "#lib/generated/runtime-api.ts";
-import { readBoundedJson, workspaceApiPath } from "./http.ts";
-import { parseRuntimeConnectionTestResponse } from "./runtime-connection.ts";
+import { parseUnambiguousJson } from "#lib/workspace/failure/receive.ts";
 import { runtimeControlHttpError } from "#lib/workspace/failure/runtime-control.ts";
+import { readBoundedJson, readBoundedText, workspaceApiPath } from "./http.ts";
+import { parseRuntimeConnectionTestResponse } from "./runtime-connection.ts";
 
 const MAX_RESPONSE_BYTES = 512 * 1024;
+const MAX_CONFLICT_RESPONSE_BYTES = 4096;
 const MAX_ITEMS = 100;
 const encoder = new TextEncoder();
+
+export class RuntimeEnrollmentAccessDenied extends Error {
+  constructor(readonly status: 401 | 403) {
+    super(
+      "Runtime enrollment access denied. Managing enrollments requires Workspace owner permission.",
+    );
+  }
+}
+
+const decisionConflicts = {
+  fingerprint_in_use:
+    "Enrollment decision rejected: this Runtime key fingerprint is already in use.",
+  stale_binding:
+    "Enrollment decision rejected: the Runtime binding has changed.",
+} as const;
+
+export class RuntimeEnrollmentDecisionConflict extends Error {
+  readonly status = 409;
+
+  constructor(readonly code: keyof typeof decisionConflicts) {
+    super(decisionConflicts[code]);
+  }
+}
 
 function invalid(): never {
   throw new Error(
@@ -62,6 +87,7 @@ export function parseRuntimeEnrollment(
   keys(item, ["enrollment_id", "intent", "state", "binding_current"], [
     "binding_id",
     "connection_test",
+    "follow_up",
   ]);
   const intent = record(item.intent);
   keys(intent, [
@@ -93,6 +119,14 @@ export function parseRuntimeEnrollment(
       connectionTest.binding_id !== bindingId ||
       connectionTest.runtime_id !== bundle.identity_id || !item.binding_current)
   ) invalid();
+  const followUp = item.follow_up;
+  if (
+    followUp != null &&
+    (item.state !== "approved" || !item.binding_current || connectionTest ||
+      (followUp !== "binding_observation_unavailable" &&
+        followUp !== "local_registration_failed" &&
+        followUp !== "connection_observation_unavailable"))
+  ) invalid();
   return {
     enrollment_id: text(item.enrollment_id),
     intent: {
@@ -110,6 +144,7 @@ export function parseRuntimeEnrollment(
     binding_id: bindingId,
     binding_current: item.binding_current,
     connection_test: connectionTest,
+    ...(followUp == null ? {} : { follow_up: followUp }),
   };
 }
 
@@ -132,22 +167,50 @@ export function parseRuntimeEnrollmentList(
   return { items };
 }
 
-async function receive(response: Response): Promise<unknown> {
-  if (
-    !response.ok &&
-    response.headers.get("content-type")?.includes("application/problem+json")
-  ) throw await runtimeControlHttpError(response);
-  const payload = await readBoundedJson(response, MAX_RESPONSE_BYTES);
-  if (!response.ok) {
-    // 既存管理APIのbounded説明だけを表示し、raw HTTP bodyは画面へ出さない。
-    const body = record(payload);
-    throw new Error(
-      typeof body.message === "string"
-        ? text(body.message, 1024)
-        : `Runtime enrollment request failed (HTTP ${response.status}).`,
-    );
+async function receive(
+  response: Response,
+  operation: "list" | "decision",
+): Promise<unknown> {
+  if (response.ok) {
+    return operation === "decision"
+      ? parseUnambiguousJson(
+        await readBoundedText(response, MAX_RESPONSE_BYTES),
+      )
+      : readBoundedJson(response, MAX_RESPONSE_BYTES);
   }
-  return payload;
+
+  const { status } = response;
+  // Do not wait for a denial body before withholding enrollment details.
+  if (status === 401 || status === 403) {
+    void response.body?.cancel().catch(() => {});
+    throw new RuntimeEnrollmentAccessDenied(status);
+  }
+  const media = response.headers.get("content-type")?.split(";")[0]?.trim()
+    .toLowerCase();
+  if (
+    operation === "decision" && status === 409 && media === "application/json"
+  ) {
+    // This route's pre-commit binding conflicts are legacy JSON with no diagnostics.
+    // Validate the closed envelope, but never carry its explanation into the UI.
+    const body = record(parseUnambiguousJson(
+      await readBoundedText(response, MAX_CONFLICT_RESPONSE_BYTES, 5000),
+    ));
+    keys(body, ["error", "message", "diagnostics"]);
+    if (
+      !text(body.message, 1024).trim() || !Array.isArray(body.diagnostics) ||
+      body.diagnostics.length !== 0
+    ) invalid();
+    if (body.error === "fingerprint_in_use" || body.error === "stale_binding") {
+      throw new RuntimeEnrollmentDecisionConflict(body.error);
+    }
+  } else if (media === "application/problem+json") {
+    // Preserve only the shared, validated public failure contract. A Problem
+    // describes the failure response, not whether the decision was saved.
+    throw await runtimeControlHttpError(response);
+  } else {
+    void response.body?.cancel().catch(() => {});
+  }
+  throw new Error(`Runtime enrollment request failed (HTTP ${status}).`);
 }
 
 export async function listRuntimeEnrollments(
@@ -157,8 +220,10 @@ export async function listRuntimeEnrollments(
   return parseRuntimeEnrollmentList(
     await receive(
       await fetchImpl(workspaceApiPath(workspaceId, "/runtime-enrollments"), {
+        cache: "no-store",
         signal: AbortSignal.timeout(15000),
       }),
+      "list",
     ),
     workspaceId,
   );
@@ -176,12 +241,27 @@ function sameIntent(
     a.public_bundle.public_key === b.public_bundle.public_key;
 }
 
+type TerminalRuntimeEnrollment = RuntimeEnrollment & {
+  state: Exclude<RuntimeEnrollment["state"], "pending">;
+};
+
+// A matching state does not tell us whether this POST or a competing decision saved it.
+export type RuntimeEnrollmentDecisionResult =
+  | {
+    kind: "requested_state";
+    enrollment: TerminalRuntimeEnrollment & { state: "approved" | "rejected" };
+  }
+  | {
+    kind: "already_terminal";
+    enrollment: TerminalRuntimeEnrollment;
+  };
+
 export async function decideRuntimeEnrollment(
   workspaceId: string,
   observed: RuntimeEnrollment,
   decision: RuntimeEnrollmentDecision,
   fetchImpl: typeof fetch = fetch,
-): Promise<RuntimeEnrollment> {
+): Promise<RuntimeEnrollmentDecisionResult> {
   if (
     observed.state !== "pending" ||
     observed.intent.workspace_id !== workspaceId ||
@@ -205,14 +285,17 @@ export async function decideRuntimeEnrollment(
           signal: AbortSignal.timeout(15000),
         },
       ),
+      "decision",
     ),
     workspaceId,
   );
-  // 応答が別の申請やidentityへすり替わっても成功表示へ進まない。
+  const { state } = result;
+  // A different terminal state is authoritative only for the exact reviewed intent.
   if (
     result.enrollment_id !== observed.enrollment_id ||
-    !sameIntent(result.intent, observed.intent) ||
-    result.state !== (decision === "approve" ? "approved" : "rejected")
+    !sameIntent(result.intent, observed.intent) || state === "pending"
   ) invalid();
-  return result;
+  return state === (decision === "approve" ? "approved" : "rejected")
+    ? { kind: "requested_state", enrollment: { ...result, state } }
+    : { kind: "already_terminal", enrollment: { ...result, state } };
 }

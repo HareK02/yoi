@@ -2346,6 +2346,8 @@ pub struct WorkspaceApi {
     #[cfg(test)]
     ticket_edit_before_read: Option<fn(&WorkspaceApi)>,
     #[cfg(test)]
+    runtime_outcome_fault: Option<RuntimeOutcomeFault>,
+    #[cfg(test)]
     journal_before_effect: Option<Arc<dyn Fn(&str) + Send + Sync>>,
     #[cfg(test)]
     memory_before_effect: Option<Arc<dyn Fn(&str) + Send + Sync>>,
@@ -5934,6 +5936,8 @@ impl WorkspaceApi {
             plugin_https_transport: None,
             #[cfg(test)]
             ticket_edit_before_read: None,
+            #[cfg(test)]
+            runtime_outcome_fault: None,
             #[cfg(test)]
             journal_before_effect: None,
             #[cfg(test)]
@@ -12995,7 +12999,7 @@ impl server_api::ServerApi for ServerApiContractService {
         // workflow rather than attempting nested admission to the same lane.
         run_host_workflow(api.host_executors.host()?, async move {
             let now = Utc::now().to_rfc3339();
-            if let Err(error) = api
+            let revoked = match api
                 .store
                 .revoke_workspace_runtime_binding_key(
                     &workspace_id,
@@ -13006,6 +13010,8 @@ impl server_api::ServerApi for ServerApiContractService {
                 )
                 .await
             {
+                Ok((_, binding)) => binding,
+                Err(error) => {
                 let kind = match error {
                     Error::RuntimeBindingIdConflict { .. } => {
                         Some(server_api::RuntimeTrustConflictKind::StaleBinding)
@@ -13016,17 +13022,18 @@ impl server_api::ServerApi for ServerApiContractService {
                     _ => None,
                 };
                 if let Some(kind) = kind {
-                    let current = api
-                        .store
-                        .get_workspace_runtime_binding(&workspace_id, &runtime_id)
-                        .await
-                        .map_err(|error| map_error(ApiError::from(error)))?;
+                    // A follow-up read can only supplement this already known refusal.
+                    let current = async {
+                        #[cfg(test)]
+                        api.runtime_outcome_checkpoint(RuntimeOutcomeFault::ConflictObservation)?;
+                        api.store.get_workspace_runtime_binding(&workspace_id, &runtime_id).await
+                    }.await.ok().flatten();
                     return Err(server_api::RuntimeManagementApiError::trust_conflict(
                         server_api::RuntimeTrustConflictResponse {
                             error: kind,
                             message: match kind {
                                 server_api::RuntimeTrustConflictKind::StaleBinding => {
-                                    "the Runtime trust binding changed; reload before retrying".to_string()
+                                    "the Runtime trust binding changed; inspect current trust before making a new change".to_string()
                                 }
                                 server_api::RuntimeTrustConflictKind::FingerprintInUse => {
                                     "the public key is already bound to another Runtime in this Workspace".to_string()
@@ -13040,16 +13047,30 @@ impl server_api::ServerApi for ServerApiContractService {
                     ));
                 }
                 return Err(map_error(ApiError::from(error)));
-            }
+                }
+            };
             api.runtime_binding_expectations
                 .write()
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .remove(&(workspace_id.clone(), runtime_id.clone()));
             api.runtime_subscription_broker
                 .unregister_runtime(&runtime_id);
-            workspace_runtime_detail_on_host(&api, &workspace_id, &runtime_id)
+            let observation_failed = || map_error(ApiError::from(Error::from(
+                crate::RuntimeMutationFollowUpFailure::RevocationObservation,
+            )));
+            #[cfg(test)]
+            api.runtime_outcome_checkpoint(RuntimeOutcomeFault::RevocationDetail)
+                .map_err(|_| observation_failed())?;
+            let detail = workspace_runtime_detail_on_host(&api, &workspace_id, &runtime_id)
                 .await
-                .map_err(map_error)
+                .map_err(|_| observation_failed())?;
+            if detail.trust_key.binding_id.as_deref() != Some(revoked.binding_id.as_str())
+                || detail.trust_key.status != RuntimeTrustKeyStatus::Revoked
+                || !resource_observes_binding(&detail.runtime, &revoked)
+            {
+                return Err(observation_failed());
+            }
+            Ok(detail)
         })
         .await
     }
@@ -33586,6 +33607,29 @@ async fn scan_runtime_registration_workers(api: &WorkspaceApi, runtime_id: &str)
     }).await
 }
 
+#[cfg(test)]
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum RuntimeOutcomeFault {
+    EnrollmentBindingRead,
+    EnrollmentStatusObservation,
+    LocalRegistration,
+    RegistrationResource,
+    ConflictObservation,
+    RevocationDetail,
+}
+
+#[cfg(test)]
+impl WorkspaceApi {
+    fn runtime_outcome_checkpoint(&self, point: RuntimeOutcomeFault) -> Result<()> {
+        if self.runtime_outcome_fault == Some(point) {
+            return Err(Error::Store(
+                "synthetic Runtime outcome boundary failure".into(),
+            ));
+        }
+        Ok(())
+    }
+}
+
 fn publish_workspace_runtime_binding(
     api: &WorkspaceApi,
     binding: WorkspaceRuntimeBinding,
@@ -33599,6 +33643,8 @@ fn publish_workspace_runtime_binding(
         );
     api.runtime_subscription_broker
         .unregister_runtime(&binding.runtime_id);
+    #[cfg(test)]
+    api.runtime_outcome_checkpoint(RuntimeOutcomeFault::LocalRegistration)?;
     api.register_workspace_runtime_binding(binding)
 }
 
@@ -33681,16 +33727,25 @@ async fn create_remote_runtime(
                 &actor.account_id,
             )
             .await?;
-        publish_workspace_runtime_binding(&mutation_api, binding)?;
+        publish_workspace_runtime_binding(&mutation_api, binding.clone())
+            .map_err(|_| Error::from(crate::RuntimeMutationFollowUpFailure::LocalRegistration))?;
+        let observation_failed = crate::RuntimeMutationFollowUpFailure::RegistrationObservation;
+        #[cfg(test)]
+        mutation_api
+            .runtime_outcome_checkpoint(RuntimeOutcomeFault::RegistrationResource)
+            .map_err(|_| {
+                Error::from(crate::RuntimeMutationFollowUpFailure::RegistrationObservation)
+            })?;
         let resource = workspace_runtime_resources_response_on_host(
             &mutation_api,
             mutation_api.workspace_id(),
         )
-        .await?
+        .await
+        .map_err(|_| Error::from(crate::RuntimeMutationFollowUpFailure::RegistrationObservation))?
         .items
         .into_iter()
-        .find(|resource| resource.runtime.runtime_id == runtime_id)
-        .ok_or_else(|| Error::UnknownRuntime(runtime_id.clone()))?;
+        .find(|resource| resource_observes_binding(resource, &binding))
+        .ok_or_else(|| Error::from(observation_failed))?;
         Ok::<_, ApiError>((mutation, resource))
     })
     .await?;
@@ -36839,6 +36894,21 @@ async fn workspace_runtime_resources_response_on_host(
     })
 }
 
+fn resource_observes_binding(
+    resource: &WorkspaceRuntimeResource,
+    binding: &WorkspaceRuntimeBinding,
+) -> bool {
+    resource.runtime.runtime_id == binding.runtime_id
+        && resource
+            .management
+            .binding
+            .as_ref()
+            .is_some_and(|observed| {
+                observed.binding_id == binding.binding_id
+                    && observed.revoked_at == binding.revoked_at
+            })
+}
+
 fn runtime_binding_summary(binding: &WorkspaceRuntimeBinding) -> WorkspaceRuntimeBindingSummary {
     WorkspaceRuntimeBindingSummary {
         binding_id: binding.binding_id.clone(),
@@ -39712,6 +39782,15 @@ impl ApiError {
                 Error::WorkdirOccupied { .. } => "workdir_occupied",
                 Error::RuntimeBindingIdConflict { .. } => "stale_binding",
                 Error::RuntimeBindingFingerprintConflict { .. } => "fingerprint_in_use",
+                Error::RuntimeMutationFollowUp(
+                    crate::RuntimeMutationFollowUpFailure::LocalRegistration,
+                ) => "runtime_registration_saved_local_registration_failed",
+                Error::RuntimeMutationFollowUp(
+                    crate::RuntimeMutationFollowUpFailure::RegistrationObservation,
+                ) => "runtime_registration_saved_observation_unavailable",
+                Error::RuntimeMutationFollowUp(
+                    crate::RuntimeMutationFollowUpFailure::RevocationObservation,
+                ) => "runtime_revocation_confirmed_observation_unavailable",
                 _ => status.canonical_reason().unwrap_or("error"),
             },
             message,
@@ -39975,6 +40054,12 @@ fn api_error_response_message(error: &Error) -> String {
         }
         Error::RuntimeOperationFailed { code, message, .. } => {
             format!("{code}: {}", sanitize_backend_error(message))
+        }
+        Error::RuntimeBindingIdConflict { .. } => {
+            "the Runtime trust binding changed; inspect current trust before making a new change".into()
+        }
+        Error::RuntimeBindingFingerprintConflict { .. } => {
+            "the public key is already bound to another Runtime in this Workspace".into()
         }
         _ => sanitize_backend_error(&error.to_string()),
     }

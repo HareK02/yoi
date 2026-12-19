@@ -33,6 +33,7 @@ export interface RuntimeSigningScope {
 /** Volatile result for this visit, above the Workspace's error/retry boundary. */
 export function provideRuntimeSigningScope(
   readWorkspaceAccess: () => Promise<boolean | null>,
+  onOwnerDenial: () => void,
 ): void {
   let attempt = $state.raw<RuntimeSigningAttempt | null>(null);
   let workspaceAccess = $state<boolean | null>(null);
@@ -102,6 +103,7 @@ export function provideRuntimeSigningScope(
         deniedRead = readWorkspaceAccess();
         workspaceAccess = false;
         attempt = null;
+        onOwnerDenial();
       },
     );
   });
