@@ -524,8 +524,8 @@ function assertThrows(fn: () => unknown) {
 }
 
 Deno.test("default jobs bound suite pressure independently of explicit CLI concurrency", () => {
-  assert(defaultJobs(24) === 12);
-  assert(defaultJobs(128) === 12);
+  assert(defaultJobs(24) === 16);
+  assert(defaultJobs(128) === 16);
   assert(defaultJobs(23) === 8);
   assert(defaultJobs(12) === 8);
   assert(defaultJobs(6) === 8);
@@ -533,6 +533,7 @@ Deno.test("default jobs bound suite pressure independently of explicit CLI concu
   assert(defaultJobs(1) === 2);
   assert(defaultJobs(0) === 1);
   assert(parseOptions([]).jobs === defaultJobs());
+  assert(parseOptions(["--jobs", "12"]).jobs === 12);
   assert(parseOptions(["--jobs", "64"]).jobs === 64);
   assert(parseOptions(["--jobs", "1"]).jobs === 1);
   for (
@@ -680,21 +681,23 @@ Deno.test("global runtime-path packages serialize every normal target without lo
         args: [],
         cwd: "/pkg",
       };
-      const caseBudget = pkg === "yoi-workspace-server" ? 16 : 36;
-      for (
-        const count of [0, 1, 16, 17, 32, 36, 37, 59, 72, 73, 1135, 1716, 2000]
-      ) {
+      const caseBudget = pkg === "yoi-workspace-server" ? 8 : 36;
+      const counts = [0, 1, 8, 9, 16, 17, 32, 36, 37, 59, 72, 73];
+      for (const count of [...counts, 1135, 1716, 2000]) {
         const names = listedNames(count);
         const shards = shardRustCommand(task, names);
         assert(
           shards.flatMap((shard) => shard.selectedNames).sort().join() ===
             [...names].sort().join(),
         );
+        assert(shards.length === Math.max(1, Math.ceil(count / caseBudget)));
         for (const shard of shards) {
           const args = shard.task.args;
           assert(args[args.indexOf("--test-threads") + 1] === "1");
-          assert(shard.selectedNames.length <= caseBudget);
-          assert(shards.length === Math.max(1, Math.ceil(count / caseBudget)));
+          const size = shard.selectedNames.length;
+          assert(size <= caseBudget);
+          assert(size >= Math.floor(count / shards.length));
+          assert(size <= Math.ceil(count / shards.length));
           if (count > caseBudget) {
             assert(args[0] === "--exact");
             assert(args.slice(3).join() === shard.selectedNames.join());

@@ -20,6 +20,10 @@ pub(super) struct RestoreContinuations {
     owners: Mutex<HashMap<Key, Arc<Continuation>>>,
     #[cfg(test)]
     paused: std::sync::atomic::AtomicBool,
+    #[cfg(all(test, feature = "fs-store"))]
+    attempt_observer: std::sync::OnceLock<
+        std::sync::mpsc::Sender<(WorkerLifecycleOperationId, RuntimeWorkerRestoreResult)>,
+    >,
     #[cfg(test)]
     pub(super) terminal_receipt_gate:
         Mutex<Option<crate::execution::RestoreTestGate<WorkerLifecycleOperationId>>>,
@@ -203,6 +207,17 @@ impl Runtime {
                 .swap(true, std::sync::atomic::Ordering::AcqRel)
         );
         ContinuationPause(self.restore_continuations.clone())
+    }
+
+    // Observe the actual result before the driver reduces it to a scheduling
+    // decision. A terminal receipt alone cannot prove a failed write occurred.
+    #[cfg(all(test, feature = "fs-store"))]
+    pub(crate) fn test_observe_restore_attempts(
+        &self,
+    ) -> std::sync::mpsc::Receiver<(WorkerLifecycleOperationId, RuntimeWorkerRestoreResult)> {
+        let (tx, rx) = std::sync::mpsc::channel();
+        self.restore_continuations.attempt_observer.set(tx).unwrap();
+        rx
     }
 
     #[cfg(test)]
@@ -420,6 +435,10 @@ impl Runtime {
             Some(_) => {}
         }
         let result = self.restore_admitted_worker_under_lock(worker_ref, pending.mode)?;
+        #[cfg(all(test, feature = "fs-store"))]
+        if let Some(observer) = self.restore_continuations.attempt_observer.get() {
+            let _ = observer.send((operation, result.clone()));
+        }
         if backend.restore_recovery_disposition(operation, worker_ref)
             == Some(RestoreRecoveryDisposition::InFlight)
         {

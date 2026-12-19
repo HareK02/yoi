@@ -1,10 +1,22 @@
-//! Failure-only projection shared by the Server fixture and lightweight protocol tests.
-//!
-//! This observes a retained snapshot after the original timeout; it never decides
-//! delivery, model processing, authorization, or the outcome of the original case.
+//! Retained history assertion and separate, failure-only diagnostics for the MR fixture.
+//! Neither is evidence of model processing or authorization.
 use protocol::{SessionSnapshot, SessionSnapshotEntryData};
 use serde::Serialize;
 use uuid::Uuid;
+
+/// Match both projections of the same committed Subject notification. A raw
+/// receipt alone, or an unrelated wrapper mentioning this ID, is insufficient.
+pub(crate) fn has_committed_notice(snapshot: &SessionSnapshot, notice: &str) -> bool {
+    snapshot.entries.iter().any(|entry| {
+        matches!(
+            &entry.data,
+            SessionSnapshotEntryData::SystemItem { item_kind, content, data: Some(data) }
+                if item_kind == "notification" && content.contains(notice)
+                    && data.pointer("/presentation/message").and_then(serde_json::Value::as_str)
+                        .is_some_and(|message| message.contains(notice))
+        )
+    })
+}
 
 pub(crate) const PREFIX: &str = "MR notice failure checkpoint: ";
 const ENTRY_CAP: usize = 16;
@@ -183,6 +195,27 @@ pub(crate) fn project_worker(
         matching_entries: Some(entries),
         matching_count: Some(count),
     })
+}
+
+/// Reads and emits only after the caller's original delivery wait failed.
+/// The borrowed result is neither consumed nor rendered; the caller keeps its assertion.
+pub(crate) fn emit_on_delivery_failure<T, E, W: ?Sized>(
+    delivered: &Result<T, E>,
+    notice: &str,
+    workers: [&W; 2],
+    mut read: impl FnMut(Role, &W) -> Result<WorkerCheckpoint, Invalid>,
+    emit: impl FnOnce(String),
+) {
+    if delivered.is_ok() {
+        return;
+    }
+    let checkpoints = [(Role::Subject, workers[0]), (Role::MrWorker, workers[1])]
+        .map(|(role, worker)| read(role, worker));
+    let checkpoint = project_checkpoint(notice, checkpoints);
+    emit(format!(
+        "{PREFIX}{}",
+        serde_json::to_string(&checkpoint).unwrap()
+    ));
 }
 
 pub(crate) fn project_checkpoint(

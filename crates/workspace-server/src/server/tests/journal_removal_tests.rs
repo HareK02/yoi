@@ -372,7 +372,9 @@ impl RemovalFixture {
         let preparation = if config.database_path.exists() {
             WorkspaceDatabasePreparation::Startup
         } else {
-            WorkspaceDatabasePreparation::PreparedFixture
+            WorkspaceDatabasePreparation::PreparedFixture(
+                crate::store::FixtureCatalog::new(&config.database_path).unwrap(),
+            )
         };
         if let Some(parent) = config.database_path.parent() {
             fs::create_dir_all(parent).unwrap();

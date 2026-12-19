@@ -269,3 +269,44 @@ Linux/24CPU/約62GiB、Rust1.99.1/Cargo1.99.0/Deno2.9.8/Node24.22.2。初期load
 RUST-X1の一部（workdir 8binary/210名）とX3/X4のstreaming/取消・待機比較は増えたが、46通常package全体の全名/保証/phase/主コスト/全体wallは残る。RUST-L/M/J/I/V/R/Pの領域全体は未完、DOC-Xもworkdirの0登録以外は未確認。固定64段階のchecked10/54未完＋24X未完、新ID/分母増分0を維持する。今回codeにはfresh独立reviewが必要であり、旧Web MRの承認は流用しない。
 
 記録検証は新規実行した。追記直前snapshot tree `2249388bdea8413810dac0c0d69f27bda79d8386`でNodeの121相対link/64固定checked10/24X、旧32run64raw/1916名/45+15+1hash・Rust元106行不変、38 invocation/78process/156raw hash・210名/8binary・4除外/期待101・driver hash照合が全exit0（0.050秒/新記録照合0.033秒）。命名CLI634matching/未承認0/stale0がexit0/0.285秒、diff check成功。初回は末尾空行3fileをdiff checkが拒否したため除去して再確認した。通常testの失敗ではない。ログ: `/bash-output/01a2249a-250b-75c1-8e9a-892501a10fac/{stdout,stderr}`（新記録hash照合含む）、`01a2249a-67f5-7d20-89fc-c583769d801b/{stdout,stderr}`（snapshot/修正後diff/命名）。
+
+## RUST-X4：consumer前後の所有DB照合（2026-12-16）
+
+**Serverの重い2件直列で約10.3%短縮。並列4で明瞭な差はなく、標準全体ではむしろ約1.9%長い。** 以下は同一Workdirでの観測で、並列時の負荷を固定できず全体の変化の原因は未確定。固定IDのM/Jの部分証拠であり、Journal・Plugin・migration等を含む問い全体は未完。[意味レビューと採用履歴](develop-integration-bi.md#br以降の対応2026-12-16)とは別集計。
+
+| RUST-X4の判断 | 対象と根拠 |
+|---|---|
+| 不採用 | [#234のschema template拡張](../t921-catalog-20261216.md)は6件の直列ABBAで58.48→56.96→55.83→55.91秒。順序の影響と区別できず撤回。 |
+| 採用済み | 同報告の1 lookup内のopen統合（`b8fb7529c`）。今回はこれをAとし、前回の短縮は足さない。 |
+| 今回の局所採用候補 | `c7b70fc10`。1回の同期consumerを囲むlease内でのみ、2回開いていた所有DBの接続を共用。SQLの結果は共用しない。対象は通常の `FeatureDatabase` 経路で特別なrunner指定は不要。 |
+
+### 比較の範囲
+
+前回の段階診断で編集待ちやイベント処理にも所有DBのopenが反復したため、同じServer libのshard 96・103の各selectedNames[9]（2 Subject編集、公開拒否後の復旧）を比較。Aは保存済み `b8fb7529c` binary、Bは `932db9f07` 相当（Aからのdiff SHA256 `3fe9313e6421321b45f8e6f40885773af09c556c20d99d7b713b3660594c0669`、`c7b70fc10` からは台帳のみ）。通常inventoryのtaskを `tools/test.ts` の隔離とexecuteで実行。1 thread、180秒、同じ25ms stdout観測あり。下表はprocess時間（秒）であり、内部段階の推定値ではない。いずれも全名成功。
+
+| 直列順 | 96.9 | 103.9 | 合計 |
+|---|---:|---:|---:|
+| A1 | 33.533 | 27.459 | 60.992 |
+| B1 | 27.329 | 26.027 | 53.356 |
+| A2 | 30.930 | 27.678 | 58.608 |
+| B2 | 28.222 | 25.725 | 53.947 |
+
+合計平均59.800→53.652秒。別途57/96/56/103各16件を4並列で実行した最長processはABBAで78.310→74.679→73.717→73.682秒。A2とB2はほぼ同じ。重い2件の短縮を64件や全体の短縮とはしない。ローカル証拠は `target/x4.ts`、`target/measure/x4{a,b,sa,sb}{1,2}/` のcases.json・stdoutと `target/x4*.meta`。
+
+### 保証と途中の失敗
+
+- 所有DBに読取transactionを残さず前後でlegacy fence・削除記録・currentかつcompletedの所有記録と実DBを検証。所有DBのpathのdevice/inodeも両側で確認。`consumer_rechecks_owner_receipt_and_catalog_path_after_success` は操作中の別接続からのcurrent解除と所有DB置換を各々 `OutcomeUnknown` と照合。既存の削除fence、明示guard、別process競合も維持。任意の外部改変に対する原子的なpath固定を主張しない。
+- `cargo test -p feature-storage` 初回57成功・1失敗（`explicit_guard_pins_short_decision_without_holding_connection_or_sqlite_transaction` の解放直後にWouldBlock）。`target/x4lock.c` でfork後exec前の子がCLOEXEC付きlockを一時保持できることを実証。当該失敗の直接因果は未確定。別試験の子のspawn区間とこの即時解放試験だけを相互排他にした後58成功。親子の競合自体は直列化しない。
+- B通常実行では `expired_external_provider_recovers_same_cleanup_after_durable_release` の再接続がUnknown。自動切断通知で「モデル呼出しなし」を仮定したfixtureがpanic。A単独の `--nocapture` でも内部panicを再現（テスト自体は成功。Unknownまでの再現ではない）。`e92ba4235` で期限切れのときだけ1回応答し、当該aliasの切断文言が1件届くことを再接続前に検証。実Runtime・解放・再接続判定は維持。単独9.818秒成功、通常でも成功。根拠は `target/x4full.err` と `target/measure/diagx4{notify,fixed}/`。
+
+### 通常実行
+
+Linux、rustc 1.99.1、Deno 2.9.8、既定features、通常cache、offline、wrapper/incrementalなし、dev/test debug=0、test strip=symbols、Cargo jobs8。`env -u LD_LIBRARY_PATH deno task test`、12枠。各行は `target/normal-tests/2026-12-16T...` のUTC開始とsummary.json（秒）。Aは#235の再利用、B・修正後は新規。B準備 `cargo test --workspace --exclude yoi-e2e --no-run --message-format=json` 416.681秒、修正時の同 `--lib` 準備335.547秒は別枠。再compileの費用を含めた正味短縮も確認できない。
+
+| source / 開始 | build | 列挙 | doc準備 | 実行 | wall | 成功/失敗 |
+|---|---:|---:|---:|---:|---:|---:|
+| A 04:56:26 | 0.860 | 0.714 | 0.755 | 760.898 | 763.295 | 434/0 |
+| B 06:16:11 | 0.593 | 0.853 | 186.876 | 788.968 | 977.368 | 433/1 |
+| `e92ba4235` 06:40:35 | 1.275 | 0.813 | 0.815 | 774.466 | 777.446 | 434/0 |
+
+最後の2行は同一選択。Aの全名に上記所有DB負例1件だけを追加。修正後はRust 140 binary・429 shard（8864成功、0失敗、58 ignored）、doc 13成功・21 ignored、Web unit/component・UX unit・tools unit成功。列挙と選択、実行ログ、inventoryRefを照合、欠落・重複・timeout・取消なし。明示E2Eは対象外。Rust延べ9130.9秒中Server lib 154本が7999.1秒（Aは7830.4秒）。並行分を含みwallではない。中でも57は99.858秒。1回の接続再利用だけではこの並列時の支配コストは残る。

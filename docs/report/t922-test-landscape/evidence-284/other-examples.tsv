@@ -1,0 +1,9 @@
+id	line	status	D_case_seconds	name
+314	97	ok	17.312373242	worker_backend::tests::sub_worker_runtime_recovery_tests::runtime_reopen_isolates_unreadable_spawned_child_and_preserves_parent_and_sibling
+393	42	ok	11.581940057	subjektiv::journal::tests::explicit_erase_retires_every_historical_body_across_job_history_pages
+370	49	ok	8.005809291	plugin::tests::consumer_identity_uses_host_entry_not_provider_call_or_live_batch
+464	65	ok	16.830195509	permissions::tests::subject_grant_listing_is_scoped_retained_ordered_and_fails_on_overflow
+485	69	ok	9.035107447	tool::tests::ticket_list_tool_default_and_max_limits_are_bounded
+509	127	ok	17.280340999	concurrent_open_serializes_the_conflict_snapshot_instead_of_upgrading_read_locks
+508	107	ok	9.615447303	tests::interrupted_full_permission_and_sync_failed_uploads_do_not_publish_metadata_or_receipt
+522	125	ok	9.611262185	identity_tests::review_r1_interrupted_copy_keeps_exact_source_and_blocks_competing_or_erased_source_reuse

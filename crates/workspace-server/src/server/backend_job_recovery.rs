@@ -47,6 +47,8 @@ pub(super) struct RecoveryOwners {
     #[cfg(test)]
     pub(super) cleanup_claimed_writer: tokio::sync::Notify,
     #[cfg(test)]
+    pub(super) cleanup_run_observations: Mutex<Option<tokio::sync::mpsc::Sender<bool>>>,
+    #[cfg(test)]
     pub(super) before_recovered_input_attestation: Mutex<Option<Box<dyn FnOnce() + Send>>>,
 }
 
