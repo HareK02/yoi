@@ -372,11 +372,8 @@ Deno.test("Runtime enrollment review preserves exact decisions, failure recovery
                 "Enrollment rejected. No binding was created.",
                 { exact: true },
               ).waitFor();
-              assertEquals(
-                await page.locator("#enrollments-heading").evaluate((element) =>
-                  element === document.activeElement
-                ),
-                true,
+              await page.waitForFunction(() =>
+                document.activeElement?.id === "enrollments-heading"
               );
               semanticEvidence.push({
                 stage: "decision-success",

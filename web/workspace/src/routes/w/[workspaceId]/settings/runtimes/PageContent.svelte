@@ -465,7 +465,7 @@
         receipts={scope.visit?.enrollments}
         ownsReceipts={() => !!scope.visit && management?.visit === scope.visit && !scope.visit.denied}
         onAccessDenied={() => withholdManagement(scope)}
-        onDecision={() => void refreshAfterDecision(scope)}
+        onDecision={() => refreshAfterDecision(scope)}
       />
     {/key}
   {/if}

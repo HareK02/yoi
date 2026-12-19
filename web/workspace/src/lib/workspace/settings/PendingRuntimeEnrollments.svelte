@@ -12,7 +12,7 @@
     workspaceId: string;
     hasAccess: () => boolean;
     onAccessDenied: () => void;
-    onDecision: () => void;
+    onDecision: () => void | Promise<void>;
     visible?: boolean;
     receipts?: ReturnType<typeof enrollmentReceipts>;
     ownsReceipts?: () => boolean;
@@ -197,13 +197,19 @@
         } : null,
       });
       if (!local()) return;
-      heading?.focus();
-      onDecision();
-      await refresh(id);
+      const previousHeading = heading;
+      previousHeading?.focus();
+      const hadFocus = previousHeading === document.activeElement;
+      await Promise.all([onDecision(), refresh(id)]);
+      await tick();
+      // The authority refresh can remove the section from the DOM. Restore only
+      // focus displaced by that refresh, not focus the user moved elsewhere.
+      if (hadFocus && local() && visible && heading !== previousHeading &&
+        document.activeElement === document.body) heading?.focus();
     } finally {
       // Only release our own reservation, even after Workspace A→B→A.
       store.release(operation);
-      if (local() && needsRefresh) {
+      if (local() && store.issue?.enrollmentId === operation.enrollmentId) {
         await tick();
         if (local()) refreshButton?.focus();
       }
