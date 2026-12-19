@@ -106,9 +106,12 @@
     }
   });
   // 表示中の通知の有無とは独立に、取得開始時の認証が失効した遅着詳細を除外する。
-  const authorityUnavailable = $derived(accessDenial !== null || ownerVisit?.detailDenied === true || incoming.runtimeDetailDenied || hiddenDetail === data || !sameSession(data) || inconsistent);
+  const trustAuthorityBarrier = $derived(ownerVisit?.trustAuthorityBarrier ?? null);
+  const trustAuthorityUnverified = $derived(trustAuthorityBarrier === 'checking' ||
+    (trustAuthorityBarrier !== null && data.readStarted <= trustAuthorityBarrier));
+  const authorityUnavailable = $derived(accessDenial !== null || ownerVisit?.detailDenied === true || trustAuthorityUnverified || incoming.runtimeDetailDenied || hiddenDetail === data || !sameSession(data) || inconsistent);
   const unavailable = $derived(authorityUnavailable || (trustReceipt !== null && !trustObservation));
-  const manageAllowed = $derived(ownerVisit !== null && management.ready && !accessDenial && !incoming.runtimeDetailDenied && incoming.workspace.permissions.manage_runtimes && data.workspace.permissions.manage_runtimes);
+  const manageAllowed = $derived(ownerVisit !== null && management.ready && !trustAuthorityUnverified && !accessDenial && !incoming.runtimeDetailDenied && incoming.workspace.permissions.manage_runtimes && data.workspace.permissions.manage_runtimes);
   const showTrustReceipt = $derived(trustReceipt !== null && !authorityUnavailable && manageAllowed);
   const visibleTrustRejection = $derived(trustRejection && !authorityUnavailable && manageAllowed &&
     sameScope(trustRejection.scope, incoming) && sameScope(trustRejection.scope, data) ? trustRejection : null);
@@ -418,17 +421,29 @@
     // A read-only response must be attributed to the sending visit even if
     // the old UI was destroyed. Never continue a positive projection for it.
     if (!accessLost && !canRenderWorkspace) return;
+    if (accessLost) {
+      write.owner.trustAuthorityBarrier = 'checking';
+      if (canRenderWorkspace) clearDetailAlert();
+    }
     const session = await loadWhoami(init.signal ?? undefined).catch((error: unknown) => {
       if (error instanceof AuthRequestError) denied(error.status);
       return null;
     });
     const render = currentResult(source);
     if (!write.current()) return;
-    const sameSender = session !== null && sameActor(source, session);
-    if (accessLost && sameSender) write.owner.deny();
+    if (!session) {
+      write.owner.trustAuthorityBarrier = performance.now();
+      if (render) clearDetailAlert();
+      return;
+    }
+    if (!sameActor(source, session)) {
+      // Retire the sender, not a replacement visit created by the new login.
+      write.owner.deny({ detail: true });
+      if (render) reportDetail('Your session changed. Reload the page.');
+      return;
+    }
+    if (accessLost) write.owner.deny();
     if (!render) return;
-    if (!session) return reportDetail('Could not verify Runtime management access. Reload the page.');
-    if (!sameSender) return reportDetail('Your session changed. Reload the page.');
     if (accessLost) reportDetail('Runtime management access is no longer available.');
     data = { ...source, workspace, readStarted, detailStarted: readStarted, runtimeDetail: detail, runtimeDetailError: null };
   }
@@ -825,7 +840,13 @@
     {/if}
   {/if}
 
-  {#if unavailable}
+  {#if trustAuthorityUnverified}
+    {#if trustAuthorityBarrier === 'checking'}
+      <p class="section-state" role="status">Verifying Runtime management access…</p>
+    {:else}
+      <p class="section-state error" role="alert">Could not verify Runtime management access. Reload the page.</p>
+    {/if}
+  {:else if unavailable}
     <!-- Do not present pre-mutation detail as current. -->
   {:else if data.runtimeDetailError}
     <p class="section-state error">{data.runtimeDetailError}</p>

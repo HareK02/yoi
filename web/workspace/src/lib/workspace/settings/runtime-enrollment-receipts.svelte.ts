@@ -53,8 +53,9 @@ export function enrollmentReceipts() {
       readBarrier = {};
     },
     observeRead(barrier: object, isPending: (enrollmentId: string) => boolean) {
-      // Only a successful list read started after the failed response can lift the block.
-      if (!refreshRequired || barrier !== readBarrier) return;
+      // Only reads started after the failed response can lift the block or refresh
+      // the pending observation. Neither can verify the earlier decision outcome.
+      if (barrier !== readBarrier) return;
       if (last?.kind === "unknown") {
         last = { ...last, pendingObservation: isPending(last.enrollmentId) ? "present" : "absent" };
       }

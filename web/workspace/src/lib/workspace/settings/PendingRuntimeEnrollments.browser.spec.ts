@@ -517,6 +517,65 @@ test("lost decision response preserves exact intent and blocks mutation until a 
   );
 });
 
+for (const remount of [false, true]) {
+  test(`later lists update B's pending observation without deciding it (remount=${remount})`, async () => {
+    const first = pending();
+    const second: RuntimeEnrollment = {
+      ...first,
+      enrollment_id: "enrollment-two",
+      intent: {
+        ...first.intent,
+        display_name: "Deploy Runtime",
+        public_bundle: { ...first.intent.public_bundle, identity_id: "runtime-two" },
+      },
+    };
+    const list = () => Response.json({ items: [first, second] });
+    const writes: string[] = [];
+    let reads = 0;
+    let pendingNow = true;
+    const fetcher = vi.fn<typeof fetch>().mockImplementation(async (input, init) => {
+      if (init?.method === "POST") {
+        writes.push(String(input));
+        if (writes.length === 1) return Response.json(approved());
+        throw new TypeError("response lost");
+      }
+      reads += 1;
+      return pendingNow ? list() : Response.json({ items: [] });
+    });
+    vi.stubGlobal("fetch", fetcher);
+    const { props } = visitOwner();
+    const original = render(PendingRuntimeEnrollments, props);
+    await screen.findByText("Build Runtime");
+    await fireEvent.click(screen.getAllByRole("button", { name: "Approve" })[0]);
+    await screen.findByText("Enrollment approved. Binding registered; connection not tested.");
+    await waitFor(() => expect(button("Approve").disabled).toBe(false));
+    await fireEvent.click(button("Approve"));
+    await screen.findByText(/Enrollment decision outcome is unknown/);
+    if (remount) {
+      original.unmount();
+      render(PendingRuntimeEnrollments, props);
+    } else {
+      await fireEvent.click(button("Refresh enrollments"));
+    }
+    await screen.findByText(/Review the enrollment before deciding again/);
+    await waitFor(() => expect(button("Approve").disabled).toBe(false));
+    pendingNow = false;
+    await fireEvent.click(button("Refresh enrollments"));
+    const absent = await screen.findByText(/Check CLI status for that enrollment/);
+    expect(absent.parentElement?.textContent).toContain("Runtime runtime-two · Enrollment enrollment-two:");
+    expect(screen.getByText("No pending Runtime enrollments.")).toBeTruthy();
+    expect(screen.queryByText(/Review the enrollment before deciding again/)).toBeNull();
+    expect(props.receipts.last).toMatchObject({ kind: "unknown", pendingObservation: "absent" });
+    expect(props.receipts.approvalFor("runtime-one")).toBeDefined();
+    expect(props.receipts.approvalFor("runtime-two")).toBeUndefined();
+    expect(writes).toEqual([
+      "/api/w/workspace-a/runtime-enrollments/enrollment-one/decision",
+      "/api/w/workspace-a/runtime-enrollments/enrollment-two/decision",
+    ]);
+    expect(reads).toBe(4);
+  });
+}
+
 function unrelatedInput() {
   const input = document.createElement("input");
   document.body.append(input);

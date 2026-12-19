@@ -53,12 +53,15 @@ export class RuntimeManagementVisit {
   enrollments = enrollmentReceipts();
   denied = $state(false);
   detailDenied = $state(false);
+  // A failed identity check is not a denial. Only a later route read can replace it.
+  trustAuthorityBarrier = $state<number | 'checking' | null>(null);
 
   constructor(readonly session: string, readonly workspaceId: string, readonly runtimeId?: string) {}
 
   deny({ detail = false } = {}) {
     this.denied = true;
     if (detail) this.detailDenied = true;
+    this.trustAuthorityBarrier = null;
     this.trust = null;
     this.registrations = new Map();
     this.enrollments.clear();
