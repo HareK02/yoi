@@ -246,6 +246,7 @@ Deno.test("Runtime trust distinguishes conflict and fresh reads", async () => {
       );
       const hold = Promise.withResolvers<void>();
       const earlier = Promise.withResolvers<void>();
+      const conflictRecheckStarted = Promise.withResolvers<void>();
       const writes: string[] = [];
       const replace = scenario === "parent-fingerprint" ||
         scenario === "earlier-replace" ||
@@ -470,11 +471,18 @@ Deno.test("Runtime trust distinguishes conflict and fresh reads", async () => {
           json.trust_key.fingerprint = fingerprint;
           return route.fulfill({ json });
         }
-        if (read === 2 && conflictReadRace) {
-          await hold.promise;
-          return route.fulfill({ status: conflictReadDenied ? 403 : 503, body: "PRIVATE recheck" });
+        if (conflictReadRace) {
+          if (read === 2) {
+            conflictRecheckStarted.resolve();
+            await hold.promise;
+            return route.fulfill({
+              status: conflictReadDenied ? 403 : 503,
+              body: "PRIVATE recheck",
+            });
+          }
+          return route.fulfill({ json });
         }
-        if (read > (savedAfterFault ? 3 : conflictReadRace ? 4 : 2) && visitRace) {
+        if (read > (savedAfterFault ? 3 : 2) && visitRace) {
           json.runtime.label = "Active successor";
           json.runtime.management.binding.binding_id = "successor";
           json.trust_key.binding_id = "successor";
@@ -651,25 +659,36 @@ Deno.test("Runtime trust distinguishes conflict and fresh reads", async () => {
           assert(!/SHA256:current|PRIVATE/.test(await region.innerText()));
         };
         if (conflictReadRace) {
-          const reread = page.waitForRequest(isDetailRead);
-          await button("Revoke trust").click();
-          const held = await reread;
-          const reply = page.waitForResponse((r) => r.request() === held);
+          const status = conflictReadDenied ? 403 : 503;
+          const reply = page.waitForResponse((r) =>
+            isDetailRead(r.request()) && r.status() === status
+          );
           void reply.catch(() => {});
+          await button("Revoke trust").click();
+          await conflictRecheckStarted.promise;
           await refresh("between-conflict-and-recheck");
           await page.getByText("Workspace details could not be loaded").waitFor();
-          hold.resolve();
-          assertEquals((await reply).status(), conflictReadDenied ? 403 : 503);
-          await page.evaluate(() => new Promise<void>((done) => requestAnimationFrame(() => requestAnimationFrame(() => done()))));
-          parentRecovered = true;
-          await page.getByRole("button", { name: "Retry", exact: true }).click();
-          await region.waitFor();
+          assertEquals(await region.getByText(/was rejected|PRIVATE/).count(), 0);
+          const recover = async () => {
+            parentRecovered = true;
+            await page.getByRole("button", { name: "Retry", exact: true }).click();
+            await has("The earlier revocation was rejected.");
+          };
           if (conflictReadDenied) {
+            await recover();
+            assert(await button("Revoke trust").isDisabled());
+          }
+          hold.resolve();
+          await reply;
+          if (conflictReadDenied) {
+            await button("Revoke trust").waitFor({ state: "detached" });
             await assertFenced();
             assertEquals(await region.getByText(/was rejected|PRIVATE/).count(), 0);
           } else {
-            await has("The earlier revocation was rejected.");
+            await recover();
+            await button("Revoke trust").waitFor();
           }
+          assertEquals(reads, 4);
           assertEquals(writes, [`DELETE ${revokePath}`]);
           await capture("late-conflict-recheck");
           continue;
