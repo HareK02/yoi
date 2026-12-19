@@ -304,7 +304,7 @@ Deno.test("Runtime trust distinguishes conflict and fresh reads", async () => {
           }
           if (visitRace) {
             if (lateKey) return route.abort("failed");
-            return route.fulfill(scenario.endsWith("-denied") && !conflictReadRace ? {
+            return route.fulfill(scenario === "visit-revoke-denied" || moveBeforeDenial ? {
               status: 403, body: "PRIVATE denial",
             } : pendingConflict || conflictReadRace || roleReadRace ? {
               status: 409, json: { error: "stale_binding", message: "PRIVATE conflict", diagnostics: [] },
@@ -770,7 +770,11 @@ Deno.test("Runtime trust distinguishes conflict and fresh reads", async () => {
           continue;
         }
         if (roleReadRace) {
+          const stagedRead = page.waitForRequest((r) => r.method() === "GET" &&
+            r.url().endsWith(holdRoleIdentity ? "/whoami" : "/workspace"));
+          void stagedRead.catch(() => {});
           await button("Revoke trust").click();
+          await stagedRead;
           await conflictRecheckStarted.promise;
           await refresh("between-conflict-and-role-recheck");
           await page.getByText("Workspace details could not be loaded").waitFor();
