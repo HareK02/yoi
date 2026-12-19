@@ -18,12 +18,13 @@ export function enrollmentReceipts() {
   let last = $state.raw<EnrollmentReceipt | null>(null);
   let active = $state.raw<DecisionReservation | null>(null);
   let issue = $state.raw<DecisionIssue | null>(null);
-  let readRevision = $state(0);
+  // Identity of the currently eligible read window; never sent or persisted.
+  let readBarrier = $state.raw<object>({});
   return {
     get last() { return last; },
     get active() { return active; },
     get issue() { return issue; },
-    get readRevision() { return readRevision; },
+    get readBarrier() { return readBarrier; },
     has: (id: string) => settled.has(id),
     approvalFor: (runtimeId: string) => approvals.get(runtimeId),
     add(id: string, receipt: EnrollmentReceipt) {
@@ -31,8 +32,8 @@ export function enrollmentReceipts() {
       if (receipt.approval) approvals.set(receipt.approval.runtimeId, receipt.approval);
       last = receipt;
     },
-    reserve(enrollmentId: string, revision: number): DecisionReservation | null {
-      if (active || issue || revision !== readRevision || settled.has(enrollmentId)) return null;
+    reserve(enrollmentId: string, barrier: object): DecisionReservation | null {
+      if (active || issue || barrier !== readBarrier || settled.has(enrollmentId)) return null;
       // Keep one decision at a time in the visit, including across child remounts.
       return active = { enrollmentId };
     },
@@ -42,11 +43,11 @@ export function enrollmentReceipts() {
     requireRefresh(operation: DecisionReservation, failure: Omit<DecisionIssue, "enrollmentId">) {
       if (active !== operation) return;
       issue = { enrollmentId: operation.enrollmentId, ...failure };
-      readRevision += 1;
+      readBarrier = {};
     },
-    observeRead(revision: number) {
+    observeRead(barrier: object) {
       // Only a successful list read started after the failed response can lift the block.
-      if (revision !== readRevision) return null;
+      if (barrier !== readBarrier) return null;
       const previous = issue;
       issue = null;
       return previous;
@@ -57,7 +58,7 @@ export function enrollmentReceipts() {
       last = null;
       active = null;
       issue = null;
-      readRevision += 1;
+      readBarrier = {};
     },
   };
 }

@@ -25,8 +25,8 @@
   let busyId = $derived(receipts.active?.enrollmentId ?? null);
   let loadError = $state<string | null>(null);
   let notice = $state<string | null>(null);
-  let observedRevision = $state<number | null>(null);
-  let needsRefresh = $derived(observedRevision !== receipts.readRevision || receipts.issue !== null);
+  let observedReadBarrier = $state.raw<object | null>(null);
+  let needsRefresh = $derived(observedReadBarrier !== receipts.readBarrier || receipts.issue !== null);
   let scopeGeneration = 0;
   let refreshGeneration = 0;
   let activeWorkspace: string | null = null;
@@ -39,7 +39,7 @@
     rows = [];
     notice = null;
     loadError = null;
-    observedRevision = null;
+    observedReadBarrier = null;
     loading = false;
   }
 
@@ -88,11 +88,11 @@
     const ownsVisit = () => owns ? owns() : local();
     if (!local() || !ownsVisit()) return;
     const request = ++refreshGeneration;
-    const revision = store.readRevision;
+    const barrier = store.readBarrier;
     const currentRead = () => request === refreshGeneration && local() && ownsVisit();
     loading = true;
     loadError = null;
-    observedRevision = null;
+    observedReadBarrier = null;
     try {
       const response = await listRuntimeEnrollments(id);
       if (!currentRead()) return;
@@ -102,8 +102,8 @@
       })));
       if (!currentRead()) return;
       rows = next;
-      observedRevision = revision;
-      const previous = store.observeRead(revision);
+      observedReadBarrier = barrier;
+      const previous = store.observeRead(barrier);
       if (previous?.kind === 'unknown') {
         notice = next.some((row) => row.enrollment.enrollment_id === previous.enrollmentId)
           ? 'Pending list refreshed. Review the enrollment before deciding again.'
@@ -138,11 +138,11 @@
     const notifyDenied = onAccessDenied;
     const local = () => inScope(scope, id, store);
     const ownsVisit = () => owns ? owns() : local();
-    if (!visible || loading || !local() || !ownsVisit() || observedRevision === null ||
+    if (!visible || loading || !local() || !ownsVisit() || observedReadBarrier === null ||
       !rows.some((row) => row.enrollment === enrollment)) return;
     // Recheck the reviewed snapshot, terminal receipt and reservation synchronously
     // before the POST; a disabled control alone does not fence stale handlers.
-    const operation = store.reserve(enrollment.enrollment_id, observedRevision);
+    const operation = store.reserve(enrollment.enrollment_id, observedReadBarrier);
     if (!operation) return;
     notice = null;
     try {
