@@ -508,8 +508,9 @@ Deno.test("Runtime enrollment review preserves exact decisions, failure recovery
                   expectedStatus && entry.kind === "console" &&
                   entry.message?.includes(`status of ${expectedStatus}`)
                 ) return false;
+                // The client discards the synthetic non-public 403/503 bodies.
                 if (
-                  (state === "loading" || state === "forbidden") &&
+                  (state === "loading" || expectedStatus === 403 || expectedStatus === 503) &&
                   entry.kind === "request" &&
                   entry.message === "net::ERR_ABORTED" &&
                   entry.url?.endsWith("/runtime-enrollments")
