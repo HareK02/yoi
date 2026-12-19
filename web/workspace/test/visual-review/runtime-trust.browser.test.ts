@@ -124,6 +124,7 @@ Deno.test("Runtime trust distinguishes conflict and fresh reads", async () => {
         ["before-revoke", 390, "light"],
         ["binding-mismatch", 390, "dark"],
         ["whoami-change", 768, "dark"],
+        ["whoami-denied", 768, "light"],
         ["navigate", 768, "light"],
         ["settings-binding", 768, "dark"],
         ["settings-late", 390, "light"],
@@ -359,6 +360,10 @@ Deno.test("Runtime trust distinguishes conflict and fresh reads", async () => {
           return route.fulfill({ json: { public_key: key } });
         }
         if (writes.length) gets.push(url.pathname);
+        if (scenario === "whoami-denied" && writes.length &&
+          url.pathname.endsWith("/whoami")) {
+          return route.fulfill({ status: 403, body: "PRIVATE session" });
+        }
         if (
           parentWait && gets.length === 1 && url.pathname.endsWith("/whoami")
         ) {
@@ -1562,8 +1567,10 @@ Deno.test("Runtime trust distinguishes conflict and fresh reads", async () => {
             await hidden();
             await capture("session-changed");
           } else {
-            const failed = ["failure", "wrong", "denied", "binding-mismatch"]
-              .includes(scenario);
+            const accessDenied = scenario === "denied" ||
+              scenario === "whoami-denied";
+            const failed = accessDenied ||
+              ["failure", "wrong", "binding-mismatch"].includes(scenario);
             if (failed) {
               if (before) await has("could not be reloaded");
               else await notice("Reload the page");
@@ -1580,7 +1587,13 @@ Deno.test("Runtime trust distinguishes conflict and fresh reads", async () => {
               await capture("fresh");
             }
             if (!before) {
-              await notice(reason);
+              if (accessDenied || scenario === "member") {
+                await notice(accessDenied ? "access denied" : "access is no longer available");
+                assertEquals(await alerts.filter({ hasText: reason }).count(), 0);
+                assertEquals(await region.getByText(/was rejected/).count(), 0);
+              } else {
+                await notice(reason);
+              }
               assertEquals(
                 await region.getByText(/Reload Runtime trust|has been reloaded/)
                   .count(),

@@ -7,7 +7,7 @@
   import { parseWorkspaceResponse } from '#lib/workspace/api/workspace-model.ts';
   import { dismissWorkspaceAlert, pushWorkspaceAlert } from '#lib/workspace/alerts/store.ts';
   import { RuntimeControlHttpError } from '#lib/workspace/failure/runtime-control.ts';
-  import { loadWhoami } from '#lib/workspace/auth/api.ts';
+  import { AuthRequestError, loadWhoami } from '#lib/workspace/auth/api.ts';
   import { browserSession } from '#lib/workspace/auth/session-state.ts';
   import { _loadRuntimeDetail } from './+page.ts';
   import { goto } from '$app/navigation';
@@ -410,12 +410,19 @@
     const workspace = workspaceResult.data;
     if (!currentResult(source)) return;
     if (workspace?.workspace_id !== workspaceId) return reportTrustFailure(message);
-    const session = await loadWhoami(init.signal ?? undefined).catch(() => null);
+    const session = await loadWhoami(init.signal ?? undefined).catch((error: unknown) => {
+      if (error instanceof AuthRequestError) denied(error.status);
+      return null;
+    });
     if (!currentResult(source)) return;
-    if (!session) return reportTrustFailure(message);
+    if (!session) return reportDetail('Could not verify Runtime management access. Reload the page.');
     if (!sameActor(source, session)) {
       reportDetail('Your session changed. Reload the page.');
       return;
+    }
+    if (!workspace.permissions.manage_runtimes && write.current()) {
+      write.owner.deny();
+      reportDetail('Runtime management access is no longer available.');
     }
     data = { ...source, workspace, readStarted, detailStarted: readStarted, runtimeDetail: detail, runtimeDetailError: null };
   }
