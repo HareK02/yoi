@@ -215,7 +215,7 @@ async fn assert_cleanup_retention_failure(
     let path = format!(
         "/api/w/{TEST_WORKSPACE_ID}/runtimes/{EMBEDDED_WORKER_RUNTIME_ID}/cleanup-executions"
     );
-    let cleanup = || {
+    let cleanup = |expected_operation_id: Option<&str>| {
         let plan = build_runtime_cleanup_plan(&api, EMBEDDED_WORKER_RUNTIME_ID).unwrap();
         let candidate = plan
             .workers
@@ -223,8 +223,8 @@ async fn assert_cleanup_retention_failure(
             .find(|item| item.worker_id == worker.worker_id)
             .unwrap();
         assert_eq!(
-            candidate.removal_operation_id.as_ref(),
-            operation_id.as_ref()
+            candidate.removal_operation_id.as_deref(),
+            expected_operation_id
         );
         let request = ExecuteRuntimeCleanupRequest {
             expected_plan_digest: plan.digest,
@@ -244,7 +244,7 @@ async fn assert_cleanup_retention_failure(
     };
     let mut operation_id = None;
     for phase in ["execution", "recovery"] {
-        let (status, body, events) = cleanup().await;
+        let (status, body, events) = cleanup(operation_id.as_deref()).await;
         assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
         assert_eq!(events.len(), 1, "{events:?}");
         let prepared = api
@@ -348,7 +348,7 @@ async fn assert_cleanup_retention_failure(
         #[cfg(unix)]
         CleanupRetentionRecovery::RetryBeforeRuntimeCommit => {}
     }
-    let (status, body, events) = cleanup().await;
+    let (status, body, events) = cleanup(Some(&operation_id)).await;
     assert_eq!(status, StatusCode::OK, "{body}");
     assert_eq!(body["results"][0]["status"], "deleted", "{body}");
     assert!(events.is_empty(), "{events:?}");
