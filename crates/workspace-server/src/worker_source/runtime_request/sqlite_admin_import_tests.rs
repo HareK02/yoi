@@ -55,8 +55,8 @@ async fn unsupported_source_stops_before_contacting_target() {
             "unsupported nonempty SQLite table: auth_challenges",
         ),
         (
-            "INSERT INTO sqlite_sequence(name,seq) VALUES ('worker_registry_projection_diagnostics',19)",
-            "unsupported nonempty SQLite table: sqlite_sequence",
+            "INSERT INTO worker_registry_projection_diagnostics VALUES (19,'gone-ws','gone-runtime','gone-worker','diagnostic','t0'); DELETE FROM worker_registry_projection_diagnostics",
+            "unsupported allocated SQLite AUTOINCREMENT state: sqlite_sequence",
         ),
         // No Workspace or binding remains to point to this consumption row.
         (

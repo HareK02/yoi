@@ -213,9 +213,26 @@ fn require_supported_inventory(conn: &Connection) -> Result<()> {
             | "__yoi_storage_identity"
             | "sqlite_stat1"
             | "sqlite_stat4" => continue,
+            "sqlite_sequence" => {
+                // Inserting from an empty table (e.g. a schema rebuild) can
+                // initialize SQLite bookkeeping at 0 without claiming an ID.
+                // Source preflight has checked the record types, keys and bounds;
+                // any nonzero high-water mark is real allocation state.
+                let allocated: bool = conn.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM main.sqlite_sequence WHERE seq <> 0)",
+                    [],
+                    |row| row.get(0),
+                )?;
+                if allocated {
+                    return Err(reject(
+                        "unsupported allocated SQLite AUTOINCREMENT state: sqlite_sequence",
+                    ));
+                }
+                continue;
+            }
             // No filtering by validity, expiry, state or Workspace presence.
-            // This includes AUTOINCREMENT high water, owner origins, consumed
-            // challenges/JTIs and receipts even if their original entity is gone.
+            // This includes owner origins, consumed challenges/JTIs and
+            // receipts even if their original entity is gone.
             _ => {}
         }
         let identifier = name.replace('"', "\"\"");
