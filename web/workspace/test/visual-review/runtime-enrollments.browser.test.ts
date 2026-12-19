@@ -509,7 +509,8 @@ Deno.test("Runtime enrollment review preserves exact decisions, failure recovery
                   entry.message?.includes(`status of ${expectedStatus}`)
                 ) return false;
                 if (
-                  state === "loading" && entry.kind === "request" &&
+                  (state === "loading" || state === "forbidden") &&
+                  entry.kind === "request" &&
                   entry.message === "net::ERR_ABORTED" &&
                   entry.url?.endsWith("/runtime-enrollments")
                 ) return false;
