@@ -96,6 +96,7 @@ Deno.test("Runtime trust distinguishes conflict and fresh reads", async () => {
         ["visit-conflict-role-workspace", 768, "light"],
         ["visit-conflict-role-whoami", 390, "dark"],
         ["visit-conflict-role-other", 768, "dark"],
+        ["visit-conflict-role-before-retry", 390, "light"],
         ["confirmed-revoke", 1440, "light"],
         ["confirmed-revoke-mobile", 390, "dark"],
         ["revoke-session-lost", 768, "dark"],
@@ -154,6 +155,7 @@ Deno.test("Runtime trust distinguishes conflict and fresh reads", async () => {
       const conflictReadDenied = scenario === "visit-conflict-read-denied";
       const roleReadRace = scenario.startsWith("visit-conflict-role-");
       const holdRoleIdentity = scenario === "visit-conflict-role-whoami";
+      const applyRoleBeforeRetry = scenario === "visit-conflict-role-before-retry";
       const movedBeforeRole = scenario === "visit-conflict-role-other";
       const moveBeforeDenial = scenario === "visit-move-before-denied";
       const savedAfterFault = scenario === "visit-revoke-saved";
@@ -733,8 +735,12 @@ Deno.test("Runtime trust distinguishes conflict and fresh reads", async () => {
           await refresh("between-conflict-and-role-recheck");
           await page.getByText("Workspace details could not be loaded").waitFor();
           assertEquals(await region.getByText(/was rejected|PRIVATE/).count(), 0);
-          parentRecovered = true;
+          const retry = async () => {
+            parentRecovered = true;
+            await page.getByRole("button", { name: "Retry", exact: true }).click();
+          };
           if (movedBeforeRole) {
+            parentRecovered = true;
             await page.evaluate(() => {
               const link = document.createElement("a");
               link.href = location.pathname.replace(/arcadia$/, "other");
@@ -743,14 +749,24 @@ Deno.test("Runtime trust distinguishes conflict and fresh reads", async () => {
               link.remove();
             });
             await region.getByRole("heading", { name: "Other", exact: true }).waitFor();
-          } else {
-            await page.getByRole("button", { name: "Retry", exact: true }).click();
+          } else if (!applyRoleBeforeRetry) {
+            await retry();
             await has("The earlier revocation was rejected.");
             assert(await button("Revoke trust").isDisabled());
           }
           const beforeRelease = gets.length;
+          const identityReply = applyRoleBeforeRetry
+            ? page.waitForResponse((r) => r.url().endsWith("/whoami") && r.ok())
+            : null;
           hold.resolve();
           await roleResponseServed.promise;
+          if (identityReply) {
+            await (await identityReply).finished();
+            await page.evaluate(() => new Promise<void>((done) =>
+              requestAnimationFrame(() => requestAnimationFrame(() => done()))));
+            assertEquals(gets.slice(beforeRelease), ["/api/auth/whoami"]);
+            await retry();
+          }
           if (movedBeforeRole) {
             await page.evaluate(() => new Promise<void>((done) =>
               requestAnimationFrame(() => requestAnimationFrame(() => done()))));
@@ -762,8 +778,10 @@ Deno.test("Runtime trust distinguishes conflict and fresh reads", async () => {
             assertEquals(await button("Test").count(), 0);
           }
           assertEquals(await region.getByText(/was rejected|PRIVATE/).count(), 0);
-          assertEquals(gets.slice(beforeRelease),
-            holdRoleIdentity || movedBeforeRole ? [] : ["/api/auth/whoami"]);
+          if (!applyRoleBeforeRetry) {
+            assertEquals(gets.slice(beforeRelease),
+              holdRoleIdentity || movedBeforeRole ? [] : ["/api/auth/whoami"]);
+          }
           assertEquals(reads, movedBeforeRole ? 3 : 4);
           assertEquals(writes, ["DELETE " + revokePath]);
           await capture("late-read-only");
