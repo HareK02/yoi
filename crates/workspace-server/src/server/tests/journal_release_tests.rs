@@ -167,7 +167,7 @@ async fn wait_recorded(f: &RemovalFixture) {
 #[tokio::test(flavor = "multi_thread", worker_threads = 6)]
 async fn explicit_release_hands_off_unadmitted_multisession_history_without_waiting_for_jobs() {
     let f = idle_source().await;
-    let retained = f.seed_retained(vec![
+    let (retained, _) = f.seed_retained(vec![
         RemovalFixture::history("release-retained-first", "retained original before release"),
         // Cross saved capture chunks and resume one descriptor across bounded Jobs.
         // Byte-budget/escaped UTF-8 edge cases belong to journal::snapshot_inputs;
