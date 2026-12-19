@@ -255,7 +255,7 @@ async fn wake_source_removal(api: &WorkspaceApi, id: &str) -> Result<()> {
     let source = api
         .host_executors
         .host()?
-        .run(move || {
+        .run(move || -> Result<_> {
             Ok(reader
                 .config_store
                 .get_backend_job_recording_input(reader.workspace_id(), &id)?

@@ -679,7 +679,7 @@ impl WorkspaceApi {
         let source = self
             .host_executors
             .host()?
-            .run(move || {
+            .run(move || -> Result<_> {
                 Ok(api
                     .store
                     .get_backend_job(api.workspace_id(), &job_id)?
