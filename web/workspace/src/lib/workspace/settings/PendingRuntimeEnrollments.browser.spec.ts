@@ -222,14 +222,135 @@ for (const outcome of ["lost-pending", "lost-removed", "conflict"] as const) {
     } else {
       await waitFor(() => expect(button("Approve").disabled).toBe(false));
       if (outcome === "lost-pending") {
-        expect(screen.getByText("Pending list refreshed. Review the enrollment before deciding again."))
+        expect(screen.getByText(/Pending list refreshed\. Review the enrollment before deciding again/))
           .toBeTruthy();
       }
     }
     expect(screen.queryByRole("alert")).toBeNull();
     expect(props.onDecision).not.toHaveBeenCalled();
-    expect(props.receipts.last).toBeNull();
+    expect(props.receipts.last).toMatchObject({
+      enrollmentId: "enrollment-one",
+      runtimeId: "runtime-one",
+      approval: null,
+      ...(outcome === "conflict" ? { kind: "conflict", code: "stale_binding" } : {
+        kind: "unknown",
+        pendingObservation: outcome === "lost-pending" ? "present" : "absent",
+      }),
+    });
     expect(writes).toBe(1);
+  });
+}
+
+for (const conflictTiming of ["before-read", "during-read", "after-read"] as const) {
+  test(`B's 409 replaces A's approval and survives recovery (${conflictTiming})`, async () => {
+    const first = pending();
+    const second: RuntimeEnrollment = {
+      ...first,
+      enrollment_id: "enrollment-two",
+      intent: {
+        ...first.intent,
+        display_name: "Deploy Runtime",
+        public_bundle: { ...first.intent.public_bundle, identity_id: "runtime-two" },
+      },
+    };
+    const conflict = deferred<Response>();
+    const remountList = deferred<Response>();
+    const laterList = deferred<Response>();
+    const posts: unknown[] = [];
+    let reads = 0;
+    const list = () => Response.json({ items: [first, second] });
+    const fetcher = vi.fn<typeof fetch>().mockImplementation(async (input, init) => {
+      if (init?.method === "POST") {
+        posts.push([input, JSON.parse(String(init.body))]);
+        return posts.length === 1 ? Response.json(approved()) : conflict.promise;
+      }
+      switch (++reads) {
+        case 1:
+        case 2: return list();
+        case 3: return remountList.promise;
+        case 4: return laterList.promise;
+        default: throw new Error("Unexpected enrollment refresh");
+      }
+    });
+    vi.stubGlobal("fetch", fetcher);
+    const { props, leave } = visitOwner();
+    const original = render(PendingRuntimeEnrollments, props);
+    await screen.findByText("Build Runtime");
+    await fireEvent.click(screen.getAllByRole("button", { name: "Approve" })[0]);
+    const approval = "Enrollment approved. Binding registered; connection not tested.";
+    const rejection = "Enrollment decision rejected: this Runtime key fingerprint is already in use.";
+    expect((await screen.findByText(approval)).parentElement?.textContent)
+      .toContain("Runtime runtime-one · Enrollment enrollment-one:");
+    await waitFor(() => expect(button("Approve").disabled).toBe(false));
+    expect(screen.queryByText("Build Runtime")).toBeNull();
+    await fireEvent.click(button("Approve"));
+    original.unmount();
+
+    async function returnConflict() {
+      await act(async () => {
+        conflict.resolve(Response.json({
+          error: "fingerprint_in_use",
+          message: "PRIVATE B conflict diagnostic",
+          diagnostics: [],
+        }, { status: 409 }));
+      });
+      await waitFor(() => expect(props.receipts.last).toEqual({
+        enrollmentId: "enrollment-two", runtimeId: "runtime-two",
+        kind: "conflict", code: "fingerprint_in_use", approval: null,
+      }));
+    }
+    if (conflictTiming === "before-read") await returnConflict();
+    const resumed = render(PendingRuntimeEnrollments, props);
+    await waitFor(() => expect(reads).toBe(3));
+    if (conflictTiming === "after-read") {
+      await act(() => remountList.resolve(list()));
+      await screen.findByText("Deploy Runtime");
+      expect(button("Saving decision…").disabled).toBe(true);
+    }
+    if (conflictTiming !== "before-read") await returnConflict();
+    const alert = await screen.findByRole("alert");
+    expect(alert.textContent).toContain("Runtime runtime-two · Enrollment enrollment-two:");
+    expect(alert.textContent).toContain(rejection);
+    expect(alert.textContent).toContain("Refresh enrollments before another decision");
+    expect(screen.queryByText(approval)).toBeNull();
+
+    if (conflictTiming !== "after-read") {
+      await act(() => remountList.resolve(list()));
+      await screen.findByText("Deploy Runtime");
+    }
+    if (conflictTiming !== "before-read") {
+      expect(button("Approve").disabled).toBe(true);
+      expect(button("Reject").disabled).toBe(true);
+      expect(screen.getByRole("alert").textContent).toContain(rejection);
+      await fireEvent.click(button("Approve"));
+      expect(posts).toHaveLength(2);
+      await fireEvent.click(button("Refresh enrollments"));
+      expect(reads).toBe(4);
+      await act(() => laterList.resolve(list()));
+    }
+    await waitFor(() => expect(button("Approve").disabled).toBe(false));
+    expect(button("Reject").disabled).toBe(false);
+    expect(reads).toBe(conflictTiming === "before-read" ? 3 : 4);
+    expect(screen.queryByRole("alert")).toBeNull();
+    const result = screen.getByRole("status");
+    expect(result.textContent).toContain("Runtime runtime-two · Enrollment enrollment-two:");
+    expect(result.textContent).toContain(rejection);
+    expect(result.textContent).not.toContain("Refresh enrollments before another decision");
+    expect(screen.queryByText(approval)).toBeNull();
+    expect(resumed.container.textContent).not.toContain("PRIVATE B conflict diagnostic");
+    expect(screen.queryByText("Build Runtime")).toBeNull();
+    expect(props.receipts.approvalFor("runtime-one")?.binding).toBe("binding-one");
+    expect(props.onDecision).toHaveBeenCalledTimes(1);
+    expect(posts).toEqual([
+      ["/api/w/workspace-a/runtime-enrollments/enrollment-one/decision", { decision: "approve" }],
+      ["/api/w/workspace-a/runtime-enrollments/enrollment-two/decision", { decision: "approve" }],
+    ]);
+
+    // Even when a caller still supplies the visit store, a non-owner cannot see it.
+    await act(leave);
+    expect(resumed.container.textContent).not.toContain(rejection);
+    expect(resumed.container.textContent).not.toContain("enrollment-two");
+    expect(screen.queryByRole("button", { name: "Approve" })).toBeNull();
   });
 }
 
@@ -395,6 +516,93 @@ test("lost decision response preserves exact intent and blocks mutation until a 
     "/api/w/workspace-a/runtime-enrollments/enrollment-one/decision",
   );
 });
+
+function unrelatedInput() {
+  const input = document.createElement("input");
+  document.body.append(input);
+  return input;
+}
+
+const focusOutcomes = {
+  approved: "requested_state",
+  "already-terminal": "already_terminal",
+  conflict: "conflict",
+  unknown: "unknown",
+} as const;
+for (const outcome of ["approved", "already-terminal", "conflict", "unknown"] as const) {
+  for (const moved of [false, true]) {
+    test(`${outcome} ${moved ? "preserves a moved focus" : "provides a focus destination"}`, async () => {
+      const reply = deferred<Response>();
+      vi.stubGlobal("fetch", vi.fn<typeof fetch>().mockImplementation(async (_input, init) =>
+        init?.method === "POST" ? reply.promise : Response.json({ items: [pending()] })
+      ));
+      const { props } = visitOwner();
+      render(PendingRuntimeEnrollments, props);
+      const input = unrelatedInput();
+      try {
+        const trigger = await screen.findByRole("button", { name: "Approve" });
+        trigger.focus();
+        expect(document.activeElement).toBe(trigger);
+        await fireEvent.click(trigger);
+        expect(button("Saving decision…").disabled).toBe(true);
+        if (moved) input.focus();
+        await act(async () => {
+          if (outcome === "unknown") reply.reject(new TypeError("response lost"));
+          else if (outcome === "conflict") reply.resolve(Response.json({
+            error: "stale_binding", message: "Private conflict detail", diagnostics: [],
+          }, { status: 409 }));
+          else reply.resolve(Response.json(outcome === "approved" ? approved() : {
+            ...pending(), state: "expired",
+          }));
+        });
+        await waitFor(() => expect(button("Refresh enrollments").disabled).toBe(false));
+        const target = outcome === "unknown" || outcome === "conflict"
+          ? button("Refresh enrollments")
+          : screen.getByRole("heading", { name: "Pending enrollment" });
+        expect(document.activeElement).toBe(moved ? input : target);
+        expect(props.receipts.last?.kind).toBe(focusOutcomes[outcome]);
+      } finally {
+        input.remove();
+      }
+    });
+  }
+}
+
+for (const moved of [false, true]) {
+  test(`authority refresh ${moved ? "does not reclaim focus after a move and blur" : "restores the displaced heading"}`, async () => {
+    const authorityRead = deferred<void>();
+    vi.stubGlobal("fetch", vi.fn<typeof fetch>().mockImplementation(async (_input, init) =>
+      init?.method === "POST" ? Response.json(approved()) : Response.json({ items: [pending()] })
+    ));
+    const { props } = visitOwner();
+    const view = render(PendingRuntimeEnrollments, { ...props, onDecision: () => authorityRead.promise });
+    const input = unrelatedInput();
+    try {
+      const trigger = await screen.findByRole("button", { name: "Approve" });
+      trigger.focus();
+      await fireEvent.click(trigger);
+      await screen.findByText("Enrollment approved. Binding registered; connection not tested.");
+      const initialHeading = screen.getByRole("heading", { name: "Pending enrollment" });
+      expect(document.activeElement).toBe(initialHeading);
+      if (moved) {
+        input.focus();
+        expect(document.activeElement).toBe(input);
+        input.blur();
+      }
+      await view.rerender({ visible: false });
+      expect(initialHeading.isConnected).toBe(false);
+      expect(document.activeElement).toBe(document.body);
+      await view.rerender({ visible: true });
+      const restoredHeading = screen.getByRole("heading", { name: "Pending enrollment" });
+      expect(restoredHeading).not.toBe(initialHeading);
+      await act(async () => { authorityRead.resolve(undefined); });
+      await waitFor(() => expect(button("Refresh enrollments").disabled).toBe(false));
+      expect(document.activeElement).toBe(moved ? document.body : restoredHeading);
+    } finally {
+      input.remove();
+    }
+  });
+}
 
 test("late list from a previous Workspace cannot expose controls after a forbidden list", async () => {
   const oldList = deferred<Response>();
