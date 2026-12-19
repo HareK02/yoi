@@ -1348,6 +1348,11 @@ Deno.test("Runtime trust distinguishes conflict and fresh reads", async () => {
           assertEquals(await button("Edit Runtime").count(), 0);
           assertEquals(await alerts.count(), 1);
           if (scenario === "during-registration") await assertUnverified();
+          if (member) {
+            await alerts.filter({ hasText: "access is no longer available" }).waitFor();
+            assertEquals(await alerts.filter({ hasText: "binding changed" }).count(), 0);
+            assertEquals(await region.getByText(/was rejected/).count(), 0);
+          }
           const text = await region.innerText();
           assert(!text.includes("Delayed"));
           assertEquals(text.includes("SHA256:new"), member);
@@ -1413,7 +1418,15 @@ Deno.test("Runtime trust distinguishes conflict and fresh reads", async () => {
             assertEquals(gets.length, 5);
             continue;
           }
-          assert((await alerts.innerText()).includes("binding changed"));
+          await alerts.filter({
+            hasText: scenario === "earlier-last"
+              ? "access is no longer available"
+              : "binding changed",
+          }).waitFor();
+          if (scenario === "earlier-last") {
+            assertEquals(await alerts.filter({ hasText: "binding changed" }).count(), 0);
+            assertEquals(await region.getByText(/was rejected/).count(), 0);
+          }
           assertEquals(await button("Save Runtime settings").count(), 0);
           assertEquals(
             await button("Edit Runtime").count(),
