@@ -185,8 +185,9 @@ Deno.test("Runtime enrollment review preserves exact decisions, failure recovery
                 return await route.fulfill({
                   status: 409,
                   json: {
-                    message:
-                      "Decision could not be confirmed. Refresh before trying again.",
+                    error: "stale_binding",
+                    message: "PRIVATE decision diagnostic",
+                    diagnostics: [],
                   },
                 });
               }
@@ -349,8 +350,10 @@ Deno.test("Runtime enrollment review preserves exact decisions, failure recovery
               );
               await page.keyboard.press("Enter");
               await page.getByRole("alert").filter({
-                hasText: "Decision could not be confirmed",
+                hasText: "Enrollment decision rejected: the Runtime binding has changed.",
               }).waitFor();
+              assertEquals(await page.getByText("PRIVATE decision diagnostic").count(), 0);
+              assertEquals(decisions.length, 1);
               assertEquals(await approve.isDisabled(), true);
               await page.waitForFunction(() =>
                 document.activeElement?.textContent?.trim() ===
