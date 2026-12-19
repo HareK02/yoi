@@ -101,6 +101,37 @@ impl NotifyBuffer {
         });
     }
 
+    /// Acquire release admission *before* moving pending entries to activating.
+    /// A rejected push after that move would leave receipts with no runnable
+    /// buffer entry. Serialize the move and enqueue across all producers so
+    /// later batches cannot overtake the FIFO head. Drains release the buffer
+    /// lock before committing to pending state.
+    pub(crate) fn stage_notifications<St: session_store::Store + Clone>(
+        &self,
+        pending: &crate::worker::PendingSubmissionHandle<St>,
+    ) -> usize {
+        let Ok(_admission) = self.admission.get().map(|a| a.enter()).transpose() else {
+            return 0;
+        };
+        let mut queue = self.inner.lock().expect("notify buffer poisoned");
+        let batch = pending.prepare_notification_batch();
+        let count = batch.len();
+        queue.extend(
+            batch
+                .into_iter()
+                .map(|(notification, identity)| PendingNotify::Notify {
+                    message: notification.message,
+                    notification_commit: Some(identity),
+                    history_provenance: Some(notification.provenance),
+                }),
+        );
+        drop(queue);
+        if count > 0 {
+            self.wake.notify_one();
+        }
+        count
+    }
+
     pub fn push_durable_notify(
         &self,
         message: String,

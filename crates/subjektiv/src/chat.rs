@@ -208,15 +208,34 @@ impl SubjektivStore {
         self.chat_append(
             Principal::Account(account),
             conversation_id,
-            Append {
-                operation_id: &request.operation_id,
-                text: &request.text,
-                reply_to: &request.reply_to,
-                work_ref: &request.work_ref,
-                expected_last_user_message_id: None,
-            },
+            Append::user(request),
             None,
         )
+    }
+
+    /// Seed an isolated history before any readers connect. Keep the account checks,
+    /// operation receipts and sequencing of each append, but commit the fixture once.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn seed_chat_history_for_test(
+        &self,
+        account: &str,
+        conversation_id: &str,
+        requests: &[ChatUserMessageRequest],
+    ) -> Result<Vec<ChatMessage>> {
+        self.database.try_transaction(|tx| {
+            requests
+                .iter()
+                .map(|request| {
+                    append_in_transaction(
+                        tx,
+                        Principal::Account(account),
+                        conversation_id,
+                        Append::user(request),
+                        None,
+                    )
+                })
+                .collect()
+        })
     }
 
     /// The authenticated Subject is supplied by the Host, never accepted from the DTO.
@@ -454,6 +473,18 @@ struct Append<'a> {
     reply_to: &'a Option<String>,
     work_ref: &'a Option<String>,
     expected_last_user_message_id: Option<&'a Option<String>>,
+}
+
+impl<'a> Append<'a> {
+    fn user(request: &'a ChatUserMessageRequest) -> Self {
+        Self {
+            operation_id: &request.operation_id,
+            text: &request.text,
+            reply_to: &request.reply_to,
+            work_ref: &request.work_ref,
+            expected_last_user_message_id: None,
+        }
+    }
 }
 
 fn check_authorization(

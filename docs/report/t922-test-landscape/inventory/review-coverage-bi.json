@@ -1,5 +1,61 @@
 {
   "schema": "Static post-merge coverage observation, not integration approval or execution inventory",
+  "brFollowup": {
+    "source": "bb5634923fca8ad1efe99cb86fc1ca085cd23cd4",
+    "tree": "03ca36bf2dcaa1e2c72e9fb8b9f9a888a2fa7048",
+    "basis": "旧143 IDにBM→BO→BP→BQ後、BRのP→Rだけを適用。統合基点6b555d28bでの静的判断。既Rの再認証・実行成否ではない。",
+    "evidence": "docs/report/t921-br-worker-20261209.md#意味レビューの有限追補",
+    "total": { "N": 143, "R": 83, "P": 9, "U": 51 },
+    "counts": {
+      "Rust": { "N": 138, "R": 82, "P": 9, "U": 47 },
+      "DOC": { "N": 1, "R": 0, "P": 0, "U": 1 },
+      "Web": { "N": 2, "R": 0, "P": 0, "U": 2 },
+      "UX": { "N": 1, "R": 0, "P": 0, "U": 1 },
+      "TOOL": { "N": 1, "R": 1, "P": 0, "U": 0 }
+    },
+    "wholeDisposition": { "noChangeNeeded": 64, "improvementCandidatesRemaining": 18, "adoptedAtRecording": 1 },
+    "rowOverrides": [
+      {
+        "id": "standalone/host[test]",
+        "previousStatus": "P",
+        "status": "R",
+        "disposition": "improvement_candidate",
+        "candidateIds": ["BR-H1"],
+        "staticCases": 13,
+        "testPath": "crates/standalone/tests/host.rs",
+        "sha256": "73f7e478387b3cc5fd6b5466540d5705790fd6291702c3e6121c4390d33625e8",
+        "reason": "実Host接続・拒否・復旧を保持。RunEnd待ちのEOF/error明示失敗は未実装。"
+      },
+      {
+        "id": "standalone/jobs[test]",
+        "previousStatus": "P",
+        "status": "R",
+        "disposition": "improvement_candidate",
+        "candidateIds": ["BR-J1"],
+        "staticCases": 10,
+        "testPath": "crates/standalone/tests/jobs.rs",
+        "sha256": "839ee20e77964f1161d5f4bb30550d0ea56846ae1c7f9089aea0293513a5ba8b",
+        "reason": "親が起動するignored childを含む。実子のexit23を保持し回収に上限を設ける案は未実装。"
+      }
+    ]
+  },
+  "inventoryCrosswalk": {
+    "source": "b8fb7529cc925d3471304477ad1d50d748a451f3",
+    "tree": "a3baa3ed7b58f4f9100b68ecc815c3ba441ca579",
+    "basis": "B warmの所属差分のみ。旧143 IDのR/P/Uは現版へ移さない。追加Uは意味レビュー未確認。",
+    "workdirEvidence": "target/normal-tests/2026-12-16T04-56-26.926Z-f40af0d1-1d1a-4dbc-a13f-dc75bb6de5ed/inventory.json",
+    "inventorySha256": "c0e8bfa62739444dfacca95c7703f8765c4b51e4bb7f2d6ae21fbc01a036910b",
+    "matched": 143,
+    "removed": [],
+    "added": [
+      { "id": "config-source/typescript_contract[test]", "target": "crates/config-source/tests/typescript_contract.rs", "introduced": "ebab75a1d", "status": "U" },
+      { "id": "protocol/notice_checkpoint[test]", "target": "crates/protocol/tests/notice_checkpoint.rs", "introduced": "17ff8cebf", "status": "U" }
+    ],
+    "logicalTargets": 145,
+    "rustBinaries": 140,
+    "rustShards": 429,
+    "otherCommands": ["rust/doctests", "web/unit", "web/component", "web-ux/unit", "tools/unit"]
+  },
   "bqFollowup": {
     "source": "df5d131e8509ea3c4f40c0b844d850f29c49f8e6",
     "tree": "464d028b5134b4fe0f585ad914d5704e0d3788d5",

@@ -1,6 +1,6 @@
 //! T928 decision A: signed Subject management reaches the production Controller,
 //! Runtime HTTP provider factory, Git materializer, SharedScope and resource leases.
-//! Declared by the parent under server::tests. No model input is submitted.
+//! Declared by the parent under server::tests. Only the expiry case expects a model turn, from automatic disconnect.
 use super::*;
 #[path = "tests/mr_source_tests.rs"]
 mod mr_source;
@@ -25,20 +25,41 @@ const PROFILE: &str = "project:logical-provider";
 const BODY_PROFILE: &str = "project:logical-provider-body";
 const ALIAS: &str = "new-checkout";
 
-#[derive(Clone)]
-struct UnusedModel;
+#[derive(Clone, Default)]
+struct ProviderModel {
+    disconnect: Arc<Mutex<Option<tokio::sync::oneshot::Sender<usize>>>>,
+}
 
 #[async_trait::async_trait]
-impl agen::llm_client::LlmClient for UnusedModel {
+impl agen::llm_client::LlmClient for ProviderModel {
     fn clone_boxed(&self) -> Box<dyn agen::llm_client::LlmClient> {
         Box::new(self.clone())
     }
 
     async fn stream(
         &self,
-        _: agen::llm_client::Request,
+        request: agen::llm_client::Request,
     ) -> std::result::Result<agen::llm_client::ResponseStream, agen::llm_client::ClientError> {
-        panic!("provider factory regression must not submit to a model")
+        use agen::llm_client::event::{Event, StopReason};
+        let expected = self
+            .disconnect
+            .lock()
+            .unwrap()
+            .take()
+            .expect("provider factory must not submit unsolicited model input");
+        let notice = format!("Workdir share `{ALIAS}` has ended and was automatically detached");
+        let count = request
+            .items
+            .iter()
+            .filter_map(|item| item.as_text())
+            .map(|text| text.matches(&notice).count())
+            .sum();
+        expected.send(count).expect("expiry test still waiting");
+        Ok(Box::pin(futures::stream::iter([
+            Ok(Event::text_block_start(0)),
+            Ok(Event::text_delta(0, "Disconnect acknowledged")),
+            Ok(Event::text_block_stop(0, Some(StopReason::EndTurn))),
+        ])))
     }
 }
 
@@ -192,6 +213,7 @@ async fn fault_runtime_observation(
 }
 
 struct Fixture {
+    model: ProviderModel,
     _servers: Servers,
     observation_fault: RuntimeObservationFaultState,
     _runtime_server: super::subject_authorization_tests::ConnectedRuntimeServer,
@@ -253,11 +275,13 @@ impl Fixture {
         let runtime_root = dir
             .path()
             .join(".test-embedded-runtime-store/provider-runtime");
+        let model = ProviderModel::default();
+        let client = model.clone();
         let factory = ProfileRuntimeWorkerFactory::new(dir.path())
             .with_runtime_id(RUNTIME)
             .with_runtime_store_dir(&runtime_root)
             .with_remote_worker_mutation_identity(identity.clone())
-            .with_spawn_model_client_factory(|| Box::new(UnusedModel))
+            .with_spawn_model_client_factory(move || Box::new(client.clone()))
             .with_workspace_request_client(
                 RuntimeWorkspaceRequestClient::new(TEST_WORKSPACE_ID, &backend_url, RUNTIME)
                     .with_runtime_request_source(&identity, &backend_url),
@@ -486,6 +510,7 @@ impl Fixture {
                 .is_empty()
         );
         Self {
+            model,
             _servers: servers,
             observation_fault,
             _runtime_server: runtime_server,
@@ -1290,6 +1315,46 @@ async fn signed_subject_external_provider_enforces_current_profile_at_real_pinne
     .expect("finite production External provider policy test");
 }
 
+// The cleanup receipt alone cannot show that the original grant's audit
+// history survived retirement, or that completion was not reported early.
+fn assert_expiry_audit(api: &WorkspaceApi, grant_id: &str, operation_id: &str, settled: bool) {
+    let events = api
+        .config_store
+        .with_conn(|conn| {
+            let mut statement = conn.prepare(
+                "SELECT action, outcome, request_id FROM audit_events
+                 WHERE workspace_id = ?1 AND target_kind = 'external_workdir_grant'
+                   AND target_id = ?2",
+            )?;
+            let rows =
+                statement.query_map(rusqlite::params![TEST_WORKSPACE_ID, grant_id], |row| {
+                    Ok((
+                        row.get::<_, String>(0)?,
+                        row.get::<_, String>(1)?,
+                        row.get::<_, Option<String>>(2)?,
+                    ))
+                })?;
+            Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+        })
+        .unwrap();
+    assert!(events.iter().any(|(action, outcome, _)| {
+        action == "external_workdir_grant_expired" && outcome == "expired"
+    }));
+    assert!(events.iter().any(|(action, outcome, request)| {
+        action == "external_workdir_cleanup_attention_required"
+            && outcome == "attention_required"
+            && request.as_deref() == Some(operation_id)
+    }));
+    let mut completed = events
+        .iter()
+        .filter(|(action, _, _)| action == "external_workdir_cleanup_completed");
+    if settled {
+        assert!(completed.any(|(_, outcome, _)| outcome == "completed"));
+    } else {
+        assert_eq!(completed.count(), 0, "cleanup is still pending");
+    }
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn expired_external_provider_recovers_same_cleanup_after_durable_release() {
     tokio::time::timeout(Duration::from_secs(120), async {
@@ -1305,6 +1370,10 @@ async fn expired_external_provider_recovers_same_cleanup_after_durable_release()
                 rusqlite::params![(Utc::now()-chrono::Duration::seconds(1)).to_rfc3339(), TEST_WORKSPACE_ID, grant.grant_id])?;
             Ok(())
         }).unwrap();
+        // Real revoke_absent activates a disconnect turn; failing the model
+        // in that background task can kill the Controller before re-attach.
+        let (observed, notice) = tokio::sync::oneshot::channel();
+        *f.model.disconnect.lock().unwrap() = Some(observed);
         inject_external_workdir_cleanup_failure(&grant.working_directory_id);
         assert_ne!(f.read(&next).await.0, StatusCode::OK);
         let owner = f.api.store.external_workdir_cleanup_operation(TEST_WORKSPACE_ID, &grant.grant_id).unwrap().expect("real Runtime generation permits cleanup admission");
@@ -1316,6 +1385,7 @@ async fn expired_external_provider_recovers_same_cleanup_after_durable_release()
         assert!(f.api.store.completed_external_workdir_receipt(TEST_WORKSPACE_ID, &grant.grant_id).unwrap().is_none(),
             "failed cleanup must retain its recoverable live registration, not manufacture completion history");
         assert!(f.api.store.list_workdir_worker_links(TEST_WORKSPACE_ID, &grant.working_directory_id).unwrap().iter().all(|link| link.unlinked_at.is_some()));
+        assert_expiry_audit(&f.api, &grant.grant_id, &owner.operation().request.operation_id, false);
         // Seed a known owner observation through its production writer. The
         // in-process provider fixture does not drive socket shutdown logging.
         let terminal = f.api.store.get_external_workdir_grant(TEST_WORKSPACE_ID, &grant.grant_id).unwrap().unwrap();
@@ -1356,6 +1426,7 @@ async fn expired_external_provider_recovers_same_cleanup_after_durable_release()
             )?)
         }).unwrap();
         assert_eq!(saved_creator, creator);
+        assert_expiry_audit(&f.api, &grant.grant_id, &owner.operation().request.operation_id, true);
         assert!(serde_json::from_str::<Value>(&document).unwrap().is_object());
         let history: Value = serde_json::from_str(&history).unwrap();
         let history = history.as_array().unwrap();
@@ -1380,6 +1451,10 @@ async fn expired_external_provider_recovers_same_cleanup_after_durable_release()
         assert!(f.api.external_workdir_providers.lock().unwrap().connection(&grant.grant_id).is_none());
         assert!(f.api.workdir_sessions.lock().unwrap().observe_worker(&f.child).is_empty());
         assert_eq!(fs::read(root.path().join("probe.txt")).unwrap(), b"expiry source\n");
+
+        let count = tokio::time::timeout(LIMIT, notice).await
+            .expect("Runtime must supply the disconnect notice").unwrap();
+        assert_eq!(count, 1, "one disconnect for the retired alias");
 
         // Re-share the identical pinned root through a new grant and the real
         // provider pump. Replaying old cleanup is history, never authority over it.
