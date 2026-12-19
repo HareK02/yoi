@@ -91,6 +91,13 @@ mod workdir_capacity;
 mod workdir_session;
 pub(crate) use workdir_attachments::WorkdirAttachmentsGuard;
 
+#[cfg(feature = "fs-store")]
+#[derive(Clone, Copy)]
+enum WorkerRetentionMode<'a> {
+    Execute,
+    CompletedOnly(&'a RuntimeWorkspaceScope),
+}
+
 #[derive(Debug)]
 enum WorkdirOperation {
     Use(usize),
@@ -7168,6 +7175,32 @@ impl Runtime {
         &self,
         request: &WorkerRetentionExecutionRequest,
     ) -> Result<WorkerRetentionExecutionResult, RuntimeError> {
+        self.worker_retention(request, WorkerRetentionMode::Execute)?
+            .ok_or_else(|| RuntimeError::InvalidRequest("Worker retention result is absent".into()))
+    }
+
+    /// Verify a completed receipt and reconcile the Runtime projection only. A
+    /// missing or pending receipt never authorizes new retention effects.
+    #[cfg(feature = "fs-store")]
+    pub fn reconcile_completed_worker_retention_scoped(
+        &self,
+        scope: &RuntimeWorkspaceScope,
+        request: &WorkerRetentionExecutionRequest,
+    ) -> Result<Option<WorkerRetentionExecutionResult>, RuntimeError> {
+        if request.workspace_id != scope.workspace_id {
+            return Err(RuntimeError::WorkerNotFound {
+                worker_id: request.worker_id,
+            });
+        }
+        self.worker_retention(request, WorkerRetentionMode::CompletedOnly(scope))
+    }
+
+    #[cfg(feature = "fs-store")]
+    fn worker_retention(
+        &self,
+        request: &WorkerRetentionExecutionRequest,
+        mode: WorkerRetentionMode<'_>,
+    ) -> Result<Option<WorkerRetentionExecutionResult>, RuntimeError> {
         let _timing = crate::retention::RemovalTiming::start(request, "runtime_total");
         let lock_wait =
             crate::retention::RemovalTiming::start(request, "runtime_operation_lock_wait");
@@ -7188,6 +7221,17 @@ impl Runtime {
                 "Worker retention Runtime identity mismatch".to_string(),
             ));
         }
+        if let WorkerRetentionMode::CompletedOnly(scope) = mode {
+            state.ensure_running()?;
+            state.ensure_workspace_owner(scope, false)?;
+            if let Some(worker) = state.workers.get(&request.worker_id)
+                && !worker.belongs_to_workspace(&scope.workspace_id)
+            {
+                return Err(RuntimeError::WorkerNotFound {
+                    worker_id: request.worker_id,
+                });
+            }
+        }
         let backend = state.execution_backend.clone();
         drop(state);
         if let Some(backend) = backend {
@@ -7197,9 +7241,12 @@ impl Runtime {
         }
         let mut state = self.lock()?;
         state.ensure_running()?;
+        if let WorkerRetentionMode::CompletedOnly(scope) = mode {
+            state.ensure_workspace_owner(scope, false)?;
+        }
         let store = state.fs_store().ok_or_else(|| {
             RuntimeError::InvalidRequest(
-                "Worker retention execution requires an fs-backed Runtime".to_string(),
+                "Worker retention requires an fs-backed Runtime".to_string(),
             )
         })?;
         let provider = FsWorkerRetentionProvider::new(store.runtime_dir());
@@ -7221,14 +7268,28 @@ impl Runtime {
                 .map(|request| request.create_fingerprint.as_str()),
         )?;
         if let Some(completed) = provider.completed_for(request)? {
+            if matches!(mode, WorkerRetentionMode::CompletedOnly(_))
+                && state.workers.get(&request.worker_id).is_some_and(|worker| {
+                    !worker.is_settled_inactive() || worker.has_pending_lifecycle_operation()
+                })
+            {
+                return Err(RuntimeError::InvalidRequest(
+                    "Completed retention conflicts with current Worker execution".into(),
+                ));
+            }
             state.workers.remove(&request.worker_id);
             state.persist_runtime_snapshot()?;
-            return Ok(completed);
+            return Ok(Some(completed));
+        }
+        // Receipt-only recovery must not promote a pending receipt, finish
+        // physical cleanup, or start a retention operation against live sources.
+        if matches!(mode, WorkerRetentionMode::CompletedOnly(_)) {
+            return Ok(None);
         }
         let Some(worker) = state.workers.get(&request.worker_id) else {
             // Recover a pending receipt after a crash between aggregate removal
             // and final receipt/Runtime catalog commit.
-            return provider.recover_after_source_removal(request);
+            return provider.recover_after_source_removal(request).map(Some);
         };
         if worker.workspace_id.as_deref() != Some(request.workspace_id.as_str()) {
             return Err(RuntimeError::WorkerNotFound {
@@ -7264,7 +7325,7 @@ impl Runtime {
                 };
                 state.workers.remove(&request.worker_id);
                 state.persist_runtime_snapshot()?;
-                return Ok(result);
+                return Ok(Some(result));
             }
         };
         if !matches {
@@ -7277,7 +7338,7 @@ impl Runtime {
         let _commit = crate::retention::RemovalTiming::start(request, "runtime_catalog_commit");
         state.workers.remove(&request.worker_id);
         state.persist_runtime_snapshot()?;
-        Ok(result)
+        Ok(Some(result))
     }
 
     fn worker_operation_lock(

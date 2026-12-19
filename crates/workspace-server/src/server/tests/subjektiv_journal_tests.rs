@@ -4373,6 +4373,179 @@ async fn subject_removal_prior_archive_policy_receipt_remains_recoverable() {
     assert_eq!(prepared.plan.policy_digest, recovered.plan.policy_digest);
 }
 
+async fn retired_subject_archive_fixture() -> (
+    SubjectRemovalFixture,
+    crate::retention::PreparedWorkerRemoval,
+) {
+    use worker_runtime::retention::SessionDisposition;
+    let f = SubjectRemovalFixture::new().await;
+    f.seed_completed_release_for_archive_recovery().await;
+    let configured = f
+        .api
+        .config_store
+        .worker_retention_policy(TEST_WORKSPACE_ID)
+        .unwrap()
+        .unwrap();
+    f.api
+        .config_store
+        .update_worker_retention_policy(
+            TEST_WORKSPACE_ID,
+            &configured.policy_digest,
+            &crate::retention::WorkerRetentionPolicyUpdate {
+                policy_id: "retired-archive-fixture-purge".into(),
+                session_disposition: SessionDisposition::Purge,
+                metadata_disposition: configured.metadata_disposition,
+                archive_retention: configured.archive_retention,
+                diagnostics_disposition: configured.diagnostics_disposition,
+                diagnostics_retention_seconds: configured.diagnostics_retention_seconds,
+            },
+        )
+        .unwrap();
+    let inventory = f.api.runtime.worker_retention_inventory(&f.target).unwrap();
+    let plan = crate::retention::seed_retired_subject_archive(
+        &test_control_store(&f.api.config),
+        &crate::retention::WorkerRemovalPlanRequest {
+            workspace_id: TEST_WORKSPACE_ID.into(),
+            worker: f.target.clone(),
+            reason: "original archive override".into(),
+            journal_erasure: None,
+        },
+        &inventory,
+        "executing",
+    );
+    let prepared = f
+        .api
+        .config_store
+        .recover_worker_removal_execution(TEST_WORKSPACE_ID, &f.target)
+        .unwrap()
+        .unwrap();
+    assert_eq!(prepared.plan, plan);
+    assert!(plan.is_retired_subject_archive());
+    assert_eq!(plan.session_disposition, SessionDisposition::Archive);
+    assert!(
+        f.api
+            .store
+            .get_worker_input_handoff(&prepared)
+            .unwrap()
+            .is_none()
+    );
+    (f, prepared)
+}
+
+#[tokio::test]
+async fn retired_subject_archive_failed_plan_commits_only_original_receipt_after_reopen() {
+    use crate::retention::WorkerRemovalPlanState;
+    let (f, prepared) = retired_subject_archive_fixture().await;
+    // Model the old Runtime physical boundary, then lose only the Backend
+    // metadata commit. The upgrade reads a real completed receipt.
+    let receipt = f
+        .api
+        .runtime
+        .execute_worker_retention(&f.target, prepared.runtime_request.clone())
+        .unwrap();
+    assert!(receipt.source_removed);
+    let archive = receipt.archive.unwrap();
+    f.api
+        .config_store
+        .fail_worker_removal(
+            TEST_WORKSPACE_ID,
+            &prepared.plan.operation_id,
+            &prepared.plan.input_fingerprint,
+            "metadata_commit_failed",
+        )
+        .unwrap();
+    let failed = f
+        .api
+        .config_store
+        .recover_worker_removal_execution(TEST_WORKSPACE_ID, &f.target)
+        .unwrap()
+        .unwrap();
+    assert_eq!(failed.plan.state, WorkerRemovalPlanState::Failed);
+    assert_eq!(failed.runtime_request, prepared.runtime_request);
+    let receipt_path = f
+        .dir
+        .path()
+        .join(".test-embedded-runtime-store/retention/operations")
+        .join(format!("{}.json", archive.operation_id));
+    let receipt_bytes = std::fs::read(&receipt_path).unwrap();
+    let f = f.reopen().await;
+    let response = f.remove();
+    assert_eq!(
+        response.status,
+        StatusCode::OK.as_u16(),
+        "{}",
+        response.body
+    );
+    assert_eq!(f.assert_removed_with_history(), archive.archive_id);
+    let completed = f
+        .api
+        .config_store
+        .recover_worker_removal_execution(TEST_WORKSPACE_ID, &f.target)
+        .unwrap()
+        .unwrap();
+    assert_eq!(completed.plan.state, WorkerRemovalPlanState::Succeeded);
+    assert_eq!(completed.plan.policy_digest, failed.plan.policy_digest);
+    assert_eq!(completed.runtime_request, failed.runtime_request);
+    assert_eq!(std::fs::read(&receipt_path).unwrap(), receipt_bytes);
+    let saved = f
+        .api
+        .config_store
+        .worker_session_archive(TEST_WORKSPACE_ID, &f.target, &f.attr.session_id)
+        .unwrap()
+        .unwrap();
+    assert_eq!(saved.operation_id, archive.operation_id);
+    assert_eq!(saved.checksum_sha256, archive.content_checksum_sha256);
+}
+
+#[tokio::test]
+async fn retired_subject_archive_executing_without_receipt_leaves_source_and_plan_unchanged() {
+    let (f, prepared) = retired_subject_archive_fixture().await;
+    let runtime_root = f.dir.path().join(".test-embedded-runtime-store");
+    let receipt_path = runtime_root
+        .join("retention/operations")
+        .join(format!("{}.json", prepared.plan.operation_id));
+    let archive_path = runtime_root
+        .join("archives/workers")
+        .join(prepared.plan.archive_id.as_ref().unwrap());
+    let f = f.reopen().await;
+    let response = f.remove();
+    assert_eq!(
+        response.status,
+        StatusCode::CONFLICT.as_u16(),
+        "{}",
+        response.body
+    );
+    assert_eq!(
+        serde_json::from_str::<Value>(&response.body).unwrap()["code"],
+        "retired_archive_receipt_unconfirmed"
+    );
+    let saved = f
+        .api
+        .config_store
+        .recover_worker_removal_execution(TEST_WORKSPACE_ID, &f.target)
+        .unwrap()
+        .unwrap();
+    assert_eq!(saved, prepared);
+    assert!(f.api.runtime.worker(&f.target).is_ok());
+    assert!(session_root(f.dir.path(), &f.target).exists());
+    assert!(!receipt_path.exists());
+    assert!(!archive_path.exists());
+    assert!(
+        f.api
+            .config_store
+            .worker_session_archive(TEST_WORKSPACE_ID, &f.target, &f.attr.session_id,)
+            .unwrap()
+            .is_none()
+    );
+    let conn = rusqlite::Connection::open(&f.api.config.database_path).unwrap();
+    let count: i64 = conn.query_row(
+        "SELECT COUNT(*) FROM worker_removal_operations WHERE workspace_id=?1 AND runtime_id=?2 AND worker_id=?3",
+        rusqlite::params![TEST_WORKSPACE_ID, f.target.runtime_id, f.target.worker_id],
+        |row| row.get(0),
+    ).unwrap();
+    assert_eq!(count, 1, "must not replace the original plan with Purge");
+}
+
 async fn assert_unbound_pending_snapshot_holds_source_and_preserves_job(completed: bool) {
     let f = SubjectRemovalFixture::new().await;
     let reserved = f.pending_journal();

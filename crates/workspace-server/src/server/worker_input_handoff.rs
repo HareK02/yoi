@@ -214,7 +214,10 @@ pub(super) fn validate_capture(
     Ok(slice.capture)
 }
 
-fn verify_freeze(prepared: &PreparedWorkerRemoval, freeze: &WorkerRemovalFreeze) -> Result<()> {
+fn verified_freeze_members(
+    prepared: &PreparedWorkerRemoval,
+    freeze: &WorkerRemovalFreeze,
+) -> Result<Vec<WorkerInputHandoffMember>> {
     let request = &prepared.runtime_request;
     if freeze.operation_id != request.operation_id
         || freeze.input_fingerprint != request.input_fingerprint
@@ -227,7 +230,18 @@ fn verify_freeze(prepared: &PreparedWorkerRemoval, freeze: &WorkerRemovalFreeze)
             "Runtime freeze does not match the canonical removal intent".into(),
         ));
     }
-    verify_members(&freeze.members)
+    verify_members(&freeze.members)?;
+    Ok(freeze
+        .members
+        .iter()
+        .map(|member| WorkerInputHandoffMember {
+            session_id: member.session_id.to_string(),
+            end: member.end,
+            active_segment_id: member.active_segment_id,
+            materialized: member.materialized,
+            descriptors: member.descriptors.clone(),
+        })
+        .collect())
 }
 
 pub(super) fn verify_members(members: &[WorkerRemovalSessionMember]) -> Result<()> {
@@ -301,14 +315,34 @@ pub(in crate::server) fn advance_worker_removal(
         return Ok(None);
     }
     let mut saved = service.store.get_worker_input_handoff(prepared)?;
-    if discard_unrecorded {
-        if let Some(progress) = &saved {
-            saved = Some(
-                service
-                    .store
-                    .approve_worker_removal_unrecorded_discard(prepared, progress)?,
-            );
+    let mut confirmed_freeze = None;
+    if discard_unrecorded && let Some(progress) = &saved {
+        if progress.metadata.phase == Phase::Released && !progress.metadata.discard_unrecorded {
+            // New force approval rewinds Released. Require the exact live Runtime
+            // freeze before that write; an absent or unavailable source is not
+            // completion evidence and must leave ordinary receipt recovery intact.
+            let freeze = runtime
+                .freeze_worker_removal(target, prepared.runtime_request.clone())
+                .map_err(|error| {
+                    tracing::warn!(operation_id=%prepared.plan.operation_id, ?error,
+                        "New discard approval requires the live Runtime removal source");
+                    Error::RepositoryConflict(
+                        "Cannot change to force removal without the live Runtime removal source; retry ordinary removal".into(),
+                    )
+                })?;
+            let members = verified_freeze_members(prepared, &freeze)?;
+            if progress.metadata.members.as_deref() != Some(members.as_slice()) {
+                return Err(Error::RepositoryConflict(
+                    "Runtime freeze does not match the saved removal scope".into(),
+                ));
+            }
+            confirmed_freeze = Some((freeze, members));
         }
+        saved = Some(
+            service
+                .store
+                .approve_worker_removal_unrecorded_discard(prepared, progress)?,
+        );
     }
     if saved.as_ref().is_some_and(|progress| {
         matches!(progress.metadata.phase, Phase::Released | Phase::Completed)
@@ -415,31 +449,25 @@ pub(in crate::server) fn advance_worker_removal(
             .store
             .approve_worker_removal_unrecorded_discard(prepared, &progress)?;
     }
-    let freeze = match runtime.freeze_worker_removal(target, prepared.runtime_request.clone()) {
-        Ok(freeze) => freeze,
-        Err(error) => {
-            tracing::warn!(operation_id=%prepared.plan.operation_id, ?error, "Runtime quiescence/freeze unconfirmed");
-            return waiting(
-                service,
-                prepared,
-                &progress,
-                progress.metadata.phase,
-                freeze_failure_cause(&error),
-            );
-        }
+    let (freeze, members) = if let Some(confirmed) = confirmed_freeze {
+        confirmed
+    } else {
+        let freeze = match runtime.freeze_worker_removal(target, prepared.runtime_request.clone()) {
+            Ok(freeze) => freeze,
+            Err(error) => {
+                tracing::warn!(operation_id=%prepared.plan.operation_id, ?error, "Runtime quiescence/freeze unconfirmed");
+                return waiting(
+                    service,
+                    prepared,
+                    &progress,
+                    progress.metadata.phase,
+                    freeze_failure_cause(&error),
+                );
+            }
+        };
+        let members = verified_freeze_members(prepared, &freeze)?;
+        (freeze, members)
     };
-    verify_freeze(prepared, &freeze)?;
-    let members: Vec<_> = freeze
-        .members
-        .iter()
-        .map(|member| WorkerInputHandoffMember {
-            session_id: member.session_id.to_string(),
-            end: member.end,
-            active_segment_id: member.active_segment_id,
-            materialized: member.materialized,
-            descriptors: member.descriptors.clone(),
-        })
-        .collect();
     progress = service
         .store
         .freeze_worker_input_handoff(prepared, &progress, &members)?;

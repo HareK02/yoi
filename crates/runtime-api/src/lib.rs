@@ -1362,6 +1362,22 @@ pub struct WorkerRetentionExecutionResult {
     pub diagnostics_retained: bool,
 }
 
+/// The original request is an expectation, never authorization to execute it.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct WorkerRetentionReconciliationRequest {
+    pub expected: WorkerRetentionExecutionRequest,
+}
+
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(tag = "state", rename_all = "snake_case", deny_unknown_fields)]
+pub enum WorkerRetentionReconciliationResponse {
+    NotCompleted,
+    Completed {
+        receipt: WorkerRetentionExecutionResult,
+    },
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct WorkerSessionRequest {
     pub workspace_id: String,
@@ -2344,6 +2360,18 @@ pub trait RuntimeApi {
         #[body] request: WorkerRetentionExecutionRequest,
     ) -> Result<WorkerRetentionExecutionResult, RuntimeApiError>;
 
+    /// Verify an exact completed receipt; never dispatch physical retention.
+    #[post(
+        "/v1/workers/{worker_id}/retention/reconcile-completed",
+        status = 200,
+        error_status = 400
+    )]
+    async fn reconcile_completed_worker_retention(
+        &self,
+        #[path] worker_id: String,
+        #[body] request: WorkerRetentionReconciliationRequest,
+    ) -> Result<WorkerRetentionReconciliationResponse, RuntimeApiError>;
+
     #[post(
         "/v1/workers/{worker_id}/retention/freeze",
         status = 200,
@@ -3316,6 +3344,15 @@ mod tests {
         ) -> Result<WorkerRetentionExecutionResult, RuntimeApiError> {
             Err(test_error(501))
         }
+
+        async fn reconcile_completed_worker_retention(
+            &self,
+            worker_id: String,
+            request: WorkerRetentionReconciliationRequest,
+        ) -> Result<WorkerRetentionReconciliationResponse, RuntimeApiError> {
+            assert_eq!(worker_id, request.expected.worker_id.to_string());
+            Ok(WorkerRetentionReconciliationResponse::NotCompleted)
+        }
     }
 
     #[tokio::test]
@@ -3386,6 +3423,19 @@ mod tests {
         assert_eq!(receipt.worker_id, purge.removal.worker_id);
         assert_eq!(receipt.operation_id, purge.removal.operation_id);
         assert_eq!(receipt.input_fingerprint, purge.removal.input_fingerprint);
+        let completed = client
+            .reconcile_completed_worker_retention(
+                purge.removal.worker_id.to_string(),
+                WorkerRetentionReconciliationRequest {
+                    expected: purge.removal.clone(),
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            completed,
+            WorkerRetentionReconciliationResponse::NotCompleted
+        );
         let freeze_error = client
             .freeze_worker_removal(purge.removal.worker_id.to_string(), purge.removal.clone())
             .await

@@ -2675,12 +2675,32 @@ async fn archived_removal_rejects_wrong_receipts_and_restarts_original_catalog_c
         f.source,
         "a Runtime retention receipt is not the Backend catalog commit"
     );
-    let prepared = f.prepared();
     let result = f
         .api()
         .runtime
-        .execute_worker_retention(&f.source, prepared.runtime_request.clone())
+        .execute_worker_retention(&f.source, failed.runtime_request.clone())
         .unwrap();
+    assert!(result.source_removed);
+
+    // The Browser still sees a cleanup candidate through the Backend registry.
+    // A new force request must reject without rewinding its ordinary release.
+    let (status, body) = f.cleanup(true).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+    assert!(
+        body.to_string()
+            .contains("workspace_cleanup_worker_removal_failed"),
+        "{body}"
+    );
+    assert_eq!(f.handoff(), progress);
+    let prepared = f.prepared();
+    let mut expected = failed.clone();
+    expected.plan.state = crate::retention::WorkerRemovalPlanState::Executing;
+    expected.plan.updated_at = prepared.plan.updated_at.clone();
+    assert_eq!(
+        prepared, expected,
+        "only the ordinary reprepare may persist"
+    );
+
     let service = WorkerRemovalService::new(f.api());
     for variant in 0..8 {
         let mut wrong = result.clone();
@@ -2772,6 +2792,12 @@ async fn archived_removal_rejects_wrong_receipts_and_restarts_original_catalog_c
         original.plan.input_fingerprint
     );
     assert_eq!(completed.plan.archive_id, original.plan.archive_id);
+    assert_eq!(
+        completed.plan.state,
+        crate::retention::WorkerRemovalPlanState::Succeeded
+    );
+    assert_eq!(completed.runtime_request, failed.runtime_request);
+    assert!(!f.handoff().metadata.discard_unrecorded);
     let saved = f
         .api()
         .config_store
@@ -2779,7 +2805,10 @@ async fn archived_removal_rejects_wrong_receipts_and_restarts_original_catalog_c
         .unwrap()
         .unwrap();
     assert_eq!(saved.operation_id, result.operation_id);
-    assert_eq!(saved.archive_id, result.archive.unwrap().archive_id);
+    let manifest = result.archive.unwrap();
+    assert_eq!(saved.archive_id, manifest.archive_id);
+    assert_eq!(saved.checksum_sha256, manifest.content_checksum_sha256);
+    assert_eq!(saved.content_bytes, manifest.content_bytes);
     assert_eq!(
         f.model.inputs.lock().unwrap().len(),
         model_jobs,

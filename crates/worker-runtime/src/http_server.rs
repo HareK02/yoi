@@ -3639,6 +3639,14 @@ mod tests {
                 format!("/v1/workers/{worker_id}/retention/execute"),
                 serde_json::to_vec(&body).unwrap(),
             ),
+            (
+                "POST",
+                format!("/v1/workers/{worker_id}/retention/reconcile-completed"),
+                serde_json::to_vec(&runtime_api::WorkerRetentionReconciliationRequest {
+                    expected: body.clone(),
+                })
+                .unwrap(),
+            ),
         ] {
             let unsigned = app
                 .clone()
@@ -3678,6 +3686,113 @@ mod tests {
             let error: RuntimeHttpErrorResponse = read_json(response).await;
             assert_eq!(error.error.code, expected_code);
         }
+    }
+
+    #[cfg(feature = "fs-store")]
+    #[tokio::test]
+    async fn signed_retention_reconciliation_requires_exact_scope_and_does_not_execute() {
+        use runtime_api::{
+            DiagnosticsDisposition, SessionDisposition, WorkerRetentionReconciliationRequest,
+            WorkerRetentionReconciliationResponse,
+        };
+
+        let temp = tempfile::tempdir().unwrap();
+        let runtime =
+            Runtime::with_fs_store(crate::fs_store::FsRuntimeStoreOptions::new(temp.path()))
+                .unwrap();
+        runtime.bind_runtime_identity("runtime-test").unwrap();
+        let identity = RuntimeIdentityMaterial::generate("workspace-key").unwrap();
+        let trust = workspace_trust(&identity);
+        let app = runtime_http_router_with_workspace_auth(
+            runtime,
+            Some("local-token".into()),
+            workspace_test_auth(vec![trust.clone()]),
+        );
+        let worker_id = WorkerId::now_v7();
+        let path = format!("/v1/workers/{worker_id}/retention/reconcile-completed");
+        let request = WorkerRetentionReconciliationRequest {
+            expected: runtime_api::WorkerRetentionExecutionRequest {
+                operation_id: "unexecuted-operation".into(),
+                input_fingerprint: "original-input".into(),
+                archive_id: Some("unexecuted-archive".into()),
+                workspace_id: "workspace-a".into(),
+                source_runtime_id: "runtime-test".into(),
+                worker_id,
+                source_created_at: "2026-01-01T00:00:00Z".into(),
+                removed_at: "2026-01-02T00:00:00Z".into(),
+                effective_profile: None,
+                retention_class: None,
+                policy_id: "backend-subject-removal-archive-v1".into(),
+                session_disposition: SessionDisposition::Archive,
+                diagnostics_disposition: DiagnosticsDisposition::Purge,
+            },
+        };
+        let source = temp.path().join("workers").join(worker_id.to_string());
+        std::fs::create_dir_all(&source).unwrap();
+        std::fs::write(source.join("source-sentinel"), b"original").unwrap();
+        let body = serde_json::to_vec(&request).unwrap();
+        for (token, status) in [
+            ("Bearer invalid-token", StatusCode::UNAUTHORIZED),
+            ("Bearer local-token", StatusCode::FORBIDDEN),
+        ] {
+            let response = app
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .method("POST")
+                        .uri(&path)
+                        .header(header::CONTENT_TYPE, "application/json")
+                        .header(header::AUTHORIZATION, token)
+                        .body(Body::from(body.clone()))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(response.status(), status);
+        }
+        for (case, status) in [
+            ("permission", StatusCode::UNAUTHORIZED),
+            ("workspace", StatusCode::FORBIDDEN),
+            ("runtime", StatusCode::BAD_REQUEST),
+            ("worker", StatusCode::BAD_REQUEST),
+            ("exact", StatusCode::OK),
+        ] {
+            let mut value = request.clone();
+            match case {
+                "workspace" => value.expected.workspace_id = "workspace-b".into(),
+                "runtime" => value.expected.source_runtime_id = "other-runtime".into(),
+                "worker" => value.expected.worker_id = WorkerId::now_v7(),
+                _ => (),
+            }
+            let body = serde_json::to_vec(&value).unwrap();
+            let mut claims = signed_claims(&trust, "POST", &path, &body);
+            assert_eq!(claims.operation, "workers:delete");
+            assert_eq!(claims.worker_id, Some(worker_id.to_string()));
+            if case == "permission" {
+                claims.operation = "workers:read".into();
+            }
+            let response =
+                signed_request(app.clone(), &identity, &claims, body, "workspace-a").await;
+            assert_eq!(response.status(), status, "{case}");
+            if case == "exact" {
+                assert_eq!(
+                    read_json::<WorkerRetentionReconciliationResponse>(response).await,
+                    WorkerRetentionReconciliationResponse::NotCompleted
+                );
+            }
+        }
+        assert_eq!(
+            std::fs::read(source.join("source-sentinel"))
+                .unwrap()
+                .as_slice(),
+            b"original"
+        );
+        assert!(
+            !temp
+                .path()
+                .join("archives/workers/unexecuted-archive")
+                .exists()
+        );
     }
 
     #[tokio::test]

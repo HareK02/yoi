@@ -2443,6 +2443,11 @@ pub(super) fn finish_worker_removal<T>(
         return Ok(commit());
     }
     let Some(attr) = removal_attribution(service, target)? else {
+        if prepared.plan.is_retired_subject_archive() {
+            return Err(Error::RepositoryConflict(
+                "Retired archive receipt requires the original Subject attribution".into(),
+            ));
+        }
         return Ok(commit());
     };
     let request = &prepared.runtime_request;
@@ -2532,6 +2537,21 @@ pub(super) fn finish_worker_removal<T>(
                 "Session erased during removal; reconcile the same removal operation".into(),
             ));
         }
+        return Ok(commit());
+    }
+    if progress.is_none() && prepared.plan.is_retired_subject_archive() {
+        // Old Archive overrides did not record a modern freeze. Only an exact
+        // completed receipt, checked above, can reach this catalog-only branch.
+        // It is not new authority to copy data or to waive original recording.
+        if !store
+            .journal_worker_was_released(&attr.subject_id, &attr.runtime_id, &attr.worker_id)
+            .map_err(domain)?
+        {
+            return Err(Error::RepositoryConflict(
+                "Retired archive receipt requires the saved Journal writer release".into(),
+            ));
+        }
+        require_body_recording_and_effects_ended(&api, &store, &attr)?;
         return Ok(commit());
     }
     if progress.is_none()

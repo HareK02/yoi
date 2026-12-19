@@ -1646,6 +1646,17 @@ pub trait ControlPlaneStore: Send + Sync + WorkspaceDeletionStore {
             "Erased removal reconciliation authority is unavailable".into(),
         ))
     }
+    fn commit_retired_archive_receipt(
+        &self,
+        workspace_id: &str,
+        prepared: &crate::retention::PreparedWorkerRemoval,
+        result: &worker_runtime::retention::WorkerRetentionExecutionResult,
+    ) -> std::result::Result<WorkerRemovalCommit, crate::retention::WorkerRetentionError> {
+        let _ = (workspace_id, prepared, result);
+        Err(crate::retention::WorkerRetentionError::Invalid(
+            "Retired archive reconciliation is unavailable".into(),
+        ))
+    }
     fn list_workspaces(&self) -> Result<Vec<WorkspaceRecord>>;
     fn upsert_repository(&self, record: &RepositoryRecord) -> Result<()>;
     fn insert_repository(&self, record: &RepositoryRecord) -> Result<RepositoryInsertOutcome>;
@@ -6932,6 +6943,14 @@ impl ControlPlaneStore for SqliteWorkspaceStore {
             result,
             proof,
         )
+    }
+    fn commit_retired_archive_receipt(
+        &self,
+        workspace_id: &str,
+        prepared: &crate::retention::PreparedWorkerRemoval,
+        result: &worker_runtime::retention::WorkerRetentionExecutionResult,
+    ) -> std::result::Result<WorkerRemovalCommit, crate::retention::WorkerRetentionError> {
+        SqliteWorkspaceStore::commit_retired_archive_receipt(self, workspace_id, prepared, result)
     }
     fn list_workspaces(&self) -> Result<Vec<WorkspaceRecord>> {
         self.with_conn(|conn| {

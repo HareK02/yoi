@@ -2953,18 +2953,121 @@ impl WorkerRemovalService {
                 ));
             }
         };
+        self.finish_resumed_worker_retention(target, &prepared, result, cleanup, &timing)
+    }
+
+    fn reconcile_retired_archive_receipt(
+        &self,
+        runtime: &RuntimeRegistry,
+        target: &RuntimeWorkerRef,
+        prepared: &crate::retention::PreparedWorkerRemoval,
+        cleanup: Option<&CleanupWorkerCandidate>,
+        parent_workspace_deletion_operation_id: Option<&str>,
+    ) -> std::result::Result<worker::WorkspaceResponse, WorkerRemovalFailure> {
+        use crate::retention::WorkerRemovalPlanState;
+        let plan = &prepared.plan;
+        let unconfirmed = || {
+            worker_remove_error_response(
+                StatusCode::CONFLICT,
+                "retired_archive_receipt_unconfirmed",
+                "The retired archive operation requires its original completed Runtime receipt",
+            )
+        };
+        if !matches!(
+            plan.state,
+            WorkerRemovalPlanState::Executing | WorkerRemovalPlanState::Failed
+        ) || plan.session_disposition != worker_runtime::retention::SessionDisposition::Archive
+            || plan.archive_id.is_none()
+            || !plan.blockers.is_empty()
+        {
+            return Ok(unconfirmed());
+        }
+        let timing = WorkerRemovalTiming::new(
+            &self.workspace_id,
+            target,
+            Some(&plan.operation_id),
+            "server_resume_total",
+        );
+        let result = match timing.measure("runtime_retention_receipt", || {
+            runtime.reconcile_completed_worker_retention(target, prepared.runtime_request.clone())
+        }) {
+            Ok(Some(result)) => result,
+            // Older or unavailable Runtime peers cannot authorize physical retry.
+            // Do not advance the plan, detach Workdirs, or substitute a Purge.
+            Ok(None) => return Ok(unconfirmed()),
+            Err(error) => {
+                tracing::warn!(operation_id = %plan.operation_id, ?error, "Retired Archive receipt observation failed");
+                return Ok(unconfirmed());
+            }
+        };
+        // If explicit Session erasure won before the catalog commit, keep its
+        // independent proof path without ever executing the retired request.
+        let erasure_ack = match subjektiv_journal::erased_archive_removal_proof(
+            self, runtime, target, prepared,
+        ) {
+            Ok(ack) => ack,
+            Err(error) => {
+                return WorkerRemovalFailure::storage_response(
+                    worker_remove_error_response(
+                        StatusCode::CONFLICT,
+                        "erased_removal_reconciliation_unconfirmed",
+                        &error.to_string(),
+                    ),
+                    error,
+                );
+            }
+        };
+        if let Some(parent) = parent_workspace_deletion_operation_id {
+            self.store
+                .append_workspace_deletion_child_operation(parent, &plan.operation_id)
+                .map_err(WorkerRemovalFailure::from)?;
+        }
+        if let Some(ack) = erasure_ack {
+            if let Err(error) = self
+                .store
+                .audit_erased_worker_removal_receipt(prepared, &ack, &result)
+            {
+                return WorkerRemovalFailure::commit_response(error, cleanup);
+            }
+            return match self.worker_projection.publish_ordered(|| {
+                self.store
+                    .commit_erased_worker_removal(&self.workspace_id, prepared, &result, &ack)
+                    .map(|commit| ((), commit.catalog))
+            }) {
+                Ok(()) => Ok(worker_remove_success_response(target)),
+                Err(error) => WorkerRemovalFailure::commit_response(error, cleanup),
+            };
+        }
+        self.finish_resumed_worker_retention(target, prepared, result, cleanup, &timing)
+    }
+
+    fn finish_resumed_worker_retention(
+        &self,
+        target: &RuntimeWorkerRef,
+        prepared: &crate::retention::PreparedWorkerRemoval,
+        result: worker_runtime::retention::WorkerRetentionExecutionResult,
+        cleanup: Option<&CleanupWorkerCandidate>,
+        timing: &WorkerRemovalTiming,
+    ) -> std::result::Result<worker::WorkspaceResponse, WorkerRemovalFailure> {
         let commit_timing = timing.phase("journal_validation_and_metadata_commit");
         let commit_result =
-            match subjektiv_journal::finish_worker_removal(self, target, &prepared, &result, || {
+            match subjektiv_journal::finish_worker_removal(self, target, prepared, &result, || {
                 self.worker_projection.publish_ordered(|| {
-                    self.store
-                        .commit_worker_removal(
+                    let commit = if prepared.plan.is_retired_subject_archive() {
+                        self.store.commit_retired_archive_receipt(
+                            &self.workspace_id,
+                            prepared,
+                            &result,
+                        )
+                    } else {
+                        self.store.commit_worker_removal(
                             &self.workspace_id,
                             &prepared.plan.operation_id,
                             &prepared.plan.input_fingerprint,
                             &result,
                         )
-                        .map(|commit| ((), commit.catalog))
+                    };
+                    commit.map(|commit| ((), commit.catalog))
                 })
             }) {
                 Ok(result) => result,
@@ -2988,15 +3091,18 @@ impl WorkerRemovalService {
                 Ok(worker_remove_success_response(target))
             }
             Err(error) => {
-                if let Err(save_error) = self.store.fail_worker_removal(
-                    &self.workspace_id,
-                    &prepared.plan.operation_id,
-                    &prepared.plan.input_fingerprint,
-                    "metadata_commit_failed",
-                ) && !matches!(
-                    error,
-                    crate::retention::WorkerRetentionError::ManagedConflict(_)
-                ) {
+                if !prepared.plan.is_retired_subject_archive()
+                    && let Err(save_error) = self.store.fail_worker_removal(
+                        &self.workspace_id,
+                        &prepared.plan.operation_id,
+                        &prepared.plan.input_fingerprint,
+                        "metadata_commit_failed",
+                    )
+                    && !matches!(
+                        error,
+                        crate::retention::WorkerRetentionError::ManagedConflict(_)
+                    )
+                {
                     return WorkerRemovalFailure::commit_response(save_error, cleanup);
                 }
                 WorkerRemovalFailure::commit_response(error, cleanup)
@@ -3327,6 +3433,15 @@ impl WorkerRemovalService {
                     prepared.plan.operation_id.clone(),
                     prepared.plan.input_fingerprint.clone(),
                 ));
+            }
+            if prepared.plan.is_retired_subject_archive() {
+                return self.reconcile_retired_archive_receipt(
+                    runtime,
+                    target,
+                    &prepared,
+                    cleanup,
+                    parent_workspace_deletion_operation_id,
+                );
             }
             let prepared = if matches!(
                 prepared.plan.state,
