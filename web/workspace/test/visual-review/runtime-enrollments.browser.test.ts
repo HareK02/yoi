@@ -215,18 +215,22 @@ Deno.test("Runtime enrollment review preserves exact decisions, failure recovery
             await page.getByText("No Runtimes are visible.", { exact: true })
               .waitFor();
             if (!before && state !== "member") {
-              await page.getByRole("heading", {
+              const section = page.getByRole("heading", {
                 name: "Pending enrollment",
                 exact: true,
-              }).waitFor();
+              });
+              if (state !== "forbidden") await section.waitFor();
               if (state === "error") {
                 await page.getByRole("alert").filter({
-                  hasText: "Enrollment service unavailable",
+                  hasText: "Pending Runtime enrollments could not be refreshed.",
                 }).waitFor();
+                assertEquals(await page.getByText("Enrollment service unavailable").count(), 0);
               } else if (state === "forbidden") {
                 await page.getByRole("alert").filter({
-                  hasText: "Owner permission required",
+                  hasText: "Runtime management access denied.",
                 }).waitFor();
+                assertEquals(await section.count(), 0);
+                assertEquals(await page.getByText("Owner permission required").count(), 0);
                 assertEquals(
                   await page.getByRole("button", {
                     name: "Approve",
@@ -255,7 +259,7 @@ Deno.test("Runtime enrollment review preserves exact decisions, failure recovery
               );
               assertEquals(enrollmentRequests, []);
             }
-            if (!before && state !== "member") {
+            if (!before && state !== "member" && state !== "forbidden") {
               const busy = await page.locator(".enrollments").getAttribute(
                 "aria-busy",
               );
