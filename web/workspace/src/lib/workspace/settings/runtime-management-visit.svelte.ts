@@ -60,8 +60,10 @@ export class RuntimeManagementVisit {
 
   deny({ detail = false } = {}) {
     this.denied = true;
-    if (detail) this.detailDenied = true;
-    this.trustAuthorityBarrier = null;
+    if (detail) {
+      this.detailDenied = true;
+      this.trustAuthorityBarrier = null;
+    }
     this.trust = null;
     this.registrations = new Map();
     this.enrollments.clear();

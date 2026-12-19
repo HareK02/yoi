@@ -99,6 +99,11 @@ Deno.test("Runtime trust distinguishes conflict and fresh reads", async () => {
         ["visit-conflict-role-before-retry", 390, "light"],
         ["visit-conflict-role-identity-changed", 768, "light"],
         ["visit-conflict-role-identity-unavailable", 390, "dark"],
+        ["visit-conflict-role-parent-match", 768, "light"],
+        ["visit-conflict-role-parent-mismatch", 390, "dark"],
+        ["visit-conflict-role-parent-auth-denied", 768, "dark"],
+        ["visit-conflict-role-parent-identity-lost", 390, "light"],
+        ["visit-conflict-role-parent-identity-lost-first", 768, "light"],
         ["confirmed-revoke", 1440, "light"],
         ["confirmed-revoke-mobile", 390, "dark"],
         ["revoke-session-lost", 768, "dark"],
@@ -156,7 +161,11 @@ Deno.test("Runtime trust distinguishes conflict and fresh reads", async () => {
       const conflictReadRace = scenario.startsWith("visit-conflict-read-");
       const conflictReadDenied = scenario === "visit-conflict-read-denied";
       const roleReadRace = scenario.startsWith("visit-conflict-role-");
-      const holdRoleIdentity = scenario === "visit-conflict-role-whoami";
+      const readOnlyParent = scenario.startsWith("visit-conflict-role-parent-");
+      const holdRoleIdentity = scenario === "visit-conflict-role-whoami" || readOnlyParent;
+      const identityFailsFirst = scenario === "visit-conflict-role-parent-identity-lost-first";
+      const parentReadRoleFailed = readOnlyParent && scenario.includes("identity-lost");
+      const parentReadRoleMatches = scenario === "visit-conflict-role-parent-match";
       const applyRoleBeforeRetry = scenario === "visit-conflict-role-before-retry";
       const movedBeforeRole = scenario === "visit-conflict-role-other";
       const roleIdentityChanged = scenario === "visit-conflict-role-identity-changed";
@@ -261,6 +270,8 @@ Deno.test("Runtime trust distinguishes conflict and fresh reads", async () => {
       const earlier = Promise.withResolvers<void>();
       const conflictRecheckStarted = Promise.withResolvers<void>();
       const roleResponseServed = Promise.withResolvers<void>();
+      const retryWorkspaceStarted = Promise.withResolvers<void>();
+      const releaseRetryWorkspace = Promise.withResolvers<void>();
       let readRole = false;
       let readRoleIdentity = false;
       let releasingRole = false;
@@ -413,6 +424,15 @@ Deno.test("Runtime trust distinguishes conflict and fresh reads", async () => {
           readRoleIdentity = true;
           conflictRecheckStarted.resolve();
           await hold.promise;
+          if (parentReadRoleFailed) return route.abort("failed");
+          if (scenario === "visit-conflict-role-parent-auth-denied") {
+            return route.fulfill({ status: 401, body: "PRIVATE identity" });
+          }
+          if (scenario === "visit-conflict-role-parent-mismatch") {
+            const json = await (await route.fetch()).json();
+            json.authentication_reference = "different-authentication";
+            return route.fulfill({ json });
+          }
           return route.continue();
         }
         if (url.pathname.endsWith("/workspace") && writes.length) {
@@ -431,6 +451,13 @@ Deno.test("Runtime trust distinguishes conflict and fresh reads", async () => {
           if (visitRace && !parentRecovered) {
             if (pendingConflict) await earlier.promise;
             else return route.fulfill({ status: 503, body: "fixture parent unavailable" });
+          }
+          if (readOnlyParent && parentRecovered) {
+            retryWorkspaceStarted.resolve();
+            if (identityFailsFirst) await releaseRetryWorkspace.promise;
+            const json = await (await route.fetch()).json();
+            json.permissions.manage_runtimes = false;
+            return route.fulfill({ json });
           }
           if (revokeParentFault && !parentRecovered) return route.fulfill({ status: 503, body: "fixture parent unavailable" });
           if (
@@ -752,6 +779,40 @@ Deno.test("Runtime trust distinguishes conflict and fresh reads", async () => {
             parentRecovered = true;
             await page.getByRole("button", { name: "Retry", exact: true }).click();
           };
+          if (readOnlyParent) {
+            await retry();
+            await retryWorkspaceStarted.promise;
+            if (identityFailsFirst) {
+              const failed = page.waitForEvent("requestfailed", {
+                predicate: (r) => r.url().endsWith("/whoami"),
+              });
+              hold.resolve();
+              await failed;
+              await page.evaluate(() => new Promise<void>((done) =>
+                requestAnimationFrame(() => requestAnimationFrame(() => done()))));
+              releaseRetryWorkspace.resolve();
+            } else {
+              await has("Verifying Runtime management access");
+              await assertFenced();
+              assertEquals(await region.getByText(/was rejected/).count(), 0);
+              hold.resolve();
+            }
+            if (parentReadRoleMatches) {
+              await region.getByRole("heading", { name: "Identity and binding", exact: true }).waitFor();
+            } else {
+              if (parentReadRoleFailed) await has("Could not verify Runtime management access.");
+              else await region.getByText("Verifying Runtime management access").waitFor({ state: "detached" });
+              await assertFenced();
+            }
+            assertEquals(await region.getByText(/was rejected|PRIVATE/).count(), 0);
+            for (const control of ["Revoke trust", "Edit Runtime", "Test"]) {
+              assertEquals(await button(control).count(), 0);
+            }
+            assertEquals(reads, 4);
+            assertEquals(writes, ["DELETE " + revokePath]);
+            await capture("read-only-parent");
+            continue;
+          }
           if (movedBeforeRole) {
             parentRecovered = true;
             await page.evaluate(() => {

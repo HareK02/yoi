@@ -319,9 +319,13 @@
     if (!owner || owner.denied || owner.trustWrite) return null;
     const token = {};
     owner.trustWrite = token;
+    // A read-only visit cannot settle a write receipt or start another write,
+    // but the started identity check can still withhold the old detail.
+    const ownsRead = () => management.visit === owner && !owner.detailDenied && owner.trustWrite === token;
     return {
       owner,
-      current: () => management.visit === owner && !owner.denied && owner.trustWrite === token,
+      ownsRead,
+      current: () => ownsRead() && !owner.denied,
       finish: () => { if (owner.trustWrite === token) owner.trustWrite = null; },
     };
   }
@@ -395,7 +399,7 @@
     const readStarted = performance.now();
     const denied = (status?: number) => {
       if (status !== 401 && status !== 403) return false;
-      if (!write.current()) return true;
+      if (!write.ownsRead()) return true;
       if (currentResult(source)) reportDetail('Could not verify Runtime trust: access denied. Reload the page.');
       write.owner.deny({ detail: true });
       return true;
@@ -411,7 +415,7 @@
     );
     if (denied(workspaceResult.status)) return;
     const canRenderWorkspace = currentResult(source);
-    if (!write.current()) return;
+    if (!write.ownsRead()) return;
     const workspace = workspaceResult.data;
     if (workspace?.workspace_id !== workspaceId) {
       if (canRenderWorkspace) reportTrustFailure(message);
@@ -420,7 +424,7 @@
     const accessLost = !workspace.permissions.manage_runtimes;
     // A read-only response must be attributed to the sending visit even if
     // the old UI was destroyed. Never continue a positive projection for it.
-    if (!accessLost && !canRenderWorkspace) return;
+    if (!accessLost && (!canRenderWorkspace || !write.current())) return;
     if (accessLost) {
       write.owner.trustAuthorityBarrier = 'checking';
       if (canRenderWorkspace) clearDetailAlert();
@@ -430,7 +434,7 @@
       return null;
     });
     const render = currentResult(source);
-    if (!write.current()) return;
+    if (!write.ownsRead()) return;
     if (!session) {
       write.owner.trustAuthorityBarrier = performance.now();
       if (render) clearDetailAlert();
@@ -442,8 +446,11 @@
       if (render) reportDetail('Your session changed. Reload the page.');
       return;
     }
-    if (accessLost) write.owner.deny();
-    if (!render) return;
+    if (accessLost) {
+      if (write.owner.trustAuthorityBarrier === 'checking') write.owner.trustAuthorityBarrier = null;
+      write.owner.deny();
+    }
+    if (!render || (!accessLost && write.owner.denied)) return;
     if (accessLost) reportDetail('Runtime management access is no longer available.');
     data = { ...source, workspace, readStarted, detailStarted: readStarted, runtimeDetail: detail, runtimeDetailError: null };
   }
