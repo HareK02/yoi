@@ -1402,7 +1402,10 @@ async fn retired_worker_assignment_cannot_create_a_new_compound_resource_intent(
             "workdir_bindings":[]
         })).unwrap(),
     )).await;
-    assert_eq!(status, StatusCode::NOT_FOUND, "{body}");
+    // The removed operation is not routed. PUT reaches the GET-only SPA
+    // fallback, which refuses it without reading or disclosing Ticket state.
+    assert_eq!(status, StatusCode::METHOD_NOT_ALLOWED, "{body}");
+    assert_eq!(body, json!({"text":""}));
     assert_eq!(f.ticket_snapshot(), before);
     assert_eq!(f.current_link("checkout"), link);
     assert_eq!(f.runtime.calls(), calls);

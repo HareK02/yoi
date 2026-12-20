@@ -124,15 +124,41 @@ async fn dispatch(
         &WorkspaceApi,
         &WorkerOperationContext,
         &CleanupWorkerCandidate,
+        bool,
         &mut Item,
     ) -> ApiResult<()>,
     observe: impl Future<Output = ApiResult<RuntimeCleanupPlanResponse>>,
 ) -> ApiResult<Batch> {
     let targets = selection(snapshot, request)?;
+    let discard_targets: HashSet<_> = request
+        .confirm_unrecorded_discard_target_ids
+        .iter()
+        .map(String::as_str)
+        .collect();
+    if discard_targets.iter().any(|id| {
+        !targets.iter().any(|target| {
+            matches!(target, Target::Worker(c) if c.target_id == *id && c.action == CleanupTargetKind::WorkerDelete)
+        })
+    }) {
+        return Err(cleanup_api_error(
+            &snapshot.runtime_id,
+            "workspace_cleanup_invalid_discard_confirmation",
+            "Unrecorded-history discard must name a selected Worker in the current cleanup plan",
+        ));
+    }
     let mut results: Vec<_> = targets.iter().map(Target::pending).collect();
     for (target, item) in targets.iter().zip(&mut results) {
         let outcome = match target {
-            Target::Worker(c) => worker_action(api, context, c, item).await,
+            Target::Worker(c) => {
+                worker_action(
+                    api,
+                    context,
+                    c,
+                    discard_targets.contains(c.target_id.as_str()),
+                    item,
+                )
+                .await
+            }
             Target::Workdir(c) => {
                 context.authorize_workspace(api).await?;
                 remove_workdir(api, c, item).await
@@ -215,6 +241,7 @@ async fn remove_worker(
     api: &WorkspaceApi,
     context: &WorkerOperationContext,
     c: &CleanupWorkerCandidate,
+    discard_unrecorded: bool,
     item: &mut Item,
 ) -> ApiResult<()> {
     if let Some(reason) = &c.blocking_reason {
@@ -235,7 +262,7 @@ async fn remove_worker(
     let worker = RuntimeWorkerRef::new(&c.runtime_id, &c.runtime_worker_id);
     let result = WorkspaceWorker::resolve_async(api, &worker.runtime_id, &worker.worker_id)
         .await?
-        .delete_from_plan(context, c)
+        .delete_from_plan(context, c, discard_unrecorded)
         .await?;
     if result.runtime_id != worker.runtime_id
         || result.worker_id != worker.worker_id

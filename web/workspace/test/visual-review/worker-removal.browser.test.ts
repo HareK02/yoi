@@ -7,11 +7,12 @@ import { startOwnedProcesses, stopOwnedProcesses } from "../../../../tools/web-u
 Deno.test("Worker removal receipts retain Workers and expose saved progress after reload", async () => {
   const option = (name: string) => Deno.args.find((arg) => arg.startsWith(`${name}=`))?.slice(name.length + 1);
   const recoveryOnly = Deno.args.includes("--recovery-only");
+  const forceDeleteOnly = Deno.args.includes("--force-delete-only");
   const before = Deno.args.includes("--before");
   const lifecycleOnly = Deno.args.includes("--lifecycle-only");
   const lifecycleBefore = Deno.args.includes("--lifecycle-before");
   const root = new URL("../../../../", import.meta.url).pathname;
-  const output = option("--output") ?? `${root}web/workspace/.svelte-kit/removal-review/${lifecycleOnly ? "lifecycle-" : ""}${before || lifecycleBefore ? "before" : "after"}/`;
+  const output = option("--output") ?? `${root}web/workspace/.svelte-kit/removal-review/${lifecycleOnly ? "lifecycle-" : forceDeleteOnly ? "force-delete-" : ""}${before || lifecycleBefore ? "before" : "after"}/`;
   const build = option("--build") ?? `${root}web/workspace/build`;
   if (!output.endsWith("/")) throw new Error("--output must end with /");
   await Deno.mkdir(output, { recursive: true });
@@ -97,6 +98,9 @@ Deno.test("Worker removal receipts retain Workers and expose saved progress afte
               "**/api/hosting/access",
               (route) => route.fulfill({ json: { is_admin: false } }),
             );
+            await page.route("**/api/w/*/user-notifications?*", (route) => route.fulfill({ json: {
+              workspace_id: "home-owner", items: [], removed_ids: [], next_cursor: null, sync_cursor: "0",
+            } }));
             await page.route("**/api/w/*/workspace", async (route) => {
               const response = await route.fetch();
               const fixture = await response.json();
@@ -198,8 +202,17 @@ Deno.test("Worker removal receipts retain Workers and expose saved progress afte
             await page.route(
               "**/api/w/*/runtimes/runtime-a/cleanup-executions",
               (route) => {
+                const body = route.request().postDataJSON();
+                const force = Object.hasOwn(body, "confirm_unrecorded_discard_target_ids");
+                assertEquals(body, {
+                  expected_plan_digest: "plan-original",
+                  worker_target_ids: ["worker-target"],
+                  workdir_target_ids: [],
+                  confirm_dirty_discard_target_ids: [],
+                  ...(force ? { confirm_unrecorded_discard_target_ids: ["worker-target"] } : {}),
+                });
                 mutations++;
-                if (active >= 1) deleted = true;
+                if (force || active >= 1) deleted = true;
                 else active++;
                 return route.fulfill({
                   status: deleted ? 200 : 202,
@@ -255,6 +268,22 @@ Deno.test("Worker removal receipts retain Workers and expose saved progress afte
               socket.onMessage((data) => {
                 const frame = JSON.parse(String(data));
                 if (frame?.message?.method !== "subscribe_events") return;
+                const selector = frame.message.params.selector;
+                if (selector.topic !== "workspace_workers") {
+                  const snapshot = selector.topic === "user_notifications"
+                    ? { topic: "user_notifications" }
+                    : { topic: "workspace_workdirs", data: { workdirs: [] } };
+                  socket.send(JSON.stringify({
+                    protocol_version: 2, frame: "response", message: {
+                      result: "subscribed", payload: {
+                        request_id: frame.message.params.request_id,
+                        subscription_id: `removal-${selector.topic}`,
+                        selector, snapshot,
+                      },
+                    },
+                  }));
+                  return;
+                }
                 socket.send(
                   JSON.stringify({
                     protocol_version: 2,
@@ -321,6 +350,60 @@ Deno.test("Worker removal receipts retain Workers and expose saved progress afte
               throw error;
             });
             await capture("normal", documentStatus);
+            if (forceDeleteOnly) {
+              if (before) {
+                const showSidebar = page.getByRole("button", { name: "Show sidebar", exact: true });
+                if (await showSidebar.isVisible()) await showSidebar.click();
+                await page.locator(".worker-nav-item").first().hover();
+                await page.getByRole("button", { name: `Actions for ${worker.display_name}`, exact: true }).click();
+                await capture("delete-menu-before", documentStatus);
+                assertEquals(mutations, 0);
+                assertEquals(errors, []);
+                continue;
+              }
+              const discardLabel = "Force delete and discard unrecorded Session history";
+              await page.getByRole("button", { name: `Delete ${worker.display_name}`, exact: true }).click();
+              const dialog = page.getByRole("dialog", { name: `Delete ${worker.display_name}?`, exact: true });
+              await dialog.waitFor();
+              assertEquals(await dialog.getByRole("checkbox", { name: discardLabel }).isChecked(), false);
+              await capture("page-normal-confirmation", documentStatus);
+              await dialog.getByRole("checkbox", { name: discardLabel }).check();
+              await capture("page-force-confirmation", documentStatus);
+              await dialog.getByRole("button", { name: "Cancel", exact: true }).click();
+              assertEquals(mutations, 0);
+              await page.getByRole("button", { name: `Delete ${worker.display_name}`, exact: true }).click();
+              assertEquals(await dialog.getByRole("checkbox", { name: discardLabel }).isChecked(), false);
+              await dialog.getByRole("button", { name: "Delete Worker", exact: true }).click();
+              await page.locator("main").getByText("Removal waiting", { exact: true }).waitFor();
+              assertEquals(mutations, 1);
+              documentStatus = (await page.reload())?.status() ?? null;
+              await page.locator("main").getByText("Removal waiting", { exact: true }).waitFor();
+              const showSidebar = page.getByRole("button", { name: "Show sidebar", exact: true });
+              if (await showSidebar.isVisible()) await showSidebar.click();
+              await page.locator(".worker-nav-item").first().hover();
+              await page.getByRole("button", { name: `Actions for ${worker.display_name}`, exact: true }).click();
+              await page.getByRole("menuitem", { name: "Delete", exact: true }).click();
+              await dialog.waitFor();
+              assertEquals(await dialog.getByRole("checkbox", { name: discardLabel }).isChecked(), false);
+              await capture("sidebar-normal-confirmation", documentStatus);
+              await dialog.getByRole("checkbox", { name: discardLabel }).check();
+              await capture("sidebar-force-confirmation", documentStatus);
+              await page.keyboard.press("Escape");
+              await dialog.waitFor({ state: "hidden" });
+              assertEquals(mutations, 1);
+              await page.getByRole("button", { name: `Actions for ${worker.display_name}`, exact: true }).click();
+              await page.getByRole("menuitem", { name: "Delete", exact: true }).click();
+              assertEquals(await dialog.getByRole("checkbox", { name: discardLabel }).isChecked(), false);
+              await dialog.getByRole("checkbox", { name: discardLabel }).check();
+              await dialog.getByRole("button", { name: "Force delete Worker", exact: true }).click();
+              await page.getByText("Worker deleted", { exact: true }).first().waitFor();
+              assertEquals(mutations, 2);
+              documentStatus = (await page.goto(`${base}/w/${workspace}/workers`))?.status() ?? null;
+              await page.locator("main").getByText("No Workers are visible.", { exact: true }).waitFor();
+              await capture("force-deleted", documentStatus);
+              assertEquals(errors, []);
+              continue;
+            }
             if (lifecycleOnly) {
               // Keep the old catalog status deliberately stopped. These frames
               // exercise the real page and sidebar's canonical lifecycle gates.
@@ -401,6 +484,7 @@ Deno.test("Worker removal receipts retain Workers and expose saved progress afte
               name: `Delete ${worker.display_name}`,
               exact: true,
             }).click();
+            if (!before) await page.getByRole("dialog").getByRole("button", { name: "Delete Worker", exact: true }).click();
             if (before) {
               await page.getByText("Worker deletion failed", { exact: true })
                 .first().waitFor();
@@ -510,7 +594,7 @@ Deno.test("Worker removal receipts retain Workers and expose saved progress afte
   } finally {
     await Deno.writeTextFile(
       `${output}review-context.json`,
-      JSON.stringify({ before, recoveryOnly, build, browserExecutable: option("--browser-executable") ?? "Playwright default", evidence }, null, 2),
+      JSON.stringify({ before, recoveryOnly, forceDeleteOnly, build, browserExecutable: option("--browser-executable") ?? "Playwright default", evidence }, null, 2),
     );
     await stopOwnedProcesses(processes);
   }

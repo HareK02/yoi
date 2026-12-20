@@ -343,7 +343,7 @@ impl FeatureStorage {
                 lifecycle.reserve(
                     scope,
                     feature,
-                    path,
+                    owner::ReservationPath::new(path),
                     request,
                     lifecycle.request_kind(request)?.as_deref().ok_or_else(|| {
                         FeatureStorageError::Identity("catalog request differs".into())
@@ -354,7 +354,7 @@ impl FeatureStorage {
                 lifecycle.reserve(
                     scope,
                     feature,
-                    path,
+                    owner::ReservationPath::new(path),
                     request,
                     lifecycle
                         .request_kind(request)?
@@ -592,14 +592,13 @@ impl FeatureStorage {
                 result
             };
             #[cfg(feature = "test-support")]
-            durable_create_directory(&self.feature_dir(scope_id), &mut counted_sync)?;
-            #[cfg(not(feature = "test-support"))]
-            durable_create_directory(&self.feature_dir(scope_id), sync)?;
+            let sync = &mut counted_sync;
+            let target = owner::ReservationPath::prepare_feature(&path, sync)?;
             if let Some(admission) = admission {
                 lifecycle.reserve(
                     scope_id,
                     &registration.feature_id,
-                    &path,
+                    target,
                     admission.request(),
                     admission.kind(),
                     admission.evidence(),
@@ -608,7 +607,7 @@ impl FeatureStorage {
                 lifecycle.reserve(
                     scope_id,
                     &registration.feature_id,
-                    &path,
+                    target,
                     &format!("initial:{scope_id}:{}", registration.feature_id),
                     "provision",
                     "Host initial provisioning",
@@ -794,8 +793,14 @@ impl FeatureStorage {
                     let path = scope_dir
                         .join("features")
                         .join(format!("{feature_id}.sqlite"));
-                    let binding = lifecycle
-                        .reserve(scope_id, feature_id, &path, &request, "restore", &evidence)?;
+                    let binding = lifecycle.reserve(
+                        scope_id,
+                        feature_id,
+                        owner::ReservationPath::new(&path),
+                        &request,
+                        "restore",
+                        &evidence,
+                    )?;
                     let connection =
                         Connection::open_with_flags(&path, OpenFlags::SQLITE_OPEN_READ_WRITE)?;
                     binding.check_database(&connection)?;
@@ -825,7 +830,12 @@ impl FeatureStorage {
                 }
                 let request = format!("restore:{scope_id}:{feature_id}:{evidence}");
                 let binding = lifecycle.reserve(
-                    scope_id, feature_id, &target, &request, "restore", &evidence,
+                    scope_id,
+                    feature_id,
+                    owner::ReservationPath::new(&target),
+                    &request,
+                    "restore",
+                    &evidence,
                 )?;
                 let mut connection =
                     Connection::open_with_flags(&target, OpenFlags::SQLITE_OPEN_READ_WRITE)?;
@@ -1276,6 +1286,13 @@ struct FeatureDatabaseInner {
 }
 
 impl FeatureDatabase {
+    /// Observes the shutdown fence without waiting for a held connection.
+    /// This snapshot proves neither close completion nor permission to use the DB.
+    #[cfg(feature = "test-support")]
+    pub fn is_accepting_operations(&self) -> bool {
+        self.inner.accepting_operations.load(Ordering::Acquire)
+    }
+
     /// Independent, identity-checked read connection for nested authority checks.
     /// The caller must retain the original native authority transaction across its
     /// use: this reader grants neither a writer reservation nor a stable policy.
@@ -1446,12 +1463,13 @@ impl FeatureDatabase {
         let connection = connection
             .as_mut()
             .ok_or_else(|| E::from(FeatureStorageError::DatabaseClosed))?;
-        lifecycle
-            .verify(&self.inner.binding, &self.inner.path, connection)
+        let check = lifecycle
+            .consumer_check(&self.inner.binding, &self.inner.path)
             .map_err(E::from)?;
+        check.verify(connection).map_err(E::from)?;
         let result = operation(connection)?;
-        lifecycle
-            .verify(&self.inner.binding, &self.inner.path, connection)
+        check
+            .verify(connection)
             .map_err(|error| E::from(self.inner.binding.unknown(error)))?;
         Ok(result)
     }
@@ -2495,11 +2513,12 @@ mod tests {
 
     #[test]
     fn metadata_directory_sync_failure_rejects_admission_and_retry_resyncs_existing_links() {
-        for fail_component in [
-            "server",
-            "server/feature-storage",
-            "server/feature-storage/workspace",
-            "server/feature-storage/workspace/features",
+        for (fail_component, after_catalog) in [
+            ("server", false),
+            ("server/feature-storage", false),
+            ("server/feature-storage/workspace", false),
+            ("server/feature-storage/workspace/features", false),
+            ("server/feature-storage", true),
         ] {
             let temp = tempfile::tempdir().unwrap();
             let root = temp.path().join("server/feature-storage");
@@ -2508,8 +2527,9 @@ mod tests {
             let directory = root.join("workspace/features");
             let database_path = directory.join("test-feature.sqlite");
             let fail_at = temp.path().join(fail_component);
+            let catalog = root.join(".owner.sqlite");
             let result = manager.open_with_directory_sync("workspace", &registration, |path| {
-                if path == fail_at {
+                if path == fail_at && catalog.exists() == after_catalog {
                     return Err(std::io::Error::other("injected directory flush failure"));
                 }
                 sync_directory(path)
@@ -2524,6 +2544,16 @@ mod tests {
                 "failure must precede SQLite initialization"
             );
             assert!(manager.lock_state().unwrap().connections.is_empty());
+            if after_catalog {
+                let owner = Connection::open_with_flags(&catalog, OpenFlags::SQLITE_OPEN_READ_ONLY)
+                    .unwrap();
+                let requests: i64 = owner
+                    .query_row("SELECT COUNT(*) FROM storage_requests", [], |row| {
+                        row.get(0)
+                    })
+                    .unwrap();
+                assert_eq!(requests, 0, "failed flush must not bind the Feature");
+            }
             let mut resynced = HashSet::new();
             let database = manager
                 .open_with_directory_sync("workspace", &registration, |path| {

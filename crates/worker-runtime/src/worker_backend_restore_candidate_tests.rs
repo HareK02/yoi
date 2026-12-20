@@ -1875,8 +1875,29 @@ mod restore_candidate {
                 assert_eq!(segments.len(), 1, "retry must retain exactly one seed");
                 let entries = session.read_all(session_id,
                     repaired.active.as_ref().unwrap().segment_id.unwrap()).unwrap();
-                assert_eq!(entries.len(), 2, "one head plus its protected-input checkpoint");
-                let prompt = match &entries[0] {
+                // A pre-existing head must remain byte-identical. New recovery
+                // seeds also pin the effective model in the Session's config
+                // checkpoint, separate from protected-input provenance.
+                let (head, protected, config) = match entries.as_slice() {
+                    [head, protected] if materialized => (head, protected, None),
+                    [head, protected, LogEntry::Extension { domain, payload, .. }]
+                        if !materialized && domain == "worker.configuration.v1" =>
+                    {
+                        (head, protected, Some(payload))
+                    }
+                    other => panic!("unexpected entries in the sole repaired seed: {other:?}"),
+                };
+                if let Some(config) = config {
+                    let snapshot = saved.resolved_manifest_snapshot.clone().unwrap();
+                    let model = manifest::read_persisted_worker_manifest_snapshot(snapshot).unwrap().model;
+                    let reference = model.model_id.as_deref().unwrap();
+                    assert_eq!(config["states"]["core.model"]["effective"],
+                        serde_json::json!({"ref": reference, "reasoning": null}));
+                    assert_eq!(config["recovery"]["core.model"],
+                        serde_json::json!({"reference": reference, "model": &model}));
+                    assert_eq!(config["receipts"], serde_json::json!({}));
+                }
+                let prompt = match head {
                     LogEntry::AnnotatedSegmentStart {
                         session_id: id, system_prompt: Some(prompt), history,
                         forked_from: None, compacted_from: None, ..
@@ -1887,7 +1908,7 @@ mod restore_candidate {
                     }
                     other => panic!("repair must retain a complete initial head: {other:?}"),
                 };
-                let checkpoint = match &entries[1] {
+                let checkpoint = match protected {
                     LogEntry::Extension { domain, payload, .. }
                         if domain == "worker.protected_inputs.v1" => payload,
                     other => panic!("missing protected-input checkpoint: {other:?}"),

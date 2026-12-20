@@ -282,7 +282,7 @@ export class WorkerModelSettings {
           "Unexpected configuration response. Refresh model settings.",
         );
       }
-      // 受領結果は再送時に古い場合がある。下限だけを保持し、現在値は Get で確認する。
+      // An acceptance receipt may be old. Keep only its sequence floor; Get owns current state.
       this.#acceptedSequence = Math.max(
         this.#acceptedSequence,
         result.state.state_sequence,

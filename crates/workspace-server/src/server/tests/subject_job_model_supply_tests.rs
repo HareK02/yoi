@@ -252,9 +252,9 @@ async fn signed_job_host_policy_origin_and_attempt_fences_stop_frozen_input_mode
                     "journal.finish",
                 ],
             );
-            if mode == "missing-origin" {
-                // Retained pre-migration input through the real ledger. New
-                // dispatch rejects this; it must also fail at later model supply.
+            if mode == "missing-origin" && consolidation {
+                // Consolidation's saved fixture is still reserved. The Journal
+                // fixture already models a dispatched pre-provenance attempt.
                 let historical = reservation.job.request.clone();
                 assert!(historical.source_worker.is_none());
                 let now = Utc::now().to_rfc3339();

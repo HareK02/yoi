@@ -874,6 +874,27 @@ pub(super) fn authorize_job_input(
     api: &WorkspaceApi,
     request: &BackendJobRequest,
 ) -> ApiResult<()> {
+    api.config_store.with_conn(|connection| {
+        crate::store::require_journal_job_recording_admission(
+            connection,
+            api.workspace_id(),
+            request,
+        )
+    })?;
+    authorize_saved_job_authority(api, request)
+}
+
+/// Reconcile only already-issued delivery/completion receipts. This retains the
+/// existing provenance and policy checks but does not admit input or new effects.
+/// Callers must use native ConfirmInputDelivery/ReconcileCompletion authority.
+pub(super) fn authorize_job_reconciliation(
+    api: &WorkspaceApi,
+    request: &BackendJobRequest,
+) -> ApiResult<()> {
+    authorize_saved_job_authority(api, request)
+}
+
+fn authorize_saved_job_authority(api: &WorkspaceApi, request: &BackendJobRequest) -> ApiResult<()> {
     if let Some(grant) = &request.grants.subjektiv_journal {
         let saved = api
             .store
@@ -1897,6 +1918,10 @@ impl JournalAttemptEffect {
 
 enum SubjectEffectPrincipal {
     Worker(RuntimeWorkerRef),
+    JournalSource {
+        worker: RuntimeWorkerRef,
+        binding_id: String,
+    },
     RecordingJobSource(Box<crate::store::BackendJobRecordingInput>),
     RetainedJournalSource {
         attribution: crate::subjektiv::SubjectSessionAttribution,
@@ -1963,10 +1988,14 @@ impl subjektiv::effect_admission::SubjectEffectAuthority for SubjectEffectAuthor
         api.store = catalog.clone();
         let authority = WorkerAuthorityView::from(&api);
         if let Some(source) = &self.runtime_source {
-            let SubjectEffectPrincipal::Worker(worker) = &self.principal else {
-                return Err(subjektiv::SubjektivError::AuthorizationDenied(
-                    "Runtime source cannot authorize internal Journal recovery".into(),
-                ));
+            let worker = match &self.principal {
+                SubjectEffectPrincipal::Worker(worker)
+                | SubjectEffectPrincipal::JournalSource { worker, .. } => worker,
+                _ => {
+                    return Err(subjektiv::SubjektivError::AuthorizationDenied(
+                        "Runtime source cannot authorize internal Journal recovery".into(),
+                    ));
+                }
             };
             catalog
                 .with_conn(|connection| {
@@ -2008,8 +2037,81 @@ impl subjektiv::effect_admission::SubjectEffectAuthority for SubjectEffectAuthor
             },
         };
         let worker = match &self.principal {
-            SubjectEffectPrincipal::Worker(worker) => worker,
+            SubjectEffectPrincipal::Worker(worker) => {
+                if journal_recording_admission_operation(&self.operation) {
+                    let binding = api
+                        .store
+                        .worker_registry_projection(api.workspace_id(), worker)
+                        .map_err(|error| reject(error.into()))?
+                        .and_then(|projection| projection.job)
+                        .ok_or_else(|| {
+                            reject(denied(
+                                "Journal recording requires exact source binding authority",
+                            ))
+                        })?;
+                    let job = api
+                        .store
+                        .get_backend_job(api.workspace_id(), &binding.job_id)
+                        .map_err(|error| reject(error.into()))?
+                        .ok_or_else(|| reject(denied("Journal recording Job is missing")))?;
+                    if job.request.grants.subjektiv_journal.is_none() {
+                        return Err(reject(denied(
+                            "Journal recording requires a saved Journal grant",
+                        )));
+                    }
+                    catalog
+                        .with_conn(|connection| {
+                            crate::store::require_journal_job_recording_admission(
+                                connection,
+                                api.workspace_id(),
+                                &job.request,
+                            )
+                        })
+                        .map_err(|error| reject(error.into()))?;
+                }
+                worker
+            }
+            SubjectEffectPrincipal::JournalSource { worker, binding_id } => {
+                if self.operation != "journal.recording.request" {
+                    return Err(reject(denied(
+                        "Journal source authority cannot mutate recording Jobs",
+                    )));
+                }
+                if !admission.writer_active(&subjektiv::journal::JournalWriterBinding {
+                    subject_id: self.subject.clone(),
+                    runtime_id: worker.runtime_id.clone(),
+                    worker_id: worker.worker_id.clone(),
+                    binding_id: binding_id.clone(),
+                })? {
+                    return Err(reject(denied(
+                        "Journal source writer lifetime is not active",
+                    )));
+                }
+                catalog
+                    .with_conn(|connection| {
+                        crate::store::require_recording_body_admission(
+                            connection,
+                            api.workspace_id(),
+                            &self.subject,
+                            worker,
+                            binding_id,
+                        )
+                    })
+                    .map_err(|error| reject(error.into()))?;
+                worker
+            }
             SubjectEffectPrincipal::RecordingJobSource(input) => {
+                catalog
+                    .with_conn(|connection| {
+                        crate::store::require_recording_body_admission(
+                            connection,
+                            api.workspace_id(),
+                            &input.scope.subject_id,
+                            &input.scope.worker,
+                            &input.scope.binding_id,
+                        )
+                    })
+                    .map_err(|error| reject(error.into()))?;
                 let current = api
                     .config_store
                     .get_backend_job_recording_input(api.workspace_id(), &input.job_id)
@@ -2036,6 +2138,18 @@ impl subjektiv::effect_admission::SubjectEffectAuthority for SubjectEffectAuthor
                 attribution,
                 progress,
             } => {
+                let binding = &progress.binding;
+                catalog
+                    .with_conn(|connection| {
+                        crate::store::require_recording_body_admission(
+                            connection,
+                            api.workspace_id(),
+                            &binding.subject_id,
+                            &progress.worker,
+                            &binding.writer_binding_id,
+                        )
+                    })
+                    .map_err(|error| reject(error.into()))?;
                 let current = subjektiv_journal::retained_source_progress(&api, attribution)
                     .map_err(|error| reject(error.into()))?;
                 if &current != progress.as_ref()
@@ -2088,6 +2202,18 @@ impl subjektiv::effect_admission::SubjectEffectAuthority for SubjectEffectAuthor
                         return Err(denied("Journal saved effect authority changed"));
                     }
                     current.load_executable_request()?;
+                    // Receipt confirmation and completion reconciliation may settle
+                    // effects already committed before approval. Only preparation
+                    // admits new input; authenticated live writes are fenced above.
+                    if matches!(effect, JournalAttemptEffect::PrepareInput) {
+                        catalog.with_conn(|connection| {
+                            crate::store::require_journal_job_recording_admission(
+                                connection,
+                                api.workspace_id(),
+                                &current.request,
+                            )
+                        })?;
+                    }
                     let policy = CurrentSubjectPolicy::Canonical(source.clone());
                     if !policy.allows_in_registry(
                         &authority,
@@ -2182,6 +2308,47 @@ impl subjektiv::effect_admission::SubjectEffectAuthority for SubjectEffectAuthor
         }
         Ok(Box::new((catalog, registry)))
     }
+}
+
+fn journal_recording_admission_operation(operation: &str) -> bool {
+    matches!(
+        operation,
+        "journal.recording.request"
+            | "journal.job.input.read"
+            | "journal.job.input.supply"
+            | "journal.entry.create"
+            | "journal.entry.fix"
+            | "journal.entry.rewrite"
+            | "journal.position.update"
+            | "journal.unchanged.confirm"
+            | "journal.checkpoint"
+            | "journal.finish"
+    )
+}
+
+/// Bind live source acceptance to the exact writer lifetime. The native catalog
+/// reservation serializes its admission with persisted discard approval; a prior
+/// precheck or lifecycle observation alone cannot authorize source acceptance.
+pub(super) fn journal_source_effect_store(
+    api: &WorkspaceApi,
+    store: &subjektiv::SubjektivStore,
+    binding: &subjektiv::journal::JournalWriterBinding,
+    source: Option<&server_api::ServerRuntimeSource>,
+) -> subjektiv::SubjektivStore {
+    store.with_subject_effect_authority(Arc::new(SubjectEffectAuthority {
+        api: api.clone(),
+        principal: SubjectEffectPrincipal::JournalSource {
+            worker: RuntimeWorkerRef::new(&binding.runtime_id, &binding.worker_id),
+            binding_id: binding.binding_id.clone(),
+        },
+        subject: binding.subject_id.clone(),
+        operation: "journal.recording.request".into(),
+        runtime_source: source.cloned(),
+        #[cfg(test)]
+        before_registry: None,
+        #[cfg(test)]
+        after_reservation: None,
+    }))
 }
 
 /// Source admission is bounded by a durable retention handoff and current Subject

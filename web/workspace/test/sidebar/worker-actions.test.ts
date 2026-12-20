@@ -368,6 +368,104 @@ Deno.test("sidebar Delete executes the authoritative runtime cleanup plan", asyn
   });
 });
 
+function deletionPlan(targetId = "fresh-worker-target", digest = "fresh-digest") {
+  return {
+    workspace_id: "team",
+    runtime_id: worker.runtime_id,
+    generated_at: "2026-12-15T00:00:00Z",
+    digest,
+    workers: [{
+      target_id: targetId,
+      action: "worker_delete",
+      worker_id: worker.worker_id,
+      runtime_id: worker.runtime_id,
+      runtime_worker_id: worker.worker_id,
+      reason: "stopped worker",
+      blocking_reason: null as string | null,
+      pinned: false,
+      retention_state: "stopped",
+      linked_workdir_ids: [],
+      running_linked: false,
+      removal_operation_id: null,
+    }],
+    workdirs: [],
+    diagnostics: [],
+  };
+}
+
+Deno.test("explicit sidebar force deletion confirms only the selected fresh cleanup target and digest", async () => {
+  for (const confirmUnrecordedDiscard of [false, true]) {
+    for (const version of ["first", "changed"]) {
+      const plan = deletionPlan(`target-${version}`, `digest-${version}`);
+      const candidate = plan.workers[0];
+      plan.workers.unshift(
+        { ...candidate, target_id: "other-runtime-target", runtime_id: "another-runtime" },
+        { ...candidate, target_id: "other-worker-target", runtime_worker_id: "another-worker" },
+      );
+      const requests: Array<{ url: string; init?: RequestInit }> = [];
+      const fetchFn = (async (input: RequestInfo | URL, init?: RequestInit) => {
+        requests.push({ url: String(input), init });
+        return jsonResponse(requests.length === 1 ? plan : {
+          workspace_id: "team",
+          runtime_id: worker.runtime_id,
+          executed_at: "2026-12-15T00:00:01Z",
+          results: [{ target_id: candidate.target_id, action: "worker_delete", status: "deleted", message: "" }],
+          plan_after: { ...plan, workers: [] },
+          diagnostics: [],
+        });
+      }) as typeof fetch;
+      assertEquals(await deleteSidebarWorker("team", worker, fetchFn, { confirmUnrecordedDiscard }), { removed: true });
+      assertEquals(requests.length, 2);
+      assertEquals(JSON.parse(String(requests[1].init?.body)), {
+        expected_plan_digest: plan.digest,
+        worker_target_ids: [candidate.target_id],
+        workdir_target_ids: [],
+        confirm_dirty_discard_target_ids: [],
+        ...(confirmUnrecordedDiscard ? { confirm_unrecorded_discard_target_ids: [candidate.target_id] } : {}),
+      });
+    }
+  }
+});
+
+Deno.test("explicit sidebar force deletion does not bypass a blocked, pinned, running or mismatched plan", async () => {
+  for (const condition of ["blocked", "pinned", "running", "workspace", "runtime", "missing"] as const) {
+    const plan = deletionPlan();
+    if (condition === "blocked") plan.workers[0].blocking_reason = "Worker must be stopped";
+    if (condition === "pinned") plan.workers[0].pinned = true;
+    if (condition === "running") plan.workers[0].running_linked = true;
+    if (condition === "workspace") plan.workspace_id = "another-workspace";
+    if (condition === "runtime") plan.runtime_id = "another-runtime";
+    if (condition === "missing") plan.workers = [];
+    let requests = 0;
+    const fetchFn = (() => {
+      requests++;
+      return Promise.resolve(jsonResponse(plan));
+    }) as typeof fetch;
+    await assertRejects(() => deleteSidebarWorker("team", worker, fetchFn, { confirmUnrecordedDiscard: true }),
+      condition === "blocked" ? "Worker must be stopped" : condition === "workspace" || condition === "runtime" ? "does not match" : "not available");
+    assertEquals(requests, 1);
+  }
+});
+
+Deno.test("sidebar deletion errors never trigger an automatic retry or force escalation", async () => {
+  for (const confirmUnrecordedDiscard of [false, true]) {
+    for (const status of [403, 409, 500]) {
+      const bodies: Record<string, unknown>[] = [];
+      let requests = 0;
+      const fetchFn = (async (_input: RequestInfo | URL, init?: RequestInit) => {
+        requests++;
+        if (requests === 1) return jsonResponse(deletionPlan());
+        bodies.push(JSON.parse(String(init?.body)));
+        return controlProblemResponse(controlProblem("execution_rejected", "Deletion refused", status));
+      }) as typeof fetch;
+      await assertRejects(() => deleteSidebarWorker("team", worker, fetchFn, { confirmUnrecordedDiscard }), "Deletion refused");
+      assertEquals(requests, 2);
+      assertEquals(bodies.length, 1);
+      assertEquals(bodies[0].confirm_unrecorded_discard_target_ids, confirmUnrecordedDiscard ? ["fresh-worker-target"] : undefined);
+    }
+  }
+});
+
 Deno.test("sidebar Delete reports cleanup-plan blocking reasons", async () => {
   const fetchFn = (() =>
     Promise.resolve(

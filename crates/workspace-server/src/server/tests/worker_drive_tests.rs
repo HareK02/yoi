@@ -753,7 +753,7 @@ async fn worker_removal_preserves_drive_reference_for_explicitly_granted_replace
         .unwrap();
     assert_eq!(candidate.blocking_reason, None);
     worker
-        .delete_from_plan(&WorkerOperationContext::Backend, candidate)
+        .delete_from_plan(&WorkerOperationContext::Backend, candidate, false)
         .await
         .unwrap();
     assert!(f.api.runtime.worker(old).is_err());
@@ -1487,7 +1487,10 @@ async fn workdir_import_rejects_unknown_alias_and_unreadable_or_nonlogical_sourc
                     ),
                     "{report}"
                 );
-                assert_eq!(report["result"]["mutation"]["kind"], "not_reported");
+                // Failure at the source-read boundary proves the upload was not sent;
+                // unlike an unknown transport outcome, no mutation receipt exists.
+                assert_eq!(report["result"]["mutation"]["kind"], "upload_not_sent");
+                assert!(!report.to_string().contains("request_id"), "{report}");
             }
             error => panic!("alias={alias}, path={path}: {error:?}"),
         }

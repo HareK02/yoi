@@ -23,7 +23,12 @@ import {
   removalNotice,
   removeRemoteRuntime,
   revokeRuntimeTrustKey,
+  RuntimeManagementAccessDenied,
+  RuntimeManagementValidationError,
+  RuntimeRegistrationUnresolved,
   RuntimeRemovalError,
+  RuntimeRevocationObservationUnavailable,
+  RuntimeRevocationUnresolved,
   RuntimeTrustConflictError,
   RuntimeTrustRequestError,
   RuntimeTrustRouteFence,
@@ -635,7 +640,12 @@ Deno.test("Runtime trust replacement recognizes RepositoryApiError conflicts wit
           `binding conflict was hidden: ${String(error)}`,
         );
         assert(
-          error.message === conflict.message &&
+          !error.message.includes(conflict.message) &&
+            error.message.includes(
+              errorKind === "stale_binding"
+                ? "binding changed"
+                : "fingerprint is already in use",
+            ) &&
             JSON.stringify(error.conflict) === JSON.stringify(conflict),
           "RepositoryApiError conflict was changed",
         );
@@ -907,4 +917,425 @@ Deno.test("Runtime management generic diagnostics cannot carry a primary control
     () => parseWorkspaceRuntimeDetail(payload),
     "is not part of the wire contract",
   );
+});
+
+Deno.test("Runtime revoke recognizes only its typed confirmed outcome without reading or resending", async () => {
+  for (
+    const [status, body, confirmed] of [
+      [500, {
+        error: "runtime_revocation_confirmed_observation_unavailable",
+        message: "PRIVATE",
+      }, true],
+      [403, {
+        error: "runtime_revocation_confirmed_observation_unavailable",
+        message: "Forbidden",
+      }, false],
+      [500, {
+        error: "Internal Server Error",
+        message: "Workspace trust was revoked",
+      }, false],
+      [
+        500,
+        { error: "runtime_revocation_confirmed_observation_unavailable" },
+        false,
+      ],
+    ] as const
+  ) {
+    const methods: string[] = [];
+    const fingerprint = "SHA256:current";
+    let caught: unknown;
+    try {
+      await revokeRuntimeTrustKey(
+        "workspace-fixture",
+        "runtime-fixture",
+        { expected_binding_id: "binding-fixture" },
+        fingerprint,
+        fingerprint,
+        (_input, init) => {
+          methods.push(init?.method ?? "GET");
+          return Promise.resolve(Response.json(body, { status }));
+        },
+      );
+    } catch (cause) {
+      caught = cause;
+    }
+    assert(
+      caught instanceof Error,
+      "an unobservable detail must not be fabricated",
+    );
+    assert(
+      (caught instanceof RuntimeRevocationObservationUnavailable) === confirmed,
+      "closed confirmed-revocation outcome",
+    );
+    if (confirmed) {
+      assert(
+        !caught.message.includes("PRIVATE"),
+        "use a bounded local explanation",
+      );
+    }
+    assert(methods.join() === "DELETE", "one revoke and no extra reads");
+  }
+});
+
+Deno.test("Runtime create separates saved follow-up failures from an unknown result without resending", async () => {
+  const fixtures = [
+    [
+      500,
+      "runtime_registration_saved_local_registration_failed",
+      "local_registration_failed",
+    ],
+    [
+      500,
+      "runtime_registration_saved_observation_unavailable",
+      "observation_unavailable",
+    ],
+    [502, "runtime_registration_saved_observation_unavailable", "unknown"],
+    [500, "internal", "unknown"],
+    [200, "malformed-success-body", "unknown"],
+    [0, "response lost", "unknown"],
+  ] as const;
+  for (const [status, code, outcome] of fixtures) {
+    const methods: string[] = [];
+    try {
+      await createRemoteRuntime("fixture", {
+        public_bundle: { identity_id: "synthetic", public_key: "synthetic" },
+        endpoint: "https://runtime.example.test",
+      }, (_input, init) => {
+        methods.push(init?.method ?? "GET");
+        if (!status) return Promise.reject(new TypeError("private fixture"));
+        return Promise.resolve(
+          Response.json({ error: code, message: "private fixture" }, {
+            status,
+          }),
+        );
+      });
+      throw new Error("No successful current observation should be returned");
+    } catch (cause) {
+      assert(
+        cause instanceof RuntimeRegistrationUnresolved &&
+          cause.outcome === outcome,
+        "closed registration result",
+      );
+      assert(
+        !cause.message.includes("private fixture"),
+        "use local bounded copy",
+      );
+    }
+    assert(methods.join() === "POST", "one POST, no extra reads");
+  }
+});
+
+Deno.test("Runtime create retains validated 5xx control causes but not malformed 5xx evidence", async () => {
+  const explanation = "Public Runtime failure explanation.";
+  for (
+    const [cause, status, category] of [["execution_failed", 500, "internal"], [
+      "connection_failed",
+      502,
+      "dependency",
+    ]] as const
+  ) {
+    const request = {
+      public_bundle: { identity_id: "arcadia", public_key: "synthetic" },
+      endpoint: "https://example.test",
+    };
+    const problem = controlProblem(cause, explanation, status);
+    problem.yoi_failure.category = category;
+    for (const valid of [true, false]) {
+      let calls = 0;
+      let outcome: unknown;
+      try {
+        await createRemoteRuntime("workspace-a", request, (_input, init) => {
+          calls++;
+          assert(
+            init?.method === "POST",
+            "registration should not initiate a follow-up read",
+          );
+          return Promise.resolve(
+            valid ? controlProblemResponse(problem) : new Response("{", {
+              status,
+              headers: { "content-type": "application/problem+json" },
+            }),
+          );
+        });
+      } catch (error) {
+        outcome = error;
+      }
+      if (valid) {
+        assert(
+          outcome instanceof RuntimeControlHttpError &&
+            outcome.status === status &&
+            outcome.message === explanation &&
+            outcome.receipt.kind === "problem",
+          `formal ${status} cause was lost`,
+        );
+      } else {
+        assert(
+          outcome instanceof RuntimeRegistrationUnresolved &&
+            outcome.outcome === "unknown",
+          `malformed ${status} response must not establish a result`,
+        );
+      }
+      assert(calls === 1, "registration was retried");
+    }
+  }
+});
+
+Deno.test("Runtime create requires a current active binding for the requested Runtime", async () => {
+  const request = {
+    public_bundle: { identity_id: "arcadia", public_key: "synthetic" },
+    endpoint: "https://example.test",
+  };
+  const item = runtime();
+  const { binding: _binding, ...unbound } = item.management;
+  for (
+    const reply of [
+      { ...item, management: unbound },
+      {
+        ...item,
+        management: {
+          ...item.management,
+          binding: {
+            binding_id: "binding-3",
+            revoked_at: "2026-09-01T14:00:00Z",
+          },
+        },
+      },
+      { ...item, runtime_id: "another-runtime" },
+    ]
+  ) {
+    let error: unknown;
+    try {
+      await createRemoteRuntime(
+        "workspace-a",
+        request,
+        () => Promise.resolve(Response.json(reply)),
+      );
+    } catch (cause) {
+      error = cause;
+    }
+    assert(
+      error instanceof RuntimeRegistrationUnresolved &&
+        error.outcome === "unknown",
+      "contradictory projection was accepted as the result of registration",
+    );
+  }
+});
+
+Deno.test("Runtime revoke separates matching revoked observation from contradictory details and transport loss", async () => {
+  const previous = detail();
+  const revokedAt = "2026-09-01T14:00:00Z";
+  const binding = { binding_id: "binding-revoked", revoked_at: revokedAt };
+  const key = {
+    ...previous.trust_key,
+    ...binding,
+    status: "revoked",
+    updated_at: revokedAt,
+  };
+  const project = (summary: typeof binding) => ({
+    ...previous.runtime,
+    management: { ...previous.runtime.management, binding: summary },
+  });
+  const revoked = { ...previous, trust_key: key, runtime: project(binding) };
+  for (
+    const [reply, ok] of [
+      [revoked, true],
+      [previous, false],
+      [{ ...revoked, trust_key: { ...key, fingerprint: "other-key" } }, false],
+      [{ ...revoked, trust_key: { ...key, binding_id: "previous" } }, false],
+      [{ ...revoked, workspace_id: "other-workspace" }, false],
+      [{
+        ...revoked,
+        trust_key: { ...key, binding_id: "binding-3" },
+        runtime: project({ ...binding, binding_id: "binding-3" }),
+      }, false],
+      [{
+        ...previous,
+        trust_key: { ...previous.trust_key, binding_id: "successor" },
+        runtime: {
+          ...previous.runtime,
+          management: {
+            ...previous.runtime.management,
+            binding: { binding_id: "successor", revoked_at: null },
+          },
+        },
+      }, false],
+      [null, false],
+    ] as const
+  ) {
+    let calls = 0;
+    try {
+      const received = await revokeRuntimeTrustKey(
+        "workspace-a",
+        "arcadia",
+        { expected_binding_id: "binding-3" },
+        key.fingerprint,
+        key.fingerprint,
+        (_input, init) => {
+          calls++;
+          assert(
+            init?.method === "DELETE" &&
+              init?.body ===
+                JSON.stringify({ expected_binding_id: "binding-3" }),
+            "revoke request changed",
+          );
+          return reply === null
+            ? Promise.reject(new TypeError("response lost"))
+            : Promise.resolve(Response.json(reply));
+        },
+      );
+      assert(
+        ok && received.trust_key.binding_id === binding.binding_id,
+        "non-matching detail reported success",
+      );
+    } catch (error) {
+      assert(
+        !ok && error instanceof RuntimeRevocationUnresolved,
+        "outcome was not classified correctly",
+      );
+    }
+    assert(calls === 1, "revoke was retried or followed by a read");
+  }
+});
+
+Deno.test("Runtime settings POST and DELETE fence access based on status before reading the response body", async () => {
+  const workspace = "workspace-a";
+  const identity = "arcadia";
+  const request = {
+    public_bundle: { identity_id: identity, public_key: "synthetic" },
+    endpoint: "https://example.test",
+  };
+  for (const status of [401, 403] as const) {
+    let reads = 0;
+    const stream = () =>
+      new ReadableStream<Uint8Array>({
+        pull() {
+          reads += 1;
+        },
+      }, { highWaterMark: 0 });
+    for (
+      const perform of [
+        (fetcher: typeof fetch) =>
+          createRemoteRuntime(workspace, request, fetcher),
+        (fetcher: typeof fetch) =>
+          updateRemoteRuntime(workspace, identity, {
+            display_name: "Synthetic",
+            endpoint: "https://example.test",
+          }, fetcher),
+        (fetcher: typeof fetch) =>
+          revokeRuntimeTrustKey(
+            workspace,
+            identity,
+            { expected_binding_id: "binding-3" },
+            "key",
+            "key",
+            fetcher,
+          ),
+      ]
+    ) {
+      let outcome: unknown;
+      try {
+        await perform(() =>
+          Promise.resolve(new Response(stream(), { status }))
+        );
+      } catch (error) {
+        outcome = error;
+      }
+      assert(
+        outcome instanceof RuntimeManagementAccessDenied &&
+          outcome.status === status,
+        "management denial was not classified from its status",
+      );
+    }
+    assert(reads === 0, "a denial body was read");
+  }
+});
+
+Deno.test("Runtime create never submits a non-canonical public identity", async () => {
+  for (
+    const identity_id of [
+      "",
+      " arcadia",
+      "arcadia ",
+      "arcadia\n",
+      "\u00a0arcadia\u00a0",
+      "\u0085arcadia",
+      "arca\u0085dia",
+      "arcadia\u0085",
+      "arcadia/other",
+      "arcadia-é",
+      "a".repeat(97),
+    ]
+  ) {
+    let sends = 0;
+    let outcome: unknown;
+    try {
+      await createRemoteRuntime("workspace-a", {
+        public_bundle: { identity_id, public_key: "synthetic" },
+        endpoint: "https://example.test",
+      }, () => {
+        sends += 1;
+        return Promise.resolve(Response.json(runtime()));
+      });
+    } catch (error) {
+      outcome = error;
+    }
+    assert(
+      outcome instanceof RuntimeManagementValidationError,
+      "a non-canonical identity was not rejected locally",
+    );
+    assert(sends === 0, "a non-canonical identity was submitted");
+  }
+});
+
+Deno.test("Runtime create preserves canonical identities on the wire and on return", async () => {
+  for (const identity_id of ["arcadia", "A0._-".padEnd(96, "a")]) {
+    let sends = 0;
+    const saved = await createRemoteRuntime("workspace-a", {
+      public_bundle: { identity_id, public_key: "synthetic" },
+      endpoint: "https://example.test",
+    }, (_url, init) => {
+      sends += 1;
+      const input = JSON.parse(String(init?.body));
+      assert(input.public_bundle.identity_id === identity_id, "ID was changed");
+      return Promise.resolve(Response.json({
+        ...runtime(),
+        runtime_id: identity_id,
+      }, { status: 201 }));
+    });
+    assert(sends === 1, "expected exactly one registration request");
+    assert(saved.runtime_id === identity_id, "canonical receipt was not kept");
+  }
+});
+
+Deno.test("Runtime revoke keeps a trusted 502 cause separate from the unknown durable change", async () => {
+  const publicCause = "The Runtime endpoint could not be reached.";
+  const problem = controlProblem("connection_failed", publicCause, 502);
+  problem.yoi_failure.category = "dependency";
+  for (const valid of [true, false]) {
+    let outcome: unknown;
+    try {
+      await revokeRuntimeTrustKey(
+        "workspace-a",
+        "arcadia",
+        { expected_binding_id: "binding-3" },
+        "key",
+        "key",
+        () =>
+          Promise.resolve(
+            valid ? controlProblemResponse(problem) : new Response("{", {
+              status: 502,
+              headers: { "content-type": "application/problem+json" },
+            }),
+          ),
+      );
+    } catch (error) {
+      outcome = error;
+    }
+    assert(
+      outcome instanceof RuntimeRevocationUnresolved &&
+        outcome.message.includes("outcome is unknown") &&
+        outcome.message.includes(publicCause) === valid,
+      "trusted cause and durable result were conflated",
+    );
+  }
 });

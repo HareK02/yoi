@@ -264,10 +264,22 @@ async fn remove_worker(
         // Pending children still finish their original operation normally. After
         // an early purge, canonical result/catalog replay keeps the old disposition.
         execute_removal(api, operation, worker).await?;
-        let result = api
-            .runtime
-            .execute_worker_retention(worker, reconciliation.request.clone())
-            .map_err(RuntimeRegistryError::into_error)?;
+        let result = if reconciliation.request.policy_id
+            == crate::retention::RETIRED_SUBJECT_ARCHIVE_POLICY_ID
+        {
+            api.runtime
+                .reconcile_completed_worker_retention(worker, reconciliation.request.clone())
+                .map_err(RuntimeRegistryError::into_error)?
+                .ok_or_else(|| {
+                    Error::RepositoryConflict(
+                        "Retired Archive Runtime receipt remains unconfirmed".into(),
+                    )
+                })?
+        } else {
+            api.runtime
+                .execute_worker_retention(worker, reconciliation.request.clone())
+                .map_err(RuntimeRegistryError::into_error)?
+        };
         if reconciliation.is_job && purge.is_none() {
             purge = Some(
                 api.runtime

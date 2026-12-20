@@ -3,8 +3,9 @@
 use super::*;
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 6)]
-async fn explicit_release_recording_transfers_to_later_removal_without_losing_scope() {
+async fn explicit_release_admission_does_not_bypass_later_removal_recording_gate() {
     let f = idle_source().await;
+    f.set_retention(worker_runtime::retention::SessionDisposition::Purge);
     f.seed_retained(vec![RemovalFixture::history(
         "release-before-remove",
         "original retained across release and later removal",
@@ -21,38 +22,40 @@ async fn explicit_release_recording_transfers_to_later_removal_without_losing_sc
         released.released
             && released.handoff.handoff_status == crate::store::InputHandoffStatus::Admitted
     );
+    let before = released
+        .handoff
+        .members
+        .iter()
+        .map(|member| {
+            (
+                member.session_id.clone(),
+                f.recording_ids(&member.session_id).len(),
+            )
+        })
+        .collect::<Vec<_>>();
     RemovalFixture::stop_body(f.api(), &f.source).await;
-    let response = f.remove().await;
-    assert_eq!(
-        response.status,
-        StatusCode::OK.as_u16(),
-        "{}",
-        response.body
-    );
-    f.wait_removed().await;
-    let removed = f
-        .api()
-        .store
-        .get_worker_input_handoff(&f.prepared())
-        .unwrap()
-        .unwrap();
-    assert_eq!(
-        removed.metadata.members.as_ref(),
-        Some(&released.handoff.members)
-    );
+    assert_waiting(&f.remove().await);
+    let prepared = f.prepared();
+    assert_eq!(f.members(), released.handoff.members);
+    assert!(!f.handoff().metadata.discard_unrecorded);
     assert!(
-        removed
-            .metadata
-            .released_input_handoff
-            .as_ref()
-            .unwrap()
-            .handoff_status
-            == crate::store::InputHandoffStatus::Admitted
+        f.root().exists(),
+        "Release admission is not recording completion"
     );
+    f.assert_no_archive();
+    for (session, count) in &before {
+        assert_eq!(
+            f.recording_ids(session).len(),
+            *count,
+            "Remove cannot create a recording Job"
+        );
+    }
     f.model.set(ModelAction::Record);
-    f.wait_recorded().await;
     wait_recorded(&f).await;
-    assert!(!f.root().exists());
+    f.remove().await;
+    f.wait_removed().await;
+    assert_eq!(f.prepared().plan.operation_id, prepared.plan.operation_id);
+    f.assert_no_archive();
 }
 
 async fn idle_source() -> RemovalFixture {
@@ -164,7 +167,7 @@ async fn wait_recorded(f: &RemovalFixture) {
 #[tokio::test(flavor = "multi_thread", worker_threads = 6)]
 async fn explicit_release_hands_off_unadmitted_multisession_history_without_waiting_for_jobs() {
     let f = idle_source().await;
-    let retained = f.seed_retained(vec![
+    let (retained, _) = f.seed_retained(vec![
         RemovalFixture::history("release-retained-first", "retained original before release"),
         // Cross saved capture chunks and resume one descriptor across bounded Jobs.
         // Byte-budget/escaped UTF-8 edge cases belong to journal::snapshot_inputs;

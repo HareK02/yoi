@@ -1,9 +1,14 @@
 <script lang="ts">
   import { getContext, onDestroy, tick } from 'svelte';
+  import { browserSession } from '#lib/workspace/auth/session-state.ts';
   import { page } from '$app/state';
   import {
     RUNTIME_SIGNING_SCOPE, RuntimeSigningAttempt, type RuntimeSigningScope,
   } from '#lib/workspace/settings/runtime-signing.svelte.ts';
+  import {
+    RUNTIME_MANAGEMENT_SCOPE, observeBinding, type RegistrationReceipt,
+    type RuntimeManagementScope, type RuntimeManagementVisit,
+  } from '#lib/workspace/settings/runtime-management-visit.svelte.ts';
   import { refreshPageData } from '#lib/workspace/navigation/refresh.ts';
   import PendingRuntimeEnrollments from '#lib/workspace/settings/PendingRuntimeEnrollments.svelte';
   import type {
@@ -12,10 +17,14 @@
     WorkspaceRuntimeResource,
   } from '#lib/generated/runtime-api.ts';
   import {
+    canonicalRuntimeRegistrationId,
     createRemoteRuntime,
     previewRuntimePublicKeyFingerprint,
-    RuntimeTrustRequestError,
+    RuntimeManagementAccessDenied,
+    RuntimeRegistrationUnresolved,
+    RuntimeTrustConflictError,
   } from '#lib/workspace/api/runtime-management.ts';
+  import { RuntimeControlHttpError } from '#lib/workspace/failure/runtime-control.ts';
   import { testRuntimeConnection } from '#lib/workspace/api/runtime-connection.ts';
   import { provisionSigningIdentityForRuntimeSettings } from '#lib/workspace/settings/profile-api.ts';
   import type { PageData as GeneratedPageData } from './$types';
@@ -32,20 +41,121 @@
   let endpoint = $state('');
   let runtimeFingerprint = $state<string | null>(null);
   let showAddRuntime = $state(false);
-  let busyRuntimeId = $state<string | null>(null);
+  type ManagementScope = { workspaceId: string; generation: number | null; visit: RuntimeManagementVisit | null | undefined };
+  type ManagementOperation = { scope: ManagementScope; id: string };
+  let activeOperation = $state.raw<ManagementOperation | null>(null);
   let requestError = $state<string | null>(null);
-  let requestNotice = $state<string | null>(null);
+  let deniedScope = $state.raw<ManagementScope | null>(null);
   let testResults = $state<Record<string, RuntimeConnectionTestResponse>>({});
-  let connectionTestGeneration = 0;
+  let authGeneration = $state(browserSession.verifiedGeneration);
 
+  const management = getContext<RuntimeManagementScope | undefined>(RUNTIME_MANAGEMENT_SCOPE);
+  const visit = $derived(management?.visit);
   const signingScope = getContext<RuntimeSigningScope | undefined>(RUNTIME_SIGNING_SCOPE);
   let signingRefreshError = $state(false);
   let refreshingSigning = $state(false);
   let disposed = false;
   onDestroy(() => { disposed = true; });
 
-  const canShowSigning = $derived(signingScope?.allowed === true &&
-    data.workspace.permissions.manage_runtimes && !data.signingAccessLost);
+  onDestroy(browserSession.subscribe(() => { authGeneration = browserSession.verifiedGeneration; }));
+
+  // One owner UI scope for this visit, Workspace and verified auth generation.
+  // A newer route data snapshot is not evidence to lift an explicit denial.
+  const managementWorkspaceId = $derived(data.workspaceId);
+  const managementScope: ManagementScope = $derived({ workspaceId: managementWorkspaceId, generation: authGeneration, visit });
+  const currentManagementDenial = $derived(deniedScope === managementScope);
+  const canManage = $derived(authGeneration !== null && signingScope?.allowed === true &&
+    data.workspace.permissions.manage_runtimes && !!visit && !visit.denied && !currentManagementDenial);
+  const showOwnerContent = $derived(canManage && management?.ready === true);
+  const canShowSigning = $derived(canManage && !data.signingAccessLost);
+  const busyRuntimeId = $derived(canManage && activeOperation?.scope === managementScope ? activeOperation.id : null);
+
+  function currentManagement(scope: ManagementScope): boolean {
+    return !disposed && scope === managementScope && scope.generation !== null &&
+      scope.generation === browserSession.verifiedGeneration && canManage;
+  }
+
+  function clearManagementObservations() {
+    clearRegistrationDraft();
+    requestError = null;
+    testResults = {};
+    activeOperation = null;
+    signingRefreshError = false;
+    refreshingSigning = false;
+  }
+
+  let lastScope: ManagementScope | undefined;
+  $effect(() => {
+    const scope = managementScope;
+    if (!canManage || (lastScope && lastScope !== scope)) clearManagementObservations();
+    lastScope = scope;
+  });
+
+  function withholdManagement(scope: ManagementScope) {
+    if (!scope.visit || management?.visit !== scope.visit || scope.visit.denied) return;
+    scope.visit.deny();
+    if (signingScope) signingScope.attempt = null;
+    if (disposed) return;
+    deniedScope = scope;
+    clearManagementObservations();
+  }
+
+  function beginManagementOperation(id: string): ManagementOperation | null {
+    const scope = managementScope;
+    if (!showOwnerContent || !currentManagement(scope) || busyRuntimeId !== null) return null;
+    const operation = { scope, id };
+    activeOperation = operation;
+    return operation;
+  }
+
+  function currentOperation(operation: ManagementOperation): boolean {
+    return activeOperation === operation && currentManagement(operation.scope);
+  }
+
+  function finishManagementOperation(operation: ManagementOperation) {
+    if (activeOperation === operation) activeOperation = null;
+  }
+
+  async function refreshAfterDecision(scope: ManagementScope): Promise<void> {
+    if (!currentManagement(scope)) return;
+    try {
+      await refreshPageData();
+    } catch {
+      if (currentManagement(scope)) requestError = 'Enrollment decision saved, but the registered Runtime list could not be refreshed. Reload this page to inspect the current binding.';
+    }
+  }
+
+  function recordRegistration(owner: RuntimeManagementVisit, runtimeId: string, receipt: RegistrationReceipt) {
+    owner.registrations = new Map(owner.registrations).set(runtimeId, receipt);
+  }
+
+  function registrationObservation(runtimeId: string, receipt: Extract<RegistrationReceipt, { kind: 'saved' }>) {
+    return data.listReadStarted > receipt.settledAt
+      ? observeBinding(data.runtimes?.items, runtimeId, receipt.binding)
+      : 'unavailable';
+  }
+
+  const enrollmentApproval = $derived(visit?.enrollments.last?.approval);
+  const enrollmentObservation = $derived(enrollmentApproval && data.listReadStarted > enrollmentApproval.settledAt
+    ? observeBinding(data.runtimes?.items, enrollmentApproval.runtimeId, enrollmentApproval.binding)
+    : 'unavailable');
+
+  function testAllowed(runtimeId: string) {
+    const registration = visit?.registrations.get(runtimeId);
+    const approved = visit?.enrollments.approvalFor(runtimeId);
+    return (!approved || (data.listReadStarted > approved.settledAt &&
+      observeBinding(data.runtimes?.items, runtimeId, approved.binding) === 'matching')) &&
+      (!registration || registration.kind === 'rejected' || registration.kind === 'saved' && registrationObservation(runtimeId, registration) === 'matching');
+  }
+
+  function clearRegistrationDraft() {
+    showAddRuntime = false;
+    runtimePublicBundle = '';
+    runtimeFingerprint = null;
+    displayName = '';
+    endpoint = '';
+  }
+
   const signing = $derived(canShowSigning ? signingScope?.attempt : null);
   const signingResult = $derived(signing?.result);
   const signingReadFailed = $derived(signingRefreshError || Boolean(data.signingIdentityError || data.runtimesError));
@@ -105,7 +215,7 @@
     ) {
       throw new Error('Runtime public bundle must contain only identity_id and public_key');
     }
-    return { identity_id: item.identity_id, public_key: item.public_key };
+    return { identity_id: canonicalRuntimeRegistrationId(item.identity_id), public_key: item.public_key };
   }
 
   function workspacePublicBundle(): string {
@@ -119,35 +229,39 @@
   }
 
   async function provisionSigningIdentity(): Promise<void> {
-    if (!signingScope || !canShowSigning || busyRuntimeId !== null || !pendingSigning ||
+    if (!signingScope || !canShowSigning || !pendingSigning ||
       (signingScope.attempt && (signingScope.attempt.result !== 'denied' || denialNeedsRead))) return;
+    const operation = beginManagementOperation('provision-workspace-identity');
+    if (!operation) return;
     requestError = null;
-    requestNotice = null;
     signingRefreshError = false;
-    const attempt = new RuntimeSigningAttempt(data.workspaceId, data.deferredRuntimeSigningDenial);
+    const attempt = new RuntimeSigningAttempt(operation.scope.workspaceId, data.deferredRuntimeSigningDenial);
     signingScope.attempt = attempt;
-    busyRuntimeId = 'provision-workspace-identity';
     try {
-      const result = await provisionSigningIdentityForRuntimeSettings(data.workspaceId);
-      if (signingScope.attempt !== attempt) return;
+      const result = await provisionSigningIdentityForRuntimeSettings(operation.scope.workspaceId);
+      // The context intentionally retains this receipt across a same-route error
+      // boundary. Management denial synchronously discards the context attempt.
+      if (signingScope.attempt !== attempt || operation.scope.generation !== browserSession.verifiedGeneration) return;
       attempt.result = result;
-      if (result === 'provisioned' && !disposed && canShowSigning) {
+      if (result === 'provisioned' && currentManagement(operation.scope) && canShowSigning) {
         await refreshSigningSettings(attempt);
       }
     } finally {
-      if (!disposed) busyRuntimeId = null;
+      finishManagementOperation(operation);
     }
   }
 
   async function refreshSigningSettings(attempt: RuntimeSigningAttempt): Promise<void> {
-    if (refreshingSigning || !canShowSigning || signingScope?.attempt !== attempt) return;
+    const scope = managementScope;
+    const current = () => currentManagement(scope) && signingScope?.attempt === attempt;
+    if (!current() || refreshingSigning || !canShowSigning) return;
     refreshingSigning = true;
     const before = page.data?.deferredRuntimeSigningDenial;
     try {
       await refreshPageData();
       const refreshed = page.data?.deferredRuntimeSigningDenial;
       await tick();
-      if (!disposed && signingScope.attempt === attempt) {
+      if (current()) {
         signingRefreshError = false;
         // Only a completed read initiated after the refusal lifts this fence.
         // Do not use the render's previous data while the router is refreshing.
@@ -156,66 +270,107 @@
           canShowSigning && data.signingIdentity) attempt.denialRechecked = true;
       }
     } catch {
-      if (!disposed && signingScope.attempt === attempt) signingRefreshError = true;
+      if (current()) signingRefreshError = true;
     } finally {
-      if (!disposed) refreshingSigning = false;
+      if (current()) refreshingSigning = false;
     }
   }
 
   async function copyWorkspaceBundle(): Promise<void> {
-    if (!canShowSigning || denialNeedsRead) return;
+    const scope = managementScope;
+    if (!currentManagement(scope) || !canShowSigning || denialNeedsRead) return;
     requestError = null;
     try {
       await navigator.clipboard.writeText(workspacePublicBundle());
     } catch {
-      requestError = 'Workspace public bundle could not be copied';
+      if (currentManagement(scope) && canShowSigning) requestError = 'Workspace public bundle could not be copied';
     }
   }
 
   async function previewRuntimeFingerprint(): Promise<void> {
+    const operation = beginManagementOperation('preview');
+    if (!operation) return;
     requestError = null;
     runtimeFingerprint = null;
-    busyRuntimeId = 'preview';
+    const draft = runtimePublicBundle;
     try {
-      const bundle = parseRuntimePublicBundle(runtimePublicBundle);
-      runtimeFingerprint = await previewRuntimePublicKeyFingerprint(bundle.public_key);
+      const bundle = parseRuntimePublicBundle(draft);
+      const fingerprint = await previewRuntimePublicKeyFingerprint(bundle.public_key);
+      if (currentOperation(operation) && runtimePublicBundle === draft) runtimeFingerprint = fingerprint;
     } catch (error) {
-      requestError = error instanceof Error ? error.message : String(error);
+      if (currentOperation(operation)) requestError = error instanceof Error ? error.message : String(error);
     } finally {
-      busyRuntimeId = null;
+      finishManagementOperation(operation);
     }
+  }
+
+  function blocksRegistration(owner: RuntimeManagementVisit, runtimeId: string): boolean {
+    const previous = owner.registrations.get(runtimeId);
+    return (!!previous && (previous.kind !== 'rejected' || !data.runtimes || data.listReadStarted <= previous.settledAt)) ||
+      owner.enrollments.approvalFor(runtimeId) !== undefined;
   }
 
   async function addRuntime(event: SubmitEvent): Promise<void> {
     event.preventDefault();
+    const operation = beginManagementOperation('create');
+    if (!operation || !operation.scope.visit) return;
+    const { scope } = operation;
+    const owner = operation.scope.visit;
+    const current = () => currentOperation(operation);
     requestError = null;
-    requestNotice = null;
-    busyRuntimeId = 'create';
+    let runtimeId: string | undefined;
+    let sentId: string | undefined;
+    const ownsResult = () => management?.visit === owner && !owner.denied;
     try {
       const publicBundle = parseRuntimePublicBundle(runtimePublicBundle);
+      runtimeId = publicBundle.identity_id;
+      if (blocksRegistration(owner, runtimeId)) {
+        requestError = 'Check the previous registration result for this Runtime before registering it again.';
+        return;
+      }
+      const expectedFingerprint = runtimeFingerprint;
+      const request = { public_bundle: publicBundle, display_name: displayName || null, endpoint, expected_binding_id: null };
       const currentFingerprint = await previewRuntimePublicKeyFingerprint(publicBundle.public_key);
-      if (runtimeFingerprint !== currentFingerprint) {
+      if (!current() || !showOwnerContent) return;
+      if (expectedFingerprint !== currentFingerprint || runtimeFingerprint !== expectedFingerprint) {
         throw new Error('Preview the Runtime public key fingerprint before registration');
       }
-      await createRemoteRuntime(data.workspaceId, {
-        public_bundle: publicBundle,
-        display_name: displayName || null,
-        endpoint,
-        expected_binding_id: null,
-      });
-      runtimePublicBundle = '';
-      runtimeFingerprint = null;
-      displayName = '';
-      endpoint = '';
-      showAddRuntime = false;
-      requestNotice = 'Runtime registered for this Workspace. Run Test to observe a signed ping.';
-      await refreshPageData();
+      // No await between checking both paths to a receipt and reserving the send.
+      if (blocksRegistration(owner, runtimeId)) {
+        requestError = 'Check the previous registration result for this Runtime before registering it again.';
+        return;
+      }
+      if (owner.registrationPending.has(runtimeId)) {
+        requestError = 'Registration for this Runtime is still pending.';
+        return;
+      }
+      sentId = runtimeId;
+      owner.registrationPending.add(sentId);
+      const registered = await createRemoteRuntime(scope.workspaceId, request);
+      if (!ownsResult()) return;
+      // The adapter only returns a confirmed active binding for the requested Runtime.
+      recordRegistration(owner, runtimeId, { kind: 'saved', binding: registered.management.binding!.binding_id, settledAt: performance.now() });
+      if (!current()) return;
+      clearRegistrationDraft();
+      try { await refreshPageData(); } catch { /* The receipt survives; a failed read is not a failed write. */ }
     } catch (error) {
-      requestError = error instanceof RuntimeTrustRequestError || error instanceof Error
-        ? error.message
-        : String(error);
+      if (sentId !== undefined && error instanceof RuntimeManagementAccessDenied) {
+        withholdManagement(scope);
+      } else if (sentId !== undefined && ownsResult() && (error instanceof RuntimeRegistrationUnresolved ||
+        (error instanceof RuntimeControlHttpError && error.status >= 500))) {
+        if (current()) clearRegistrationDraft();
+        recordRegistration(owner, sentId, { kind: 'unresolved', issue: error instanceof RuntimeRegistrationUnresolved
+          ? error
+          : new RuntimeRegistrationUnresolved('unknown', error.message) });
+      } else if (sentId !== undefined && ownsResult() && error instanceof RuntimeTrustConflictError) {
+        if (current()) clearRegistrationDraft();
+        recordRegistration(owner, sentId, { kind: 'rejected', message: `Registration was rejected. ${error.message}`, settledAt: performance.now() });
+      } else if (current()) {
+        requestError = error instanceof Error ? error.message : 'Runtime registration was not accepted.';
+      }
     } finally {
-      busyRuntimeId = null;
+      if (sentId !== undefined) owner.registrationPending.delete(sentId);
+      finishManagementOperation(operation);
     }
   }
 
@@ -224,6 +379,7 @@
   ): RuntimeConnectionTestResponse | undefined {
     // 登録し直したRuntimeへ古い接続テストを流用しない。key一致やchecked_atではなく
     // 現在のWorkspaceとbinding identityを表示条件にする。
+    if (!showOwnerContent) return undefined;
     const result = testResults[runtime.runtime_id];
     return result?.workspace_id === data.workspaceId &&
       result?.binding_id === runtime.management?.binding?.binding_id
@@ -233,33 +389,30 @@
 
   async function testRuntime(runtime: WorkspaceRuntimeResource): Promise<void> {
     const bindingId = runtime.management?.binding?.binding_id;
-    if (typeof bindingId !== 'string') return;
-    const workspaceId = data.workspaceId;
-    const generation = ++connectionTestGeneration;
+    if (typeof bindingId !== 'string' || !testAllowed(runtime.runtime_id)) return;
+    const operation = beginManagementOperation(runtime.runtime_id);
+    if (!operation) return;
+    const current = () => currentOperation(operation);
     requestError = null;
     const { [runtime.runtime_id]: _previousResult, ...remainingResults } = testResults;
     testResults = remainingResults;
-    busyRuntimeId = runtime.runtime_id;
     try {
-      const result = await testRuntimeConnection(data.workspaceId, runtime.runtime_id);
-      if (
-        workspaceId !== data.workspaceId ||
-        generation !== connectionTestGeneration ||
-        result.binding_id !== bindingId
-      ) {
+      const result = await testRuntimeConnection(operation.scope.workspaceId, runtime.runtime_id);
+      if (!current()) return;
+      if (result.binding_id !== bindingId) {
         await refreshPageData();
         return;
       }
       testResults = { ...testResults, [runtime.runtime_id]: result };
       await refreshPageData();
     } catch (error) {
-      if (generation === connectionTestGeneration) {
+      if (error instanceof RuntimeControlHttpError && (error.status === 401 || error.status === 403)) {
+        withholdManagement(operation.scope);
+      } else if (current()) {
         requestError = error instanceof Error ? error.message : String(error);
       }
     } finally {
-      if (generation === connectionTestGeneration) {
-        busyRuntimeId = null;
-      }
+      finishManagementOperation(operation);
     }
   }
 </script>
@@ -275,14 +428,16 @@
       <h1 id="runtimes-heading">Runtimes</h1>
       <p>Register and inspect the execution backends available to this Workspace.</p>
     </div>
-    {#if data.workspace.permissions.manage_runtimes}
-      <button type="button" onclick={() => showAddRuntime = !showAddRuntime}>
+    {#if showOwnerContent}
+      <button type="button" onclick={() => {
+        if (currentManagement(managementScope)) showAddRuntime = !showAddRuntime;
+      }}>
         {showAddRuntime ? 'Close' : 'Add Runtime'}
       </button>
     {/if}
   </header>
 
-  {#if signing && signingResult && signingResult !== 'sending'}
+  {#if showOwnerContent && signing && signingResult && signingResult !== 'sending'}
     {#if signingResult === 'provisioned'}
       <p class="section-state" role="status">Workspace identity provisioned.</p>
     {:else if signingResult === 'denied'}
@@ -300,15 +455,22 @@
     {/if}
   {/if}
 
-  {#if data.workspace.permissions.manage_runtimes}
-    <PendingRuntimeEnrollments workspaceId={data.workspaceId} onDecision={() => {
-      void refreshPageData().catch(() => {
-        requestError = 'Enrollment decision saved, but the registered Runtime list could not be refreshed. Reload this page to inspect the current binding.';
-      });
-    }} />
+  {#if canManage}
+    {@const scope = managementScope}
+    {#key scope}
+      <PendingRuntimeEnrollments
+        workspaceId={scope.workspaceId}
+        hasAccess={() => currentManagement(scope)}
+        visible={!!showOwnerContent}
+        receipts={scope.visit?.enrollments}
+        ownsReceipts={() => !!scope.visit && management?.visit === scope.visit && !scope.visit.denied}
+        onAccessDenied={() => withholdManagement(scope)}
+        onDecision={() => refreshAfterDecision(scope)}
+      />
+    {/key}
   {/if}
 
-  {#if showAddRuntime && data.workspace.permissions.manage_runtimes}
+  {#if showAddRuntime && showOwnerContent}
     <form class="settings-runtime-form" onsubmit={addRuntime}>
       <header>
         <h2>Connect a remote Runtime</h2>
@@ -428,11 +590,35 @@
     </form>
   {/if}
 
-  {#if requestError}
+  {#if currentManagementDenial}
+    <p class="section-state error" role="alert">Runtime management access denied. Managing Runtimes requires Workspace owner permission.</p>
+  {:else if showOwnerContent && requestError}
     <p class="section-state error">{requestError}</p>
   {/if}
-  {#if requestNotice}
-    <p class="section-state">{requestNotice}</p>
+  {#if showOwnerContent && visit}
+    {#each Array.from(visit.registrations) as [runtimeId, receipt] (runtimeId)}
+      {#if receipt.kind === 'unresolved'}
+        <p class="section-state error" role="alert"><strong>{runtimeId}</strong> — {receipt.issue.message}</p>
+      {:else if receipt.kind === 'rejected'}
+        <p class="section-state error" role="alert"><strong>{runtimeId}</strong> — {receipt.message}</p>
+      {:else}
+        {@const observation = registrationObservation(runtimeId, receipt)}
+        <p class="section-state" role="status"><strong>{runtimeId}</strong> — Runtime registered for this Workspace.
+          {#if observation === 'matching'}
+            The registered binding is current. {testAllowed(runtimeId) ? 'Run Test to observe a signed ping.' : ''}
+          {:else if observation === 'different'}
+            The list shows a different binding, not the one registered by this request.
+          {:else}
+            The registered binding could not be verified in the current list.
+          {/if}
+        </p>
+      {/if}
+    {/each}
+    {#if enrollmentApproval && enrollmentObservation !== 'matching' && data.listReadStarted > enrollmentApproval.settledAt}
+      <p class="section-state" role="status">{enrollmentObservation === 'different'
+        ? 'The list shows a different binding, not the one from the earlier enrollment approval.'
+        : 'The binding from the earlier enrollment approval could not be verified in the current list.'}</p>
+    {/if}
   {/if}
 
   {#if data.runtimesError}
@@ -479,14 +665,13 @@
               </td>
               <td>
                 <div class="settings-action-row">
-                  {#if runtime.management?.config_managed && !runtime.management.binding?.revoked_at}
+                  {#if showOwnerContent && testAllowed(runtime.runtime_id) && runtime.management?.config_managed && !runtime.management.binding?.revoked_at}
                     <button
                       type="button"
                       disabled={busyRuntimeId !== null}
                       onclick={() => testRuntime(runtime)}
                     >Test</button>
-                  {/if}
-                  {#if !runtime.management?.config_managed}
+                  {:else}
                     <span class="settings-muted-action">Test unavailable</span>
                   {/if}
                 </div>

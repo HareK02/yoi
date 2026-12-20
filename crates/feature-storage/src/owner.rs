@@ -45,6 +45,47 @@ pub(super) struct Lifecycle {
     pub observation: Arc<lifecycle_observation::Counters>,
 }
 
+// Consumed within one exclusive lifecycle lease. Only Feature admission
+// establishes the parent before reservation (including adoption and retry).
+// Catalog provisioning must still establish it immediately before creation.
+pub(super) struct ReservationPath<'a> {
+    path: &'a Path,
+    sync_owner_root: Option<&'a mut dyn FnMut(&Path) -> std::io::Result<()>>,
+}
+
+impl<'a> ReservationPath<'a> {
+    pub(super) fn new(path: &'a Path) -> Self {
+        Self {
+            path,
+            sync_owner_root: None,
+        }
+    }
+
+    fn sync_parent(&self, sync: &mut impl FnMut(&Path) -> std::io::Result<()>) -> Result<()> {
+        let parent = self
+            .path
+            .parent()
+            .ok_or_else(|| FeatureStorageError::Identity("missing parent".into()))?;
+        durable_create_directory(parent, sync)
+    }
+
+    pub(super) fn prepare_feature(
+        path: &'a Path,
+        sync: &'a mut impl FnMut(&Path) -> std::io::Result<()>,
+    ) -> Result<Self> {
+        let mut target = Self::new(path);
+        target.sync_parent(sync)?;
+        target.sync_owner_root = Some(sync);
+        Ok(target)
+    }
+}
+
+enum ScopeCatalog {
+    Fenced,
+    Missing,
+    Available(Connection),
+}
+
 impl Lifecycle {
     pub fn lock(&self, exclusive: bool) -> Result<File> {
         self.lock_with_sync(exclusive, &mut sync_directory)
@@ -77,13 +118,26 @@ CREATE TABLE IF NOT EXISTS storage_restores (scope TEXT PRIMARY KEY, evidence TE
     }
 
     pub fn fenced(&self, scope: &str) -> Result<bool> {
+        Ok(matches!(self.scope_catalog(scope)?, ScopeCatalog::Fenced))
+    }
+
+    // Non-consumer lookups need a single fence and ownership read.
+    fn scope_catalog(&self, scope: &str) -> Result<ScopeCatalog> {
         if legacy_owner::fenced(&self.root, scope)? {
-            return Ok(true);
+            return Ok(ScopeCatalog::Fenced);
         }
         if !self.root.join(".owner.sqlite").try_exists()? {
-            return Ok(false);
+            return Ok(ScopeCatalog::Missing);
         }
-        Ok(self.catalog(false)?.query_row(
+        let catalog = self.catalog(false)?;
+        if Self::deleted(&catalog, scope)? {
+            return Ok(ScopeCatalog::Fenced);
+        }
+        Ok(ScopeCatalog::Available(catalog))
+    }
+
+    fn deleted(catalog: &Connection, scope: &str) -> Result<bool> {
+        Ok(catalog.query_row(
             "SELECT EXISTS(SELECT 1 FROM storage_deletions WHERE scope=?1)",
             [scope],
             |r| r.get(0),
@@ -183,13 +237,21 @@ CREATE TABLE IF NOT EXISTS storage_restores (scope TEXT PRIMARY KEY, evidence TE
     }
 
     pub fn lookup(&self, scope: &str, feature: &str) -> Result<Option<Binding>> {
-        if self.fenced(scope)? {
-            return Err(FeatureStorageError::ScopeMaintenance(scope.into()));
-        }
-        if !self.root.join(".owner.sqlite").try_exists()? {
-            return Ok(None);
-        }
-        let catalog = self.catalog(false)?;
+        let catalog = match self.scope_catalog(scope)? {
+            ScopeCatalog::Fenced => {
+                return Err(FeatureStorageError::ScopeMaintenance(scope.into()));
+            }
+            ScopeCatalog::Missing => return Ok(None),
+            ScopeCatalog::Available(catalog) => catalog,
+        };
+        Self::current_binding(&catalog, scope, feature)
+    }
+
+    fn current_binding(
+        catalog: &Connection,
+        scope: &str,
+        feature: &str,
+    ) -> Result<Option<Binding>> {
         Ok(catalog.query_row("SELECT physical,device,inode,request FROM storage_requests WHERE scope=?1 AND feature=?2 AND completed=1 AND current=1", params![scope,feature], |r| Ok(Binding {
             identity: DatabaseIdentity { scope: scope.into(), feature: feature.into(), physical: r.get(0)? },
             device: r.get(1)?, inode: r.get(2)?, request: r.get(3)?,
@@ -203,11 +265,12 @@ CREATE TABLE IF NOT EXISTS storage_restores (scope TEXT PRIMARY KEY, evidence TE
         &self,
         scope: &str,
         feature: &str,
-        path: &Path,
+        target: ReservationPath<'_>,
         request: &str,
         kind: &str,
         evidence: &str,
     ) -> Result<Binding> {
+        let path = target.path;
         if request.trim().is_empty() || evidence.trim().is_empty() {
             return Err(FeatureStorageError::Identity(
                 "request and Host authority evidence are required".into(),
@@ -261,11 +324,14 @@ CREATE TABLE IF NOT EXISTS storage_restores (scope TEXT PRIMARY KEY, evidence TE
             ));
         }
         if kind == "provision" {
-            durable_create_directory(
-                path.parent()
-                    .ok_or_else(|| FeatureStorageError::Identity("missing parent".into()))?,
-                &mut sync_directory,
-            )?;
+            if let Some(sync) = target.sync_owner_root {
+                // Opening the owner catalog above can add entries to the root
+                // after Feature directory preparation. Flush it before create_new,
+                // even on retry: existence does not prove a successful flush.
+                sync(&self.root.join("."))?;
+            } else {
+                target.sync_parent(&mut sync_directory)?;
+            }
             let file = OpenOptions::new().write(true).create_new(true).open(path)?;
             file.sync_all()?;
             sync_directory(path.parent().unwrap())?;
@@ -366,8 +432,47 @@ CREATE TABLE IF NOT EXISTS storage_restores (scope TEXT PRIMARY KEY, evidence TE
     }
 
     pub fn verify(&self, binding: &Binding, path: &Path, connection: &Connection) -> Result<()> {
-        let current = self
-            .lookup(&binding.identity.scope, &binding.identity.feature)?
+        let current = self.lookup(&binding.identity.scope, &binding.identity.feature)?;
+        Self::verify_binding(current, binding, path, connection)
+    }
+
+    // One synchronous consumer under one scope lease. Keep a private autocommit
+    // connection, never a read transaction or a decision. Both checks finish all
+    // statements before returning; the caller never receives this connection.
+    pub(super) fn consumer_check<'a>(
+        &'a self,
+        binding: &'a Binding,
+        path: &'a Path,
+    ) -> Result<ConsumerCheck<'a>> {
+        let scope = &binding.identity.scope;
+        if legacy_owner::fenced(&self.root, scope)? {
+            return Err(FeatureStorageError::ScopeMaintenance(scope.into()));
+        }
+        let owner_path = self.root.join(".owner.sqlite");
+        let identity = fs::metadata(&owner_path).map_err(|error| match error.kind() {
+            std::io::ErrorKind::NotFound => {
+                FeatureStorageError::Identity("no completed ownership record".into())
+            }
+            _ => error.into(),
+        })?;
+        let catalog = self.catalog(false)?;
+        Ok(ConsumerCheck {
+            lifecycle: self,
+            binding,
+            path,
+            owner_path,
+            identity,
+            catalog,
+        })
+    }
+
+    fn verify_binding(
+        current: Option<Binding>,
+        binding: &Binding,
+        path: &Path,
+        connection: &Connection,
+    ) -> Result<()> {
+        let current = current
             .ok_or_else(|| FeatureStorageError::Identity("no completed ownership record".into()))?;
         if current.identity != binding.identity
             || current.device != binding.device
@@ -380,6 +485,37 @@ CREATE TABLE IF NOT EXISTS storage_restores (scope TEXT PRIMARY KEY, evidence TE
         }
         binding.check_file(path)?;
         binding.check_database(connection)
+    }
+}
+
+pub(super) struct ConsumerCheck<'a> {
+    lifecycle: &'a Lifecycle,
+    binding: &'a Binding,
+    path: &'a Path,
+    owner_path: PathBuf,
+    identity: fs::Metadata,
+    catalog: Connection,
+}
+
+impl ConsumerCheck<'_> {
+    pub(super) fn verify(&self, connection: &Connection) -> Result<()> {
+        let expected = &self.binding.identity;
+        let metadata = fs::metadata(&self.owner_path)?;
+        if metadata.dev() != self.identity.dev() || metadata.ino() != self.identity.ino() {
+            return Err(FeatureStorageError::Identity(
+                "owner catalog was replaced".into(),
+            ));
+        }
+        if legacy_owner::fenced(&self.lifecycle.root, &expected.scope)?
+            || Lifecycle::deleted(&self.catalog, &expected.scope)?
+        {
+            return Err(FeatureStorageError::ScopeMaintenance(
+                expected.scope.clone(),
+            ));
+        }
+        let current =
+            Lifecycle::current_binding(&self.catalog, &expected.scope, &expected.feature)?;
+        Lifecycle::verify_binding(current, self.binding, self.path, connection)
     }
 }
 

@@ -359,6 +359,13 @@ fn require_admission(
     workspace: &str,
     input: &BackendJobRecordingInput,
 ) -> Result<()> {
+    require_recording_body_admission(
+        conn,
+        workspace,
+        &input.scope.subject_id,
+        &input.scope.worker,
+        &input.scope.binding_id,
+    )?;
     let deleted:bool=conn.query_row("SELECT EXISTS(SELECT 1 FROM subject_deletions WHERE workspace_id=?1 AND subject_id=?2) OR EXISTS(SELECT 1 FROM subject_deletion_jobs WHERE workspace_id=?1 AND job_id=?3)",params![workspace,input.scope.subject_id,input.job_id],|r|r.get(0))?;
     if deleted {
         return Err(conflict("subject_deleted: recording Job admission fenced"));
@@ -482,6 +489,28 @@ impl SqliteWorkspaceStore {
         })
     }
 
+    pub(crate) fn list_session_backend_job_recording_ids(
+        &self,
+        workspace: &str,
+        session: &str,
+        after: Option<&str>,
+        limit: usize,
+    ) -> Result<Vec<String>> {
+        if !(1..=100).contains(&limit) {
+            return Err(invalid("Recording Job page limit must be 1..=100"));
+        }
+        self.with_conn(|conn| {
+            Ok(conn
+                .prepare(
+                    "SELECT job_id FROM backend_job_recording_inputs
+                 WHERE workspace_id=?1 AND json_extract(scope_json,'$.session_id')=?2
+                 AND (?3 IS NULL OR job_id>?3) ORDER BY job_id LIMIT ?4",
+                )?
+                .query_map(params![workspace, session, after, limit], |row| row.get(0))?
+                .collect::<rusqlite::Result<_>>()?)
+        })
+    }
+
     pub fn list_active_backend_job_recording_ids(
         &self,
         workspace: &str,
@@ -551,6 +580,8 @@ impl SqliteWorkspaceStore {
     ) -> Result<(BackendJobRecordingInput, BackendJobReservation)> {
         self.with_conn_mut(|conn| {
             let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            let input = require_input(&tx, workspace, id)?;
+            require_admission(&tx, workspace, &input)?;
             let reservation = reserve(&tx)?;
             if reservation.job.workspace_id != workspace || reservation.resource_reused {
                 return Err(conflict(

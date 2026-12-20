@@ -51,6 +51,10 @@ impl ProviderDependencies {
 }
 
 impl<'ast> Visit<'ast> for ProviderDependencies {
+    // A visibility restriction (e.g. `pub(super)`) names its enclosing scope;
+    // it neither imports the namespace nor resolves a reference to an item.
+    fn visit_visibility(&mut self, _: &'ast syn::Visibility) {}
+
     fn visit_item_use(&mut self, item: &'ast syn::ItemUse) {
         self.use_tree(&mut Vec::new(), &item.tree);
     }
@@ -100,5 +104,11 @@ fn architecture_guard_detects_imports_reexports_aliases_and_qualified_provider_p
     ] {
         assert!(!dependencies(source).is_empty(), "guard missed {source}");
     }
-    assert!(dependencies("use ticket::TicketError; use crate::feature::contracts::TicketService; mod tests { use super::*; }").is_empty());
+    assert!(
+        dependencies(
+            "use ticket::TicketError; use crate::feature::contracts::TicketService; \
+             pub(super) fn expose() {} mod tests { use super::*; }"
+        )
+        .is_empty()
+    );
 }

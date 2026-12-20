@@ -4,6 +4,10 @@
 //! List uses a real configurable bound, not a cursor API or an all-children view.
 use super::lifecycle_notification::lifecycle_body_turn;
 use super::*;
+use futures::FutureExt as _;
+use std::io::Write as _;
+use std::sync::OnceLock;
+use std::time::Instant;
 use worker_runtime::identity::RuntimeWorkerRef;
 
 #[path = "subject_remove_continuity_tests.rs"]
@@ -80,6 +84,21 @@ async fn succeed_parent(
     subject: &str,
     parent: &RuntimeWorkerRef,
 ) -> RuntimeWorkerRef {
+    succeed_parent_with_trace(f, subject, parent, None).await
+}
+
+async fn succeed_parent_with_trace(
+    f: &ConnectedBody,
+    subject: &str,
+    parent: &RuntimeWorkerRef,
+    trace: Option<&HandoffTrace>,
+) -> RuntimeWorkerRef {
+    let mark = |stage| {
+        if let Some(trace) = trace {
+            trace.mark(stage);
+        }
+    };
+    mark(HandoffMark::ReleaseParent);
     let released = f
         .ok(
             "POST",
@@ -88,17 +107,22 @@ async fn succeed_parent(
         )
         .await;
     assert_eq!(released["state"], "disconnected");
+    mark(HandoffMark::ReadAbsent);
     assert!(f.read(subject).await["current"].is_null());
     let request = absent_start("boundary-successor");
+    mark(HandoffMark::StartSuccessor);
     let result = f.mutate(subject, "/start", request.clone()).await;
     assert_eq!(result["disposition"], "accepted");
+    mark(HandoffMark::ReadSuccessor);
     let current = f.read(subject).await;
     let next = RuntimeWorkerRef::new(
         CONNECTED_RUNTIME,
         current["current"]["worker_id"].as_str().unwrap(),
     );
     assert_ne!(&next, parent);
+    mark(HandoffMark::ReplayStart);
     f.mutate(subject, "/start", request).await;
+    mark(HandoffMark::ReadAfterReplay);
     assert_eq!(f.read(subject).await["current"], current["current"]);
     next
 }
@@ -341,6 +365,110 @@ struct CompletionGate {
     child: Mutex<Option<RuntimeWorkerRef>>,
 }
 
+#[derive(Clone, Copy, Debug)]
+enum HandoffMark {
+    StartParent,
+    HttpWait,
+    HttpReturned,
+    HttpTimeout,
+    HttpError,
+    RuntimeCreate,
+    AckWait,
+    AckAcquired,
+    AckElapsed,
+    WaitForGate,
+    GateObserved,
+    ReleaseParent,
+    ReadAbsent,
+    StartSuccessor,
+    ReadSuccessor,
+    ReplayStart,
+    ReadAfterReplay,
+    CheckOverlap,
+    ReleaseAck,
+    JoinSpawn,
+    VerifyAdoption,
+    ReadBeforeStop,
+    StopSuccessor,
+}
+
+const HANDOFF_MARKS: usize = HandoffMark::StopSuccessor as usize + 1;
+
+struct HandoffTrace {
+    origin: Instant,
+    marks: [OnceLock<(HandoffMark, Duration)>; HANDOFF_MARKS],
+}
+
+impl HandoffTrace {
+    fn new() -> Self {
+        Self {
+            origin: Instant::now(),
+            marks: Default::default(),
+        }
+    }
+
+    fn mark(&self, mark: HandoffMark) {
+        self.record(mark, self.origin.elapsed());
+    }
+
+    fn record(&self, mark: HandoffMark, elapsed: Duration) {
+        // Each milestone has one producer and is marked at most once.
+        let _ = self.marks[mark as usize].set((mark, elapsed));
+    }
+
+    // This is a best-effort snapshot, not a synchronized cut across schedulers.
+    fn snapshot(&self, spawn: SpawnEnd) -> HandoffFailure {
+        HandoffFailure {
+            marks: self.marks.each_ref().map(|t| t.get().copied()),
+            spawn,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+enum SpawnEnd {
+    Unobserved,
+    ReturnedOk,
+    ReturnedNonOk,
+    HttpTimeout,
+    HttpError,
+    Panicked,
+    Cancelled,
+    JoinWaitElapsed,
+}
+
+type SpawnOutcome =
+    std::result::Result<reqwest::Result<(StatusCode, Value)>, tokio::task::JoinError>;
+
+impl SpawnEnd {
+    fn observed(result: &SpawnOutcome) -> Self {
+        match result {
+            Ok(Ok((status, _))) if *status == StatusCode::OK => Self::ReturnedOk,
+            Ok(Ok(_)) => Self::ReturnedNonOk,
+            Ok(Err(error)) if error.is_timeout() => Self::HttpTimeout,
+            Ok(Err(_)) => Self::HttpError,
+            Err(error) if error.is_panic() => Self::Panicked,
+            Err(error) if error.is_cancelled() => Self::Cancelled,
+            Err(_) => Self::Unobserved,
+        }
+    }
+}
+
+struct HandoffFailure {
+    marks: [Option<(HandoffMark, Duration)>; HANDOFF_MARKS],
+    spawn: SpawnEnd,
+}
+
+impl std::fmt::Display for HandoffFailure {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "HANDOFF_FAILURE spawn={:?} observed_ms:", self.spawn)?;
+        for (mark, elapsed) in self.marks.iter().flatten() {
+            write!(f, " {mark:?}={}", elapsed.as_millis())?;
+        }
+        Ok(())
+    }
+}
+
 // Declared after the fixture so failure releases the dispatch before shutdown.
 struct ReleaseCompletion(Arc<CompletionGate>);
 impl Drop for ReleaseCompletion {
@@ -349,23 +477,79 @@ impl Drop for ReleaseCompletion {
     }
 }
 
+// Snapshot observed stages before the unwind release changes what the Runtime
+// can see. Release before writing, and never panic on a diagnostic I/O error.
+struct HandoffDiagnostic {
+    release: Option<ReleaseCompletion>,
+    trace: Arc<HandoffTrace>,
+    spawn: SpawnEnd,
+}
+
+impl Drop for HandoffDiagnostic {
+    fn drop(&mut self) {
+        let diagnostic = std::thread::panicking().then(|| self.trace.snapshot(self.spawn));
+        drop(self.release.take());
+        if let Some(diagnostic) = diagnostic {
+            let _ = writeln!(std::io::stderr(), "{diagnostic}");
+        }
+    }
+}
+
+#[test]
+fn handoff_failure_prints_only_observed_stages_and_safe_outcome() {
+    let trace = HandoffTrace::new();
+    for (mark, millis) in [
+        (HandoffMark::HttpWait, 3),
+        (HandoffMark::AckWait, 5),
+        (HandoffMark::AckElapsed, 11),
+    ] {
+        trace.record(mark, Duration::from_millis(millis));
+    }
+    let returned = |status| SpawnEnd::observed(&Ok(Ok((status, json!("not-loggable")))));
+    for (outcome, label) in [
+        (SpawnEnd::Unobserved, "Unobserved"),
+        (returned(StatusCode::OK), "ReturnedOk"),
+        (returned(StatusCode::CONFLICT), "ReturnedNonOk"),
+        (SpawnEnd::HttpTimeout, "HttpTimeout"),
+        (SpawnEnd::HttpError, "HttpError"),
+        (SpawnEnd::Panicked, "Panicked"),
+        (SpawnEnd::Cancelled, "Cancelled"),
+        (SpawnEnd::JoinWaitElapsed, "JoinWaitElapsed"),
+    ] {
+        assert_eq!(
+            trace.snapshot(outcome).to_string(),
+            format!(
+                "HANDOFF_FAILURE spawn={label} observed_ms: HttpWait=3 AckWait=5 AckElapsed=11"
+            )
+        );
+    }
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 6)]
 async fn subject_successor_adopts_spawn_completed_during_body_replacement() {
+    use HandoffMark::*;
+
     let gate = Arc::new(CompletionGate {
         armed: AtomicBool::new(false),
         entered: tokio::sync::Notify::new(),
         release: tokio::sync::Semaphore::new(0),
         child: Mutex::new(None),
     });
+    let trace = Arc::new(HandoffTrace::new());
+    let runtime_trace = trace.clone();
     let transport = gate.clone();
     let mut f = ConnectedBody::with_model_and_runtime_layer(ManagementModel, move |router| {
         router.layer(axum::middleware::from_fn(
             move |request: axum::extract::Request, next: axum::middleware::Next| {
                 let gate = transport.clone();
+                let trace = runtime_trace.clone();
                 async move {
                     let hold = request.method() == Method::POST
                         && request.uri().path() == "/v1/workers"
                         && gate.armed.swap(false, Ordering::SeqCst);
+                    if hold {
+                        trace.mark(RuntimeCreate);
+                    }
                     let response = next.run(request).await;
                     if !hold {
                         return response;
@@ -383,25 +567,35 @@ async fn subject_successor_adopts_spawn_completed_during_body_replacement() {
                         created.worker.worker_id.to_string(),
                     ));
                     gate.entered.notify_one();
-                    tokio::time::timeout(DEADLINE, gate.release.acquire())
-                        .await
-                        .expect("bounded ACK gate")
-                        .unwrap()
-                        .forget();
+                    trace.mark(AckWait);
+                    let permit = tokio::time::timeout(DEADLINE, gate.release.acquire()).await;
+                    if permit.is_err() {
+                        trace.mark(AckElapsed);
+                    }
+                    permit.expect("bounded ACK gate").unwrap().forget();
+                    trace.mark(AckAcquired);
                     Response::from_parts(parts, Body::from(bytes))
                 }
             },
         ))
     })
     .await;
-    let _release = ReleaseCompletion(gate.clone());
+    // Drop before the fixture shuts down, on both success and unwind.
+    let mut diagnostic = HandoffDiagnostic {
+        release: Some(ReleaseCompletion(gate.clone())),
+        trace: trace.clone(),
+        spawn: SpawnEnd::Unobserved,
+    };
+    trace.mark(StartParent);
     let (subject, parent) = start_parent(&mut f).await;
     gate.armed.store(true, Ordering::SeqCst);
     let url = f.connected.backend_url.clone();
     let identity = f.connected.identity.clone();
     let source = parent.clone();
-    let spawn_task = tokio::spawn(async move {
-        connected_worker_request(
+    let spawn_trace = trace.clone();
+    let mut spawn_task = tokio::spawn(async move {
+        spawn_trace.mark(HttpWait);
+        let outcome = try_connected_worker_request(
             &url,
             &identity,
             &source,
@@ -409,11 +603,19 @@ async fn subject_successor_adopts_spawn_completed_during_body_replacement() {
             &control_path(),
             &child_request("overlap-child"),
         )
-        .await
+        .await;
+        spawn_trace.mark(match &outcome {
+            Ok(_) => HttpReturned,
+            Err(error) if error.is_timeout() => HttpTimeout,
+            Err(_) => HttpError,
+        });
+        outcome
     });
+    trace.mark(WaitForGate);
     tokio::time::timeout(DEADLINE, gate.entered.notified())
         .await
         .expect("real child Runtime response before succession");
+    trace.mark(GateObserved);
     let child = gate.child.lock().unwrap().clone().unwrap();
     assert!(
         f.connected
@@ -434,16 +636,32 @@ async fn subject_successor_adopts_spawn_completed_during_body_replacement() {
         "Backend completion must still be held"
     );
     assert!(spawn_repair::receipts(&f.connected.api.config_store, &child).is_empty());
-    let next = succeed_parent(&f, &subject, &parent).await;
+    let next = succeed_parent_with_trace(&f, &subject, &parent, Some(&trace)).await;
+    trace.mark(CheckOverlap);
+    let finished_before_release = spawn_task.is_finished();
+    if finished_before_release {
+        // Inspect only an already-failed overlap check. Poll once, never wait.
+        if let Some(result) = (&mut spawn_task).now_or_never() {
+            diagnostic.spawn = SpawnEnd::observed(&result);
+        }
+    }
     assert!(
-        !spawn_task.is_finished(),
+        !finished_before_release,
         "spawn completion and normal succession actually overlap"
     );
+    trace.mark(ReleaseAck);
     gate.release.add_permits(1);
-    let (status, result) = tokio::time::timeout(DEADLINE, spawn_task)
-        .await
-        .unwrap()
-        .unwrap();
+    trace.mark(JoinSpawn);
+    let joined = tokio::time::timeout(DEADLINE, spawn_task).await;
+    diagnostic.spawn = match &joined {
+        Ok(result) => SpawnEnd::observed(result),
+        Err(_) => SpawnEnd::JoinWaitElapsed,
+    };
+    let (status, result) = joined
+        .expect("bounded spawn join")
+        .unwrap_or_else(|_| panic!("spawn task did not return"))
+        .unwrap_or_else(|_| panic!("spawn HTTP request failed"));
+    trace.mark(VerifyAdoption);
     assert_eq!(
         status,
         StatusCode::OK,
@@ -520,6 +738,8 @@ async fn subject_successor_adopts_spawn_completed_during_body_replacement() {
     eprintln!(
         "MANAGEMENT_BOUNDARY_FACTS real child Runtime ACK held after startup registry observation and before creation/control completion; normal release/P2/start replay overlapped; original admitted spawn completed once to current P2; oldP fresh retry=401; immutable issuance/execution and reply projection preserved"
     );
+    trace.mark(ReadBeforeStop);
     let current = f.read(&subject).await;
+    trace.mark(StopSuccessor);
     stop_management_body(&f, &subject, current).await;
 }

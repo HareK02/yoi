@@ -3181,6 +3181,14 @@
             },
             "type": "array"
           },
+          "confirm_unrecorded_discard_target_ids": {
+            "default": [],
+            "description": "Explicitly abandon unfinished Journal recording for selected Worker targets.\nRuntime retention, authorization, pins and execution-end checks still apply.",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
           "expected_plan_digest": {
             "type": "string"
           },
@@ -13633,6 +13641,7 @@
         "additionalProperties": false,
         "properties": {
           "binding_current": {
+            "description": "The last successful binding observation, not a promise of continued authority.",
             "type": "boolean"
           },
           "binding_id": {
@@ -13653,6 +13662,17 @@
           },
           "enrollment_id": {
             "type": "string"
+          },
+          "follow_up": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/RuntimeEnrollmentFollowUp"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "A later step failed; the enrollment decision is still authoritative."
           },
           "intent": {
             "$ref": "#/components/schemas/RuntimeEnrollmentIntent"
@@ -13687,6 +13707,14 @@
           "decision"
         ],
         "type": "object"
+      },
+      "RuntimeEnrollmentFollowUp": {
+        "enum": [
+          "binding_observation_unavailable",
+          "local_registration_failed",
+          "connection_observation_unavailable"
+        ],
+        "type": "string"
       },
       "RuntimeEnrollmentIntent": {
         "additionalProperties": false,
@@ -25223,93 +25251,6 @@
         ],
         "type": "object"
       },
-      "WorkspaceIdentity": {
-        "additionalProperties": false,
-        "properties": {
-          "display_name": {
-            "type": "string"
-          },
-          "identity": {
-            "$ref": "#/components/schemas/TicketConversationPrincipal"
-          }
-        },
-        "required": [
-          "display_name",
-          "identity"
-        ],
-        "type": "object"
-      },
-      "WorkspaceIdentityKind": {
-        "enum": [
-          "user",
-          "subject"
-        ],
-        "type": "string"
-      },
-      "WorkspaceIdentityPage": {
-        "additionalProperties": false,
-        "properties": {
-          "items": {
-            "items": {
-              "$ref": "#/components/schemas/WorkspaceIdentity"
-            },
-            "type": "array"
-          },
-          "next_cursor": {
-            "type": [
-              "string",
-              "null"
-            ]
-          }
-        },
-        "required": [
-          "items"
-        ],
-        "type": "object"
-      },
-      "WorkspaceIdentityQuery": {
-        "additionalProperties": false,
-        "properties": {
-          "cursor": {
-            "description": "Opaque next_cursor from this Workspace with unchanged filters.",
-            "maxLength": 4096,
-            "type": [
-              "string",
-              "null"
-            ]
-          },
-          "kind": {
-            "anyOf": [
-              {
-                "$ref": "#/components/schemas/WorkspaceIdentityKind"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "description": "Omit for both Users and Subjects."
-          },
-          "limit": {
-            "description": "Page size, defaults to 20.",
-            "format": "uint",
-            "maximum": 50,
-            "minimum": 1,
-            "type": [
-              "integer",
-              "null"
-            ]
-          },
-          "query": {
-            "description": "Literal display name or stable ID substring (ASCII case-insensitive); omit to list.",
-            "maxLength": 256,
-            "type": [
-              "string",
-              "null"
-            ]
-          }
-        },
-        "type": "object"
-      },
       "WorkspaceListQuery": {
         "additionalProperties": false,
         "properties": {
@@ -26703,7 +26644,7 @@
   "info": {
     "title": "Yoi Server API",
     "version": "0.1.0",
-    "x-yoi-source-digest": "sha256:24103977c23c096a5b97ddad0c229404fd24ca54ff36bf57a9558898843eff26"
+    "x-yoi-source-digest": "sha256:7d1a53436e372c318d8e06ce9411b48350df738fc3a78c38a25e815c402b848f"
   },
   "openapi": "3.1.0",
   "paths": {
@@ -35943,100 +35884,6 @@
           },
           {
             "browserSession": []
-          }
-        ]
-      }
-    },
-    "/api/w/{workspace_id}/identities/search": {
-      "post": {
-        "operationId": "workspace_identity_search",
-        "parameters": [
-          {
-            "explode": false,
-            "in": "path",
-            "name": "workspace_id",
-            "required": true,
-            "schema": {
-              "$ref": "#/components/schemas/string"
-            },
-            "style": "simple"
-          }
-        ],
-        "requestBody": {
-          "content": {
-            "application/json": {
-              "schema": {
-                "$ref": "#/components/schemas/WorkspaceIdentityQuery"
-              }
-            }
-          },
-          "required": true
-        },
-        "responses": {
-          "200": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/WorkspaceIdentityPage"
-                }
-              }
-            },
-            "description": "Successful response"
-          },
-          "400": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/RepositoryApiError"
-                }
-              }
-            },
-            "description": "Error response"
-          },
-          "401": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/RepositoryApiError"
-                }
-              }
-            },
-            "description": "Error response"
-          },
-          "403": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/RepositoryApiError"
-                }
-              }
-            },
-            "description": "Error response"
-          },
-          "404": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/RepositoryApiError"
-                }
-              }
-            },
-            "description": "Error response"
-          },
-          "500": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/RepositoryApiError"
-                }
-              }
-            },
-            "description": "Error response"
-          }
-        },
-        "security": [
-          {
-            "bearerAuth": []
           }
         ]
       }

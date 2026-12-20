@@ -240,8 +240,7 @@ impl Fixture {
     ) -> Self {
         Self::with_package_setup(
             binding,
-            manifest,
-            component,
+            || Self::pack(&manifest, component),
             tool,
             ticket_grants,
             FixturePolicySetup::Host,
@@ -249,15 +248,27 @@ impl Fixture {
         .await
     }
 
+    fn pack(manifest: &str, component: &[u8]) -> manifest::plugin::CanonicalPluginArtifact {
+        use manifest::plugin::*;
+        let package_dir = tempfile::tempdir().unwrap();
+        fs::write(package_dir.path().join("plugin.toml"), manifest).unwrap();
+        fs::write(package_dir.path().join("plugin.component.wasm"), component).unwrap();
+        let limits = PluginPackageLimits::default();
+        pack_plugin_package(
+            &read_plugin_directory(package_dir.path(), PluginSourceKind::Explicit, &limits)
+                .unwrap(),
+            &limits,
+        )
+        .unwrap()
+    }
+
     async fn with_package_setup(
         binding: Option<PluginConnectionBinding>,
-        manifest: String,
-        component: &[u8],
+        prepare: impl FnOnce() -> manifest::plugin::CanonicalPluginArtifact,
         tool: &'static str,
         ticket_grants: Option<Value>,
         policy_setup: FixturePolicySetup,
     ) -> Self {
-        use manifest::plugin::*;
         let directory = tempfile::tempdir().unwrap();
         let mut api = test_api(directory.path()).await;
         register_test_runtime(&api, WorkdirlessFixtureRuntime::RUNTIME_ID).await;
@@ -268,16 +279,7 @@ impl Fixture {
             .create_subject(crate::subjektiv::SubjectRole::new("plugin-host-integration").unwrap())
             .unwrap()
             .id;
-        let package_dir = tempfile::tempdir().unwrap();
-        fs::write(package_dir.path().join("plugin.toml"), manifest).unwrap();
-        fs::write(package_dir.path().join("plugin.component.wasm"), component).unwrap();
-        let limits = PluginPackageLimits::default();
-        let package = pack_plugin_package(
-            &read_plugin_directory(package_dir.path(), PluginSourceKind::Explicit, &limits)
-                .unwrap(),
-            &limits,
-        )
-        .unwrap();
+        let package = prepare();
         let upload = api
             .config_store
             .plugin_upload(

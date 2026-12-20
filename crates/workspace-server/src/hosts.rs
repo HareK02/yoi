@@ -84,7 +84,7 @@ use worker_runtime::management::{RuntimeOptions as EmbeddedRuntimeOptions, Runti
 use worker_runtime::profile_archive::ProfileSourceArchive;
 use worker_runtime::retention::{
     WorkerRemovalFreeze, WorkerRetentionExecutionRequest, WorkerRetentionExecutionResult,
-    WorkerRetentionInventory, WorkerSessionArchiveManifest,
+    WorkerRetentionInventory,
 };
 use worker_runtime::ssh_host_key_probe::{
     SSH_HOST_KEY_PROBE_OPERATION, SSH_HOST_KEY_PROBE_PATH, SshHostKeyProbeRequest,
@@ -1905,6 +1905,17 @@ pub trait WorkspaceWorkerRuntime: Send + Sync {
         ))
     }
 
+    fn reconcile_completed_worker_retention(
+        &self,
+        _request: WorkerRetentionExecutionRequest,
+    ) -> Result<Option<WorkerRetentionExecutionResult>, RuntimeDiagnostic> {
+        Err(diagnostic(
+            "worker_retention_reconciliation_unsupported",
+            HostDiagnosticSeverity::Error,
+            "Runtime does not support completed Worker retention reconciliation",
+        ))
+    }
+
     fn freeze_worker_removal(
         &self,
         _request: WorkerRetentionExecutionRequest,
@@ -1913,17 +1924,6 @@ pub trait WorkspaceWorkerRuntime: Send + Sync {
             "worker_removal_freeze_unsupported",
             HostDiagnosticSeverity::Error,
             "Runtime does not support operation-bound Worker removal freeze",
-        ))
-    }
-
-    fn publish_worker_removal_archive(
-        &self,
-        _request: WorkerRetentionExecutionRequest,
-    ) -> Result<WorkerSessionArchiveManifest, RuntimeDiagnostic> {
-        Err(diagnostic(
-            "worker_removal_archive_unsupported",
-            HostDiagnosticSeverity::Error,
-            "Runtime does not support frozen Worker removal archive publication",
         ))
     }
 
@@ -1936,18 +1936,6 @@ pub trait WorkspaceWorkerRuntime: Send + Sync {
             "subject_release_capture_unsupported",
             HostDiagnosticSeverity::Error,
             "Runtime does not support fixed Subject release recording capture",
-        ))
-    }
-
-    fn capture_worker_removal_session(
-        &self,
-        _worker_id: &str,
-        _request: runtime_api::WorkerRemovalSessionCaptureRequest,
-    ) -> Result<session_store::capture::RecordingCaptureSlice, RuntimeDiagnostic> {
-        Err(diagnostic(
-            "worker_removal_capture_unsupported",
-            HostDiagnosticSeverity::Error,
-            "Runtime does not support frozen Worker removal recording capture",
         ))
     }
 
@@ -3288,6 +3276,64 @@ impl RuntimeRegistry {
             })
     }
 
+    /// Reconcile only the exact completed Runtime receipt. No physical retention
+    /// is dispatched, even if the selected Runtime does not support this call.
+    pub fn reconcile_completed_worker_retention(
+        &self,
+        worker: &RuntimeWorkerRef,
+        request: WorkerRetentionExecutionRequest,
+    ) -> Result<Option<WorkerRetentionExecutionResult>, RuntimeRegistryError> {
+        validate_backend_identifier("runtime_id", &worker.runtime_id)?;
+        validate_backend_identifier("worker_id", &worker.worker_id)?;
+        if request.worker_id.to_string() != worker.worker_id
+            || request.source_runtime_id != worker.runtime_id
+        {
+            return Err(RuntimeRegistryError::RuntimeOperationFailed {
+                runtime_id: worker.runtime_id.clone(),
+                code: "worker_removal_target_mismatch".into(),
+                message: "removal request Runtime/Worker identity does not match target".into(),
+            });
+        }
+        let expected = request.clone();
+        let result = self
+            .runtime(&worker.runtime_id)?
+            .reconcile_completed_worker_retention(request)
+            .map_err(|cause| RuntimeRegistryError::RuntimeOperationFailed {
+                runtime_id: worker.runtime_id.clone(),
+                code: cause.code,
+                message: cause.message,
+            })?;
+        if let Some(receipt) = &result
+            && (!receipt.source_removed
+                || receipt.operation_id != expected.operation_id
+                || receipt.input_fingerprint != expected.input_fingerprint
+                || receipt.worker_id != expected.worker_id
+                || receipt.session_disposition != expected.session_disposition
+                || receipt.diagnostics_disposition != expected.diagnostics_disposition
+                || receipt.archive.as_ref().map(|a| a.archive_id.as_str())
+                    != expected.archive_id.as_deref()
+                || receipt.archive.as_ref().is_some_and(|a| {
+                    a.workspace_id != expected.workspace_id
+                        || a.source_runtime_id != expected.source_runtime_id
+                        || a.source_worker_id != expected.worker_id
+                        || a.operation_id != expected.operation_id
+                        || a.input_fingerprint != expected.input_fingerprint
+                        || a.policy_id != expected.policy_id
+                        || a.source_created_at != expected.source_created_at
+                        || a.removed_at != expected.removed_at
+                        || a.effective_profile != expected.effective_profile
+                        || a.retention_class != expected.retention_class
+                }))
+        {
+            return Err(RuntimeRegistryError::RuntimeOperationFailed {
+                runtime_id: worker.runtime_id.clone(),
+                code: "worker_retention_receipt_mismatch".into(),
+                message: "Runtime did not return an exact completed retention receipt".into(),
+            });
+        }
+        Ok(result)
+    }
+
     pub fn freeze_worker_removal(
         &self,
         worker: &RuntimeWorkerRef,
@@ -3328,48 +3374,6 @@ impl RuntimeRegistry {
         Ok(freeze)
     }
 
-    pub fn publish_worker_removal_archive(
-        &self,
-        worker: &RuntimeWorkerRef,
-        request: WorkerRetentionExecutionRequest,
-    ) -> Result<WorkerSessionArchiveManifest, RuntimeRegistryError> {
-        validate_backend_identifier("runtime_id", &worker.runtime_id)?;
-        validate_backend_identifier("worker_id", &worker.worker_id)?;
-        if request.worker_id.to_string() != worker.worker_id
-            || request.source_runtime_id != worker.runtime_id
-        {
-            return Err(RuntimeRegistryError::RuntimeOperationFailed {
-                runtime_id: worker.runtime_id.clone(),
-                code: "worker_removal_target_mismatch".into(),
-                message: "removal request Runtime/Worker identity does not match target".into(),
-            });
-        }
-        let expected = request.clone();
-        let archive = self
-            .runtime(&worker.runtime_id)?
-            .publish_worker_removal_archive(request)
-            .map_err(|cause| RuntimeRegistryError::RuntimeOperationFailed {
-                runtime_id: worker.runtime_id.clone(),
-                code: cause.code,
-                message: cause.message,
-            })?;
-        if archive.operation_id != expected.operation_id
-            || archive.input_fingerprint != expected.input_fingerprint
-            || Some(archive.archive_id.as_str()) != expected.archive_id.as_deref()
-            || archive.workspace_id != expected.workspace_id
-            || archive.source_runtime_id != expected.source_runtime_id
-            || archive.source_worker_id != expected.worker_id
-        {
-            return Err(RuntimeRegistryError::RuntimeOperationFailed {
-                runtime_id: worker.runtime_id.clone(),
-                code: "worker_removal_archive_identity_mismatch".into(),
-                message: "Runtime removal archive does not match the exact retention request"
-                    .into(),
-            });
-        }
-        Ok(archive)
-    }
-
     pub fn capture_subject_release_session(
         &self,
         worker: &RuntimeWorkerRef,
@@ -3379,22 +3383,6 @@ impl RuntimeRegistry {
         validate_backend_identifier("worker_id", &worker.worker_id)?;
         self.runtime(&worker.runtime_id)?
             .capture_subject_release_session(&worker.worker_id, request)
-            .map_err(|cause| RuntimeRegistryError::RuntimeOperationFailed {
-                runtime_id: worker.runtime_id.clone(),
-                code: cause.code,
-                message: cause.message,
-            })
-    }
-
-    pub fn capture_worker_removal_session(
-        &self,
-        worker: &RuntimeWorkerRef,
-        request: runtime_api::WorkerRemovalSessionCaptureRequest,
-    ) -> Result<session_store::capture::RecordingCaptureSlice, RuntimeRegistryError> {
-        validate_backend_identifier("runtime_id", &worker.runtime_id)?;
-        validate_backend_identifier("worker_id", &worker.worker_id)?;
-        self.runtime(&worker.runtime_id)?
-            .capture_worker_removal_session(&worker.worker_id, request)
             .map_err(|cause| RuntimeRegistryError::RuntimeOperationFailed {
                 runtime_id: worker.runtime_id.clone(),
                 code: cause.code,
@@ -4910,6 +4898,24 @@ impl WorkspaceWorkerRuntime for EmbeddedWorkerRuntime {
             .map_err(|error| error.to_string())
     }
 
+    fn reconcile_completed_worker_retention(
+        &self,
+        request: WorkerRetentionExecutionRequest,
+    ) -> Result<Option<WorkerRetentionExecutionResult>, RuntimeDiagnostic> {
+        if request.workspace_id != self.workspace_id || request.source_runtime_id != self.runtime_id
+        {
+            return Err(diagnostic(
+                "worker_removal_target_mismatch",
+                HostDiagnosticSeverity::Error,
+                "removal request does not match embedded Runtime/Workspace",
+            ));
+        }
+        let scope = RuntimeWorkspaceScope::new(&self.workspace_id, "embedded-backend");
+        self.runtime
+            .reconcile_completed_worker_retention_scoped(&scope, &request)
+            .map_err(|error| embedded_runtime_diagnostic(&error))
+    }
+
     fn freeze_worker_removal(
         &self,
         request: WorkerRetentionExecutionRequest,
@@ -4925,24 +4931,6 @@ impl WorkspaceWorkerRuntime for EmbeddedWorkerRuntime {
         let scope = RuntimeWorkspaceScope::new(&self.workspace_id, "embedded-backend");
         self.runtime
             .freeze_worker_removal_scoped(&scope, &request)
-            .map_err(|error| embedded_runtime_diagnostic(&error))
-    }
-
-    fn publish_worker_removal_archive(
-        &self,
-        request: WorkerRetentionExecutionRequest,
-    ) -> Result<WorkerSessionArchiveManifest, RuntimeDiagnostic> {
-        if request.workspace_id != self.workspace_id || request.source_runtime_id != self.runtime_id
-        {
-            return Err(diagnostic(
-                "worker_removal_target_mismatch",
-                HostDiagnosticSeverity::Error,
-                "removal request does not match embedded Runtime/Workspace",
-            ));
-        }
-        let scope = RuntimeWorkspaceScope::new(&self.workspace_id, "embedded-backend");
-        self.runtime
-            .publish_worker_removal_archive_scoped(&scope, &request)
             .map_err(|error| embedded_runtime_diagnostic(&error))
     }
 
@@ -4968,40 +4956,6 @@ impl WorkspaceWorkerRuntime for EmbeddedWorkerRuntime {
         let scope = RuntimeWorkspaceScope::new(&self.workspace_id, "embedded-backend");
         self.runtime
             .capture_subject_release_session_scoped(&scope, worker_id, &request)
-            .map_err(|error| embedded_runtime_diagnostic(&error))
-    }
-
-    fn capture_worker_removal_session(
-        &self,
-        worker_id: &str,
-        request: runtime_api::WorkerRemovalSessionCaptureRequest,
-    ) -> Result<session_store::capture::RecordingCaptureSlice, RuntimeDiagnostic> {
-        if request.workspace_id != self.workspace_id {
-            return Err(diagnostic(
-                "worker_removal_target_mismatch",
-                HostDiagnosticSeverity::Error,
-                "removal capture Workspace does not match embedded Runtime",
-            ));
-        }
-        let worker_id = EmbeddedWorkerId::parse(worker_id).ok_or_else(|| {
-            diagnostic(
-                "embedded_worker_id_invalid",
-                HostDiagnosticSeverity::Error,
-                "invalid Worker identity for removal capture",
-            )
-        })?;
-        let scope = RuntimeWorkspaceScope::new(&self.workspace_id, "embedded-backend");
-        self.runtime
-            .capture_worker_removal_session_scoped(
-                &scope,
-                &request.operation_id,
-                worker_id,
-                request.session_id,
-                request.active_segment_id,
-                request.start,
-                request.max_entries,
-                request.max_serialized_bytes,
-            )
             .map_err(|error| embedded_runtime_diagnostic(&error))
     }
 
@@ -6711,7 +6665,7 @@ impl RemoteWorkerRuntime {
             .build()
             .map_err(|_| Failure::PreparationFailed)?;
         let receipt: RepositoryPublicationResult = self
-            .execute_json(prepared)
+            .execute_json(&self.http, prepared)
             .map_err(|_| Failure::ResponseUnavailable)?;
         if receipt.binding != request.binding {
             return Err(Failure::BindingMismatch);
@@ -6787,11 +6741,25 @@ impl RemoteWorkerRuntime {
     where
         T: DeserializeOwned + Send + 'static,
     {
+        self.send_json_with_client(&self.http, path, method, body, request)
+    }
+
+    fn send_json_with_client<T>(
+        &self,
+        client: &BlockingHttpClient,
+        path: &str,
+        method: &str,
+        body: &[u8],
+        request: RequestBuilder,
+    ) -> Result<T, RuntimeDiagnostic>
+    where
+        T: DeserializeOwned + Send + 'static,
+    {
         let request = self
             .authorize_json(path, method, body, request)?
             .build()
             .map_err(|err| remote_reqwest_diagnostic(&self.runtime_id, err))?;
-        self.execute_json(request)
+        self.execute_json(client, request)
     }
 
     fn authorize_json(
@@ -6836,12 +6804,16 @@ impl RemoteWorkerRuntime {
         )
     }
 
-    fn execute_json<T>(&self, request: reqwest::blocking::Request) -> Result<T, RuntimeDiagnostic>
+    fn execute_json<T>(
+        &self,
+        client: &BlockingHttpClient,
+        request: reqwest::blocking::Request,
+    ) -> Result<T, RuntimeDiagnostic>
     where
         T: DeserializeOwned + Send + 'static,
     {
         let runtime_id = self.runtime_id.clone();
-        let http = self.http.clone();
+        let http = client.clone();
         run_blocking_http(move || {
             let response = http
                 .execute(request)
@@ -7902,7 +7874,9 @@ impl WorkspaceWorkerRuntime for RemoteWorkerRuntime {
             return unconfirmed_workdir_session_cleanup(error);
         }
         let path = format!("/v1/working-directories/{working_directory_id}");
-        match self.send_json::<RuntimeHttpWorkingDirectoryResponse>(
+        // Client defaults apply at execution, not at RequestBuilder creation.
+        match self.send_json_with_client::<RuntimeHttpWorkingDirectoryResponse>(
+            &self.workdir_cleanup_http,
             &path,
             "DELETE",
             &[],
@@ -8279,6 +8253,40 @@ impl WorkspaceWorkerRuntime for RemoteWorkerRuntime {
         .map_err(|diagnostic| diagnostic.message)
     }
 
+    fn reconcile_completed_worker_retention(
+        &self,
+        request: WorkerRetentionExecutionRequest,
+    ) -> Result<Option<WorkerRetentionExecutionResult>, RuntimeDiagnostic> {
+        if request.workspace_id != self.workspace_id || request.source_runtime_id != self.runtime_id
+        {
+            return Err(diagnostic(
+                "worker_removal_target_mismatch",
+                HostDiagnosticSeverity::Error,
+                "removal request does not match remote Runtime/Workspace",
+            ));
+        }
+        let worker_id = request.worker_id.to_string();
+        let request = runtime_api::WorkerRetentionReconciliationRequest {
+            expected: runtime_contract_convert(request)?,
+        };
+        // An older Runtime rejects this route. Never fall back to execute.
+        let outcome = self.run_runtime_api_with_diagnostic(
+            self.request_timeout,
+            MAX_REMOTE_RUNTIME_RESPONSE_BYTES,
+            move |client| async move {
+                client
+                    .reconcile_completed_worker_retention(worker_id, request)
+                    .await
+            },
+            runtime_removal_api_diagnostic,
+        )?;
+        use runtime_api::WorkerRetentionReconciliationResponse as Outcome;
+        match outcome {
+            Outcome::NotCompleted => Ok(None),
+            Outcome::Completed { receipt } => runtime_contract_convert(receipt).map(Some),
+        }
+    }
+
     fn freeze_worker_removal(
         &self,
         request: WorkerRetentionExecutionRequest,
@@ -8299,33 +8307,6 @@ impl WorkspaceWorkerRuntime for RemoteWorkerRuntime {
             move |client| async move { client.freeze_worker_removal(worker_id, request).await },
             runtime_removal_api_diagnostic,
         )
-    }
-
-    fn publish_worker_removal_archive(
-        &self,
-        request: WorkerRetentionExecutionRequest,
-    ) -> Result<WorkerSessionArchiveManifest, RuntimeDiagnostic> {
-        if request.workspace_id != self.workspace_id || request.source_runtime_id != self.runtime_id
-        {
-            return Err(diagnostic(
-                "worker_removal_target_mismatch",
-                HostDiagnosticSeverity::Error,
-                "removal request does not match remote Runtime/Workspace",
-            ));
-        }
-        let worker_id = request.worker_id.to_string();
-        let request = runtime_contract_convert(request)?;
-        self.run_runtime_api_with_diagnostic(
-            self.request_timeout,
-            MAX_REMOTE_RUNTIME_RESPONSE_BYTES,
-            move |client| async move {
-                client
-                    .publish_worker_removal_archive(worker_id, request)
-                    .await
-            },
-            runtime_removal_api_diagnostic,
-        )
-        .and_then(runtime_contract_convert)
     }
 
     fn capture_subject_release_session(
@@ -8351,38 +8332,6 @@ impl WorkspaceWorkerRuntime for RemoteWorkerRuntime {
             move |client| async move {
                 client
                     .capture_subject_release_session(worker_id, request)
-                    .await
-            },
-            runtime_removal_api_diagnostic,
-        )
-    }
-
-    fn capture_worker_removal_session(
-        &self,
-        worker_id: &str,
-        mut request: runtime_api::WorkerRemovalSessionCaptureRequest,
-    ) -> Result<session_store::capture::RecordingCaptureSlice, RuntimeDiagnostic> {
-        if request.workspace_id != self.workspace_id {
-            return Err(diagnostic(
-                "worker_removal_target_mismatch",
-                HostDiagnosticSeverity::Error,
-                "removal capture Workspace does not match remote Runtime",
-            ));
-        }
-        // The generated endpoint returns RecordingCaptureSlice directly as JSON,
-        // without an availability wrapper. Its budget already includes all slice
-        // metadata and JSON escaping, so the entire response-body limit is usable.
-        // The caller separately constrains its durable Job input envelope.
-        request.max_serialized_bytes = request
-            .max_serialized_bytes
-            .min(MAX_REMOTE_RUNTIME_RESPONSE_BYTES);
-        let worker_id = worker_id.to_string();
-        self.run_runtime_api_with_diagnostic(
-            self.request_timeout,
-            MAX_REMOTE_RUNTIME_RESPONSE_BYTES,
-            move |client| async move {
-                client
-                    .capture_worker_removal_session(worker_id, request)
                     .await
             },
             runtime_removal_api_diagnostic,
@@ -13699,21 +13648,6 @@ mod tests {
         }
     }
 
-    fn removal_capture_request() -> runtime_api::WorkerRemovalSessionCaptureRequest {
-        runtime_api::WorkerRemovalSessionCaptureRequest {
-            workspace_id: "workspace-test".into(),
-            operation_id: "remove-op-original".into(),
-            session_id: session_store::SessionId::new_v4(),
-            active_segment_id: Some(session_store::SegmentId::new_v4()),
-            start: session_store::capture::RecordingPosition {
-                canonical_order: 17,
-                byte_offset: 23,
-            },
-            max_entries: 31,
-            max_serialized_bytes: 128 * 1024,
-        }
-    }
-
     #[test]
     fn worker_removal_defaults_fail_closed_and_registry_preserves_cause_codes() {
         let worker_id = EmbeddedWorkerId::now_v7().to_string();
@@ -13731,20 +13665,6 @@ mod tests {
             matches!(error, RuntimeRegistryError::RuntimeOperationFailed { code, .. }
             if code == "worker_removal_freeze_unsupported")
         );
-        let error = registry
-            .publish_worker_removal_archive(&worker, removal_request("runtime-a", &worker_id))
-            .unwrap_err();
-        assert!(
-            matches!(error, RuntimeRegistryError::RuntimeOperationFailed { code, .. }
-            if code == "worker_removal_archive_unsupported")
-        );
-        let error = registry
-            .capture_worker_removal_session(&worker, removal_capture_request())
-            .unwrap_err();
-        assert!(
-            matches!(error, RuntimeRegistryError::RuntimeOperationFailed { code, .. }
-            if code == "worker_removal_capture_unsupported")
-        );
     }
 
     #[test]
@@ -13756,13 +13676,6 @@ mod tests {
             removal_request("runtime-b", &worker_id),
             removal_request("runtime-a", &EmbeddedWorkerId::now_v7().to_string()),
         ] {
-            let error = registry
-                .publish_worker_removal_archive(&worker, request.clone())
-                .unwrap_err();
-            assert!(
-                matches!(error, RuntimeRegistryError::RuntimeOperationFailed { code, .. }
-                if code == "worker_removal_target_mismatch")
-            );
             let error = registry
                 .freeze_worker_removal(&worker, request)
                 .unwrap_err();
@@ -13792,133 +13705,26 @@ mod tests {
     }
 
     #[test]
-    fn worker_removal_archive_transport_preserves_request_and_rejects_foreign_response() {
+    fn worker_removal_remote_freeze_preserves_exact_request_and_domain_cause() {
         let worker_id = EmbeddedWorkerId::now_v7().to_string();
         let worker = RuntimeWorkerRef::new("remote:removal", &worker_id);
         let request = removal_request("remote:removal", &worker_id);
-        let manifest = WorkerSessionArchiveManifest {
-            schema_version: 1,
-            archive_id: request.archive_id.clone().unwrap(),
-            workspace_id: request.workspace_id.clone(),
-            source_runtime_id: request.source_runtime_id.clone(),
-            source_worker_id: request.worker_id,
-            source_session_id: session_store::SessionId::new_v4().to_string(),
-            retained_sessions: vec![],
-            source_active_segment_id: None,
-            segment_ids: vec![],
-            source_created_at: request.source_created_at.clone(),
-            removed_at: request.removed_at.clone(),
-            archived_at_unix_seconds: 1,
-            effective_profile: request.effective_profile.clone(),
-            retention_class: request.retention_class.clone(),
-            content_checksum_sha256: "a".repeat(64),
-            content_bytes: 0,
-            content_file_count: 0,
-            policy_id: request.policy_id.clone(),
-            operation_id: request.operation_id.clone(),
-            input_fingerprint: request.input_fingerprint.clone(),
-        };
-        let path = format!("/v1/workers/{worker_id}/retention/archive");
-        assert_eq!(workspace_runtime_operation("POST", &path), "workers:delete");
-        for changed_field in [
-            None,
-            Some("archive_id"),
-            Some("workspace_id"),
-            Some("source_runtime_id"),
-            Some("source_worker_id"),
-            Some("operation_id"),
-            Some("input_fingerprint"),
-        ] {
-            let mut response = serde_json::to_value(&manifest).unwrap();
-            if let Some(field) = changed_field {
-                response[field] = if field == "source_worker_id" {
-                    json!(EmbeddedWorkerId::now_v7())
-                } else {
-                    json!("foreign-identity")
-                };
-            }
-            let (registry, server) = removal_remote_registry(vec![MockResponse {
-                request_body: Some(serde_json::to_value(&request).unwrap()),
-                ..mock_response("POST", path.clone(), true, 200, response.to_string())
-            }]);
-            let result = registry.publish_worker_removal_archive(&worker, request.clone());
-            if changed_field.is_none() {
-                assert_eq!(result.unwrap(), manifest);
-            } else {
-                assert!(
-                    matches!(
-                        result.unwrap_err(), RuntimeRegistryError::RuntimeOperationFailed { code, .. }
-                        if code == "worker_removal_archive_identity_mismatch"
-                    ),
-                    "foreign {changed_field:?} was not rejected"
-                );
-            }
-            server.join().unwrap();
-        }
-    }
-
-    #[test]
-    fn worker_removal_archive_transport_preserves_recording_failure() {
-        let worker_id = EmbeddedWorkerId::now_v7().to_string();
-        let worker = RuntimeWorkerRef::new("remote:removal", &worker_id);
-        let request = removal_request("remote:removal", &worker_id);
+        let freeze_path = format!("/v1/workers/{worker_id}/retention/freeze");
+        assert_eq!(
+            workspace_runtime_operation("POST", &freeze_path),
+            "workers:delete"
+        );
         let (registry, server) = removal_remote_registry(vec![MockResponse {
             request_body: Some(serde_json::to_value(&request).unwrap()),
-            ..mock_response(
-                "POST",
-                format!("/v1/workers/{worker_id}/retention/archive"),
-                true,
-                409,
-                json!({"error":{"code":"removal_operation_conflict","message":"different saved request"}}).to_string(),
-            )
+            ..mock_response("POST", freeze_path, true, 409,
+                json!({"error":{"code":"removal_operation_conflict","message":"different saved request"}}).to_string())
         }]);
-        assert!(matches!(
-            registry.publish_worker_removal_archive(&worker, request).unwrap_err(),
-            RuntimeRegistryError::RuntimeOperationFailed { code, .. }
-            if code == "removal_operation_conflict"
-        ));
-        server.join().unwrap();
-    }
-
-    #[test]
-    fn worker_removal_remote_exact_requests_preserve_domain_and_resource_causes() {
-        let worker_id = EmbeddedWorkerId::now_v7().to_string();
-        let worker = RuntimeWorkerRef::new("remote:removal", &worker_id);
-        let request = removal_request("remote:removal", &worker_id);
-        let mut capture = removal_capture_request();
-        capture.max_serialized_bytes = usize::MAX;
-        let mut transmitted = capture.clone();
-        transmitted.max_serialized_bytes = MAX_REMOTE_RUNTIME_RESPONSE_BYTES;
-        let freeze_path = format!("/v1/workers/{worker_id}/retention/freeze");
-        let capture_path = format!("/v1/workers/{worker_id}/retention/capture");
-        for path in [&freeze_path, &capture_path] {
-            assert_eq!(workspace_runtime_operation("POST", path), "workers:delete");
-        }
-        let (registry, server) = removal_remote_registry(vec![
-            MockResponse {
-                request_body: Some(serde_json::to_value(&request).unwrap()),
-                ..mock_response("POST", freeze_path, true, 409,
-                    json!({"error":{"code":"removal_operation_conflict","message":"different saved request"}}).to_string())
-            },
-            MockResponse {
-                request_body: Some(serde_json::to_value(&transmitted).unwrap()),
-                ..mock_response("POST", capture_path, true, 403,
-                    json!({"error":{"code":"removal_source_revoked","message":"source unavailable"}}).to_string())
-            },
-        ]);
         let error = registry
             .freeze_worker_removal(&worker, request)
             .unwrap_err();
         assert!(
             matches!(error, RuntimeRegistryError::RuntimeOperationFailed { code, .. }
             if code == "removal_operation_conflict")
-        );
-        let error = registry
-            .capture_worker_removal_session(&worker, capture)
-            .unwrap_err();
-        assert!(
-            matches!(error, RuntimeRegistryError::RuntimeOperationFailed { code, .. }
-            if code == "removal_source_revoked")
         );
         server.join().unwrap();
     }
@@ -14347,6 +14153,44 @@ mod tests {
             "http://backend.invalid".to_string(),
         )
         .unwrap()
+    }
+
+    #[test]
+    fn remote_retention_reconciliation_does_not_fall_back_on_old_runtime() {
+        use worker_runtime::retention::{DiagnosticsDisposition, SessionDisposition};
+
+        let worker_id = EmbeddedWorkerId::now_v7();
+        let request = WorkerRetentionExecutionRequest {
+            operation_id: "original-removal".into(),
+            input_fingerprint: "original-fingerprint".into(),
+            archive_id: Some("original-archive".into()),
+            workspace_id: "workspace-a".into(),
+            source_runtime_id: "remote-projection".into(),
+            worker_id,
+            source_created_at: "2026-01-01T00:00:00Z".into(),
+            removed_at: "2026-01-02T00:00:00Z".into(),
+            effective_profile: None,
+            retention_class: None,
+            policy_id: "backend-subject-removal-archive-v1".into(),
+            session_disposition: SessionDisposition::Archive,
+            diagnostics_disposition: DiagnosticsDisposition::Purge,
+        };
+        let path = format!("/v1/workers/{worker_id}/retention/reconcile-completed");
+        assert_eq!(workspace_runtime_operation("POST", &path), "workers:delete");
+        assert_eq!(
+            worker_id_from_remote_path(&path),
+            Some(worker_id.to_string())
+        );
+        // An old router has no reconciliation route. The fixture will only
+        // answer that route, and the observed error must remain its original 404.
+        let mut response = mock_response("POST", path, true, 404, String::new());
+        response.request_body = Some(json!({ "expected": request }));
+        let (base_url, server) = serve_mock_http(vec![response]);
+        let runtime = remote_prompt_projection_fixture(base_url);
+        let result = runtime.reconcile_completed_worker_retention(request);
+        server.join().unwrap();
+        let diagnostic = result.unwrap_err();
+        assert!(diagnostic.message.contains("404"), "{diagnostic:?}");
     }
 
     #[test]

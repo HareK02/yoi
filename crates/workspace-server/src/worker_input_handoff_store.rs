@@ -1,7 +1,7 @@
-//! Frozen input handoff pinned to the existing Worker removal intent. It retains
-//! originals only until finite Host Jobs accept their bytes (or Subject deletion
-//! fences admission). It never owns recording, checkpoint recovery or Job completion.
-//! Physical removal phases are observations, not authority to release a writer.
+//! Journal deletion intent and immutable recording scope on the existing Worker
+//! removal operation. Checkpoints and Job completion remain owned by their stores.
+//! Legacy archive handoffs are read for saved receipts and admitted pin cleanup;
+//! removal no longer creates them or admits their input.
 
 use super::*;
 use crate::retention::PreparedWorkerRemoval;
@@ -128,9 +128,12 @@ pub struct WorkerInputHandoffMetadata {
     pub binding: WorkerInputHandoffBinding,
     pub phase: WorkerInputHandoffPhase,
     pub cause: Option<WorkerInputHandoffCause>,
+    /// Parent approval to discard unrecorded input, never recording completion evidence.
+    #[serde(default)]
+    pub discard_unrecorded: bool,
     /// None means the source is not yet frozen; Some(empty) is a confirmed empty scope.
     pub members: Option<Vec<WorkerInputHandoffMember>>,
-    /// Absent until a verified archive owns the complete frozen originals.
+    /// Legacy archive ownership, retained only to read saved handoffs and receipts.
     #[serde(rename = "retained_recording")]
     pub released_input_handoff: Option<ReleasedInputHandoff>,
 }
@@ -140,7 +143,7 @@ pub struct WorkerInputHandoffMetadata {
 pub struct ReleasedInputHandoff {
     pub archive_id: String,
     /// Historical recording completion, retained only for persisted compatibility.
-    /// Even a completed legacy child must be imported into a finite owning Job.
+    /// Neither this flag nor a pending receipt authorizes automatic re-admission.
     #[serde(rename = "completed")]
     pub legacy_completed: bool,
     pub cause: Option<WorkerInputHandoffCause>,
@@ -280,6 +283,8 @@ fn save(
            json_set(journal_removal_json,
              '$.phase',json_extract(?1,'$.phase'),
              '$.cause',json_extract(?1,'$.cause'),
+             '$.discard_unrecorded',json(CASE json_extract(?1,'$.discard_unrecorded')
+                WHEN 1 THEN 'true' ELSE 'false' END),
              '$.members',CASE WHEN json_type(journal_removal_json,'$.members')='array'
                 THEN json_extract(journal_removal_json,'$.members') ELSE json_extract(?1,'$.members') END,
              '$.retained_recording',json_extract(?1,'$.retained_recording')) END,
@@ -345,6 +350,7 @@ impl SqliteWorkspaceStore {
                     binding: binding.clone(),
                     phase: WorkerInputHandoffPhase::AwaitingQuiescence,
                     cause: None,
+                    discard_unrecorded: false,
                     members: None,
                     released_input_handoff: None,
                 },
@@ -373,7 +379,7 @@ impl SqliteWorkspaceStore {
                 return Err(invalid("Invalid or duplicate frozen Session identity"));
             }
         }
-        self.change_worker_input_handoff(prepared, expected, |metadata| {
+        self.change_worker_input_handoff(prepared, expected, |_, metadata| {
             if let Some(frozen) = &metadata.members {
                 if frozen != members {
                     return Err(invalid("Journal removal frozen scope changed"));
@@ -386,40 +392,6 @@ impl SqliteWorkspaceStore {
             metadata.members = Some(members.to_vec());
             metadata.phase = WorkerInputHandoffPhase::PreparingInput;
             metadata.cause = None;
-            Ok(())
-        })
-    }
-
-    /// Save source responsibility before releasing the producer. Replaying the same
-    /// archive is harmless; a different archive cannot replace a retained source.
-    pub fn retain_released_input_handoff(
-        &self,
-        prepared: &PreparedWorkerRemoval,
-        expected: &WorkerInputHandoffProgress,
-        archive_id: &str,
-    ) -> Result<WorkerInputHandoffProgress> {
-        if archive_id.is_empty()
-            || prepared.runtime_request.archive_id.as_deref() != Some(archive_id)
-        {
-            return Err(invalid("Journal archive differs from removal intent"));
-        }
-        self.change_worker_input_handoff(prepared, expected, |metadata| {
-            if metadata.members.as_ref().is_none_or(Vec::is_empty) {
-                return Err(invalid("Recording handoff has no frozen originals"));
-            }
-            if let Some(retained) = &metadata.released_input_handoff {
-                if retained.archive_id != archive_id {
-                    return Err(invalid("Recording archive identity changed"));
-                }
-            } else {
-                metadata.released_input_handoff = Some(ReleasedInputHandoff {
-                    archive_id: archive_id.into(),
-                    legacy_completed: false,
-                    cause: None,
-                    handoff_status: InputHandoffStatus::Pending,
-                    original_pins_released: false,
-                });
-            }
             Ok(())
         })
     }
@@ -487,9 +459,8 @@ impl SqliteWorkspaceStore {
         })
     }
 
-    /// One-time admission receipt, including after physical removal completes.
-    /// Legacy completed flags are never admission evidence. A terminal receipt
-    /// removes this handoff from recovery without waiting for a Job checkpoint.
+    /// Preserve terminal legacy admission receipts without reopening their input.
+    /// Only admitted receipts are eligible for original-pin cleanup.
     pub fn update_released_input_handoff(
         &self,
         expected: &WorkerInputHandoffProgress,
@@ -528,7 +499,7 @@ impl SqliteWorkspaceStore {
         cause: Option<WorkerInputHandoffCause>,
     ) -> Result<WorkerInputHandoffProgress> {
         use WorkerInputHandoffPhase::*;
-        self.change_worker_input_handoff(prepared, expected, |metadata| {
+        self.change_worker_input_handoff(prepared, expected, |_, metadata| {
             let allowed = matches!(
                 (metadata.phase, phase),
                 (AwaitingQuiescence, AwaitingQuiescence)
@@ -544,7 +515,7 @@ impl SqliteWorkspaceStore {
             );
             if !allowed
                 || (phase == Released
-                    && (cause.is_some() || metadata.released_input_handoff.is_none()))
+                    && (cause.is_some() || metadata.members.as_ref().is_none_or(Vec::is_empty)))
             {
                 return Err(invalid("Invalid Journal removal phase transition"));
             }
@@ -554,11 +525,42 @@ impl SqliteWorkspaceStore {
         })
     }
 
+    /// Persist explicit parent approval without changing the physical removal request
+    /// or attesting that Journal recording completed. Callers own target confirmation.
+    pub fn approve_worker_removal_unrecorded_discard(
+        &self,
+        prepared: &PreparedWorkerRemoval,
+        expected: &WorkerInputHandoffProgress,
+    ) -> Result<WorkerInputHandoffProgress> {
+        self.change_worker_input_handoff(prepared, expected, |conn, metadata| {
+            let executing: bool = conn.query_row(
+                "SELECT state='executing' FROM worker_removal_operations WHERE operation_id=?1",
+                [&prepared.plan.operation_id],
+                |row| row.get(0),
+            )?;
+            if !executing {
+                return Err(invalid(
+                    "Discard approval requires an executing removal intent",
+                ));
+            }
+            if !metadata.discard_unrecorded {
+                metadata.discard_unrecorded = true;
+                // An ordinary release does not prove force-specific writer revocation
+                // or pin cleanup. Already-approved replays must retain newer progress.
+                if metadata.phase == WorkerInputHandoffPhase::Released {
+                    metadata.phase = WorkerInputHandoffPhase::AwaitingEffectsEnd;
+                    metadata.cause = None;
+                }
+            }
+            Ok(())
+        })
+    }
+
     fn change_worker_input_handoff(
         &self,
         prepared: &PreparedWorkerRemoval,
         expected: &WorkerInputHandoffProgress,
-        update: impl FnOnce(&mut WorkerInputHandoffMetadata) -> Result<()>,
+        update: impl FnOnce(&Connection, &mut WorkerInputHandoffMetadata) -> Result<()>,
     ) -> Result<WorkerInputHandoffProgress> {
         self.with_conn_mut(|conn| {
             let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
@@ -575,7 +577,7 @@ impl SqliteWorkspaceStore {
             if !active {
                 return Err(invalid("Journal removal intent is no longer active"));
             }
-            update(&mut current.metadata)?;
+            update(&tx, &mut current.metadata)?;
             save(&tx, &current.operation_id, &current.metadata)?;
             tx.commit()?;
             Ok(current)
@@ -591,6 +593,24 @@ impl SqliteWorkspaceStore {
         after_operation_id: Option<&str>,
         limit: usize,
     ) -> Result<Vec<PendingWorkerRemovalIntent>> {
+        self.pending_worker_removal_intents(workspace_id, after_operation_id, limit, None)
+    }
+
+    pub(crate) fn pending_worker_removal_intents_for_worker(
+        &self,
+        workspace_id: &str,
+        worker: &RuntimeWorkerRef,
+    ) -> Result<Vec<PendingWorkerRemovalIntent>> {
+        self.pending_worker_removal_intents(workspace_id, None, 1, Some(worker))
+    }
+
+    fn pending_worker_removal_intents(
+        &self,
+        workspace_id: &str,
+        after_operation_id: Option<&str>,
+        limit: usize,
+        worker: Option<&RuntimeWorkerRef>,
+    ) -> Result<Vec<PendingWorkerRemovalIntent>> {
         if !(1..=100).contains(&limit) {
             return Err(invalid("Worker removal page limit must be 1..=100"));
         }
@@ -604,6 +624,8 @@ impl SqliteWorkspaceStore {
                  FROM worker_removal_operations removal
                  WHERE removal.workspace_id=?1 AND removal.state IN ('planned','executing','failed')
                    AND (?2 IS NULL OR removal.operation_id>?2)
+                   AND (?4 IS NULL OR (removal.runtime_id=?4 AND removal.worker_id=?5
+                                       AND removal.state IN ('planned','executing')))
                    AND EXISTS(SELECT 1 FROM worker_create_reservations lease
                        WHERE lease.workspace_id=removal.workspace_id
                          AND lease.runtime_id=removal.runtime_id AND lease.worker_id=removal.worker_id
@@ -611,7 +633,8 @@ impl SqliteWorkspaceStore {
                          AND length(lease.singleton_key)>10 AND lease.singleton_generation>0
                          AND lease.state!='removed')
                  ORDER BY removal.operation_id LIMIT ?3",
-            )?.query_map(params![workspace_id, after_operation_id, limit as i64], |row| {
+            )?.query_map(params![workspace_id, after_operation_id, limit as i64,
+                worker.map(|worker| worker.runtime_id.as_str()), worker.map(|worker| worker.worker_id.as_str())], |row| {
                 Ok((row.get::<_,String>(0)?,row.get::<_,String>(1)?,
                     RuntimeWorkerRef { runtime_id: row.get(2)?, worker_id: row.get(3)? }, row.get::<_,u64>(4)?))
             })?.collect::<rusqlite::Result<Vec<_>>>().map_err(Error::from)
@@ -711,10 +734,276 @@ pub(crate) fn complete(conn: &Connection, operation_id: &str) -> Result<()> {
 
 #[cfg(test)]
 mod tests {
+    //! Real SQLite metadata persistence and CAS through the production store methods.
+    //! Executing removal rows are fixtures; Runtime and Journal effects are outside
+    //! this suite. Runs in the normal workspace-server library test target.
+
     use super::*;
 
+    fn discard_approval_fixture(
+        path: &std::path::Path,
+        phase: WorkerInputHandoffPhase,
+    ) -> (SqliteWorkspaceStore, PreparedWorkerRemoval) {
+        use worker_runtime::retention::{
+            DiagnosticsDisposition, SessionDisposition, WorkerRetentionExecutionRequest,
+        };
+
+        let store = SqliteWorkspaceStore::open_for_test(path).unwrap();
+        let worker_id = worker_runtime::identity::WorkerId::from_legacy_u64(1);
+        // No approval field: exercise saved metadata predating explicit discard.
+        let json = serde_json::json!({
+            "binding":{"subject_id":"subject","writer_session_id":"session","writer_binding_id":"binding",
+                "database":{"scope":"workspace","feature":"subjektiv","physical":"physical"}},
+            "phase":phase,"cause":"execution_unconfirmed",
+            "members":[{"session_id":"session","active_segment_id":null,"materialized":true,
+                "end":{"canonical_order":0,"byte_offset":0},"descriptors":[]}],
+            "retained_recording":{"archive_id":"legacy-archive","completed":false,
+                "cause":"job_failed","handoff_status":"admitted","original_pins_released":false}
+        });
+        store.with_conn(|conn| {
+            conn.execute_batch("INSERT INTO accounts(account_id,kind,handle,display_name,created_at,updated_at) VALUES('a','user','a','A','t','t');
+                INSERT INTO workspaces(workspace_id,display_name,state,created_at,updated_at,owner_account_id) VALUES('w','W','active','t','t','a');")?;
+            conn.execute("INSERT INTO worker_removal_operations(operation_id,plan_id,input_fingerprint,workspace_id,runtime_id,worker_id,worker_updated_at,policy_id,policy_digest,session_disposition,metadata_disposition,archive_retention_kind,diagnostics_disposition,blockers_json,state,reason,created_at,updated_at,journal_removal_json)
+                VALUES('op','plan','fp','w','r',?1,'observed','policy','digest','archive','tombstone','forever','purge','[]','executing','cleanup','t','t',?2)", params![worker_id.to_string(),json.to_string()])?;
+            Ok(())
+        }).unwrap();
+        let worker = RuntimeWorkerRef {
+            runtime_id: "r".into(),
+            worker_id: worker_id.to_string(),
+        };
+        let plan = store
+            .recover_worker_removal_plan("w", &worker)
+            .unwrap()
+            .unwrap();
+        let prepared = PreparedWorkerRemoval {
+            runtime_request: WorkerRetentionExecutionRequest {
+                operation_id: plan.operation_id.clone(),
+                input_fingerprint: plan.input_fingerprint.clone(),
+                archive_id: None,
+                workspace_id: plan.workspace_id.clone(),
+                source_runtime_id: worker.runtime_id,
+                worker_id,
+                source_created_at: "t".into(),
+                removed_at: plan.created_at.clone(),
+                effective_profile: None,
+                retention_class: None,
+                policy_id: plan.policy_id.clone(),
+                session_disposition: SessionDisposition::Archive,
+                diagnostics_disposition: DiagnosticsDisposition::Purge,
+            },
+            plan,
+            prior_failure_category: None,
+        };
+        (store, prepared)
+    }
+
     #[test]
-    fn legacy_completed_recordings_are_import_input_not_admission_receipts() {
+    fn discard_approval_defaults_false_and_preserves_progress_across_reopen() {
+        use WorkerInputHandoffPhase::*;
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("approval.db");
+        let (store, prepared) = discard_approval_fixture(&path, PreparingInput);
+        let initial = store.get_worker_input_handoff(&prepared).unwrap().unwrap();
+        assert!(!initial.metadata.discard_unrecorded);
+        // Ordinary progress must also persist a boolean on legacy JSON, not a
+        // SQLite numeric 0/1 that Serde would reject when the row is reloaded.
+        let progress = store
+            .update_worker_input_handoff_progress(
+                &prepared,
+                &initial,
+                PreparingInput,
+                Some(WorkerInputHandoffCause::JobFailed),
+            )
+            .unwrap();
+        assert!(!progress.metadata.discard_unrecorded);
+        let saved_type: String = store
+            .with_conn(|conn| {
+                conn.query_row(
+                    "SELECT json_type(journal_removal_json,'$.discard_unrecorded')
+                     FROM worker_removal_operations WHERE operation_id='op'",
+                    [],
+                    |row| row.get(0),
+                )
+                .map_err(Error::from)
+            })
+            .unwrap();
+        assert_eq!(saved_type, "false");
+        assert_eq!(
+            store.get_worker_input_handoff(&prepared).unwrap(),
+            Some(progress.clone())
+        );
+        let authority: &dyn ControlPlaneStore = &store;
+        let approved = authority
+            .approve_worker_removal_unrecorded_discard(&prepared, &progress)
+            .unwrap();
+        let mut expected = progress.clone();
+        expected.metadata.discard_unrecorded = true;
+        assert_eq!(approved, expected, "approval is not recording completion");
+        drop(store);
+
+        let store = SqliteWorkspaceStore::open_for_test(&path).unwrap();
+        let authority: &dyn ControlPlaneStore = &store;
+        assert_eq!(
+            authority.get_worker_input_handoff(&prepared).unwrap(),
+            Some(approved.clone())
+        );
+        assert!(
+            authority
+                .approve_worker_removal_unrecorded_discard(&prepared, &progress)
+                .is_err()
+        );
+        assert_eq!(
+            authority
+                .approve_worker_removal_unrecorded_discard(&prepared, &approved)
+                .unwrap(),
+            approved
+        );
+        let advanced = authority
+            .update_worker_input_handoff_progress(
+                &prepared,
+                &approved,
+                AwaitingEffectsEnd,
+                Some(WorkerInputHandoffCause::ExecutionUnconfirmed),
+            )
+            .unwrap();
+        expected.metadata.phase = AwaitingEffectsEnd;
+        expected.metadata.cause = Some(WorkerInputHandoffCause::ExecutionUnconfirmed);
+        assert_eq!(advanced, expected);
+        drop(store);
+
+        let store = SqliteWorkspaceStore::open_for_test(&path).unwrap();
+        assert_eq!(
+            store.get_worker_input_handoff(&prepared).unwrap(),
+            Some(advanced.clone())
+        );
+        assert_eq!(
+            store
+                .approve_worker_removal_unrecorded_discard(&prepared, &advanced)
+                .unwrap(),
+            advanced
+        );
+        let mut plan = store
+            .recover_worker_removal_plan("w", &prepared.plan.worker)
+            .unwrap()
+            .unwrap();
+        plan.updated_at = prepared.plan.updated_at.clone();
+        assert_eq!(
+            plan, prepared.plan,
+            "physical removal inputs must not change"
+        );
+    }
+
+    #[test]
+    fn discard_approval_rechecks_released_effects_only_on_first_approval() {
+        use WorkerInputHandoffPhase::*;
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("released.db");
+        let (store, prepared) = discard_approval_fixture(&path, Released);
+        let released = store.get_worker_input_handoff(&prepared).unwrap().unwrap();
+        let approved = store
+            .approve_worker_removal_unrecorded_discard(&prepared, &released)
+            .unwrap();
+        let mut expected = released.clone();
+        expected.metadata.discard_unrecorded = true;
+        expected.metadata.phase = AwaitingEffectsEnd;
+        expected.metadata.cause = None;
+        assert_eq!(approved, expected);
+        assert!(
+            store
+                .approve_worker_removal_unrecorded_discard(&prepared, &released)
+                .is_err()
+        );
+        let released = store
+            .update_worker_input_handoff_progress(&prepared, &approved, Released, None)
+            .unwrap();
+        drop(store);
+
+        let store = SqliteWorkspaceStore::open_for_test(&path).unwrap();
+        assert_eq!(
+            store
+                .approve_worker_removal_unrecorded_discard(&prepared, &released)
+                .unwrap(),
+            released
+        );
+        assert_eq!(
+            store.get_worker_input_handoff(&prepared).unwrap(),
+            Some(released)
+        );
+    }
+
+    #[test]
+    fn discard_approval_rejects_nonexecuting_or_mismatched_operations() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("rejected.db");
+        let (store, prepared) =
+            discard_approval_fixture(&path, WorkerInputHandoffPhase::PreparingInput);
+        let initial = store.get_worker_input_handoff(&prepared).unwrap().unwrap();
+        let authority: &dyn ControlPlaneStore = &store;
+        for state in ["planned", "blocked", "failed", "stale", "succeeded"] {
+            store
+                .with_conn(|conn| {
+                    conn.execute(
+                        "UPDATE worker_removal_operations SET state=?1 WHERE operation_id='op'",
+                        [state],
+                    )?;
+                    Ok(())
+                })
+                .unwrap();
+            assert!(
+                authority
+                    .approve_worker_removal_unrecorded_discard(&prepared, &initial)
+                    .is_err(),
+                "{state}"
+            );
+            assert_eq!(
+                authority.get_worker_input_handoff(&prepared).unwrap(),
+                Some(initial.clone())
+            );
+        }
+        store
+            .with_conn(|conn| {
+                conn.execute(
+                    "UPDATE worker_removal_operations SET state='executing' WHERE operation_id='op'",
+                    [],
+                )?;
+                Ok(())
+            })
+            .unwrap();
+        let mut changed_request = prepared.clone();
+        changed_request.runtime_request.operation_id = "other".into();
+        let mut changed_plan = prepared.clone();
+        changed_plan.plan.plan_id = "other".into();
+        let mut changed_target = prepared.clone();
+        changed_target.plan.workspace_id = "other".into();
+        changed_target.runtime_request.workspace_id = "other".into();
+        for wrong in [changed_request, changed_plan, changed_target] {
+            assert!(
+                authority
+                    .approve_worker_removal_unrecorded_discard(&wrong, &initial)
+                    .is_err()
+            );
+        }
+        let mut changed_identity = initial.clone();
+        changed_identity.input_fingerprint = "other".into();
+        let mut changed_binding = initial.clone();
+        changed_binding.metadata.binding.writer_binding_id = "other".into();
+        for wrong in [changed_identity, changed_binding] {
+            assert!(
+                authority
+                    .approve_worker_removal_unrecorded_discard(&prepared, &wrong)
+                    .is_err()
+            );
+        }
+        drop(store);
+        let store = SqliteWorkspaceStore::open_for_test(&path).unwrap();
+        assert_eq!(
+            store.get_worker_input_handoff(&prepared).unwrap(),
+            Some(initial)
+        );
+    }
+
+    #[test]
+    fn legacy_removal_receipts_preserve_pending_input_without_pin_cleanup() {
         let store = SqliteWorkspaceStore::in_memory_fixture().unwrap();
         store.with_conn(|conn| {
             conn.execute_batch("INSERT INTO accounts(account_id,kind,handle,display_name,created_at,updated_at) VALUES('a','user','a','A','t','t');
@@ -961,15 +1250,5 @@ mod tests {
                 .is_err()
             );
         }
-    }
-
-    fn shape(conn: &Connection) -> Result<Vec<(String, String)>> {
-        Ok(conn
-            .prepare(
-                "SELECT name,sql FROM sqlite_schema WHERE name IN
-             ('worker_removal_journal_active','worker_removal_journal_immutable') ORDER BY name",
-            )?
-            .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?
-            .collect::<rusqlite::Result<Vec<_>>>()?)
     }
 }

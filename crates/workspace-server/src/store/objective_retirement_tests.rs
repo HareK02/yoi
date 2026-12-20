@@ -422,6 +422,24 @@ mod objective_retirement_contract {
         assert_identities(&reopened);
     }
 
+    fn assert_objective_retirement_plan(plan: &WorkspaceSchemaMigrationPlan) {
+        assert_eq!(plan.current_schema_version, 146);
+        assert_eq!(plan.target_schema_version, LATEST_SCHEMA_VERSION);
+        assert!(
+            plan.migrations.starts_with(&[
+                WorkspaceSchemaMigrationStep {
+                    version: 147,
+                    name: objective_retirement::MIGRATION_NAME.into(),
+                },
+                WorkspaceSchemaMigrationStep {
+                    version: 148,
+                    name: schema_convergence::MIGRATION_NAME.into(),
+                },
+            ]),
+            "{plan:?}"
+        );
+    }
+
     #[test]
     fn full_retirement_preserves_bytes_metadata_memberships_and_existing_tickets_on_reopen() {
         let (_dir, path, conn) = fixture();
@@ -429,41 +447,11 @@ mod objective_retirement_contract {
         let before = snapshot(&conn);
         let plan = SqliteWorkspaceStore::migration_plan(&path).unwrap();
         assert_eq!(snapshot(&conn), before, "preflight wrote the source");
-        assert_eq!(
-            plan.migrations
-                .into_iter()
-                .filter(|step| step.version <= 151)
-                .collect::<Vec<_>>(),
-            vec![
-                WorkspaceSchemaMigrationStep {
-                    version: 147,
-                    name: objective_retirement::MIGRATION_NAME.into()
-                },
-                WorkspaceSchemaMigrationStep {
-                    version: 148,
-                    name: schema_convergence::MIGRATION_NAME.into()
-                },
-                WorkspaceSchemaMigrationStep {
-                    version: 149,
-                    name: external_workdir_owner::MIGRATION_NAME.into()
-                },
-                WorkspaceSchemaMigrationStep {
-                    version: 150,
-                    name: runtime_enrollment_store::MIGRATION_NAME.into()
-                },
-                WorkspaceSchemaMigrationStep {
-                    version: 151,
-                    name: ticket_worker_separation::MIGRATION_NAME.into()
-                },
-                WorkspaceSchemaMigrationStep {
-                    version: 152,
-                    name: external_workdir_retirement::MIGRATION_NAME.into()
-                },
-            ]
-        );
+        assert_objective_retirement_plan(&plan);
         drop(conn);
         let store = SqliteWorkspaceStore::open_for_test(&path).unwrap();
         store.with_conn(|conn| {
+            assert_open_applied_migration_plan(conn, &plan);
             assert_eq!(current_schema_version(conn)?,LATEST_SCHEMA_VERSION);
             assert_eq!(rows(conn,"SELECT count(*) FROM ticket_objective_origins"),vec![vec![Value::Integer(14)]]);
             assert_eq!(rows(conn,"SELECT * FROM __yoi_schema_migrations WHERE version<147 ORDER BY version"),before["__yoi_schema_migrations"]);
@@ -703,42 +691,14 @@ mod objective_retirement_contract {
             &conn,
             "SELECT * FROM __yoi_schema_migrations ORDER BY version",
         );
+        let before = snapshot(&conn);
         let plan = SqliteWorkspaceStore::migration_plan(&path).unwrap();
-        assert_eq!(
-            plan.migrations
-                .into_iter()
-                .filter(|step| step.version <= 151)
-                .collect::<Vec<_>>(),
-            vec![
-                WorkspaceSchemaMigrationStep {
-                    version: 147,
-                    name: objective_retirement::MIGRATION_NAME.into()
-                },
-                WorkspaceSchemaMigrationStep {
-                    version: 148,
-                    name: schema_convergence::MIGRATION_NAME.into()
-                },
-                WorkspaceSchemaMigrationStep {
-                    version: 149,
-                    name: external_workdir_owner::MIGRATION_NAME.into()
-                },
-                WorkspaceSchemaMigrationStep {
-                    version: 150,
-                    name: runtime_enrollment_store::MIGRATION_NAME.into()
-                },
-                WorkspaceSchemaMigrationStep {
-                    version: 151,
-                    name: ticket_worker_separation::MIGRATION_NAME.into()
-                },
-                WorkspaceSchemaMigrationStep {
-                    version: 152,
-                    name: external_workdir_retirement::MIGRATION_NAME.into()
-                },
-            ]
-        );
+        assert_eq!(snapshot(&conn), before, "preflight wrote the source");
+        assert_objective_retirement_plan(&plan);
         drop(conn);
         let store = SqliteWorkspaceStore::open_for_test(&path).unwrap();
         store.with_conn(|conn| {
+            assert_open_applied_migration_plan(conn, &plan);
             storage_formats::verify_history(conn, LATEST_SCHEMA_VERSION)?;
             assert_eq!(rows(conn, "SELECT * FROM __yoi_schema_migrations WHERE version<=146 ORDER BY version"), receipts);
             assert_eq!(rows(conn, "SELECT name FROM __yoi_schema_migrations WHERE version=148"), vec![vec![Value::Text(schema_convergence::MIGRATION_NAME.into())]]);
