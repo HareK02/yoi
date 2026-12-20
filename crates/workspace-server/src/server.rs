@@ -5307,11 +5307,11 @@ fn embedded_runtime_request_audience(config: &ServerConfig) -> crate::Result<Str
         })
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 enum WorkspaceDatabasePreparation {
     Startup,
     #[cfg(test)]
-    PreparedFixture,
+    PreparedFixture(crate::store::FixtureCatalog),
 }
 
 impl WorkspaceDatabasePreparation {
@@ -5319,7 +5319,7 @@ impl WorkspaceDatabasePreparation {
         match self {
             Self::Startup => crate::SqliteWorkspaceStore::open(path),
             #[cfg(test)]
-            Self::PreparedFixture => crate::SqliteWorkspaceStore::connect_prepared_fixture(path),
+            Self::PreparedFixture(catalog) => catalog.connect(path),
         }
     }
 
@@ -5331,8 +5331,8 @@ impl WorkspaceDatabasePreparation {
         match self {
             Self::Startup => SqliteWorkspaceAuthority::new(path, workspace_id),
             #[cfg(test)]
-            Self::PreparedFixture => {
-                let store = self.open_store(&path)?;
+            Self::PreparedFixture(catalog) => {
+                let store = catalog.connect(&path)?;
                 SqliteWorkspaceAuthority::from_fixture_store(path, workspace_id, store)
             }
         }
@@ -5623,7 +5623,9 @@ impl WorkspaceApi {
         let preparation = if config.database_path.exists() {
             WorkspaceDatabasePreparation::Startup
         } else {
-            WorkspaceDatabasePreparation::PreparedFixture
+            WorkspaceDatabasePreparation::PreparedFixture(crate::store::FixtureCatalog::new(
+                &config.database_path,
+            )?)
         };
         let store = Arc::new(crate::SqliteWorkspaceStore::open_api_fixture(
             &config.database_path,
@@ -5739,10 +5741,11 @@ impl WorkspaceApi {
             ServerConfig::server_data_root_for_data_dir(&config.data_root).join("plugin-artifacts");
         let executor = store.db_executor();
         let config_executor = executor.clone();
+        let config_preparation = database_preparation.clone();
         let (config_store, repository_secrets) = executor
             .run(move || {
                 let config_store = Arc::new(
-                    database_preparation
+                    config_preparation
                         .open_store(&database_path)?
                         .with_db_executor(config_executor),
                 );
@@ -6628,7 +6631,21 @@ impl WorkspaceApi {
                     break;
                 }
                 Err(_) => break,
-                _ => tokio::time::sleep(std::time::Duration::from_millis(10)).await,
+                Ok(detail) => {
+                    #[cfg(not(test))]
+                    let _ = detail;
+                    #[cfg(test)]
+                    if let Some(observations) = self
+                        .backend_job_recovery
+                        .cleanup_run_observations
+                        .lock()
+                        .unwrap()
+                        .as_ref()
+                    {
+                        let _ = observations.try_send(detail.worker_state.is_some());
+                    }
+                    tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+                }
             }
         }
         Ok(())
@@ -53326,6 +53343,8 @@ mod tests {
         input_hook: std::sync::Mutex<
             Option<Box<dyn FnOnce(&worker_runtime::identity::WorkerRef) + Send + 'static>>,
         >,
+        before_snapshot: Mutex<Option<Box<dyn FnOnce() + Send>>>,
+        stop_entry: Mutex<Option<tokio::sync::oneshot::Sender<Option<String>>>>,
         input_request_ids: std::sync::Mutex<Vec<Option<String>>>,
         accept_restores: std::sync::atomic::AtomicBool,
         restore_failure:
@@ -53381,6 +53400,8 @@ mod tests {
                 input_failure: std::sync::Mutex::new(None),
                 cancel_failure: std::sync::Mutex::new(None),
                 input_hook: std::sync::Mutex::new(None),
+                before_snapshot: Mutex::new(None),
+                stop_entry: Mutex::new(None),
                 input_request_ids: std::sync::Mutex::new(Vec::new()),
                 accept_restores: std::sync::atomic::AtomicBool::new(false),
                 restore_failure: std::sync::Mutex::new(None),
@@ -53948,6 +53969,10 @@ mod tests {
             &self,
             worker_ref: &worker_runtime::identity::WorkerRef,
         ) -> Option<protocol::Event> {
+            let before_snapshot = self.before_snapshot.lock().unwrap().take();
+            if let Some(before_snapshot) = before_snapshot {
+                before_snapshot();
+            }
             self.contexts
                 .lock()
                 .unwrap()
@@ -54134,6 +54159,16 @@ mod tests {
                     "No fixture execution or matching stop receipt",
                 );
             };
+            if let Some(entry) = self.stop_entry.lock().unwrap().take() {
+                let _ = entry.send(
+                    execution
+                        .state
+                        .lock()
+                        .unwrap()
+                        .last_finished_submission_request_id
+                        .clone(),
+                );
+            }
             let shutdown_command_id = 1;
             if let Err(result) = execution.dispatch(protocol::Method::Shutdown {
                 command: protocol::WorkerCommandEnvelope::new(shutdown_command_id),
@@ -54298,6 +54333,7 @@ mod tests {
                 )
                 .with_worker_state(execution.state.lock().unwrap().clone())
             } else if let Some(submission_request_id) = submission_request_id {
+                let running = self.hold_submission_open.load(Ordering::Acquire);
                 worker_runtime::execution::WorkerExecutionResult::accepted_submission(
                     worker_runtime::execution::WorkerExecutionOperation::Input,
                     submission_request_id.clone(),
@@ -54308,11 +54344,9 @@ mod tests {
                     flow: protocol::WorkerFlowObservation::Unavailable,
                     state_sequence: 0,
                     last_command_id: 0,
-                    last_finished_submission_request_id: (!self
-                        .hold_submission_open
-                        .load(Ordering::Acquire))
-                    .then_some(submission_request_id),
-                    state: if self.hold_submission_open.load(Ordering::Acquire) {
+                    last_finished_submission_request_id: (!running)
+                        .then_some(submission_request_id),
+                    state: if running {
                         protocol::WorkerState::Busy(protocol::WorkerBusyState::Run(
                             protocol::WorkerRunState::Running,
                         ))

@@ -1,0 +1,4 @@
+id	case_seconds	suite_seconds	name
+133	43.187118814	49.17527548800001	server::tests::subjektiv_journal_tests::removal::unnotified_multisession_multisegment_utf8_history_chains_bounded_jobs_without_gaps
+191	44.56859943	55.479025367999974	server::tests::plugin_host_tests::plugin_runtime_tests::service_connection::service_delegation_source_replaced_in_queue_denies_acquire_ack_and_disclosure
+260	41.758283248	55.14193814099999	server::tests::subject_authorization_tests::ticket_worker_messaging_connected::ordinary_subject::ordinary_two_subjects_builtin_coders_edit_validate_save_evaluate_and_track

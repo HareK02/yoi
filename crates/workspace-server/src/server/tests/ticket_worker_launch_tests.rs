@@ -434,13 +434,21 @@ impl LaunchFixture {
         );
     }
 
+    pub(super) async fn persistent_remote() -> Self {
+        Self::new_with_runtime_store(true, true).await
+    }
+
+    pub(super) fn runtime_id(&self) -> &str {
+        &self.runtime_id
+    }
+
     // Reuse the authenticated Runtime HTTP harness for Drive/source lifetime
     // assertions without duplicating its trust/bootstrap/listener lifecycle.
     pub(super) async fn with_source_workdir() -> (
         Self,
         worker_runtime::working_directory::WorkingDirectoryBinding,
     ) {
-        let fixture = Self::new_with_runtime_store(true, true).await;
+        let fixture = Self::persistent_remote().await;
         init_clean_git_workspace(fixture._temp.path());
         let (_, Json(created)) = create_workspace_working_directory(
             &fixture.api,

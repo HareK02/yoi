@@ -1106,6 +1106,9 @@ impl RuntimeFixture {
             .await
             .unwrap();
         let execution = Arc::new(DeterministicExecutionBackend::default());
+        let preparation = WorkspaceDatabasePreparation::PreparedFixture(
+            crate::store::FixtureCatalog::new(&config.database_path).unwrap(),
+        );
         let api = WorkspaceApi::new_with_database_preparation(
             config,
             job_store.clone(),
@@ -1113,7 +1116,7 @@ impl RuntimeFixture {
             BackendResourceBroker::default(),
             HostExecutors::default(),
             None,
-            WorkspaceDatabasePreparation::PreparedFixture,
+            preparation,
         )
         .await
         .unwrap();

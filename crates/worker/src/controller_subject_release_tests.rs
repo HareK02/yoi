@@ -487,3 +487,77 @@ async fn queued_or_actor_staged_work_cannot_pass_the_exclusive_ack_boundary() {
         assert!(prepared.worker().mutation_authority().enter().is_ok());
     }
 }
+
+#[tokio::test]
+async fn release_check_between_acceptance_and_staging_keeps_notification_runnable() {
+    use crate::worker::DurableNotificationCommitter;
+    let temp = TempDir::new().unwrap();
+    let _sandbox =
+        crate::runtime::worker_allocation::test_util::RuntimeDirSandbox::new(temp.path());
+    let prepared = prepared(
+        &temp,
+        HeldProvider {
+            started: mpsc::unbounded_channel().0,
+            finish: Arc::default(),
+        },
+    )
+    .await;
+    let worker = prepared.worker();
+    let pending = worker.pending_submission_handle();
+    let buffer = worker.notify_buffer_handle();
+    let release = crate::subject_release::ReleaseControl::new(worker.mutation_authority());
+    pending
+        .accept_notification("first".into(), "first".into())
+        .unwrap();
+
+    // A producer outside the controller can reach staging during the exclusive
+    // quiescence check, even though the check itself will reject release.
+    let request = release.request();
+    tokio::pin!(request);
+    assert!(futures_util::poll!(&mut request).is_pending());
+    release.respond(|| {
+        stage_pending_notifications(&pending, &buffer);
+        assert!(buffer.is_empty());
+        assert!(pending.has_unfinished_admission());
+        Err("not quiescent".into())
+    });
+    assert!(request.await.is_err());
+    assert_eq!(pending.snapshot().notification_count, 1);
+    assert!(
+        !pending
+            .accept_notification("first".into(), "first".into())
+            .unwrap()
+    );
+    pending
+        .accept_notification("second".into(), "second".into())
+        .unwrap();
+    assert!(matches!(
+        prepare_pending_run(&pending, &buffer, None, true).unwrap(),
+        Some(PendingRun::RunForNotification {
+            invoke_kind: protocol::InvokeKind::Notify
+        })
+    ));
+    let staged = buffer.drain();
+    assert_eq!(staged.len(), 2);
+    for (entry, expected) in staged.iter().zip(["first", "second"]) {
+        let item = crate::ipc::notify_buffer::build_system_item(
+            entry,
+            &crate::prompt::catalog::PromptCatalog::builtins_only().unwrap(),
+        )
+        .unwrap();
+        assert!(
+            matches!(&item, session_store::SystemItem::Notification { message, body, .. } if message == expected && body.contains(expected))
+        );
+        assert!(
+            pending
+                .commit_notification(
+                    entry.notification_commit().unwrap(),
+                    item,
+                    entry.history_provenance()
+                )
+                .unwrap()
+                .is_some()
+        );
+    }
+    assert!(!pending.has_unfinished_admission());
+}

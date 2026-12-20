@@ -12,6 +12,21 @@ mod service_connection {
 
     const SERVICE: &str = "ticket_events";
 
+    // Only these fixed inputs are invariant. Each owner still uploads and
+    // installs its own bytes, then resolves live policy and pins a fresh plan.
+    fn service_package() -> manifest::plugin::CanonicalPluginArtifact {
+        static PACKAGE: std::sync::OnceLock<manifest::plugin::CanonicalPluginArtifact> =
+            std::sync::OnceLock::new();
+        PACKAGE
+            .get_or_init(|| {
+                Fixture::pack(
+                    include_str!("../../plugin-runtime/tests/service-guest/plugin.toml"),
+                    include_bytes!("../tests/fixtures/ticket-service-v2.component.wasm"),
+                )
+            })
+            .clone()
+    }
+
     async fn fixture(peer: &Peer) -> Fixture {
         fixture_with_ticket_access(peer, true).await
     }
@@ -51,8 +66,7 @@ mod service_connection {
         binding.path_prefixes = vec!["/events".into()];
         let mut f = Fixture::with_package_setup(
             Some(binding),
-            include_str!("../../plugin-runtime/tests/service-guest/plugin.toml").into(),
-            include_bytes!("../tests/fixtures/ticket-service-v2.component.wasm"),
+            service_package,
             SERVICE,
             Some(json!({
                 "tools":[], "services":[SERVICE], "ticket_events":true,

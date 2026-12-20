@@ -156,6 +156,12 @@ mod publication {
         evidence: &RestoreActivationEvidence,
     ) -> Arc<PendingRuntimeRestore> {
         let worker_ref = &fixture.request.worker_ref;
+        // If preparation timed out first, the continuation can still be
+        // registering and waiting on this activation task. Cross the same
+        // per-Worker operation boundary before inspecting its retained handle.
+        // The activation gate stays closed through all ownership assertions.
+        let operation = fixture.backend.worker_lock(worker_ref).unwrap();
+        drop(operation.lock().unwrap());
         let durable = durable_operation(runtime, worker_ref).unwrap();
         assert_eq!(durable.commit, crate::runtime::RestoreCommitFact::Committed);
         assert_eq!(durable.operation_id, evidence.operation_id);
