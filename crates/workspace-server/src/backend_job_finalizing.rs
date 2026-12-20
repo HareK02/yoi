@@ -68,10 +68,19 @@ pub(super) fn settle(
 // Receiver responsibility follows immutable attempt identity, including older
 // terminal attempts after retry. Duplicate settlement never resets handling.
 fn capture_attempt_results(conn: &Connection, workspace: &str, job: &str, now: &str) -> Result<()> {
+    // Deletion can fence a Job before settlement finishes. Keep result
+    // bookkeeping, but do not try to create notifications for that Job.
+    let deletion_owned: bool = conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM subject_deletion_jobs WHERE workspace_id=?1 AND job_id=?2)",
+        params![workspace, job],
+        |row| row.get(0),
+    )?;
     for attempt in backend_job_recovery_store::history(conn, workspace, job)? {
         if attempt.state.terminal() {
             backend_job_result_handling::capture(conn, workspace, job, &attempt.attempt_id, now)?;
-            notification_routing::jobs::capture(conn, workspace, job, &attempt.attempt_id)?;
+            if !deletion_owned {
+                notification_routing::jobs::capture(conn, workspace, job, &attempt.attempt_id)?;
+            }
         }
     }
     Ok(())
