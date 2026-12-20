@@ -1,8 +1,16 @@
-WITH candidates AS (
+WITH ordinary_candidates AS (
     SELECT ticket_id FROM typed_tickets WHERE workspace_id=$1 AND (ticket_id=$2 OR slug=$2)
     UNION SELECT resource_id FROM workspace_resource_keys
         WHERE workspace_id=$1 AND resource_kind='ticket' AND resource_key=$2
     LIMIT 2
+), candidates AS (
+    SELECT ticket_id FROM ordinary_candidates
+    UNION ALL
+    -- A legacy public key is only a fallback. Ambiguous ordinary references
+    -- still fail, and the retired internal Objective ID is not an alias here.
+    SELECT ticket_id FROM ticket_objective_origins
+    WHERE workspace_id=$1 AND resource_key=$2
+      AND NOT EXISTS (SELECT 1 FROM ordinary_candidates)
 ), selected AS (
     SELECT t.* FROM candidates c JOIN typed_tickets t ON t.ticket_id=c.ticket_id
     WHERE t.workspace_id=$1 AND (SELECT count(*) FROM candidates)=1

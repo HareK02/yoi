@@ -486,3 +486,90 @@ async fn retired_routes_are_absent_even_for_the_workspace_owner() {
     .await;
     assert_eq!(before, after);
 }
+
+#[tokio::test]
+async fn sqlite_retained_conversation_labels_do_not_depend_on_current_recipient_membership() {
+    let dir = tempfile::tempdir().unwrap();
+    init_clean_git_workspace(dir.path());
+    let api = test_api(dir.path()).await;
+    let owner_token = seed_test_owner_api_token(&api, "label-owner");
+    let member_token = seed_test_api_token(api.store.as_ref(), "label-member");
+    let member_id = "account-label-member";
+    seed_test_workspace_member(&api, "label-member").await;
+    let ticket = browser_ticket_backend(&api)
+        .unwrap()
+        .create(ticket::NewTicket::new("Retained conversation labels"))
+        .unwrap();
+    let detail_path = format!("/api/w/{TEST_WORKSPACE_ID}/tickets/{}", ticket.id);
+    let posts_path = format!("{detail_path}/conversation-comments");
+    let mention = response(
+        &api,
+        human(
+            &owner_token,
+            "POST",
+            &posts_path,
+            json!({"operation_key":"mention-member", "body":"Mention", "mentions":[{"kind":"user", "account_id":member_id}], "reply_to":null}),
+        ),
+        StatusCode::OK,
+    )
+    .await;
+    let authored = response(
+        &api,
+        human(
+            &member_token,
+            "POST",
+            &posts_path,
+            json!({"operation_key":"member-post", "body":"Member post", "mentions":[], "reply_to":null}),
+        ),
+        StatusCode::OK,
+    )
+    .await;
+
+    let owner = api
+        .store
+        .get_workspace(api.workspace_id())
+        .await
+        .unwrap()
+        .unwrap()
+        .owner_account_id;
+    let members = api
+        .store
+        .workspace_members_list(api.workspace_id(), &owner, &Default::default())
+        .unwrap();
+    let member = members
+        .members
+        .into_iter()
+        .find(|m| m.account_id == member_id)
+        .unwrap();
+    api.store
+        .workspace_members_remove(
+            api.workspace_id(),
+            &owner,
+            member_id,
+            &server_api::WorkspaceMemberRemoveRequest {
+                operation_key: "remove-label-member".into(),
+                expected_membership_key: member.membership_key.unwrap(),
+            },
+        )
+        .unwrap();
+
+    let detail = response(
+        &api,
+        human(&owner_token, "GET", &detail_path, Value::Null),
+        StatusCode::OK,
+    )
+    .await;
+    let event = |receipt: &Value| {
+        detail["events"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|event| event["event_ref"] == receipt["event_ref"])
+            .unwrap()
+    };
+    assert_eq!(event(&authored)["author"], member.display_name);
+    let mentions: Value =
+        serde_json::from_str(event(&mention)["attributes"]["mentions"].as_str().unwrap()).unwrap();
+    assert_eq!(mentions[0]["account_id"], member_id);
+    assert_eq!(mentions[0]["display_name"], member.display_name);
+}

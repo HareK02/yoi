@@ -624,3 +624,63 @@ async fn ticket_worker_evidence_is_bounded_and_does_not_depend_on_liveness() {
     ));
     pg.stop();
 }
+
+#[tokio::test]
+#[ignore = "requires the pinned PostgreSQL 17 distribution; run via nix shell .#postgresql-test"]
+async fn objective_origin_key_is_only_a_workspace_local_fallback_for_ticket_detail() {
+    let mut pg = PgFixture::start().await;
+    let config = pg.config();
+    let catalog = catalog(&config).await;
+    let db = connect(&config).await;
+    let owner = seed(&db.client).await;
+    let migrated = catalog
+        .create_ticket(A, &owner, NewTicket::new("Migrated Ticket"))
+        .await
+        .unwrap();
+    db.client
+        .execute(
+            "INSERT INTO ticket_objective_origins
+                (workspace_id,objective_id,ticket_id,resource_key,state,created_at,updated_at)
+             VALUES ($1,'retired-id',$2,'O-18','open',$3,$3)",
+            &[&A, &migrated.id, &AT],
+        )
+        .await
+        .unwrap();
+    let read = |workspace, reference| {
+        catalog.read_ticket_detail(workspace, &owner, reference, Default::default())
+    };
+    let alias = read(A, "O-18").await.unwrap();
+    assert_eq!(alias.id, migrated.id);
+    assert_eq!(alias.migration_origin.unwrap().resource_key, "O-18");
+    for (workspace, reference) in [(B, "O-18"), (A, "retired-id")] {
+        assert!(matches!(
+            read(workspace, reference).await,
+            Err(Error::Ticket(TicketError::NotFound(_)))
+        ));
+    }
+
+    let mut input = NewTicket::new("Ordinary candidate");
+    input.slug = Some("O-18".into());
+    let ordinary = catalog.create_ticket(A, &owner, input).await.unwrap();
+    let selected = read(A, "O-18").await.unwrap();
+    assert_eq!(selected.id, ordinary.id);
+    assert!(selected.migration_origin.is_none());
+
+    let second = catalog
+        .create_ticket(A, &owner, NewTicket::new("Second ordinary candidate"))
+        .await
+        .unwrap();
+    // Two ordinary candidates must still fail rather than defer to the fallback.
+    db.client
+        .execute(
+            "UPDATE typed_tickets SET slug='O-18' WHERE workspace_id=$1 AND ticket_id=$2",
+            &[&A, &second.id],
+        )
+        .await
+        .unwrap();
+    assert!(matches!(
+        read(A, "O-18").await,
+        Err(Error::Ticket(TicketError::NotFound(_)))
+    ));
+    pg.stop();
+}

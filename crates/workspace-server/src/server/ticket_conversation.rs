@@ -410,7 +410,6 @@ pub(super) fn project_post(
     post: &mut server_api::TicketEventDetail,
 ) {
     project_post_labels(api.workspace_id(), ticket_id, post, |principal| {
-        recipient(api, ticket_id, principal).ok()?;
         candidate(api, principal.clone())
             .ok()
             .map(|item| match item {
