@@ -9,6 +9,10 @@ use tokio_postgres::{Config, GenericClient, Row, Transaction, config::SslMode};
 use uuid::Uuid;
 
 use super::{AUTHORITY_SCHEMA, PROOF_SCHEMA, PgPool, PostgresProofStore, unavailable};
+
+#[cfg(all(feature = "test-support", feature = "postgres-catalog-validation"))]
+#[path = "sqlite_admin_import.rs"]
+mod sqlite_admin_import;
 use crate::{
     Error, Result,
     store::{WorkspaceRecord, WorkspaceRuntimeBinding, validate_identifier},

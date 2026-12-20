@@ -110,6 +110,15 @@ Deno.test("Runtime enrollment review preserves exact decisions, failure recovery
           const loadingGate = new Promise<void>((resolve) => {
             releaseLoad = resolve;
           });
+          const keyboardDecisions = state === "pending" && width === 1440 &&
+            theme === "light";
+          const movedFocusDecision = state === "pending" && theme === "dark" &&
+            (width === 390 || width === 768);
+          let releaseDecision: () => void = () => {};
+          const decisionGate = new Promise<void>((resolve) => {
+            releaseDecision = resolve;
+          });
+          let firstApproved = false;
           let decided = false;
           let failDecision = true;
           const decisions: unknown[] = [];
@@ -137,6 +146,15 @@ Deno.test("Runtime enrollment review preserves exact decisions, failure recovery
             },
             state: "pending",
             binding_current: false,
+          };
+          const nextEnrollment = {
+            ...enrollment,
+            enrollment_id: "enrollment/second ?#2",
+            intent: {
+              ...enrollment.intent,
+              display_name: "Deploy Runtime",
+              public_bundle: { ...enrollment.intent.public_bundle, identity_id: "deploy-runtime" },
+            },
           };
           await page.route(
             "**/api/w/*/runtimes",
@@ -171,7 +189,9 @@ Deno.test("Runtime enrollment review preserves exact decisions, failure recovery
                 }
                 return await route.fulfill({
                   json: {
-                    items: state === "empty" || decided ? [] : [enrollment],
+                    items: state === "empty" || decided
+                      ? []
+                      : [keyboardDecisions && firstApproved ? nextEnrollment : enrollment],
                   },
                 });
               }
@@ -180,13 +200,26 @@ Deno.test("Runtime enrollment review preserves exact decisions, failure recovery
                 path: new URL(route.request().url()).pathname,
                 body,
               });
+              if (movedFocusDecision) await decisionGate;
+              if (keyboardDecisions && !firstApproved) {
+                firstApproved = true;
+                return await route.fulfill({
+                  json: {
+                    ...enrollment,
+                    state: "approved",
+                    binding_id: "fixture-first-binding",
+                    binding_current: true,
+                  },
+                });
+              }
               if (failDecision) {
                 failDecision = false;
                 return await route.fulfill({
                   status: 409,
                   json: {
-                    message:
-                      "Decision could not be confirmed. Refresh before trying again.",
+                    error: "stale_binding",
+                    message: "PRIVATE decision diagnostic",
+                    diagnostics: [],
                   },
                 });
               }
@@ -196,7 +229,7 @@ Deno.test("Runtime enrollment review preserves exact decisions, failure recovery
               }
               await route.fulfill({
                 json: {
-                  ...enrollment,
+                  ...(keyboardDecisions ? nextEnrollment : enrollment),
                   state: body.decision === "approve" ? "approved" : "rejected",
                   ...(body.decision === "approve"
                     ? { binding_id: "fixture-binding", binding_current: true }
@@ -205,6 +238,27 @@ Deno.test("Runtime enrollment review preserves exact decisions, failure recovery
               });
             },
           );
+          // Keep a real browser input outside the refreshed subtree so focus
+          // assertions don't depend on a particular settings form staying mounted.
+          async function moveFocusBeforeReply() {
+            const unrelated = page.locator("#enrollment-unrelated-input");
+            await page.evaluate(() => {
+              const input = document.createElement("input");
+              input.id = "enrollment-unrelated-input";
+              input.setAttribute("aria-label", "Unrelated input");
+              document.body.append(input);
+            });
+            const approve = page.getByRole("button", { name: "Approve", exact: true });
+            await Promise.all([
+              page.waitForRequest((request) => request.method() === "POST" && request.url().endsWith("/decision")),
+              approve.press("Enter"),
+            ]);
+            await page.getByRole("button", { name: "Saving decision…", exact: true }).waitFor();
+            await unrelated.focus();
+            assert(await unrelated.evaluate((element) => element === document.activeElement));
+            releaseDecision();
+            return unrelated;
+          }
           try {
             const documentResponse = await page.goto(
               `${origin}/w/${workspaceId}/settings/runtimes`,
@@ -214,18 +268,22 @@ Deno.test("Runtime enrollment review preserves exact decisions, failure recovery
             await page.getByText("No Runtimes are visible.", { exact: true })
               .waitFor();
             if (!before && state !== "member") {
-              await page.getByRole("heading", {
+              const section = page.getByRole("heading", {
                 name: "Pending enrollment",
                 exact: true,
-              }).waitFor();
+              });
+              if (state !== "forbidden") await section.waitFor();
               if (state === "error") {
                 await page.getByRole("alert").filter({
-                  hasText: "Enrollment service unavailable",
+                  hasText: "Pending Runtime enrollments could not be refreshed.",
                 }).waitFor();
+                assertEquals(await page.getByText("Enrollment service unavailable").count(), 0);
               } else if (state === "forbidden") {
                 await page.getByRole("alert").filter({
-                  hasText: "Owner permission required",
+                  hasText: "Runtime management access denied.",
                 }).waitFor();
+                assertEquals(await section.count(), 0);
+                assertEquals(await page.getByText("Owner permission required").count(), 0);
                 assertEquals(
                   await page.getByRole("button", {
                     name: "Approve",
@@ -254,7 +312,7 @@ Deno.test("Runtime enrollment review preserves exact decisions, failure recovery
               );
               assertEquals(enrollmentRequests, []);
             }
-            if (!before && state !== "member") {
+            if (!before && state !== "member" && state !== "forbidden") {
               const busy = await page.locator(".enrollments").getAttribute(
                 "aria-busy",
               );
@@ -320,14 +378,16 @@ Deno.test("Runtime enrollment review preserves exact decisions, failure recovery
               await page.getByRole("button", { name: "Approve", exact: true })
                 .waitFor();
             }
-            if (
-              !before && state === "pending" && width === 1440 &&
-              theme === "light"
-            ) {
-              const approve = page.getByRole("button", {
+            if (!before && keyboardDecisions) {
+              const enrollments = page.locator(".enrollments");
+              const approve = enrollments.getByRole("button", {
                 name: "Approve",
                 exact: true,
               });
+              const approvalText = "Enrollment approved. Binding registered; connection not tested.";
+              const conflictText = "Enrollment decision rejected: the Runtime binding has changed.";
+              const targetedResult = (text: string, role: "status" | "alert" = "status") =>
+                enrollments.getByRole(role).filter({ hasText: text });
               await approve.focus();
               const focusStyle = await approve.evaluate((element) => ({
                 width: getComputedStyle(element).outlineWidth,
@@ -348,9 +408,26 @@ Deno.test("Runtime enrollment review preserves exact decisions, failure recovery
                 true,
               );
               await page.keyboard.press("Enter");
-              await page.getByRole("alert").filter({
-                hasText: "Decision could not be confirmed",
-              }).waitFor();
+              const firstResult = targetedResult(approvalText);
+              await firstResult.waitFor();
+              assert((await firstResult.textContent())?.includes(
+                `Runtime build-runtime · Enrollment ${enrollment.enrollment_id}:`,
+              ));
+              await page.waitForFunction(() =>
+                document.querySelector(".enrollments")?.getAttribute("aria-busy") === "false" &&
+                document.activeElement?.id === "enrollments-heading"
+              );
+              await enrollments.getByRole("heading", { name: "Deploy Runtime" }).waitFor();
+              await approve.focus();
+              await page.keyboard.press("Enter");
+              const blockedResult = targetedResult(conflictText, "alert");
+              await blockedResult.waitFor();
+              const blockedText = await blockedResult.textContent();
+              assert(blockedText?.includes(`Runtime deploy-runtime · Enrollment ${nextEnrollment.enrollment_id}:`));
+              assert(blockedText?.includes("Refresh enrollments before another decision"));
+              assertEquals(await firstResult.count(), 0);
+              assertEquals(await page.getByText("PRIVATE decision diagnostic").count(), 0);
+              assertEquals(decisions.length, 2);
               assertEquals(await approve.isDisabled(), true);
               await page.waitForFunction(() =>
                 document.activeElement?.textContent?.trim() ===
@@ -359,21 +436,30 @@ Deno.test("Runtime enrollment review preserves exact decisions, failure recovery
               semanticEvidence.push({
                 stage: "decision-error",
                 focus: await page.locator(":focus").textContent(),
-                alert: await page.getByRole("alert").textContent(),
+                alert: await blockedResult.textContent(),
                 actionsDisabled: true,
               });
               await page.keyboard.press("Enter");
+              const refreshedResult = targetedResult(conflictText);
+              await refreshedResult.waitFor();
+              const refreshedText = await refreshedResult.textContent();
+              assert(refreshedText?.includes(`Runtime deploy-runtime · Enrollment ${nextEnrollment.enrollment_id}:`));
+              assert(!refreshedText?.includes("Refresh enrollments before another decision"));
+              assertEquals(await blockedResult.count(), 0);
+              assertEquals(await firstResult.count(), 0);
+              assertEquals(await approve.isEnabled(), true);
+              assertEquals(decisions.length, 2);
               await page.getByRole("button", { name: "Reject", exact: true })
                 .click();
-              await page.getByText(
-                "Enrollment rejected. No binding was created.",
-                { exact: true },
-              ).waitFor();
-              assertEquals(
-                await page.locator("#enrollments-heading").evaluate((element) =>
-                  element === document.activeElement
-                ),
-                true,
+              const rejectedResult = targetedResult("Enrollment rejected. No binding was created.");
+              await rejectedResult.waitFor();
+              assert((await rejectedResult.textContent())?.includes(
+                `Runtime deploy-runtime · Enrollment ${nextEnrollment.enrollment_id}:`,
+              ));
+              assertEquals(await refreshedResult.count(), 0);
+              await page.waitForFunction(() =>
+                document.querySelector(".enrollments")?.getAttribute("aria-busy") === "false" &&
+                document.activeElement?.id === "enrollments-heading"
               );
               semanticEvidence.push({
                 stage: "decision-success",
@@ -389,7 +475,13 @@ Deno.test("Runtime enrollment review preserves exact decisions, failure recovery
                 },
                 {
                   path: `/api/w/${workspaceId}/runtime-enrollments/${
-                    encodeURIComponent(enrollment.enrollment_id)
+                    encodeURIComponent(nextEnrollment.enrollment_id)
+                  }/decision`,
+                  body: { decision: "approve" },
+                },
+                {
+                  path: `/api/w/${workspaceId}/runtime-enrollments/${
+                    encodeURIComponent(nextEnrollment.enrollment_id)
                   }/decision`,
                   body: { decision: "reject" },
                 },
@@ -400,12 +492,15 @@ Deno.test("Runtime enrollment review preserves exact decisions, failure recovery
               theme === "dark"
             ) {
               failDecision = false;
-              await page.getByRole("button", { name: "Approve", exact: true })
-                .click();
+              const unrelated = await moveFocusBeforeReply();
               await page.getByText(
                 "Enrollment approved. Binding registered; connection not tested.",
                 { exact: true },
               ).waitFor();
+              await page.locator('.enrollments[aria-busy="false"]').waitFor();
+              assert(await unrelated.evaluate((element) => element === document.activeElement));
+              semanticEvidence.push({ stage: "approval-preserved-focus", focus: await unrelated.getAttribute("id") });
+              await unrelated.evaluate((element) => element.remove());
               assertEquals(
                 await page.getByRole("button", { name: "Approve", exact: true })
                   .count(),
@@ -417,11 +512,14 @@ Deno.test("Runtime enrollment review preserves exact decisions, failure recovery
               theme === "dark"
             ) {
               failDecision = false;
-              await page.getByRole("button", { name: "Approve", exact: true })
-                .click();
+              const unrelated = await moveFocusBeforeReply();
               await page.getByRole("alert").filter({
                 hasText: "Refresh enrollments before another decision",
               }).waitFor();
+              await page.locator('.enrollments[aria-busy="false"]').waitFor();
+              assert(await unrelated.evaluate((element) => element === document.activeElement));
+              semanticEvidence.push({ stage: "lost-response-preserved-focus", focus: await unrelated.getAttribute("id") });
+              await unrelated.evaluate((element) => element.remove());
               assertEquals(
                 await page.getByRole("button", { name: "Approve", exact: true })
                   .isDisabled(),
@@ -490,7 +588,7 @@ Deno.test("Runtime enrollment review preserves exact decisions, failure recovery
               ? 503
               : state === "forbidden"
               ? 403
-              : state === "pending" && width === 1440 && theme === "light"
+              : keyboardDecisions
               ? 409
               : null;
             assertEquals(
@@ -504,8 +602,10 @@ Deno.test("Runtime enrollment review preserves exact decisions, failure recovery
                   expectedStatus && entry.kind === "console" &&
                   entry.message?.includes(`status of ${expectedStatus}`)
                 ) return false;
+                // The client discards the synthetic non-public 403/503 bodies.
                 if (
-                  state === "loading" && entry.kind === "request" &&
+                  (state === "loading" || expectedStatus === 403 || expectedStatus === 503) &&
+                  entry.kind === "request" &&
                   entry.message === "net::ERR_ABORTED" &&
                   entry.url?.endsWith("/runtime-enrollments")
                 ) return false;
@@ -546,6 +646,7 @@ Deno.test("Runtime enrollment review preserves exact decisions, failure recovery
             throw error;
           } finally {
             releaseLoad?.();
+            releaseDecision();
             await page.close();
           }
         }

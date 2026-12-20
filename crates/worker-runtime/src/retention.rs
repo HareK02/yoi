@@ -16,6 +16,8 @@ use std::sync::atomic::{AtomicU64, Ordering};
 mod frozen_archive;
 #[cfg(test)]
 mod pending_discovery_tests;
+mod removal_timing;
+pub(crate) use removal_timing::Stage as RemovalTiming;
 
 const ARCHIVE_SCHEMA_VERSION: u32 = 1;
 const OPERATION_SCHEMA_VERSION: u32 = 2;
@@ -2007,6 +2009,16 @@ impl WorkerRetentionProvider for FsWorkerRetentionProvider {
 }
 
 impl FsWorkerRetentionProvider {
+    #[cfg(test)]
+    pub(crate) fn commit_session_archive_fixture(
+        &self,
+        request: &WorkerRetentionExecutionRequest,
+    ) -> Result<WorkerSessionArchiveManifest, RuntimeError> {
+        // Storage fixtures have no concurrent publishers. Exercise the general
+        // archiver without inventing a Runtime freeze or removal receipt.
+        commit_session_archive(self, request, &self.worker_dir(request.worker_id))
+    }
+
     // Optional termination retains submissions and diagnostics for the original
     // operation. Settled state, not this historical payload, authorizes removal.
     pub(crate) fn execute_with_shutdown(
@@ -2014,6 +2026,7 @@ impl FsWorkerRetentionProvider {
         request: &WorkerRetentionExecutionRequest,
         shutdown: Option<RetainedWorkerShutdown>,
     ) -> Result<WorkerRetentionExecutionResult, RuntimeError> {
+        let _total = removal_timing::Stage::start(request, "runtime_storage_total");
         validate_request(request)?;
         fs::create_dir_all(&self.runtime_root).map_err(|source| RuntimeError::StoreIo {
             operation: "prepare Worker retention",
@@ -2021,6 +2034,7 @@ impl FsWorkerRetentionProvider {
             source,
         })?;
         let lock_path = self.runtime_root.join(RETENTION_LOCK);
+        let lock_wait = removal_timing::Stage::start(request, "retention_lock_wait");
         let lock = OpenOptions::new()
             .create(true)
             .read(true)
@@ -2036,7 +2050,9 @@ impl FsWorkerRetentionProvider {
             path: lock_path,
             source,
         })?;
+        drop(lock_wait);
 
+        let receipt_check = removal_timing::Stage::start(request, "normalized_receipt");
         let pending = self.normalized_receipt(&self.operation_path(&request.operation_id)?)?;
         if let Some(receipt) = &pending {
             validate_receipt_request(receipt, request)?;
@@ -2053,17 +2069,21 @@ impl FsWorkerRetentionProvider {
                 ));
             }
         }
+        drop(receipt_check);
 
         let worker_dir = self.worker_dir(request.worker_id);
         if !worker_dir.is_dir() {
             if let Some(mut receipt) = pending {
                 // A prior attempt durably committed all disposition evidence and
                 // removed the aggregate, then stopped before finalizing its receipt.
+                let removal = removal_timing::Stage::start(request, "remove_and_sync");
                 sync_directory(
                     &self.runtime_root.join("workers"),
                     "recover removed Worker aggregate",
                 )?;
+                drop(removal);
                 receipt.result.source_removed = true;
+                let _receipt_write = removal_timing::Stage::start(request, "final_receipt_write");
                 atomic_write_json(
                     &self.operation_path(&request.operation_id)?,
                     &receipt,
@@ -2215,6 +2235,7 @@ impl FsWorkerRetentionProvider {
             if let Some(active_segment) = manifest.source_active_segment_id {
                 // We already hold the Session transfer lock. Do not reacquire it
                 // through the external-retention constructor during verification.
+                let _replay = removal_timing::Stage::start(request, "canonical_replay");
                 let reader =
                     session_store::public_material::SessionPublicMaterialReader::open_worker(
                         &self.archive_dir(&manifest.archive_id)?.join("session"),
@@ -2269,12 +2290,15 @@ impl FsWorkerRetentionProvider {
         validate_receipt_result(&receipt)?;
         // Pending receipt makes the delete/final-receipt crash window
         // recoverable without treating an uncommitted archive as completion.
+        let pending_write = removal_timing::Stage::start(request, "pending_receipt_write");
         atomic_write_json(
             &self.operation_path(&request.operation_id)?,
             &receipt,
             "commit pending Worker retention receipt",
         )?;
+        drop(pending_write);
 
+        let removal = removal_timing::Stage::start(request, "remove_and_sync");
         match request.session_disposition {
             SessionDisposition::Archive => {
                 // commit_session_archive already compared all original bytes.
@@ -2296,9 +2320,11 @@ impl FsWorkerRetentionProvider {
             worker_dir.parent().unwrap_or(&self.runtime_root),
             "remove retained Worker aggregate",
         )?;
+        drop(removal);
 
         result.source_removed = true;
         receipt.result = result.clone();
+        let _receipt_write = removal_timing::Stage::start(request, "final_receipt_write");
         atomic_write_json(
             &self.operation_path(&request.operation_id)?,
             &receipt,
@@ -2973,7 +2999,10 @@ fn commit_session_archive(
         source_files.push((PathBuf::from("external").join(relative), path));
     }
     source_files.sort_by(|a, b| a.0.cmp(&b.0));
-    let (checksum, bytes, count) = checksum_files(&source_files, "archive Worker Session")?;
+    let (checksum, bytes, count) = {
+        let _checksum = removal_timing::Stage::start(request, "source_checksum");
+        checksum_files(&source_files, "archive Worker Session")?
+    };
     let mut segment_ids = BTreeSet::new();
     for (relative, _) in &source_files {
         if let Some(name) = relative.file_name().and_then(|name| name.to_str()) {
@@ -3030,6 +3059,7 @@ fn commit_session_archive(
     };
     let archive_dir = provider.archive_dir(archive_id)?;
     if archive_dir.exists() {
+        let _checksum = removal_timing::Stage::start(request, "archive_checksum");
         return validate_existing_archive(&archive_dir, &manifest, true);
     }
     let parent = archive_dir
@@ -3092,6 +3122,7 @@ fn commit_session_archive(
             source,
         })?;
         sync_directory(parent, "archive Worker Session")?;
+        let _checksum = removal_timing::Stage::start(request, "archive_checksum");
         validate_existing_archive(&archive_dir, &manifest, true)
     })();
     if result.is_err() {

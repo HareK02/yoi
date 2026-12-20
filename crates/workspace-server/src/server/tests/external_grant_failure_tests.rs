@@ -2,6 +2,7 @@
 //! SQLite and the shared signed Runtime HTTP harness. Only Worker execution is
 //! deterministic; cleanup admission, Runtime receipts, CAS and storage are real.
 //! Explicit legacy rows and SQL triggers exercise compatibility and failed writes.
+use super::ticket_worker_launch_tests::LaunchFixture;
 use super::*;
 #[path = "external_grant_resource_tests.rs"]
 mod resource_tests;
@@ -13,27 +14,17 @@ use workdir::management_failure::{
 };
 
 struct GrantCleanupFixture {
-    _source: super::ticket_worker_launch_tests::LaunchFixture,
+    runtime: LaunchFixture,
     api: WorkspaceApi,
     worker: RuntimeWorkerRef,
-    workdir_id: String,
 }
 
 async fn grant_cleanup_fixture() -> GrantCleanupFixture {
-    let (source, binding) =
-        super::ticket_worker_launch_tests::LaunchFixture::with_source_workdir().await;
-    let runtime_id = source
-        .api
-        .store
-        .get_workdir_registry(TEST_WORKSPACE_ID, binding.working_directory.id.as_str())
-        .unwrap()
-        .unwrap()
-        .source
-        .runtime_id()
-        .unwrap()
-        .to_owned();
-    let workdir_id = binding.working_directory.id.clone();
-    drop(binding);
+    grant_cleanup_fixture_with_runtime(LaunchFixture::persistent_remote().await).await
+}
+
+async fn grant_cleanup_fixture_with_runtime(source: LaunchFixture) -> GrantCleanupFixture {
+    let runtime_id = source.runtime_id().to_owned();
     source.publish_profile("builtin:companion");
     let Json(created) = create_workspace_worker_as_owner(
         State(source.api.clone()),
@@ -59,9 +50,8 @@ async fn grant_cleanup_fixture() -> GrantCleanupFixture {
     source.seed_remote_session_for_cleanup(&worker);
     GrantCleanupFixture {
         api: source.api.clone(),
-        _source: source,
+        runtime: source,
         worker,
-        workdir_id,
     }
 }
 
@@ -3629,7 +3619,7 @@ async fn external_grant_lost_runtime_response_settles_from_resources_without_rec
     let sends = Arc::new(AtomicUsize::new(0));
     let hide_query = Arc::new(AtomicBool::new(true));
     let transport = Transport {
-        runtime: fixture._source.runtime_router(),
+        runtime: fixture.runtime.runtime_router(),
         sends: sends.clone(),
         hide_query: hide_query.clone(),
     };
@@ -3959,7 +3949,11 @@ async fn external_grant_unknown_child_does_not_block_workspace_reopen_or_authori
 #[tokio::test]
 async fn external_grant_reused_alias_does_not_close_replacement_session_or_dispatch() {
     use crate::grant_cleanup_operation::{CleanupAdmission, CleanupRequest, CleanupRuntimeTarget};
-    let fixture = grant_cleanup_fixture().await;
+    // The replacement must be a different, real Workdir with an open provider session.
+    let (runtime, binding) = LaunchFixture::with_source_workdir().await;
+    let replacement_workdir_id = binding.working_directory.id.clone();
+    drop(binding);
+    let fixture = grant_cleanup_fixture_with_runtime(runtime).await;
     let api = &fixture.api;
     let (client, _server, ..) = client(api).await;
     let grant = client
@@ -4029,7 +4023,7 @@ async fn external_grant_reused_alias_does_not_close_replacement_session_or_dispa
     let replacement = api
         .store
         .attach_worker_workdir(&WorkerWorkdirLinkRecord {
-            workdir_id: fixture.workdir_id.clone(),
+            workdir_id: replacement_workdir_id.clone(),
             connection_id: String::new(),
             linked_at: Utc::now().to_rfc3339(),
             ..original.clone()
@@ -4038,7 +4032,7 @@ async fn external_grant_reused_alias_does_not_close_replacement_session_or_dispa
     assert_ne!(replacement.connection_id, original.connection_id);
     let session = api
         .runtime
-        .open_workdir_session(&fixture.worker.runtime_id, &fixture.workdir_id, None)
+        .open_workdir_session(&fixture.worker.runtime_id, &replacement_workdir_id, None)
         .await
         .unwrap();
     api.workdir_sessions

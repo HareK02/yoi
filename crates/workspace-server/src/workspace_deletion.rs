@@ -42,6 +42,8 @@ const WORKSPACE_DELETION_PURGE_TABLES: &[&str] = &[
     "backend_job_reconciliation",
     "backend_job_execution_fences",
     "backend_job_recovery_probes",
+    // Delivery receipts are owned by attempts and need no delete-guard bypass.
+    "backend_job_result_handling",
     "backend_job_attempts",
     // The deferred current-child FK closes a cycle between inputs and children.
     // Remove the recording extension before its owning Jobs.
@@ -75,6 +77,8 @@ const WORKSPACE_DELETION_PURGE_TABLES: &[&str] = &[
     "typed_ticket_resources",
     "ticket_objective_origins",
     "repositories",
+    // Retained across Repository unregistration, not across Workspace deletion.
+    "repository_unregistration_receipts",
     "runtime_removal_operations",
     "repository_secret_audit_events",
     "repository_secret_operations",
@@ -90,6 +94,9 @@ const WORKSPACE_DELETION_PURGE_TABLES: &[&str] = &[
     "notification_failures",
     "notification_decisions",
     "notification_sources",
+    // Recipient-scoped changes are children of personal User notifications.
+    "user_notification_changes",
+    "user_notifications",
     "typed_ticket_case_history",
     "typed_ticket_case_metadata",
     "typed_ticket_legacy_workflow_snapshot",
@@ -1235,6 +1242,10 @@ mod tests {
     fn workspace_purge_erases_recording_membership_and_enrollment_data_atomically() {
         let (store, owner, workspace_id) = setup();
         let tables = [
+            "backend_job_result_handling",
+            "repository_unregistration_receipts",
+            "user_notification_changes",
+            "user_notifications",
             "backend_job_recording_children",
             "backend_job_recording_chunks",
             "backend_job_recording_inputs",
@@ -1254,6 +1265,11 @@ mod tests {
                 for job in ["host", "child"] {
                     conn.execute("INSERT INTO backend_jobs(workspace_id,job_id,purpose,input_digest,input_ref,request_json,intent_fingerprint,state,current_attempt,created_at,updated_at) VALUES(?1,?2,'finite_recording','digest','saved:input','{}','fingerprint','failed',1,'1','1')", params![workspace,job])?;
                 }
+                conn.execute("INSERT INTO backend_job_attempts(workspace_id,job_id,attempt_id,attempt,input_digest,state,deadline_at,created_at,updated_at) VALUES(?1,'host','original-attempt',1,'digest','failed','1','1','1')", [workspace])?;
+                conn.execute("INSERT INTO backend_job_result_handling(workspace_id,job_id,attempt_id,state,updated_at) VALUES(?1,'host','original-attempt','completed','2')", [workspace])?;
+                conn.execute("INSERT INTO repository_unregistration_receipts(workspace_id,operation_key,repository_key,registration_id,registration_json,unregistered_by_account_id,unregistered_at) VALUES(?1,'unregister','main','retired-repo','{}','owner','2')", [workspace])?;
+                conn.execute("INSERT INTO user_notifications(workspace_id,account_id,source_domain,source_event_id,target_json,at) VALUES(?1,'member','fixture','same-event','{}','1')", [workspace])?;
+                conn.execute("UPDATE user_notifications SET read_at='2' WHERE workspace_id=?1", [workspace])?;
                 conn.execute("INSERT INTO backend_job_recording_inputs VALUES(?1,'host','{}',?2,1,2,NULL)", params![workspace,"a".repeat(64)])?;
                 conn.execute("INSERT INTO backend_job_recording_chunks VALUES(?1,'host',0,'{}',?2)", params![workspace,"b".repeat(64)])?;
                 conn.execute("INSERT INTO backend_job_recording_children VALUES(?1,'host','child')", [workspace])?;
@@ -2442,6 +2458,28 @@ mod tests {
     #[test]
     fn incomplete_worker_create_and_pending_workdir_create_block_without_orphans() {
         let (store, owner, workspace_id) = setup();
+        let source = server_api::RepositorySource {
+            kind: server_api::RepositorySourceKind::LocalPath,
+            uri: "/repo/pending".into(),
+        };
+        store
+            .upsert_repository(&crate::store::RepositoryRecord {
+                workspace_id: workspace_id.clone(),
+                repository_id: "repository-pending".into(),
+                repository_key: "main".into(),
+                kind: "git".into(),
+                provider: Some("git".into()),
+                source_fingerprint: crate::repository_source::repository_source_fingerprint(
+                    &source,
+                ),
+                source,
+                default_ref: Some("develop".into()),
+                observed_status: server_api::RepositoryObservedStatus::Unverified,
+                observed_at: None,
+                created_at: "1".into(),
+                updated_at: "1".into(),
+            })
+            .expect("registered Repository for pending Workdir create");
         store
             .with_conn(|conn| {
                 conn.execute(
@@ -2508,13 +2546,19 @@ mod tests {
                      ) VALUES (?1, 'runtime-a', 'worker-pending', 'Created worker', '1', '1', 'normal')",
                     params![workspace_id],
                 )?;
-                conn.execute(
-                    "DELETE FROM workdir_create_operations WHERE operation_id = 'workdir-create'",
-                    [],
-                )?;
                 Ok(())
             })
             .expect("finalized worker creation");
+        store
+            .finish_workdir_create_operation(
+                &workspace_id,
+                "workdir-create",
+                "fingerprint",
+                false,
+                Some("materialization did not create a Workdir"),
+                "2",
+            )
+            .expect("terminalized Workdir creation without materialization");
         let reconciled = store
             .workspace_deletion_preflight(&owner, &workspace_id)
             .expect("reconciled preflight");
@@ -2524,6 +2568,13 @@ mod tests {
                 .iter()
                 .any(|blocker| blocker.message.contains("Worker creation reservations"))
         );
+        assert!(
+            !reconciled
+                .blockers
+                .iter()
+                .any(|blocker| blocker.message.contains("Workdir creation operations"))
+        );
+        assert_eq!(reconciled.resources.workdirs, 0);
     }
 
     #[test]

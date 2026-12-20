@@ -22,9 +22,9 @@
 //! Disk-write failures short-circuit before `publish`, so a failed
 //! entry never appears in the mirror or on the broadcast.
 
-use std::sync::{Arc, Mutex as StdMutex};
+use std::sync::{Arc, Mutex as StdMutex, OnceLock};
 
-use protocol::{AlertPosition, SessionSnapshotEntryData};
+use protocol::{AlertPosition, Event, SessionSnapshotEntryData};
 use session_store::LogEntry;
 use tokio::sync::broadcast;
 
@@ -53,6 +53,7 @@ struct SinkInner {
     /// receiver — they observe the swap as a freshly broadcast
     /// `LogEntry::AnnotatedSegmentStart` and reset their view accordingly.
     session_entry_tx: broadcast::Sender<LogEntry>,
+    internal_protocol_tx: OnceLock<broadcast::Sender<Event>>,
 }
 
 struct Mirror {
@@ -106,6 +107,7 @@ impl SegmentLogSink {
             inner: Arc::new(SinkInner {
                 mirror: StdMutex::new(Mirror::new(Vec::new())),
                 session_entry_tx,
+                internal_protocol_tx: OnceLock::new(),
             }),
         }
     }
@@ -119,8 +121,26 @@ impl SegmentLogSink {
             inner: Arc::new(SinkInner {
                 mirror: StdMutex::new(Mirror::new(entries)),
                 session_entry_tx,
+                internal_protocol_tx: OnceLock::new(),
             }),
         }
+    }
+
+    /// Bind the internal Controller's ordered protocol stream before the first
+    /// run. Unlike root transports, its parent's child publisher does not
+    /// consume a separate log receiver. Do not replay the retained prefix.
+    pub(crate) fn attach_internal_protocol(&self, tx: broadcast::Sender<Event>) {
+        assert!(self.inner.internal_protocol_tx.set(tx).is_ok());
+    }
+
+    // Called with the mirror locked, after the committed entry is visible.
+    fn broadcast_entry(&self, entry: LogEntry) {
+        if let Some(tx) = self.inner.internal_protocol_tx.get()
+            && let Some(event) = crate::ipc::protocol_session::live_log_entry_event(entry.clone())
+        {
+            let _ = tx.send(event);
+        }
+        let _ = self.inner.session_entry_tx.send(entry);
     }
 
     /// Push `entry` to the mirror; selectively broadcast it.
@@ -153,7 +173,7 @@ impl SegmentLogSink {
             // SendError means there are zero subscribers; harmless. The
             // mirror lock is held across `send` so subscribers cannot
             // observe an inconsistent (snapshot, receiver) pair.
-            let _ = self.inner.session_entry_tx.send(entry);
+            self.broadcast_entry(entry);
         }
     }
 
@@ -197,7 +217,7 @@ impl SegmentLogSink {
             .lock()
             .expect("session log mirror mutex poisoned");
         *mirror = Mirror::new(vec![initial.clone()]);
-        let _ = self.inner.session_entry_tx.send(initial);
+        self.broadcast_entry(initial);
     }
 
     /// Atomically swap the mirror to the supplied replacement-session prefix
@@ -214,7 +234,7 @@ impl SegmentLogSink {
             .expect("session log mirror mutex poisoned");
         *mirror = Mirror::new(entries);
         if let Some(initial) = first {
-            let _ = self.inner.session_entry_tx.send(initial);
+            self.broadcast_entry(initial);
         }
     }
 

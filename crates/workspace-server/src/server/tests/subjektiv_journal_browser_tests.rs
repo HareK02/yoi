@@ -901,7 +901,7 @@ fn recording_request(f: &Fixture, id: &str) -> BackendJobRequest {
         profile: "builtin:subjektiv-journal-recording".into(),
         grants: BackendJobGrants {
             subjektiv_journal: Some(SubjektivJournalGrant {
-                binding_id: "fixture-lifetime".into(),
+                binding_id: f.host.writer_binding_id().unwrap().into(),
                 subject_id: subject(&f),
                 session_id: f.ranges[0].source.session_id.clone(),
                 journal_id: f.journal_id.clone(),
@@ -910,7 +910,7 @@ fn recording_request(f: &Fixture, id: &str) -> BackendJobRequest {
             ..Default::default()
         },
         serialization_key: Some(crate::backend_job::journal_serialization_key(&f.journal_id)),
-        source_worker: None,
+        source_worker: Some(f.source_worker.clone()),
         notification_target: None,
         limits: Default::default(),
     }

@@ -400,7 +400,8 @@ Deno.test("Runtime signing results in the production Web shell (synthetic HTTP o
             await visible(success);
             await visible("Copy Workspace public bundle");
           } else {
-            await visible("Workspace signing identity is unavailable.");
+            await result("Connect a remote Runtime").waitFor({ state: "detached" });
+            await absent("Add Runtime");
             await absent(success);
             await absent("Copy Workspace public bundle");
             await absent("synthetic-public-key");
@@ -587,7 +588,8 @@ Deno.test("Runtime signing results in the production Web shell (synthetic HTTP o
               refreshStarted.promise,
               page.getByText("Updating…", { exact: true }).waitFor(),
             ]);
-            await visible("Workspace signing identity is unavailable.");
+            await result("Connect a remote Runtime").waitFor({ state: "detached" });
+            await absent("Add Runtime");
             await absent(success);
             await absent("Provision Workspace identity");
             await absent("Copy Workspace public bundle");
@@ -604,7 +606,8 @@ Deno.test("Runtime signing results in the production Web shell (synthetic HTTP o
             await visible("Workspace API request failed with HTTP 403");
             await visible(success);
           } else {
-            await visible("Workspace signing identity is unavailable.");
+            await result("Connect a remote Runtime").waitFor({ state: "detached" });
+            await absent("Add Runtime");
             await absent(success);
           }
           await absent("Copy Workspace public bundle");

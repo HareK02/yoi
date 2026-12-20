@@ -796,7 +796,13 @@ context_window = 32000
                 .any(|model| model.provider == "codex-oauth" && model.id == "gpt-6-sol")
         );
 
-        for model_id in ["gpt-6.3-astra", "gpt-6.1-sol", "gpt-6-astra", "gpt-6-luna"] {
+        for model_id in [
+            "gpt-6.3-astra",
+            "gpt-6.2-sol",
+            "gpt-6.1-sol",
+            "gpt-6-astra",
+            "gpt-6-luna",
+        ] {
             let model = models
                 .iter()
                 .find(|model| model.provider == "codex-oauth" && model.id == model_id)

@@ -4188,67 +4188,59 @@ impl RuntimeObservationBinding {
     }
 }
 
-// Evidence for one exact command on this actual Controller. Keep the send task
-// and receiver across bounded waits: unknown admission never authorizes resend.
+// The private reply is tied to the actual Controller. Keep its task across
+// bounded waits; losing an observer's broadcast cursor cannot lose admission.
 struct RuntimeShutdownAdmission {
     command_id: u64,
-    send: Option<tokio::task::JoinHandle<Result<(), String>>>,
-    events: tokio::sync::broadcast::Receiver<Event>,
+    send: Option<tokio::task::JoinHandle<Result<protocol::WorkerCommandAcknowledgement, String>>>,
     acknowledgement: Option<protocol::WorkerCommandAcknowledgement>,
     uncertainty: Option<String>,
 }
 
 impl RuntimeShutdownAdmission {
     async fn wait(&mut self, timeout: Duration) -> Result<(), String> {
-        let result = tokio::time::timeout(timeout, async {
-            if let Some(send) = self.send.as_mut() {
-                match send.await {
-                    Ok(Ok(())) => { self.send.take(); }
-                    Ok(Err(message)) => {
-                        self.send.take();
-                        self.uncertainty = Some(message.clone());
-                        return Err(message);
-                    }
-                    Err(error) => {
-                        self.send.take();
-                        let message = format!("Shutdown send task failed: {error}; admission is unknown");
-                        self.uncertainty = Some(message.clone());
-                        return Err(message);
-                    }
-                }
-            }
-            if self.acknowledgement.is_some() {
-                return Ok(());
-            }
-            loop {
-                match self.events.recv().await {
-                    Ok(Event::CommandAcknowledged { acknowledgement })
-                        if acknowledgement.command_id == self.command_id
-                            && acknowledgement.command == protocol::WorkerCommandKind::Shutdown => {
-                        self.acknowledgement = Some(acknowledgement);
-                        self.uncertainty = None;
-                        return Ok(());
-                    }
-                    Ok(_) => {}
-                    Err(error) => {
-                        let message = format!("Shutdown command {} acknowledgement unavailable: {error}; admission is unknown", self.command_id);
-                        self.uncertainty = Some(message.clone());
-                        return Err(message);
-                    }
-                }
-            }
-        }).await;
-        match result {
-            Ok(result) => result,
+        if self.acknowledgement.is_some() {
+            return Ok(());
+        }
+        let Some(send) = self.send.as_mut() else {
+            return Err(self
+                .uncertainty
+                .clone()
+                .unwrap_or_else(|| "Shutdown admission evidence missing".into()));
+        };
+        let message = match tokio::time::timeout(timeout, send).await {
             Err(_) => {
                 let message = format!(
                     "Shutdown command {} acknowledgement timed out; admission is unknown and waiter is retained",
                     self.command_id
                 );
                 self.uncertainty = Some(message.clone());
-                Err(message)
+                return Err(message);
             }
-        }
+            Ok(outcome) => {
+                self.send.take();
+                match outcome {
+                    Ok(Ok(ack))
+                        if ack.command_id == self.command_id
+                            && ack.command == protocol::WorkerCommandKind::Shutdown =>
+                    {
+                        self.acknowledgement = Some(ack);
+                        self.uncertainty = None;
+                        return Ok(());
+                    }
+                    Ok(Ok(_)) => format!(
+                        "Shutdown command {} acknowledgement mismatch; admission is unknown",
+                        self.command_id
+                    ),
+                    Ok(Err(error)) => error,
+                    Err(error) => {
+                        format!("Shutdown send task failed: {error}; admission is unknown")
+                    }
+                }
+            }
+        };
+        self.uncertainty = Some(message.clone());
+        Err(message)
     }
 }
 
@@ -4400,17 +4392,15 @@ impl RuntimeExecutionTaskScope {
             // The bridge cache can lag admission of already queued commands.
             // Rejection retries use the real Controller snapshot, never that cache.
             let command = next_internal_command_for_snapshot(&handle.shared_state.snapshot());
-            let events = handle.subscribe();
             let worker = handle.clone();
             *retained = Some(RuntimeShutdownAdmission {
                 command_id: command.command_id,
                 send: Some(tokio::spawn(async move {
                     worker
-                        .send(Method::Shutdown { command })
+                        .send_command(Method::Shutdown { command })
                         .await
                         .map_err(|error| format!("failed to send Shutdown: {error}"))
                 })),
-                events,
                 acknowledgement: None,
                 uncertainty: None,
             });
@@ -4561,6 +4551,52 @@ impl RuntimeExecutionTaskScope {
                 Err("Controller shutdown report is missing; scope termination is unproven".into())
             }
         }
+    }
+
+    #[cfg(feature = "test-support")]
+    fn report_failed_stop(
+        &self,
+        worker: &WorkerRef,
+        operation: crate::execution::WorkerLifecycleOperationId,
+    ) {
+        // Capture only structural evidence, not request contents, user paths,
+        // submission receipts or feature-provided error text.
+        let admission = self.shutdown_admission.try_lock().ok().map(|guard| {
+            guard.as_ref().map(|a| {
+                (
+                    a.command_id,
+                    a.send.is_some(),
+                    a.acknowledgement.as_ref().map(|ack| ack.disposition),
+                )
+            })
+        });
+        let feature_failures = self
+            .shutdown_report
+            .try_lock()
+            .ok()
+            .map(|report| report.as_ref().map(Vec::len));
+        let outstanding = self.tasks.try_lock().ok().map(|tasks| {
+            tasks
+                .iter()
+                .map(|task| {
+                    let status = task.completion.try_lock().ok().map(|c| {
+                        (
+                            c.task.as_ref().map(|handle| handle.is_finished()),
+                            c.failure.is_some(),
+                        )
+                    });
+                    (task.name, status)
+                })
+                .collect::<Vec<_>>()
+        });
+        eprintln!(
+            "stop-scope worker={worker:?} operation={operation} execution={} admission={admission:?} feature_failures={feature_failures:?} outstanding={outstanding:?} cleanup_candidates={:?}",
+            self.execution_id,
+            self.cleanup_candidates
+                .try_lock()
+                .ok()
+                .map(|candidates| candidates.len()),
+        );
     }
 
     fn termination(
@@ -4802,12 +4838,18 @@ struct WorkerAdmission {
     deletion_stop_operation_id: Option<crate::execution::WorkerLifecycleOperationId>,
 }
 
+#[cfg(test)]
+type BeforeStopProof =
+    Box<dyn FnOnce(&RuntimeWorkerExecution, crate::execution::WorkerLifecycleOperationId) + Send>;
+
 /// Worker execution backend backed by real worker crate Workers.
 pub struct WorkerRuntimeExecutionBackend<F = ProfileRuntimeWorkerFactory> {
     #[cfg(test)]
     bridge_fault: Mutex<Option<crate::execution::RestoreTestGate<WorkerHandle>>>,
     #[cfg(test)]
     lost_submission_ack: Mutex<Option<submission_acceptance::LostSubmissionAck>>,
+    #[cfg(test)]
+    before_stop_proof: Mutex<Option<BeforeStopProof>>,
     backend_id: String,
     factory: Arc<F>,
     working_directory_materializer: Option<Arc<dyn WorkingDirectoryMaterializer>>,
@@ -4850,6 +4892,8 @@ where
             bridge_fault: Mutex::default(),
             #[cfg(test)]
             lost_submission_ack: Mutex::default(),
+            #[cfg(test)]
+            before_stop_proof: Mutex::default(),
             backend_id: DEFAULT_BACKEND_ID.to_string(),
             factory: Arc::new(factory),
             working_directory_materializer: None,
@@ -6514,6 +6558,12 @@ where
         if result.termination.is_none()
             && let Some(execution) = execution
         {
+            #[cfg(feature = "test-support")]
+            if !result.is_accepted() {
+                execution
+                    .tasks
+                    .report_failed_stop(&request.worker_ref, request.operation_id);
+            }
             result.termination = execution
                 .tasks
                 .termination(&request.worker_ref, request.operation_id);
@@ -6907,13 +6957,38 @@ where
                 return WorkerExecutionResult::errored(WorkerExecutionOperation::Stop, message);
             }
         }
+        // Capture the same operation's joined scope before committing
+        // deactivation. If proof cannot be read, keep the execution owner;
+        // removing it would turn a transient proof failure into lost evidence.
+        #[cfg(test)]
+        if let Some(operation_id) = operation_id {
+            let hook = self.before_stop_proof.lock().unwrap().take();
+            if let Some(hook) = hook {
+                hook(&execution, operation_id);
+            }
+        }
+        let termination = match operation_id {
+            Some(operation_id) => match execution.tasks.termination(worker_ref, operation_id) {
+                Some(proof) => Some(proof),
+                None => {
+                    return WorkerExecutionResult::errored(
+                        WorkerExecutionOperation::Stop,
+                        "actual scope termination is unproven; execution owner retained",
+                    );
+                }
+            },
+            None => None,
+        };
         // External consumers may retain a closed handle indefinitely. Weak
         // shared-state liveness is not evidence of a published execution.
         if let Err(message) = self
             .factory
             .deactivate_stopped_controller(worker_ref, &execution.handle)
         {
-            return WorkerExecutionResult::errored(WorkerExecutionOperation::Stop, message);
+            let mut result =
+                WorkerExecutionResult::errored(WorkerExecutionOperation::Stop, message);
+            result.termination = termination;
+            return result;
         }
 
         match self.workers.lock() {
@@ -6921,17 +6996,18 @@ where
                 workers.remove(worker_ref);
             }
             Err(_) => {
-                return WorkerExecutionResult::errored(
+                let mut result = WorkerExecutionResult::errored(
                     WorkerExecutionOperation::Stop,
                     "worker adapter registry lock is poisoned; cleanup commit remains retryable",
                 );
+                result.termination = termination;
+                return result;
             }
         }
         let mut result = startup_stop_result
             .unwrap_or_else(|| WorkerExecutionResult::accepted(WorkerExecutionOperation::Stop));
         result.outcome = crate::execution::WorkerExecutionOutcome::Accepted;
-        result.termination = operation_id
-            .and_then(|operation_id| execution.tasks.termination(worker_ref, operation_id));
+        result.termination = termination;
         result
     }
 }
@@ -10733,7 +10809,14 @@ mod tests {
         let aggregate_dir = root.join("workers").join(worker_ref.worker_id.to_string());
         let session_store = WorkerSessionStore::new(aggregate_dir.join("session")).unwrap();
         let store = WorkerAggregateStore::new(&aggregate_dir, &worker_name).unwrap();
-        let (saved, mut request) = saved_subjektiv_policy(root, &worker_ref);
+        let (mut saved, mut request) = saved_subjektiv_policy(root, &worker_ref);
+        // This fixture bypasses the launch model resolver by injecting an engine.
+        // Supply a fully pinned model, with non-default endpoint/window, so exact
+        // snapshot equality detects a change of execution authority on restore.
+        use agen::llm_client::scheme::{Scheme, anthropic::AnthropicScheme};
+        saved.model.base_url = Some("https://saved-model.invalid".into());
+        saved.model.context_window = Some(32_768);
+        saved.model.capability = Some(AnthropicScheme::new().default_capability());
         let client = MockClient::new(Vec::new());
         let mut engine =
             Engine::<_, agen::state::Mutable, worker::SessionHistoryMetadata>::new_annotated(
@@ -11324,6 +11407,73 @@ mod tests {
             .unwrap();
         (backend, request)
     }
+    // Pause just after installing the Shutdown waiter. The actual Controller
+    // runs independently; protocol observers can lag without losing admission.
+    #[test]
+    #[serial_test::serial(worker_allocation)]
+    #[cfg(feature = "http-server")]
+    fn shutdown_on_busy_event_stream_keeps_private_admission_and_joins() {
+        let root = tempfile::tempdir().unwrap();
+        let (backend, request) = profile_stop_fixture(root.path());
+        let execution = backend.workers.lock().unwrap()[&request.worker_ref].clone();
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        runtime.block_on(async {
+            let mut observer = execution.handle.subscribe();
+            let admission = execution.tasks.request_shutdown(
+                &execution.handle,
+                &execution.shutdown_requested,
+                Duration::from_secs(5),
+            );
+            tokio::pin!(admission);
+            // On this single thread the spawned send cannot run until we yield.
+            tokio::select! {
+                biased;
+                result = &mut admission => panic!("unexpected early admission: {result:?}"),
+                _ = std::future::ready(()) => {}
+            }
+            assert!(execution.shutdown_requested.load(Ordering::Acquire));
+            for _ in 0..512 {
+                execution
+                    .handle
+                    .publish_alert(protocol::Alert {
+                        id: None,
+                        position: None,
+                        level: protocol::AlertLevel::Warn,
+                        source: protocol::AlertSource::Worker,
+                        message: "unrelated".into(),
+                        timestamp_ms: 1,
+                    })
+                    .unwrap();
+            }
+            assert!(matches!(
+                observer.try_recv(),
+                Err(tokio::sync::broadcast::error::TryRecvError::Lagged(_))
+            ));
+            let result = admission.await;
+            execution
+                .tasks
+                .confirm_shutdown_and_join(&execution.shutdown)
+                .await
+                .unwrap();
+            assert!(
+                result.is_ok(),
+                "real shutdown completed but admission was lost: {result:?}"
+            );
+            let proof = execution
+                .tasks
+                .termination(&request.worker_ref, request.operation_id)
+                .unwrap();
+            assert!(proof.confirms_scope_shutdown(&request.worker_ref, request.operation_id));
+            assert_eq!(
+                proof.shutdown_command_id,
+                Some(execution.handle.shared_state.snapshot().last_command_id)
+            );
+        });
+        assert!(backend.stop_worker(&request.worker_ref).is_accepted());
+    }
 
     // Queue a real Cancel first so the exact generated Shutdown ID is either
     // already used by another kind (Conflict) or below the Controller floor.
@@ -11352,7 +11502,6 @@ mod tests {
                 }
             }
         }).await.unwrap();
-        let events = execution.handle.subscribe();
         let handle = execution.handle.clone();
         *execution.tasks.shutdown_admission.lock().await = Some(RuntimeShutdownAdmission {
             command_id: command.command_id,
@@ -11361,11 +11510,10 @@ mod tests {
                     release.await.map_err(|error| error.to_string())?;
                 }
                 handle
-                    .send(Method::Shutdown { command })
+                    .send_command(Method::Shutdown { command })
                     .await
                     .map_err(|error| error.to_string())
             })),
-            events,
             acknowledgement: None,
             uncertainty: None,
         });
@@ -11478,33 +11626,18 @@ mod tests {
         assert!(execution.tasks.tasks.lock().unwrap().is_empty());
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn shutdown_ack_timeout_then_late_rejection_keeps_exact_receiver() {
-        let (events, receiver) = tokio::sync::broadcast::channel(4);
+        let (reply, receiver) = tokio::sync::oneshot::channel();
         let mut pending = RuntimeShutdownAdmission {
             command_id: 37,
-            send: None,
-            events: receiver,
+            send: Some(tokio::spawn(async move {
+                receiver.await.map_err(|e| e.to_string())
+            })),
             acknowledgement: None,
             uncertainty: None,
         };
-        // Correlation filtering belongs to this receiver boundary. Inject
-        // mismatches only through its local channel, never a public Worker API.
-        for (command_id, command) in [
-            (38, protocol::WorkerCommandKind::Shutdown),
-            (37, protocol::WorkerCommandKind::Cancel),
-        ] {
-            events
-                .send(Event::CommandAcknowledged {
-                    acknowledgement: protocol::WorkerCommandAcknowledgement {
-                        command_id,
-                        command,
-                        disposition: protocol::WorkerCommandDisposition::Accepted,
-                        state: protocol::WorkerStateSnapshot::initial(),
-                    },
-                })
-                .unwrap();
-        }
+        let task = pending.send.as_ref().unwrap().id();
         assert!(
             pending
                 .wait(Duration::from_millis(10))
@@ -11514,43 +11647,58 @@ mod tests {
         );
         assert!(pending.uncertainty.as_ref().unwrap().contains("timed out"));
         assert!(pending.acknowledgement.is_none());
-        assert_eq!(pending.command_id, 37);
+        assert_eq!(pending.send.as_ref().unwrap().id(), task);
         let acknowledgement = protocol::WorkerCommandAcknowledgement {
             command_id: 37,
             command: protocol::WorkerCommandKind::Shutdown,
             disposition: protocol::WorkerCommandDisposition::StaleCommandId,
             state: protocol::WorkerStateSnapshot::initial(),
         };
-        events
-            .send(Event::CommandAcknowledged {
-                acknowledgement: acknowledgement.clone(),
-            })
-            .unwrap();
+        reply.send(acknowledgement.clone()).unwrap();
         pending.wait(Duration::from_secs(1)).await.unwrap();
         assert_eq!(pending.acknowledgement, Some(acknowledgement));
+        assert!(pending.uncertainty.is_none());
     }
 
     #[tokio::test]
     async fn shutdown_ack_lag_and_closed_retain_correlated_unknown_evidence() {
-        let (events, receiver) = tokio::sync::broadcast::channel(1);
-        let mut pending = RuntimeShutdownAdmission {
-            command_id: 38,
-            send: None,
-            events: receiver,
-            acknowledgement: None,
-            uncertainty: None,
-        };
-        for _ in 0..2 {
-            events.send(Event::Shutdown).unwrap();
+        // A missing or mismatched private response is still unknown, even if
+        // a later caller waits again. Broadcast lag is covered on a real endpoint.
+        for response in [
+            None,
+            Some((39, protocol::WorkerCommandKind::Shutdown)),
+            Some((38, protocol::WorkerCommandKind::Cancel)),
+        ] {
+            let (reply, receiver) = tokio::sync::oneshot::channel();
+            let mut pending = RuntimeShutdownAdmission {
+                command_id: 38,
+                send: Some(tokio::spawn(async move {
+                    receiver.await.map_err(|e| e.to_string())
+                })),
+                acknowledgement: None,
+                uncertainty: None,
+            };
+            if let Some((command_id, command)) = response {
+                reply
+                    .send(protocol::WorkerCommandAcknowledgement {
+                        command_id,
+                        command,
+                        disposition: protocol::WorkerCommandDisposition::Accepted,
+                        state: protocol::WorkerStateSnapshot::initial(),
+                    })
+                    .unwrap();
+            } else {
+                drop(reply);
+            }
+            let error = pending.wait(Duration::from_secs(1)).await.unwrap_err();
+            assert_eq!(
+                pending.wait(Duration::from_secs(1)).await.unwrap_err(),
+                error
+            );
+            assert_eq!(pending.command_id, 38);
+            assert_eq!(pending.uncertainty, Some(error));
+            assert!(pending.acknowledgement.is_none());
         }
-        assert!(pending.wait(Duration::from_secs(1)).await.is_err());
-        assert!(pending.uncertainty.is_some());
-        assert!(pending.acknowledgement.is_none());
-        drop(events);
-        assert!(pending.wait(Duration::from_secs(1)).await.is_err());
-        assert_eq!(pending.command_id, 38);
-        assert!(pending.uncertainty.is_some());
-        assert!(pending.acknowledgement.is_none());
     }
 
     #[test]
@@ -15111,6 +15259,275 @@ mod tests {
             runtime.execution_termination(&worker.worker_ref).unwrap(),
             Some(termination.clone())
         );
+    }
+
+    struct StopDeactivationProbe {
+        inner: MockFactory,
+        admission: Mutex<Option<Arc<tokio::sync::Mutex<Option<RuntimeShutdownAdmission>>>>>,
+        held: Mutex<Option<tokio::sync::OwnedMutexGuard<Option<RuntimeShutdownAdmission>>>>,
+        fail_while_holding_admission: bool,
+        deactivation_calls: AtomicUsize,
+        reconciliation_calls: AtomicUsize,
+    }
+
+    #[async_trait]
+    impl RuntimeWorkerFactory for StopDeactivationProbe {
+        async fn spawn_controller(
+            &self,
+            request: WorkerExecutionSpawnRequest,
+        ) -> Result<RuntimeWorkerController, RuntimeRestoreFailure> {
+            self.inner.spawn_controller(request).await
+        }
+
+        async fn prepare_restore(
+            &self,
+            request: WorkerExecutionRestoreRequest,
+        ) -> Result<Box<dyn RuntimeRestoreCandidate>, RuntimeRestoreFailure> {
+            self.inner.prepare_restore(request).await
+        }
+
+        fn deactivate_stopped_controller(
+            &self,
+            _worker_ref: &WorkerRef,
+            _handle: &WorkerHandle,
+        ) -> Result<(), String> {
+            self.deactivation_calls.fetch_add(1, Ordering::SeqCst);
+            if let Some(admission) = self.admission.lock().unwrap().take() {
+                // The real scope is joined, but the outer read cannot reacquire admission.
+                *self.held.lock().unwrap() = Some(admission.try_lock_owned().unwrap());
+                if self.fail_while_holding_admission {
+                    return Err("injected Controller deactivation failure".into());
+                }
+            }
+            Ok(())
+        }
+
+        async fn reconcile_stopped_worker(&self, _: &WorkerRef) -> Result<(), String> {
+            self.reconciliation_calls.fetch_add(1, Ordering::SeqCst);
+            Ok(())
+        }
+    }
+
+    fn joined_stop_fixture(
+        root: &Path,
+        fail_while_holding_admission: bool,
+    ) -> (
+        Arc<WorkerRuntimeExecutionBackend<StopDeactivationProbe>>,
+        EmbeddedRuntime,
+        WorkerRef,
+    ) {
+        let factory = StopDeactivationProbe {
+            inner: MockFactory {
+                client: MockClient::new(vec![]),
+                runtime_base: PathBuf::from(root.file_name().unwrap()).join("controllers"),
+                cwd: fs::canonicalize(root).unwrap(),
+                store_dir: root.join("sessions"),
+                worker_metadata_dir: root.join("metadata"),
+                observed_cwds: Arc::default(),
+                observed_workspace_clients: Arc::default(),
+            },
+            admission: Mutex::new(None),
+            held: Mutex::new(None),
+            fail_while_holding_admission,
+            deactivation_calls: AtomicUsize::new(0),
+            reconciliation_calls: AtomicUsize::new(0),
+        };
+        let backend = Arc::new(WorkerRuntimeExecutionBackend::new(factory).unwrap());
+        let runtime =
+            EmbeddedRuntime::with_execution_backend(RuntimeOptions::default(), backend.clone())
+                .unwrap();
+        runtime.store_config_bundle(test_bundle()).unwrap();
+        let worker = runtime
+            .create_worker(create_request("joined proof"))
+            .unwrap();
+        (backend, runtime, worker.worker_ref)
+    }
+
+    #[test]
+    fn stop_retains_exact_joined_proof_before_deactivating_controller() {
+        require_restore_test_environment();
+        let root = tempfile::tempdir_in(".").unwrap();
+        let (backend, runtime, worker_ref) = joined_stop_fixture(root.path(), false);
+        let execution = backend.workers.lock().unwrap()[&worker_ref].clone();
+        *backend.factory.admission.lock().unwrap() =
+            Some(execution.tasks.shutdown_admission.clone());
+        let stopped = runtime.stop_worker(&worker_ref, None);
+        let held = backend.factory.held.lock().unwrap().take();
+        assert!(
+            held.is_some(),
+            "deactivation must run with the observation held"
+        );
+        let stopped = stopped.expect("clean joined Stop must not lose proof in deactivation");
+        let proof = runtime.execution_termination(&worker_ref).unwrap().unwrap();
+        assert_eq!(
+            stopped.lifecycle,
+            crate::catalog::WorkerLifecycleState::Stopped
+        );
+        let receipts = backend.completed_stops.lock().unwrap();
+        let receipt = &receipts[&worker_ref];
+        assert_eq!(receipt, &proof);
+        assert!(proof.confirms_scope_shutdown(&worker_ref, receipt.stop_operation_id));
+        assert_eq!(proof.execution_id, execution.tasks.execution_id);
+        assert!(proof.shutdown_command_id.is_some());
+        assert!(backend.workers.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn stop_without_readable_joined_proof_retains_controller_for_fresh_stop() {
+        use crate::catalog::WorkerLifecycleState;
+        use crate::execution::WorkerExecutionTerminationScope;
+        use protocol::control_failure::RuntimeControlCause;
+
+        require_restore_test_environment();
+        let root = tempfile::tempdir_in(".").unwrap();
+        let (backend, runtime, worker_ref) = joined_stop_fixture(root.path(), false);
+        let execution = backend.workers.lock().unwrap()[&worker_ref].clone();
+        // The queued guard outlives the inner proof read and the outer fallback.
+        let (send, guard) = mpsc::channel();
+        *backend.before_stop_proof.lock().unwrap() = Some(Box::new(move |joined, operation_id| {
+            assert!(joined.handle.protocol_is_closed());
+            assert!(joined.tasks.tasks.lock().unwrap().is_empty());
+            let held = joined
+                .tasks
+                .shutdown_admission
+                .clone()
+                .try_lock_owned()
+                .unwrap();
+            send.send((operation_id, held)).unwrap();
+        }));
+
+        let error = runtime.stop_worker(&worker_ref, None).unwrap_err();
+        let (failed_operation, held) = guard.try_recv().expect("guard acquired after join");
+        assert_eq!(
+            error.control_cause(),
+            RuntimeControlCause::ExecutionRejected
+        );
+        let result = error.execution_result().unwrap();
+        assert!(result.termination.is_none());
+        assert!(result.execution_id.is_none());
+        assert!(
+            result
+                .message_or_default()
+                .contains("scope termination is unproven")
+        );
+        assert!(
+            runtime
+                .execution_termination(&worker_ref)
+                .unwrap()
+                .is_none()
+        );
+        assert!(backend.termination_receipt(&worker_ref).unwrap().is_none());
+        assert_ne!(
+            runtime.worker_detail(&worker_ref).unwrap().lifecycle,
+            WorkerLifecycleState::Stopped
+        );
+        assert_eq!(backend.factory.deactivation_calls.load(Ordering::SeqCst), 0);
+        let retained = backend.workers.lock().unwrap()[&worker_ref].clone();
+        assert_eq!(retained.tasks.execution_id, execution.tasks.execution_id);
+        assert!(Arc::ptr_eq(
+            &retained.handle.shared_state,
+            &execution.handle.shared_state
+        ));
+
+        let shutdown_command = held.as_ref().unwrap().command_id;
+        drop(held);
+        let stopped = runtime.stop_worker(&worker_ref, None).unwrap();
+        let proof = runtime.execution_termination(&worker_ref).unwrap().unwrap();
+        assert_eq!(stopped.lifecycle, WorkerLifecycleState::Stopped);
+        assert_ne!(proof.stop_operation_id, failed_operation);
+        assert_eq!(proof.scope, WorkerExecutionTerminationScope::Controller);
+        assert_eq!(proof.execution_id, execution.tasks.execution_id);
+        assert_eq!(proof.shutdown_command_id, Some(shutdown_command));
+        assert_eq!(
+            backend.termination_receipt(&worker_ref).unwrap(),
+            Some(proof)
+        );
+        assert_eq!(backend.factory.deactivation_calls.load(Ordering::SeqCst), 1);
+        assert!(backend.workers.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn stop_deactivation_failure_keeps_joined_proof_for_cleanup_only_retry() {
+        use crate::catalog::WorkerLifecycleState;
+        use crate::execution::WorkerExecutionTerminationScope;
+        use protocol::control_failure::RuntimeControlCause;
+
+        require_restore_test_environment();
+        let root = tempfile::tempdir_in(".").unwrap();
+        let (backend, runtime, worker_ref) = joined_stop_fixture(root.path(), true);
+        let execution = backend.workers.lock().unwrap()[&worker_ref].clone();
+        *backend.factory.admission.lock().unwrap() =
+            Some(execution.tasks.shutdown_admission.clone());
+
+        let error = runtime.stop_worker(&worker_ref, None).unwrap_err();
+        let held = backend
+            .factory
+            .held
+            .lock()
+            .unwrap()
+            .take()
+            .expect("deactivation held admission");
+        assert_eq!(
+            error.control_cause(),
+            RuntimeControlCause::StopTerminatedCleanupFailed
+        );
+        let result = error.execution_result().unwrap();
+        let proof = result
+            .termination
+            .as_ref()
+            .expect("proof captured before deactivation");
+        assert_eq!(proof.scope, WorkerExecutionTerminationScope::Controller);
+        assert_eq!(proof.execution_id, execution.tasks.execution_id);
+        assert_eq!(
+            proof.shutdown_command_id,
+            Some(held.as_ref().unwrap().command_id)
+        );
+        assert!(
+            execution
+                .tasks
+                .termination(&worker_ref, proof.stop_operation_id)
+                .is_none()
+        );
+        assert_eq!(
+            runtime.execution_termination(&worker_ref).unwrap().as_ref(),
+            Some(proof)
+        );
+        assert_eq!(
+            runtime.worker_detail(&worker_ref).unwrap().lifecycle,
+            WorkerLifecycleState::Stopped
+        );
+        assert_eq!(backend.factory.deactivation_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(
+            backend.factory.reconciliation_calls.load(Ordering::SeqCst),
+            0
+        );
+        let retained = backend.workers.lock().unwrap()[&worker_ref].clone();
+        assert_eq!(retained.tasks.execution_id, execution.tasks.execution_id);
+        assert!(Arc::ptr_eq(
+            &retained.handle.shared_state,
+            &execution.handle.shared_state
+        ));
+
+        drop(held);
+        let last_command_id = execution.handle.shared_state.snapshot().last_command_id;
+        let stopped = runtime.stop_worker(&worker_ref, None).unwrap();
+        assert_eq!(stopped.lifecycle, WorkerLifecycleState::Stopped);
+        assert_eq!(
+            runtime.execution_termination(&worker_ref).unwrap().as_ref(),
+            Some(proof)
+        );
+        assert_eq!(
+            execution.handle.shared_state.snapshot().last_command_id,
+            last_command_id
+        );
+        // A new adapter Stop would create its own completed receipt.
+        assert!(backend.completed_stops.lock().unwrap().is_empty());
+        assert_eq!(backend.factory.deactivation_calls.load(Ordering::SeqCst), 2);
+        assert_eq!(
+            backend.factory.reconciliation_calls.load(Ordering::SeqCst),
+            1
+        );
+        assert!(backend.workers.lock().unwrap().is_empty());
     }
 
     fn core_filesystem_tool_names() -> BTreeSet<&'static str> {

@@ -63,6 +63,36 @@ fn sql(store: &SubjektivStore, sql: &str) {
 }
 
 #[test]
+fn history_seed_checks_membership_and_rolls_back_conflicting_operations() {
+    let temp = tempfile::tempdir().unwrap();
+    let (_manager, _scope, store) = open_store(temp.path(), "workspace-a");
+    let subject = store.create_subject(role()).unwrap().id;
+    let c = create(&store, "alice", &subject, "create");
+    let history = [user("one", "first"), user("two", "second")];
+    assert!(matches!(
+        store.seed_chat_history_for_test("bob", &c.id, &history),
+        Err(ChatError::ConversationNotFound)
+    ));
+    let conflict = [user("one", "first"), user("one", "conflict")];
+    assert!(matches!(
+        store.seed_chat_history_for_test("alice", &c.id, &conflict),
+        Err(ChatError::OperationConflict(_))
+    ));
+    assert!(page(&store, &c).messages.is_empty());
+    let saved = store
+        .seed_chat_history_for_test("alice", &c.id, &history)
+        .unwrap();
+    assert_eq!(saved.len(), 2);
+    for (request, expected) in history.iter().zip(&saved) {
+        let replay = store
+            .chat_append_user_message("alice", &c.id, request)
+            .unwrap();
+        assert_eq!(&replay, expected);
+    }
+    assert_eq!(page(&store, &c).messages, saved);
+}
+
+#[test]
 fn membership_and_workspace_isolation_cover_reads_writes_and_replay() {
     let temp = tempfile::tempdir().unwrap();
     let (_manager, _scope, store) = open_store(temp.path(), "workspace-a");

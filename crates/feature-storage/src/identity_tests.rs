@@ -327,7 +327,14 @@ fn reserved_adoption_reconciles_at_each_real_identity_commit_boundary() {
         let expected = {
             let _lease = lifecycle.lock(true).unwrap();
             let binding = lifecycle
-                .reserve(SCOPE, FEATURE, &path, REQUEST, "adopt", EVIDENCE)
+                .reserve(
+                    SCOPE,
+                    FEATURE,
+                    owner::ReservationPath::new(&path),
+                    REQUEST,
+                    "adopt",
+                    EVIDENCE,
+                )
                 .unwrap();
             let mut connection =
                 Connection::open_with_flags(&path, OpenFlags::SQLITE_OPEN_READ_WRITE).unwrap();
@@ -405,7 +412,14 @@ fn owner_completion_sqlite_failure_reconciles_the_already_committed_identity() {
         let _lease = lifecycle.lock(true).unwrap();
         assert!(lifecycle.lookup(SCOPE, FEATURE).unwrap().is_none());
         lifecycle
-            .reserve(SCOPE, FEATURE, &path, REQUEST, "adopt", EVIDENCE)
+            .reserve(
+                SCOPE,
+                FEATURE,
+                owner::ReservationPath::new(&path),
+                REQUEST,
+                "adopt",
+                EVIDENCE,
+            )
             .unwrap();
         let catalog = Connection::open(temp.path().join(".owner.sqlite")).unwrap();
         catalog
@@ -921,6 +935,11 @@ fn review_r1_response_loss_after_publication_reconciles_the_saved_physical_ident
     assert_eq!(values(&database), ["committed-copy"]);
 }
 
+// A concurrent child can temporarily inherit another test's locked file
+// description until exec closes it. Exclude only spawn from the short guard
+// release assertion; keep the actual child/parent lock contention concurrent.
+static SPAWN_WINDOW: Mutex<()> = Mutex::new(());
+
 struct ChildGuard(Child);
 
 impl ChildGuard {
@@ -929,6 +948,7 @@ impl ChildGuard {
     }
 
     fn start_action(root: &Path, signals: &Path, snapshot: Option<&Path>) -> Self {
+        let _spawn = SPAWN_WINDOW.lock().unwrap();
         Self(
             Command::new(std::env::current_exe().unwrap())
                 .args([
@@ -1220,6 +1240,7 @@ fn published_scope_erasure_or_unfinished_lifecycle_is_not_lost_on_owner_upgrade(
 
 #[test]
 fn explicit_guard_pins_short_decision_without_holding_connection_or_sqlite_transaction() {
+    let _no_spawn = SPAWN_WINDOW.lock().unwrap();
     let temp = tempfile::tempdir().unwrap();
     let (manager, registration) = registered(temp.path());
     let scope = manager.scope(SCOPE).unwrap();
@@ -1340,4 +1361,67 @@ fn query_reader_reenters_native_authority_without_writes_or_writer_escalation() 
         ["committed", "pending"],
         "a reader is not a frozen policy receipt"
     );
+}
+
+#[test]
+fn deletion_fence_overrides_current_receipt_before_and_after_consumer_access() {
+    let temp = tempfile::tempdir().unwrap();
+    let (manager, registration) = registered(temp.path());
+    let scoped = manager.scope(SCOPE).unwrap();
+    let database = scoped.open(&registration).unwrap();
+    let catalog = Connection::open(temp.path().join(".owner.sqlite")).unwrap();
+    // Inject an out-of-band change behind the lease. The post-check must not
+    // reuse a pre-operation result, even though the receipt still matches.
+    let result = database.with_connection(|_| {
+        catalog.execute("INSERT INTO storage_deletions(scope) VALUES (?1)", [SCOPE])?;
+        Ok(())
+    });
+    assert!(matches!(
+        result,
+        Err(FeatureStorageError::OutcomeUnknown { .. })
+    ));
+    assert!(matches!(
+        database.with_connection(|_| -> Result<()> { panic!("fenced consumer entered") }),
+        Err(FeatureStorageError::ScopeMaintenance(_))
+    ));
+}
+
+#[test]
+fn consumer_rechecks_owner_receipt_and_catalog_path_after_success() {
+    for replace in [false, true] {
+        let temp = tempfile::tempdir().unwrap();
+        let (manager, registration) = registered(temp.path());
+        let database = manager.scope(SCOPE).unwrap().open(&registration).unwrap();
+        let path = temp.path().join(".owner.sqlite");
+        let result = database.with_connection(|_| {
+            // Model an out-of-band change during the consumer. A different
+            // inode must fail even if the still-open catalog looks valid.
+            if replace {
+                fs::rename(&path, temp.path().join("previous.sqlite"))?;
+                fs::File::create(&path)?;
+            } else {
+                let catalog = Connection::open(&path)?;
+                assert_eq!(
+                    catalog.execute(
+                        "UPDATE storage_requests SET current=0 WHERE scope=?1 AND feature=?2",
+                        params![SCOPE, FEATURE]
+                    )?,
+                    1
+                );
+            }
+            Ok(())
+        });
+        let Err(FeatureStorageError::OutcomeUnknown { identity, detail }) = result else {
+            panic!("unexpected result: {result:?}")
+        };
+        assert_eq!(&identity, database.identity());
+        assert!(
+            detail.contains(if replace {
+                "owner catalog was replaced"
+            } else {
+                "no completed ownership record"
+            }),
+            "{detail}"
+        );
+    }
 }

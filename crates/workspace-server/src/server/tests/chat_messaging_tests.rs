@@ -832,23 +832,18 @@ async fn messaging_latest_history_then_older_pages_and_live_catchup_share_saved_
     let f = Fixture::new().await;
     let c = conversation(&f, &f.subject, "latest-history").await;
     let store = open_subjektiv_store(&f.api).unwrap();
-    let mut saved = Vec::new();
-    for i in 0..203 {
-        saved.push(
-            store
-                .chat_append_user_message(
-                    &c.participant_account_id,
-                    &c.id,
-                    &server_api::ChatUserMessageRequest {
-                        operation_id: format!("latest-{i}"),
-                        text: format!("message-{i}"),
-                        reply_to: None,
-                        work_ref: None,
-                    },
-                )
-                .unwrap(),
-        );
-    }
+    let history: Vec<_> = (0..203)
+        .map(|i| server_api::ChatUserMessageRequest {
+            operation_id: format!("latest-{i}"),
+            text: format!("message-{i}"),
+            reply_to: None,
+            work_ref: None,
+        })
+        .collect();
+    let saved = store
+        .seed_chat_history_for_test(&c.participant_account_id, &c.id, &history)
+        .unwrap();
+    assert_eq!(saved.len(), 203);
     let (url, _server) = socket_server(&f).await;
     let mut wire = Wire::connect(&url, &f.owner).await;
     wire.command(

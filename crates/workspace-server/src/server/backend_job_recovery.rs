@@ -47,6 +47,8 @@ pub(super) struct RecoveryOwners {
     #[cfg(test)]
     pub(super) cleanup_claimed_writer: tokio::sync::Notify,
     #[cfg(test)]
+    pub(super) cleanup_run_observations: Mutex<Option<tokio::sync::mpsc::Sender<bool>>>,
+    #[cfg(test)]
     pub(super) before_recovered_input_attestation: Mutex<Option<Box<dyn FnOnce() + Send>>>,
 }
 
@@ -641,21 +643,56 @@ impl WorkspaceApi {
                     drop(permit);
                 }
             }
-            if let Err(error) = api.run_backend_job_cleanup(expected.clone()).await {
-                crate::backend_job::observation::observe(
-                    &expected.job_id,
-                    &expected.attempt_id,
-                    "cleanup",
-                    &error,
-                );
-                #[cfg(test)]
-                api.backend_job_recovery.cleanup_stopped.notify_one();
+            match api.run_backend_job_cleanup(expected.clone()).await {
+                Ok(()) if !api.backend_job_recovery.stopping.load(Ordering::Acquire) => {
+                    // Wake the removal only after the exact Host writer lease has
+                    // returned, not from the result callback or completion write.
+                    if let Err(error) = api.wake_removal_after_journal_cleanup(&expected).await {
+                        crate::backend_job::observation::observe(
+                            &expected.job_id,
+                            &expected.attempt_id,
+                            "journal_removal_wakeup",
+                            &error,
+                        );
+                    }
+                }
+                Ok(()) => {}
+                Err(error) => {
+                    crate::backend_job::observation::observe(
+                        &expected.job_id,
+                        &expected.attempt_id,
+                        "cleanup",
+                        &error,
+                    );
+                    #[cfg(test)]
+                    api.backend_job_recovery.cleanup_stopped.notify_one();
+                }
             }
-            // run_backend_job_cleanup has actually returned and dropped its exact
-            // Host writer lease. Parent deletion must not mistake an earlier
-            // Completed row (or result callback) for that boundary.
         });
         true
+    }
+
+    async fn wake_removal_after_journal_cleanup(
+        &self,
+        expected: &BackendJobAttemptRecord,
+    ) -> Result<()> {
+        let api = self.clone();
+        let job_id = expected.job_id.clone();
+        let source = self
+            .host_executors
+            .host()?
+            .run(move || -> Result<_> {
+                Ok(api
+                    .store
+                    .get_backend_job(api.workspace_id(), &job_id)?
+                    .filter(|job| job.request.grants.subjektiv_journal.is_some())
+                    .and_then(|job| job.request.source_worker))
+            })
+            .await?;
+        if let Some(source) = source {
+            subjektiv_journal::wake_removal_for_worker(self, &source).await?;
+        }
+        Ok(())
     }
 
     pub(super) async fn run_backend_job_cleanup(

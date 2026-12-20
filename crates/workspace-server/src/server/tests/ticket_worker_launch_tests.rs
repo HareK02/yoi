@@ -434,13 +434,21 @@ impl LaunchFixture {
         );
     }
 
+    pub(super) async fn persistent_remote() -> Self {
+        Self::new_with_runtime_store(true, true).await
+    }
+
+    pub(super) fn runtime_id(&self) -> &str {
+        &self.runtime_id
+    }
+
     // Reuse the authenticated Runtime HTTP harness for Drive/source lifetime
     // assertions without duplicating its trust/bootstrap/listener lifecycle.
     pub(super) async fn with_source_workdir() -> (
         Self,
         worker_runtime::working_directory::WorkingDirectoryBinding,
     ) {
-        let fixture = Self::new_with_runtime_store(true, true).await;
+        let fixture = Self::persistent_remote().await;
         init_clean_git_workspace(fixture._temp.path());
         let (_, Json(created)) = create_workspace_working_directory(
             &fixture.api,
@@ -1253,7 +1261,15 @@ async fn mr_open_retains_source_before_first_review_and_observed_result() {
         assert_eq!(conn.query_row("SELECT count(*) FROM merge_request_thread_events WHERE merge_request_id=?1 AND kind IN ('review_requested','review')",[mr],|r|r.get::<_,i64>(0))?,0,"no review event mentions B");
         let (previous,current):(String,String)=conn.query_row("SELECT previous_subject_ref,subject_ref FROM merge_request_source_observations WHERE merge_request_id=?1 ORDER BY sequence DESC LIMIT 1",[mr],|r|Ok((r.get(0)?,r.get(1)?)))?;
         assert_eq!((previous,current),(source_a.clone(),source_b.clone()));
-        assert_eq!(conn.query_row("SELECT count(*) FROM notification_sources WHERE kind='mr_source_changed' AND json_extract(facts_json,'$.merge_request_id')=?1",[mr],|r|r.get::<_,i64>(0))?,2,"one source per logical recipient, not per read");
+        // Source changes notify the saved MR owner once for each linked Ticket,
+        // not the browser author, the caller of each read, or later owners.
+        let owner_operation: String = conn.query_row(
+            "SELECT operation_id FROM merge_request_thread_events WHERE merge_request_id=?1 AND kind='worker_assigned' ORDER BY sequence DESC LIMIT 1",
+            [mr], |r| r.get(0),
+        )?;
+        let mut sources = conn.prepare("SELECT ticket_id,role,mr_owner_operation_id,json_extract(facts_json,'$.runtime_id'),json_extract(facts_json,'$.worker_id') FROM notification_sources WHERE kind='mr_source_changed' AND json_extract(facts_json,'$.merge_request_id')=?1")?;
+        let actual = sources.query_map([mr], |r| Ok((r.get::<_, String>(0)?,r.get::<_, String>(1)?,r.get::<_, String>(2)?,r.get::<_, String>(3)?,r.get::<_, String>(4)?)))?.collect::<rusqlite::Result<Vec<_>>>()?;
+        assert_eq!(actual, vec![(ticket.id.to_string(), "mr_worker".into(), owner_operation, coder.runtime_id.clone(), coder.worker_id.clone())]);
         Ok(())
     }).unwrap();
     let result_path = format!(

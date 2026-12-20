@@ -1,7 +1,7 @@
 //! Durable Journal writer lifetime, issued only from the Host's body binding. Kernel leases
 //! and Runtime liveness do not end ownership. The immutable binding ID fences retained contexts
 //! even when the same Worker later reconnects. Hosts serialize release with body lifecycle and
-//! reconcile final committed history before calling release; this store checks saved effects.
+//! reconcile final committed history before ordinary release; this store checks saved effects.
 
 use super::*;
 use rusqlite::{Connection, OptionalExtension, params};
@@ -188,6 +188,25 @@ impl SubjektivStore {
     /// unchanged. Revocation and closing generations are atomic, so no retained Job
     /// can write after deletion even while Backend Job cleanup is being retried.
     pub fn release_removed_journal_body(&self, host: &JournalHostContext) -> JournalResult<()> {
+        self.revoke_journal_body_recording(host)
+    }
+
+    /// Explicitly abandon remaining recording before physical body removal, not a
+    /// completed Journal handoff. Under its lifecycle fence, the Host must already
+    /// have saved the user's discard approval, confirmed source ingress quiescence,
+    /// and confirmed that ALL Job effects have ended. This domain neither stops
+    /// execution nor infers termination from generation or writer state.
+    ///
+    /// Revokes the old body and closes all its generations atomically. Recorded
+    /// Journal content, source ranges, positions, checkpoints, Memory and Subject
+    /// remain unchanged; no erasure tombstone is created. Retrying is idempotent.
+    /// This does not declare recording, represented work or physical removal complete.
+    /// Pending Host recording owners and source-pin cleanup remain Host duties.
+    pub fn abandon_journal_body_recording(&self, host: &JournalHostContext) -> JournalResult<()> {
+        self.revoke_journal_body_recording(host)
+    }
+
+    fn revoke_journal_body_recording(&self, host: &JournalHostContext) -> JournalResult<()> {
         self.database.try_transaction(|tx| {
             super::store::check_session_host(self, tx, host)?;
             let attr = host.attribution.as_ref().expect("checked Session authority");

@@ -333,7 +333,7 @@ async fn offline_handle_can_pin_but_deleted_handle_cannot_mutate_or_connect() {
     let mut wrong_candidate = operation_cleanup_candidate(&identity);
     wrong_candidate.runtime_worker_id = "different-worker".into();
     assert!(matches!(
-        handle.delete_from_plan(&WorkerOperationContext::Backend, &wrong_candidate)
+        handle.delete_from_plan(&WorkerOperationContext::Backend, &wrong_candidate, false)
             .await.unwrap_err().error,
         Error::InvalidInput(message) if message.contains("resolved Worker")
     ));
@@ -389,7 +389,8 @@ async fn offline_handle_can_pin_but_deleted_handle_cannot_mutate_or_connect() {
         handle
             .delete_from_plan(
                 &WorkerOperationContext::Backend,
-                &operation_cleanup_candidate(&identity)
+                &operation_cleanup_candidate(&identity),
+                false,
             )
             .await
             .unwrap_err()
@@ -538,7 +539,7 @@ async fn worker_control_handle_rechecks_revoked_grants_for_each_operation() {
     ));
     assert!(matches!(
         handle
-            .delete_from_plan(&context, &operation_cleanup_candidate(&subject))
+            .delete_from_plan(&context, &operation_cleanup_candidate(&subject), false)
             .await
             .unwrap_err()
             .error,
@@ -911,6 +912,7 @@ async fn generic_management_aliases_cannot_bypass_worker_grants_or_target_bound_
                 worker_target_ids: Vec::new(),
                 workdir_target_ids: Vec::new(),
                 confirm_dirty_discard_target_ids: Vec::new(),
+                confirm_unrecorded_discard_target_ids: Vec::new(),
             },
         )
         .await
@@ -1230,6 +1232,7 @@ async fn browser_protocol_connection_and_cleanup_reject_cookie_origin_mismatch()
             worker_target_ids: Vec::new(),
             workdir_target_ids: Vec::new(),
             confirm_dirty_discard_target_ids: Vec::new(),
+            confirm_unrecorded_discard_target_ids: Vec::new(),
         },
         &context,
     )

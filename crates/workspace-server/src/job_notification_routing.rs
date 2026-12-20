@@ -193,6 +193,7 @@ pub(in crate::store) fn route(
         if !attempt.state.terminal() || source.delivery_id!=crate::backend_job::delivery_id(&source.job_id,&source.attempt_id) {
             return Err(Error::InvalidInput("Job notification requires its current committed result".into()));
         }
+        // Capture must pass the deletion trigger before replaying a saved decision.
         capture(&tx,workspace,&source.job_id,&source.attempt_id)?;
         let existing:Option<String>=tx.query_row("SELECT disposition FROM notification_decisions WHERE workspace_id=?1 AND delivery_id=?2",params![workspace,source.delivery_id],|r|r.get(0)).optional()?;
         if let Some(disposition)=existing {

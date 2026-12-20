@@ -313,3 +313,29 @@ Workerの認可fixture42行のうちTicket14行には、fixture修正後にも�
 原証拠は同Workdir `target/t921-bq-20261209/` の `preflight.json`、`prepare-{task,final}.json` とraw、`root-location.json`/`root-launch.txt`、`root.stdout`/`root.stderr`、`root-audit/{RESULT.md,evidence.json}`、`legacy55-result-join-v2.json`、`meaning-{execution,contracts}/{RESULT.md,evidence.json}`、`parent-evidence-audit.json`、`worker-diagnosis/{RESULT.md,evidence.json}`、`server-repair/`/`worker-repair/`/`api-repair/`、`repair-compile-launch.stderr`、`repair-separation.json`、保全patchにある。root実receiptは `root-location.json` が示す通常 `target/normal-tests/` に保持。ローカル限定で任意cloneからの可読を約束しない。存在しない `repair-compile-final.json`/回帰finalを実行証拠にしない。
 
 この記録候補は文書3fileだけなので、固定df5dの通常失敗runは**当時の条件の再利用**であり新実行ではない。旧root check/formatも履歴のまま、今回は再実行していない。新規確認は原raw/receipt/source/hash・意味集計と文書JSON/リンク/命名/差分の整合だけで、修理codeへ流用しない。新root/check/compile/局所test、任意E2E・UI描画変更/目視、新最適化実装はない。完全sourceの独立NO FLOW reviewと保存publicationはMRで追い、記録の承認を製品passや権限の事後許可と混同しない。T-921の全体失敗0、Server内部時間説明、全143意味レビューは引き続き未達である。
+
+## BR以降の対応（2026-12-16）
+
+**意味レビューは旧143 IDでR83/P9/U51（58.04%、残60）。** [BR報告](../t921-br-worker-20261209.md#意味レビューの有限追補)の16 ID中、新規は `standalone/host[test]` と `standalone/jobs[test]` のP→Rだけ。実接続・回収保証を残す判断で、BR-H1/J1は未実装。既Rの再読3件を加算しない。[同表のbrFollowup](inventory/review-coverage-bi.json)はBQ後に適用する。BSのWorker全件成功（MR seq3）は意味判断ではなく、CCのMR seq30も58.04%を残す。T-921 #211–237とGitにそれ以降のID別R増分の裏付けなし。旧Workerだけの記録・旧Workdirのrawは再照合しておらず、作業なしとも断定しない。
+
+### 採用履歴
+
+T-921の統合投稿番号とMR先頭8桁。各承認・公開sourceは `hare/develop` の `b8fb7529c` までのGit履歴に含まれる。途中案や局所検証の全体採用を意味しない。
+
+| 投稿 | MR / source | 採用範囲・留保 |
+|---|---|---|
+| #210 BR | `01a25bc1` / `bb5634923` | 統合後 `6b555d28b` 基点のWorker typed認可・fixture。BQのWorker66名中65成功、W66失敗。Server6/API4未実行。 |
+| #212 BS | `01a25c19` / `6080eb9f9` | 古いcheckoutをlive観測前に拒否。W66の厳密な非観測を維持、Worker 1639成功。 |
+| #215 BT–CC | `01a25c4a` / `f7675cce1` | Server/APIのschema・purge・enrollment修理。startup型消去とschema参照再利用は撤回。opt0部分検証の中断11 processは成功扱いしない。 |
+| #218 CM | `01a2631f` / `f3fe03b31` | Journal UTF-8入力の縮小。#217で不採用のCJ（121→101）とは別。#216のPlugin再open案も依頼だけでは採用に数えない。 |
+| #219 CN・#220 CP | `01a2634c` / `eb44e2c0d`、`01a263a6` / `0265286f2` | Runtime置換のactivation・永続receipt待ち、Subject Stopの同期とstale拒否。 |
+| #221 CT・#224 DA | `01a26411` / `ebab75a1d`、`01a26b83` / `24894fb56` | TypeScript生成と読取試験を分離。manual Completeの予約下で認可照会をreaderへ。 |
+| #229–231 | `01a27137` / `17ff8cebf`、`01a277af` / `63d9f320e`、`01a277fc` / `ead25364b` | 通知失敗時の観測、Web/UX PNG型・契約、共通診断gate。#232の単独39成功は通知修理の証明ではない。 |
+| #233・#235 | `01a27cce` / `d5e028623`、`01a27d42` / `b8fb7529c` | 通知順序競合・Job回収待ちを修理（過去timeoutとの因果未確定）。次に1 lookup内の所有DB二重openを解消。 |
+
+### 通常実行との照合
+
+#235 MR seq3（検証）/5（承認）/6（公開）と `target/history55/finalB.json` でB warmを特定。`inventoryCrosswalk` 記載のrunで `inventory.json` のbinary絶対パス→`build.stdout` のexecutable→`metadata.stdout` のpackageとtarget名・kindを結び、入口パスをGit treeと旧表に照合した。`yoi/yoi` はbinとlibを分ける。Rust旧138すべて一致、追加はCT `config-source/typescript_contract[test]` と#229 `protocol/notice_checkpoint[test]`（各U）。`summary.json` のdoc・Web 2・UX・toolも旧5 IDと一致。**145論理対象＝140 binary＋5。実行は429 shard＋5＝434成功**（inventoryRefで対応）。旧Rを現版へ移さない。
+
+- `deno task test` jobs12、B warmはRust 8921選択＝8863成功/0失敗/58 ignored、doc 13成功/21 ignored。任意E2E等は別。A `d5e028623` → Bの準備済みwallは761.543→763.295秒（実行759.158→760.898）。[RUST-X4の代表2件直列平均](../t921-catalog-20261216.md)は70.751→56.308秒だが全体短縮は未確認。doc再準備ありのB 924.067秒、#234のA 1142.957秒とは分ける。
+- [旧49 suite・55件](../t921-history55-20261216.md)はBQの76失敗とは別。Bでも同名51＋後継4（F06/07/10/53）＋補足18の計73名を `finalB.json` の選択名・stdout位置と照合し個別ok。**F01のcommit書込失敗伝播、F33の旧Stop Conflictの根因は未証明**。この追補は保存結果の照合で、新規実行ではない。

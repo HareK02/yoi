@@ -304,6 +304,7 @@ fn get_on_conn(conn: &Connection, workspace: &str, id: &str) -> Result<Option<Ru
         binding_id,
         binding_current,
         connection_test: None,
+        follow_up: None,
     }))
 }
 

@@ -1664,6 +1664,16 @@ mod tests {
         );
         let mut request = reserved.job.request.clone();
         request.job_id = "journal-retirement".into();
+        let source = RuntimeWorkerRef::new("runtime", "journal-source");
+        store.with_conn(|conn| {
+            conn.execute(
+                "INSERT INTO worker_registry (workspace_id, runtime_id, worker_id, display_name, retention_state, created_at, updated_at)
+                 VALUES ('workspace', ?1, ?2, 'Journal producer', 'pinned', ?3, ?3)",
+                params![source.runtime_id, source.worker_id, NOW],
+            )?;
+            Ok(())
+        }).unwrap();
+        request.source_worker = Some(source);
         request.serialization_key = Some(crate::backend_job::journal_serialization_key("journal"));
         request.grants.subjektiv_journal = Some(crate::backend_job::SubjektivJournalGrant {
             binding_id: "source-lifetime".into(),
