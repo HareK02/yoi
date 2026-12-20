@@ -1167,6 +1167,11 @@ impl WorkerController {
         // can emit typed lifecycle `Event`s (currently: compact progress).
         worker.attach_internal_worker_registry(spawned_registry.clone());
         worker.attach_working_event_tx(working_event_tx.clone());
+        if internal.is_some() {
+            worker
+                .sink()
+                .attach_internal_protocol(working_event_tx.clone());
+        }
 
         // === 1.5. Direct writer wiring ===
         //
@@ -4533,16 +4538,22 @@ mod tests {
                     assert_eq!(request.method, crate::worker::WorkspaceRequestMethod::Post);
                     let input: server_api::authorization::OperationAuthorizationRequest =
                         serde_json::from_str(request.body.as_deref().unwrap()).unwrap();
-                    assert!(matches!(
-                        input.operation.as_str(),
-                        "drive.capabilities" | "drive.root"
-                    ));
-                    assert_eq!(
-                        input.resource,
-                        server_api::authorization::PermissionResource::Workspace {
-                            workspace_id: "workspace-1".into()
+                    use server_api::authorization::PermissionResource;
+                    let expected_resource = match input.operation.as_str() {
+                        "drive.capabilities" | "drive.root" => PermissionResource::Workspace {
+                            workspace_id: "workspace-1".into(),
+                        },
+                        // WIP discovers write operations on the concrete root entry, not
+                        // from a workspace-wide capability or by dispatching mutations.
+                        "drive.create_folder" | "drive.create_text" | "drive.upload" => {
+                            PermissionResource::DriveEntry {
+                                workspace_id: "workspace-1".into(),
+                                node_id: "1".into(),
+                            }
                         }
-                    );
+                        operation => panic!("unexpected Drive authorization: {operation}"),
+                    };
+                    assert_eq!(input.resource, expected_resource);
                     self.operations.lock().unwrap().push(input.operation);
                     return Ok(crate::worker::WorkspaceResponse {
                         content_type: None,
@@ -4769,15 +4780,21 @@ mod tests {
                             assert_eq!(tree["children"], serde_json::Value::Null);
                         }
                     }
-                    if configured && !granted {
-                        assert!(
-                            operations
-                                .lock()
-                                .unwrap()
-                                .iter()
-                                .all(|operation| !operation.starts_with('/')),
-                            "denied access must not reach Drive provider"
-                        );
+                    if configured {
+                        let operations = operations.lock().unwrap();
+                        assert!(operations.iter().any(|op| op == "drive.root"));
+                        if !granted {
+                            assert!(
+                                operations.iter().all(|op| !op.starts_with('/')),
+                                "denied access must not reach Drive provider"
+                            );
+                        } else if mode == manifest::WorkerMode::Wip {
+                            for permission in
+                                ["drive.create_folder", "drive.create_text", "drive.upload"]
+                            {
+                                assert!(operations.iter().any(|op| op == permission));
+                            }
+                        }
                     }
                 }
             }

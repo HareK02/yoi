@@ -6665,7 +6665,7 @@ impl RemoteWorkerRuntime {
             .build()
             .map_err(|_| Failure::PreparationFailed)?;
         let receipt: RepositoryPublicationResult = self
-            .execute_json(prepared)
+            .execute_json(&self.http, prepared)
             .map_err(|_| Failure::ResponseUnavailable)?;
         if receipt.binding != request.binding {
             return Err(Failure::BindingMismatch);
@@ -6741,11 +6741,25 @@ impl RemoteWorkerRuntime {
     where
         T: DeserializeOwned + Send + 'static,
     {
+        self.send_json_with_client(&self.http, path, method, body, request)
+    }
+
+    fn send_json_with_client<T>(
+        &self,
+        client: &BlockingHttpClient,
+        path: &str,
+        method: &str,
+        body: &[u8],
+        request: RequestBuilder,
+    ) -> Result<T, RuntimeDiagnostic>
+    where
+        T: DeserializeOwned + Send + 'static,
+    {
         let request = self
             .authorize_json(path, method, body, request)?
             .build()
             .map_err(|err| remote_reqwest_diagnostic(&self.runtime_id, err))?;
-        self.execute_json(request)
+        self.execute_json(client, request)
     }
 
     fn authorize_json(
@@ -6790,12 +6804,16 @@ impl RemoteWorkerRuntime {
         )
     }
 
-    fn execute_json<T>(&self, request: reqwest::blocking::Request) -> Result<T, RuntimeDiagnostic>
+    fn execute_json<T>(
+        &self,
+        client: &BlockingHttpClient,
+        request: reqwest::blocking::Request,
+    ) -> Result<T, RuntimeDiagnostic>
     where
         T: DeserializeOwned + Send + 'static,
     {
         let runtime_id = self.runtime_id.clone();
-        let http = self.http.clone();
+        let http = client.clone();
         run_blocking_http(move || {
             let response = http
                 .execute(request)
@@ -7856,7 +7874,9 @@ impl WorkspaceWorkerRuntime for RemoteWorkerRuntime {
             return unconfirmed_workdir_session_cleanup(error);
         }
         let path = format!("/v1/working-directories/{working_directory_id}");
-        match self.send_json::<RuntimeHttpWorkingDirectoryResponse>(
+        // Client defaults apply at execution, not at RequestBuilder creation.
+        match self.send_json_with_client::<RuntimeHttpWorkingDirectoryResponse>(
+            &self.workdir_cleanup_http,
             &path,
             "DELETE",
             &[],

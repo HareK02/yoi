@@ -3,6 +3,8 @@
 //! Controller, grants, SQLite, Session and Workdir effects are real. Only the
 //! external model is scripted/gated; the shared RAII harness owns all resources.
 use super::*;
+#[path = "subject_ticket_connected_tests.rs"]
+mod subject_tools;
 use agen::llm_client::{
     event::{Event, StopReason},
     types::Item,
@@ -271,9 +273,15 @@ impl agen::llm_client::LlmClient for DelegationModel {
                 // Business notifications are private context, not a new chat request
                 // or permission to advance the scripted consumer's decision.
                 Some(done())
-            } else if ticket.is_some() && phase == 0 && output(&request, "ticket-current").is_none()
-            {
-                Some(call("ticket-current", "ShowTicket", json!({"id":ticket})))
+            } else if phase == 0 {
+                subject_tools::assert_restricted_tools(&request);
+                if let Some(input) = subject_tools::workdir_read_probe(&request) {
+                    Some(call(subject_tools::WORKDIR_READ_PROBE, "Read", input))
+                } else if ticket.is_some() && output(&request, "ticket-current").is_none() {
+                    Some(call("ticket-current", "ShowTicket", json!({"id":ticket})))
+                } else {
+                    None
+                }
             } else if ticket.is_some() && phase == 4 {
                 // Involvement, connection authority and actual work input are
                 // separate public operations. None implies the next effect.
@@ -522,13 +530,7 @@ impl agen::llm_client::LlmClient for DelegationModel {
                 _ => panic!("unexpected background model phase {phase}"),
             }
         } else {
-            assert!(
-                !request.tools.iter().any(|tool| matches!(
-                    tool.name.as_str(),
-                    "Bash" | "Read" | "Write" | "Edit" | "SubWorkerSpawn"
-                )),
-                "actual async-chat must stay restricted"
-            );
+            subject_tools::assert_restricted_tools(&request);
             let phase = self.body_phase.fetch_add(1, Ordering::SeqCst);
             match phase {
                 0 => call(

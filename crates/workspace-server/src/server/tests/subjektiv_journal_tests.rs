@@ -1051,25 +1051,8 @@ fn message(text: &str) -> session_store::LoggedItem {
 pub(super) async fn model_supply_job_fixture(
     missing_origin: bool,
 ) -> (tempfile::TempDir, WorkspaceApi, BackendJobReservation) {
-    let fixture = if missing_origin {
-        RuntimeFixture::with_history_and_origin(
-            vec![session_store::LoggedHistoryEntry {
-                item: message(SOURCE_SENTINEL),
-                metadata: session_store::LoggedSessionHistoryMetadata {
-                    input_metadata: None,
-                    entry_id: session_store::LoggedSessionHistoryEntryId(
-                        "historical-source".into(),
-                    ),
-                    origin: session_store::LoggedSessionHistoryOrigin::LocalHumanInput,
-                    derivation: None,
-                },
-            }],
-            false,
-        )
-        .await
-    } else {
-        RuntimeFixture::new().await
-    };
+    let fixture =
+        RuntimeFixture::with_history_and_job(RuntimeFixture::single_source(), missing_origin).await;
     let reservation = if missing_origin {
         fixture.reserved
     } else {
@@ -1078,9 +1061,107 @@ pub(super) async fn model_supply_job_fixture(
     (fixture.dir, fixture.api, reservation)
 }
 
+// Supply reads an immutable pre-provenance Job and its already bound attempt.
+// Insert that historical shape in the isolated fixture DB before any read. Do
+// not call modern admission, alter an admitted request, or disable its fences.
+fn seed_dispatched_job_without_frozen_origin(
+    api: &WorkspaceApi,
+    store: &SqliteWorkspaceStore,
+    request: &BackendJobRequest,
+) -> BackendJobReservation {
+    assert!(request.source_worker.is_none());
+    let now = Utc::now();
+    let deadline = (now + chrono::Duration::minutes(5)).to_rfc3339();
+    let now = now.to_rfc3339();
+    let target = spawn_ticket_check_source(api, "historical-journal-model");
+    let id = &request.job_id;
+    let attempt_id = crate::backend_job::attempt_id(id, 1);
+    let input_digest = request.input_digest().unwrap();
+    let serialized = serde_json::to_string(request).unwrap();
+    let fingerprint = request.fingerprint().unwrap();
+    store.with_conn_mut(|connection| {
+        let tx = connection.transaction()?;
+        tx.execute(
+            "INSERT INTO backend_jobs (workspace_id, job_id, purpose, input_digest, input_ref, request_json, intent_fingerprint, state, current_attempt, created_at, updated_at, resource_key)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, 'pending', 1, ?8, ?8, ?9)",
+            rusqlite::params![TEST_WORKSPACE_ID, id, request.purpose, input_digest, request.input_ref, serialized, fingerprint, now, request.resource_key()],
+        )?;
+        tx.execute(
+            "INSERT INTO backend_job_attempts (workspace_id, job_id, attempt_id, attempt, input_digest, state, runtime_id, worker_id, deadline_at, dispatched_at, created_at, updated_at)
+             VALUES (?1, ?2, ?3, 1, ?4, 'dispatched', ?5, ?6, ?7, ?8, ?8, ?8)",
+            rusqlite::params![TEST_WORKSPACE_ID, id, attempt_id, input_digest, target.runtime_id, target.worker_id, deadline, now],
+        )?;
+        tx.commit()?;
+        Ok(())
+    }).unwrap();
+    let job = store
+        .get_backend_job(TEST_WORKSPACE_ID, id)
+        .unwrap()
+        .unwrap();
+    assert_eq!(&job.request, request);
+    let attempt = store
+        .get_backend_job_attempt(TEST_WORKSPACE_ID, id, &attempt_id)
+        .unwrap()
+        .unwrap();
+    assert_eq!(attempt.worker, Some(target));
+    assert_eq!(attempt.state, BackendJobAttemptState::Dispatched);
+    assert_eq!(attempt.input_digest, job.input_digest);
+    BackendJobReservation {
+        job,
+        attempt,
+        replayed: false,
+        resource_reused: false,
+    }
+}
+
+#[tokio::test]
+async fn new_journal_reservation_without_source_is_denied_before_ledger_write() {
+    let f = RuntimeFixture::new().await;
+    let now = Utc::now().to_rfc3339();
+    let mut no_source = f.request.clone();
+    no_source.job_id = "new-journal-without-source".into();
+    no_source.source_worker = None;
+    let error = f
+        .job_store
+        .reserve_backend_job(TEST_WORKSPACE_ID, &no_source, &now)
+        .unwrap_err();
+    assert!(
+        matches!(error, crate::Error::WorkspacePermissionDenied(ref reason)
+        if reason.contains("source provenance is missing")),
+        "{error:?}"
+    );
+    assert!(
+        f.job_store
+            .get_backend_job(TEST_WORKSPACE_ID, &no_source.job_id)
+            .unwrap()
+            .is_none()
+    );
+    assert!(
+        f.job_store
+            .get_backend_job_attempt(
+                TEST_WORKSPACE_ID,
+                &no_source.job_id,
+                &crate::backend_job::attempt_id(&no_source.job_id, 1),
+            )
+            .unwrap()
+            .is_none()
+    );
+    assert_eq!(
+        f.job_store
+            .get_backend_job(TEST_WORKSPACE_ID, &f.request.job_id)
+            .unwrap()
+            .unwrap(),
+        f.reserved.job
+    );
+}
+
 impl RuntimeFixture {
     async fn new() -> Self {
-        Self::with_history(vec![session_store::LoggedHistoryEntry {
+        Self::with_history(Self::single_source()).await
+    }
+
+    fn single_source() -> Vec<session_store::LoggedHistoryEntry> {
+        vec![session_store::LoggedHistoryEntry {
             item: message(SOURCE_SENTINEL),
             metadata: session_store::LoggedSessionHistoryMetadata {
                 input_metadata: None,
@@ -1088,15 +1169,16 @@ impl RuntimeFixture {
                 origin: session_store::LoggedSessionHistoryOrigin::LocalHumanInput,
                 derivation: None,
             },
-        }])
-        .await
+        }]
     }
+
     async fn with_history(history: Vec<session_store::LoggedHistoryEntry>) -> Self {
-        Self::with_history_and_origin(history, true).await
+        Self::with_history_and_job(history, false).await
     }
-    async fn with_history_and_origin(
+
+    async fn with_history_and_job(
         history: Vec<session_store::LoggedHistoryEntry>,
-        frozen_origin: bool,
+        saved_without_origin: bool,
     ) -> Self {
         let dir = tempfile::tempdir().unwrap();
         let config = test_server_config(dir.path());
@@ -1210,19 +1292,23 @@ impl RuntimeFixture {
         store
             .accept_journal_sources(&host, "bounded captured prefix", &input.selected_ranges)
             .unwrap();
-        let mut request = subjektiv_journal::recording_request(&store, attr, &id, input).unwrap();
-        if !frozen_origin {
-            request.source_worker = None;
-        }
+        let request = subjektiv_journal::recording_request(&store, attr, &id, input).unwrap();
         assert!(
             request.input["capture"]["entries"]
                 .as_array()
                 .is_some_and(|entries| !entries.is_empty())
         );
-        let reserved = api
-            .store
-            .reserve_backend_job(TEST_WORKSPACE_ID, &request, &Utc::now().to_rfc3339())
-            .unwrap();
+        let (request, reserved) = if saved_without_origin {
+            let mut historical = request;
+            historical.source_worker = None;
+            let reserved = seed_dispatched_job_without_frozen_origin(&api, &job_store, &historical);
+            (historical, reserved)
+        } else {
+            let reserved = job_store
+                .reserve_backend_job(TEST_WORKSPACE_ID, &request, &Utc::now().to_rfc3339())
+                .unwrap();
+            (request, reserved)
+        };
         Self {
             dir,
             api,

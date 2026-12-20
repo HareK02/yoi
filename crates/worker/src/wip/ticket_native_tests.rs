@@ -500,7 +500,7 @@ async fn ticket_typed_results_drive_model_query_create_read_and_all_related_doma
         response(json!({"items":[],"page":{"next_cursor":null,"has_more":false}})),
         response(detail),
         response(parent_detail),
-        response(json!({"workspace_id":"workspace","merge_request_id":"MR-1","repository_key":"main","state":{"kind":"implementation"},"selector_from":"work/source","selector_to":"develop","ticket_ids":[],"thread":[]})),
+        mr_summary_fixture(),
         response(json!({"id":"internal123","resource_key":"T-9","slug":"new","status":"Open"})),
     ]).with_authorizations([
         expected_authorization("ticket.query","workspace",None),
@@ -1044,11 +1044,7 @@ async fn retained_ticket_result_mr_reference_is_model_navigation_not_body_or_sna
                 status: 200,
                 body: receipt.to_string(),
             },
-            crate::worker::WorkspaceResponse {
-                content_type: Some("application/json".into()),
-                status: 200,
-                body: json!({"merge_request_id":"MR-1","ticket_ids":[],"thread":[]}).to_string(),
-            },
+            mr_summary_fixture(),
         ])
         .with_authorizations([
             expected_authorization(
@@ -1148,11 +1144,7 @@ async fn diagnostics_uncaptured_mr_origin_is_typed_lazy_model_navigation_even_on
             Some(("merge_request_id", "MR-1")),
         )];
         if published {
-            responses.push(crate::worker::WorkspaceResponse {
-                content_type: Some("application/json".into()),
-                status: 200,
-                body: json!({"merge_request_id":"MR-1","ticket_ids":[],"thread":[]}).to_string(),
-            });
+            responses.push(mr_summary_fixture());
             authorizations.push(expected_authorization(
                 "merge_request.read",
                 "merge_request",

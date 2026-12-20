@@ -36,8 +36,8 @@ mod sub_worker_runtime_recovery_tests {
     }
 
     impl Model {
-        fn arm(&self, id: &str, tool: &str, input: Value) -> String {
-            let trigger = format!("parent-action-{id}");
+        fn arm(&self, submission: &str, id: &str, tool: &str, input: Value) -> String {
+            let trigger = format!("parent-action-{submission}");
             assert!(
                 self.action
                     .lock()
@@ -430,9 +430,9 @@ mod sub_worker_runtime_recovery_tests {
             input: Value,
             error: bool,
         ) -> Option<String> {
-            let trigger = self.model.arm(id, tool, input);
-            let mut input = WorkerInput::user(trigger);
             let submission = protocol::new_submission_request_id();
+            let trigger = self.model.arm(&submission, id, tool, input);
+            let mut input = WorkerInput::user(trigger.clone());
             input.submission_request_id = Some(submission.clone());
             runtime
                 .send_input_scoped(&scope(), &self.worker, input)
@@ -447,10 +447,21 @@ mod sub_worker_runtime_recovery_tests {
             let protocol::Event::Snapshot { session, .. } = &finished else {
                 unreachable!()
             };
-            let (actual_error, content) = session
+            // Provider call IDs can be reused. Do not mistake an old committed
+            // result for the result of this newly submitted test action.
+            let current_input = session
                 .entries
                 .iter()
-                .rev()
+                .rposition(|entry| {
+                    matches!(
+                        &entry.data,
+                        protocol::SessionSnapshotEntryData::UserInput { segments }
+                            if segments.as_slice() == [protocol::Segment::text(trigger.as_str())]
+                    )
+                })
+                .expect("finished submission must have its committed input");
+            let (actual_error, content) = session.entries[current_input + 1..]
+                .iter()
                 .find_map(|entry| match &entry.data {
                     protocol::SessionSnapshotEntryData::ToolResult {
                         call_id,
@@ -468,6 +479,88 @@ mod sub_worker_runtime_recovery_tests {
                 });
             assert_eq!(actual_error, error, "{tool}/{id}: {content:?}");
             content
+        }
+
+        fn assert_new_spawn_does_not_adopt_unused_reservation(
+            &self,
+            runtime: &EmbeddedRuntime,
+            backend: &Arc<Backend>,
+            provider_call_id: &str,
+            input: Value,
+            unused: &Value,
+        ) -> String {
+            let registry_path = self
+                .aggregate()
+                .join("external/builtin.sub-worker/registry.json");
+            let read_registry =
+                || -> Value { serde_json::from_slice(&fs::read(&registry_path).unwrap()).unwrap() };
+            let before = read_registry();
+            let mut ids = self.child_ids();
+            let unused_id = unused["id"].as_str().unwrap();
+            let unused_root = self.children().join(unused_id);
+            let scaffold = persisted_files(&unused_root);
+            let calls = self.model.child_calls.load(Ordering::SeqCst);
+            let reads = self.model.child_reads.load(Ordering::SeqCst);
+            let name = input["name"].as_str().unwrap().to_owned();
+
+            // The same provider ID and input in a new Submit are a different
+            // logical operation. The unused ledger row is not a name lease.
+            self.call(
+                runtime,
+                backend,
+                provider_call_id,
+                "SubWorkerSpawn",
+                input,
+                false,
+            );
+            let observed_name = name.clone();
+            let observed_model = self.model.clone();
+            let snapshot = wait_snapshot(backend, &self.worker, move |event| {
+                matches!(event, protocol::Event::Snapshot { internal_workers, .. }
+                    if internal_workers.len() == 3 && internal_workers.iter().all(child_idle)
+                        && internal_workers.iter().any(|child| child.worker.name == observed_name)
+                        && observed_model.child_calls.load(Ordering::SeqCst) == calls + 2)
+            });
+            let protocol::Event::Snapshot {
+                internal_workers, ..
+            } = snapshot
+            else {
+                unreachable!();
+            };
+            let child = internal_workers
+                .iter()
+                .find(|child| child.worker.name == name)
+                .unwrap();
+            let mut after = read_registry();
+            let rows = after["rows"].as_array_mut().unwrap();
+            let fresh = rows
+                .iter()
+                .position(|row| row["name"] == name && row["registered"] == true)
+                .expect("the explicit spawn must publish a distinct row");
+            let fresh = rows.remove(fresh);
+            assert_eq!(after, before, "new operation must not change existing rows");
+            assert_ne!(fresh["operation_id"], unused["operation_id"]);
+            assert_ne!(fresh["initial_input_id"], unused["initial_input_id"]);
+            assert_eq!(fresh["config"], unused["config"]);
+            assert_eq!(fresh["creation_started"], true);
+            let fresh_id = fresh["id"].as_str().unwrap();
+            assert!(
+                ids.insert(fresh_id.to_owned()),
+                "new operation must allocate its own child"
+            );
+            assert_eq!(self.child_ids(), ids);
+            let store =
+                WorkerSessionStore::open_read_only(self.children().join(fresh_id).join("session"))
+                    .unwrap();
+            assert_eq!(
+                store.session_id().unwrap().unwrap().to_string(),
+                child.worker.session_id
+            );
+            assert_eq!(persisted_files(&unused_root), scaffold);
+            assert!(!unused_root.join("session/session.json").exists());
+            assert_eq!(self.model.child_calls.load(Ordering::SeqCst), calls + 2);
+            assert_eq!(self.model.child_reads.load(Ordering::SeqCst), reads + 1);
+            fresh_id.to_owned()
         }
 
         fn child_root(&self, session: &str) -> PathBuf {
@@ -939,18 +1032,6 @@ mod sub_worker_runtime_recovery_tests {
             json!({}),
             false,
         );
-        // Reusing a provider call ID is NOT exact durable replay. Agen binds the
-        // operation to the committed ToolCall entry ID, not provider call_id.
-        // After a definitive failed result, a new Submit is a different logical
-        // operation and must not steal the existing reservation or run input.
-        fixture.call(
-            &runtime,
-            &backend,
-            "spawn-unused",
-            "SubWorkerSpawn",
-            input,
-            true,
-        );
         assert_eq!(reservation(&namespace, "unused"), original);
         assert_eq!(fixture.child_ids(), ids);
         assert_eq!(persisted_files(&root), scaffold);
@@ -969,12 +1050,21 @@ mod sub_worker_runtime_recovery_tests {
         });
         assert_eq!(fixture.model.child_reads.load(Ordering::SeqCst), 2);
         assert_eq!(reservation(&namespace, "unused"), original);
+        let fresh_id = fixture.assert_new_spawn_does_not_adopt_unused_reservation(
+            &runtime,
+            &backend,
+            "spawn-unused",
+            input,
+            &original,
+        );
         runtime
             .stop_worker_scoped(&scope(), &fixture.worker, None)
             .unwrap();
         drop(runtime);
         drop(backend);
-        assert_eq!(fixture.child_ids(), ids);
+        let mut final_ids = fixture.child_ids();
+        assert!(final_ids.remove(&fresh_id));
+        assert_eq!(final_ids, ids);
         assert_eq!(persisted_files(&root), scaffold);
     }
 
@@ -1106,8 +1196,13 @@ mod sub_worker_runtime_recovery_tests {
                 .unwrap();
         let request = &aggregate["execution_state"]["execution"]["request"];
         assert!(request.is_object());
-        let assert_registry_identity = || {
-            let current: Value = serde_json::from_slice(&fs::read(&registry).unwrap()).unwrap();
+        let assert_registry_identity = |fresh_id: Option<&str>| {
+            let mut current: Value = serde_json::from_slice(&fs::read(&registry).unwrap()).unwrap();
+            if let Some(fresh_id) = fresh_id {
+                let rows = current["rows"].as_array_mut().unwrap();
+                let fresh = rows.iter().position(|row| row["id"] == fresh_id).unwrap();
+                rows.remove(fresh);
+            }
             let mut expected: Value = serde_json::from_slice(&canonical).unwrap();
             // Restore acknowledges each healthy child's newly committed Stop
             // notification. Only that projection may advance; verify its exact
@@ -1211,7 +1306,7 @@ mod sub_worker_runtime_recovery_tests {
                 !temp_path.exists(),
                 "Feature initialization removes only the unpublished temp"
             );
-            assert_registry_identity();
+            assert_registry_identity(None);
             assert_eq!(reservation(&namespace, name), original);
             assert_eq!(fixture.child_ids(), ids);
             assert_eq!(persisted_files(&root), scaffold);
@@ -1299,16 +1394,8 @@ mod sub_worker_runtime_recovery_tests {
                         .any(|item| item["target"]["session_id"] == child.worker.session_id)
                 );
             }
-            // Same provider ID under a new Submit is NOT exact logical-operation
-            // replay. It must not steal the genuine unused reservation or run it.
-            fixture.call(
-                &runtime,
-                &backend,
-                "spawn-real-temp-interruption",
-                "SubWorkerSpawn",
-                input.clone(),
-                true,
-            );
+            // WorkerList and restore must not replay the interrupted spawn.
+            assert_eq!(reservation(&namespace, name), original);
             assert_eq!(
                 fixture.model.child_calls.load(Ordering::SeqCst),
                 expected_calls
@@ -1338,14 +1425,27 @@ mod sub_worker_runtime_recovery_tests {
             }
             assert_eq!(fixture.model.child_calls.load(Ordering::SeqCst), 6);
             assert_eq!(fixture.model.child_reads.load(Ordering::SeqCst), 2);
+            let fresh_id = (generation == 1).then(|| {
+                fixture.assert_new_spawn_does_not_adopt_unused_reservation(
+                    &runtime,
+                    &backend,
+                    "spawn-real-temp-interruption",
+                    input.clone(),
+                    &original,
+                )
+            });
             runtime
                 .stop_worker_scoped(&scope(), &fixture.worker, None)
                 .unwrap();
             drop(runtime);
             drop(backend);
             assert!(!temp_path.exists());
-            assert_registry_identity();
-            assert_eq!(fixture.child_ids(), ids);
+            assert_registry_identity(fresh_id.as_deref());
+            let mut final_ids = fixture.child_ids();
+            if let Some(fresh_id) = fresh_id {
+                assert!(final_ids.remove(&fresh_id));
+            }
+            assert_eq!(final_ids, ids);
             assert_eq!(persisted_files(&root), scaffold);
         }
     }

@@ -1487,7 +1487,10 @@ async fn workdir_import_rejects_unknown_alias_and_unreadable_or_nonlogical_sourc
                     ),
                     "{report}"
                 );
-                assert_eq!(report["result"]["mutation"]["kind"], "not_reported");
+                // Failure at the source-read boundary proves the upload was not sent;
+                // unlike an unknown transport outcome, no mutation receipt exists.
+                assert_eq!(report["result"]["mutation"]["kind"], "upload_not_sent");
+                assert!(!report.to_string().contains("request_id"), "{report}");
             }
             error => panic!("alias={alias}, path={path}: {error:?}"),
         }

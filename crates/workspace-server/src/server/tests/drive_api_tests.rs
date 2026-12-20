@@ -1039,6 +1039,15 @@ async fn drive_verified_upload_revoked_during_reception_cannot_commit_or_replay(
     let (_runtime, workers) = workers(&api).await;
     let identity = RuntimeIdentityMaterial::generate(&workers[1].runtime_id).unwrap();
     configure_runtime_request_auth(&mut api, &identity, &workers[1].runtime_id);
+    // Upsert allocates the binding identity; the request must carry that actual
+    // committed identity from ingress rather than the setup request's placeholder.
+    let binding = api
+        .store
+        .get_workspace_runtime_binding(TEST_WORKSPACE_ID, &workers[1].runtime_id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(binding.revoked_at.is_none());
     let effect_api = api.clone();
     let effect_worker = workers[1].clone();
     let bytes = b"publish only while granted";
@@ -1065,7 +1074,7 @@ async fn drive_verified_upload_revoked_during_reception_cannot_commit_or_replay(
                 token_id_hash: None,
                 runtime_id: workers[1].runtime_id.clone(),
                 worker_id: Some(workers[1].worker_id.clone()),
-                authentication_binding_id: "binding-test".into(),
+                authentication_binding_id: binding.binding_id,
             },
         ));
     let response = app

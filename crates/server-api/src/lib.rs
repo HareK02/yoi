@@ -4256,7 +4256,8 @@ pub trait ServerApi {
         #[path] id: String,
         #[body] request: TicketConversationCommentRequest,
     ) -> Result<TicketConversationCommentResponse, RepositoryApiError>;
-    #[post("/api/w/{workspace_id}/identities/search", status = 200, error_status = 400, additional_error_statuses = [401, 403, 404, 500], bearer_auth = true)]
+    // Worker-source proof and current Subject authority; not account bearer or browser session.
+    #[post("/api/w/{workspace_id}/identities/search", status = 200, error_status = 400, additional_error_statuses = [401, 403, 404, 500], openapi = false)]
     async fn workspace_identity_search(
         &self,
         #[extension] context: ServerRequestContext,
@@ -16301,6 +16302,7 @@ mod openapi_artifact_tests {
             "subjektiv_memory_consolidation",
             "workspace_worker_discovery",
             "workspace_worker_remove",
+            "workspace_identity_search",
         ];
         // Session observation retains its existing explicit non-OpenAPI boundary independently of
         // the Runtime/Worker-source signed operation inventory above.

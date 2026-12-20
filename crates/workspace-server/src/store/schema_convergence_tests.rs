@@ -211,48 +211,21 @@ mod schema_convergence_contract {
             );
             let plan = SqliteWorkspaceStore::migration_plan(&path).unwrap();
             assert_eq!(plan.current_schema_version, version);
-            let mut expected = Vec::new();
+            assert_eq!(plan.target_schema_version, LATEST_SCHEMA_VERSION);
+            let mut expected_prefix = Vec::new();
             if version == 146 {
-                expected.push(WorkspaceSchemaMigrationStep {
+                expected_prefix.push(WorkspaceSchemaMigrationStep {
                     version: 147,
                     name: objective_retirement::MIGRATION_NAME.into(),
                 });
             }
-            expected.push(WorkspaceSchemaMigrationStep {
+            expected_prefix.push(WorkspaceSchemaMigrationStep {
                 version: 148,
                 name: schema_convergence::MIGRATION_NAME.into(),
             });
-            expected.push(WorkspaceSchemaMigrationStep {
-                version: 149,
-                name: external_workdir_owner::MIGRATION_NAME.into(),
-            });
-            expected.push(WorkspaceSchemaMigrationStep {
-                version: 150,
-                name: runtime_enrollment_store::MIGRATION_NAME.into(),
-            });
-            expected.push(WorkspaceSchemaMigrationStep {
-                version: 151,
-                name: ticket_worker_separation::MIGRATION_NAME.into(),
-            });
-            expected.push(WorkspaceSchemaMigrationStep {
-                version: 152,
-                name: external_workdir_retirement::MIGRATION_NAME.into(),
-            });
-            expected.extend([
-                WorkspaceSchemaMigrationStep {
-                    version: 153,
-                    name: ticket_comment_inputs::MIGRATION_NAME.into(),
-                },
-                WorkspaceSchemaMigrationStep {
-                    version: 154,
-                    name: backend_job_result_handling::CONVERGENCE_NAME.into(),
-                },
-                WorkspaceSchemaMigrationStep {
-                    version: 155,
-                    name: job_repository_convergence::MIGRATION_NAME.into(),
-                },
-            ]);
-            assert_eq!(plan.migrations, expected);
+            // Later domains own their migration steps. Verify the full preview
+            // against the receipts written when this same fixture reaches current.
+            assert!(plan.migrations.starts_with(&expected_prefix), "{plan:?}");
             assert_eq!(snapshot(&conn), before, "dry-run changed schema{version}");
             // Check this migration's row/table preservation at its own boundary;
             // later schema changes have separate conversion contracts.
@@ -314,6 +287,7 @@ mod schema_convergence_contract {
             // Open owns storage-identity adoption, which is not a domain migration.
             // Compare fully opened stores, then verify that the next open is inert.
             drop(SqliteWorkspaceStore::open_for_test(&path).unwrap());
+            assert_open_applied_migration_plan(&conn, &plan);
             let after = snapshot(&conn);
             let fresh_dir = tempfile::tempdir().unwrap();
             let fresh =

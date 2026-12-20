@@ -10809,7 +10809,14 @@ mod tests {
         let aggregate_dir = root.join("workers").join(worker_ref.worker_id.to_string());
         let session_store = WorkerSessionStore::new(aggregate_dir.join("session")).unwrap();
         let store = WorkerAggregateStore::new(&aggregate_dir, &worker_name).unwrap();
-        let (saved, mut request) = saved_subjektiv_policy(root, &worker_ref);
+        let (mut saved, mut request) = saved_subjektiv_policy(root, &worker_ref);
+        // This fixture bypasses the launch model resolver by injecting an engine.
+        // Supply a fully pinned model, with non-default endpoint/window, so exact
+        // snapshot equality detects a change of execution authority on restore.
+        use agen::llm_client::scheme::{Scheme, anthropic::AnthropicScheme};
+        saved.model.base_url = Some("https://saved-model.invalid".into());
+        saved.model.context_window = Some(32_768);
+        saved.model.capability = Some(AnthropicScheme::new().default_capability());
         let client = MockClient::new(Vec::new());
         let mut engine =
             Engine::<_, agen::state::Mutable, worker::SessionHistoryMetadata>::new_annotated(

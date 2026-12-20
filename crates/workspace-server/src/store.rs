@@ -15758,6 +15758,28 @@ mod tests {
     #[test]
     fn runtime_removal_rejects_shared_binding_and_fences_new_binding_until_cleanup() {
         let (temp, store) = runtime_removal_test_store();
+        let source = server_api::RepositorySource {
+            kind: server_api::RepositorySourceKind::LocalPath,
+            uri: "/repo".into(),
+        };
+        store
+            .upsert_repository(&RepositoryRecord {
+                workspace_id: "workspace-a".into(),
+                repository_id: "repository-a".into(),
+                repository_key: "repository-a".into(),
+                kind: "git".into(),
+                provider: Some("git".into()),
+                source_fingerprint: crate::repository_source::repository_source_fingerprint(
+                    &source,
+                ),
+                source,
+                default_ref: Some("develop".into()),
+                observed_status: server_api::RepositoryObservedStatus::Unverified,
+                observed_at: None,
+                created_at: "1".into(),
+                updated_at: "1".into(),
+            })
+            .unwrap();
         store
             .with_conn(|conn| {
                 conn.execute_batch(
@@ -16353,6 +16375,23 @@ mod tests {
     include!("activation_tests.rs");
     include!("passkey_addition_code_store_tests.rs");
     include!("workspace_members_store_tests.rs");
+    fn assert_open_applied_migration_plan(conn: &Connection, plan: &WorkspaceSchemaMigrationPlan) {
+        assert_eq!(
+            current_schema_version(conn).unwrap(),
+            plan.target_schema_version
+        );
+        let appended = workspace_schema_migration_history(conn)
+            .unwrap()
+            .into_iter()
+            .filter(|(version, _)| *version > plan.current_schema_version)
+            .map(|(version, name)| WorkspaceSchemaMigrationStep { version, name })
+            .collect::<Vec<_>>();
+        assert_eq!(
+            appended, plan.migrations,
+            "open did not apply the previewed plan"
+        );
+    }
+
     include!("store/objective_retirement_tests.rs");
     include!("store/feature_initialization_tests.rs");
     include!("migration_entrypoint_tests.rs");

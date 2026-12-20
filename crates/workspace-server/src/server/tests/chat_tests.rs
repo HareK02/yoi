@@ -1160,34 +1160,36 @@ impl ConnectedChat {
             },
         ));
         let runtime_server = ConnectedRuntimeServer::start(runtime_listener, runtime_router);
+        let remote_config = RemoteRuntimeConfig {
+            runtime_id: RUNTIME.into(),
+            workspace_id: Some(TEST_WORKSPACE_ID.into()),
+            display_name: RUNTIME.into(),
+            base_url: runtime_url,
+            bearer_token: None,
+            workspace_authorization: Some(crate::hosts::WorkspaceRuntimeAuthorization::new(
+                api.store.clone(),
+                api.signing_identities.clone(),
+                url.clone(),
+                binding,
+            )),
+            strict_public_egress: false,
+            cached_worker_creation_available: true,
+            cached_os: "linux".into(),
+            cached_arch: "x86_64".into(),
+            cached_status: "active".into(),
+            timeout: std::time::Duration::from_secs(30),
+        };
         api.runtime.register_or_replace(
             RemoteWorkerRuntime::new(
-                RemoteRuntimeConfig {
-                    runtime_id: RUNTIME.into(),
-                    workspace_id: Some(TEST_WORKSPACE_ID.into()),
-                    display_name: RUNTIME.into(),
-                    base_url: runtime_url,
-                    bearer_token: None,
-                    workspace_authorization: Some(
-                        crate::hosts::WorkspaceRuntimeAuthorization::new(
-                            api.store.clone(),
-                            api.signing_identities.clone(),
-                            url.clone(),
-                            binding,
-                        ),
-                    ),
-                    strict_public_egress: false,
-                    cached_worker_creation_available: true,
-                    cached_os: "linux".into(),
-                    cached_arch: "x86_64".into(),
-                    cached_status: "active".into(),
-                    timeout: std::time::Duration::from_secs(30),
-                },
+                remote_config.clone(),
                 TEST_WORKSPACE_ID.to_string(),
                 url.clone(),
             )
             .unwrap(),
         );
+        // Browser protocol uses the subscription broker, independently of REST.
+        api.runtime_subscription_broker()
+            .register_remote_runtime(remote_config);
         seed_test_delivery_binding(&api);
         let owner =
             seed_test_workspace_owner_token(api.store.as_ref(), "connected-chat-owner").await;

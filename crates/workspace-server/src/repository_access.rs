@@ -2881,6 +2881,40 @@ mod tests {
     #[test]
     fn retryable_workdir_create_retains_candidate_key_until_success() {
         let (_dir, store, service) = test_service();
+        let source = RepositorySource {
+            kind: RepositorySourceKind::Ssh,
+            uri: "ssh://git@example.test/org/main.git".into(),
+        };
+        let repository = RepositoryRecord {
+            workspace_id: "workspace-a".into(),
+            repository_id: "repo-a".into(),
+            repository_key: "main".into(),
+            kind: "git".into(),
+            provider: Some("git".into()),
+            source_fingerprint: crate::repository_source::repository_source_fingerprint(&source),
+            source,
+            default_ref: Some("develop".into()),
+            observed_status: RepositoryObservedStatus::Unverified,
+            observed_at: None,
+            created_at: "2026-08-24T00:00:00Z".into(),
+            updated_at: "2026-08-24T00:00:00Z".into(),
+        };
+        store.upsert_repository(&repository).unwrap();
+        let (_, host_key) = test_private_key(14);
+        let host_trust = service
+            .put_host_trust(
+                "workspace-a",
+                PutRepositorySshHostTrustRequest {
+                    operation_id: "host-retained".into(),
+                    host_trust_id: "host-a".into(),
+                    hostname: "example.test".into(),
+                    port: 22,
+                    host_key,
+                    expected_fingerprint: None,
+                },
+                "owner-a",
+            )
+            .unwrap();
         let (private_key, _) = test_private_key(13);
         let credential = service
             .create_credential(
@@ -2899,14 +2933,14 @@ mod tests {
             workspace_id: "workspace-a".to_string(),
             operation_id: "create-workdir-retained".to_string(),
             request_fingerprint: "sha256:request".to_string(),
-            repository_id: "repo-a".to_string(),
+            repository_id: repository.repository_id.clone(),
             selector: Some("develop".to_string()),
             requested_runtime_id: Some("runtime-a".to_string()),
             resolved_runtime_id: "runtime-a".to_string(),
             config_projection_digest: "sha256:projection".to_string(),
-            source_kind: Some("ssh".to_string()),
-            source_uri: Some("ssh://git@example.test/org/main.git".to_string()),
-            source_fingerprint: Some("sha256:source".to_string()),
+            source_kind: Some(repository.source.kind.as_str().to_string()),
+            source_uri: Some(repository.source.uri.clone()),
+            source_fingerprint: Some(repository.source_fingerprint.clone()),
             credential_id: None,
             credential_fingerprint: None,
             host_trust_id: None,
@@ -2932,8 +2966,8 @@ mod tests {
                 "sha256:request",
                 "retained-deploy",
                 &credential.public_key_fingerprint,
-                "host-a",
-                "host-created",
+                &host_trust.host_trust_id,
+                &host_trust.fingerprint,
                 "read_only",
                 &candidates,
                 "2026-08-24T00:00:01Z",
@@ -2945,21 +2979,48 @@ mod tests {
             bindings: Vec::new(),
         };
 
-        let retained = service
-            .delete_credential(
+        let failed = store
+            .finish_workdir_create_operation(
                 "workspace-a",
-                "retained-deploy",
-                DeleteRepositorySshCredentialRequest {
-                    operation_id: "delete-retained".to_string(),
-                    expected_public_key_fingerprint: credential.public_key_fingerprint.clone(),
-                },
-                "owner-a",
-                &projection,
+                "create-workdir-retained",
+                "sha256:request",
+                false,
+                Some("injected materialization failure"),
+                "2026-08-24T00:00:02Z",
             )
-            .unwrap_err();
-        assert!(matches!(retained, Error::RepositoryAccess(ref failure)
-            if failure.details().reason == AccessReason::CredentialRetained
-                && matches!(failure.source_error(), Error::RepositoryConflict(_))));
+            .unwrap();
+        assert_eq!(failed.state, "failed");
+        let assert_credential_retained = |operation_id: &str| {
+            let retained = service
+                .delete_credential(
+                    "workspace-a",
+                    "retained-deploy",
+                    DeleteRepositorySshCredentialRequest {
+                        operation_id: operation_id.into(),
+                        expected_public_key_fingerprint: credential.public_key_fingerprint.clone(),
+                    },
+                    "owner-a",
+                    &projection,
+                )
+                .unwrap_err();
+            assert!(matches!(retained, Error::RepositoryAccess(ref failure)
+                if failure.details().reason == AccessReason::CredentialRetained
+                    && matches!(failure.source_error(), Error::RepositoryConflict(_))));
+        };
+        assert_credential_retained("delete-retained-failed");
+
+        let retry = store
+            .begin_failed_workdir_create_retry(
+                "workspace-a",
+                "create-workdir-retained",
+                "sha256:request",
+                "2026-08-24T00:00:03Z",
+            )
+            .unwrap();
+        assert_eq!(retry.state, "pending");
+        assert_eq!(retry.working_directory_id, operation.working_directory_id);
+        assert_eq!(retry.credential_candidates, candidates);
+        assert_credential_retained("delete-retained-pending");
 
         store
             .finish_workdir_create_operation(
@@ -2968,7 +3029,7 @@ mod tests {
                 "sha256:request",
                 true,
                 None,
-                "2026-08-24T00:00:02Z",
+                "2026-08-24T00:00:04Z",
             )
             .unwrap();
         service

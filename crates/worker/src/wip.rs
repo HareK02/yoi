@@ -6825,53 +6825,108 @@ mod tests {
         );
     }
 
+    fn public_mr_fixture(selector_from: &str) -> server_api::PublicMergeRequest {
+        server_api::PublicMergeRequest {
+            workspace_id: "workspace".into(),
+            merge_request_id: "MR-1".into(),
+            repository_key: "main".into(),
+            state: server_api::MergeRequestState::Implementation {},
+            selector_from: Some(selector_from.into()),
+            selector_to: "develop".into(),
+            ticket_ids: Vec::new(),
+            created_at: "2026-10-03T00:00:00Z".into(),
+            updated_at: "2026-10-03T00:00:00Z".into(),
+            thread: Vec::new(),
+        }
+    }
+
+    fn mr_read_fixture(
+        merge_request: server_api::PublicMergeRequest,
+        view: server_api::MergeRequestReadView,
+        limit: usize,
+    ) -> server_api::MergeRequestDetailResponse {
+        let observed = |reference: &str| server_api::MergeRequestRefResponse {
+            status: "known".into(),
+            resolved_ref: Some(reference.into()),
+            observed_at: "2026-10-03T00:00:00Z".into(),
+            diagnostic: None,
+        };
+        server_api::MergeRequestDetailResponse {
+            merge_request,
+            source: observed("source-1"),
+            target: observed("target-1"),
+            linked_tickets: Vec::new(),
+            view,
+            summary: server_api::MergeRequestStatusSummary {
+                review_status: "none".into(),
+                review: None,
+                latest_review_subject_ref: None,
+                latest_event: None,
+                thread_event_count: 0,
+                readiness: server_api::MergeRequestReadinessResponse {
+                    ready: false,
+                    blockers: vec!["No review".into()],
+                    subject_ref: None,
+                    review: None,
+                },
+            },
+            review_attempt: None,
+            worker_assignment: None,
+            worker_resource_key: None,
+            event_page: server_api::MergeRequestEventPage {
+                omitted: view == server_api::MergeRequestReadView::Summary,
+                has_more: false,
+                next_after: None,
+                limit,
+            },
+        }
+    }
+
+    fn mr_summary_fixture() -> crate::worker::WorkspaceResponse {
+        mr_response(&mr_read_fixture(
+            public_mr_fixture("work/source"),
+            server_api::MergeRequestReadView::Summary,
+            20,
+        ))
+    }
+
+    fn mr_response(value: &impl serde::Serialize) -> crate::worker::WorkspaceResponse {
+        crate::worker::WorkspaceResponse {
+            content_type: Some("application/json".into()),
+            status: 200,
+            body: serde_json::to_string(value).unwrap(),
+        }
+    }
+
     #[tokio::test]
     async fn merge_request_native_runtime_covers_coder_reviewer_and_orchestrator_authority() {
         use crate::worker::{ReviewerChildWorkspaceClient, ReviewerContext};
         use manifest::MergeRequestFeatureConfig;
 
-        let coder_client = Arc::new(ScriptedWorkspaceClient::new([
-            crate::worker::WorkspaceResponse {
-                content_type: None,
-status: 200,
-                body: json!({
-                    "workspace_id": "workspace",
-                    "merge_request_id": "MR-1",
-                    "repository_key": "main",
-                    "state": "open",
-                    "selector_from": "work/T-685-native-mr",
-                    "selector_to": "develop",
-                    "ticket_ids": ["ticket-internal"],
-                    "created_at": "2026-10-03T00:00:00Z",
-                    "updated_at": "2026-10-03T00:00:00Z",
-                    "thread": []
-                })
-                .to_string(),
-            },
-            crate::worker::WorkspaceResponse {
-                content_type: None,
-status: 200,
-                body: json!({
-                    "workspace_id": "workspace",
-                    "merge_request_id": "MR-1",
-                    "repository_key": "main",
-                    "state": "open",
-                    "selector_from": "work/T-685-native-mr",
-                    "selector_to": "develop",
-                    "ticket_ids": ["ticket-internal"],
-                    "created_at": "2026-10-03T00:00:00Z",
-                    "updated_at": "2026-10-03T00:00:00Z",
-                    "thread": [],
-                    "source": {"status": "known", "ref": "source-1", "observed_at": "2026-10-03T00:00:00Z"},
-                    "target": {"status": "known", "ref": "target-1", "observed_at": "2026-10-03T00:00:00Z"},
-                    "linked_tickets": [{"ticket_id": "ticket-internal", "key": "T-685"}]
-                })
-                .to_string(),
-            },
-        ]).with_authorizations([
-            expected_authorization("merge_request.open", "ticket", Some(("ticket_id", "T-685"))),
-            expected_authorization("merge_request.read", "merge_request", Some(("merge_request_id", "MR-1")))
-        ]));
+        let mut mr = public_mr_fixture("work/T-685-native-mr");
+        mr.ticket_ids.push("ticket-internal".into());
+        let mut detail = mr_read_fixture(mr.clone(), server_api::MergeRequestReadView::Detail, 25);
+        detail
+            .linked_tickets
+            .push(server_api::MergeRequestLinkedTicketResponse {
+                ticket_id: "ticket-internal".into(),
+                key: Some("T-685".into()),
+            });
+        let coder_client = Arc::new(
+            ScriptedWorkspaceClient::new([mr_response(&mr), mr_response(&detail)])
+                .with_authorizations([
+                    expected_authorization(
+                        "merge_request.open",
+                        "ticket",
+                        Some(("ticket_id", "T-685")),
+                    ),
+                    expected_authorization(
+                        "merge_request.read",
+                        "merge_request",
+                        Some(("merge_request_id", "MR-1")),
+                    ),
+                ]),
+        );
         let coder_config = MergeRequestFeatureConfig {
             show: true,
             open: true,
@@ -6963,39 +7018,80 @@ status: 200,
             "/api/w/workspace/merge-requests/MR-1?view=detail&after=7&limit=25"
         );
 
-        let review_observation = crate::worker::WorkspaceResponse { content_type: None, status: 200, body: json!({"workspace_id":"workspace", "merge_request_id":"MR-1", "source":server_api::MergeRequestRefResponse {
-                        status: "known".into(), resolved_ref: Some("source-1".into()),
-                        observed_at: "2026-12-11T00:00:00Z".into(), diagnostic: None
-                    }, "review_attempt":{"request_event_id":"request-1", "subject_ref":"source-1", "verdict":{"state":"not_saved"}, "grant":"issued", "snapshot":"current", "next_action":"correct_input_or_continue_review"}}).to_string() };
-        let reviewer_inner = Arc::new(ScriptedWorkspaceClient::new([
-            review_observation.clone(), review_observation,
-            crate::worker::WorkspaceResponse {
-                content_type: None,
-status: 200,
-                body: json!({
-                    "event_id": "review-1",
-                    "sequence": 2,
-                    "request_event_id": "request-1",
-                    "subject_ref": "source-1",
-                    "ticket_content_digest": "ticket-rev-1",
-                    "ticket_merge_request_subjects": [{"merge_request_id": "MR-1", "subject_ref": "source-1"}],
-                    "decision": "approve",
-                    "body": "approved",
-                    "findings": [],
-                    "reviewer": {"runtime_id": "runtime", "worker_id": "reviewer"},
-                    "review_attempt":{"request_event_id":"request-1","subject_ref":"source-1",
-                        "verdict":{"state":"saved","event_id":"review-1","decision":"approve"},
-                        "grant":"consumed","snapshot":"unknown","next_action":"do_not_resubmit"},
-                    "publication":{"state":"unconfirmed","diagnostic":"Target confirmed; merge record failed", "comment_confirmed":false},
-                    "created_at": "2026-10-03T00:00:00Z"
-                })
-                .to_string(),
+        let mut pending_review =
+            mr_read_fixture(mr.clone(), server_api::MergeRequestReadView::Summary, 20);
+        pending_review.linked_tickets = detail.linked_tickets.clone();
+        pending_review.summary.review_status = "pending".into();
+        pending_review.review_attempt = Some(server_api::ReviewAttemptStatus {
+            request_event_id: "request-1".into(),
+            subject_ref: "source-1".into(),
+            verdict: server_api::ReviewVerdictState::NotSaved,
+            grant: server_api::ReviewGrantState::Issued,
+            snapshot: server_api::ReviewSnapshotState::Current,
+            next_action: server_api::ReviewNextAction::CorrectInputOrContinueReview,
+        });
+        let review_observation = mr_response(&pending_review);
+        let verdict = server_api::ReviewEvent {
+            event_id: "review-1".into(),
+            sequence: 2,
+            request_event_id: "request-1".into(),
+            subject_ref: "source-1".into(),
+            ticket_content_digest: "ticket-rev-1".into(),
+            ticket_merge_request_subjects: vec![server_api::MergeRequestReviewSubject {
+                merge_request_id: "MR-1".into(),
+                subject_ref: "source-1".into(),
+            }],
+            decision: server_api::ReviewDecision::Approve,
+            body: "approved".into(),
+            findings: Vec::new(),
+            reviewer: server_api::MergeRequestWorkerIdentity {
+                runtime_id: "runtime".into(),
+                worker_id: "reviewer".into(),
             },
-        ]).with_authorizations([
-            expected_authorization("merge_request.read", "merge_request", Some(("merge_request_id", "MR-1"))),
-            expected_authorization("merge_request.review", "merge_request", Some(("merge_request_id", "MR-1"))),
-            expected_authorization("merge_request.read", "merge_request", Some(("merge_request_id", "MR-1")))
-        ]));
+            created_at: "2026-10-03T00:00:00Z".into(),
+        };
+        let receipt = server_api::ReviewSubmissionResponse {
+            review: verdict.clone(),
+            review_attempt: server_api::ReviewAttemptStatus {
+                request_event_id: verdict.request_event_id.clone(),
+                subject_ref: verdict.subject_ref.clone(),
+                verdict: server_api::ReviewVerdictState::Saved {
+                    event_id: verdict.event_id.clone(),
+                    decision: verdict.decision,
+                },
+                grant: server_api::ReviewGrantState::Consumed,
+                snapshot: server_api::ReviewSnapshotState::Unknown,
+                next_action: server_api::ReviewNextAction::DoNotResubmit,
+            },
+            publication: server_api::ReviewPublicationState::Unconfirmed {
+                diagnostic: "Target confirmed; merge record failed".into(),
+                comment_confirmed: false,
+            },
+        };
+        let reviewer_inner = Arc::new(
+            ScriptedWorkspaceClient::new([
+                review_observation.clone(),
+                review_observation,
+                mr_response(&receipt),
+            ])
+            .with_authorizations([
+                expected_authorization(
+                    "merge_request.read",
+                    "merge_request",
+                    Some(("merge_request_id", "MR-1")),
+                ),
+                expected_authorization(
+                    "merge_request.review",
+                    "merge_request",
+                    Some(("merge_request_id", "MR-1")),
+                ),
+                expected_authorization(
+                    "merge_request.read",
+                    "merge_request",
+                    Some(("merge_request_id", "MR-1")),
+                ),
+            ]),
+        );
         let reviewer_client = Arc::new(ReviewerChildWorkspaceClient::new(
             reviewer_inner.clone(),
             ReviewerContext {
@@ -7063,26 +7159,42 @@ status: 200,
             serde_json::from_str(reviewer_requests[2].body.as_deref().unwrap()).unwrap();
         assert_eq!(review_body["capability_token"], "review-capability-secret");
 
+        mr.state = server_api::MergeRequestState::Integration {
+            started_by: "coder".into(),
+        };
+        let mut summary = mr_read_fixture(mr, server_api::MergeRequestReadView::Summary, 20);
+        summary.linked_tickets = detail.linked_tickets;
+        let review_event = server_api::MergeRequestEventReference {
+            event_id: verdict.event_id.clone(),
+            sequence: verdict.sequence,
+        };
+        summary.summary.review_status = "approved".into();
+        summary.summary.review = Some(server_api::MergeRequestReviewSummary {
+            event: review_event.clone(),
+            request_event_id: verdict.request_event_id.clone(),
+            subject_ref: verdict.subject_ref.clone(),
+            ticket_content_digest: verdict.ticket_content_digest.clone(),
+            decision: verdict.decision,
+            findings_count: verdict.findings.len(),
+        });
+        summary.summary.latest_review_subject_ref = Some(verdict.subject_ref.clone());
+        summary.summary.latest_event = Some(review_event);
+        summary.summary.thread_event_count = 2;
+        summary.summary.readiness = server_api::MergeRequestReadinessResponse {
+            ready: true,
+            blockers: Vec::new(),
+            subject_ref: Some(verdict.subject_ref.clone()),
+            review: Some(verdict),
+        };
+        summary.review_attempt = Some(receipt.review_attempt);
         let orchestrator_client = Arc::new(
-            ScriptedWorkspaceClient::new([crate::worker::WorkspaceResponse {
-                content_type: None,
-                status: 200,
-                body: json!({
-                    "merge_request_id": "MR-1",
-                    "summary": {"readiness": {
-                        "ready": true,
-                        "blockers": [],
-                        "subject_ref": "source-1",
-                        "review": {"event_id": "review-1", "decision": "approve"}
-                    }}
-                })
-                .to_string(),
-            }])
-            .with_authorizations([expected_authorization(
-                "merge_request.read",
-                "merge_request",
-                Some(("merge_request_id", "MR-1")),
-            )]),
+            ScriptedWorkspaceClient::new([mr_response(&summary)]).with_authorizations([
+                expected_authorization(
+                    "merge_request.read",
+                    "merge_request",
+                    Some(("merge_request_id", "MR-1")),
+                ),
+            ]),
         );
         let orchestrator_config = MergeRequestFeatureConfig {
             show: true,

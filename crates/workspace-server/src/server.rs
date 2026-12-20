@@ -40686,13 +40686,19 @@ mod tests {
                 host.install_features(worker::feature::FeatureRegistryBuilder::new().with_module(
                     worker::feature::builtin::ticket::TicketFeature::new(
                         client.clone(),
-                        worker::feature::builtin::ticket::TicketFeatureAccess::read_only(),
+                        worker::feature::builtin::ticket::TicketFeatureAccess {
+                            coordination_read: true,
+                            ..worker::feature::builtin::ticket::TicketFeatureAccess::read_only()
+                        },
                     ),
                 ));
             assert!(!report.has_errors());
             let tools = host.engine().tool_server_handle();
             tools.flush_pending();
-            let tool = tools.get_tool("NotificationDiagnostics").unwrap().1;
+            let tool = tools
+                .get_tool("NotificationDiagnostics")
+                .expect("coordination read surface registers NotificationDiagnostics")
+                .1;
             let read = |event: &str, supplied: Option<&str>| {
                 json!({"source_event_id":event,"job_id":supplied}).to_string()
             };
@@ -67671,14 +67677,14 @@ mod tests {
                 workspace_id: TEST_WORKSPACE_ID.to_string(),
                 operation_id: operation_id.to_string(),
                 request_fingerprint: request_fingerprint.clone(),
-                repository_id: TEST_REPOSITORY_ID.to_string(),
+                repository_id,
                 selector: Some("HEAD".to_string()),
                 requested_runtime_id: Some(EMBEDDED_WORKER_RUNTIME_ID.to_string()),
                 resolved_runtime_id: EMBEDDED_WORKER_RUNTIME_ID.to_string(),
                 config_projection_digest: "sha256:test".to_string(),
                 source_kind: Some("local_path".to_string()),
-                source_uri: Some("/tmp/repo".to_string()),
-                source_fingerprint: Some("sha256:test".to_string()),
+                source_uri: Some(repository.source.uri.clone()),
+                source_fingerprint: Some(repository.source_fingerprint.clone()),
                 credential_id: None,
                 credential_fingerprint: None,
                 host_trust_id: None,
@@ -68395,10 +68401,9 @@ mod tests {
             StatusCode::CONFLICT,
         )
         .await;
-        assert!(
-            stale.to_string().contains("identity conflict"),
-            "unexpected stale-binding response: {stale}"
-        );
+        assert_eq!(stale["error"], "stale_binding", "{stale}");
+        assert!(!stale.to_string().contains(&original.binding_id));
+        assert!(!stale.to_string().contains("binding-stale"));
         let binding = api
             .store
             .get_workspace_runtime_binding(TEST_WORKSPACE_ID, "guarded-runtime")
@@ -70230,9 +70235,8 @@ mod tests {
         assert!(
             rejected_input.diagnostics.iter().any(|diagnostic| {
                 diagnostic.code == "embedded_worker_execution_rejected"
-                    && diagnostic
-                        .message
-                        .contains("Worker has no current Active execution; restore explicitly")
+                    && diagnostic.control
+                        == Some(protocol::control_failure::RuntimeControlCause::ExecutionRejected)
             }),
             "input must be rejected before backend dispatch: {:?}",
             rejected_input.diagnostics
@@ -70271,8 +70275,35 @@ mod tests {
             )
             .await
             .unwrap();
-        assert_eq!(before_stop.status, StatusCode::CONFLICT.as_u16());
-        assert!(before_stop.body.contains("worker_not_stopped"));
+        // An unconfirmed recovered Worker is unavailable, not an observed active
+        // Worker. The failure is a typed pre-plan lookup with no removal identity.
+        let assert_unavailable_lookup = |reply: &worker::WorkspaceResponse| {
+            assert_eq!(
+                reply.status,
+                StatusCode::SERVICE_UNAVAILABLE.as_u16(),
+                "{}",
+                reply.body
+            );
+            let lookup = server_api::removal_lookup::decode(
+                reply.body.as_bytes(),
+                reply.status,
+                reply.content_type.as_deref().unwrap(),
+            )
+            .expect("typed removal lookup failure");
+            assert_eq!(
+                lookup.cause,
+                protocol::control_failure::RuntimeControlCause::ExecutionUnavailable
+            );
+            assert!(
+                server_api::removal_lookup::decode_attempt(
+                    reply.body.as_bytes(),
+                    reply.status,
+                    reply.content_type.as_deref().unwrap(),
+                )
+                .is_none()
+            );
+        };
+        assert_unavailable_lookup(&before_stop);
 
         let stopped = restored
             .runtime
@@ -70314,7 +70345,7 @@ mod tests {
             )
             .await
             .unwrap();
-        assert_eq!(unconfirmed.status, StatusCode::CONFLICT.as_u16());
+        assert_unavailable_lookup(&unconfirmed);
         assert!(restored.runtime.worker(&worker_ref).is_ok());
         assert!(
             restored
@@ -70610,25 +70641,23 @@ mod tests {
 
     #[tokio::test]
     async fn proxies_worker_protocol_ws_as_raw_events() {
-        let (_runtime, worker_ref, endpoint, execution) = spawn_runtime_worker().await;
-        let source = RuntimeObservationSourceConfig {
-            worker: RuntimeWorkerRef::new("runtime-a", "worker-a"),
-            endpoint,
-            bearer_token: Some(TEST_RUNTIME_HTTP_TOKEN.to_owned()),
-        };
-        let (url, _dir) = spawn_workspace_proxy(source).await;
+        let (_runtime, worker_ref, base_url, execution) = spawn_runtime_worker().await;
+        let worker_id = worker_ref.worker_id.to_string();
+        let (url, _dir) = spawn_workspace_proxy(base_url, &worker_id).await;
         let (mut stream, _) = connect_async(&url).await.unwrap();
-        assert!(matches!(
-            next_client_frame(&mut stream).await,
-            protocol::Event::Snapshot { .. }
-        ));
+        let initial = next_client_frame(&mut stream).await;
+        assert!(
+            matches!(initial, protocol::Event::Snapshot { ref greeting, .. }
+                if greeting.worker_name == worker_id),
+            "{initial:?}"
+        );
 
         stream
             .send(Message::Text(
                 serde_json::to_string(&protocol::Method::ListCompletions {
                     kind: protocol::CompletionKind::File,
                     prefix: String::new(),
-                    request_id: None,
+                    request_id: Some("raw-events-roundtrip".into()),
                     context: None,
                 })
                 .unwrap()
@@ -70636,10 +70665,15 @@ mod tests {
             ))
             .await
             .unwrap();
-        assert!(matches!(
-            next_client_frame(&mut stream).await,
-            protocol::Event::Completions { .. }
-        ));
+        let completed = next_client_frame(&mut stream).await;
+        assert!(
+            matches!(
+                completed,
+                protocol::Event::Completions { request_id: Some(ref id), .. }
+                    if id == "raw-events-roundtrip"
+            ),
+            "{completed:?}"
+        );
 
         execution.emit_worker_event(
             &worker_ref,
@@ -70647,10 +70681,11 @@ mod tests {
                 text: "live".into(),
             },
         );
-        assert!(matches!(
-            next_client_frame(&mut stream).await,
-            protocol::Event::TextDelta { .. }
-        ));
+        let delta = next_client_frame(&mut stream).await;
+        assert!(
+            matches!(delta, protocol::Event::TextDelta { ref text } if text == "live"),
+            "{delta:?}"
+        );
     }
 
     fn embedded_protocol_test_source(
@@ -71323,20 +71358,19 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn proxy_maps_runtime_worker_not_found_http_404_to_protocol_error_event() {
-        let (_runtime, _worker_ref, endpoint, _execution) = spawn_runtime_worker().await;
-        let endpoint = endpoint.replace("/protocol/ws", "/missing-worker/protocol/ws");
-        let source = RuntimeObservationSourceConfig {
-            worker: RuntimeWorkerRef::new("runtime-a", "worker-a"),
-            endpoint,
-            bearer_token: Some(TEST_RUNTIME_HTTP_TOKEN.to_owned()),
-        };
-        let (url, _dir) = spawn_workspace_proxy(source).await;
+    async fn proxy_maps_runtime_worker_subscription_rejection_to_protocol_error_event() {
+        let (_runtime, _worker_ref, base_url, _execution) = spawn_runtime_worker().await;
+        // The Backend retains a known Worker whose exact UUID is absent from
+        // the registered Runtime; exercise a real upstream rejection.
+        let missing_worker = WorkerId::now_v7().to_string();
+        let (url, _dir) = spawn_workspace_proxy(base_url, &missing_worker).await;
         let (mut stream, _) = connect_async(&url).await.unwrap();
-        assert!(matches!(
-            next_client_frame(&mut stream).await,
-            protocol::Event::Error { .. }
-        ));
+        let event = next_client_frame(&mut stream).await;
+        assert!(
+            matches!(event, protocol::Event::Error { ref message, .. }
+            if message.ends_with(&format!("worker {missing_worker} was not found"))),
+            "{event:?}"
+        );
     }
 
     async fn next_client_frame(
@@ -71436,11 +71470,12 @@ mod tests {
                 .unwrap()
             }
         });
-        let endpoint = format!(
-            "ws://{runtime_addr}/v1/workers/{}/protocol/ws",
-            worker_ref.worker_id
-        );
-        (runtime, worker_ref, endpoint, execution)
+        (
+            runtime,
+            worker_ref,
+            format!("http://{runtime_addr}"),
+            execution,
+        )
     }
 
     fn test_browser_request_actor() -> RequestActor {
@@ -71473,14 +71508,19 @@ mod tests {
     }
 
     async fn spawn_workspace_proxy(
-        source: RuntimeObservationSourceConfig,
+        base_url: String,
+        worker_id: &str,
     ) -> (String, tempfile::TempDir) {
         let dir = tempfile::tempdir().unwrap();
         let mut config = test_server_config(dir.path());
         let store = test_control_store(&config);
-        let runtime_id = source.worker.runtime_id.clone();
-        let worker_id = source.worker.worker_id.clone();
-        config.runtime_event_sources.push(source);
+        let runtime_id = "runtime-a";
+        config.remote_runtime_sources.push(RemoteRuntimeConfig::new(
+            runtime_id,
+            "Proxy fixture Runtime",
+            base_url,
+            Some(TEST_RUNTIME_HTTP_TOKEN.to_owned()),
+        ));
         let api = WorkspaceApi::new_with_execution_backend(
             config,
             Arc::new(store),
@@ -71490,7 +71530,7 @@ mod tests {
         .unwrap();
         let app_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let app_addr = app_listener.local_addr().unwrap();
-        seed_worker_source_member(&api, &runtime_id, &worker_id);
+        seed_worker_source_member(&api, runtime_id, worker_id);
         let app = authenticated_protocol_fixture_router(api);
         tokio::spawn(async move { axum::serve(app_listener, app).await.unwrap() });
         (

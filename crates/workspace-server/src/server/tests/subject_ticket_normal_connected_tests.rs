@@ -6,11 +6,14 @@
 use super::*;
 #[path = "subject_ticket_conversation_policy_tests.rs"]
 mod conversation_policy;
+#[path = "subject_ticket_connected_tests.rs"]
+pub(super) mod subject_tools;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 const NORMAL: &str = "ordinary-subject-work:";
 const EDITOR: &str = "ordinary-subject-editor:";
+const EVALUATE: &str = "ordinary-subject-evaluate:";
 const RECOVER: &str = "ordinary-subject-recover:";
 const LIMIT: Duration = Duration::from_secs(60);
 
@@ -62,19 +65,6 @@ fn marker(request: &agen::llm_client::Request, prefix: &str) -> Option<Value> {
             })
         })
 }
-fn messages(request: &agen::llm_client::Request) -> String {
-    request
-        .items
-        .iter()
-        .filter_map(|item| match item {
-            Item::Message { content, .. } => Some(serde_json::to_string(content).unwrap()),
-            _ => None,
-        })
-        .collect::<Vec<_>>()
-        .join("\n")
-}
-// Creation is deliberately idle and Ticket-free. Record involvement separately
-// from observing/managing the exact live connections, then submit typed input.
 fn relate_and_submit(
     request: &agen::llm_client::Request,
     prefix: &str,
@@ -232,8 +222,9 @@ impl NormalModel {
         input: Value,
         recover: bool,
     ) -> Vec<Event> {
-        for forbidden in ["Read", "Write", "Bash", "SubWorkerSpawn"] {
-            assert!(!request.tools.iter().any(|tool| tool.name == forbidden));
+        subject_tools::assert_restricted_tools(request);
+        if let Some(input) = subject_tools::workdir_read_probe(request) {
+            return call(request, subject_tools::WORKDIR_READ_PROBE, "Read", input);
         }
         let ticket = input["ticket"].as_str().unwrap();
         let tag = if recover { "recover" } else { "normal" };
@@ -265,8 +256,8 @@ impl NormalModel {
                 .iter()
                 .any(|post| post["body"] == "normal discussion")
         );
-        let result_id = if recover {
-            input["result_id"].as_str().unwrap().to_owned()
+        let result_id = if let Some(result_id) = input["result_id"].as_str() {
+            result_id
         } else {
             // Publication and policy are separate: before owner configuration,
             // this same public Tool must fail despite being visible.
@@ -308,16 +299,8 @@ impl NormalModel {
             ) {
                 return events;
             }
-            // The ordinary business notification contains the stable saved ID.
-            // No direct WorkerNotify or shared model side channel supplies it.
-            let text = messages(request);
-            let Some(offset) = text.find("implementation-result:") else {
-                return done();
-            };
-            text[offset + "implementation-result:".len()..]
-                .chars()
-                .take_while(|ch| ch.is_ascii_alphanumeric() || *ch == '-')
-                .collect::<String>()
+            // Recording a result does not address an implicit recipient.
+            return done();
         };
         let query_id = format!("{tag}-evaluate");
         let Some(saved) = success(request, &query_id) else {
@@ -492,6 +475,8 @@ impl agen::llm_client::LlmClient for NormalModel {
             self.editor(&request, input).await
         } else if let Some(input) = marker(&request, RECOVER) {
             self.body(&request, input, true).await
+        } else if let Some(input) = marker(&request, EVALUATE) {
+            self.body(&request, input, false).await
         } else if let Some(input) = marker(&request, NORMAL) {
             self.body(&request, input, false).await
         } else {
@@ -718,6 +703,24 @@ async fn ordinary_two_subjects_builtin_coders_edit_validate_save_and_evaluate() 
             edit["receipt"].clone(),
         );
     }
+    for (index, (input, conversation, _, body)) in cases.iter().enumerate() {
+        let ticket = input["ticket"].as_str().unwrap();
+        let subject_body = RuntimeWorkerRef::new(
+            CONNECTED_RUNTIME,
+            body["current"]["worker_id"].as_str().unwrap(),
+        );
+        super::ordinary_subject_mr::body_idle_now(&h, &subject_body).await;
+        let mut follow_up = input.clone();
+        follow_up["result_id"] = results[ticket]["result_id"].clone();
+        send(
+            &h,
+            conversation,
+            &format!("ordinary-evaluate-{index}"),
+            EVALUATE,
+            &follow_up,
+        )
+        .await;
+    }
     for _ in 0..2 {
         let evaluation = next(&mut evaluations).await;
         assert_eq!(
@@ -757,7 +760,8 @@ async fn ordinary_two_subjects_builtin_coders_edit_validate_save_and_evaluate() 
         assert!(
             incoming
                 .iter()
-                .any(|text| text.contains("implementation-result:"))
+                .all(|text| !text.contains("implementation-result:")),
+            "a saved report must not implicitly notify a Subject"
         );
         let child = h.api.config_store.with_conn(|conn| {
             conn.query_row("SELECT runtime_id,worker_id FROM ticket_implementation_results WHERE workspace_id=?1 AND result_id=?2",

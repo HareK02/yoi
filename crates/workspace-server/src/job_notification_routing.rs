@@ -92,6 +92,16 @@ pub(in crate::store) fn capture(
     job: &str,
     attempt: &str,
 ) -> Result<()> {
+    // Finalize/recovery can revisit an already fenced Job. Keep common
+    // bookkeeping independent of notifications that deletion prohibits.
+    let deletion_owned: bool = conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM subject_deletion_jobs WHERE workspace_id=?1 AND job_id=?2)",
+        params![workspace, job],
+        |row| row.get(0),
+    )?;
+    if deletion_owned {
+        return Ok(());
+    }
     let id = crate::backend_job::delivery_id(job, attempt);
     let record = read_backend_job(conn, workspace, job)?
         .ok_or_else(|| Error::InvalidInput("Job notification source disappeared".into()))?;
