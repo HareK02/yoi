@@ -147,22 +147,22 @@ async fn mr_open_rejects_runtime_worker_and_workdir_response_identity_faults() {
         (
             "/worker/worker_id",
             json!(uuid::Uuid::now_v7().to_string()),
-            "MR source Worker identity or Workspace mismatch",
+            None,
         ),
         (
             "/worker/workspace_id",
             json!("another-workspace"),
-            "MR source Worker identity or Workspace mismatch",
+            Some("MR source Worker identity or Workspace mismatch"),
         ),
         (
             "/working_directory/summary/working_directory_id",
             json!("another-workdir"),
-            "merge_request_source_workdir_identity_mismatch",
+            Some("merge_request_source_workdir_identity_mismatch"),
         ),
         (
             "/working_directory/summary/repository_id",
             json!("another-repository"),
-            "source_workdir_repository_mismatch",
+            Some("source_workdir_repository_mismatch"),
         ),
     ] {
         let path = if pointer.starts_with("/worker/") {
@@ -173,6 +173,7 @@ async fn mr_open_rejects_runtime_worker_and_workdir_response_identity_faults() {
         let hits = Arc::new(Mutex::new(0));
         let observed_hits = hits.clone();
         let mut source_observed = false;
+        let fault_value = replacement.as_str().unwrap().to_owned();
         f.fault(move |observed_path, body| {
             // Leave signed source authentication untouched. The real published
             // source observation immediately precedes mr_source::resolve.
@@ -194,7 +195,18 @@ async fn mr_open_rejects_runtime_worker_and_workdir_response_identity_faults() {
             *body.pointer_mut(pointer).unwrap() = replacement.clone();
             *observed_hits.lock().unwrap() += 1;
         });
-        f.refused(diagnostic).await;
+        if let Some(diagnostic) = diagnostic {
+            f.refused(diagnostic).await;
+        } else {
+            // Remote Worker lookup rejects the mismatched identity before
+            // projecting it into an MR source. Check the typed dependency
+            // refusal, not an MR-layer message that cannot be reached.
+            let (status, body) = f.open().await;
+            assert_eq!(status, StatusCode::BAD_GATEWAY, "{body}");
+            assert_eq!(body["yoi_failure"]["domain"], "runtime_control", "{body}");
+            assert_eq!(body["yoi_failure"]["reason"], "invalid_response", "{body}");
+            assert!(!body.to_string().contains(&fault_value));
+        }
         assert_eq!(*hits.lock().unwrap(), 1, "fault reached {pointer}");
         f.clear_fault();
     }

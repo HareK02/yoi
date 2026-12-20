@@ -189,12 +189,33 @@ async fn actual_host_selects_session_without_parent_body_or_control_and_reconnec
     let mut selected = host.connect_internal_worker(id).unwrap();
     let snapshot = selected_snapshot(&mut selected, id).await;
     let body = serde_json::to_string(&snapshot.session).unwrap();
+    assert!(!body.contains("parent-only-input"));
+    assert!(!body.contains("parent-only-reply"));
+    if !body.contains("child-only-input") {
+        // Entering the model proves the child's local commit, not that the parent
+        // publisher has applied it. Observe the matching live commit if it was
+        // after the selected snapshot's publication boundary.
+        loop {
+            let event = next(&mut selected).await;
+            let payload = serde_json::to_string(&event).unwrap();
+            assert!(!payload.contains("parent-only-input"));
+            assert!(!payload.contains("parent-only-reply"));
+            if let Event::UserMessage {
+                entry_id: Some(_), ..
+            } = event
+            {
+                assert!(payload.contains("child-only-input"));
+                break;
+            }
+        }
+    }
+
+    let mut other_view = host.connect_internal_worker(id).unwrap();
+    let snapshot = selected_snapshot(&mut other_view, id).await;
+    let body = serde_json::to_string(&snapshot.session).unwrap();
     assert!(body.contains("child-only-input"));
     assert!(!body.contains("parent-only-input"));
     assert!(!body.contains("parent-only-reply"));
-
-    let mut other_view = host.connect_internal_worker(id).unwrap();
-    selected_snapshot(&mut other_view, id).await;
     expect_readonly_close(
         &mut other_view,
         Method::Shutdown {

@@ -27,6 +27,7 @@ async fn cleanup_batch_keeps_committed_child_across_later_failures() {
             worker_target_ids: vec![first.target_id.clone()],
             workdir_target_ids: vec![],
             confirm_dirty_discard_target_ids: vec![],
+            confirm_unrecorded_discard_target_ids: vec![],
         };
         match case {
             "worker" => {
@@ -170,6 +171,7 @@ async fn cleanup_batch_preserves_prefix_and_stops_at_preflight_or_execution_fail
             .collect(),
         workdir_target_ids: vec![],
         confirm_dirty_discard_target_ids: vec![],
+        confirm_unrecorded_discard_target_ids: vec![],
     };
     let mut snapshot = plan(&api, runtime).await.unwrap();
     snapshot.digest = request.expected_plan_digest.clone();
@@ -229,7 +231,7 @@ async fn cleanup_batch_preserves_prefix_and_stops_at_preflight_or_execution_fail
             &context,
             &snapshot,
             &request,
-            async |_, _, _, row: &mut Item| match row.target_id.as_str() {
+            async |_, _, _, _, row: &mut Item| match row.target_id.as_str() {
                 id if id == request.worker_target_ids[0] => {
                     worker_result(row, None);
                     Ok(())
@@ -261,7 +263,7 @@ async fn cleanup_batch_preserves_prefix_and_stops_at_preflight_or_execution_fail
         &context,
         &snapshot,
         &request,
-        async |_, _, _, row: &mut Item| match row.target_id.as_str() {
+        async |_, _, _, _, row: &mut Item| match row.target_id.as_str() {
             id if id == request.worker_target_ids[0] => {
                 worker_result(
                     row,
@@ -313,6 +315,7 @@ async fn cleanup_batch_registry_fallback_reports_partial_observation() {
         worker_target_ids: vec![],
         workdir_target_ids: vec!["workdir:dirty".into()],
         confirm_dirty_discard_target_ids: vec![],
+        confirm_unrecorded_discard_target_ids: vec![],
     };
     let context = WorkerOperationContext::Backend;
     let batch = execute(&api, runtime, request.clone(), &context)
@@ -447,6 +450,7 @@ async fn cleanup_batch_distinguishes_hold_prepare_and_commit_races() {
             worker_target_ids: vec![first.target_id.clone(), second.target_id.clone()],
             workdir_target_ids: vec!["workdir:suffix".into()],
             confirm_dirty_discard_target_ids: vec![],
+            confirm_unrecorded_discard_target_ids: vec![],
         };
         // Inject a hold or a managed change at the corresponding production boundary.
         // Only the pin-at-commit case reaches a Runtime removal receipt.
@@ -485,12 +489,12 @@ async fn cleanup_batch_distinguishes_hold_prepare_and_commit_races() {
             &WorkerOperationContext::Backend,
             &snapshot,
             &request,
-            async |api, context, candidate: &CleanupWorkerCandidate, item| {
+            async |api, context, candidate: &CleanupWorkerCandidate, discard_unrecorded, item| {
                 if candidate.target_id == first.target_id {
                     worker_result(item, None);
                     Ok(())
                 } else {
-                    remove_worker(api, context, candidate, item).await
+                    remove_worker(api, context, candidate, discard_unrecorded, item).await
                 }
             },
             plan(&api, &worker.runtime_id),
@@ -597,6 +601,7 @@ async fn cleanup_batch_registered_remote_list_failure_keeps_confirmed_result() {
         worker_target_ids: vec![],
         workdir_target_ids: vec!["workdir:dirty".into()],
         confirm_dirty_discard_target_ids: vec![],
+        confirm_unrecorded_discard_target_ids: vec![],
     };
     let batch = dispatch(
         &api,
@@ -613,4 +618,62 @@ async fn cleanup_batch_registered_remote_list_failure_keeps_confirmed_result() {
     assert_eq!(batch.results[0].status, "retained");
     assert_eq!(batch.diagnostics[0].code, WORKDIR_OBSERVATION_UNAVAILABLE);
     assert!(batch.plan_after.unwrap().diagnostics.len() > 1);
+}
+
+#[tokio::test]
+async fn cleanup_discard_requires_a_selected_worker_and_does_not_apply_to_other_workers() {
+    let root = tempfile::tempdir().unwrap();
+    init_clean_git_workspace(root.path());
+    let api = test_api(root.path()).await;
+    let worker = stopped_cleanup_target(&api, &root).await;
+    let mut snapshot = plan(&api, &worker.runtime_id).await.unwrap();
+    let candidate = snapshot
+        .workers
+        .iter()
+        .find(|candidate| candidate.worker_id == worker.worker_id)
+        .unwrap()
+        .clone();
+    let mut other = candidate.clone();
+    other.target_id = "other-fixture-worker".into();
+    snapshot.workers.push(other.clone());
+    let context = WorkerOperationContext::Backend;
+    let mut request = ExecuteRuntimeCleanupRequest {
+        expected_plan_digest: snapshot.digest.clone(),
+        worker_target_ids: vec![candidate.target_id.clone()],
+        workdir_target_ids: vec![],
+        confirm_dirty_discard_target_ids: vec![],
+        confirm_unrecorded_discard_target_ids: vec![other.target_id.clone()],
+    };
+    let error = dispatch(
+        &api,
+        &context,
+        &snapshot,
+        &request,
+        async |_, _, _, _, _| panic!("invalid confirmation must not dispatch any Worker"),
+        async { panic!("invalid confirmation must not rebuild inventory") },
+    )
+    .await
+    .err()
+    .expect("unselected confirmation must be rejected");
+    assert!(
+        matches!(error.error, Error::RuntimeOperationFailed { code, .. }
+        if code == "workspace_cleanup_invalid_discard_confirmation")
+    );
+
+    request.worker_target_ids.push(other.target_id.clone());
+    let response = dispatch(
+        &api,
+        &context,
+        &snapshot,
+        &request,
+        async |_, _, row: &CleanupWorkerCandidate, discard_unrecorded, item| {
+            assert_eq!(discard_unrecorded, row.target_id == other.target_id);
+            worker_result(item, None);
+            Ok(())
+        },
+        async { Ok(snapshot.clone()) },
+    )
+    .await
+    .unwrap();
+    assert_eq!(response.results.len(), 2);
 }

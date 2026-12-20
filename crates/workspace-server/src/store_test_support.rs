@@ -5,6 +5,49 @@
 
 use super::*;
 
+// The config and authority connections of one pristine API fixture have
+// the same Host lock namespace. Share the manager's pinned durability proof,
+// not the lease, DB connection, executor, or ownership/admission decision.
+#[derive(Clone)]
+pub(crate) struct FixtureCatalog {
+    path: std::path::PathBuf,
+    owner: feature_storage::FeatureStorage,
+}
+
+impl FixtureCatalog {
+    pub(crate) fn new(path: &Path) -> Result<Self> {
+        Ok(Self {
+            path: path.into(),
+            owner: feature_storage::FeatureStorage::for_server_database(path)?,
+        })
+    }
+
+    pub(crate) fn connect(&self, path: &Path) -> Result<SqliteWorkspaceStore> {
+        if self.path != path {
+            return Err(Error::Store("fixture catalog path changed".into()));
+        }
+        drop(Connection::open_with_flags(
+            path,
+            OpenFlags::SQLITE_OPEN_READ_WRITE,
+        )?);
+        // Template preparation skips repeated domain migrations, never native
+        // ownership. Effect admission needs the same physical Host fence as production.
+        let database = self.owner.open_host_catalog(
+            path,
+            "server-catalog",
+            "Host configured Server database",
+            |connection| configure_sqlite(connection),
+        )?;
+        Ok(SqliteWorkspaceStore {
+            conn: StoreConnection::Managed(database),
+            plugin_manifest_cache: Arc::default(),
+            db_executor: crate::db_executor::DbExecutor::new(
+                crate::db_executor::DbExecutorLimits::default(),
+            )?,
+        })
+    }
+}
+
 impl SqliteWorkspaceStore {
     pub(crate) fn open_api_fixture(path: impl AsRef<Path>) -> Result<Self> {
         let path = path.as_ref();
@@ -22,26 +65,7 @@ impl SqliteWorkspaceStore {
     // Only the fresh API fixture may use this after copying its verified template.
     // Open a distinct connection without replacing the DB or sharing a transaction.
     pub(crate) fn connect_prepared_fixture(path: &Path) -> Result<Self> {
-        drop(Connection::open_with_flags(
-            path,
-            OpenFlags::SQLITE_OPEN_READ_WRITE,
-        )?);
-        // Template preparation skips repeated domain migrations, never native
-        // ownership. Effect admission needs the same physical Host fence as production.
-        let owner = feature_storage::FeatureStorage::for_server_database(path)?;
-        let database = owner.open_host_catalog(
-            path,
-            "server-catalog",
-            "Host configured Server database",
-            |connection| configure_sqlite(connection),
-        )?;
-        Ok(Self {
-            conn: StoreConnection::Managed(database),
-            plugin_manifest_cache: Arc::default(),
-            db_executor: crate::db_executor::DbExecutor::new(
-                crate::db_executor::DbExecutorLimits::default(),
-            )?,
-        })
+        FixtureCatalog::new(path)?.connect(path)
     }
 
     fn from_fixture_connection(mut conn: Connection) -> Result<Self> {
@@ -84,20 +108,32 @@ fn prepared_fixture_connections_observe_only_committed_writes_and_keep_foreign_k
     assert!(SqliteWorkspaceStore::connect_prepared_fixture(&path).is_err());
     assert!(!path.exists());
     let writer = SqliteWorkspaceStore::open_api_fixture(&path).unwrap();
-    let reader = SqliteWorkspaceStore::connect_prepared_fixture(&path).unwrap();
-    writer.with_conn(|conn| {
-        let tx = conn.unchecked_transaction()?;
-        tx.execute("INSERT INTO accounts(account_id,kind,handle,display_name,created_at,updated_at) VALUES('owner','user','owner','Owner','1','1')", [])?;
-        reader.with_conn(|other| {
-            assert!(other.is_autocommit());
-            assert_eq!(other.query_row("SELECT COUNT(*) FROM accounts", [], |row| row.get::<_, i64>(0))?, 0);
+    let catalog = FixtureCatalog::new(&path).unwrap();
+    let config = catalog.connect(&path).unwrap();
+    let reader = catalog.clone().connect(&path).unwrap();
+    let other_home = tempfile::tempdir().unwrap();
+    let other = other_home.path().join("other.db");
+    let _other = SqliteWorkspaceStore::open_api_fixture(&other).unwrap();
+    assert!(FixtureCatalog::new(&other).unwrap().connect(&other).is_ok());
+    assert!(matches!(
+        catalog.connect(&other),
+        Err(Error::Store(message)) if message == "fixture catalog path changed"
+    ));
+    for (writer, handle) in [(&writer, "owner"), (&config, "config")] {
+        writer.with_conn(|conn| {
+            let tx = conn.unchecked_transaction()?;
+            tx.execute("INSERT INTO accounts(account_id,kind,handle,display_name,created_at,updated_at) VALUES(?1,'user',?1,'Owner','1','1')", [handle])?;
+            reader.with_conn(|other| {
+                assert!(other.is_autocommit());
+                assert_eq!(other.query_row("SELECT COUNT(*) FROM accounts WHERE account_id=?1", [handle], |row| row.get::<_, i64>(0))?, 0);
+                Ok(())
+            })?;
+            tx.commit()?;
             Ok(())
-        })?;
-        tx.commit()?;
-        Ok(())
-    }).unwrap();
+        }).unwrap();
+    }
     reader.with_conn(|conn| {
-        assert_eq!(conn.query_row("SELECT COUNT(*) FROM accounts", [], |row| row.get::<_, i64>(0))?, 1);
+        assert_eq!(conn.query_row("SELECT COUNT(*) FROM accounts", [], |row| row.get::<_, i64>(0))?, 2);
         assert_eq!(conn.query_row("PRAGMA journal_mode", [], |row| row.get::<_, String>(0))?, "wal");
         assert!(conn.execute("INSERT INTO workspaces(workspace_id,owner_account_id,display_name,state,created_at,updated_at) VALUES('invalid','missing','Invalid','active','1','1')", []).is_err());
         Ok(())

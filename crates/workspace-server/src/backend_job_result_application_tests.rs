@@ -219,6 +219,12 @@ mod result_application_tests {
             job
         );
         assert_eq!(current(&store, &before), after);
+        assert!(!store.with_conn(|conn| Ok(conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM notification_sources WHERE workspace_id=?1 AND role='backend_job'
+             AND json_extract(facts_json,'$.backend_job.job_id')=?2)",
+            params![WORKSPACE, before.job_id],
+            |row| row.get::<_, bool>(0),
+        )?)).unwrap(), "finalization must not recreate a deleted Subject's notification source");
         assert_eq!(
             store
                 .get_backend_job(WORKSPACE, &before.job_id)

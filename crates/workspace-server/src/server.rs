@@ -63,12 +63,14 @@ mod workdir_capacity;
 mod worker_launch_policies;
 mod worker_operations;
 mod worker_protocol;
+mod worker_removal_timing;
 mod worker_startup;
 pub(crate) use worker_operations::{
     WorkerOperationContext, WorkspaceWorker, WorkspaceWorkerMethodSender,
 };
 pub(crate) use worker_protocol::WorkerProtocolEnd;
 use worker_protocol::*;
+use worker_removal_timing::WorkerRemovalTiming;
 
 #[path = "server_drive.rs"]
 mod drive;
@@ -2344,6 +2346,8 @@ pub struct WorkspaceApi {
     #[cfg(test)]
     ticket_edit_before_read: Option<fn(&WorkspaceApi)>,
     #[cfg(test)]
+    runtime_outcome_fault: Option<RuntimeOutcomeFault>,
+    #[cfg(test)]
     journal_before_effect: Option<Arc<dyn Fn(&str) + Send + Sync>>,
     #[cfg(test)]
     memory_before_effect: Option<Arc<dyn Fn(&str) + Send + Sync>>,
@@ -2659,6 +2663,7 @@ impl WorkerRemovalService {
     async fn execute_cleanup_removal(
         &self,
         candidate: &CleanupWorkerCandidate,
+        discard_unrecorded: bool,
     ) -> ApiResult<server_api::WorkerRemoveResponse> {
         let target = RuntimeWorkerRef::new(
             candidate.runtime_id.clone(),
@@ -2674,6 +2679,7 @@ impl WorkerRemovalService {
                 &format!("Browser cleanup: {}", candidate.reason),
                 None,
                 Some(candidate),
+                discard_unrecorded,
             )
             .await
             .or_else(|failure| match failure {
@@ -2815,6 +2821,12 @@ impl WorkerRemovalService {
         cleanup: Option<&CleanupWorkerCandidate>,
         parent_workspace_deletion_operation_id: Option<&str>,
     ) -> std::result::Result<worker::WorkspaceResponse, WorkerRemovalFailure> {
+        let timing = WorkerRemovalTiming::new(
+            &self.workspace_id,
+            target,
+            Some(&prepared.plan.operation_id),
+            "server_resume_total",
+        );
         if prepared.plan.session_disposition
             == worker_runtime::retention::SessionDisposition::Archive
         {
@@ -2836,7 +2848,9 @@ impl WorkerRemovalService {
             if let Some(ack) = erasure_ack {
                 // Replay EXACT old input under the acknowledged permanent fence.
                 // Runtime can return an existing receipt, but cannot re-Archive.
-                match runtime.execute_worker_retention(target, prepared.runtime_request.clone()) {
+                match timing.measure("runtime_retention", || {
+                    runtime.execute_worker_retention(target, prepared.runtime_request.clone())
+                }) {
                     Ok(result) => {
                         if let Err(error) = self
                             .store
@@ -2908,7 +2922,9 @@ impl WorkerRemovalService {
                 }
             }
         }
-        if let Err(error) = subjektiv_journal::validate_removal_retention(self, target, &prepared) {
+        if let Err(error) = timing.measure("journal_validation", || {
+            subjektiv_journal::validate_removal_retention(self, target, &prepared)
+        }) {
             return WorkerRemovalFailure::storage_response(
                 worker_remove_error_response(
                     StatusCode::CONFLICT,
@@ -2918,37 +2934,142 @@ impl WorkerRemovalService {
                 error,
             );
         }
-        let result =
-            match runtime.execute_worker_retention(target, prepared.runtime_request.clone()) {
-                Ok(result) => result,
-                Err(error) => {
-                    if let Err(save_error) = self.store.fail_worker_removal(
-                        &self.workspace_id,
-                        &prepared.plan.operation_id,
-                        &prepared.plan.input_fingerprint,
-                        "runtime_retention_failed",
-                    ) {
-                        return WorkerRemovalFailure::retention_response(save_error);
-                    }
-                    return Ok(runtime_retention_failure_response(
-                        target,
-                        &prepared.plan.operation_id,
-                        "recovery",
-                        &error,
-                    ));
+        let result = match timing.measure("runtime_retention", || {
+            runtime.execute_worker_retention(target, prepared.runtime_request.clone())
+        }) {
+            Ok(result) => result,
+            Err(error) => {
+                if let Err(save_error) = self.store.fail_worker_removal(
+                    &self.workspace_id,
+                    &prepared.plan.operation_id,
+                    &prepared.plan.input_fingerprint,
+                    "runtime_retention_failed",
+                ) {
+                    return WorkerRemovalFailure::retention_response(save_error);
                 }
+                return Ok(runtime_retention_failure_response(
+                    target,
+                    &prepared.plan.operation_id,
+                    "recovery",
+                    &error,
+                ));
+            }
+        };
+        self.finish_resumed_worker_retention(target, &prepared, result, cleanup, &timing)
+    }
+
+    fn reconcile_retired_archive_receipt(
+        &self,
+        runtime: &RuntimeRegistry,
+        target: &RuntimeWorkerRef,
+        prepared: &crate::retention::PreparedWorkerRemoval,
+        cleanup: Option<&CleanupWorkerCandidate>,
+        parent_workspace_deletion_operation_id: Option<&str>,
+    ) -> std::result::Result<worker::WorkspaceResponse, WorkerRemovalFailure> {
+        use crate::retention::WorkerRemovalPlanState;
+        let plan = &prepared.plan;
+        let unconfirmed = || {
+            worker_remove_error_response(
+                StatusCode::CONFLICT,
+                "retired_archive_receipt_unconfirmed",
+                "The retired archive operation requires its original completed Runtime receipt",
+            )
+        };
+        if !matches!(
+            plan.state,
+            WorkerRemovalPlanState::Executing | WorkerRemovalPlanState::Failed
+        ) || plan.session_disposition != worker_runtime::retention::SessionDisposition::Archive
+            || plan.archive_id.is_none()
+            || !plan.blockers.is_empty()
+        {
+            return Ok(unconfirmed());
+        }
+        let timing = WorkerRemovalTiming::new(
+            &self.workspace_id,
+            target,
+            Some(&plan.operation_id),
+            "server_resume_total",
+        );
+        let result = match timing.measure("runtime_retention_receipt", || {
+            runtime.reconcile_completed_worker_retention(target, prepared.runtime_request.clone())
+        }) {
+            Ok(Some(result)) => result,
+            // Older or unavailable Runtime peers cannot authorize physical retry.
+            // Do not advance the plan, detach Workdirs, or substitute a Purge.
+            Ok(None) => return Ok(unconfirmed()),
+            Err(error) => {
+                tracing::warn!(operation_id = %plan.operation_id, ?error, "Retired Archive receipt observation failed");
+                return Ok(unconfirmed());
+            }
+        };
+        // If explicit Session erasure won before the catalog commit, keep its
+        // independent proof path without ever executing the retired request.
+        let erasure_ack = match subjektiv_journal::erased_archive_removal_proof(
+            self, runtime, target, prepared,
+        ) {
+            Ok(ack) => ack,
+            Err(error) => {
+                return WorkerRemovalFailure::storage_response(
+                    worker_remove_error_response(
+                        StatusCode::CONFLICT,
+                        "erased_removal_reconciliation_unconfirmed",
+                        &error.to_string(),
+                    ),
+                    error,
+                );
+            }
+        };
+        if let Some(parent) = parent_workspace_deletion_operation_id {
+            self.store
+                .append_workspace_deletion_child_operation(parent, &plan.operation_id)
+                .map_err(WorkerRemovalFailure::from)?;
+        }
+        if let Some(ack) = erasure_ack {
+            if let Err(error) = self
+                .store
+                .audit_erased_worker_removal_receipt(prepared, &ack, &result)
+            {
+                return WorkerRemovalFailure::commit_response(error, cleanup);
+            }
+            return match self.worker_projection.publish_ordered(|| {
+                self.store
+                    .commit_erased_worker_removal(&self.workspace_id, prepared, &result, &ack)
+                    .map(|commit| ((), commit.catalog))
+            }) {
+                Ok(()) => Ok(worker_remove_success_response(target)),
+                Err(error) => WorkerRemovalFailure::commit_response(error, cleanup),
             };
+        }
+        self.finish_resumed_worker_retention(target, prepared, result, cleanup, &timing)
+    }
+
+    fn finish_resumed_worker_retention(
+        &self,
+        target: &RuntimeWorkerRef,
+        prepared: &crate::retention::PreparedWorkerRemoval,
+        result: worker_runtime::retention::WorkerRetentionExecutionResult,
+        cleanup: Option<&CleanupWorkerCandidate>,
+        timing: &WorkerRemovalTiming,
+    ) -> std::result::Result<worker::WorkspaceResponse, WorkerRemovalFailure> {
+        let commit_timing = timing.phase("journal_validation_and_metadata_commit");
         let commit_result =
-            match subjektiv_journal::finish_worker_removal(self, target, &prepared, &result, || {
+            match subjektiv_journal::finish_worker_removal(self, target, prepared, &result, || {
                 self.worker_projection.publish_ordered(|| {
-                    self.store
-                        .commit_worker_removal(
+                    let commit = if prepared.plan.is_retired_subject_archive() {
+                        self.store.commit_retired_archive_receipt(
+                            &self.workspace_id,
+                            prepared,
+                            &result,
+                        )
+                    } else {
+                        self.store.commit_worker_removal(
                             &self.workspace_id,
                             &prepared.plan.operation_id,
                             &prepared.plan.input_fingerprint,
                             &result,
                         )
-                        .map(|commit| ((), commit.catalog))
+                    };
+                    commit.map(|commit| ((), commit.catalog))
                 })
             }) {
                 Ok(result) => result,
@@ -2963,21 +3084,27 @@ impl WorkerRemovalService {
                     );
                 }
             };
+        drop(commit_timing);
         match commit_result {
             Ok(()) => {
-                subjektiv_journal::after_worker_removal(self, &result);
+                timing.measure("after_removal", || {
+                    subjektiv_journal::after_worker_removal(self, &result)
+                });
                 Ok(worker_remove_success_response(target))
             }
             Err(error) => {
-                if let Err(save_error) = self.store.fail_worker_removal(
-                    &self.workspace_id,
-                    &prepared.plan.operation_id,
-                    &prepared.plan.input_fingerprint,
-                    "metadata_commit_failed",
-                ) && !matches!(
-                    error,
-                    crate::retention::WorkerRetentionError::ManagedConflict(_)
-                ) {
+                if !prepared.plan.is_retired_subject_archive()
+                    && let Err(save_error) = self.store.fail_worker_removal(
+                        &self.workspace_id,
+                        &prepared.plan.operation_id,
+                        &prepared.plan.input_fingerprint,
+                        "metadata_commit_failed",
+                    )
+                    && !matches!(
+                        error,
+                        crate::retention::WorkerRetentionError::ManagedConflict(_)
+                    )
+                {
                     return WorkerRemovalFailure::commit_response(save_error, cleanup);
                 }
                 WorkerRemovalFailure::commit_response(error, cleanup)
@@ -3090,6 +3217,7 @@ impl WorkerRemovalService {
             reason,
             parent_workspace_deletion_operation_id,
             None,
+            false,
         )
         .await
         .or_else(WorkerRemovalFailure::into_response)
@@ -3102,7 +3230,14 @@ impl WorkerRemovalService {
         reason: &str,
         parent_workspace_deletion_operation_id: Option<&str>,
         cleanup: Option<&CleanupWorkerCandidate>,
+        discard_unrecorded: bool,
     ) -> std::result::Result<worker::WorkspaceResponse, WorkerRemovalFailure> {
+        let _timing = WorkerRemovalTiming::new(
+            &self.workspace_id,
+            target,
+            cleanup.and_then(|c| c.removal_operation_id.as_deref()),
+            "server_request_total",
+        );
         let runtime = self
             .runtime
             .upgrade()
@@ -3121,6 +3256,7 @@ impl WorkerRemovalService {
                     parent.as_deref(),
                     None,
                     cleanup.as_ref(),
+                    discard_unrecorded,
                 )
                 .await
         })
@@ -3141,6 +3277,7 @@ impl WorkerRemovalService {
             parent_workspace_deletion_operation_id,
             None,
             None,
+            false,
         )
         .await
         .or_else(WorkerRemovalFailure::into_response)
@@ -3157,7 +3294,15 @@ impl WorkerRemovalService {
         parent_workspace_deletion_operation_id: Option<&str>,
         job_cleanup_owner: Option<&Mutex<Option<(String, String)>>>,
         cleanup: Option<&CleanupWorkerCandidate>,
+        discard_unrecorded: bool,
     ) -> std::result::Result<worker::WorkspaceResponse, WorkerRemovalFailure> {
+        let mut timing = WorkerRemovalTiming::new(
+            &self.workspace_id,
+            target,
+            cleanup.and_then(|c| c.removal_operation_id.as_deref()),
+            "server_total",
+        );
+        let lock_timing = timing.phase("server_lock_wait");
         let remove_lock = {
             let mut locks = self
                 .worker_remove_locks
@@ -3180,10 +3325,13 @@ impl WorkerRemovalService {
                 .clone()
         };
         let _workdir_session_guard = workdir_session_lock.lock().await;
+        drop(lock_timing);
 
-        let recovered_plan = self
-            .store
-            .recover_worker_removal_plan(&self.workspace_id, &target)
+        let recovered_plan = timing
+            .measure("recover_plan", || {
+                self.store
+                    .recover_worker_removal_plan(&self.workspace_id, &target)
+            })
             .map_err(|error| match error {
                 crate::retention::WorkerRetentionError::Store(error) => {
                     WorkerRemovalFailure::from(error)
@@ -3192,15 +3340,21 @@ impl WorkerRemovalService {
                     "Worker removal recovery authority is unavailable".to_string(),
                 ),
             })?;
-        if let Some(expected) = cleanup.and_then(|c| c.removal_operation_id.as_deref())
-            && !recovered_plan
-                .as_ref()
-                .is_some_and(|plan| plan.operation_id == expected)
+        if let Some(plan) = &recovered_plan {
+            timing.bind_operation(&plan.operation_id);
+        }
+        let expected_cleanup_removal = cleanup.and_then(|c| c.removal_operation_id.as_deref());
+        if (discard_unrecorded || expected_cleanup_removal.is_some())
+            && (cleanup.is_none()
+                || recovered_plan
+                    .as_ref()
+                    .map(|plan| plan.operation_id.as_str())
+                    != expected_cleanup_removal)
         {
             return Ok(worker_remove_error_response(
                 StatusCode::CONFLICT,
                 "worker_removal_operation_changed",
-                "Saved Worker removal changed or disappeared; refresh the cleanup plan",
+                "Saved Worker removal changed; refresh the cleanup plan",
             ));
         }
         let expected_removal = job_cleanup_owner
@@ -3282,6 +3436,15 @@ impl WorkerRemovalService {
                     prepared.plan.input_fingerprint.clone(),
                 ));
             }
+            if prepared.plan.is_retired_subject_archive() {
+                return self.reconcile_retired_archive_receipt(
+                    runtime,
+                    target,
+                    &prepared,
+                    cleanup,
+                    parent_workspace_deletion_operation_id,
+                );
+            }
             let prepared = if matches!(
                 prepared.plan.state,
                 crate::retention::WorkerRemovalPlanState::Planned
@@ -3306,12 +3469,21 @@ impl WorkerRemovalService {
                     )
                     .map_err(WorkerRemovalFailure::from)?;
             }
-            if let Some(waiting) =
-                subjektiv_journal::advance_worker_removal(self, runtime, target, &prepared)
-                    .map_err(WorkerRemovalFailure::from)?
+            if let Some(waiting) = timing
+                .measure("journal_advance", || {
+                    subjektiv_journal::advance_worker_removal(
+                        self,
+                        runtime,
+                        target,
+                        &prepared,
+                        discard_unrecorded,
+                    )
+                })
+                .map_err(WorkerRemovalFailure::from)?
             {
                 return Ok(waiting);
             }
+            let workdir_timing = timing.phase("workdir_release");
             if runtime
                 .close_owned_workdir_sessions(target, None)
                 .await
@@ -3344,6 +3516,7 @@ impl WorkerRemovalService {
                 );
                 return WorkerRemovalFailure::detach_failure(&prepared.plan, error);
             }
+            drop(workdir_timing);
             return self
                 .resume_worker_retention(
                     runtime,
@@ -3475,6 +3648,7 @@ impl WorkerRemovalService {
                 .map_err(|_| "Job cleanup child owner poisoned".to_string())? =
                 Some((plan.operation_id.clone(), plan.input_fingerprint.clone()));
         }
+        timing.bind_operation(&plan.operation_id);
         let prepared = match self.store.prepare_worker_removal_execution(
             &self.workspace_id,
             &plan.plan_id,
@@ -3492,12 +3666,21 @@ impl WorkerRemovalService {
                 )
                 .map_err(WorkerRemovalFailure::from)?;
         }
-        if let Some(waiting) =
-            subjektiv_journal::advance_worker_removal(self, runtime, target, &prepared)
-                .map_err(WorkerRemovalFailure::from)?
+        if let Some(waiting) = timing
+            .measure("journal_advance", || {
+                subjektiv_journal::advance_worker_removal(
+                    self,
+                    runtime,
+                    target,
+                    &prepared,
+                    discard_unrecorded,
+                )
+            })
+            .map_err(WorkerRemovalFailure::from)?
         {
             return Ok(waiting);
         }
+        let workdir_timing = timing.phase("workdir_release");
         if runtime
             .close_owned_workdir_sessions(target, None)
             .await
@@ -3531,8 +3714,11 @@ impl WorkerRemovalService {
             );
             return WorkerRemovalFailure::detach_failure(&plan, error);
         }
+        drop(workdir_timing);
 
-        if let Err(error) = subjektiv_journal::validate_removal_retention(self, target, &prepared) {
+        if let Err(error) = timing.measure("journal_validation", || {
+            subjektiv_journal::validate_removal_retention(self, target, &prepared)
+        }) {
             return WorkerRemovalFailure::storage_response(
                 worker_remove_error_response(
                     StatusCode::CONFLICT,
@@ -3542,24 +3728,26 @@ impl WorkerRemovalService {
                 error,
             );
         }
-        let retention_result =
-            match runtime.execute_worker_retention(&target, prepared.runtime_request.clone()) {
-                Ok(result) => result,
-                Err(error) => {
-                    let _ = self.store.fail_worker_removal(
-                        &self.workspace_id,
-                        &plan.operation_id,
-                        &plan.input_fingerprint,
-                        "runtime_retention_failed",
-                    );
-                    return Ok(runtime_retention_failure_response(
-                        target,
-                        &plan.operation_id,
-                        "execution",
-                        &error,
-                    ));
-                }
-            };
+        let retention_result = match timing.measure("runtime_retention", || {
+            runtime.execute_worker_retention(&target, prepared.runtime_request.clone())
+        }) {
+            Ok(result) => result,
+            Err(error) => {
+                let _ = self.store.fail_worker_removal(
+                    &self.workspace_id,
+                    &plan.operation_id,
+                    &plan.input_fingerprint,
+                    "runtime_retention_failed",
+                );
+                return Ok(runtime_retention_failure_response(
+                    target,
+                    &plan.operation_id,
+                    "execution",
+                    &error,
+                ));
+            }
+        };
+        let commit_timing = timing.phase("journal_validation_and_metadata_commit");
         let commit_result = match subjektiv_journal::finish_worker_removal(
             self,
             target,
@@ -3590,6 +3778,7 @@ impl WorkerRemovalService {
                 );
             }
         };
+        drop(commit_timing);
         match commit_result {
             Ok(()) => {}
             Err(error) => {
@@ -3602,7 +3791,9 @@ impl WorkerRemovalService {
                 return WorkerRemovalFailure::commit_response(error, cleanup);
             }
         };
-        subjektiv_journal::after_worker_removal(self, &retention_result);
+        timing.measure("after_removal", || {
+            subjektiv_journal::after_worker_removal(self, &retention_result)
+        });
         Ok(worker_remove_success_response(&target))
     }
 }
@@ -5125,11 +5316,11 @@ fn embedded_runtime_request_audience(config: &ServerConfig) -> crate::Result<Str
         })
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 enum WorkspaceDatabasePreparation {
     Startup,
     #[cfg(test)]
-    PreparedFixture,
+    PreparedFixture(crate::store::FixtureCatalog),
 }
 
 impl WorkspaceDatabasePreparation {
@@ -5137,7 +5328,7 @@ impl WorkspaceDatabasePreparation {
         match self {
             Self::Startup => crate::SqliteWorkspaceStore::open(path),
             #[cfg(test)]
-            Self::PreparedFixture => crate::SqliteWorkspaceStore::connect_prepared_fixture(path),
+            Self::PreparedFixture(catalog) => catalog.connect(path),
         }
     }
 
@@ -5149,8 +5340,8 @@ impl WorkspaceDatabasePreparation {
         match self {
             Self::Startup => SqliteWorkspaceAuthority::new(path, workspace_id),
             #[cfg(test)]
-            Self::PreparedFixture => {
-                let store = self.open_store(&path)?;
+            Self::PreparedFixture(catalog) => {
+                let store = catalog.connect(&path)?;
                 SqliteWorkspaceAuthority::from_fixture_store(path, workspace_id, store)
             }
         }
@@ -5441,7 +5632,9 @@ impl WorkspaceApi {
         let preparation = if config.database_path.exists() {
             WorkspaceDatabasePreparation::Startup
         } else {
-            WorkspaceDatabasePreparation::PreparedFixture
+            WorkspaceDatabasePreparation::PreparedFixture(crate::store::FixtureCatalog::new(
+                &config.database_path,
+            )?)
         };
         let store = Arc::new(crate::SqliteWorkspaceStore::open_api_fixture(
             &config.database_path,
@@ -5557,10 +5750,11 @@ impl WorkspaceApi {
             ServerConfig::server_data_root_for_data_dir(&config.data_root).join("plugin-artifacts");
         let executor = store.db_executor();
         let config_executor = executor.clone();
+        let config_preparation = database_preparation.clone();
         let (config_store, repository_secrets) = executor
             .run(move || {
                 let config_store = Arc::new(
-                    database_preparation
+                    config_preparation
                         .open_store(&database_path)?
                         .with_db_executor(config_executor),
                 );
@@ -5754,6 +5948,8 @@ impl WorkspaceApi {
             plugin_https_transport: None,
             #[cfg(test)]
             ticket_edit_before_read: None,
+            #[cfg(test)]
+            runtime_outcome_fault: None,
             #[cfg(test)]
             journal_before_effect: None,
             #[cfg(test)]
@@ -6444,7 +6640,21 @@ impl WorkspaceApi {
                     break;
                 }
                 Err(_) => break,
-                _ => tokio::time::sleep(std::time::Duration::from_millis(10)).await,
+                Ok(detail) => {
+                    #[cfg(not(test))]
+                    let _ = detail;
+                    #[cfg(test)]
+                    if let Some(observations) = self
+                        .backend_job_recovery
+                        .cleanup_run_observations
+                        .lock()
+                        .unwrap()
+                        .as_ref()
+                    {
+                        let _ = observations.try_send(detail.worker_state.is_some());
+                    }
+                    tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+                }
             }
         }
         Ok(())
@@ -6628,6 +6838,7 @@ impl WorkspaceApi {
                 None,
                 Some(removal_owner),
                 None,
+                false,
             )
             .await;
         let response = match response {
@@ -12759,7 +12970,7 @@ impl server_api::ServerApi for ServerApiContractService {
         // workflow rather than attempting nested admission to the same lane.
         run_host_workflow(api.host_executors.host()?, async move {
             let now = Utc::now().to_rfc3339();
-            if let Err(error) = api
+            let revoked = match api
                 .store
                 .revoke_workspace_runtime_binding_key(
                     &workspace_id,
@@ -12770,6 +12981,8 @@ impl server_api::ServerApi for ServerApiContractService {
                 )
                 .await
             {
+                Ok((_, binding)) => binding,
+                Err(error) => {
                 let kind = match error {
                     Error::RuntimeBindingIdConflict { .. } => {
                         Some(server_api::RuntimeTrustConflictKind::StaleBinding)
@@ -12780,17 +12993,18 @@ impl server_api::ServerApi for ServerApiContractService {
                     _ => None,
                 };
                 if let Some(kind) = kind {
-                    let current = api
-                        .store
-                        .get_workspace_runtime_binding(&workspace_id, &runtime_id)
-                        .await
-                        .map_err(|error| map_error(ApiError::from(error)))?;
+                    // A follow-up read can only supplement this already known refusal.
+                    let current = async {
+                        #[cfg(test)]
+                        api.runtime_outcome_checkpoint(RuntimeOutcomeFault::ConflictObservation)?;
+                        api.store.get_workspace_runtime_binding(&workspace_id, &runtime_id).await
+                    }.await.ok().flatten();
                     return Err(server_api::RuntimeManagementApiError::trust_conflict(
                         server_api::RuntimeTrustConflictResponse {
                             error: kind,
                             message: match kind {
                                 server_api::RuntimeTrustConflictKind::StaleBinding => {
-                                    "the Runtime trust binding changed; reload before retrying".to_string()
+                                    "the Runtime trust binding changed; inspect current trust before making a new change".to_string()
                                 }
                                 server_api::RuntimeTrustConflictKind::FingerprintInUse => {
                                     "the public key is already bound to another Runtime in this Workspace".to_string()
@@ -12804,16 +13018,30 @@ impl server_api::ServerApi for ServerApiContractService {
                     ));
                 }
                 return Err(map_error(ApiError::from(error)));
-            }
+                }
+            };
             api.runtime_binding_expectations
                 .write()
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .remove(&(workspace_id.clone(), runtime_id.clone()));
             api.runtime_subscription_broker
                 .unregister_runtime(&runtime_id);
-            workspace_runtime_detail_on_host(&api, &workspace_id, &runtime_id)
+            let observation_failed = || map_error(ApiError::from(Error::from(
+                crate::RuntimeMutationFollowUpFailure::RevocationObservation,
+            )));
+            #[cfg(test)]
+            api.runtime_outcome_checkpoint(RuntimeOutcomeFault::RevocationDetail)
+                .map_err(|_| observation_failed())?;
+            let detail = workspace_runtime_detail_on_host(&api, &workspace_id, &runtime_id)
                 .await
-                .map_err(map_error)
+                .map_err(|_| observation_failed())?;
+            if detail.trust_key.binding_id.as_deref() != Some(revoked.binding_id.as_str())
+                || detail.trust_key.status != RuntimeTrustKeyStatus::Revoked
+                || !resource_observes_binding(&detail.runtime, &revoked)
+            {
+                return Err(observation_failed());
+            }
+            Ok(detail)
         })
         .await
     }
@@ -33350,6 +33578,29 @@ async fn scan_runtime_registration_workers(api: &WorkspaceApi, runtime_id: &str)
     }).await
 }
 
+#[cfg(test)]
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum RuntimeOutcomeFault {
+    EnrollmentBindingRead,
+    EnrollmentStatusObservation,
+    LocalRegistration,
+    RegistrationResource,
+    ConflictObservation,
+    RevocationDetail,
+}
+
+#[cfg(test)]
+impl WorkspaceApi {
+    fn runtime_outcome_checkpoint(&self, point: RuntimeOutcomeFault) -> Result<()> {
+        if self.runtime_outcome_fault == Some(point) {
+            return Err(Error::Store(
+                "synthetic Runtime outcome boundary failure".into(),
+            ));
+        }
+        Ok(())
+    }
+}
+
 fn publish_workspace_runtime_binding(
     api: &WorkspaceApi,
     binding: WorkspaceRuntimeBinding,
@@ -33363,6 +33614,8 @@ fn publish_workspace_runtime_binding(
         );
     api.runtime_subscription_broker
         .unregister_runtime(&binding.runtime_id);
+    #[cfg(test)]
+    api.runtime_outcome_checkpoint(RuntimeOutcomeFault::LocalRegistration)?;
     api.register_workspace_runtime_binding(binding)
 }
 
@@ -33445,16 +33698,25 @@ async fn create_remote_runtime(
                 &actor.account_id,
             )
             .await?;
-        publish_workspace_runtime_binding(&mutation_api, binding)?;
+        publish_workspace_runtime_binding(&mutation_api, binding.clone())
+            .map_err(|_| Error::from(crate::RuntimeMutationFollowUpFailure::LocalRegistration))?;
+        let observation_failed = crate::RuntimeMutationFollowUpFailure::RegistrationObservation;
+        #[cfg(test)]
+        mutation_api
+            .runtime_outcome_checkpoint(RuntimeOutcomeFault::RegistrationResource)
+            .map_err(|_| {
+                Error::from(crate::RuntimeMutationFollowUpFailure::RegistrationObservation)
+            })?;
         let resource = workspace_runtime_resources_response_on_host(
             &mutation_api,
             mutation_api.workspace_id(),
         )
-        .await?
+        .await
+        .map_err(|_| Error::from(crate::RuntimeMutationFollowUpFailure::RegistrationObservation))?
         .items
         .into_iter()
-        .find(|resource| resource.runtime.runtime_id == runtime_id)
-        .ok_or_else(|| Error::UnknownRuntime(runtime_id.clone()))?;
+        .find(|resource| resource_observes_binding(resource, &binding))
+        .ok_or_else(|| Error::from(observation_failed))?;
         Ok::<_, ApiError>((mutation, resource))
     })
     .await?;
@@ -36603,6 +36865,21 @@ async fn workspace_runtime_resources_response_on_host(
     })
 }
 
+fn resource_observes_binding(
+    resource: &WorkspaceRuntimeResource,
+    binding: &WorkspaceRuntimeBinding,
+) -> bool {
+    resource.runtime.runtime_id == binding.runtime_id
+        && resource
+            .management
+            .binding
+            .as_ref()
+            .is_some_and(|observed| {
+                observed.binding_id == binding.binding_id
+                    && observed.revoked_at == binding.revoked_at
+            })
+}
+
 fn runtime_binding_summary(binding: &WorkspaceRuntimeBinding) -> WorkspaceRuntimeBindingSummary {
     WorkspaceRuntimeBindingSummary {
         binding_id: binding.binding_id.clone(),
@@ -39476,6 +39753,15 @@ impl ApiError {
                 Error::WorkdirOccupied { .. } => "workdir_occupied",
                 Error::RuntimeBindingIdConflict { .. } => "stale_binding",
                 Error::RuntimeBindingFingerprintConflict { .. } => "fingerprint_in_use",
+                Error::RuntimeMutationFollowUp(
+                    crate::RuntimeMutationFollowUpFailure::LocalRegistration,
+                ) => "runtime_registration_saved_local_registration_failed",
+                Error::RuntimeMutationFollowUp(
+                    crate::RuntimeMutationFollowUpFailure::RegistrationObservation,
+                ) => "runtime_registration_saved_observation_unavailable",
+                Error::RuntimeMutationFollowUp(
+                    crate::RuntimeMutationFollowUpFailure::RevocationObservation,
+                ) => "runtime_revocation_confirmed_observation_unavailable",
                 _ => status.canonical_reason().unwrap_or("error"),
             },
             message,
@@ -39739,6 +40025,12 @@ fn api_error_response_message(error: &Error) -> String {
         }
         Error::RuntimeOperationFailed { code, message, .. } => {
             format!("{code}: {}", sanitize_backend_error(message))
+        }
+        Error::RuntimeBindingIdConflict { .. } => {
+            "the Runtime trust binding changed; inspect current trust before making a new change".into()
+        }
+        Error::RuntimeBindingFingerprintConflict { .. } => {
+            "the public key is already bound to another Runtime in this Workspace".into()
         }
         _ => sanitize_backend_error(&error.to_string()),
     }
@@ -40348,13 +40640,19 @@ mod tests {
                 host.install_features(worker::feature::FeatureRegistryBuilder::new().with_module(
                     worker::feature::builtin::ticket::TicketFeature::new(
                         client.clone(),
-                        worker::feature::builtin::ticket::TicketFeatureAccess::read_only(),
+                        worker::feature::builtin::ticket::TicketFeatureAccess {
+                            coordination_read: true,
+                            ..worker::feature::builtin::ticket::TicketFeatureAccess::read_only()
+                        },
                     ),
                 ));
             assert!(!report.has_errors());
             let tools = host.engine().tool_server_handle();
             tools.flush_pending();
-            let tool = tools.get_tool("NotificationDiagnostics").unwrap().1;
+            let tool = tools
+                .get_tool("NotificationDiagnostics")
+                .expect("coordination read surface registers NotificationDiagnostics")
+                .1;
             let read = |event: &str, supplied: Option<&str>| {
                 json!({"source_event_id":event,"job_id":supplied}).to_string()
             };
@@ -53005,6 +53303,8 @@ mod tests {
         input_hook: std::sync::Mutex<
             Option<Box<dyn FnOnce(&worker_runtime::identity::WorkerRef) + Send + 'static>>,
         >,
+        before_snapshot: Mutex<Option<Box<dyn FnOnce() + Send>>>,
+        stop_entry: Mutex<Option<tokio::sync::oneshot::Sender<Option<String>>>>,
         input_request_ids: std::sync::Mutex<Vec<Option<String>>>,
         accept_restores: std::sync::atomic::AtomicBool,
         restore_failure:
@@ -53060,6 +53360,8 @@ mod tests {
                 input_failure: std::sync::Mutex::new(None),
                 cancel_failure: std::sync::Mutex::new(None),
                 input_hook: std::sync::Mutex::new(None),
+                before_snapshot: Mutex::new(None),
+                stop_entry: Mutex::new(None),
                 input_request_ids: std::sync::Mutex::new(Vec::new()),
                 accept_restores: std::sync::atomic::AtomicBool::new(false),
                 restore_failure: std::sync::Mutex::new(None),
@@ -53627,6 +53929,10 @@ mod tests {
             &self,
             worker_ref: &worker_runtime::identity::WorkerRef,
         ) -> Option<protocol::Event> {
+            let before_snapshot = self.before_snapshot.lock().unwrap().take();
+            if let Some(before_snapshot) = before_snapshot {
+                before_snapshot();
+            }
             self.contexts
                 .lock()
                 .unwrap()
@@ -53813,6 +54119,16 @@ mod tests {
                     "No fixture execution or matching stop receipt",
                 );
             };
+            if let Some(entry) = self.stop_entry.lock().unwrap().take() {
+                let _ = entry.send(
+                    execution
+                        .state
+                        .lock()
+                        .unwrap()
+                        .last_finished_submission_request_id
+                        .clone(),
+                );
+            }
             let shutdown_command_id = 1;
             if let Err(result) = execution.dispatch(protocol::Method::Shutdown {
                 command: protocol::WorkerCommandEnvelope::new(shutdown_command_id),
@@ -53977,6 +54293,7 @@ mod tests {
                 )
                 .with_worker_state(execution.state.lock().unwrap().clone())
             } else if let Some(submission_request_id) = submission_request_id {
+                let running = self.hold_submission_open.load(Ordering::Acquire);
                 worker_runtime::execution::WorkerExecutionResult::accepted_submission(
                     worker_runtime::execution::WorkerExecutionOperation::Input,
                     submission_request_id.clone(),
@@ -53987,11 +54304,9 @@ mod tests {
                     flow: protocol::WorkerFlowObservation::Unavailable,
                     state_sequence: 0,
                     last_command_id: 0,
-                    last_finished_submission_request_id: (!self
-                        .hold_submission_open
-                        .load(Ordering::Acquire))
-                    .then_some(submission_request_id),
-                    state: if self.hold_submission_open.load(Ordering::Acquire) {
+                    last_finished_submission_request_id: (!running)
+                        .then_some(submission_request_id),
+                    state: if running {
                         protocol::WorkerState::Busy(protocol::WorkerBusyState::Run(
                             protocol::WorkerRunState::Running,
                         ))
@@ -65813,6 +66128,7 @@ mod tests {
             worker_target_ids: vec![target.clone()],
             workdir_target_ids: Vec::new(),
             confirm_dirty_discard_target_ids: Vec::new(),
+            confirm_unrecorded_discard_target_ids: Vec::new(),
         };
         let error = execute_runtime_cleanup(&api, "runtime-test", stale)
             .await
@@ -65829,6 +66145,7 @@ mod tests {
             worker_target_ids: vec![target],
             workdir_target_ids: Vec::new(),
             confirm_dirty_discard_target_ids: Vec::new(),
+            confirm_unrecorded_discard_target_ids: Vec::new(),
         };
         let error = execute_runtime_cleanup(&api, "runtime-test", pinned)
             .await
@@ -65909,7 +66226,7 @@ mod tests {
         let _ = subscriber.take_snapshot();
 
         WorkerRemovalService::new(&api)
-            .execute_cleanup_removal(&candidate)
+            .execute_cleanup_removal(&candidate, false)
             .await
             .unwrap();
 
@@ -66049,6 +66366,7 @@ mod tests {
             worker_target_ids: vec![candidate.target_id.clone()],
             workdir_target_ids: Vec::new(),
             confirm_dirty_discard_target_ids: Vec::new(),
+            confirm_unrecorded_discard_target_ids: Vec::new(),
         };
 
         let Json(response) = scoped_execute_runtime_cleanup(
@@ -66252,6 +66570,7 @@ mod tests {
             worker_target_ids: Vec::new(),
             workdir_target_ids: vec![dirty_target],
             confirm_dirty_discard_target_ids: Vec::new(),
+            confirm_unrecorded_discard_target_ids: Vec::new(),
         };
         let retained = execute_runtime_cleanup(&api, "runtime-test", missing_confirmation)
             .await
@@ -66268,6 +66587,7 @@ mod tests {
             worker_target_ids: Vec::new(),
             workdir_target_ids: vec![removed_target],
             confirm_dirty_discard_target_ids: Vec::new(),
+            confirm_unrecorded_discard_target_ids: Vec::new(),
         };
         let response = execute_runtime_cleanup(&api, "runtime-test", delete_removed)
             .await
@@ -67311,14 +67631,14 @@ mod tests {
                 workspace_id: TEST_WORKSPACE_ID.to_string(),
                 operation_id: operation_id.to_string(),
                 request_fingerprint: request_fingerprint.clone(),
-                repository_id: TEST_REPOSITORY_ID.to_string(),
+                repository_id,
                 selector: Some("HEAD".to_string()),
                 requested_runtime_id: Some(EMBEDDED_WORKER_RUNTIME_ID.to_string()),
                 resolved_runtime_id: EMBEDDED_WORKER_RUNTIME_ID.to_string(),
                 config_projection_digest: "sha256:test".to_string(),
                 source_kind: Some("local_path".to_string()),
-                source_uri: Some("/tmp/repo".to_string()),
-                source_fingerprint: Some("sha256:test".to_string()),
+                source_uri: Some(repository.source.uri.clone()),
+                source_fingerprint: Some(repository.source_fingerprint.clone()),
                 credential_id: None,
                 credential_fingerprint: None,
                 host_trust_id: None,
@@ -68035,10 +68355,9 @@ mod tests {
             StatusCode::CONFLICT,
         )
         .await;
-        assert!(
-            stale.to_string().contains("identity conflict"),
-            "unexpected stale-binding response: {stale}"
-        );
+        assert_eq!(stale["error"], "stale_binding", "{stale}");
+        assert!(!stale.to_string().contains(&original.binding_id));
+        assert!(!stale.to_string().contains("binding-stale"));
         let binding = api
             .store
             .get_workspace_runtime_binding(TEST_WORKSPACE_ID, "guarded-runtime")
@@ -69870,9 +70189,8 @@ mod tests {
         assert!(
             rejected_input.diagnostics.iter().any(|diagnostic| {
                 diagnostic.code == "embedded_worker_execution_rejected"
-                    && diagnostic
-                        .message
-                        .contains("Worker has no current Active execution; restore explicitly")
+                    && diagnostic.control
+                        == Some(protocol::control_failure::RuntimeControlCause::ExecutionRejected)
             }),
             "input must be rejected before backend dispatch: {:?}",
             rejected_input.diagnostics
@@ -69911,8 +70229,35 @@ mod tests {
             )
             .await
             .unwrap();
-        assert_eq!(before_stop.status, StatusCode::CONFLICT.as_u16());
-        assert!(before_stop.body.contains("worker_not_stopped"));
+        // An unconfirmed recovered Worker is unavailable, not an observed active
+        // Worker. The failure is a typed pre-plan lookup with no removal identity.
+        let assert_unavailable_lookup = |reply: &worker::WorkspaceResponse| {
+            assert_eq!(
+                reply.status,
+                StatusCode::SERVICE_UNAVAILABLE.as_u16(),
+                "{}",
+                reply.body
+            );
+            let lookup = server_api::removal_lookup::decode(
+                reply.body.as_bytes(),
+                reply.status,
+                reply.content_type.as_deref().unwrap(),
+            )
+            .expect("typed removal lookup failure");
+            assert_eq!(
+                lookup.cause,
+                protocol::control_failure::RuntimeControlCause::ExecutionUnavailable
+            );
+            assert!(
+                server_api::removal_lookup::decode_attempt(
+                    reply.body.as_bytes(),
+                    reply.status,
+                    reply.content_type.as_deref().unwrap(),
+                )
+                .is_none()
+            );
+        };
+        assert_unavailable_lookup(&before_stop);
 
         let stopped = restored
             .runtime
@@ -69954,7 +70299,7 @@ mod tests {
             )
             .await
             .unwrap();
-        assert_eq!(unconfirmed.status, StatusCode::CONFLICT.as_u16());
+        assert_unavailable_lookup(&unconfirmed);
         assert!(restored.runtime.worker(&worker_ref).is_ok());
         assert!(
             restored
@@ -70250,25 +70595,23 @@ mod tests {
 
     #[tokio::test]
     async fn proxies_worker_protocol_ws_as_raw_events() {
-        let (_runtime, worker_ref, endpoint, execution) = spawn_runtime_worker().await;
-        let source = RuntimeObservationSourceConfig {
-            worker: RuntimeWorkerRef::new("runtime-a", "worker-a"),
-            endpoint,
-            bearer_token: Some(TEST_RUNTIME_HTTP_TOKEN.to_owned()),
-        };
-        let (url, _dir) = spawn_workspace_proxy(source).await;
+        let (_runtime, worker_ref, base_url, execution) = spawn_runtime_worker().await;
+        let worker_id = worker_ref.worker_id.to_string();
+        let (url, _dir) = spawn_workspace_proxy(base_url, &worker_id).await;
         let (mut stream, _) = connect_async(&url).await.unwrap();
-        assert!(matches!(
-            next_client_frame(&mut stream).await,
-            protocol::Event::Snapshot { .. }
-        ));
+        let initial = next_client_frame(&mut stream).await;
+        assert!(
+            matches!(initial, protocol::Event::Snapshot { ref greeting, .. }
+                if greeting.worker_name == worker_id),
+            "{initial:?}"
+        );
 
         stream
             .send(Message::Text(
                 serde_json::to_string(&protocol::Method::ListCompletions {
                     kind: protocol::CompletionKind::File,
                     prefix: String::new(),
-                    request_id: None,
+                    request_id: Some("raw-events-roundtrip".into()),
                     context: None,
                 })
                 .unwrap()
@@ -70276,10 +70619,15 @@ mod tests {
             ))
             .await
             .unwrap();
-        assert!(matches!(
-            next_client_frame(&mut stream).await,
-            protocol::Event::Completions { .. }
-        ));
+        let completed = next_client_frame(&mut stream).await;
+        assert!(
+            matches!(
+                completed,
+                protocol::Event::Completions { request_id: Some(ref id), .. }
+                    if id == "raw-events-roundtrip"
+            ),
+            "{completed:?}"
+        );
 
         execution.emit_worker_event(
             &worker_ref,
@@ -70287,10 +70635,11 @@ mod tests {
                 text: "live".into(),
             },
         );
-        assert!(matches!(
-            next_client_frame(&mut stream).await,
-            protocol::Event::TextDelta { .. }
-        ));
+        let delta = next_client_frame(&mut stream).await;
+        assert!(
+            matches!(delta, protocol::Event::TextDelta { ref text } if text == "live"),
+            "{delta:?}"
+        );
     }
 
     fn embedded_protocol_test_source(
@@ -70963,20 +71312,19 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn proxy_maps_runtime_worker_not_found_http_404_to_protocol_error_event() {
-        let (_runtime, _worker_ref, endpoint, _execution) = spawn_runtime_worker().await;
-        let endpoint = endpoint.replace("/protocol/ws", "/missing-worker/protocol/ws");
-        let source = RuntimeObservationSourceConfig {
-            worker: RuntimeWorkerRef::new("runtime-a", "worker-a"),
-            endpoint,
-            bearer_token: Some(TEST_RUNTIME_HTTP_TOKEN.to_owned()),
-        };
-        let (url, _dir) = spawn_workspace_proxy(source).await;
+    async fn proxy_maps_runtime_worker_subscription_rejection_to_protocol_error_event() {
+        let (_runtime, _worker_ref, base_url, _execution) = spawn_runtime_worker().await;
+        // The Backend retains a known Worker whose exact UUID is absent from
+        // the registered Runtime; exercise a real upstream rejection.
+        let missing_worker = WorkerId::now_v7().to_string();
+        let (url, _dir) = spawn_workspace_proxy(base_url, &missing_worker).await;
         let (mut stream, _) = connect_async(&url).await.unwrap();
-        assert!(matches!(
-            next_client_frame(&mut stream).await,
-            protocol::Event::Error { .. }
-        ));
+        let event = next_client_frame(&mut stream).await;
+        assert!(
+            matches!(event, protocol::Event::Error { ref message, .. }
+            if message.ends_with(&format!("worker {missing_worker} was not found"))),
+            "{event:?}"
+        );
     }
 
     async fn next_client_frame(
@@ -71076,11 +71424,12 @@ mod tests {
                 .unwrap()
             }
         });
-        let endpoint = format!(
-            "ws://{runtime_addr}/v1/workers/{}/protocol/ws",
-            worker_ref.worker_id
-        );
-        (runtime, worker_ref, endpoint, execution)
+        (
+            runtime,
+            worker_ref,
+            format!("http://{runtime_addr}"),
+            execution,
+        )
     }
 
     fn test_browser_request_actor() -> RequestActor {
@@ -71113,14 +71462,19 @@ mod tests {
     }
 
     async fn spawn_workspace_proxy(
-        source: RuntimeObservationSourceConfig,
+        base_url: String,
+        worker_id: &str,
     ) -> (String, tempfile::TempDir) {
         let dir = tempfile::tempdir().unwrap();
         let mut config = test_server_config(dir.path());
         let store = test_control_store(&config);
-        let runtime_id = source.worker.runtime_id.clone();
-        let worker_id = source.worker.worker_id.clone();
-        config.runtime_event_sources.push(source);
+        let runtime_id = "runtime-a";
+        config.remote_runtime_sources.push(RemoteRuntimeConfig::new(
+            runtime_id,
+            "Proxy fixture Runtime",
+            base_url,
+            Some(TEST_RUNTIME_HTTP_TOKEN.to_owned()),
+        ));
         let api = WorkspaceApi::new_with_execution_backend(
             config,
             Arc::new(store),
@@ -71130,7 +71484,7 @@ mod tests {
         .unwrap();
         let app_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let app_addr = app_listener.local_addr().unwrap();
-        seed_worker_source_member(&api, &runtime_id, &worker_id);
+        seed_worker_source_member(&api, runtime_id, worker_id);
         let app = authenticated_protocol_fixture_router(api);
         tokio::spawn(async move { axum::serve(app_listener, app).await.unwrap() });
         (

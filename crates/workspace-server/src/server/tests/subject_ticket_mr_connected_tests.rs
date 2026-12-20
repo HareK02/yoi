@@ -13,15 +13,14 @@
 //! evidence with authority refusals.
 //! Approval wakes production publication against the Coder's isolated temp clone.
 //! No Subject completion call or model-side target push drives the positive path.
-#[path = "../../../../../tests/support/notice_checkpoint.rs"]
-mod notice_checkpoint;
-
+use super::ordinary_subject::subject_tools;
 use super::*;
 #[path = "subject_ticket_mr_connected_tests/review_attempt_tests.rs"]
 mod review_attempt_tests;
 use std::time::Duration;
 
 const BODY: &str = "mr-connected-body:";
+const BODY_EVALUATE: &str = "mr-connected-evaluate:";
 const CODER: &str = "mr-connected-coder:";
 const LIMIT: Duration = Duration::from_secs(90);
 const SOURCE: &str = "work/mr-connected-source";
@@ -31,6 +30,7 @@ const REVIEW_BLOCKER: &str = "Unreviewed control deliberately stops before indep
 
 #[derive(Clone)]
 struct MrModel {
+    reported: tokio::sync::mpsc::Sender<Value>,
     evaluated: tokio::sync::mpsc::Sender<Value>,
     seen: Arc<Mutex<std::collections::BTreeSet<String>>>,
 }
@@ -68,6 +68,22 @@ fn text(request: &agen::llm_client::Request) -> String {
         })
         .collect::<Vec<_>>()
         .join("\n")
+}
+fn assert_builtin_coder_flow_projected(request: &agen::llm_client::Request) {
+    let definition = flow::builtin_flow_source(flow::CODER_REVIEW_FLOW_SLUG)
+        .unwrap()
+        .compile()
+        .unwrap();
+    let instructions = &definition.state(&definition.initial).unwrap().instructions;
+    assert!(
+        request
+            .items
+            .iter()
+            .any(|item| matches!(item, Item::Message { content, .. }
+            if content.iter().any(|part| matches!(part, ContentPart::Text { text }
+                if text == instructions)))),
+        "builtin coder-review initial instructions were not projected"
+    );
 }
 // Creation is deliberately idle and Ticket-free. Observe the exact live
 // attachments, record involvement without assigning Ticket responsibility or
@@ -191,24 +207,22 @@ impl MrModel {
                 .unwrap()
                 .contains("MR normal requirement")
         );
-        // Explicit explicit Flow input selected the actual builtin recipe.
-        // Tool publication alone is not evidence of this Flow being active.
-        let context = format!(
-            "{}\n{}",
-            request.system_prompt.as_deref().unwrap_or_default(),
-            text(request)
-        );
-        assert!(
-            context.contains("This is an optional code recipe"),
-            "explicit coder-review implement instructions missing"
-        );
+        assert_builtin_coder_flow_projected(request);
         assert!(
             request
                 .tools
                 .iter()
                 .any(|tool| tool.name == "CompleteMergeRequest")
         );
-        if success(request, "mr-coder-result").is_some() {
+        if let Some(receipt) = success(request, "mr-coder-result") {
+            if self
+                .seen
+                .lock()
+                .unwrap()
+                .insert(format!("reported:{ticket}"))
+            {
+                self.reported.send(receipt).await.unwrap();
+            }
             return done();
         }
         if let Some(mr) = success(request, "mr-coder-open") {
@@ -273,8 +287,9 @@ impl MrModel {
     }
 
     async fn body(&self, request: &agen::llm_client::Request, input: Value) -> Vec<Event> {
-        for forbidden in ["Read", "Write", "Bash", "SubWorkerSpawn"] {
-            assert!(!request.tools.iter().any(|tool| tool.name == forbidden));
+        subject_tools::assert_restricted_tools(request);
+        if let Some(input) = subject_tools::workdir_read_probe(request) {
+            return call(request, subject_tools::WORKDIR_READ_PROBE, "Read", input);
         }
         assert!(
             request
@@ -320,17 +335,9 @@ impl MrModel {
         ) {
             return events;
         }
-        // Discover the saved result through the real business notification, not
-        // a shared model channel or test-driver WorkerNotify.
-        let incoming = text(request);
-        let Some(offset) = incoming.find("implementation-result:") else {
+        let Some(result_id) = input["result_id"].as_str() else {
             return done();
         };
-        let result_id: String = incoming[offset + "implementation-result:".len()..]
-            .chars()
-            .take_while(|ch| ch.is_ascii_alphanumeric() || *ch == '-')
-            .collect();
-        assert!(!result_id.is_empty());
         let Some(saved) = success(request, "mr-body-result") else {
             return call(
                 request,
@@ -424,6 +431,8 @@ impl agen::llm_client::LlmClient for MrModel {
     {
         let events = if let Some(input) = marker(&request, CODER) {
             self.coder(&request, input).await
+        } else if let Some(input) = marker(&request, BODY_EVALUATE) {
+            self.body(&request, input).await
         } else if let Some(input) = marker(&request, BODY) {
             self.body(&request, input).await
         } else {
@@ -437,6 +446,23 @@ async fn ok(h: &ConnectedWorkerHarness, method: &str, path: &str, input: Value) 
     assert_eq!(status, StatusCode::OK, "{method} {path}: {body}");
     body
 }
+async fn send_subject_request(
+    h: &ConnectedWorkerHarness,
+    conversation: &str,
+    operation: &str,
+    prefix: &str,
+    input: &Value,
+) {
+    let result = ok(
+        h,
+        "POST",
+        &format!("/api/w/{TEST_WORKSPACE_ID}/chat/conversations/{conversation}/messages"),
+        json!({"operation_id":operation,"text":format!("{prefix}{input}")}),
+    )
+    .await;
+    assert_eq!(result["delivery"]["state"], "accepted", "{result}");
+}
+
 fn git(root: &Path, args: &[&str]) -> String {
     let output = std::process::Command::new("git")
         .arg("-C")
@@ -457,7 +483,9 @@ async fn ordinary_subject_explicit_coder_review_publishes_mr_and_preserves_unrev
     use worker_runtime::working_directory::WorkingDirectoryMaterializer;
     crate::restore_test_environment::require_restore_test_environment();
     let (evaluated, mut evaluations) = tokio::sync::mpsc::channel(2);
+    let (reported, mut reports) = tokio::sync::mpsc::channel(1);
     let h = ConnectedWorkerHarness::start(MrModel {
+        reported,
         evaluated,
         seen: Default::default(),
     })
@@ -543,9 +571,34 @@ async fn ordinary_subject_explicit_coder_review_publishes_mr_and_preserves_unrev
         "workdir_attachments":[{"alias":"checkout","working_directory_id":wd}],
         "authorization":{"kind":"assignment","assignment":assignment}});
     assert!(spawn.get("flow").is_none());
-    let sent = ok(&h, "POST", &format!("/api/w/{TEST_WORKSPACE_ID}/chat/conversations/{}/messages",conversation["id"].as_str().unwrap()), json!({
-        "operation_id":"mr-connected-request", "text":format!("{BODY}{}",json!({"subject":subject,"ticket":ticket,"before":before,"spawn":spawn}))})).await;
-    assert_eq!(sent["delivery"]["state"], "accepted", "{sent}");
+    let conversation_id = conversation["id"].as_str().unwrap();
+    let mut body_input = json!({"subject":subject,"ticket":ticket,"before":before,"spawn":spawn});
+    send_subject_request(
+        &h,
+        conversation_id,
+        "mr-connected-request",
+        BODY,
+        &body_input,
+    )
+    .await;
+    let saved = tokio::time::timeout(LIMIT, reports.recv())
+        .await
+        .expect("Coder reports its blocker")
+        .unwrap();
+    let subject_body = RuntimeWorkerRef::new(
+        CONNECTED_RUNTIME,
+        body["body"]["current"]["worker_id"].as_str().unwrap(),
+    );
+    body_idle_now(&h, &subject_body).await;
+    body_input["result_id"] = saved["result_id"].clone();
+    send_subject_request(
+        &h,
+        conversation_id,
+        "mr-connected-evaluate",
+        BODY_EVALUATE,
+        &body_input,
+    )
+    .await;
     let evaluation = tokio::time::timeout(LIMIT, evaluations.recv())
         .await
         .expect("body must inspect the actual saved blocker, MR and committed validation evidence")
@@ -590,7 +643,7 @@ async fn ordinary_subject_explicit_coder_review_publishes_mr_and_preserves_unrev
     assert!(
         notifications(&snapshot.snapshot)
             .iter()
-            .any(|message| message.contains("implementation-result:"))
+            .all(|message| !message.contains("implementation-result:"))
     );
     let mr_id = evaluation["merge_request_id"].as_str().unwrap();
     let mr = merge_request_store(&h.api, TEST_WORKSPACE_ID)
@@ -663,6 +716,7 @@ async fn ordinary_subject_explicit_coder_review_publishes_mr_and_preserves_unrev
 }
 
 const FULL_BODY: &str = "full-r2-body:";
+const FULL_EVALUATE: &str = "full-r2-evaluate:";
 const FULL_CODER: &str = "full-r2-coder:";
 const REVIEWER: &str = "full-r2-independent-reviewer:";
 const REVIEWER_NAME: &str = "full-r2-independent-reviewer";
@@ -738,17 +792,6 @@ fn assert_approved(mr: &Value, requirements: &Value) {
         "an actual registered child, not the implementing parent, submitted the verdict"
     );
 }
-fn result_id_from_notification(request: &agen::llm_client::Request) -> Option<String> {
-    let incoming = text(request);
-    let offset = incoming.find("implementation-result:")?;
-    Some(
-        incoming[offset + "implementation-result:".len()..]
-            .chars()
-            .take_while(|ch| ch.is_ascii_alphanumeric() || *ch == '-')
-            .collect(),
-    )
-}
-
 #[derive(Clone)]
 struct FullModel {
     live: Option<Arc<dyn agen::llm_client::LlmClient>>,
@@ -808,7 +851,7 @@ impl FullModel {
             "implement" => ("Bash", "full-r2-source-published", "exit_code", "review"),
             "review" => (
                 "ShowMergeRequest",
-                "approve",
+                "\"decision\":\"approve\"",
                 "ticket_content_digest",
                 "integrate",
             ),
@@ -1121,15 +1164,7 @@ impl FullModel {
                 .iter()
                 .any(|tool| tool.name == "CompleteMergeRequest")
         );
-        let context = format!(
-            "{}\n{}",
-            request.system_prompt.as_deref().unwrap_or_default(),
-            text(request)
-        );
-        assert!(
-            context.contains("optional code recipe"),
-            "actual explicit builtin coder-review Flow missing"
-        );
+        assert_builtin_coder_flow_projected(request);
         if let Some(existing) = input["existing_mr"].as_str() {
             if success(request, "full-coder-flow-approved").is_none() {
                 if success(request, "full-coder-verdict").is_none() {
@@ -1152,7 +1187,7 @@ impl FullModel {
                 request,
                 "full-coder-flow-implement",
                 "RequestFlowTransition",
-                json!({"reason":"Current Ticket requirements and assigned Workdir permit new implementation; there is no existing MR in this scenario"}),
+                json!({"reason":"The current Ticket requests implementation, with no existing MR"}),
             );
         }
         if let Some(terminal) = success(request, "full-coder-flow-done") {
@@ -1444,8 +1479,9 @@ impl FullModel {
         )
     }
     async fn body(&self, request: &agen::llm_client::Request, input: Value) -> Vec<Event> {
-        for forbidden in ["Read", "Write", "Bash", "SubWorkerSpawn"] {
-            assert!(!request.tools.iter().any(|tool| tool.name == forbidden));
+        subject_tools::assert_restricted_tools(request);
+        if let Some(input) = subject_tools::workdir_read_probe(request) {
+            return call(request, subject_tools::WORKDIR_READ_PROBE, "Read", input);
         }
         let ticket = input["ticket"].as_str().unwrap();
         let Some(requirements) = success(request, "full-body-requirements") else {
@@ -1476,7 +1512,7 @@ impl FullModel {
         ) {
             return events;
         }
-        let Some(result_id) = result_id_from_notification(request) else {
+        let Some(result_id) = input["result_id"].as_str() else {
             return done();
         };
         let Some(saved) = success(request, "full-body-result") else {
@@ -1601,6 +1637,8 @@ impl agen::llm_client::LlmClient for FullModel {
             self.reviewer(&request, input).await
         } else if let Some(input) = marker(&request, FULL_CODER) {
             self.coder(&request, input).await
+        } else if let Some(input) = marker(&request, FULL_EVALUATE) {
+            self.body(&request, input).await
         } else if let Some(input) = marker(&request, FULL_BODY) {
             self.body(&request, input).await
         } else {
@@ -1609,7 +1647,7 @@ impl agen::llm_client::LlmClient for FullModel {
         Ok(Box::pin(futures::stream::iter(events.into_iter().map(Ok))))
     }
 }
-async fn body_idle_now(h: &ConnectedWorkerHarness, worker: &RuntimeWorkerRef) {
+pub(super) async fn body_idle_now(h: &ConnectedWorkerHarness, worker: &RuntimeWorkerRef) {
     let mut observed = h.runtime.subscribe_worker_observation().unwrap();
     let source = worker_runtime::identity::WorkerRef::try_from(worker).unwrap();
     tokio::time::timeout(LIMIT, async {
@@ -1853,9 +1891,20 @@ async fn full_mr_run(
         .unwrap();
     let before = git(h._dir.path(), &["rev-parse", "HEAD"]);
     git(h._dir.path(), &["branch", FULL_TARGET]);
-    let reject_hook = h._dir.path().join(".git/hooks/update");
+    let hook_dir = h._dir.path().join(".git/test-publication-hooks");
+    let reject_hook = hook_dir.join("update");
     if manual_recovery {
         use std::os::unix::fs::PermissionsExt;
+        fs::create_dir_all(&hook_dir).unwrap();
+        git(
+            h._dir.path(),
+            &[
+                "config",
+                "--local",
+                "core.hooksPath",
+                hook_dir.to_str().unwrap(),
+            ],
+        );
         fs::write(&reject_hook, format!("#!/bin/sh\nif [ \"$1\" = refs/heads/{FULL_TARGET} ]; then echo explicit-test-rejection >&2; exit 1; fi\nexit 0\n")).unwrap();
         fs::set_permissions(&reject_hook, fs::Permissions::from_mode(0o755)).unwrap();
     }
@@ -1955,6 +2004,25 @@ async fn full_mr_run(
     assert_eq!(sent["delivery"]["state"], "accepted", "{sent}");
     let mut observed = std::collections::BTreeMap::<String, Value>::new();
     tokio::time::timeout(deadline, async {
+        let conversation_id = conversation["id"].as_str().unwrap();
+        if is_live {
+            // The opt-in path has no scripted Coder stage channel. Observe the
+            // committed result from this isolated Ticket before addressing the Subject.
+            let mut ticks = tokio::time::interval(Duration::from_millis(100));
+            let result_id = loop {
+                ticks.tick().await;
+                let found: Option<String> = h.api.config_store.with_conn(|conn| {
+                    use rusqlite::OptionalExtension as _;
+                    Ok(conn.query_row("SELECT result_id FROM ticket_implementation_results WHERE workspace_id=?1 AND ticket_id=?2 AND json_extract(request_json,'$.kind')='result' ORDER BY created_at LIMIT 1",
+                        rusqlite::params![TEST_WORKSPACE_ID,ticket],|r|r.get(0)).optional()?)
+                }).unwrap();
+                if let Some(id) = found { break id; }
+            };
+            body_idle_now(&h, &owner_worker).await;
+            let mut follow_up = input.clone();
+            follow_up["result_id"] = json!(result_id);
+            send_subject_request(&h, conversation_id, "full-r2-evaluate", FULL_EVALUATE, &follow_up).await;
+        }
         let required = if is_live { vec!["body_result"] } else { vec!["coder_done", "body_result"] };
         while !required
             .iter()
@@ -1962,6 +2030,13 @@ async fn full_mr_run(
         {
             let value = events.recv().await.expect("real model stages");
             eprintln!("MR scenario stage: {}", value["stage"]);
+            if value["stage"] == "coder_done" {
+                body_idle_now(&h, &owner_worker).await;
+                let mut follow_up = input.clone();
+                follow_up["result_id"] = value["receipt"]["result_id"].clone();
+                assert!(follow_up["result_id"].is_string());
+                send_subject_request(&h, conversation_id, "full-r2-evaluate", FULL_EVALUATE, &follow_up).await;
+            }
             if value["stage"] == "handoff" {
                 let mr_id = value["mr"]["merge_request_id"].as_str().unwrap();
                 let old = &value["mr"]["worker_assignment"]["worker"];
@@ -2006,31 +2081,13 @@ async fn full_mr_run(
                     };
                     eprintln!("MR scenario rejected publication comment observed");
                     let notice = format!("mr-event:{mr_id}:{}", problem.event_id);
-                    let delivered = tokio::time::timeout(Duration::from_secs(15), async {
-                        loop {
-                            ticks.tick().await;
-                            let snapshot = h.factory.retained_session_snapshot(&worker_runtime::identity::WorkerRef::try_from(&owner_worker).unwrap()).unwrap();
-                            if notifications(&snapshot.snapshot).iter().any(|n| n.contains(&notice)) { break; }
-                        }
-                    }).await;
-                    if delivered.is_err() {
-                        use notice_checkpoint::{ReadSnapshot, Role, project_checkpoint, project_worker};
-                        let checkpoints = [(Role::Subject, &owner_worker), (Role::MrWorker, &coder)].map(|(role, target)| {
-                            let retained = h.factory.retained_session_snapshot(
-                                &worker_runtime::identity::WorkerRef::try_from(target).unwrap(),
-                            );
-                            match retained {
-                                Ok(retained) => project_worker(&notice, role, &target.worker_id, ReadSnapshot::Available {
-                                    session_id: &retained.identity.session_id,
-                                    segment_id: &retained.identity.segment_id,
-                                    snapshot: &retained.snapshot,
-                                }),
-                                Err(_) => project_worker(&notice, role, &target.worker_id, ReadSnapshot::Failed),
-                            }
-                        });
-                        eprintln!("{}{}", notice_checkpoint::PREFIX, serde_json::to_string(&project_checkpoint(&notice, checkpoints)).unwrap());
-                    }
-                    assert!(delivered.is_ok(), "publication problem notification missing: {:?}", h.api.store.notification_diagnostics(TEST_WORKSPACE_ID, &server_api::NotificationDiagnosticsQuery { source_event_id: Some(notice.clone()), ..Default::default() }).unwrap());
+                    let route = h.api.store.notification_diagnostics(TEST_WORKSPACE_ID, &server_api::NotificationDiagnosticsQuery {
+                        source_event_id: Some(notice), ..Default::default()
+                    }).unwrap();
+                    assert_eq!(route.items.len(), 1, "publication failure is captured for the assigned MR Worker, not broadcast to the requesting Subject");
+                    assert_eq!(route.items[0].recipient_role, "mr_worker");
+                    let expected_owner = value["mr"]["worker_assignment"]["operation_id"].as_str().unwrap();
+                    assert_eq!(route.items[0].assignment_id.as_deref(), Some(expected_owner));
                     let path = format!("/api/w/{TEST_WORKSPACE_ID}/merge-requests/{mr_id}/complete");
                     let completion = json!({"operation_id":"manual-completion", "expected_owner_operation_id":value["mr"]["worker_assignment"]["operation_id"], "approval_event_id":event(&value["mr"],"review")["event_id"], "expected_source_ref":source});
                     for bad in [completion.clone(), { let mut bad = completion.clone(); bad["expected_owner_operation_id"] = json!("stale-owner"); bad }, { let mut bad = completion.clone(); bad["approval_event_id"] = json!("other-MR-approval"); bad }] {
@@ -2040,7 +2097,7 @@ async fn full_mr_run(
                     }
                     assert_eq!(git(h._dir.path(), &["rev-parse", &format!("refs/heads/{FULL_TARGET}")]), before, "Complete never pushed");
                     fs::remove_file(&reject_hook).unwrap();
-                    // Explicit test-driver recovery direction after actual Subject delivery;
+                    // Explicit recovery direction based on saved MR evidence;
                     // the Coder uses production Bash and Complete tools, not fixture inserts.
                     ok(&h, "POST", &format!("/api/w/{TEST_WORKSPACE_ID}/runtimes/{}/workers/{}/input", coder.runtime_id, coder.worker_id),
                         json!({"content":"full-r2-manual-recovery full-r2-publication-resume: rejection cause removed; use ordinary non-force Git push then CompleteMergeRequest, reuse unchanged approval"})).await;

@@ -220,6 +220,31 @@ impl ConnectedBody {
         request
     }
 
+    fn start_allocations(&self, key: &str) -> (i64, Vec<(String, String, String)>) {
+        self.connected.api.config_store.with_conn(|conn| {
+            let count: i64 = conn.query_row(
+                "SELECT COUNT(*) FROM worker_create_reservations WHERE workspace_id=?1 AND singleton_key=?2",
+                rusqlite::params![TEST_WORKSPACE_ID, key],
+                |row| row.get(0),
+            )?;
+            let mut statement = conn.prepare(
+                "SELECT b.operation_id,b.caller_fingerprint,b.allocation_key FROM worker_create_operation_bindings b
+                 JOIN worker_create_reservations r ON r.workspace_id=b.workspace_id AND r.allocation_key=b.allocation_key
+                 WHERE r.workspace_id=?1 AND r.singleton_key=?2 ORDER BY b.operation_id",
+            )?;
+            let bindings = statement
+                .query_map(rusqlite::params![TEST_WORKSPACE_ID, key], |row| {
+                    Ok((
+                        row.get::<_, String>(0)?,
+                        row.get::<_, String>(1)?,
+                        row.get::<_, String>(2)?,
+                    ))
+                })?
+                .collect::<std::result::Result<Vec<_>, _>>()?;
+            Ok((count, bindings))
+        }).unwrap()
+    }
+
     fn worker_count(&self) -> usize {
         self.connected
             .api
@@ -874,6 +899,105 @@ async fn body_same_request_concurrent_start_stop_outcome_and_restore_preserve_su
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 6)]
+async fn body_distinct_absent_starts_only_bind_if_admitted_before_publication() {
+    let f = ConnectedBody::new().await;
+    let subject = f.subject("body-ordered-starts").await;
+    let path = format!("{}/start", body_path(&subject));
+    let key = crate::subjektiv::subject_worker_singleton_key(&subject).unwrap();
+    let owner = || {
+        f.connected
+            .api
+            .store
+            .current_worker_singleton_owner(TEST_WORKSPACE_ID, &key)
+            .unwrap()
+    };
+
+    // Only this authenticated router clone pauses after checking absence and
+    // before reserving. The HTTP publisher uses the same store and Runtime.
+    let mut delayed = f.connected.api.clone();
+    let (reached, mut checkpoint) = tokio::sync::mpsc::channel(1);
+    delayed.worker_launch_checkpoint = Some(Arc::new(move |stage| {
+        if stage == WorkerLaunchCheckpoint::BeforeReservation {
+            let (resume, wait) = std::sync::mpsc::channel::<()>();
+            reached.try_send(resume).unwrap();
+            wait.recv_timeout(DEADLINE).expect("release delayed start");
+        }
+    }));
+    let pending = response(
+        &delayed,
+        human_request(
+            &f.connected.owner,
+            "POST",
+            &path,
+            Some(absent_start("early")),
+        ),
+    );
+    tokio::pin!(pending);
+    let resume = tokio::select! {
+        result = &mut pending => panic!("start returned before reservation checkpoint: {result:?}"),
+        signal = tokio::time::timeout(DEADLINE, checkpoint.recv()) => {
+            signal.expect("start did not reach reservation").unwrap()
+        }
+    };
+    assert_eq!(owner(), None);
+    assert_eq!(f.start_allocations(&key), (0, vec![]));
+
+    let publisher = f
+        .mutate(&subject, "/start", absent_start("publisher"))
+        .await;
+    assert_eq!(publisher["disposition"], "accepted", "{publisher}");
+    let lease = owner().expect("published singleton");
+    let current = serde_json::to_value(subject_body::reference(&lease)).unwrap();
+    assert_eq!(publisher["body"]["current"], current);
+    let first = f.start_allocations(&key);
+    assert_eq!(first.0, 1);
+    assert_eq!(first.1.len(), 1);
+    assert_eq!(f.worker_count(), 1);
+
+    // The same absent target, but this new ID did not pass admission before
+    // publication. Neither the request nor its retry may acquire a binding.
+    for _ in 0..2 {
+        let (status, rejected) = f.request("POST", &path, absent_start("late")).await;
+        assert_eq!(status, StatusCode::CONFLICT, "{rejected}");
+        assert_failed_request(&rejected, &subject, "late", "superseded");
+        assert_eq!(f.start_allocations(&key), first);
+        assert_eq!(owner().as_ref(), Some(&lease));
+        assert_eq!(f.worker_count(), 1);
+    }
+
+    resume.send(()).unwrap();
+    let (status, early) = tokio::time::timeout(DEADLINE, pending)
+        .await
+        .expect("delayed start did not finish");
+    assert_eq!(status, StatusCode::OK, "{early}");
+    let saved = f.start_allocations(&key);
+    assert_eq!(saved.0, 1);
+    let [a, b] = saved.1.as_slice() else {
+        panic!("both admitted starts must bind: {saved:?}");
+    };
+    assert!(saved.1.contains(&first.1[0]));
+    assert_ne!(a.0, b.0, "distinct operations");
+    assert_ne!(a.1, b.1, "distinct caller fingerprints");
+    assert_eq!(a.2, b.2, "same allocation");
+    assert_eq!(owner().as_ref(), Some(&lease));
+    assert_eq!(f.worker_count(), 1);
+    for (id, receipt) in [("early", early), ("publisher", publisher)] {
+        assert_eq!(receipt["request_id"], id, "{receipt}");
+        assert_eq!(receipt["disposition"], "accepted", "{receipt}");
+        assert_eq!(receipt["body"]["current"], current);
+        let replay = f.mutate(&subject, "/start", absent_start(id)).await;
+        for field in ["request_id", "disposition", "diagnostics"] {
+            assert_eq!(replay[field], receipt[field], "{id} replay: {replay}");
+        }
+        assert_eq!(replay["body"]["current"], current);
+        assert_eq!(f.start_allocations(&key), saved);
+        assert_eq!(owner().as_ref(), Some(&lease));
+        assert_eq!(f.worker_count(), 1);
+    }
+    f.stop(&subject, "body-ordered-stop").await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 6)]
 async fn body_distinct_concurrent_starts_keep_one_owner_and_reject_foreign_targets() {
     let f = ConnectedBody::new().await;
     let subject = f.subject("body-distinct-subject").await;
@@ -903,30 +1027,7 @@ async fn body_distinct_concurrent_starts_keep_one_owner_and_reject_foreign_targe
         serde_json::to_value(subject_body::reference(&owner)).unwrap(),
         current["current"]
     );
-    let allocations = || {
-        f.connected.api.config_store.with_conn(|conn| {
-            let count: i64 = conn.query_row(
-                "SELECT COUNT(*) FROM worker_create_reservations WHERE workspace_id=?1 AND singleton_key=?2",
-                rusqlite::params![TEST_WORKSPACE_ID, key],
-                |row| row.get(0),
-            )?;
-            let mut statement = conn.prepare(
-                "SELECT b.operation_id,b.caller_fingerprint,b.allocation_key FROM worker_create_operation_bindings b
-                 JOIN worker_create_reservations r ON r.workspace_id=b.workspace_id AND r.allocation_key=b.allocation_key
-                 WHERE r.workspace_id=?1 AND r.singleton_key=?2 ORDER BY b.operation_id",
-            )?;
-            let bindings = statement
-                .query_map(rusqlite::params![TEST_WORKSPACE_ID, key], |row| {
-                    Ok((
-                        row.get::<_, String>(0)?,
-                        row.get::<_, String>(1)?,
-                        row.get::<_, String>(2)?,
-                    ))
-                })?
-                .collect::<std::result::Result<Vec<_>, _>>()?;
-            Ok((count, bindings))
-        }).unwrap()
-    };
+    let allocations = || f.start_allocations(&key);
     let saved = allocations();
     assert_eq!(
         saved.0, 1,

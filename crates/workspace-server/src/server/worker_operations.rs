@@ -990,7 +990,15 @@ impl WorkspaceWorker {
         &self,
         context: &WorkerOperationContext,
         candidate: &CleanupWorkerCandidate,
+        discard_unrecorded: bool,
     ) -> ApiResult<server_api::WorkerRemoveResponse> {
+        if discard_unrecorded && matches!(context, WorkerOperationContext::WorkerControl { .. }) {
+            return Err(Error::WorkspacePermissionDenied(
+                "Discarding unrecorded history requires explicit browser cleanup confirmation"
+                    .into(),
+            )
+            .into());
+        }
         let _guard = self.authorize_operation(context, "remove").await?;
         if candidate.runtime_id != self.identity.runtime_id
             || candidate.runtime_worker_id != self.identity.worker_id
@@ -1001,7 +1009,7 @@ impl WorkspaceWorker {
             .into());
         }
         WorkerRemovalService::new(&self.api)
-            .execute_cleanup_removal(candidate)
+            .execute_cleanup_removal(candidate, discard_unrecorded)
             .await
     }
 

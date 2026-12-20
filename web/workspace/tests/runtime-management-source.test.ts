@@ -56,7 +56,7 @@ Deno.test("Runtime registration presents the complete multi-Workspace trust sequ
     const token of [
       "1. Trust this Workspace on the Runtime",
       "Provision Workspace identity",
-      "provisionWorkspaceSigningIdentity(data.workspaceId)",
+      "provisionSigningIdentityForRuntimeSettings(operation.scope.workspaceId)",
       "Existing Workspace trust entries are preserved.",
       "--fs-root",
       "--fs-runtime-dir",
@@ -76,7 +76,9 @@ Deno.test("Runtime registration presents the complete multi-Workspace trust sequ
     page.includes(
       "data.signingIdentity?.identity.state === 'pending_provisioning'",
     ) &&
-      page.includes("Loading Workspace public identity…"),
+      page.indexOf("{:else if pendingSigning}") >= 0 &&
+      page.indexOf("Loading Workspace public identity…") >
+        page.indexOf("{:else if pendingSigning}"),
     "pending identity must have a dedicated provisioning state before loading fallback",
   );
   assert(

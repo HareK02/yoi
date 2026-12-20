@@ -157,7 +157,7 @@ fn removal_request(worker: WorkerId) -> WorkerRetentionExecutionRequest {
 
 #[test]
 #[serial_test::serial(worker_allocation)]
-fn removal_freezes_real_stopped_owner_captures_all_sessions_and_survives_reopen() {
+fn removal_freezes_real_stopped_owner_fixes_all_session_ends_and_survives_reopen() {
     for disposition in [SessionDisposition::Purge, SessionDisposition::Archive] {
         let root = tempfile::tempdir().unwrap();
         let started = Arc::new(tokio::sync::Notify::new());
@@ -254,62 +254,38 @@ fn removal_freezes_real_stopped_owner_captures_all_sessions_and_survives_reopen(
             )
             .unwrap();
 
-        assert!(
-            runtime
-                .publish_worker_removal_archive_scoped(&scope, &removal)
-                .is_err(),
-            "publication requires a persisted freeze and an archive disposition"
-        );
         let frozen = runtime
             .freeze_worker_removal_scoped(&scope, &removal)
             .unwrap();
-        let published = if disposition == SessionDisposition::Archive {
-            let manifest = runtime
-                .publish_worker_removal_archive_scoped(&scope, &removal)
-                .unwrap();
-            assert_eq!(
-                runtime
-                    .publish_worker_removal_archive_scoped(&scope, &removal)
-                    .unwrap(),
-                manifest
-            );
-            assert!(
-                sources.worker_root().exists(),
-                "publication must not delete the producer"
-            );
-            assert_eq!(
-                crate::retention::runtime_session_retention(root.path())
-                    .pins(retained_session)
-                    .unwrap(),
-                vec![pin.clone()]
-            );
-            let archive_root = root
-                .path()
-                .join("archives/workers")
-                .join(&manifest.archive_id);
-            let manifest_path = archive_root.join("manifest.json");
-            let bytes = std::fs::read(&manifest_path).unwrap();
-            std::fs::write(&manifest_path, b"invalid archive manifest").unwrap();
-            assert!(
-                runtime
-                    .publish_worker_removal_archive_scoped(&scope, &removal)
-                    .is_err()
-            );
-            assert!(
-                sources.worker_root().exists(),
-                "a failed replay must preserve the original"
-            );
-            std::fs::write(manifest_path, bytes).unwrap();
-            Some(manifest)
-        } else {
-            assert!(
-                runtime
-                    .publish_worker_removal_archive_scoped(&scope, &removal)
-                    .is_err()
-            );
-            None
-        };
         assert_eq!(frozen.members.len(), 2);
+        let primary = frozen
+            .members
+            .iter()
+            .find(|member| member.session_id != retained_session)
+            .unwrap();
+        let runtime_api::SessionRecordingCaptureAvailability::Captured { slice } = runtime
+            .session_recording_capture_scoped(
+                &scope,
+                &runtime_api::SessionRecordingCaptureRequest {
+                    workspace_id: scope.workspace_id.clone(),
+                    source: source.clone(),
+                    expected_session_id: primary.session_id.to_string(),
+                    start: Default::default(),
+                    max_entries: 4096,
+                    max_serialized_bytes: 4 * 1024 * 1024,
+                },
+            )
+        else {
+            panic!("the ordinary Journal source must remain readable under the removal fence");
+        };
+        assert!(slice.next.is_none());
+        let canonical = slice
+            .capture
+            .entries()
+            .map(|entry| slice.capture.recording_text(entry.order).unwrap().0.clone())
+            .collect::<Vec<_>>();
+        assert_eq!(primary.descriptors, canonical);
+        assert_eq!(primary.end.canonical_order, canonical.len() as u64);
         assert_eq!(
             runtime
                 .freeze_worker_removal_scoped(&scope, &removal)
@@ -322,6 +298,36 @@ fn removal_freezes_real_stopped_owner_captures_all_sessions_and_survives_reopen(
             .find(|member| member.session_id == retained_session)
             .unwrap();
         assert_eq!(member.descriptors.len(), 1);
+        let retention = crate::retention::runtime_session_retention(root.path());
+        let guard = retention.lock_live(retained_session).unwrap();
+        let retained_capture = session_store::capture::capture_recording_slice_fs_guarded(
+            &sources.retained_root(),
+            retained_session,
+            retained_segment,
+            Default::default(),
+            Default::default(),
+            4096,
+            4 * 1024 * 1024,
+            &guard,
+        )
+        .unwrap();
+        assert!(retained_capture.next.is_none());
+        assert_eq!(
+            member.descriptors,
+            retained_capture
+                .capture
+                .entries()
+                .map(|entry| {
+                    retained_capture
+                        .capture
+                        .recording_text(entry.order)
+                        .unwrap()
+                        .0
+                        .clone()
+                })
+                .collect::<Vec<_>>()
+        );
+        drop(guard);
         assert!(
             producer
                 .append(
@@ -349,75 +355,6 @@ fn removal_freezes_real_stopped_owner_captures_all_sessions_and_survives_reopen(
                 .is_err()
         );
         assert!(runtime.execute_worker_retention(&conflicting).is_err());
-        assert!(
-            runtime
-                .publish_worker_removal_archive_scoped(&scope, &conflicting)
-                .is_err()
-        );
-        let captures = frozen
-            .members
-            .iter()
-            .filter(|member| member.materialized)
-            .map(|member| {
-                let capture = runtime
-                    .capture_worker_removal_session_scoped(
-                        &scope,
-                        &removal.operation_id,
-                        worker.worker_id,
-                        member.session_id,
-                        member.active_segment_id,
-                        Default::default(),
-                        4096,
-                        4 * 1024 * 1024,
-                    )
-                    .unwrap();
-                (member.session_id, member.active_segment_id, capture)
-            })
-            .collect::<Vec<_>>();
-        let mut position = Default::default();
-        let mut body = String::new();
-        loop {
-            let slice = runtime
-                .capture_worker_removal_session_scoped(
-                    &scope,
-                    &removal.operation_id,
-                    worker.worker_id,
-                    retained_session,
-                    Some(retained_segment),
-                    position,
-                    2,
-                    80 * 1024,
-                )
-                .unwrap();
-            assert!(serde_json::to_vec(&slice).unwrap().len() <= 80 * 1024);
-            for entry in slice.capture.entries() {
-                if let session_store::capture::CaptureBody::CanonicalPublic { text, .. } =
-                    &entry.body
-                {
-                    body.push_str(text);
-                }
-            }
-            match slice.next {
-                Some(next) => {
-                    assert_ne!(next, position);
-                    position = next;
-                }
-                None => break,
-            }
-        }
-        assert_eq!(
-            body.len() as u64,
-            member.descriptors[0].total_bytes,
-            "all canonical bytes must survive bounded transport slicing"
-        );
-        use sha2::Digest;
-        assert_eq!(
-            sha2::Sha256::digest(body.as_bytes())
-                .iter()
-                .map(|byte| format!("{byte:02x}"))
-                .collect::<String>(),
-            member.descriptors[0].sha256
-        );
         drop(runtime);
         let reopened =
             EmbeddedRuntime::with_fs_store_and_execution_backend(options, backend).unwrap();
@@ -466,32 +403,7 @@ fn removal_freezes_real_stopped_owner_captures_all_sessions_and_survives_reopen(
                     .is_err(),
                 "ordinary GC must still respect the transferred recording pin"
             );
-            assert_eq!(published.as_ref(), Some(manifest));
             assert!(!sources.worker_root().exists());
-            assert_eq!(
-                reopened
-                    .publish_worker_removal_archive_scoped(&scope, &removal)
-                    .unwrap(),
-                *manifest
-            );
-            for (session, segment, capture) in &captures {
-                assert_eq!(
-                    reopened
-                        .capture_worker_removal_session_scoped(
-                            &scope,
-                            &removal.operation_id,
-                            worker.worker_id,
-                            *session,
-                            *segment,
-                            Default::default(),
-                            4096,
-                            4 * 1024 * 1024,
-                        )
-                        .unwrap(),
-                    *capture,
-                    "all frozen originals remain readable without the original Worker"
-                );
-            }
             assert_eq!(manifest.retained_sessions.len(), 1);
             let saved = root
                 .path()
@@ -519,26 +431,6 @@ fn removal_freezes_real_stopped_owner_captures_all_sessions_and_survives_reopen(
                 saved.exists(),
                 "erasing the primary Session must preserve unrelated retained Sessions"
             );
-            let retained_capture = captures
-                .iter()
-                .find(|(session, _, _)| *session == retained_session)
-                .unwrap();
-            assert_eq!(
-                reopened
-                    .capture_worker_removal_session_scoped(
-                        &scope,
-                        &removal.operation_id,
-                        worker.worker_id,
-                        retained_session,
-                        Some(retained_segment),
-                        Default::default(),
-                        4096,
-                        4 * 1024 * 1024,
-                    )
-                    .unwrap(),
-                retained_capture.2,
-                "erasing another Session must not block this recording"
-            );
             // At the provider boundary, explicit whole-Subject erasure must
             // fence every archived Session, even after primary-only erasure.
             // The canonical removal/Stop receipt above is real and unchanged.
@@ -561,26 +453,6 @@ fn removal_freezes_real_stopped_owner_captures_all_sessions_and_survives_reopen(
                 Err(session_store::StoreError::SessionErased(id)) if id == retained_session
             ));
             assert!(retention.pins(retained_session).unwrap().is_empty());
-            assert!(
-                reopened
-                    .publish_worker_removal_archive_scoped(&scope, &removal)
-                    .is_err()
-            );
-            assert!(
-                reopened
-                    .capture_worker_removal_session_scoped(
-                        &scope,
-                        &removal.operation_id,
-                        worker.worker_id,
-                        retained_session,
-                        Some(retained_segment),
-                        Default::default(),
-                        4096,
-                        4 * 1024 * 1024,
-                    )
-                    .is_err(),
-                "explicit erasure must fence saved archive capture"
-            );
             // Explicit per-Session erasure remains idempotent after whole-owner
             // cleanup; ownership and the historical receipt remain resolvable.
             reopened
@@ -1905,7 +1777,7 @@ fn subject_release_scope_fixes_multiple_sessions_and_detached_branches_until_exa
         "Stop housekeeping must preserve every fixed recording descriptor"
     );
     drop(guard);
-    let before_remove = capture(&disconnected_capture).unwrap();
+    capture(&disconnected_capture).unwrap();
     let mut removal = removal_request(fixture.worker.worker_id);
     removal.session_disposition = SessionDisposition::Archive;
     removal.archive_id = Some("released-body-archive".into());
@@ -1917,23 +1789,6 @@ fn subject_release_scope_fixes_multiple_sessions_and_detached_branches_until_exa
     assert!(
         capture(&disconnected_capture).is_err(),
         "release capture is live-source only, even when a removal archive exists"
-    );
-    assert_eq!(
-        fixture
-            .runtime
-            .capture_worker_removal_session_scoped(
-                &fixture.scope,
-                &removal.operation_id,
-                fixture.worker.worker_id,
-                disconnected_capture.session_id,
-                disconnected_capture.active_segment_id,
-                disconnected_capture.start,
-                disconnected_capture.max_entries,
-                disconnected_capture.max_serialized_bytes,
-            )
-            .unwrap(),
-        before_remove,
-        "Backend can explicitly switch to the later Remove capture",
     );
 }
 

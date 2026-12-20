@@ -319,6 +319,9 @@ mod tests {
             &catalog::load_builtin_models().unwrap(),
         )
         .unwrap();
+        let snapshot = resolved_model_snapshot(&config);
+        assert!(snapshot.ref_.is_none());
+        let config = resolve_execution_model(&snapshot).unwrap();
         assert_eq!(config.auth, AuthRef::CodexOAuth);
         assert_eq!(config.scheme, SchemeKind::OpenaiResponses);
         assert_eq!(config.context_window, 272_000);
@@ -347,7 +350,7 @@ mod tests {
             ));
         let request = Request {
             config: RequestConfig {
-                reasoning: manifest.model.reasoning,
+                reasoning: config.reasoning.clone(),
                 max_tokens: Some(128_000),
                 temperature: Some(0.5),
                 top_p: Some(0.9),
@@ -360,7 +363,7 @@ mod tests {
             &request,
             config.capability.as_ref().unwrap(),
         );
-        assert_eq!(body["model"], "gpt-6.3-astra");
+        assert_eq!(body["model"], "gpt-6.2-sol");
         assert_eq!(body["reasoning"]["effort"], "high");
         assert_eq!(body["tools"][0]["name"], "inspect");
         assert_eq!(body["parallel_tool_calls"], true);
@@ -375,6 +378,7 @@ mod tests {
         // API-key policy remains distinct; this never resolves or reads credentials.
         let api_config = ModelConfig {
             auth: AuthRef::ApiKey { file: None },
+            base_url: None,
             ..config
         };
         let api_scheme = responses_scheme(&api_config);

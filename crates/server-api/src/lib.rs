@@ -4256,7 +4256,8 @@ pub trait ServerApi {
         #[path] id: String,
         #[body] request: TicketConversationCommentRequest,
     ) -> Result<TicketConversationCommentResponse, RepositoryApiError>;
-    #[post("/api/w/{workspace_id}/identities/search", status = 200, error_status = 400, additional_error_statuses = [401, 403, 404, 500], bearer_auth = true)]
+    // Worker-source proof and current Subject authority; not account bearer or browser session.
+    #[post("/api/w/{workspace_id}/identities/search", status = 200, error_status = 400, additional_error_statuses = [401, 403, 404, 500], openapi = false)]
     async fn workspace_identity_search(
         &self,
         #[extension] context: ServerRequestContext,
@@ -10535,6 +10536,10 @@ pub struct ExecuteRuntimeCleanupRequest {
     pub workdir_target_ids: Vec<String>,
     #[serde(default)]
     pub confirm_dirty_discard_target_ids: Vec<String>,
+    /// Explicitly abandon unfinished Journal recording for selected Worker targets.
+    /// Runtime retention, authorization, pins and execution-end checks still apply.
+    #[serde(default)]
+    pub confirm_unrecorded_discard_target_ids: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, JsonSchema)]
@@ -10953,8 +10958,21 @@ pub struct RuntimeEnrollment {
     pub intent: RuntimeEnrollmentIntent,
     pub state: RuntimeEnrollmentState,
     pub binding_id: Option<String>,
+    /// The last successful binding observation, not a promise of continued authority.
     pub binding_current: bool,
     pub connection_test: Option<RuntimeConnectionTestResponse>,
+    /// A later step failed; the enrollment decision is still authoritative.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub follow_up: Option<RuntimeEnrollmentFollowUp>,
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, JsonSchema)]
+#[cfg_attr(feature = "typescript", derive(ts_rs::TS))]
+#[serde(rename_all = "snake_case")]
+pub enum RuntimeEnrollmentFollowUp {
+    BindingObservationUnavailable,
+    LocalRegistrationFailed,
+    ConnectionObservationUnavailable,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, JsonSchema)]
@@ -16284,6 +16302,7 @@ mod openapi_artifact_tests {
             "subjektiv_memory_consolidation",
             "workspace_worker_discovery",
             "workspace_worker_remove",
+            "workspace_identity_search",
         ];
         // Session observation retains its existing explicit non-OpenAPI boundary independently of
         // the Runtime/Worker-source signed operation inventory above.

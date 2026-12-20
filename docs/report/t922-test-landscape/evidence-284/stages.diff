@@ -1,0 +1,103 @@
+diff --git a/crates/workspace-server/src/server/tests/journal_removal_tests.rs b/crates/workspace-server/src/server/tests/journal_removal_tests.rs
+index f453ba958..692846a20 100644
+--- a/crates/workspace-server/src/server/tests/journal_removal_tests.rs
++++ b/crates/workspace-server/src/server/tests/journal_removal_tests.rs
+@@ -1588,0 +1589,6 @@ async fn unnotified_multisession_multisegment_utf8_history_chains_bounded_jobs_w
++    let p285 = std::time::Instant::now();
++    let p285_mark = |phase: &str| {
++        use std::io::Write;
++        let _ = writeln!(std::io::stderr().lock(), "P285 journal {phase} {}", p285.elapsed().as_nanos());
++    };
++    p285_mark("begin");
+@@ -1595,0 +1602 @@ async fn unnotified_multisession_multisegment_utf8_history_chains_bounded_jobs_w
++    p285_mark("fixture");
+@@ -1619,0 +1627 @@ async fn unnotified_multisession_multisegment_utf8_history_chains_bounded_jobs_w
++    p285_mark("seeded");
+@@ -1626,0 +1635 @@ async fn unnotified_multisession_multisegment_utf8_history_chains_bounded_jobs_w
++    p285_mark("remove_reply");
+@@ -1628,0 +1638 @@ async fn unnotified_multisession_multisegment_utf8_history_chains_bounded_jobs_w
++    p285_mark("captured_removed");
+@@ -1656,0 +1667 @@ async fn unnotified_multisession_multisegment_utf8_history_chains_bounded_jobs_w
++    p285_mark("release_first");
+@@ -1723,0 +1735 @@ async fn unnotified_multisession_multisegment_utf8_history_chains_bounded_jobs_w
++    p285_mark("first_done");
+@@ -1750,0 +1763 @@ async fn unnotified_multisession_multisegment_utf8_history_chains_bounded_jobs_w
++    p285_mark("release_rest");
+@@ -1752,0 +1766 @@ async fn unnotified_multisession_multisegment_utf8_history_chains_bounded_jobs_w
++    p285_mark("all_recorded");
+@@ -1919,0 +1934 @@ async fn unnotified_multisession_multisegment_utf8_history_chains_bounded_jobs_w
++    p285_mark("end");
+diff --git a/crates/workspace-server/src/server/tests/subject_ticket_normal_connected_tests.rs b/crates/workspace-server/src/server/tests/subject_ticket_normal_connected_tests.rs
+index 44e5ff072..e08d3dcd9 100644
+--- a/crates/workspace-server/src/server/tests/subject_ticket_normal_connected_tests.rs
++++ b/crates/workspace-server/src/server/tests/subject_ticket_normal_connected_tests.rs
+@@ -574,0 +575,6 @@ async fn ordinary_two_subjects_builtin_coders_edit_validate_save_evaluate_and_tr
++    let p285 = std::time::Instant::now();
++    let p285_mark = |phase: &str| {
++        use std::io::Write;
++        let _ = writeln!(std::io::stderr().lock(), "P285 ticket {phase} {}", p285.elapsed().as_nanos());
++    };
++    p285_mark("begin");
+@@ -591,0 +598 @@ async fn ordinary_two_subjects_builtin_coders_edit_validate_save_evaluate_and_tr
++    p285_mark("harness");
+@@ -597,0 +605 @@ async fn ordinary_two_subjects_builtin_coders_edit_validate_save_evaluate_and_tr
++    p285_mark("shared");
+@@ -599,0 +608 @@ async fn ordinary_two_subjects_builtin_coders_edit_validate_save_evaluate_and_tr
++        p285_mark("subject_begin");
+@@ -726,0 +736 @@ async fn ordinary_two_subjects_builtin_coders_edit_validate_save_evaluate_and_tr
++        p285_mark("subject_ready");
+@@ -733,0 +744 @@ async fn ordinary_two_subjects_builtin_coders_edit_validate_save_evaluate_and_tr
++    p285_mark("inputs_ready");
+@@ -744,0 +756 @@ async fn ordinary_two_subjects_builtin_coders_edit_validate_save_evaluate_and_tr
++    p285_mark("sent");
+@@ -752,0 +765 @@ async fn ordinary_two_subjects_builtin_coders_edit_validate_save_evaluate_and_tr
++    p285_mark("edits");
+@@ -759,0 +773 @@ async fn ordinary_two_subjects_builtin_coders_edit_validate_save_evaluate_and_tr
++    p285_mark("evaluations");
+@@ -860,0 +875 @@ async fn ordinary_two_subjects_builtin_coders_edit_validate_save_evaluate_and_tr
++    p285_mark("checks");
+@@ -863,0 +879 @@ async fn ordinary_two_subjects_builtin_coders_edit_validate_save_evaluate_and_tr
++    p285_mark("held");
+@@ -890,0 +907 @@ async fn ordinary_two_subjects_builtin_coders_edit_validate_save_evaluate_and_tr
++    p285_mark("stop_begin");
+@@ -897,0 +915 @@ async fn ordinary_two_subjects_builtin_coders_edit_validate_save_evaluate_and_tr
++    p285_mark("stop_reply");
+@@ -926,0 +945 @@ async fn ordinary_two_subjects_builtin_coders_edit_validate_save_evaluate_and_tr
++    p285_mark("stop_checked");
+@@ -951,0 +971 @@ async fn ordinary_two_subjects_builtin_coders_edit_validate_save_evaluate_and_tr
++    p285_mark("recovered");
+@@ -1080,0 +1101 @@ async fn ordinary_two_subjects_builtin_coders_edit_validate_save_evaluate_and_tr
++    p285_mark("end");
+diff --git a/crates/workspace-server/src/server_plugin_service_runtime_tests.rs b/crates/workspace-server/src/server_plugin_service_runtime_tests.rs
+index a055f7d02..6fd16fada 100644
+--- a/crates/workspace-server/src/server_plugin_service_runtime_tests.rs
++++ b/crates/workspace-server/src/server_plugin_service_runtime_tests.rs
+@@ -1442,0 +1443,8 @@ mod service_connection {
++        let p285 = std::time::Instant::now();
++        let p285_on = matches!(change, QueueChange::DelegationSource);
++        let p285_mark = |remote: bool, boundary: &str, phase: &str| {
++            if p285_on {
++                use std::io::Write;
++                let _ = writeln!(std::io::stderr().lock(), "P285 service {remote} {boundary} {phase} {}", p285.elapsed().as_nanos());
++            }
++        };
+@@ -1465,0 +1474 @@ mod service_connection {
++                p285_mark(remote, boundary, "begin");
+@@ -1467,0 +1477 @@ mod service_connection {
++                p285_mark(remote, boundary, "fixture");
+@@ -1491,0 +1502 @@ mod service_connection {
++                p285_mark(remote, boundary, "owner");
+@@ -1568,0 +1580 @@ mod service_connection {
++                p285_mark(remote, boundary, "staged");
+@@ -1574,0 +1587 @@ mod service_connection {
++                p285_mark(remote, boundary, "reached");
+@@ -1591,0 +1605 @@ mod service_connection {
++                p285_mark(remote, boundary, "changed");
+@@ -1596,0 +1611 @@ mod service_connection {
++                p285_mark(remote, boundary, "reply");
+@@ -1696,0 +1712 @@ mod service_connection {
++                p285_mark(remote, boundary, "checked");
+@@ -1698,0 +1715 @@ mod service_connection {
++                p285_mark(remote, boundary, "feature_shutdown_begin");
+@@ -1699,0 +1717 @@ mod service_connection {
++                p285_mark(remote, boundary, "end");

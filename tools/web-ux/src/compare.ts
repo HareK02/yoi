@@ -1,8 +1,6 @@
-import { Buffer } from "node:buffer";
 import { basename, dirname, join, relative, resolve } from "@std/path";
 import { chromium } from "playwright";
-import pixelmatch from "pixelmatch";
-import { PNG } from "pngjs";
+import { comparePng } from "./png.ts";
 import { ensurePrivateDirectory, makePrivate, sha256File } from "./artifacts.ts";
 import type { CaptureEvidence, ReviewContext } from "./types.ts";
 
@@ -79,25 +77,14 @@ export async function compare(options: CompareOptions): Promise<string> {
     afterByKey.delete(key(earlier));
     const beforePath = resolve(dirname(beforeManifestPath), earlierScreenshot);
     const afterPath = resolve(dirname(afterManifestPath), laterScreenshot);
-    const [beforeImage, afterImage] = [
-      PNG.sync.read(Buffer.from(Deno.readFileSync(beforePath))),
-      PNG.sync.read(Buffer.from(Deno.readFileSync(afterPath))),
-    ];
-    const dimensionMismatch = beforeImage.width !== afterImage.width ||
-      beforeImage.height !== afterImage.height;
-    const width = Math.max(beforeImage.width, afterImage.width);
-    const height = Math.max(beforeImage.height, afterImage.height);
-    const diff = new PNG({ width, height, fill: true });
-    let changedPixels = width * height;
-    if (!dimensionMismatch) {
-      changedPixels = pixelmatch(beforeImage.data, afterImage.data, diff.data, width, height, {
-        threshold: options.threshold ?? 0.1,
-        includeAA: false,
-      });
-    }
+    const diff = comparePng(
+      Deno.readFileSync(beforePath),
+      Deno.readFileSync(afterPath),
+      options.threshold,
+    );
     const diffPath = join(outputDirectory, "diffs", `${key(earlier).replaceAll("/", "--")}.png`);
     await ensurePrivateDirectory(dirname(diffPath));
-    await Deno.writeFile(diffPath, PNG.sync.write(diff), { mode: 0o600 });
+    await Deno.writeFile(diffPath, diff.bytes, { mode: 0o600 });
     await makePrivate(diffPath);
     pairs.push({
       key: key(earlier),
@@ -106,9 +93,9 @@ export async function compare(options: CompareOptions): Promise<string> {
       beforePath,
       afterPath,
       diffPath,
-      changedPixels,
-      totalPixels: width * height,
-      dimensionMismatch,
+      changedPixels: diff.changedPixels,
+      totalPixels: diff.totalPixels,
+      dimensionMismatch: diff.dimensionMismatch,
     });
   }
   const cells: string[] = [];

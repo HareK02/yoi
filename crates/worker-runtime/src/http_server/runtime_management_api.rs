@@ -1353,42 +1353,6 @@ impl runtime_api::RuntimeApi for RuntimeManagementApi {
         }
     }
 
-    async fn publish_worker_removal_archive(
-        &self,
-        worker_id: String,
-        value: runtime_api::WorkerRetentionExecutionRequest,
-    ) -> Result<runtime_api::WorkerSessionArchiveManifest, runtime_api::RuntimeApiError> {
-        let scope = material_scope(&self.state, &value.workspace_id)?;
-        let worker_ref = worker_ref_for(&self.state.runtime, worker_id).map_err(api_error)?;
-        if value.worker_id != worker_ref.worker_id {
-            return Err(runtime_api::RuntimeApiError::new(
-                400,
-                "worker_id_mismatch",
-                "Frozen archive route identity mismatch",
-            ));
-        }
-        #[cfg(feature = "fs-store")]
-        {
-            let request: WorkerRetentionExecutionRequest = request(value)?;
-            let manifest = self
-                .state
-                .runtime
-                .publish_worker_removal_archive_scoped(&scope, &request)
-                .map_err(RuntimeHttpRestError::runtime)
-                .map_err(api_error)?;
-            response(manifest)
-        }
-        #[cfg(not(feature = "fs-store"))]
-        {
-            let _ = (scope, value);
-            Err(runtime_api::RuntimeApiError::new(
-                503,
-                "worker_retention_unavailable",
-                "Frozen archive requires filesystem storage",
-            ))
-        }
-    }
-
     async fn capture_subject_release_session(
         &self,
         worker_id: String,
@@ -1415,37 +1379,72 @@ impl runtime_api::RuntimeApi for RuntimeManagementApi {
         }
     }
 
-    async fn capture_worker_removal_session(
+    async fn reconcile_completed_worker_retention(
         &self,
         worker_id: String,
-        request: runtime_api::WorkerRemovalSessionCaptureRequest,
-    ) -> Result<session_store::capture::RecordingCaptureSlice, runtime_api::RuntimeApiError> {
-        let scope = material_scope(&self.state, &request.workspace_id)?;
+        value: runtime_api::WorkerRetentionReconciliationRequest,
+    ) -> Result<runtime_api::WorkerRetentionReconciliationResponse, runtime_api::RuntimeApiError>
+    {
+        let Extension(auth) = required_auth()?;
+        if !auth
+            .permissions
+            .iter()
+            .any(|permission| permission == "workers:delete")
+        {
+            return Err(runtime_api::RuntimeApiError::new(
+                403,
+                "workspace_scope_required",
+                "Worker retention reconciliation requires a Workspace delete capability",
+            ));
+        }
+        let expected = value.expected;
+        let scope = material_scope(&self.state, &expected.workspace_id)?;
         let worker_ref = worker_ref_for(&self.state.runtime, worker_id).map_err(api_error)?;
+        if expected.worker_id != worker_ref.worker_id
+            || !self
+                .state
+                .workspace_auth
+                .as_ref()
+                .is_some_and(|auth| auth.runtime_id == expected.source_runtime_id)
+        {
+            return Err(runtime_api::RuntimeApiError::new(
+                400,
+                "worker_removal_target_mismatch",
+                "Worker retention request does not match the authenticated Runtime and target Worker",
+            ));
+        }
         #[cfg(feature = "fs-store")]
         {
-            self.state
-                .runtime
-                .capture_worker_removal_session_scoped(
-                    &scope,
-                    &request.operation_id,
-                    worker_ref.worker_id,
-                    request.session_id,
-                    request.active_segment_id,
-                    request.start,
-                    request.max_entries,
-                    request.max_serialized_bytes,
+            let request: WorkerRetentionExecutionRequest = request(expected)?;
+            let runtime = self.state.runtime.clone();
+            let result = tokio::task::spawn_blocking(move || {
+                runtime.reconcile_completed_worker_retention_scoped(&scope, &request)
+            })
+            .await
+            .map_err(|_| {
+                runtime_api::RuntimeApiError::new(
+                    500,
+                    "worker_retention_reconciliation_task_failed",
+                    "Worker retention reconciliation did not return a result",
                 )
-                .map_err(RuntimeHttpRestError::runtime)
-                .map_err(api_error)
+            })?
+            .map_err(RuntimeHttpRestError::runtime)
+            .map_err(api_error)?;
+            use runtime_api::WorkerRetentionReconciliationResponse as Outcome;
+            match result {
+                Some(receipt) => Ok(Outcome::Completed {
+                    receipt: response(receipt)?,
+                }),
+                None => Ok(Outcome::NotCompleted),
+            }
         }
         #[cfg(not(feature = "fs-store"))]
         {
-            let _ = (scope, worker_ref, request);
+            let _ = scope;
             Err(runtime_api::RuntimeApiError::new(
                 503,
                 "worker_retention_unavailable",
-                "Worker removal requires filesystem storage",
+                "Worker retention requires filesystem storage",
             ))
         }
     }

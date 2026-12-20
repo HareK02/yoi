@@ -40,13 +40,22 @@ const multiplexer = vi.hoisted(() => {
   return {
     listeners,
     close: vi.fn(),
-    sendWorkerMethod: vi.fn(),
+    actionMethod: vi.fn<(method: Method) => void>(),
+    readModelConfig: vi.fn<(method: Method) => void>(),
     subscribe: vi.fn((_selector: unknown, listener: Listener) => {
       listeners.push(listener);
       listener.onStatus?.("connecting");
       return {
         close: multiplexer.close,
-        sendWorkerMethod: multiplexer.sendWorkerMethod,
+        sendWorkerMethod(method: Method) {
+          // モデル設定の自動読取りと操作を分ける。config_set は操作として検査する。
+          if (method.method === "config_list" ||
+            (method.method === "config_get" && method.params.key === "core.model")) {
+            multiplexer.readModelConfig(method);
+          } else {
+            multiplexer.actionMethod(method);
+          }
+        },
       };
     }),
   };
@@ -250,7 +259,7 @@ async function liveComposer() {
 }
 
 function completionRequest(): Extract<Method, { method: "list_completions" }> {
-  const method = multiplexer.sendWorkerMethod.mock.calls.at(-1)![0] as Method;
+  const method = multiplexer.actionMethod.mock.calls.at(-1)![0] as Method;
   if (method.method !== "list_completions") throw new Error("Expected completion request");
   return method;
 }
@@ -368,7 +377,7 @@ test("Feature and argument completion correlate same-prefix ABA, context and oth
   const { cm } = await liveComposer();
   cm.focus();
   cm.dispatch({ changes: { from: 0, insert: "/ru" }, selection: { anchor: 3 } });
-  await waitFor(() => expect(multiplexer.sendWorkerMethod).toHaveBeenCalled());
+  await waitFor(() => expect(multiplexer.actionMethod).toHaveBeenCalled());
   const old = completionRequest();
   cm.dispatch({ changes: { from: 2, to: 3, insert: "x" } });
   await waitFor(() => expect(completionRequest().params.prefix).toBe("rx"));
@@ -427,13 +436,13 @@ test.each([
   protocolEvent({ event: "worker_state", data: { snapshot: { flow: { kind: "none" }, state_sequence: 0, last_command_id: 0, state: { kind: "busy", state: { kind: "run", state: "running" } } } } });
   const stop = await view.findByRole("button", { name: "Cancel current turn" });
   cm.focus();
-  multiplexer.sendWorkerMethod.mockClear();
+  multiplexer.actionMethod.mockClear();
   await fireEvent.keyDown(cm.contentDOM, { key: "Enter", ...modifier });
-  expect(multiplexer.sendWorkerMethod).not.toHaveBeenCalled();
+  expect(multiplexer.actionMethod).not.toHaveBeenCalled();
   cm.dispatch({ changes: { from: 0, insert: "next input" } });
   await fireEvent.keyDown(cm.contentDOM, { key: "Enter", ...modifier });
-  expect(multiplexer.sendWorkerMethod).toHaveBeenCalledOnce();
-  const notification = multiplexer.sendWorkerMethod.mock.calls[0][0] as Extract<Method, { method: "notify" }>;
+  expect(multiplexer.actionMethod).toHaveBeenCalledOnce();
+  const notification = multiplexer.actionMethod.mock.calls[0][0] as Extract<Method, { method: "notify" }>;
   expect(notification).toEqual({
     method: "notify", params: { notification_request_id: expect.any(String), message: "next input" },
   });
@@ -444,7 +453,7 @@ test.each([
   cm.dispatch({ changes: { from: 0, insert: "keep this draft" } });
   await fireEvent.click(stop);
   await view.findByText(/Worker was already stopped at this request/);
-  expect(multiplexer.sendWorkerMethod).toHaveBeenCalledOnce();
+  expect(multiplexer.actionMethod).toHaveBeenCalledOnce();
   const sent = fetchMock.mock.calls.find(([input]) => String(input).endsWith("/cancel"));
   expect(sent?.[1]?.method).toBe("POST");
   expect(JSON.parse(String(sent?.[1]?.body))).toMatchObject({
@@ -492,7 +501,7 @@ test("typed stale Cancel refusal keeps the exact lookup and requires an explicit
   expect(fresh.expected_observation_token).toBe("fence-2");
   expect(fresh.request_id).not.toBe(original.request_id);
   expect(view.getAllByText(original.request_id).length).toBeGreaterThan(0);
-  expect(multiplexer.sendWorkerMethod).not.toHaveBeenCalledWith(expect.objectContaining({ method: "cancel" }));
+  expect(multiplexer.actionMethod).not.toHaveBeenCalledWith(expect.objectContaining({ method: "cancel" }));
 });
 
 test.each([
@@ -503,10 +512,10 @@ test.each([
   const { cm } = await liveComposer();
   cm.focus();
   cm.dispatch({ changes: { from: 0, insert: "next input" } });
-  multiplexer.sendWorkerMethod.mockClear();
+  multiplexer.actionMethod.mockClear();
   await fireEvent.keyDown(cm.contentDOM, { key: "Enter", ...modifier });
-  expect(multiplexer.sendWorkerMethod).toHaveBeenCalledOnce();
-  expect(multiplexer.sendWorkerMethod.mock.calls[0][0]).toMatchObject({
+  expect(multiplexer.actionMethod).toHaveBeenCalledOnce();
+  expect(multiplexer.actionMethod.mock.calls[0][0]).toMatchObject({
     method: "submit", params: { input: [{ kind: "text", content: "next input" }] },
   });
 });
@@ -523,17 +532,17 @@ test.each([
   await screen.findByRole("button", { name: "Queue Submit" });
   cm.focus();
   cm.dispatch({ changes: { from: 0, insert: "next turn" } });
-  multiplexer.sendWorkerMethod.mockClear();
+  multiplexer.actionMethod.mockClear();
   await fireEvent.keyDown(cm.contentDOM, { key: "Enter", shiftKey: true, ...modifier });
-  expect(multiplexer.sendWorkerMethod).toHaveBeenCalledOnce();
-  const queued = multiplexer.sendWorkerMethod.mock.calls[0][0] as Extract<Method, { method: "submit" }>;
+  expect(multiplexer.actionMethod).toHaveBeenCalledOnce();
+  const queued = multiplexer.actionMethod.mock.calls[0][0] as Extract<Method, { method: "submit" }>;
   expect(queued).toEqual({ method: "submit", params: {
     submission_request_id: expect.any(String), input: [{ kind: "text", content: "next turn" }],
   } });
   expect(cm.state.doc.toString()).toBe("next turn");
   protocolEvent({ event: "submission_accepted", data: { submission_request_id: queued.params.submission_request_id, submission_id: "queued-input", disposition: "queued", outcome: { stage: "accepted" } } });
   await waitFor(() => expect(cm.state.doc.toString()).toBe(""));
-  expect(multiplexer.sendWorkerMethod).toHaveBeenCalledOnce();
+  expect(multiplexer.actionMethod).toHaveBeenCalledOnce();
   if (state === "paused") {
     expect(screen.queryByRole("button", { name: "Cancel current turn" })).toBeNull();
     expect(screen.getByRole("button", { name: "Send message" })).not.toBeNull();
@@ -553,11 +562,11 @@ test.each([
   cm.dispatch({ changes: { from: 0, insert: "continue with this context" } });
   const send = view.getByRole("button", { name: "Send message" }) as HTMLButtonElement;
   await waitFor(() => expect(send.disabled).toBe(false));
-  multiplexer.sendWorkerMethod.mockClear();
+  multiplexer.actionMethod.mockClear();
   if (button) await fireEvent.click(send);
   else await fireEvent.keyDown(cm.contentDOM, { key: "Enter", ...modifier });
-  expect(multiplexer.sendWorkerMethod).toHaveBeenCalledOnce();
-  const notification = multiplexer.sendWorkerMethod.mock.calls[0][0] as Extract<Method, { method: "notify" }>;
+  expect(multiplexer.actionMethod).toHaveBeenCalledOnce();
+  const notification = multiplexer.actionMethod.mock.calls[0][0] as Extract<Method, { method: "notify" }>;
   expect(notification).toEqual({ method: "notify", params: {
     notification_request_id: expect.any(String), message: "continue with this context",
   } });
@@ -575,9 +584,9 @@ test("Shift submit respects Queue availability instead of falling back to immedi
   const { cm } = await liveComposer();
   cm.focus();
   cm.dispatch({ changes: { from: 0, insert: "keep until busy" } });
-  multiplexer.sendWorkerMethod.mockClear();
+  multiplexer.actionMethod.mockClear();
   await fireEvent.keyDown(cm.contentDOM, { key: "Enter", ctrlKey: true, shiftKey: true });
-  expect(multiplexer.sendWorkerMethod).not.toHaveBeenCalled();
+  expect(multiplexer.actionMethod).not.toHaveBeenCalled();
   expect(cm.state.doc.toString()).toBe("keep until busy");
 });
 
@@ -589,9 +598,9 @@ test("running submit shortcut preserves structured drafts instead of sending the
   const draft = cm.state.doc.toString();
   protocolEvent({ event: "worker_state", data: { snapshot: { flow: { kind: "none" }, state_sequence: 0, last_command_id: 0, state: { kind: "busy", state: { kind: "run", state: "running" } } } } });
   await view.findByRole("button", { name: "Cancel current turn" });
-  multiplexer.sendWorkerMethod.mockClear();
+  multiplexer.actionMethod.mockClear();
   await fireEvent.keyDown(cm.contentDOM, { key: "Enter", ctrlKey: true });
-  expect(multiplexer.sendWorkerMethod).not.toHaveBeenCalled();
+  expect(multiplexer.actionMethod).not.toHaveBeenCalled();
   expect(cm.state.doc.toString()).toBe(draft);
   expect(alert).toHaveBeenCalledWith("error", expect.stringContaining("Notify accepts text only"), expect.any(Object));
 });
@@ -611,7 +620,7 @@ test("stopped Worker with retained conversation allows drafting but not sending"
   expect(cm.state.readOnly).toBe(false);
   expect(cm.contentDOM.getAttribute("contenteditable")).toBe("true");
   await fireEvent.submit(view.container.querySelector(".console-composer")!);
-  expect(multiplexer.sendWorkerMethod).not.toHaveBeenCalled();
+  expect(multiplexer.actionMethod).not.toHaveBeenCalled();
   expect(cm.state.doc.toString()).toBe("draft for later");
 });
 
@@ -620,7 +629,7 @@ test("Submit rejection keeps exact typed draft, request/invocation IDs, and only
   const { cm, form } = await liveComposer();
   await selectRun(cm);
   await fireEvent.submit(form);
-  const first = multiplexer.sendWorkerMethod.mock.calls.at(-1)![0] as Extract<Method, { method: "submit" }>;
+  const first = multiplexer.actionMethod.mock.calls.at(-1)![0] as Extract<Method, { method: "submit" }>;
   expect(first.method).toBe("submit");
   expect(first.params.input[0]).toMatchObject({ kind: "feature_invoke", invocation: { identity: runDescriptor.identity, arguments: [{ name: "path", value: { kind: "string", value: "a b/資料" } }] } });
   const doc = cm.state.doc.toString();
@@ -630,7 +639,7 @@ test("Submit rejection keeps exact typed draft, request/invocation IDs, and only
   expect(undo(cm)).toBe(true);
   expect(cm.state.doc.toString()).toBe(doc);
   await fireEvent.submit(form);
-  expect(multiplexer.sendWorkerMethod.mock.calls.filter(([method]) => method.method === "submit")).toHaveLength(1);
+  expect(multiplexer.actionMethod.mock.calls.filter(([method]) => method.method === "submit")).toHaveLength(1);
   protocolEvent({ event: "submission_rejected", data: { submission_request_id: "other-client", message: "foreign" } });
   await settleMicrotasks();
   expect(cm.state.readOnly).toBe(false);
@@ -639,7 +648,7 @@ test("Submit rejection keeps exact typed draft, request/invocation IDs, and only
   expect(alert).toHaveBeenCalledWith("error", "Feature validation failed", expect.any(Object));
   expect(cm.state.doc.toString()).toBe(doc);
   await fireEvent.submit(form);
-  expect(multiplexer.sendWorkerMethod).toHaveBeenLastCalledWith(first);
+  expect(multiplexer.actionMethod).toHaveBeenLastCalledWith(first);
   protocolEvent({ event: "submission_accepted", data: { submission_request_id: first.params.submission_request_id, submission_id: "s", disposition: "started", outcome: { stage: "accepted" } } });
   await waitFor(() => expect(cm.state.doc.toString()).toBe(""));
   expect(undo(cm)).toBe(false);
@@ -665,14 +674,14 @@ test("failed upload retry preserves middle insertion, Undo, unknown admission an
   undo(cm);
   await waitFor(() => expect(view.container.textContent).toContain("Attached report.md"));
   await fireEvent.submit(form);
-  const first = multiplexer.sendWorkerMethod.mock.calls.at(-1)![0] as Extract<Method, { method: "submit" }>;
+  const first = multiplexer.actionMethod.mock.calls.at(-1)![0] as Extract<Method, { method: "submit" }>;
   expect(first.params.input).toEqual([{ kind: "text", content: "before " }, { kind: "uploaded_file", file: reference }, { kind: "text", content: " after" }]);
   latestListener().onStatus?.("closed", { kind: "transport", message: "ack lost" });
   expect(fetchMock.mock.calls.some(([_path, init]) => init?.method === "DELETE")).toBe(false);
   latestListener().onStatus?.("connecting");
   latestListener().onFrame(subscribedFrame());
   await fireEvent.click(await screen.findByRole("button", { name: "Retry admission" }));
-  expect(multiplexer.sendWorkerMethod).toHaveBeenLastCalledWith(first);
+  expect(multiplexer.actionMethod).toHaveBeenLastCalledWith(first);
   protocolEvent({ event: "submission_accepted", data: { submission_request_id: first.params.submission_request_id, submission_id: "accepted", disposition: "queued", outcome: { stage: "accepted" } } });
   await waitFor(() => expect(cm.state.doc.toString()).toBe(""));
   view.unmount();
@@ -683,7 +692,7 @@ test("late acceptance after rejection does not clear newer draft edits", async (
   const { cm, form } = await liveComposer();
   cm.dispatch({ changes: { from: 0, insert: "original" }, selection: { anchor: 8 } });
   await fireEvent.submit(form);
-  const first = multiplexer.sendWorkerMethod.mock.calls.at(-1)![0] as Extract<Method, { method: "submit" }>;
+  const first = multiplexer.actionMethod.mock.calls.at(-1)![0] as Extract<Method, { method: "submit" }>;
   protocolEvent({ event: "submission_rejected", data: { submission_request_id: first.params.submission_request_id, message: "try later" } });
   await waitFor(() => expect(cm.state.readOnly).toBe(false));
   cm.dispatch({ changes: { from: 0, to: cm.state.doc.length, insert: "newer draft" }, selection: { anchor: 11 } });
@@ -723,21 +732,21 @@ test("cached unsent typed draft survives target round-trip and remains sendable"
   await waitFor(() => expect(cm.dom.querySelector(".composer-typed-chip")).not.toBeNull());
   await fireEvent.submit(form);
   expect(alert).not.toHaveBeenCalledWith("error", expect.any(String), expect.any(Object));
-  expect(multiplexer.sendWorkerMethod).toHaveBeenLastCalledWith({ method: "submit", params: { submission_request_id: expect.any(String), input: [expect.objectContaining({ kind: "feature_invoke" })] } });
+  expect(multiplexer.actionMethod).toHaveBeenLastCalledWith({ method: "submit", params: { submission_request_id: expect.any(String), input: [expect.objectContaining({ kind: "feature_invoke" })] } });
 });
 
 test("unknown Submit keeps its original retry while edits survive disconnect and target ABA", async () => {
   const { cm, form, view } = await liveComposer();
   await selectRun(cm);
   await fireEvent.submit(form);
-  const first = multiplexer.sendWorkerMethod.mock.calls.at(-1)![0] as Extract<Method, { method: "submit" }>;
+  const first = multiplexer.actionMethod.mock.calls.at(-1)![0] as Extract<Method, { method: "submit" }>;
   latestListener().onStatus?.("closed", { kind: "transport", message: "ack lost" });
   await settleMicrotasks();
   expect(cm.state.readOnly).toBe(false);
   await fireEvent.keyDown(cm.contentDOM, { key: "Backspace" });
   cm.dispatch({ changes: { from: 0, to: cm.state.doc.length, insert: "new draft while disconnected" }, selection: { anchor: 28 } });
   await fireEvent.submit(form);
-  expect(multiplexer.sendWorkerMethod.mock.calls.filter(([method]) => method.method === "submit")).toHaveLength(1);
+  expect(multiplexer.actionMethod.mock.calls.filter(([method]) => method.method === "submit")).toHaveLength(1);
   await view.rerender({ data: pageData("worker-b", "runtime-b") });
   await waitFor(() => expect(multiplexer.subscribe).toHaveBeenCalledTimes(2));
   latestListener().onFrame(subscribedFrame());
@@ -748,9 +757,9 @@ test("unknown Submit keeps its original retry while edits survive disconnect and
   await waitFor(() => expect(cm.state.doc.toString()).toBe("new draft while disconnected"));
   expect(cm.state.readOnly).toBe(false);
   await fireEvent.submit(form);
-  expect(multiplexer.sendWorkerMethod.mock.calls.filter(([method]) => method.method === "submit")).toHaveLength(1);
+  expect(multiplexer.actionMethod.mock.calls.filter(([method]) => method.method === "submit")).toHaveLength(1);
   await fireEvent.click(screen.getByRole("button", { name: "Retry admission" }));
-  expect(multiplexer.sendWorkerMethod).toHaveBeenLastCalledWith(first);
+  expect(multiplexer.actionMethod).toHaveBeenLastCalledWith(first);
   protocolEvent({ event: "submission_accepted", data: { submission_request_id: first.params.submission_request_id, submission_id: "accepted", disposition: "queued", outcome: { stage: "accepted" } } });
   await settleMicrotasks();
   expect(cm.state.doc.toString()).toBe("new draft while disconnected");
@@ -783,7 +792,7 @@ test.each(["notification_rejected", "notification_accepted"] as const)("Notify k
   protocolEvent({ event: "worker_state", data: { snapshot: { flow: { kind: "none" }, state_sequence: 0, last_command_id: 0, state: { kind: "busy", state: { kind: "run", state: "running" } } } } });
   cm.dispatch({ changes: { from: 0, insert: "通知" }, selection: { anchor: 2 } });
   await fireEvent.click(await screen.findByRole("button", { name: "Notify Worker" }));
-  const first = multiplexer.sendWorkerMethod.mock.calls.at(-1)![0] as Extract<Method, { method: "notify" }>;
+  const first = multiplexer.actionMethod.mock.calls.at(-1)![0] as Extract<Method, { method: "notify" }>;
   expect(cm.state.doc.toString()).toBe("通知");
   protocolEvent(outcome === "notification_accepted"
     ? { event: outcome, data: { notification_request_id: first.params.notification_request_id } }
@@ -792,14 +801,15 @@ test.each(["notification_rejected", "notification_accepted"] as const)("Notify k
   expect(cm.state.doc.toString()).toBe(outcome === "notification_accepted" ? "" : "通知");
   if (outcome === "notification_rejected") {
     await fireEvent.click(screen.getByRole("button", { name: "Notify Worker" }));
-    expect(multiplexer.sendWorkerMethod).toHaveBeenLastCalledWith(first);
+    expect(multiplexer.actionMethod).toHaveBeenLastCalledWith(first);
   }
 });
 
 beforeEach(() => {
   multiplexer.listeners.length = 0;
   multiplexer.close.mockClear();
-  multiplexer.sendWorkerMethod.mockClear();
+  multiplexer.actionMethod.mockReset();
+  multiplexer.readModelConfig.mockClear();
   multiplexer.subscribe.mockClear();
 });
 
@@ -883,7 +893,7 @@ test("restore diagnostics render only in their accessible parent without Session
   expect(await screen.findByText(/unavailable-grandchild \(unreadable-grandchild-id\)/)).toBeTruthy();
   expect(screen.queryByText(/unreadable-child-registry-id/)).toBeNull();
   expect(screen.queryByRole("button", { name: "unavailable-grandchild" })).toBeNull();
-  expect(multiplexer.sendWorkerMethod).not.toHaveBeenCalled();
+  expect(multiplexer.actionMethod).not.toHaveBeenCalled();
 
   snapshot.data.sub_worker_restore_diagnostics = [];
   snapshot.data.internal_workers[0].sub_worker_restore_diagnostics = [];
@@ -992,7 +1002,7 @@ test("discovered retained descendants subscribe only on selection and child fail
   expect(await screen.findByText("parent question")).toBeTruthy();
   expect(screen.queryByText("Conversation unavailable")).toBeNull();
   expect(multiplexer.close).toHaveBeenCalledTimes(3); // only selected children; root remains open
-  expect(multiplexer.sendWorkerMethod).not.toHaveBeenCalled();
+  expect(multiplexer.actionMethod).not.toHaveBeenCalled();
   expect(composer.state.doc.toString()).toBe("keep parent draft");
 });
 
@@ -1024,7 +1034,7 @@ test.each(["switch", "retry"] as const)("a transcript rendering failure stays lo
   expect(EditorView.findFromDOM(view.container.querySelector(".cm-editor") as HTMLElement)).toBe(composer);
   expect(composer.state.doc.toString()).toBe("keep my draft");
   expect(multiplexer.close).not.toHaveBeenCalled();
-  expect(multiplexer.sendWorkerMethod).not.toHaveBeenCalled();
+  expect(multiplexer.actionMethod).not.toHaveBeenCalled();
   if (recovery === "switch") {
     await fireEvent.click(within(selector).getByRole("button", { name: "main" }));
     expect(await screen.findByText("parent question")).toBeTruthy();
@@ -1095,7 +1105,17 @@ test.each(["live_protocol", "retained_snapshot"] as const)("overlapping history 
   expect(overview.getAttribute("aria-checked")).toBe("true");
   expect(overview.textContent?.trim()).toBe("Overview");
   expect(view.container.querySelectorAll(".activity-summary")).toHaveLength(1);
-  expectOnlyConfigReads();
+  expect(multiplexer.actionMethod).not.toHaveBeenCalled();
+  if (availability === "live_protocol") {
+    expect(multiplexer.readModelConfig).toHaveBeenCalledWith({
+      method: "config_list", params: { request_id: expect.any(String) },
+    });
+    expect(multiplexer.readModelConfig).toHaveBeenCalledWith({
+      method: "config_get", params: { key: "core.model", request_id: expect.any(String) },
+    });
+  } else {
+    expect(multiplexer.readModelConfig).not.toHaveBeenCalled();
+  }
 });
 
 test.each([
@@ -1111,24 +1131,25 @@ test.each([
   const cm = EditorView.findFromDOM(view.container.querySelector(".cm-editor") as HTMLElement)!;
   const form = view.container.querySelector(".console-composer") as HTMLFormElement;
   cm.dispatch({ changes: { from: 0, insert: text }, selection: { anchor: text.length } });
-  if (transportFailure) multiplexer.sendWorkerMethod.mockImplementationOnce(() => { throw new Error(message); });
+  if (transportFailure) multiplexer.actionMethod.mockImplementationOnce(() => { throw new Error(message); });
   await fireEvent.submit(form);
   await waitFor(() => expect(alert).toHaveBeenCalledWith("error", message, expect.any(Object)));
   expect(cm.state.doc.toString()).toBe(text);
-  expect(multiplexer.sendWorkerMethod).toHaveBeenCalledTimes(transportFailure ? 1 : 0);
+  expect(multiplexer.actionMethod).toHaveBeenCalledTimes(transportFailure ? 1 : 0);
   expect(form.children).toHaveLength(1);
   expect(form.firstElementChild?.classList.contains("composer-input-shell")).toBe(true);
   expect(form.querySelector('[role="alert"]')).toBeNull();
   expect(form.textContent).not.toContain(message);
 
   if (transportFailure) {
-    const method = multiplexer.sendWorkerMethod.mock.calls[0][0];
+    const method = multiplexer.actionMethod.mock.calls[0][0];
+    if (method.method !== "submit") throw new Error("Expected failing submit");
     protocolEvent({ event: "submission_rejected", data: { submission_request_id: method.params.submission_request_id, message } });
     await waitFor(() => expect(cm.state.readOnly).toBe(false));
   }
   cm.dispatch({ changes: { from: 0, to: cm.state.doc.length, insert: ":peer teammate" } });
   await fireEvent.submit(form);
-  await waitFor(() => expect(multiplexer.sendWorkerMethod).toHaveBeenLastCalledWith({
+  await waitFor(() => expect(multiplexer.actionMethod).toHaveBeenLastCalledWith({
     method: "register_peer", params: { name: "teammate" },
   }));
   expect(cm.state.doc.toString()).toBe("");
@@ -1171,7 +1192,7 @@ test("pending inputs show literal previews above Composer with submission-identi
   expect(cancel.querySelector("path")?.getAttribute("d")).toBe("M5 12h14");
   await fireEvent.focus(cancel);
   await fireEvent.click(cancel);
-  expect(multiplexer.sendWorkerMethod).toHaveBeenLastCalledWith({
+  expect(multiplexer.actionMethod).toHaveBeenLastCalledWith({
     method: "cancel_pending_submission",
     params: { submission_id: "private-submission-id" },
   });
@@ -1188,7 +1209,7 @@ test("pending inputs show literal previews above Composer with submission-identi
   await waitFor(() => expect(queue.querySelectorAll("li")).toHaveLength(1));
   expect(notifications.textContent).toContain("<b>通知内容</b>");
   await fireEvent.click(screen.getByRole("button", { name: "Cancel queued input 1" }));
-  expect(multiplexer.sendWorkerMethod).toHaveBeenLastCalledWith({
+  expect(multiplexer.actionMethod).toHaveBeenLastCalledWith({
     method: "cancel_pending_submission", params: { submission_id: "legacy-submission-id" },
   });
   latestListener().onFrame(subscribedFrame(emptySession()));
@@ -1251,20 +1272,20 @@ test.each(["idle", "running", "paused"] as const)("Composer completion executes 
   cm.dispatch({ changes: { from: 0, insert: ":comp" }, selection: { anchor: 5 } });
   await screen.findByRole("option");
   await fireEvent.keyDown(cm.contentDOM, { key: "Enter" });
-  await waitFor(() => expect(multiplexer.sendWorkerMethod).toHaveBeenCalledWith({
+  await waitFor(() => expect(multiplexer.actionMethod).toHaveBeenCalledWith({
     method: "compact", params: { command: expect.objectContaining({ command_id: 1 }) },
   }));
   await waitFor(() => expect(cm.state.doc.toString()).toBe(""));
   protocolEvent({ event: "user_message", data: { entry_id: "rewind-user", segments: [{ kind: "text", content: "rewind input" }] } });
   await screen.findByText("rewind input");
-  const callsBeforeRewind = multiplexer.sendWorkerMethod.mock.calls.length;
+  const callsBeforeRewind = multiplexer.actionMethod.mock.calls.length;
   cm.dispatch({ changes: { from: 0, insert: ":rew" }, selection: { anchor: 4 } });
   const option = await screen.findByRole("option");
   await fireEvent.pointerDown(option);
   await fireEvent.click(option);
   await waitFor(() => expect(view.container.querySelector(".rewind-selected")?.textContent).toContain("rewind input"));
-  expect(multiplexer.sendWorkerMethod).toHaveBeenCalledTimes(callsBeforeRewind);
-  expect(multiplexer.sendWorkerMethod.mock.calls.every(([method]) => method.method !== "submit" && method.method !== "cancel")).toBe(true);
+  expect(multiplexer.actionMethod).toHaveBeenCalledTimes(callsBeforeRewind);
+  expect(multiplexer.actionMethod.mock.calls.every(([method]) => method.method !== "submit" && method.method !== "cancel")).toBe(true);
 });
 
 test("file completion nonces reject stale replies without blocking newer requests", async () => {
@@ -1276,11 +1297,12 @@ test("file completion nonces reject stale replies without blocking newer request
   const cm = EditorView.findFromDOM(view.container.querySelector(".cm-editor") as HTMLElement)!;
   cm.focus();
   cm.dispatch({ changes: { from: 0, insert: "@old" }, selection: { anchor: 4 } });
-  await waitFor(() => expect(multiplexer.sendWorkerMethod).toHaveBeenCalledWith({ method: "list_completions", params: { kind: "file", prefix: "old", request_id: expect.any(String) } }));
-  const old = multiplexer.sendWorkerMethod.mock.calls.at(-1)![0].params.request_id;
+  await waitFor(() => expect(multiplexer.actionMethod).toHaveBeenCalledWith({ method: "list_completions", params: { kind: "file", prefix: "old", request_id: expect.any(String) } }));
+  const old = completionRequest().params.request_id;
   cm.dispatch({ changes: { from: 1, to: 4, insert: "new" }, selection: { anchor: 4 } });
-  await waitFor(() => expect(multiplexer.sendWorkerMethod).toHaveBeenCalledWith({ method: "list_completions", params: { kind: "file", prefix: "new", request_id: expect.any(String) } }));
-  const current = multiplexer.sendWorkerMethod.mock.calls.at(-1)![0].params.request_id;
+  await waitFor(() => expect(multiplexer.actionMethod).toHaveBeenCalledWith({ method: "list_completions", params: { kind: "file", prefix: "new", request_id: expect.any(String) } }));
+  const current = completionRequest().params.request_id;
+  if (!old || !current) throw new Error("Expected completion request nonces");
   const receive = (value: string, prefix: string, request_id?: string) => protocolEvent({ event: "completions", data: { kind: "file", prefix, request_id, entries: [{ value, is_dir: false }] } });
   receive("old-result", "old", old);
   await settleMicrotasks();
@@ -1856,7 +1878,7 @@ test("route changes clear prior content and fence stale Session responses", asyn
     within(screen.getByRole("article", { name: "main transcript" }))
       .queryByText("previous worker content"),
   ).toBeNull();
-  expect(screen.getByRole("status").textContent).toContain(
+  expect(within(screen.getByRole("article", { name: "main transcript" })).getByRole("status").textContent).toContain(
     "Loading conversation",
   );
 
@@ -2135,9 +2157,8 @@ test("rewind selects existing history by ID, follows arrows, tolerates appended 
   latestListener().onFrame(subscribedFrame(rewindSession()));
   await waitFor(() => expect(view.container.querySelectorAll(".console-line.user")).toHaveLength(2));
   const rows = () => [...view.container.querySelectorAll(".console-line.user")];
-  expectOnlyConfigReads();
   await enterRewind(cm, form);
-  expect(multiplexer.sendWorkerMethod).not.toHaveBeenCalled();
+  expect(multiplexer.actionMethod).not.toHaveBeenCalled();
   expect(rows()[1].classList.contains("rewind-selected")).toBe(true);
   await fireEvent.keyDown(cm.contentDOM, { key: "ArrowUp" });
   expect(rows()[0].classList.contains("rewind-selected")).toBe(true);
@@ -2150,7 +2171,7 @@ test("rewind selects existing history by ID, follows arrows, tolerates appended 
   await fireEvent.keyDown(cm.contentDOM, { key: "Enter" });
   await fireEvent.keyDown(cm.contentDOM, { key: "Enter", repeat: true });
   await fireEvent.keyDown(cm.contentDOM, { key: "Enter" });
-  expect(multiplexer.sendWorkerMethod).toHaveBeenCalledExactlyOnceWith({ method: "rewind_to", params: { entry_id: "second" } });
+  expect(multiplexer.actionMethod).toHaveBeenCalledExactlyOnceWith({ method: "rewind_to", params: { entry_id: "second" } });
   expect(cm.state.readOnly).toBe(false);
   expect(rows()).toHaveLength(3);
   expect(screen.getByText("newly appended")).not.toBeNull();
@@ -2204,7 +2225,7 @@ test("rewind Escape and draft editing leave selection without sending; rejection
   await enterRewind(cm, form);
   await fireEvent.keyDown(cm.contentDOM, { key: "Escape" });
   expect(view.container.querySelector(".rewind-selected")).toBeNull();
-  expect(multiplexer.sendWorkerMethod).not.toHaveBeenCalled();
+  expect(multiplexer.actionMethod).not.toHaveBeenCalled();
   await enterRewind(cm, form);
   await fireEvent.keyDown(cm.contentDOM, { key: "Enter" });
   protocolEvent({ event: "error", data: { code: "invalid_request", message: "Target is outside current segment" } });
@@ -2215,7 +2236,7 @@ test("rewind Escape and draft editing leave selection without sending; rejection
   await fireEvent.paste(cm.contentDOM, { clipboardData: { getData: () => "new draft" } });
   expect(cm.state.doc.toString()).toBe("new draft");
   expect(view.container.querySelector(".rewind-selected")).toBeNull();
-  expect(multiplexer.sendWorkerMethod).toHaveBeenCalledTimes(1);
+  expect(multiplexer.actionMethod).toHaveBeenCalledTimes(1);
 });
 
 test("rewind reply preserves draft edits made while applying and selection is cleared on target change", async () => {
@@ -2250,13 +2271,12 @@ test("rewind Up loads the next history page and selects its nearest user input",
   await waitFor(() => expect(multiplexer.subscribe).toHaveBeenCalledOnce());
   latestListener().onFrame(subscribedFrame());
   await waitFor(() => expect(view.container.querySelector(".console-line.user")?.textContent).toContain("question 2"));
-  expectOnlyConfigReads();
   const cm = EditorView.findFromDOM(view.container.querySelector(".cm-editor") as HTMLElement)!;
   await enterRewind(cm, view.container.querySelector(".console-composer") as HTMLFormElement);
   await fireEvent.keyDown(cm.contentDOM, { key: "ArrowUp" });
   await waitFor(() => expect(view.container.querySelector(".rewind-selected")?.textContent).toContain("question 1"));
   await fireEvent.keyDown(cm.contentDOM, { key: "Enter" });
-  expect(multiplexer.sendWorkerMethod).toHaveBeenCalledExactlyOnceWith({ method: "rewind_to", params: { entry_id: "user-1" } });
+  expect(multiplexer.actionMethod).toHaveBeenCalledExactlyOnceWith({ method: "rewind_to", params: { entry_id: "user-1" } });
 });
 
 
@@ -2267,17 +2287,10 @@ test("rewind does not confirm an IME Enter", async () => {
   await enterRewind(cm, form);
   await fireEvent.compositionStart(cm.contentDOM);
   await fireEvent.keyDown(cm.contentDOM, { key: "Enter", isComposing: true, keyCode: 229 });
-  expect(multiplexer.sendWorkerMethod).not.toHaveBeenCalled();
+  expect(multiplexer.actionMethod).not.toHaveBeenCalled();
   expect(cm.state.readOnly).toBe(false);
   await fireEvent.compositionEnd(cm.contentDOM);
 });
-
-function expectOnlyConfigReads() {
-  for (const [method] of multiplexer.sendWorkerMethod.mock.calls) {
-    expect(["config_get", "config_list"]).toContain(method.method);
-  }
-  multiplexer.sendWorkerMethod.mockClear();
-}
 
 const historyFailure = (legacy = false) => Response.json({
   error: {
@@ -2314,7 +2327,7 @@ test.each(["denied", "without reference", "legacy"])("history failure (%s) prese
   expect(urls).toHaveLength(3);
   expect(urls[1]).toMatch(/runtime-a\/workers\/worker-a\/session\/history\?limit=5&cursor=opaque%2Bcursor$/);
   expect(urls[2]).toBe(urls[1]);
-  expect(multiplexer.sendWorkerMethod).not.toHaveBeenCalled();
+  expect(multiplexer.actionMethod).not.toHaveBeenCalled();
 });
 
 test.each([404, 502])("empty snapshot is not empty history on HTTP %i", async (status) => {

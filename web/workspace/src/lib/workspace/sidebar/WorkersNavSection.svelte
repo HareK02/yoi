@@ -49,6 +49,11 @@
   let menuTrigger = $state<HTMLButtonElement | null>(null);
   let restoreRetries = $state<Record<string, RestoreRequest>>({});
   let busyAction = $state<{ workerKey: string; kind: WorkerActionKind } | null>(null);
+  let deleteDialog = $state<HTMLDialogElement>();
+  let deleteTrigger: HTMLButtonElement | null = null;
+  let deleteWorkerKey = $state<string | null>(null);
+  let confirmUnrecordedDiscard = $state(false);
+  let deletionTarget = $derived(workers.find((worker) => workerKey(worker) === deleteWorkerKey));
   let visibleWorkers = $derived(
     visibleWorkersForSidebar(workers, {
       workspaceId,
@@ -169,16 +174,44 @@
     }
   }
 
-  async function deleteWorker(worker: SidebarWorker) {
+  function closeDeleteConfirmation() {
+    deleteWorkerKey = null;
+    confirmUnrecordedDiscard = false;
+    deleteDialog?.close();
+    if (deleteTrigger?.isConnected) deleteTrigger.focus();
+    deleteTrigger = null;
+  }
+
+  function confirmDeleteWorker(worker: SidebarWorker) {
     if (busyAction || !canDeleteSidebarWorker(worker)) return;
-    const scope = actionScope();
+    deleteTrigger = menuTrigger;
     closeWorkerMenu();
+    deleteWorkerKey = workerKey(worker);
+    confirmUnrecordedDiscard = false;
+    queueMicrotask(() => {
+      if (deleteWorkerKey !== workerKey(worker) || !deletionTarget || !canDeleteSidebarWorker(deletionTarget)) return;
+      deleteDialog?.showModal();
+      deleteDialog?.querySelector<HTMLButtonElement>('button')?.focus();
+    });
+  }
+
+  $effect(() => {
+    if (deleteWorkerKey && (!deletionTarget || !canDeleteSidebarWorker(deletionTarget))) {
+      closeDeleteConfirmation();
+    }
+  });
+
+  async function deleteWorker(worker: SidebarWorker) {
+    if (busyAction || deleteWorkerKey !== workerKey(worker) || !canDeleteSidebarWorker(worker)) return;
+    const scope = actionScope();
+    const discard = confirmUnrecordedDiscard;
+    closeDeleteConfirmation();
     busyAction = { workerKey: workerKey(worker), kind: 'delete' };
     try {
       const outcome = await deleteSidebarWorker(scope.workspaceId, worker, (input, init) => {
         if (!scope.isCurrent()) throw new Error('Worker action is no longer current');
         return fetch(input, init);
-      });
+      }, { confirmUnrecordedDiscard: discard });
       if (!scope.isCurrent()) return;
       notifyWorkerDeletion(outcome, worker.resource_key);
       if ('status' in outcome) return;
@@ -201,6 +234,7 @@
     restoreRetries = {};
     expanded = false;
     untrack(closeWorkerMenu);
+    untrack(closeDeleteConfirmation);
     const unsubscribe = workspaceWorkersStore(id).subscribe((state) => {
       loading = state.loading;
       workers = state.workers.filter(canShowWorkerInSidebar);
@@ -319,7 +353,7 @@
                 type="button"
                 role="menuitem"
                 disabled={busyAction !== null || !canDeleteSidebarWorker(worker)}
-                onclick={() => deleteWorker(worker)}
+                onclick={() => confirmDeleteWorker(worker)}
               >
                 {isBusy(worker, 'delete') ? 'Deleting…' : 'Delete'}
               </button>
@@ -354,3 +388,62 @@
     {/if}
   {/if}
 </section>
+
+<dialog
+  class="worker-delete-dialog"
+  bind:this={deleteDialog}
+  aria-labelledby="sidebar-worker-delete-heading"
+  oncancel={(event) => { event.preventDefault(); closeDeleteConfirmation(); }}
+  onclose={() => { if (!deleteDialog?.open) closeDeleteConfirmation(); }}
+>
+  {#if deletionTarget}
+    <h2 id="sidebar-worker-delete-heading">Delete {deletionTarget.display_name || deletionTarget.label}?</h2>
+    <p>Worker deletion cannot be undone. Normal deletion waits for required history recording.</p>
+    <label class="discard-choice">
+      <input type="checkbox" bind:checked={confirmUnrecordedDiscard} disabled={busyAction !== null} aria-describedby="sidebar-worker-discard-warning" />
+      <span>Force delete and discard unrecorded Session history</span>
+    </label>
+    <p id="sidebar-worker-discard-warning">Unrecorded Session history may be permanently lost. Recorded Journal, Memory, and Subject records remain. Force delete does not bypass stopping, pins, or authorization, and does not delete Workdirs.</p>
+    <div class="delete-dialog-actions">
+      <button type="button" onclick={closeDeleteConfirmation}>Cancel</button>
+      <button class="danger" type="button" disabled={busyAction !== null} onclick={() => deletionTarget && deleteWorker(deletionTarget)}>
+        {confirmUnrecordedDiscard ? 'Force delete Worker' : 'Delete Worker'}
+      </button>
+    </div>
+  {/if}
+</dialog>
+
+<style>
+  .worker-delete-dialog {
+    box-sizing: border-box;
+    width: min(32rem, calc(100vw - 2 * var(--space-4)));
+    max-height: calc(100dvh - 2 * var(--space-4));
+    overflow: auto;
+    padding: var(--space-4);
+    border: 1px solid var(--line);
+    color: var(--text);
+    background: var(--bg);
+    font-size: var(--font-size-body);
+    line-height: var(--line-height-body);
+    overflow-wrap: anywhere;
+  }
+  .worker-delete-dialog h2 { font-size: var(--font-size-body); color: var(--text-strong); }
+  .worker-delete-dialog p, .discard-choice { margin-block: var(--space-3); }
+  .discard-choice { display: flex; align-items: start; gap: var(--space-2); }
+  .discard-choice input { flex: none; }
+  .delete-dialog-actions { display: flex; flex-wrap: wrap; justify-content: end; gap: var(--space-2); }
+  .delete-dialog-actions button {
+    padding: var(--space-2) var(--space-3);
+    border: 1px solid var(--line);
+    border-radius: var(--radius-soft);
+    background: var(--bg-raised);
+    color: var(--text-strong);
+    font: inherit;
+    cursor: pointer;
+  }
+  .delete-dialog-actions button.danger { color: var(--danger); border-color: var(--danger); }
+  .delete-dialog-actions button:hover:not(:disabled) { background: var(--interactive-hover); }
+  .delete-dialog-actions button:active:not(:disabled) { background: var(--bg-subtle); }
+  .delete-dialog-actions button:focus-visible, .discard-choice input:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+  .delete-dialog-actions button:disabled { opacity: 0.5; cursor: not-allowed; }
+</style>
