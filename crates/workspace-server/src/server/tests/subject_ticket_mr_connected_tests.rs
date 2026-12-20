@@ -69,6 +69,22 @@ fn text(request: &agen::llm_client::Request) -> String {
         .collect::<Vec<_>>()
         .join("\n")
 }
+fn assert_builtin_coder_flow_projected(request: &agen::llm_client::Request) {
+    let definition = flow::builtin_flow_source(flow::CODER_REVIEW_FLOW_SLUG)
+        .unwrap()
+        .compile()
+        .unwrap();
+    let instructions = &definition.state(&definition.initial).unwrap().instructions;
+    assert!(
+        request
+            .items
+            .iter()
+            .any(|item| matches!(item, Item::Message { content, .. }
+            if content.iter().any(|part| matches!(part, ContentPart::Text { text }
+                if text == instructions)))),
+        "builtin coder-review initial instructions were not projected"
+    );
+}
 // Creation is deliberately idle and Ticket-free. Observe the exact live
 // attachments, record involvement without assigning Ticket responsibility or
 // granting resources, then submit typed input. OpenMergeRequest binds its own Worker.
@@ -191,17 +207,7 @@ impl MrModel {
                 .unwrap()
                 .contains("MR normal requirement")
         );
-        // Explicit explicit Flow input selected the actual builtin recipe.
-        // Tool publication alone is not evidence of this Flow being active.
-        let context = format!(
-            "{}\n{}",
-            request.system_prompt.as_deref().unwrap_or_default(),
-            text(request)
-        );
-        assert!(
-            context.contains("This is an optional code recipe"),
-            "explicit coder-review implement instructions missing"
-        );
+        assert_builtin_coder_flow_projected(request);
         assert!(
             request
                 .tools
@@ -1158,15 +1164,7 @@ impl FullModel {
                 .iter()
                 .any(|tool| tool.name == "CompleteMergeRequest")
         );
-        let context = format!(
-            "{}\n{}",
-            request.system_prompt.as_deref().unwrap_or_default(),
-            text(request)
-        );
-        assert!(
-            context.contains("optional code recipe"),
-            "actual explicit builtin coder-review Flow missing"
-        );
+        assert_builtin_coder_flow_projected(request);
         if let Some(existing) = input["existing_mr"].as_str() {
             if success(request, "full-coder-flow-approved").is_none() {
                 if success(request, "full-coder-verdict").is_none() {
@@ -1189,7 +1187,7 @@ impl FullModel {
                 request,
                 "full-coder-flow-implement",
                 "RequestFlowTransition",
-                json!({"reason":"Current Ticket requirements and assigned Workdir permit new implementation; there is no existing MR in this scenario"}),
+                json!({"reason":"The current Ticket requests implementation, with no existing MR"}),
             );
         }
         if let Some(terminal) = success(request, "full-coder-flow-done") {

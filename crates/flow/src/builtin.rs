@@ -100,6 +100,32 @@ mod tests {
     }
 
     #[test]
+    fn coder_recipe_observes_work_and_mr_phase_without_a_grant_preflight() {
+        let mut state = recipe();
+        let attempt = state
+            .begin_or_recover_transition("observe", "Current request and saved MR phase")
+            .unwrap();
+        // The condition is sent verbatim to the verifier. The prior condition
+        // required Workdir and grant evidence absent from its history capture.
+        for condition in attempt.transitions.iter().filter(|t| !t.synthetic) {
+            let text = condition.condition.to_ascii_lowercase();
+            for preflight in [
+                "grant",
+                "authority",
+                "permission",
+                "workdir",
+                "delegated scope",
+            ] {
+                assert!(!text.contains(preflight), "unexpected preflight: {text}");
+            }
+        }
+
+        for target in ["implement", "integrate", "complete"] {
+            step(&mut recipe(), "saved-phase", Some(target));
+        }
+    }
+
+    #[test]
     fn coder_recipe_reviews_fixes_then_integrates_without_early_terminal_handoff() {
         let mut state = recipe();
         for (n, next) in [
@@ -134,9 +160,34 @@ mod tests {
         assert_eq!(restored, state);
         step(&mut restored, "confirmed-publication", Some("complete"));
         step(&mut restored, "reported", Some("done"));
-        let mut canceled = recipe();
-        step(&mut canceled, "canceled-mr", Some("canceled"));
-        assert_ne!(canceled.instance.current_state.as_str(), "done");
+    }
+
+    #[test]
+    fn coder_recipe_resumes_integration_with_findings_on_the_existing_candidate() {
+        let mut state = recipe();
+        step(&mut state, "existing-mr", Some("integrate"));
+        step(&mut state, "unaddressed-findings", Some("fix"));
+        step(&mut state, "resolution-recorded", Some("review"));
+    }
+
+    #[test]
+    fn coder_recipe_cancellation_does_not_enter_the_completion_report() {
+        for path in [
+            &[][..],
+            &["integrate"][..],
+            &["implement", "review", "observe"][..],
+        ] {
+            let mut state = recipe();
+            for (n, target) in path.iter().enumerate() {
+                step(&mut state, &format!("step-{n}"), Some(target));
+            }
+            step(&mut state, "canceled-mr", Some("canceled"));
+            assert!(
+                state
+                    .begin_or_recover_transition("report", "cancellation")
+                    .is_err()
+            );
+        }
     }
 
     #[test]
