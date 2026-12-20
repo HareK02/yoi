@@ -4328,6 +4328,10 @@ async fn subject_removal_erasure_between_runtime_receipt_and_commit_requires_rec
 async fn subject_removal_prior_archive_policy_receipt_remains_recoverable() {
     let f = SubjectRemovalFixture::new().await;
     f.seed_completed_release_for_archive_recovery().await;
+    // The historical Job has committed, but the Host cleanup owner can still
+    // hold a Runtime handle while returning from its removal wakeup. Drain it
+    // before injecting the catalog fault; this test owns the explicit restart.
+    f.api.stop_backend_job_recovery().await;
     let configured = f
         .api
         .config_store
