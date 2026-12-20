@@ -851,7 +851,7 @@ impl FullModel {
             "implement" => ("Bash", "full-r2-source-published", "exit_code", "review"),
             "review" => (
                 "ShowMergeRequest",
-                "approve",
+                "\"decision\":\"approve\"",
                 "ticket_content_digest",
                 "integrate",
             ),
