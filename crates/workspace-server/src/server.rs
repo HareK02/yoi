@@ -45,7 +45,7 @@ pub(crate) mod subjektiv_worker_initialization;
 pub(crate) mod ticket_conversation;
 #[path = "ticket_conversation_delivery.rs"]
 mod ticket_conversation_delivery;
-pub(crate) mod ticket_post_edit;
+mod ticket_post_edit;
 mod ticket_related_workers;
 mod ticket_user_mentions;
 mod user_notifications;

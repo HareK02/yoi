@@ -945,7 +945,9 @@ async fn product_ticket_create_and_reopen_over_http_without_shared_sqlite() {
     assert_eq!(before["content_digest"], row.get::<_, &str>(4));
     assert_eq!(before["initial_post"]["body"], "First post");
     assert_eq!(before["initial_post"]["event_ref"], row.get::<_, &str>(2));
-    assert_eq!(before["initial_post"]["editable"], true);
+    // Read authority is not an offer of a mutation the PG router cannot serve.
+    assert_eq!(before["initial_post"]["editable"], false);
+    assert_eq!(before["action_eligibility"]["can_set_parent"], false);
     assert_eq!(
         before["current_closure"]["operation_key"],
         row.get::<_, &str>(5)

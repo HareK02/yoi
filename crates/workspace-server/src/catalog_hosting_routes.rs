@@ -240,7 +240,7 @@ impl WorkspaceCatalogRoutes {
             )
             .route(TicketGet::METADATA.path, axum::routing::get(get_ticket))
             .route(TicketShow::METADATA.path, axum::routing::post(show_ticket))
-            .layer(middleware::from_fn_with_state(
+            .route_layer(middleware::from_fn_with_state(
                 self.clone(),
                 authenticate_ticket_request,
             ))

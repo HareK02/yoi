@@ -236,7 +236,7 @@ impl PostgresCatalog {
                 // Materialize related facts in one statement after the authority locks.
                 let core = load_core(tx, workspace, reference).await?;
                 let mut detail = core.into_detail(request)?;
-                project_post_identities(tx, workspace, actor, &mut detail).await?;
+                project_post_identities(tx, workspace, &mut detail).await?;
                 Ok(detail)
             })
             .await
@@ -246,11 +246,10 @@ impl PostgresCatalog {
 async fn project_post_identities(
     tx: &Transaction<'_>,
     workspace: &str,
-    actor: &RequestActor,
     detail: &mut TicketDetail,
 ) -> Result<()> {
     use crate::authority::ticket_post_identity::{apply_worker_keys, worker_identities};
-    use crate::server::{ticket_conversation, ticket_post_edit};
+    use crate::server::ticket_conversation;
 
     let posts = || std::iter::once(&detail.initial_post).chain(detail.events.iter());
     let workers = worker_identities(posts());
@@ -285,11 +284,9 @@ async fn project_post_identities(
         .into_iter()
         .collect::<Vec<_>>();
     let labels = super::super::membership::visible_account_labels(tx, workspace, &users).await?;
-    let editor = ticket_post_edit::Editor::for_authorized_user(actor)?;
     let posts = std::iter::once(&mut detail.initial_post).chain(detail.events.iter_mut());
     for post in posts {
         apply_worker_keys(std::iter::once(&mut *post), &keys);
-        ticket_post_edit::project(Some(&editor), std::iter::once(&mut *post));
         ticket_conversation::project_post_labels(workspace, &detail.id, post, |principal| {
             match principal {
                 TicketConversationPrincipal::User { account_id } => labels.get(account_id).cloned(),
@@ -299,7 +296,6 @@ async fn project_post_identities(
             }
         });
     }
-    detail.action_eligibility.can_set_parent = true;
     Ok(())
 }
 
