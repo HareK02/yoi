@@ -22,7 +22,7 @@ const CONNECT: Duration = Duration::from_millis(500);
 const READY: Duration = Duration::from_secs(10);
 const CONTROL: Duration = Duration::from_secs(5);
 
-pub(super) struct PgFixture {
+pub(in crate::worker_source::runtime_request) struct PgFixture {
     // Reap the foreground postmaster before TempDir removes its files.
     server: Option<OwnedChild>,
     dir: TempDir,
@@ -30,7 +30,7 @@ pub(super) struct PgFixture {
 }
 
 impl PgFixture {
-    pub(super) async fn start() -> Self {
+    pub(in crate::worker_source::runtime_request) async fn start() -> Self {
         let mut fixture = tokio::task::spawn_blocking(Self::launch)
             .await
             .unwrap_or_else(|err| match err.try_into_panic() {
@@ -78,7 +78,7 @@ impl PgFixture {
         }
     }
 
-    pub(super) fn config(&self) -> Config {
+    pub(in crate::worker_source::runtime_request) fn config(&self) -> Config {
         let mut config = Config::new();
         config
             .host_path(self.dir.path())
@@ -90,7 +90,7 @@ impl PgFixture {
         config
     }
 
-    pub(super) fn stop(&mut self) {
+    pub(in crate::worker_source::runtime_request) fn stop(&mut self) {
         if let Err(err) = self.shutdown() {
             self.fail(&format!("graceful shutdown failed: {err}"));
         }
