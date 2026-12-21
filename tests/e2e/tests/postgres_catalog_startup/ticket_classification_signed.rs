@@ -2,21 +2,29 @@
 //! Only Runtime/Worker authority is staged directly. The product creates the Workspaces,
 //! their persisted configuration, and the Tickets, and handles every tested effect.
 
+use std::sync::Arc;
+
+use agen::llm_client::{ClientError, Request as LlmRequest, ResponseStream, client::LlmClient};
+use agen::{Engine, ToolExecutionContext, state::Mutable};
 use reqwest::Method;
 use server_api::authorization::{
     CoreWorkerExecutionGrant, CoreWorkerGrantSource, PermissionReferenceEncoding,
 };
 use server_api::{ApiContract, HttpMethod, ServerApiMetadata};
+use worker::feature::builtin::ticket::{TicketFeatureAccess, mount_workspace_http_ticket_wip};
+use worker::wip::{WipMountRegistry, install_wip_mode_with_mounts};
 use worker_runtime::auth::{
     RUNTIME_REQUEST_SOURCE_PROOF_HEADER, RuntimeIdentityMaterial, RuntimeRequestSourceSigner,
     WORKSPACE_REQUEST_PERMISSION, decode_runtime_request_source_claims,
 };
+use worker_runtime::worker_source::RuntimeOwnedWorkspaceClient;
 
 use super::{
     CATALOG_ID, Client, NoTls, PgFixture, Product, StatusCode, Value, WAIT, WORKSPACES, json,
     ready, workspace_json,
 };
 
+const TICKET_GET: &str = "ticket_get";
 const TAG_LIST: &str = "workspace_ticket_tag_list";
 const TAG_MUTATE: &str = "workspace_ticket_tag_mutate";
 const TAG_SET: &str = "ticket_tags_set";
@@ -30,6 +38,7 @@ const RELATION_VIEW: &str = "ticket_relation_view";
 const RELATION_QUERY: &str = "ticket_relation_query";
 
 const FULL: &[&str] = &[
+    "ticket.read",
     "ticket.tag.list",
     "ticket.tag.create",
     "ticket.tag.rename",
@@ -277,6 +286,106 @@ impl Fixture {
             .unwrap()
             .get(0)
     }
+}
+
+#[derive(Clone)]
+struct NoModel;
+
+#[async_trait::async_trait]
+impl LlmClient for NoModel {
+    async fn stream(&self, _: LlmRequest) -> Result<ResponseStream, ClientError> {
+        unreachable!("the existing Tool path is called directly")
+    }
+
+    fn clone_boxed(&self) -> Box<dyn LlmClient> {
+        Box::new(Self)
+    }
+}
+
+async fn run_relation_tool(
+    f: &Fixture,
+    worker: &str,
+    operation: &str,
+    child: &str,
+    target: &str,
+) -> Result<(), String> {
+    let client =
+        RuntimeOwnedWorkspaceClient::new(&f.workspace, &f.audience, &f.runtime.identity_id, worker)
+            .with_runtime_request_source(&f.runtime, &f.audience);
+    let mut mounts = WipMountRegistry::new();
+    let namespace = mounts.allocate_namespace("ticket", "tickets").unwrap();
+    mount_workspace_http_ticket_wip(
+        &mut mounts,
+        Arc::new(client),
+        TicketFeatureAccess::workspace_authoring(),
+        &namespace,
+    )
+    .unwrap();
+    let mut engine = Engine::<_, Mutable, ()>::new_annotated(NoModel);
+    install_wip_mode_with_mounts(&mut engine, "classification-e2e".into(), mounts).unwrap();
+    let tools = engine.tool_server_handle();
+    tools.flush_pending();
+    let path = format!("/tickets/{child}");
+    tools
+        .call_tool(
+            "Inspect",
+            &json!({ "path": path }).to_string(),
+            ToolExecutionContext::direct(),
+        )
+        .await
+        .unwrap();
+    let input = json!({ "path": path, "interface": { "scope": "/", "name": "yoi.ticket/item/v2" }, "operation": operation,
+        "arguments": { "target": format!("/tickets/{target}"), "kind": "related" } });
+    tools
+        .call_tool("Invoke", &input.to_string(), ToolExecutionContext::direct())
+        .await
+        .map(|_| ())
+        .map_err(|error| error.to_string())
+}
+
+async fn existing_worker_relation_flow(f: &Fixture, full: &str, child: &Value, parent: &Value) {
+    // Same relation permissions as the successful caller, but no body-read grant.
+    let no_read = f
+        .registered_worker(&[
+            "ticket.relation.read",
+            "ticket.relation.record",
+            "ticket.relation.remove",
+        ])
+        .await;
+    let child_key = text(&child["resource_key"]);
+    let parent_key = text(&parent["resource_key"]);
+    let get = f.route(TICKET_GET, child_key);
+    let denied = f
+        .send_signed(&no_read, &get, None, StatusCode::FORBIDDEN, true)
+        .await;
+    assert_no_ticket_data(&denied);
+    let before = f.detail(child_key).await;
+    let error = run_relation_tool(f, &no_read, "record_relation", child_key, parent_key)
+        .await
+        .unwrap_err();
+    assert!(
+        error.to_ascii_lowercase().contains("permission"),
+        "expected independent body-read denial: {error}"
+    );
+    assert_eq!(f.detail(child_key).await, before);
+
+    run_relation_tool(f, full, "record_relation", child_key, parent_key)
+        .await
+        .unwrap();
+    let recorded = f.detail(child_key).await;
+    assert_ne!(recorded["relations"], before["relations"]);
+    let error = run_relation_tool(f, &no_read, "remove_relation", child_key, parent_key)
+        .await
+        .unwrap_err();
+    assert!(
+        error.to_ascii_lowercase().contains("permission"),
+        "expected independent body-read denial: {error}"
+    );
+    assert_eq!(f.detail(child_key).await, recorded);
+    run_relation_tool(f, full, "remove_relation", child_key, parent_key)
+        .await
+        .unwrap();
+    assert_eq!(f.detail(child_key).await["relations"], before["relations"]);
 }
 
 async fn create_workspace(http: &Client, audience: &str, token: &str, key: &str) -> String {
@@ -579,75 +688,144 @@ fn assert_no_ticket_data(body: &Value) {
     assert!(!body.contains(FOREIGN_TITLE) && !body.contains(PRIVATE_BODY));
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn product_signed_ticket_classification_and_links_use_current_postgres_authority() {
-    let mut pg = PgFixture::start().await;
-    let pg_config = pg.config();
-    let (db, connection) = pg_config.connect(NoTls).await.unwrap();
-    let driver = tokio::spawn(connection);
-    let product = Product::new();
-    let config = product.config("catalog.toml", &pg_config, CATALOG_ID);
-    let http = Client::builder().timeout(WAIT).no_proxy().build().unwrap();
-    let server = product.serve(&config, true);
-    let audience = ready(&server, &http).await;
-    let owner = product.hosting_admin(&config, "classification-owner");
-    let token = text(&owner["access_token"]);
-    let workspace = create_workspace(&http, &audience, token, "classification").await;
-    let foreign_workspace =
-        create_workspace(&http, &audience, token, "classification-foreign").await;
-    let f = Fixture {
-        db,
-        http,
-        audience,
-        token: token.into(),
-        account: text(&owner["user"]["account_id"]).into(),
-        workspace,
-        runtime: RuntimeIdentityMaterial::generate("catalog-classification-runtime").unwrap(),
-    };
-    f.db.batch_execute("SET statement_timeout = '5s'")
+struct SignedCatalog {
+    product: Product,
+    server: super::ProductCliProcess,
+    pg: PgFixture,
+    driver: tokio::task::JoinHandle<Result<(), tokio_postgres::Error>>,
+    fixture: Fixture,
+}
+
+impl SignedCatalog {
+    async fn start() -> Self {
+        let pg = PgFixture::start().await;
+        let pg_config = pg.config();
+        let (db, connection) = pg_config.connect(NoTls).await.unwrap();
+        let driver = tokio::spawn(connection);
+        let product = Product::new();
+        let config = product.config("catalog.toml", &pg_config, CATALOG_ID);
+        let http = Client::builder().timeout(WAIT).no_proxy().build().unwrap();
+        let server = product.serve(&config, true);
+        let audience = ready(&server, &http).await;
+        let owner = product.hosting_admin(&config, "classification-owner");
+        let token = text(&owner["access_token"]);
+        let workspace = create_workspace(&http, &audience, token, "classification").await;
+        let f = Fixture {
+            db,
+            http,
+            audience,
+            token: token.into(),
+            account: text(&owner["user"]["account_id"]).into(),
+            workspace,
+            runtime: RuntimeIdentityMaterial::generate("catalog-classification-runtime").unwrap(),
+        };
+        f.db.batch_execute("SET statement_timeout = '5s'")
+            .await
+            .unwrap();
+        let fingerprint = yoi_workspace_server::workspace_signing_identity::public_key_fingerprint(
+            &f.runtime.public_key,
+        )
+        .unwrap();
+        f.db.execute(
+            "INSERT INTO yoi_catalog.workspace_runtime_bindings
+         (workspace_id,runtime_id,display_name,base_url,public_key,public_key_fingerprint,
+          binding_id,authentication_mode,created_at,updated_at)
+         VALUES ($1,$2,'Classification fixture Runtime','https://runtime.invalid',$3,$4,
+                 'classification-binding','workspace_identity','1','1')",
+            &[
+                &f.workspace,
+                &f.runtime.identity_id,
+                &f.runtime.public_key,
+                &fingerprint,
+            ],
+        )
         .await
         .unwrap();
+
+        Self {
+            product,
+            server,
+            pg,
+            driver,
+            fixture: f,
+        }
+    }
+
+    async fn finish(self) {
+        let Self {
+            product,
+            server,
+            mut pg,
+            driver,
+            fixture,
+        } = self;
+        server.shutdown().unwrap();
+        drop(fixture);
+        tokio::time::timeout(WAIT, driver)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        pg.stop();
+        product.finish();
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn existing_worker_client_requires_ticket_read_for_record_and_remove() {
+    let catalog = SignedCatalog::start().await;
+    let f = &catalog.fixture;
+    let child = create_ticket(f, &f.workspace, "worker-child", "Worker Child").await;
+    let parent = create_ticket(f, &f.workspace, "worker-target", "Worker Target").await;
+    let full = f
+        .registered_worker(&[
+            "ticket.read",
+            "ticket.relation.read",
+            "ticket.relation.record",
+            "ticket.relation.remove",
+        ])
+        .await;
+    existing_worker_relation_flow(f, &full, &child, &parent).await;
+
+    // Even a valid body-read grant cannot disclose the old detail route's parent metadata
+    // without a separate relation-read grant. A human credential is not an alternate path.
+    let body_reader = f.registered_worker(&["ticket.read"]).await;
+    let get = f.route(TICKET_GET, text(&child["resource_key"]));
+    assert_no_ticket_data(
+        &f.send_signed(&body_reader, &get, None, StatusCode::FORBIDDEN, true)
+            .await,
+    );
+    catalog.finish().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn product_signed_ticket_classification_and_links_use_current_postgres_authority() {
+    let catalog = SignedCatalog::start().await;
+    let f = &catalog.fixture;
     let child = create_ticket(
-        &f,
+        f,
         &f.workspace,
         "classification-child",
         "Classification child",
     )
     .await;
     let parent = create_ticket(
-        &f,
+        f,
         &f.workspace,
         "classification-parent",
         "Classification parent",
     )
     .await;
-    let foreign = create_ticket(&f, &foreign_workspace, FOREIGN_SLUG, FOREIGN_TITLE).await;
 
-    let fingerprint = yoi_workspace_server::workspace_signing_identity::public_key_fingerprint(
-        &f.runtime.public_key,
-    )
-    .unwrap();
-    f.db.execute(
-        "INSERT INTO yoi_catalog.workspace_runtime_bindings
-         (workspace_id,runtime_id,display_name,base_url,public_key,public_key_fingerprint,
-          binding_id,authentication_mode,created_at,updated_at)
-         VALUES ($1,$2,'Classification fixture Runtime','https://runtime.invalid',$3,$4,
-                 'classification-binding','workspace_identity','1','1')",
-        &[
-            &f.workspace,
-            &f.runtime.identity_id,
-            &f.runtime.public_key,
-            &fingerprint,
-        ],
-    )
-    .await
-    .unwrap();
+    let foreign_workspace =
+        create_workspace(&f.http, &f.audience, &f.token, "classification-foreign").await;
+    let foreign = create_ticket(f, &foreign_workspace, FOREIGN_SLUG, FOREIGN_TITLE).await;
     // The adopted core authority requires matching allocation provenance.
     let full = f.registered_worker(FULL).await;
     let limited = f.registered_worker(LIMITED).await;
-    tags(&f, &full, &limited, &child).await;
-    parents(&f, &full, &limited, &child, &parent).await;
-    relations(&f, &full, &limited, &child, &parent).await;
+    tags(f, &full, &limited, &child).await;
+    parents(f, &full, &limited, &child, &parent).await;
+    relations(f, &full, &limited, &child, &parent).await;
 
     for selector in [FOREIGN_SLUG, "T-99999"] {
         let unknown = f.route(LINK_SUMMARY, selector);
@@ -713,9 +891,5 @@ async fn product_signed_ticket_classification_and_links_use_current_postgres_aut
         json!([])
     );
 
-    server.shutdown().unwrap();
-    drop(f);
-    driver.abort();
-    pg.stop();
-    product.finish();
+    catalog.finish().await;
 }

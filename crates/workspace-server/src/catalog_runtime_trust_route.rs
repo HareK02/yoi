@@ -8,11 +8,32 @@ use server_api::{
     server_api_operations::{RuntimeCreate, RuntimeTrustKeyRevoke},
 };
 
+#[derive(Clone, Copy)]
+enum Registration {
+    LocalInitial,
+    ReauthorizeImported,
+}
+
+type RegistrationState = (
+    Arc<crate::worker_source::PostgresCatalog>,
+    Arc<dyn WorkspaceSigningMaterialStore>,
+    Registration,
+);
+
 impl WorkspaceCatalogRoutes {
+    pub(in crate::server) fn postgres_local_runtime_trust_routes(&self) -> Router {
+        self.runtime_trust_routes(Some(Registration::LocalInitial))
+    }
+
     pub(in crate::server) fn postgres_runtime_trust_routes(
         &self,
         runtime_detached: bool,
     ) -> Router {
+        // Never replace a key backing an attached validation Runtime.
+        self.runtime_trust_routes(runtime_detached.then_some(Registration::ReauthorizeImported))
+    }
+
+    fn runtime_trust_routes(&self, registration: Option<Registration>) -> Router {
         let Self::Postgres {
             store,
             signing_materials,
@@ -24,17 +45,13 @@ impl WorkspaceCatalogRoutes {
             RuntimeTrustKeyRevoke::METADATA.path,
             axum::routing::delete(revoke),
         );
-        // Do not rotate a connection in use. Like SQLite registration, this
-        // path must not displace observed active Workers. The cold catalog
-        // has no live client and does not attach one during this operation.
-        let router = if runtime_detached {
-            router.merge(
+        let router = match registration {
+            Some(mode) => router.merge(
                 Router::new()
-                    .route(RuntimeCreate::METADATA.path, axum::routing::post(reconnect))
-                    .with_state((store.clone(), signing_materials.clone())),
-            )
-        } else {
-            router
+                    .route(RuntimeCreate::METADATA.path, axum::routing::post(register))
+                    .with_state((store.clone(), signing_materials.clone(), mode)),
+            ),
+            None => router,
         };
         router
             .route_layer(middleware::from_fn_with_state(
@@ -45,17 +62,23 @@ impl WorkspaceCatalogRoutes {
     }
 }
 
-async fn reconnect(
-    State((store, materials)): State<(
-        Arc<crate::worker_source::PostgresCatalog>,
-        Arc<dyn WorkspaceSigningMaterialStore>,
-    )>,
+async fn register(
+    State((store, materials, registration)): State<RegistrationState>,
     Extension(actor): Extension<RequestActor>,
     AxumPath(ScopedWorkspacePath { workspace_id }): AxumPath<ScopedWorkspacePath>,
     Json(request): Json<CreateRemoteRuntimeRequest>,
 ) -> Response {
-    match reconnect_imported_runtime(store, materials, &actor, workspace_id, request).await {
-        Ok(resource) => api_macros::axum::json_response(StatusCode::OK, resource),
+    match register_runtime(
+        store,
+        materials,
+        &actor,
+        workspace_id,
+        request,
+        registration,
+    )
+    .await
+    {
+        Ok((status, resource)) => api_macros::axum::json_response(status, resource),
         Err(error) => {
             let error = error.into_repository_api_error();
             api_macros::axum::json_response(api_macros::axum::status(error.status_code()), error)
@@ -63,29 +86,21 @@ async fn reconnect(
     }
 }
 
-async fn reconnect_imported_runtime(
+async fn register_runtime(
     store: Arc<crate::worker_source::PostgresCatalog>,
     materials: Arc<dyn WorkspaceSigningMaterialStore>,
     actor: &RequestActor,
     workspace_id: String,
     request: CreateRemoteRuntimeRequest,
-) -> ApiResult<WorkspaceRuntimeResource> {
-    if !crate::hosts::is_loopback_runtime_origin(&request.endpoint) {
+    registration: Registration,
+) -> ApiResult<(StatusCode, WorkspaceRuntimeResource)> {
+    // Reject before the common validator could resolve or contact a remote host.
+    if !crate::hosts::is_local_catalog_runtime_origin(&request.endpoint) {
         return Err(Error::InvalidInput(
-            "The isolated catalog requires a loopback Runtime origin".into(),
-        )
-        .into());
+            "The local catalog requires a loopback HTTP Runtime origin with a nonzero, non-default port".into(),
+        ).into());
     }
     let endpoint = validate_runtime_connection_request(&request).await?;
-    // Isolated startup matches the stored origin against an explicit socket
-    // address. Url normalizes even an explicit :80 away, so do not consume the
-    // one-time replacement with an origin that startup cannot select.
-    if endpoint.scheme() != "http" || endpoint.port().is_none_or(|port| port == 0) {
-        return Err(Error::InvalidInput(
-            "The isolated catalog requires a loopback HTTP Runtime origin with a nonzero, non-default port".into(),
-        )
-        .into());
-    }
     let runtime_id = request.public_bundle.identity_id.trim().to_string();
     if runtime_id == EMBEDDED_WORKER_RUNTIME_ID {
         return Err(Error::InvalidInput(
@@ -93,11 +108,6 @@ async fn reconnect_imported_runtime(
         )
         .into());
     }
-    let expected = request.expected_binding_id.as_deref().ok_or_else(|| {
-        Error::InvalidInput(
-            "The current historical Runtime registration generation is required".into(),
-        )
-    })?;
     let now = crate::auth::now_rfc3339();
     let proposed = WorkspaceRuntimeBinding {
         workspace_id,
@@ -118,10 +128,39 @@ async fn reconnect_imported_runtime(
         updated_at: now,
         revoked_at: None,
     };
-    let binding = store
-        .replace_imported_runtime_key(proposed, expected, actor, materials.as_ref())
-        .await?;
-    Ok(unconnected_runtime_binding_resource(&binding))
+    let (status, binding) = match registration {
+        Registration::LocalInitial => {
+            if request.expected_binding_id.is_some() {
+                return Err(Error::InvalidInput(
+                    "The local catalog only supports initial Runtime registration".into(),
+                )
+                .into());
+            }
+            let (change, binding) = store
+                .register_local_runtime_key(proposed, actor, materials.as_ref())
+                .await?;
+            let status = if change == WorkspaceRuntimeBindingMutation::Created {
+                StatusCode::CREATED
+            } else {
+                StatusCode::OK
+            };
+            (status, binding)
+        }
+        Registration::ReauthorizeImported => {
+            let expected = request.expected_binding_id.as_deref().ok_or_else(|| {
+                Error::InvalidInput(
+                    "The current historical Runtime registration generation is required".into(),
+                )
+            })?;
+            let binding = store
+                .replace_imported_runtime_key(proposed, expected, actor, materials.as_ref())
+                .await?;
+            (StatusCode::OK, binding)
+        }
+    };
+    let mut resource = unconnected_runtime_binding_resource(&binding);
+    resource.http_status = status.as_u16();
+    Ok((status, resource))
 }
 
 async fn revoke(

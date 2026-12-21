@@ -4,17 +4,18 @@
 use super::*;
 use crate::worker_source::TicketClassificationActor;
 use server_api::server_api_operations::{
-    TicketChildrenQuery, TicketLinkSummaryGet, TicketParentGet, TicketParentSet,
+    TicketChildrenQuery, TicketGet, TicketLinkSummaryGet, TicketParentGet, TicketParentSet,
     TicketRelationQuery, TicketRelationRecord, TicketRelationRemove, TicketRelationView,
     TicketTagsSet, WorkspaceTicketTagList, WorkspaceTicketTagMutate,
 };
 
 pub(in crate::server) fn postgres_ticket_classification_router(
     routes: WorkspaceCatalogRoutes,
-    listen: std::net::SocketAddr,
+    worker_audience: Option<String>,
 ) -> Router {
     use axum::routing::{get, post, put};
     Router::new()
+        .route(TicketGet::METADATA.path, get(get_ticket))
         .route(WorkspaceTicketTagList::METADATA.path, get(list_tags))
         .route(WorkspaceTicketTagMutate::METADATA.path, post(mutate_tag))
         .route(TicketTagsSet::METADATA.path, put(set_tags))
@@ -30,14 +31,14 @@ pub(in crate::server) fn postgres_ticket_classification_router(
             axum::routing::delete(remove_relation),
         )
         .route_layer(middleware::from_fn_with_state(
-            (routes.clone(), format!("http://{listen}")),
+            (routes.clone(), worker_audience),
             authenticate,
         ))
         .with_state(routes)
 }
 
 async fn authenticate(
-    State((routes, audience)): State<(WorkspaceCatalogRoutes, String)>,
+    State((routes, audience)): State<(WorkspaceCatalogRoutes, Option<String>)>,
     AxumPath(ScopedWorkspacePath { workspace_id }): AxumPath<ScopedWorkspacePath>,
     mut request: Request,
     next: Next,
@@ -52,6 +53,13 @@ async fn authenticate(
         || headers.contains_key("x-yoi-runtime-id")
         || headers.contains_key("x-yoi-worker-id")
     {
+        let Some(audience) = audience else {
+            return repository_api_rejection(
+                request.uri().path(),
+                StatusCode::FORBIDDEN,
+                "Runtime Ticket requests are not available on this PostgreSQL catalog",
+            );
+        };
         match super::worker_read::verify_worker_source(
             store,
             &audience,
@@ -79,6 +87,19 @@ async fn authenticate(
     };
     request.extensions_mut().insert(actor);
     next.run(request).await
+}
+
+async fn get_ticket(
+    State(routes): State<WorkspaceCatalogRoutes>,
+    axum::Extension(actor): axum::Extension<TicketClassificationActor>,
+    AxumPath(path): AxumPath<ScopedRecordPath>,
+) -> Response {
+    postgres_ticket_page(routes, async |store| {
+        store
+            .get_ticket_for_classification(&path.workspace_id, &actor, &path.id)
+            .await
+    })
+    .await
 }
 
 async fn list_tags(

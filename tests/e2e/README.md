@@ -131,6 +131,34 @@ cargo test -p yoi-e2e --features e2e --test worker_environment
 cargo test -p yoi-e2e --features e2e --test panel --test rewind
 ```
 
+## 通常ビルドの明示 PostgreSQL 選択 (T-1093 #76・#78)
+
+通常の `yoi-server serve --postgres-catalog <CATALOG.toml> --listen <LOOPBACK>` と
+`yoi-server hosting-admin --postgres-catalog <CATALOG.toml> --handle <HANDLE>` は、同じ専用 PG カタログを選ぶ。
+設定の必須キーは `socket_dir`（絶対パスの私有 Unix ソケットディレクトリ）、`port`（ソケットのポート番号）、
+`database`、`user`、`catalog_id`（nil 以外の UUID）。`signing_material_dir` を指定する場合は設定ディレクトリ配下の絶対パスとする。
+空の専用 DB を別途用意した場合に限り、初回の `serve` で `--initialize-empty-catalog` を明示する。
+再開と `hosting-admin` は既設カタログのみ。明示選択しない場合の SQLite 設定は変わらず、PG エラー時に SQLite で補完しない。
+
+通常 PG 構成は loopback 限定。通常の権限で Workspace owner がローカルの Runtime 署名鍵を登録・失効し、登録済み Runtime の署名で Runtime Config を取得する。登録は鍵の信頼を設定するだけで、Server から Runtime への接続や Worker 作成を有効にしない。
+同じ通常 Server プロセスで、JTI の消費待ちの間に独立した Ticket 書き込みが確定することと、認可 DB の障害時に設定を返さないことを確認する。
+検証専用の Runtime・Drive 設定やルート、外部公開、未対応の復旧処理、既存データ変換は有効にしない。
+Drive 配置済みのカタログを通常の選択先にした場合は、配置を開いたり無視したりせず起動を拒否する。
+起動成功は TCP 接続ではなく `/health` で確認する。これは共有 DB 移行全体や運用切替の検証ではない。
+
+PG 17 (`nix shell .#postgresql-test`) を PATH に置き、専用 checkout と出力で実行する。
+共有 SQLite のデータ位置にはファイルを置き、DB を作成・参照できないようにする。
+任意の稼働 DB は使わず、suite が合成クラスタと子プロセスを作成・回収する。
+
+```sh
+export CARGO_TARGET_DIR="$PWD/target/t1093-pg-product"
+export CARGO_BUILD_JOBS=2 CARGO_PROFILE_DEV_DEBUG=0 CARGO_PROFILE_TEST_DEBUG=0 CARGO_INCREMENTAL=0
+timeout -k 15s 25m cargo build --offline --locked -p yoi-workspace-server --bin yoi-server
+YOI_E2E_SERVER_BIN="$CARGO_TARGET_DIR/debug/yoi-server" \
+  timeout -k 15s 25m cargo test --offline --locked -p yoi-e2e --features e2e \
+  --test postgres_catalog_startup postgres_selection_ -- --test-threads=1
+```
+
 ## SQLite から PG カタログへの切替・復旧予行 (T-1094 #10–11)
 
 これは Workspace 作成前の**合成管理者**を対象とする停止手順の検証であり、運用用の移行・自動切替ではない。製品 Server を opt-in の既存 PG カタログ構成で起動する。専用 checkout で CPU・利用可能メモリ・ディスク空き・並行ビルドを確認し、余力がなければ開始しない。パッケージ取得や既設 DB は使わず、固定の PostgreSQL 17 (`nix shell .#postgresql-test`) を PATH に用意する。出力はこの予行専用（`target/t1094-recovery`）、Cargo は 2 job、テストは直列に制限する。

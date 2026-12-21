@@ -22,7 +22,7 @@ use worker_runtime::identity::RuntimeWorkerRef;
 use super::super::{drive::WorkerPolicyEffect, unavailable};
 use super::{
     AmbiguousReference::{HideAsNotFound, ReportConflict},
-    PostgresCatalog, links, require_workspace_access, resolve_ticket_id,
+    PostgresCatalog, links, read, require_workspace_access, resolve_ticket_id,
 };
 use crate::{Error, Result, worker_source::TicketClassificationActor};
 
@@ -40,7 +40,8 @@ pub(crate) fn classification_authorization_pair(input: &OperationAuthorizationRe
         ),
         PermissionResource::Ticket { .. } => matches!(
             input.operation.as_str(),
-            "ticket.tags.set"
+            "ticket.read"
+                | "ticket.tags.set"
                 | "ticket.relation.read"
                 | "ticket.relation.record"
                 | "ticket.relation.remove"
@@ -152,6 +153,53 @@ impl PostgresCatalog {
                 .await
             }
         }
+    }
+
+    pub(crate) async fn get_ticket_for_classification(
+        self: &Arc<Self>,
+        workspace: &str,
+        actor: &TicketClassificationActor,
+        reference: &str,
+    ) -> Result<server_api::TicketDetail> {
+        if let TicketClassificationActor::Account(account) = actor {
+            return self
+                .read_ticket_detail(workspace, account, reference, Default::default())
+                .await;
+        }
+        let reference = reference.to_owned();
+        self.classification(
+            workspace,
+            actor,
+            false,
+            move |_, tx, workspace, admission| {
+                Box::pin(async move {
+                    let id = resolve_ticket_id(tx, workspace, &reference, HideAsNotFound).await?;
+                    admission
+                        .require(
+                            tx,
+                            workspace,
+                            &[
+                                ("ticket.read", Some(&id)),
+                                ("ticket.relation.read", Some(&id)),
+                            ],
+                        )
+                        .await?;
+                    let core = read::load_core_by_id(tx, workspace, &id).await?;
+                    // The old detail route also authorizes exposed parent metadata.
+                    if let Some(parent) = &core.parent_link.parent {
+                        admission
+                            .require(tx, workspace, &[("ticket.relation.read", Some(&parent.id))])
+                            .await?;
+                    }
+                    let mut detail = core.into_detail(Default::default())?;
+                    read::project_post_identities(tx, workspace, &mut detail).await?;
+                    // Do not project Account-only actions for a Worker.
+                    detail.action_eligibility.can_set_parent = false;
+                    Ok(detail)
+                })
+            },
+        )
+        .await
     }
 
     pub(crate) async fn authorize_ticket_classification(

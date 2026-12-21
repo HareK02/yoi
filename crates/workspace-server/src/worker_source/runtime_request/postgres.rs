@@ -100,6 +100,7 @@ struct PgPool {
     slots: Semaphore,
     idle: Mutex<Vec<PgSession>>,
     catalog_identity: Option<String>,
+    local_runtime_config_only: bool,
     budget: Duration,
 }
 
@@ -172,6 +173,7 @@ impl PgPool {
             slots: Semaphore::new(capacity),
             idle: Mutex::new(Vec::new()),
             catalog_identity: None,
+            local_runtime_config_only: false,
             budget,
         })
     }
@@ -337,6 +339,12 @@ fn signed_seconds(seconds: u64) -> Result<i64> {
     i64::try_from(seconds).map_err(|_| Error::InvalidInput("proof time out of range".into()))
 }
 
+fn admits_local_runtime_config(runtime: &str, origin: &str, authentication_mode: &str) -> bool {
+    runtime != crate::hosts::EMBEDDED_RUNTIME_ID
+        && authentication_mode == "workspace_identity"
+        && crate::hosts::is_local_catalog_runtime_origin(origin)
+}
+
 #[async_trait::async_trait]
 impl RuntimeProofStorage for PostgresProofStore {
     async fn trusted_binding(
@@ -350,7 +358,7 @@ impl RuntimeProofStorage for PostgresProofStore {
         // Standalone proof-store fixtures predate the catalog. A verified
         // catalog, however, must consult the historical-only binding fence.
         let sql = if self.0.catalog_identity.is_some() {
-            "SELECT public_key, binding_id FROM workspace_runtime_bindings b
+            "SELECT public_key, binding_id, b.base_url, b.authentication_mode FROM workspace_runtime_bindings b
              WHERE b.workspace_id=$1 AND b.runtime_id=$2 AND b.revoked_at IS NULL
                AND NOT EXISTS (SELECT 1 FROM legacy_workspace_runtime_bindings l
                    WHERE l.workspace_id=b.workspace_id AND l.runtime_id=b.runtime_id AND NOT l.reauthorized)"
@@ -365,14 +373,26 @@ impl RuntimeProofStorage for PostgresProofStore {
         .await
         .map_err(|_| Error::DbExecutorUnavailable)?
         .map_err(unavailable)?;
-        let binding = row
-            .map(|row| {
-                Ok::<_, Error>(ProofBinding {
-                    public_key: row.try_get(0).map_err(unavailable)?,
-                    binding_id: row.try_get(1).map_err(unavailable)?,
-                })
-            })
-            .transpose()?;
+        let binding = match row {
+            Some(row) => {
+                let allowed = if self.0.local_runtime_config_only {
+                    let origin: &str = row.try_get(2).map_err(unavailable)?;
+                    let mode: &str = row.try_get(3).map_err(unavailable)?;
+                    admits_local_runtime_config(runtime, origin, mode)
+                } else {
+                    true
+                };
+                if allowed {
+                    Some(ProofBinding {
+                        public_key: row.try_get(0).map_err(unavailable)?,
+                        binding_id: row.try_get(1).map_err(unavailable)?,
+                    })
+                } else {
+                    None
+                }
+            }
+            None => None,
+        };
         lease.recycle();
         Ok(binding)
     }

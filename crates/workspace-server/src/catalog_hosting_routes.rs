@@ -83,9 +83,8 @@ pub(super) async fn lookup_hosting_access(
     Ok(server_api::HostingAccess { is_admin })
 }
 
-// Use the existing operation metadata and response codec. Only these two
-// operations are mounted by catalog validation; it does not implement other
-// operations with placeholders just to satisfy the full ServerApi trait.
+// Use the existing operation metadata and response codec without requiring
+// the partial catalog to implement the full ServerApi trait.
 pub(super) fn access_router(store: CatalogStore, cookie_name: String) -> Router {
     Router::new()
         .route(HostingAccess::METADATA.path, axum::routing::get(access))
@@ -306,10 +305,7 @@ impl WorkspaceCatalogRoutes {
                 TicketCreateRecord::METADATA.path,
                 axum::routing::post(create_ticket),
             )
-            .route(
-                TicketGet::METADATA.path,
-                axum::routing::get(get_ticket).patch(edit_ticket),
-            )
+            .route(TicketGet::METADATA.path, axum::routing::patch(edit_ticket))
             .route(
                 TicketRecordItemEdit::METADATA.path,
                 axum::routing::patch(edit_record_item),
@@ -486,21 +482,6 @@ async fn create_workspace(
         ),
         Err(error) => catalog_error_response(error),
     }
-}
-
-#[cfg(unix)]
-async fn get_ticket(
-    State(routes): State<WorkspaceCatalogRoutes>,
-    axum::Extension(CatalogTicketActor(actor)): axum::Extension<CatalogTicketActor>,
-    AxumPath(path): AxumPath<ScopedRecordPath>,
-) -> Response {
-    ticket_detail(
-        routes,
-        actor,
-        path,
-        server_api::TicketShowRequest::default(),
-    )
-    .await
 }
 
 #[cfg(unix)]

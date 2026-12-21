@@ -36,11 +36,15 @@ struct TicketFixture {
 
 impl TicketFixture {
     async fn start() -> Self {
+        Self::start_with_selector(super::CatalogSelector::Validation).await
+    }
+
+    async fn start_with_selector(selector: super::CatalogSelector) -> Self {
         let pg = PgFixture::start().await;
         let pg_config = pg.config();
         let (db, connection) = pg_config.connect(NoTls).await.unwrap();
         let driver = tokio::spawn(connection);
-        let product = Product::new();
+        let product = Product::with_selector(selector);
         let config = product.config("catalog.toml", &pg_config, CATALOG_ID);
         let http = Client::builder().timeout(WAIT).no_proxy().build().unwrap();
         let server = product.serve(&config, true);
@@ -996,8 +1000,8 @@ async fn product_record_post_distinguishes_unavailable_preimage_from_write_failu
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn product_ticket_classification_hierarchy_and_relations_without_shared_sqlite() {
-    let mut f = TicketFixture::start().await;
+async fn postgres_selection_ticket_classification_hierarchy_and_relations_after_restart() {
+    let mut f = TicketFixture::start_with_selector(super::CatalogSelector::Product).await;
     f.add_member().await;
     let parent = f.create_ticket("parent", "Parent", "Parent fixture").await;
     let parent_key = text(&parent["resource_key"]);

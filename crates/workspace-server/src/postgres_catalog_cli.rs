@@ -1,11 +1,9 @@
-//! Explicit endpoint selection shared by both internal product commands.
+//! Explicit endpoint selection shared by serve and hosting-admin.
 //! No default or environment lookup may select an incomplete catalog backend.
 
-use std::{
-    net::SocketAddr,
-    path::{Path, PathBuf},
-};
+use std::{net::SocketAddr, path::PathBuf};
 
+use super::PostgresSelection;
 use serde::Deserialize;
 use tokio::net::TcpListener;
 use uuid::Uuid;
@@ -29,11 +27,22 @@ struct CatalogConfig {
     drive_data_root: Option<PathBuf>,
 }
 
-fn read_config(path: &Path) -> Result<(CatalogConfig, Uuid)> {
+fn read_config(selection: &PostgresSelection) -> Result<(CatalogConfig, Uuid)> {
+    let path = &selection.path;
     let raw = std::fs::read_to_string(path)
-        .map_err(|_| Error::Config("cannot read catalog validation configuration".into()))?;
+        .map_err(|_| Error::Config("cannot read PostgreSQL catalog configuration".into()))?;
     let config: CatalogConfig = toml::from_str(&raw)
-        .map_err(|_| Error::Config("invalid catalog validation configuration".into()))?;
+        .map_err(|_| Error::Config("invalid PostgreSQL catalog configuration".into()))?;
+    if !selection.validation && config.isolated_runtime.is_some() {
+        return Err(Error::Config(
+            "isolated_runtime requires the validation selector".into(),
+        ));
+    }
+    if !selection.validation && config.drive_data_root.is_some() {
+        return Err(Error::Config(
+            "drive_data_root requires the validation selector".into(),
+        ));
+    }
     let catalog_id = Uuid::parse_str(&config.catalog_id).map_err(|_| {
         Error::Config("invalid PostgreSQL catalog identity in configuration".into())
     })?;
@@ -59,11 +68,11 @@ async fn open(
 }
 
 pub(super) async fn setup_admin(
-    path: &Path,
+    selection: &PostgresSelection,
     handle: &str,
     create_user: bool,
 ) -> Result<HostingAdminSetup> {
-    let (config, id) = read_config(path)?;
+    let (config, id) = read_config(selection)?;
     open(&config, id, OpenCatalog::Existing)
         .await?
         .setup_hosting_admin(handle, create_user)
@@ -71,7 +80,7 @@ pub(super) async fn setup_admin(
 }
 
 pub(super) async fn select_for_serve(
-    path: &Path,
+    selection: &PostgresSelection,
     listen: Option<SocketAddr>,
     initialize_empty: bool,
 ) -> Result<(CatalogLaunch, TcpListener)> {
@@ -79,7 +88,7 @@ pub(super) async fn select_for_serve(
         .filter(|addr| addr.ip().is_loopback())
         .ok_or_else(|| {
             Error::Config(
-                "catalog validation requires an explicit loopback --listen address".into(),
+                "PostgreSQL catalog requires an explicit loopback --listen address".into(),
             )
         })?;
     let listener = TcpListener::bind(listen).await?;
@@ -88,10 +97,11 @@ pub(super) async fn select_for_serve(
     } else {
         OpenCatalog::Existing
     };
-    let (config, id) = read_config(path)?;
-    let config_path = path
+    let (config, id) = read_config(selection)?;
+    let config_path = selection
+        .path
         .canonicalize()
-        .map_err(|_| Error::Config("cannot resolve catalog validation configuration".into()))?;
+        .map_err(|_| Error::Config("cannot resolve PostgreSQL catalog configuration".into()))?;
     let base = config_path
         .parent()
         .expect("canonical file path has a parent");
@@ -124,12 +134,17 @@ pub(super) async fn select_for_serve(
             }
         }
     }
-    let mut catalog = open(&config, id, mode).await?;
-    catalog
-        .bind_drive_storage(config.drive_data_root, initialize_empty)
-        .await?;
-    Ok((
-        CatalogLaunch::isolated_postgres(catalog, material_dir, config.isolated_runtime),
-        listener,
-    ))
+    let catalog = open(&config, id, mode).await?;
+    #[cfg(feature = "postgres-catalog-validation")]
+    if selection.validation {
+        let mut catalog = catalog;
+        catalog
+            .bind_drive_storage(config.drive_data_root, initialize_empty)
+            .await?;
+        return Ok((
+            CatalogLaunch::isolated_postgres(catalog, material_dir, config.isolated_runtime),
+            listener,
+        ));
+    }
+    Ok((CatalogLaunch::postgres(catalog, material_dir), listener))
 }
