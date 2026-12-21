@@ -11,7 +11,7 @@ use crate::{
     auth::token_hash,
     worker_source::runtime_request::postgres::{
         PgSession,
-        catalog::{CatalogEndpoint, OpenCatalog, PostgresCatalog},
+        catalog::{CatalogEndpoint, OpenCatalog, PostgresCatalog, VERSION},
     },
 };
 
@@ -788,7 +788,7 @@ async fn v9_catalog_upgrade_rolls_back_retirement_when_drive_schema_fails() {
         .unwrap();
     drop(open().await.unwrap());
     drop(open().await.unwrap());
-    assert_eq!(observe().await, (11, true, true, 11, 12345));
+    assert_eq!(observe().await, (VERSION, true, true, 11, 12345));
     let row = db
         .query_one(
             "SELECT (SELECT count(*) FROM worker_registry),
@@ -868,7 +868,7 @@ async fn adopted_v9_upgrade_preserves_notification_and_cursor() {
         )
         .await
         .unwrap();
-    assert_eq!((row.get::<_, i32>(0), row.get::<_, i64>(1)), (11, 0));
+    assert_eq!((row.get::<_, i32>(0), row.get::<_, i64>(1)), (VERSION, 0));
     fixture.stop();
 }
 
@@ -1120,7 +1120,7 @@ async fn adopted_v9_upgrade_preserves_workdir_history_notification_and_cursor() 
         )
         .await
         .unwrap();
-    assert_eq!(row.get::<_, i32>(0), 10);
+    assert_eq!(row.get::<_, i32>(0), VERSION);
     assert!((1..4).all(|idx| row.get::<_, i64>(idx) == 0));
     fixture.stop();
 }

@@ -38,7 +38,7 @@ fn stamp(stage: &str, start: Instant) {
     );
 }
 
-fn workspace_intent() -> Value {
+pub(super) fn workspace_intent() -> Value {
     json!({
         "operation_key":"workspace-import-create",
         "display_name":"Synthetic imported Workspace",
@@ -97,7 +97,7 @@ fn ordinary_user(store: &SqliteWorkspaceStore, handle: &str) -> OrdinaryUser {
     OrdinaryUser { account, token }
 }
 
-fn bootstrap_owner(product: &Product, legacy: &Legacy, home: &Path) -> Value {
+pub(super) fn bootstrap_owner(product: &Product, legacy: &Legacy, home: &Path) -> Value {
     let output = legacy
         .command(
             product,

@@ -30,7 +30,7 @@ use crate::{
 };
 
 // Incompatible DDL changes require a new version and explicit migration.
-const VERSION: i32 = 11;
+pub(in crate::worker_source::runtime_request) const VERSION: i32 = 12;
 const STARTUP_SCHEMA: &str = include_str!("postgres_catalog_v1.sql");
 const WORKSPACE_BOOTSTRAP_SCHEMA: &str = include_str!("postgres_catalog_v2.sql");
 const TICKET_CREATION_SCHEMA: &str = include_str!("postgres_catalog_v3.sql");
@@ -52,6 +52,7 @@ const DRIVE_AND_SUBJECT_SCHEMA: &str = concat!(
     "\n",
     include_str!("postgres_subject_plugin_read.sql")
 );
+const DRIVE_AUDIT_WATERMARK_SCHEMA: &str = include_str!("postgres_catalog_v12.sql");
 // Scope this lock to cooperative initialize/open, not normal updates.
 const CATALOG_LOCK: i64 = 0x596f69436174616c;
 
@@ -468,7 +469,7 @@ async fn migrate_catalog(tx: &Transaction<'_>, expected_id: &str) -> Result<()> 
     let version = catalog_version(tx, expected_id).await?;
     match version {
         VERSION => return Ok(()),
-        9 | 10 => (),
+        9..=11 => (),
         _ => return Err(unsupported_version()),
     }
     if version == 9 {
@@ -476,7 +477,12 @@ async fn migrate_catalog(tx: &Transaction<'_>, expected_id: &str) -> Result<()> 
             .await
             .map_err(unavailable)?;
     }
-    tx.batch_execute(DRIVE_AND_SUBJECT_SCHEMA)
+    if version < 11 {
+        tx.batch_execute(DRIVE_AND_SUBJECT_SCHEMA)
+            .await
+            .map_err(unavailable)?;
+    }
+    tx.batch_execute(DRIVE_AUDIT_WATERMARK_SCHEMA)
         .await
         .map_err(unavailable)?;
     tx.execute(
@@ -584,6 +590,9 @@ async fn initialize_catalog(tx: &Transaction<'_>, catalog_id: &str) -> Result<()
         .await
         .map_err(unavailable)?;
     tx.batch_execute(DRIVE_AND_SUBJECT_SCHEMA)
+        .await
+        .map_err(unavailable)?;
+    tx.batch_execute(DRIVE_AUDIT_WATERMARK_SCHEMA)
         .await
         .map_err(unavailable)?;
     tx.execute(
