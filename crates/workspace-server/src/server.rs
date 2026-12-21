@@ -72760,3 +72760,39 @@ impl From<subjektiv::api::OperationError> for ApiError {
         Error::from(error).into()
     }
 }
+
+#[cfg(unix)]
+pub(crate) fn account_grant_allows_ticket_relation(
+    workspace: &str,
+    state: crate::config_source::WorkspaceConfigState,
+    grant: &server_api::authorization::CoreWorkerExecutionGrant,
+) -> Result<bool> {
+    let schema = builtin_workspace_config_schema_registry().compose()?;
+    crate::config_source::validate_current_evaluation(&state, schema)?;
+    let evaluation = config_source::SnapshotEnvironment::new(state.snapshot)
+        .evaluate_contract(&state.contract)
+        .map_err(|_| {
+            Error::RegistryInconsistency("Workspace permission source unavailable".into())
+        })?;
+    if evaluation.projection_digest != state.projection_digest {
+        return Err(Error::RegistryInconsistency(
+            "Workspace permission projection identity mismatch".into(),
+        ));
+    }
+    let registry = worker::feature::permissions::builtin_permission_registry(
+        feature_permissions::WorkspaceId::parse(workspace).map_err(Error::InvalidInput)?,
+    )
+    .map_err(|error| Error::Config(error.to_string()))?;
+    let host = crate::policy_config::configured_host(
+        registry.host(),
+        &crate::policy_config::source(&evaluation)?,
+    )?;
+    subject_authorization::key_allowed_with_host(
+        workspace,
+        &registry,
+        &host,
+        "ticket.relation.read",
+        Some(&grant.effective_assignment()),
+    )
+    .map_err(|error| error.error)
+}

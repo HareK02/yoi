@@ -159,6 +159,9 @@ impl CatalogLaunch {
                         "PostgreSQL Workspace Runtime startup is not available".into(),
                     ));
                 }
+                let listen = _listen.ok_or_else(|| {
+                    Error::Config("PostgreSQL catalog requires a listening address".into())
+                })?;
                 let workspace_routes = WorkspaceCatalogRoutes::Postgres {
                     store: postgres.clone(),
                     signing_materials,
@@ -169,13 +172,14 @@ impl CatalogLaunch {
                         .merge(workspace_routes.postgres_membership_routes())
                         .merge(workspace_routes.postgres_ticket_routes())
                         .merge(
+                            super::catalog_hosting_routes::postgres_worker_ticket_router(
+                                postgres.clone(),
+                                listen,
+                            ),
+                        )
+                        .merge(
                             super::catalog_hosting_routes::postgres_runtime_config_router(
-                                postgres,
-                                _listen.ok_or_else(|| {
-                                    Error::Config(
-                                        "PostgreSQL catalog requires a listening address".into(),
-                                    )
-                                })?,
+                                postgres, listen,
                             ),
                         ),
                     None,

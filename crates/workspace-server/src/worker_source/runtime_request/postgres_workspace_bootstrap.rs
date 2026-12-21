@@ -453,11 +453,14 @@ async fn validate_config(tx: &Transaction<'_>, workspace: &str) -> Result<()> {
     read_config(tx, workspace).await.map(drop)
 }
 
-async fn read_config(tx: &Transaction<'_>, workspace: &str) -> Result<WorkspaceConfigState> {
+pub(super) async fn read_config(
+    tx: &Transaction<'_>,
+    workspace: &str,
+) -> Result<WorkspaceConfigState> {
     let row = tx.query_opt(
         "SELECT content_digest, schema_version, entrypoints_json, decodal_version, import_policy_version,
                 schema_bundle_json, toolchain_fingerprint, projection_digest
-         FROM workspace_config_trees WHERE workspace_id = $1",
+         FROM workspace_config_trees WHERE workspace_id = $1 FOR SHARE",
         &[&workspace],
     ).await.map_err(unavailable)?
         .ok_or_else(|| Error::Store("Workspace config is missing".into()))?;

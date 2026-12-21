@@ -13,6 +13,11 @@ mod membership;
 mod runtime_config;
 #[cfg(unix)]
 pub(super) use runtime_config::postgres_runtime_config_router;
+#[cfg(unix)]
+#[path = "catalog_worker_ticket_route.rs"]
+mod worker_ticket;
+#[cfg(unix)]
+pub(super) use worker_ticket::postgres_worker_ticket_router;
 
 #[derive(Clone)]
 pub(super) enum CatalogStore {

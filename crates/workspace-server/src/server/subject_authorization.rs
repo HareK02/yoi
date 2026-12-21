@@ -271,7 +271,7 @@ fn key_allowed_in_registry(
     )
 }
 
-fn key_allowed_with_host(
+pub(super) fn key_allowed_with_host(
     workspace: &str,
     registry: &worker::feature::permissions::FeaturePermissionRegistry,
     host: &feature_permissions::PermissionHost,
