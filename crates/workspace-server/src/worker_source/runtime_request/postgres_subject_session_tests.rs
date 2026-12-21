@@ -279,6 +279,7 @@ async fn subject_session_holds_exact_publication_gate_through_native_journal_bin
     let db = &observer.client;
     let data = tempfile::tempdir().unwrap();
     let root = data.path().canonicalize().unwrap();
+    std::fs::create_dir_all(root.join("server/feature-storage")).unwrap();
     catalog
         .bind_drive_storage(Some(root.clone()), true)
         .await
