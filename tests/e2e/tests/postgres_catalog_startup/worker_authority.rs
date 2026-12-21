@@ -395,6 +395,8 @@ struct WorkerProduct {
     parent: Value,
     runtime: worker_runtime::Runtime,
     runtime_key: RuntimeIdentityMaterial,
+    runtime_endpoint: std::net::SocketAddr,
+    runtime_auth: worker_runtime::http_server::WorkspaceRuntimeHttpAuth,
     runtime_task:
         tokio::task::JoinHandle<Result<(), worker_runtime::http_server::RuntimeHttpServerError>>,
     shutdown: Option<tokio::sync::oneshot::Sender<()>>,
@@ -531,15 +533,16 @@ impl WorkerProduct {
         runtime.bind_runtime_identity(runtime_id).unwrap();
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let endpoint = listener.local_addr().unwrap();
+        let runtime_auth = WorkspaceRuntimeHttpAuth {
+            verifier,
+            runtime_id: runtime_id.into(),
+        };
         let (shutdown, stopped) = tokio::sync::oneshot::channel();
         let runtime_task = tokio::spawn(serve_runtime_http_with_workspace_auth_shutdown(
             runtime.clone(),
             listener,
             None,
-            WorkspaceRuntimeHttpAuth {
-                verifier,
-                runtime_id: runtime_id.into(),
-            },
+            runtime_auth.clone(),
             async {
                 let _ = stopped.await;
             },
@@ -586,6 +589,8 @@ impl WorkerProduct {
             parent,
             runtime,
             runtime_key,
+            runtime_endpoint: endpoint,
+            runtime_auth,
             runtime_task,
             shutdown: Some(shutdown),
             _runtime_root: runtime_root,
@@ -611,6 +616,26 @@ impl WorkerProduct {
                 .unwrap()
                 .unwrap();
         }
+    }
+
+    async fn restart_listener(&mut self) {
+        assert!(self.shutdown.is_none());
+        let listener = tokio::net::TcpListener::bind(self.runtime_endpoint)
+            .await
+            .unwrap();
+        let (shutdown, stopped) = tokio::sync::oneshot::channel();
+        self.runtime_task = tokio::spawn(
+            worker_runtime::http_server::serve_runtime_http_with_workspace_auth_shutdown(
+                self.runtime.clone(),
+                listener,
+                None,
+                self.runtime_auth.clone(),
+                async {
+                    let _ = stopped.await;
+                },
+            ),
+        );
+        self.shutdown = Some(shutdown);
     }
 
     async fn finish(mut self) {
@@ -656,6 +681,7 @@ async fn product_postgres_worker_create_replays_and_reads_ticket_parent() {
         runtime_task,
         shutdown,
         _runtime_root,
+        ..
     } = WorkerProduct::start(false).await;
     let token = owner["access_token"].as_str().unwrap();
     let account = owner["user"]["account_id"].as_str().unwrap();
@@ -894,6 +920,19 @@ async fn product_postgres_worker_create_replays_and_reads_ticket_parent() {
     );
     assert!(saved_failure("diagnostic-fault").await.is_none());
     assert_eq!(observe("diagnostic-fault").await, sink_pending);
+
+    // A Worker present in the catalog alone does not confirm its create operation.
+    let unrecorded = workspace_json(
+        create(&payload("diagnostic-fault")),
+        StatusCode::BAD_GATEWAY,
+    )
+    .await;
+    assert_eq!(
+        unrecorded["yoi_startup"]["operation"]["acceptance"],
+        "unknown"
+    );
+    assert_eq!(observe("diagnostic-fault").await, sink_pending);
+    assert!(saved_failure("diagnostic-fault").await.is_none());
 
     // Reconcile only the known rollback contrast with the exact reservation.
     let recovered = workspace_json(create(&second), StatusCode::OK).await;
