@@ -675,22 +675,31 @@ impl WorkerProduct {
     }
 
     async fn restart_listener(&mut self) {
+        self.restart_listener_with(|app| app).await;
+    }
+
+    async fn restart_listener_with(&mut self, layer: impl FnOnce(axum::Router) -> axum::Router) {
         assert!(self.shutdown.is_none());
         let listener = tokio::net::TcpListener::bind(self.runtime_endpoint)
             .await
             .unwrap();
+        assert!(listener.local_addr().unwrap().ip().is_loopback());
         let (shutdown, stopped) = tokio::sync::oneshot::channel();
-        self.runtime_task = tokio::spawn(
-            worker_runtime::http_server::serve_runtime_http_with_workspace_auth_shutdown(
+        let app = layer(
+            worker_runtime::http_server::runtime_http_router_with_workspace_auth(
                 self.runtime.clone(),
-                listener,
                 None,
                 self.runtime_auth.clone(),
-                async {
-                    let _ = stopped.await;
-                },
             ),
         );
+        self.runtime_task = tokio::spawn(async move {
+            axum::serve(listener, app)
+                .with_graceful_shutdown(async {
+                    let _ = stopped.await;
+                })
+                .await?;
+            Ok(())
+        });
         self.shutdown = Some(shutdown);
     }
 

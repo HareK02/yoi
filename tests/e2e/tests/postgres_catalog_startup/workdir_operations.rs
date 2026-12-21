@@ -3,17 +3,9 @@
 //! binary, the private PostgreSQL fixture, and Git on PATH. When selecting
 //! the Worker cases, run the test process with a private `YOI_RUNTIME_DIR`
 //! for the local Worker allocation table.
-//!
-//! Not covered: loss of the Runtime's replacement acknowledgement. A fixture-only
-//! follow-up could put a loopback forwarding listener at `WorkerProduct`'s configured
-//! Runtime address and move its real authenticated listener to a second local port.
-//! Arm it only for the target Worker's next `POST /v1/workers/{id}/workdir-attachments`:
-//! forward the original authenticated request once, wait for the real Runtime's
-//! successful response, and close the Server-facing socket without returning it.
-//! Pass other requests through, then observe PG and Runtime independently and
-//! count replacement requests to detect an unintended retry or compensation.
-//! The current fixture has no such transport seam installed; the stale-lifetime
-//! case below is a confirmed conflict, not evidence for an unknown outcome.
+
+#[path = "workdir_operations/ack_loss.rs"]
+mod ack_loss;
 
 use super::*;
 use server_api::{
