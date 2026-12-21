@@ -108,6 +108,15 @@ impl Product {
         path
     }
 
+    fn set_drive_root(config: &Path, root: &Path) {
+        let mut config_doc: toml::Table = fs::read_to_string(config).unwrap().parse().unwrap();
+        config_doc.insert(
+            "drive_data_root".into(),
+            toml::Value::String(root.to_str().unwrap().into()),
+        );
+        fs::write(config, config_doc.to_string()).unwrap();
+    }
+
     fn command(&self, args: &[&str]) -> ProductCliProcess {
         self.fixture
             .spawn_private_product(&self.binary, args, &self.sqlite_barrier)

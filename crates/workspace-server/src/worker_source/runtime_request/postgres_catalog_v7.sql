@@ -34,3 +34,13 @@ $$;
 CREATE TRIGGER workspace_drive_grants_worker_deleted
     BEFORE DELETE ON worker_registry FOR EACH ROW
     EXECUTE FUNCTION revoke_drive_grants_on_worker_removal();
+
+-- One physical Host placement for every process using this catalog. This
+-- non-rebindable pointer is not a record of Drive operations or grants.
+CREATE TABLE drive_storage_placement (
+    singleton BOOL PRIMARY KEY CHECK (singleton),
+    data_root TEXT NOT NULL,
+    data_directory TEXT NOT NULL,
+    feature_directory TEXT NOT NULL,
+    existing_only BOOL NOT NULL
+);

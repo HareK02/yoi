@@ -225,14 +225,43 @@ impl Drive {
         root: &Path,
     ) -> Result<Self> {
         let database = storage.open(registration)?;
+        let blobs = blob::BlobStore::open(root)?;
+        Self::open_database(storage, database, blobs, false)
+    }
+
+    /// Continue an already-owned Drive. Missing metadata or blobs do not
+    /// become a request to initialize an empty replacement.
+    pub fn open_existing(
+        storage: &ScopedFeatureStorage,
+        registration: &RegisteredFeature,
+        root: &Path,
+    ) -> Result<Self> {
+        let identity = storage.existing_identity(registration)?;
+        let database = storage.open_existing(registration, &identity)?;
+        let blobs = blob::BlobStore::open_existing(root)?;
+        Self::open_database(storage, database, blobs, true)
+    }
+
+    fn open_database(
+        storage: &ScopedFeatureStorage,
+        database: FeatureDatabase,
+        blobs: blob::BlobStore,
+        existing: bool,
+    ) -> Result<Self> {
         let workspace_id = storage.workspace_id().to_owned();
-        let blobs = Arc::new(blob::BlobStore::open(root)?);
+        let blobs = Arc::new(blobs);
         database.try_transaction::<_,Error>(|tx| {
-            tx.execute("INSERT OR IGNORE INTO drive_state(singleton,workspace_id) VALUES (1,?1)", [&workspace_id])?;
+            if !existing {
+                tx.execute("INSERT OR IGNORE INTO drive_state(singleton,workspace_id) VALUES (1,?1)", [&workspace_id])?;
+            }
             let stored: String = tx.query_row("SELECT workspace_id FROM drive_state WHERE singleton=1", [], |r| r.get(0))?;
             if stored != workspace_id { return Err(Error::Invalid("metadata belongs to another Workspace".into())); }
-            tx.execute("INSERT OR IGNORE INTO drive_nodes(workspace_id,parent_id,name,kind,last_mutation_id,size,updated_by,updated_at_ms)
-                VALUES (?1,NULL,'','directory','',0,'server',?2)", params![workspace_id, now_ms()])?;
+            if existing {
+                tx.query_row("SELECT id FROM drive_nodes WHERE workspace_id=?1 AND parent_id IS NULL AND name='' AND kind='directory'", [&workspace_id], |row| row.get::<_, i64>(0))?;
+            } else {
+                tx.execute("INSERT OR IGNORE INTO drive_nodes(workspace_id,parent_id,name,kind,last_mutation_id,size,updated_by,updated_at_ms)
+                    VALUES (?1,NULL,'','directory','',0,'server',?2)", params![workspace_id, now_ms()])?;
+            }
             Ok(())
         })?;
         Ok(Self {

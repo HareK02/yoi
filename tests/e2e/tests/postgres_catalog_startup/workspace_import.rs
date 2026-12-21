@@ -153,6 +153,8 @@ pub(super) fn ticket_collection(url: &str, workspace_id: &str) -> String {
 
 pub(super) struct ArchivedWorkspace {
     pub(super) path: PathBuf,
+    pub(super) drive: Option<(Value, Value)>,
+    pub(super) drive_root: PathBuf,
     owner: Value,
     pub(super) member: OrdinaryUser,
     pub(super) grant_receipt: Value,
@@ -205,6 +207,15 @@ pub(super) async fn stop_and_archive(
     legacy: &Legacy,
     http: &Client,
 ) -> ArchivedWorkspace {
+    stop_and_archive_source(product, legacy, http, false).await
+}
+
+pub(super) async fn stop_and_archive_source(
+    product: &Product,
+    legacy: &Legacy,
+    http: &Client,
+    include_drive: bool,
+) -> ArchivedWorkspace {
     let start = Instant::now();
     let home = legacy.fixture.root().join("source-data");
     let source = legacy_db(&home);
@@ -240,6 +251,34 @@ pub(super) async fn stop_and_archive(
     assert_eq!(membership["replayed"], false);
     assert_eq!(membership["present"], true);
 
+    let drive = if include_drive {
+        let route = format!("{}/api/w/{id}/drive", old.url);
+        let root = workspace_json(
+            http.get(format!("{route}/root")).bearer_auth(&member.token),
+            StatusCode::OK,
+        )
+        .await;
+        let request = json!({"request_id":"legacy-drive-file","mutation":{
+            "operation":"create_text","parent":root["entry"],"name":"Legacy.txt","text":"prior bytes","content_type":"text/plain"
+        }});
+        let saved = workspace_json(
+            http.post(format!("{route}/mutate"))
+                .bearer_auth(&member.token)
+                .json(&request),
+            StatusCode::OK,
+        )
+        .await;
+        let receipt = workspace_json(
+            http.get(format!("{route}/requests/legacy-drive-file"))
+                .bearer_auth(token),
+            StatusCode::OK,
+        )
+        .await;
+        assert_eq!(receipt["response"], saved);
+        Some((saved, receipt))
+    } else {
+        None
+    };
     let collection = ticket_collection(&old.url, id);
     let first = create_ticket(http, &collection, &member.token, SEARCH, OPEN_BODY, "open").await;
     let second = create_ticket(
@@ -336,10 +375,33 @@ pub(super) async fn stop_and_archive(
     ).unwrap();
     assert_eq!((worker_next, worker_keys, ticket_next), (1, 0, 3));
     drop(archived);
-    fs::rename(&home, legacy.fixture.root().join("parked-data")).unwrap();
-    assert!(!home.exists());
+    let server_root = source.parent().unwrap();
+    let drive_root = server_root.parent().unwrap().canonicalize().unwrap();
+    if include_drive {
+        // Retain the *same* drive directories/inodes. Park only the stopped
+        // shared SQLite authority; no PG process needs to be able to open it.
+        let parked = legacy.fixture.root().join("parked-shared");
+        fs::create_dir(&parked).unwrap();
+        for name in [
+            "server.db",
+            "server.db-wal",
+            "server.db-shm",
+            "server.db-journal",
+        ] {
+            let from = server_root.join(name);
+            if from.exists() {
+                fs::rename(from, parked.join(name)).unwrap();
+            }
+        }
+        assert!(!source.exists());
+    } else {
+        fs::rename(&home, legacy.fixture.root().join("parked-data")).unwrap();
+        assert!(!home.exists());
+    }
     ArchivedWorkspace {
         path: archive,
+        drive,
+        drive_root,
         id: id.into(),
         owner,
         member,

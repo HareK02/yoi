@@ -26,6 +26,7 @@ struct CatalogConfig {
     catalog_id: String,
     signing_material_dir: Option<PathBuf>,
     isolated_runtime: Option<SocketAddr>,
+    drive_data_root: Option<PathBuf>,
 }
 
 fn read_config(path: &Path) -> Result<(CatalogConfig, Uuid)> {
@@ -123,7 +124,10 @@ pub(super) async fn select_for_serve(
             }
         }
     }
-    let catalog = open(&config, id, mode).await?;
+    let mut catalog = open(&config, id, mode).await?;
+    catalog
+        .bind_drive_storage(config.drive_data_root, initialize_empty)
+        .await?;
     Ok((
         CatalogLaunch::isolated_postgres(catalog, material_dir, config.isolated_runtime),
         listener,

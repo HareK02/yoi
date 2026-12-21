@@ -89,6 +89,12 @@ impl PostgresCatalog {
         account: &str,
         request: &WorkspaceMemberRemoveRequest,
     ) -> Result<WorkspaceMemberMutationResponse> {
+        if self.drive.is_none() {
+            return self
+                .authority()
+                .remove_workspace_member(workspace, &actor.account_id, account, request)
+                .await;
+        }
         let store = self.clone();
         let workspace = workspace.to_owned();
         let actor = actor.account_id.clone();
@@ -97,7 +103,9 @@ impl PostgresCatalog {
         self.with_drive_revocation_fence(workspace, move |workspace| async move {
             store
                 .authority()
-                .remove_workspace_member(&workspace, &actor, &account, &request)
+                .remove_workspace_member_with_drive_fence(
+                    &workspace, &actor, &account, &request, true,
+                )
                 .await
         })
         .await
@@ -257,11 +265,26 @@ impl PostgresProofStore {
         account: &str,
         request: &WorkspaceMemberRemoveRequest,
     ) -> Result<WorkspaceMemberMutationResponse> {
+        self.remove_workspace_member_with_drive_fence(workspace, actor, account, request, false)
+            .await
+    }
+
+    async fn remove_workspace_member_with_drive_fence(
+        &self,
+        workspace: &str,
+        actor: &str,
+        account: &str,
+        request: &WorkspaceMemberRemoveRequest,
+        fenced: bool,
+    ) -> Result<WorkspaceMemberMutationResponse> {
         text(&request.operation_key, "operation_key")?;
         text(&request.expected_membership_key, "expected_membership_key")?;
         text(account, "account_id")?;
         let input = json(&("remove", account, request))?;
         self.0.transact(async |tx| {
+            if !fenced {
+                super::drive::require_no_drive_placement(tx).await?;
+            }
             lock_owned_workspace(tx, workspace, actor, true).await?;
             lock_identities(tx, actor, None).await?;
             require_eligible_owner(tx, workspace, actor).await?;

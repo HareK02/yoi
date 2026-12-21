@@ -5,11 +5,15 @@
 //! A timed-out PG COMMIT may outlive its caller, but then it already holds the
 //! Workspace row exclusively, so the next Drive authority read must wait.
 //! Do not mount another authority-reducing writer without making it join this
-//! protocol. The isolated catalog has no Workspace deletion execution, account
+//! protocol. A confirmed authority observation survives a later PG disconnect
+//! for this one effect: the native lease still orders cooperating writers
+//! against the local commit. Never treat an unconfirmed observation that way.
+//! The isolated catalog has no Workspace deletion execution, account
 //! suspension/deletion or Worker/Subject Drive authorization route.
 
 use std::{
     future::Future,
+    os::unix::fs::MetadataExt,
     path::{Path, PathBuf},
     sync::{Arc, OnceLock},
 };
@@ -25,45 +29,81 @@ use super::{
 use crate::{
     Error, Result,
     db_executor::{DbExecutor, DbExecutorLimits},
+    server::ServerConfig,
     workspace_drive_host::{drive_blob_root, reject_symlink_ancestors},
 };
 
 pub(super) struct DrivePlacement {
-    socket_dir: PathBuf,
     root: PathBuf,
+    data_directory: String,
+    feature_directory: String,
+    existing_only: bool,
     storage: crate::FeatureStorage,
     registration: OnceLock<crate::RegisteredFeature>,
     executor: OnceLock<Option<DbExecutor>>,
 }
 
+type Placement = (String, String, String, bool);
+
+fn misplaced() -> Error {
+    Error::Config("Drive requires the catalog's one bound physical Server data root".into())
+}
+
+fn directory_identity(path: &Path) -> Result<String> {
+    reject_symlink_ancestors(path)?;
+    let metadata = std::fs::metadata(path).map_err(|_| misplaced())?;
+    Ok(format!("{}:{}", metadata.dev(), metadata.ino()))
+}
+
+fn feature_storage_root(data_root: &Path) -> PathBuf {
+    ServerConfig::server_data_root_for_data_dir(data_root).join("feature-storage")
+}
+
 impl DrivePlacement {
-    pub(super) fn new(
-        socket_dir: &Path,
-        database: &str,
-        port: u16,
-        catalog_id: uuid::Uuid,
-    ) -> Result<Self> {
-        let socket_dir = socket_dir.canonicalize()?;
-        if database.len() > 63 {
-            return Err(Error::Config(
-                "Drive requires a PostgreSQL database name of at most 63 bytes".into(),
-            ));
+    fn new(root: PathBuf, existing_only: bool) -> Result<Self> {
+        if !root.is_absolute() || root.to_str().is_none() || root.canonicalize()? != root {
+            return Err(misplaced());
         }
-        let db_key: String = database
-            .as_bytes()
-            .iter()
-            .map(|byte| format!("{byte:02x}"))
-            .collect();
-        let root = socket_dir
-            .join("yoi-drive")
-            .join(format!("{port}-{catalog_id}-{db_key}"));
-        Ok(Self {
-            socket_dir,
-            storage: crate::FeatureStorage::new(root.join("feature-storage")),
+        reject_symlink_ancestors(&root)?;
+        let legacy_database = ServerConfig::server_database_path_for_data_dir(&root);
+        let storage = crate::FeatureStorage::for_server_database(&legacy_database)?;
+        let result = Self {
+            data_directory: directory_identity(&root)?,
+            feature_directory: directory_identity(&feature_storage_root(&root))?,
             root,
+            existing_only,
+            storage,
             registration: OnceLock::new(),
             executor: OnceLock::new(),
-        })
+        };
+        result.verify_directories()?;
+        Ok(result)
+    }
+
+    fn verify_directories(&self) -> Result<()> {
+        if directory_identity(&self.root)? != self.data_directory
+            || directory_identity(&feature_storage_root(&self.root))? != self.feature_directory
+        {
+            return Err(misplaced());
+        }
+        // This is an offline authority cutover, not simultaneous SQLite and
+        // PostgreSQL authority for the same data. Never open the old catalog.
+        match std::fs::symlink_metadata(ServerConfig::server_database_path_for_data_dir(&self.root))
+        {
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            _ => Err(Error::Config(
+                "park the stopped SQLite Server database before opening Drive on PostgreSQL".into(),
+            )),
+        }
+    }
+
+    fn binding(&self) -> Placement {
+        (
+            self.root.to_str().unwrap().into(),
+            self.data_directory.clone(),
+            self.feature_directory.clone(),
+            self.existing_only,
+        )
     }
 
     fn executor(&self) -> Result<DbExecutor> {
@@ -80,55 +120,165 @@ impl DrivePlacement {
     }
 
     fn scope(&self, workspace: &str) -> Result<crate::WorkspaceFeatureStorage> {
-        // Same trusted identifier validation as the existing blob placement.
+        self.verify_directories()?;
         drive_blob_root(&self.root, workspace)?;
-        reject_symlink_ancestors(&self.root.join("feature-storage"))?;
         self.storage.workspace(workspace).map_err(Error::from)
+    }
+
+    fn registration(
+        &self,
+        scope: &crate::WorkspaceFeatureStorage,
+    ) -> Result<&crate::RegisteredFeature> {
+        // Concurrent managers (or threads) must share the same registered plan.
+        // Callers of this method run on the one-worker shared DB executor.
+        match self.registration.get() {
+            Some(registration) => Ok(registration),
+            None => {
+                let registration = Drive::register(scope)?;
+                Ok(self.registration.get_or_init(|| registration))
+            }
+        }
     }
 
     fn open_drive(&self, workspace: &str) -> Result<Drive> {
         let scope = self.scope(workspace)?;
         let path = drive_blob_root(&self.root, workspace)?;
         reject_symlink_ancestors(&path)?;
-        // Executed on the existing one-worker Feature DB executor. Register
-        // once for the manager; its normal connection/identity cache applies.
-        let registration = match self.registration.get() {
-            Some(registration) => registration,
-            None => {
-                let registration = Drive::register(&scope)?;
-                self.registration.get_or_init(|| registration)
-            }
-        };
-        Drive::open(&scope, registration, &path).map_err(Error::from)
+        let registration = self.registration(&scope)?;
+        if self.existing_only {
+            Drive::open_existing(&scope, registration, &path)
+        } else {
+            Drive::open(&scope, registration, &path)
+        }
+        .map_err(Error::from)
     }
 }
 
+async fn read_placement(tx: &tokio_postgres::Transaction<'_>) -> Result<Option<Placement>> {
+    tx.query_opt("SELECT data_root, data_directory, feature_directory, existing_only FROM drive_storage_placement WHERE singleton", &[])
+        .await.map_err(unavailable)?
+        .map(|row| Ok((row.try_get(0)?,row.try_get(1)?,row.try_get(2)?,row.try_get(3)?)))
+        .transpose().map_err(unavailable)
+}
+
+/// Unbound processes (including those started before the first binding) may
+/// change authority only while Drive still has no placement. Hold this row
+/// through PG settlement; the initial binding waits for these transactions.
+pub(super) async fn require_no_drive_placement(tx: &tokio_postgres::Transaction<'_>) -> Result<()> {
+    tx.query_one(
+        "SELECT 1 FROM catalog_identity WHERE singleton FOR SHARE",
+        &[],
+    )
+    .await
+    .map_err(unavailable)?;
+    if read_placement(tx).await?.is_some() {
+        return Err(Error::DbExecutorUnavailable);
+    }
+    Ok(())
+}
+
 impl PostgresCatalog {
-    pub(crate) async fn verify_drive_endpoint(&self) -> Result<()> {
-        // A single private socket provides one local namespace for scope
-        // leases even when two Server processes use different config paths.
-        // Do not support multiple endpoint aliases to the same PG authority.
-        let expected =
-            self.drive.socket_dir.to_str().ok_or_else(|| {
-                Error::Config("Drive requires a UTF-8 PostgreSQL socket path".into())
-            })?;
+    #[cfg(feature = "postgres-catalog-validation")]
+    pub async fn bind_drive_storage(
+        &mut self,
+        root: Option<PathBuf>,
+        initialize_empty: bool,
+    ) -> Result<()> {
+        let previous = self
+            .pool()
+            .transact(async |tx| read_placement(tx).await)
+            .await?;
+        let Some(root) = root else {
+            return if previous.is_none() {
+                Ok(())
+            } else {
+                Err(misplaced())
+            };
+        };
+        let existing_only = previous.as_ref().map_or(!initialize_empty, |bound| bound.3);
+        let workspaces = if previous.is_none() && existing_only {
+            self.list_workspaces().await?
+        } else {
+            Vec::new()
+        };
+        let needs_legacy_proof = previous.is_none() && existing_only;
+        let placement = DbExecutor::shared()
+            .run(move || {
+                let placement = DrivePlacement::new(root, existing_only)?;
+                if needs_legacy_proof {
+                    let mut found = false;
+                    for workspace in workspaces
+                        .iter()
+                        .filter(|workspace| workspace.state == "active")
+                    {
+                        let scope = placement.scope(&workspace.workspace_id)?;
+                        let blobs = drive_blob_root(&placement.root, &workspace.workspace_id)?;
+                        reject_symlink_ancestors(&blobs)?;
+                        if !blobs.is_dir() {
+                            continue;
+                        }
+                        let registration = placement.registration(&scope)?;
+                        // Verify the legacy FeatureStorage ownership and regular blob
+                        // directory without provisioning a new DB at this root.
+                        scope.existing_identity(registration)?;
+                        found = true;
+                    }
+                    if !found {
+                        return Err(misplaced());
+                    }
+                }
+                Ok(placement)
+            })
+            .await?;
+        let binding = placement.binding();
         self.pool()
             .transact(async |tx| {
-                let configured: String = tx
-                    .query_one("SHOW unix_socket_directories", &[])
-                    .await
-                    .map_err(unavailable)?
-                    .try_get(0)
-                    .map_err(unavailable)?;
-                let quoted = format!("\"{}\"", expected.replace('"', "\"\""));
-                if configured != expected && configured != quoted {
-                    return Err(Error::Config(
-                        "Drive requires the catalog's one canonical Unix-socket directory".into(),
-                    ));
+                tx.query_one(
+                    "SELECT 1 FROM catalog_identity WHERE singleton FOR UPDATE",
+                    &[],
+                )
+                .await
+                .map_err(unavailable)?;
+                match read_placement(tx).await? {
+                    Some(current) if current == binding => Ok(()),
+                    Some(_) => Err(misplaced()),
+                    None => {
+                        tx.execute(
+                            "INSERT INTO drive_storage_placement VALUES(TRUE,$1,$2,$3,$4)",
+                            &[&binding.0, &binding.1, &binding.2, &binding.3],
+                        )
+                        .await
+                        .map_err(unavailable)?;
+                        Ok(())
+                    }
                 }
-                Ok(())
             })
-            .await
+            .await?;
+        self.drive = Some(placement);
+        Ok(())
+    }
+
+    fn check_drive_effect(
+        &self,
+        workspace: &str,
+        actor: &RequestActor,
+        runtime: &tokio::runtime::Handle,
+    ) -> std::result::Result<(), workspace_drive::Error> {
+        let unavailable = || {
+            workspace_drive::Error::Storage(feature_storage::FeatureStorageError::operation(
+                "Drive catalog authority is unavailable",
+            ))
+        };
+        self.drive
+            .as_ref()
+            .ok_or_else(unavailable)?
+            .verify_directories()
+            .map_err(|_| unavailable())?;
+        match runtime.block_on(self.drive_member(workspace, actor, true)) {
+            Ok(true) => Ok(()),
+            Ok(false) => Err(workspace_drive::Error::Denied),
+            Err(_) => Err(unavailable()),
+        }
     }
 
     async fn drive_member(
@@ -181,6 +331,9 @@ impl PostgresCatalog {
         workspace: &str,
         actor: &RequestActor,
     ) -> Result<Drive> {
+        if self.drive.is_none() {
+            return Err(Error::DbExecutorUnavailable);
+        }
         // Don't provision local storage for an arbitrary or inactive target.
         // This preliminary read never carries a permission verdict into Drive.
         if !self.drive_member(workspace, actor, false).await? {
@@ -194,18 +347,13 @@ impl PostgresCatalog {
         let actor = actor.clone();
         DbExecutor::shared()
             .run(move || {
-                let drive = catalog.drive.open_drive(&workspace)?;
-                let check = Arc::new(move || {
-                    match runtime.block_on(catalog.drive_member(&workspace, &actor, true)) {
-                        Ok(true) => Ok(()),
-                        Ok(false) => Err(workspace_drive::Error::Denied),
-                        Err(_) => Err(workspace_drive::Error::Storage(
-                            feature_storage::FeatureStorageError::operation(
-                                "Drive catalog authority is unavailable",
-                            ),
-                        )),
-                    }
-                });
+                let drive = catalog
+                    .drive
+                    .as_ref()
+                    .ok_or(Error::DbExecutorUnavailable)?
+                    .open_drive(&workspace)?;
+                let check =
+                    Arc::new(move || catalog.check_drive_effect(&workspace, &actor, &runtime));
                 let admission = check.clone();
                 Ok(drive
                     .with_authorizer(move |_, _| admission())
@@ -229,9 +377,15 @@ impl PostgresCatalog {
         // The owned executor, not the HTTP waiter, retains the local lease
         // through completion/timeout. Admission failure executes no PG write.
         self.drive
+            .as_ref()
+            .ok_or(Error::DbExecutorUnavailable)?
             .executor()?
             .run(move || {
-                let scope = catalog.drive.scope(&workspace)?;
+                let scope = catalog
+                    .drive
+                    .as_ref()
+                    .ok_or(Error::DbExecutorUnavailable)?
+                    .scope(&workspace)?;
                 let _fence = scope
                     .try_exclusive_effect_fence()
                     .map_err(|_| Error::DbExecutorUnavailable)?;
@@ -240,3 +394,7 @@ impl PostgresCatalog {
             .await
     }
 }
+
+#[cfg(all(test, feature = "postgres-catalog-validation"))]
+#[path = "postgres_drive_tests.rs"]
+mod tests;

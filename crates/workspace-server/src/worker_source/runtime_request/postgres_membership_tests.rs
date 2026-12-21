@@ -1,4 +1,30 @@
 use super::*;
+use crate::worker_source::runtime_request::postgres::catalog::{
+    CatalogEndpoint, OpenCatalog, PostgresCatalog,
+};
+use tokio_postgres::config::Host;
+
+async fn membership_catalog(fixture: &PgFixture) -> (tokio_postgres::Config, PgSession) {
+    let mut pg = fixture.config();
+    let [Host::Unix(socket_dir)] = pg.get_hosts() else {
+        unreachable!()
+    };
+    PostgresCatalog::open(
+        CatalogEndpoint {
+            socket_dir,
+            port: pg.get_ports()[0],
+            database: pg.get_dbname().unwrap(),
+            user: pg.get_user().unwrap(),
+            catalog_id: uuid::Uuid::from_u128(1),
+        },
+        OpenCatalog::InitializeEmpty,
+    )
+    .await
+    .unwrap();
+    pg.options("-c search_path=yoi_catalog,pg_temp");
+    let observer = PgSession::connect(&pg).await.unwrap();
+    (pg, observer)
+}
 use server_api::{
     WorkspaceMemberAddRequest, WorkspaceMemberListQuery, WorkspaceMemberRemoveRequest,
 };
@@ -23,11 +49,11 @@ fn denied<T>(result: crate::Result<T>) {
 async fn workspace_membership_cas_replay_paging_and_atomic_rollback() {
     let mut fixture = PgFixture::start().await;
     timeout(LIMIT * 3, async {
-        let observer = setup(&fixture).await;
+        let (pg, observer) = membership_catalog(&fixture).await;
         let client = &observer.client;
         seed_workspace(client).await;
         seed_user(client, MEMBER, MEMBER_USER).await;
-        let store = PostgresProofStore::new(fixture.config(), 1, LIMIT).unwrap();
+        let store = PostgresProofStore::new(pg, 1, LIMIT).unwrap();
         store
             .setup_existing_hosting_admin(MEMBER_USER)
             .await
@@ -212,11 +238,10 @@ async fn workspace_membership_cas_replay_paging_and_atomic_rollback() {
 async fn workspace_membership_waiting_read_rechecks_owner_and_lifecycle() {
     let mut fixture = PgFixture::start().await;
     timeout(LIMIT * 3, async {
-        let observer = setup(&fixture).await;
+        let (pg, observer) = membership_catalog(&fixture).await;
         let client = &observer.client;
         seed_workspace(client).await;
         seed_user(client, MEMBER, MEMBER_USER).await;
-        let pg = fixture.config();
         let store = PostgresProofStore::new(pg.clone(), 1, LIMIT).unwrap();
         let add = add_request("add", MEMBER, None);
         store.add_workspace_member(WORKSPACE, OWNER, &add).await.unwrap();
@@ -254,11 +279,10 @@ async fn workspace_membership_waiting_read_rechecks_owner_and_lifecycle() {
 async fn workspace_membership_access_waits_for_committed_removal() {
     let mut fixture = PgFixture::start().await;
     timeout(LIMIT * 3, async {
-        let observer = setup(&fixture).await;
+        let (pg, observer) = membership_catalog(&fixture).await;
         let client = &observer.client;
         seed_workspace(client).await;
         seed_user(client, MEMBER, MEMBER_USER).await;
-        let pg = fixture.config();
         let writes = PostgresProofStore::new(pg.clone(), 1, LIMIT).unwrap();
         let reads = PostgresProofStore::new(pg.clone(), 1, LIMIT).unwrap();
         let add = add_request("add", MEMBER, None);

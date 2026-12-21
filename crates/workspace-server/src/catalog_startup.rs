@@ -158,7 +158,6 @@ impl CatalogLaunch {
                         "PostgreSQL Workspace deletion execution is not available".into(),
                     ));
                 }
-                postgres.verify_drive_endpoint().await?;
                 let listen = _listen.ok_or_else(|| {
                     Error::Config("PostgreSQL catalog requires a listening address".into())
                 })?;

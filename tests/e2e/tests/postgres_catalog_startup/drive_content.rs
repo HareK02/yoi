@@ -28,6 +28,12 @@ async fn product_drive_files_keep_local_commit_and_pg_revocation_order() {
     let product = Product::new();
     let config = product.config("drive.toml", &pg_config, CATALOG_ID);
     let other_config = product.config("drive-second-process.toml", &pg_config, CATALOG_ID);
+    let drive_fixture = ProcessFixture::new("drive-local-storage").unwrap();
+    let drive_root = drive_fixture.root().canonicalize().unwrap();
+    let storage = drive_root.join("server/feature-storage");
+    fs::create_dir_all(&storage).unwrap();
+    Product::set_drive_root(&config, &drive_root);
+    Product::set_drive_root(&other_config, &drive_root);
     let http = Client::builder().timeout(WAIT).no_proxy().build().unwrap();
     let primary = product.serve(&config, true);
     let url = ready(&primary, &http).await;
@@ -168,16 +174,6 @@ async fn product_drive_files_keep_local_commit_and_pg_revocation_order() {
     .await;
     assert_eq!(listed["entries"].as_array().unwrap().len(), 1);
 
-    let [Host::Unix(socket)] = pg_config.get_hosts() else {
-        unreachable!()
-    };
-    let storage = fs::read_dir(socket.join("yoi-drive"))
-        .unwrap()
-        .next()
-        .unwrap()
-        .unwrap()
-        .path()
-        .join("feature-storage");
     let scope_lock = fs::OpenOptions::new()
         .read(true)
         .write(true)
@@ -331,5 +327,102 @@ async fn product_drive_files_keep_local_commit_and_pg_revocation_order() {
     drop(db);
     driver.abort();
     pg.stop();
+    drive_fixture.cleanup().unwrap();
+    product.finish();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn product_drive_cutover_keeps_legacy_file_receipt_and_physical_root() {
+    use super::{recovery::Legacy, workspace_import};
+    use yoi_workspace_server::worker_source::PostgresCatalog;
+
+    let product = Product::new();
+    let legacy = Legacy::new();
+    let http = Client::builder().timeout(WAIT).no_proxy().build().unwrap();
+    let mut pg = PgFixture::start().await;
+    let pg_config = pg.config();
+    let source = workspace_import::stop_and_archive_source(&product, &legacy, &http, true).await;
+    let digest = source.archive_digest();
+    PostgresCatalog::import_synthetic_sqlite_workspace(
+        &source.path,
+        workspace_import::endpoint(&pg_config),
+    )
+    .await
+    .unwrap();
+    PostgresCatalog::verify_synthetic_sqlite_workspace(
+        &source.path,
+        workspace_import::endpoint(&pg_config),
+    )
+    .await
+    .unwrap();
+    let (file, old_receipt) = source.drive.as_ref().unwrap();
+    let file = &file["entry"]["entry"];
+    let node = file["node_id"].as_str().unwrap();
+    let id = &source.id;
+
+    let config = product.config("drive-cutover.toml", &pg_config, CATALOG_ID);
+    let wrong = product.config("drive-wrong-root.toml", &pg_config, CATALOG_ID);
+    let unconfigured = product.config("drive-no-root.toml", &pg_config, CATALOG_ID);
+    let wrong_root = product.fixture.root().canonicalize().unwrap().join("wrong");
+    fs::create_dir_all(wrong_root.join("server/feature-storage")).unwrap();
+    Product::set_drive_root(&wrong, &wrong_root);
+    Product::set_drive_root(&config, &source.drive_root);
+    for restart in [false, true] {
+        let failed = product
+            .serve(&wrong, false)
+            .collect_private_output(WAIT)
+            .unwrap();
+        assert!(!failed.status.success());
+        assert!(!wrong_root.join("drives").exists());
+        assert_eq!(
+            fs::read_dir(wrong_root.join("server/feature-storage"))
+                .unwrap()
+                .count(),
+            0
+        );
+        // First, disallow a false initial binding. The second run below also
+        // checks that the same wrong path cannot replace a saved binding.
+        let server = product.serve(&config, false);
+        let url = ready(&server, &http).await;
+        let route = format!("{url}/api/w/{id}/drive");
+        let member = &source.member.token;
+        let receipt = workspace_json(
+            http.get(format!("{route}/requests/legacy-drive-file"))
+                .bearer_auth(member),
+            StatusCode::OK,
+        )
+        .await;
+        assert_eq!(&receipt, old_receipt);
+        let read = workspace_json(
+            http.get(format!(
+                "{route}/read-text?entry_workspace_id={id}&id={node}"
+            ))
+            .bearer_auth(member),
+            StatusCode::OK,
+        )
+        .await;
+        assert_eq!(&read["entry"]["entry"], file);
+        if !restart {
+            assert_eq!(read["text"], "prior bytes");
+            workspace_json(http.post(format!("{route}/mutate")).bearer_auth(member).json(&json!({
+                "request_id":"update-after-cutover","mutation":{"operation":"update_text","id":file,"expected_mutation_id":"legacy-drive-file",
+                "text":"PG-authorized bytes","content_type":"text/plain"}
+            })), StatusCode::OK).await;
+        } else {
+            assert_eq!(read["text"], "PG-authorized bytes");
+            assert_eq!(read["entry"]["last_mutation_id"], "update-after-cutover");
+        }
+        assert!(!source.drive_root.join("server/server.db").exists());
+        assert!(product.sqlite_barrier.is_file());
+        server.shutdown().unwrap();
+    }
+    let missing = product
+        .serve(&unconfigured, false)
+        .collect_private_output(WAIT)
+        .unwrap();
+    assert!(!missing.status.success());
+    assert_eq!(source.archive_digest(), digest);
+    pg.stop();
+    legacy.fixture.cleanup().unwrap();
     product.finish();
 }
