@@ -1,5 +1,8 @@
 //! Exact import and startup checks against an unmodified synthetic archive
-//! produced by the SQLite product's normal Worker retirement routes.
+//! produced by the SQLite product's normal Worker retirement routes. The
+//! successor fixture serves a fresh copy through the legacy filesystem Runtime
+//! with ordinary Workspace authentication. The response-loss scenario forwards
+//! the one execution but withholds its receipt; no test then resends it.
 
 use std::time::Instant;
 
@@ -78,6 +81,22 @@ async fn raw_sqlite_ordinary_retirement_import() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "requires the fenced synthetic SQLite archive, its owner token, signing material and successor fixture"]
 async fn raw_sqlite_worker_retires_after_explicit_runtime_replacement() {
+    raw_sqlite_retirement_continuation(RemovalOutcome::Deleted).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "requires an independent fenced synthetic archive and successor configured to lose the one retirement receipt"]
+async fn raw_sqlite_worker_retirement_stays_executing_after_receipt_loss() {
+    raw_sqlite_retirement_continuation(RemovalOutcome::ReceiptLost).await;
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum RemovalOutcome {
+    Deleted,
+    ReceiptLost,
+}
+
+async fn raw_sqlite_retirement_continuation(expected: RemovalOutcome) {
     use std::process::Stdio;
     use tokio::io::{AsyncBufReadExt, BufReader};
     use yoi_workspace_server::workspace_signing_identity::{
@@ -87,6 +106,23 @@ async fn raw_sqlite_worker_retires_after_explicit_runtime_replacement() {
     tokio::time::timeout(Duration::from_secs(150), async {
         let fixture_path = |name| PathBuf::from(std::env::var_os(name).unwrap());
         let source = fixture_path("YOI_E2E_SQLITE_RETIREMENT_ARCHIVE");
+        // Runtime stores use the Backend issuer origin as part of the Workspace
+        // owner identity. The old Server is fenced; reuse that same address,
+        // not a different issuer or a rewritten local ownership record.
+        let runtime_snapshot: Value = serde_json::from_slice(&fs::read(
+            source.parent().unwrap().join("runtime-store/runtime.json"),
+        ).unwrap()).unwrap();
+        // Unlike graceful process shutdown, the Runtime's management Stop
+        // persists a stopped state on reopen. Authenticated reads may still
+        // pass but this store cannot execute retirement. Do not start a
+        // continuation or edit the snapshot to make it eligible.
+        assert_eq!(runtime_snapshot["status"], "running", "fenced store must not be administratively stopped");
+        let owners = runtime_snapshot["workspace_owners"].as_object().unwrap();
+        assert_eq!(owners.len(), 1);
+        let backend = owners.values().next().unwrap().as_str().unwrap();
+        let address = backend.strip_prefix("http://").unwrap();
+        let socket: std::net::SocketAddr = address.parse().unwrap();
+        assert!(socket.ip().is_loopback() && socket.port() != 0);
         let token = fs::read_to_string(fixture_path("YOI_E2E_RETIREMENT_OWNER_FILE")).unwrap();
         let token = token.trim();
         let product = Product::new();
@@ -103,18 +139,6 @@ async fn raw_sqlite_worker_retires_after_explicit_runtime_replacement() {
         let materials = FsWorkspaceSigningMaterialStore::new(product.signing_material_dir(CATALOG_ID));
         let material = original_material.load(&signing).unwrap().unwrap();
         materials.put_if_absent(&signing, &material).unwrap();
-        // Runtime stores use the Backend issuer origin as part of the Workspace
-        // owner identity. The old Server is fenced; reuse that same address,
-        // not a different issuer or a rewritten local ownership record.
-        let runtime_snapshot: Value = serde_json::from_slice(&fs::read(
-            source.parent().unwrap().join("runtime-store/runtime.json"),
-        ).unwrap()).unwrap();
-        let owners = runtime_snapshot["workspace_owners"].as_object().unwrap();
-        assert_eq!(owners.len(), 1);
-        let backend = owners.values().next().unwrap().as_str().unwrap();
-        let address = backend.strip_prefix("http://").unwrap();
-        let socket: std::net::SocketAddr = address.parse().unwrap();
-        assert!(socket.ip().is_loopback() && socket.port() != 0);
         let serve = || product.command(&["serve", "--listen", address, "--catalog-validation", config.to_str().unwrap()]);
         let http = Client::builder().timeout(WAIT).no_proxy().retry(reqwest::retry::never())
             .redirect(reqwest::redirect::Policy::none()).build().unwrap();
@@ -194,23 +218,55 @@ async fn raw_sqlite_worker_retires_after_explicit_runtime_replacement() {
         let result: server_api::RuntimeCleanupExecutionResponse = result.json().await.unwrap();
         assert_eq!(result.results.len(), 1);
         assert_eq!(result.results[0].target_id, row.target_id);
-        assert_eq!(result.results[0].status, "deleted");
+        let deleted = expected == RemovalOutcome::Deleted;
+        assert_eq!(result.results[0].status, if deleted { "deleted" } else { "unknown" });
+        if !deleted {
+            assert!(result.results[0].message.contains("worker_removal_outcome_unconfirmed"));
+        }
+        // Observe the newly admitted operation before restart. No POST is
+        // allowed after an unknown result, even to check whether it committed.
+        let read_removal = || async {
+            db.query_one("SELECT operation_id,state,completion_fingerprint IS NOT NULL
+                 FROM yoi_catalog.worker_removal_operations
+                 WHERE workspace_id=$1 AND runtime_id=$2 AND worker_id=$3", &[&workspace,&runtime,&w4]).await.unwrap()
+        };
+        let admitted = read_removal().await;
+        let operation: String = admitted.get(0);
+        let state = if deleted { "succeeded" } else { "executing" };
+        assert_eq!((admitted.get::<_, &str>(1), admitted.get::<_, bool>(2)), (state, deleted));
         started.fence(false).await;
         let restarted = Listener::ready(serve(), &http).await;
         let after = plan().await;
         check_protected(&after);
-        assert!(after.workers.iter().all(|w| w.worker_id != w4));
-        let saved = db.query_one("SELECT r.state,r.legacy_launch,r.runtime_binding_id,g.revoked,s.state,
+        let target = after.workers.iter().find(|w| w.worker_id == w4);
+        if deleted {
+            assert!(target.is_none());
+        } else {
+            assert_eq!(target.unwrap().removal_operation_id.as_deref(), Some(operation.as_str()));
+        }
+        let retained = read_removal().await;
+        assert_eq!((retained.get::<_, &str>(0), retained.get::<_, &str>(1), retained.get::<_, bool>(2)),
+            (operation.as_str(), state, deleted));
+        let saved = db.query_one("SELECT r.legacy_launch,r.runtime_binding_id,g.revoked,s.state,
              NOT EXISTS(SELECT 1 FROM yoi_catalog.worker_registry w WHERE (w.workspace_id,w.runtime_id,w.worker_id)=(r.workspace_id,r.runtime_id,r.worker_id)),
              (SELECT count(*) FROM yoi_catalog.legacy_worker_removal_operations),
-             (SELECT next_sequence FROM yoi_catalog.workspace_resource_key_counters WHERE workspace_id=$1 AND resource_kind='worker')
+             (SELECT next_sequence FROM yoi_catalog.workspace_resource_key_counters WHERE workspace_id=$1 AND resource_kind='worker'),
+             EXISTS(SELECT 1 FROM yoi_catalog.worker_session_archives a JOIN yoi_catalog.worker_tombstones t
+               USING (workspace_id, runtime_id, worker_id, operation_id, archive_id)
+               WHERE a.operation_id=r.operation_id AND a.archive_id=r.archive_id),
+             EXISTS(SELECT 1 FROM yoi_catalog.worker_singleton_owners l
+               WHERE (l.workspace_id,l.runtime_id,l.worker_id,l.singleton_key,l.generation)
+                 =(s.workspace_id,s.runtime_id,s.worker_id,s.singleton_key,s.singleton_generation) AND l.generation=2)
              FROM yoi_catalog.worker_removal_operations r
              JOIN yoi_catalog.worker_create_reservations s USING (workspace_id,runtime_id,worker_id)
              JOIN yoi_catalog.core_worker_execution_grants g USING (workspace_id,runtime_id,worker_id)
              WHERE r.workspace_id=$1 AND r.runtime_id=$2 AND r.worker_id=$3", &[&workspace,&runtime,&w4]).await.unwrap();
-        assert_eq!((saved.get::<_, &str>(0),saved.get::<_, bool>(1),saved.get::<_, &str>(2),saved.get::<_, i32>(3),
-            saved.get::<_, &str>(4),saved.get::<_, bool>(5),saved.get::<_, i64>(6),saved.get::<_, i64>(7)),
-            ("succeeded",true,new_binding,1,"removed",true,3,5));
+        assert_eq!((saved.get::<_, bool>(0),saved.get::<_, &str>(1),saved.get::<_, i32>(2),
+            saved.get::<_, &str>(3),saved.get::<_, bool>(4),saved.get::<_, i64>(5),saved.get::<_, i64>(6),saved.get::<_, bool>(7)),
+            (true,new_binding,i32::from(deleted),if deleted { "removed" } else { "created" },deleted,3,5,deleted));
+        if !deleted {
+            assert!(saved.get::<_, bool>(8), "unknown result must preserve singleton ownership");
+        }
         assert_eq!(Sha256::digest(fs::read(&source).unwrap()), before);
         restarted.fence(false).await;
         drop(hold);
