@@ -1,9 +1,8 @@
 //! PostgreSQL storage for the shared catalog's proof boundary, not a
-//! `ControlPlaneStore` or a source of authenticated principals. Do not wire this
-//! alongside SQLite: binding and Worker registration/reservations and
-//! singleton ownership, and transaction-local caller fences must share the same
-//! authority before activation. Startup schema/version checks and migration
-//! have to cover the full catalog, not only the tables in this slice.
+//! `ControlPlaneStore` or a source of authenticated principals. The mounted
+//! Runtime-level config consumer does not use Worker authority. Worker-bound
+//! consumers still require registration, reservations, singleton ownership,
+//! and caller fences on the same catalog before they can be mounted.
 
 #[path = "postgres_activation.rs"]
 mod activation;

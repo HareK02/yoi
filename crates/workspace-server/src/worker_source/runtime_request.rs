@@ -3,9 +3,8 @@
 //! Unverified issuers only select public keys from current Workspace bindings. After matching
 //! signature, Backend audience, Workspace, permission, method, path/query, body digest, and time,
 //! verification consumes the JTI transactionally and checks Worker registration or creation
-//! reservations and singleton ownership. One sampled clock serves time checks and JTI records;
-//! the lower-level verifier owns tolerance and ordering. Diagnostics do not recompute rejection
-//! with another clock. Trust reads, JTI consumption and catalog checks use bounded DB ownership;
+//! reservations and singleton ownership where supported. PostgreSQL rechecks expiry after
+//! replay admission completes, using the same clock as initial verification. Trust reads, JTI consumption and catalog checks use bounded DB ownership;
 //! capacity/authority failure is operational unavailability, not an invalid proof. Cancellation
 //! after admission may still consume the JTI. Successful verification returns the exact binding
 //! identity for transaction-local mutation fences, not a newly resolved authentication source.
@@ -272,6 +271,10 @@ struct ConsumedProof {
     binding_id: String,
     token_id_hash: String,
     diagnostic: RuntimeRequestProofError,
+    #[cfg(unix)]
+    issued_at: i64,
+    #[cfg(unix)]
+    expires_at: i64,
     timed: bool,
     started: std::time::Instant,
 }
@@ -314,7 +317,7 @@ impl RuntimeProofStorage for CatalogProofStorage<'_> {
 #[allow(clippy::too_many_arguments)]
 async fn verify_and_consume_proof(
     store: &dyn RuntimeProofStorage,
-    config: &ServerConfig,
+    audience: Option<&str>,
     proof: &str,
     workspace_id: &str,
     permission: &str,
@@ -337,7 +340,7 @@ async fn verify_and_consume_proof(
         }
     };
     progress("proof_decoded", "unverified");
-    let audience = remote_audience(config, workspace_id).map_err(|_| {
+    let audience = audience.ok_or_else(|| {
         diagnostic
             .clone()
             .unavailable("backend_audience_unavailable")
@@ -414,6 +417,10 @@ async fn verify_and_consume_proof(
         worker_id: claims.worker_id,
         binding_id: trusted.binding_id,
         diagnostic,
+        #[cfg(unix)]
+        issued_at: claims.iat,
+        #[cfg(unix)]
+        expires_at: claims.exp,
         timed,
         started,
     })
@@ -439,9 +446,10 @@ pub(crate) async fn verify_runtime_request_source_proof_with_clock(
         diagnostic,
         timed,
         started,
+        ..
     } = verify_and_consume_proof(
         &CatalogProofStorage(store.as_ref()),
-        config,
+        remote_audience(config, workspace_id).ok(),
         proof,
         workspace_id,
         permission,
@@ -519,6 +527,56 @@ pub(crate) async fn verify_runtime_request_source_proof_with_clock(
         worker_id,
         authentication_binding_id: binding_id,
     })
+}
+
+#[cfg(unix)]
+impl PostgresCatalog {
+    /// Worker-bound proofs need additional current authority that this
+    /// catalog has not ported. Never downgrade them to Runtime-only proofs.
+    pub(crate) async fn verify_runtime_config_source(
+        &self,
+        audience: &str,
+        proof: &str,
+        workspace_id: &str,
+        method: &str,
+        path: &str,
+        body_digest: &str,
+    ) -> Result<VerifiedRuntimeRequestSource, RuntimeRequestProofError> {
+        let clock = || i64::try_from(unix_now_seconds()).unwrap_or(i64::MAX);
+        let consumed = verify_and_consume_proof(
+            self.authority(),
+            Some(audience),
+            proof,
+            workspace_id,
+            worker_runtime::auth::BACKEND_RESOURCE_FETCH_PERMISSION,
+            method,
+            path,
+            body_digest,
+            &clock,
+        )
+        .await?;
+        if consumed.worker_id.is_some() {
+            return Err(consumed.diagnostic.reason("worker_catalog_membership"));
+        }
+        // A replay-key wait can straddle expiry. Deny even after an acknowledged
+        // consume, without releasing the replay key or extending its lifetime.
+        let now = clock();
+        if consumed.expires_at < now {
+            return Err(consumed
+                .diagnostic
+                .auth_error(RuntimeAuthError::RequestExpired {
+                    iat: consumed.issued_at,
+                    exp: consumed.expires_at,
+                    now,
+                }));
+        }
+        Ok(VerifiedRuntimeRequestSource {
+            token_id_hash: Some(consumed.token_id_hash),
+            runtime_id: consumed.runtime_id,
+            worker_id: None,
+            authentication_binding_id: consumed.binding_id,
+        })
+    }
 }
 
 #[cfg(unix)]

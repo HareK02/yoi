@@ -17,7 +17,10 @@ use super::{
 use crate::{
     Error, Result,
     auth::auth_error,
-    config_source::{content_type_label, decode_materialized_state, initial_state},
+    config_source::{
+        WorkspaceConfigState, content_type_label, decode_materialized_state,
+        initial_state_with_schema,
+    },
     repository_source::repository_source_fingerprint,
     store::{
         RepositoryRecord, WorkspaceBootstrapRecord, WorkspaceSigningIdentityActivation,
@@ -403,7 +406,8 @@ fn read_repository_row(row: Row) -> std::result::Result<RepositoryRecord, tokio_
 }
 
 async fn insert_initial_config(tx: &Transaction<'_>, workspace: &str, at: &str) -> Result<()> {
-    let state = initial_state()?;
+    let schema = crate::server::builtin_workspace_config_schema_registry().compose()?;
+    let state = initial_state_with_schema(schema)?;
     let json_error = |e: serde_json::Error| Error::Store(e.to_string());
     let entrypoints = serde_json::to_string(&state.contract.entrypoints).map_err(json_error)?;
     let schema_bundle = serde_json::to_string(&state.contract.schema_bundle).map_err(json_error)?;
@@ -446,6 +450,10 @@ async fn insert_initial_config(tx: &Transaction<'_>, workspace: &str, at: &str) 
 }
 
 async fn validate_config(tx: &Transaction<'_>, workspace: &str) -> Result<()> {
+    read_config(tx, workspace).await.map(drop)
+}
+
+async fn read_config(tx: &Transaction<'_>, workspace: &str) -> Result<WorkspaceConfigState> {
     let row = tx.query_opt(
         "SELECT content_digest, schema_version, entrypoints_json, decodal_version, import_policy_version,
                 schema_bundle_json, toolchain_fingerprint, projection_digest
@@ -480,6 +488,43 @@ async fn validate_config(tx: &Transaction<'_>, workspace: &str) -> Result<()> {
         .map(|r| Ok((r.try_get(0)?, r.try_get(1)?, r.try_get(2)?, r.try_get(3)?)))
         .collect::<std::result::Result<Vec<_>, _>>()
         .map_err(unavailable)?;
-    decode_materialized_state(workspace, header, entries)?;
-    Ok(())
+    decode_materialized_state(workspace, header, entries)
+}
+
+impl PostgresCatalog {
+    /// Fence the protected read with the verified binding generation and
+    /// current Workspace activity. Share the row locks with other readers.
+    pub(crate) async fn read_runtime_config(
+        &self,
+        workspace: &str,
+        source: &crate::worker_source::VerifiedRuntimeRequestSource,
+    ) -> Result<(String, WorkspaceConfigState)> {
+        self.pool()
+            .transact(async |tx| {
+                let row = tx
+                    .query_opt(
+                        "SELECT w.created_at FROM workspaces w
+                 JOIN workspace_runtime_bindings b USING (workspace_id)
+                 WHERE w.workspace_id = $1 AND w.state = 'active' AND b.runtime_id = $2
+                   AND b.binding_id = $3 AND b.revoked_at IS NULL
+                   AND b.authentication_mode = 'workspace_identity'
+                 FOR SHARE OF b, w",
+                        &[
+                            &workspace,
+                            &source.runtime_id,
+                            &source.authentication_binding_id,
+                        ],
+                    )
+                    .await
+                    .map_err(unavailable)?
+                    .ok_or_else(|| {
+                        Error::WorkspacePermissionDenied(
+                            "Current Runtime binding and active Workspace required".into(),
+                        )
+                    })?;
+                let created_at = row.try_get(0).map_err(unavailable)?;
+                Ok((created_at, read_config(tx, workspace).await?))
+            })
+            .await
+    }
 }

@@ -1650,3 +1650,6 @@ async fn imported_sqlite_admin_can_resume_on_postgres_with_original_bearer() {
     pg.stop();
     product.finish();
 }
+
+#[path = "postgres_catalog_startup/runtime_authorization.rs"]
+mod runtime_authorization;
