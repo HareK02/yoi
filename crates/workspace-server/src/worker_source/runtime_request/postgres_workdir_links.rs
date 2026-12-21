@@ -4,19 +4,25 @@
 //! When composing writes for several Workdirs in one transaction, acquire the
 //! Worker lock and the full sorted Workdir union before the first write.
 
+use std::collections::HashSet;
+
 use tokio_postgres::{Row, Transaction, error::SqlState};
 use workdir::{WorkdirAttachmentAlias, WorkdirSessionCapabilities as Capabilities};
-use worker_runtime::identity::RuntimeWorkerRef;
+use worker_runtime::{catalog::LogicalWorkdirAttachment, identity::RuntimeWorkerRef};
 
 use super::{
     managed_workdirs::{
-        require_managed_workdir_admission_for_locked_workdir,
+        lock_workdirs_on, require_managed_workdir_admission_for_locked_workdir,
         require_managed_workdir_admission_for_worker,
     },
     unavailable,
-    workdir::lock_workdir,
+    workdir::{load_registry, lock_workdir, upsert_registry_on},
 };
-use crate::{Error, Result, store::WorkerWorkdirLinkRecord};
+use crate::{
+    Error, Result,
+    store::{WorkdirRegistryRecord, WorkdirRegistrySource, WorkerWorkdirLinkRecord},
+    worker_source::VerifiedRuntimeRequestSource,
+};
 
 const ACTIVE_LINKS: &str = "SELECT workspace_id, runtime_id, worker_id, workdir_id, alias,
     capabilities, linked_at, unlinked_at, connection_id
@@ -179,6 +185,7 @@ fn map_unique_conflict(error: tokio_postgres::Error, conflict: impl FnOnce() -> 
 async fn write_new_lifetime(
     tx: &Transaction<'_>,
     record: &WorkerWorkdirLinkRecord,
+    reuse_inactive_row: bool,
 ) -> Result<WorkerWorkdirLinkRecord> {
     let capabilities = encode_capabilities(record.capabilities)?;
     let connection_id = uuid::Uuid::now_v7().to_string();
@@ -191,7 +198,7 @@ async fn write_new_lifetime(
              ON CONFLICT (workspace_id, runtime_id, worker_id, workdir_id, alias) DO UPDATE SET
                 capabilities=excluded.capabilities, linked_at=excluded.linked_at,
                 connection_id=excluded.connection_id, unlinked_at=NULL
-             WHERE worker_workdir_links.unlinked_at IS NOT NULL",
+             WHERE $9 AND worker_workdir_links.unlinked_at IS NOT NULL",
             &[
                 &record.workspace_id,
                 &record.worker.runtime_id,
@@ -201,6 +208,7 @@ async fn write_new_lifetime(
                 &capabilities,
                 &record.linked_at,
                 &connection_id,
+                &reuse_inactive_row,
             ],
         )
         .await
@@ -297,7 +305,7 @@ pub(super) async fn attach_worker_workdir_on(
         )));
     }
     require_no_pending_removal(tx, workspace, workdir).await?;
-    write_new_lifetime(tx, record).await
+    write_new_lifetime(tx, record, true).await
 }
 
 pub(super) async fn detach_worker_workdir_connection_on(
@@ -489,7 +497,7 @@ pub(super) async fn finalize_reserved_worker_workdir_attachment_on(
     if !owns_reservation(tx, workspace, workdir, reservation_id).await? {
         return Err(reservation_changed(workdir));
     }
-    let link = write_new_lifetime(tx, record).await?;
+    let link = write_new_lifetime(tx, record, true).await?;
     delete_reservation(tx, workspace, workdir, reservation_id).await?;
     Ok(link)
 }
@@ -532,7 +540,7 @@ impl super::catalog::PostgresCatalog {
     pub(crate) async fn current_worker_workdir_links_page(
         &self,
         workspace: &str,
-        source: &crate::worker_source::VerifiedRuntimeRequestSource,
+        source: &VerifiedRuntimeRequestSource,
         limit: u32,
         offset: u32,
         connection_id: Option<&str>,
@@ -589,7 +597,7 @@ impl super::catalog::PostgresCatalog {
 async fn require_current_workdir_worker(
     tx: &Transaction<'_>,
     workspace: &str,
-    source: &crate::worker_source::VerifiedRuntimeRequestSource,
+    source: &VerifiedRuntimeRequestSource,
     worker: &RuntimeWorkerRef,
 ) -> Result<()> {
     if source.runtime_id != worker.runtime_id
@@ -604,11 +612,391 @@ async fn require_current_workdir_worker(
     Ok(())
 }
 
+// SQLite attachment preflight and session-open search the newest 10,000
+// eligible registrations. Hold the requested Workdir lock across the membership
+// test and exact read. External grants cannot participate until that catalog is
+// ported; retained config rows still count toward the bound.
+async fn load_bounded_attachment_registry_on(
+    tx: &Transaction<'_>,
+    workspace: &str,
+    workdir: &str,
+) -> Result<Option<WorkdirRegistryRecord>> {
+    if !exists(
+        tx,
+        "SELECT EXISTS (SELECT 1 FROM (
+            SELECT workdir_id FROM workdir_registry
+            WHERE workspace_id=$1 AND source_kind <> 'external_grant'
+            ORDER BY updated_at COLLATE \"C\" DESC, workdir_id COLLATE \"C\"
+            LIMIT 10000
+         ) AS bounded WHERE workdir_id=$2)",
+        workspace,
+        workdir,
+    )
+    .await?
+    {
+        return Ok(None);
+    }
+    load_registry(tx, workspace, workdir).await
+}
+
+async fn require_link_registry_on(
+    tx: &Transaction<'_>,
+    link: &WorkerWorkdirLinkRecord,
+) -> Result<WorkdirRegistryRecord> {
+    load_registry(tx, &link.workspace_id, &link.workdir_id)
+        .await?
+        .ok_or_else(|| {
+            Error::RegistryInconsistency(format!(
+                "Worker attachment references unknown Workdir {}",
+                link.workdir_id
+            ))
+        })
+}
+
+fn repository_binding_capabilities(
+    source: &WorkdirRegistrySource,
+    linked: Capabilities,
+) -> Result<Capabilities> {
+    match source {
+        // Both of SQLite's source ceilings are ALL for repository registrations;
+        // the link still limits capabilities. Host/provider limits remain separate.
+        WorkdirRegistrySource::Repository { .. } => Ok(linked),
+        WorkdirRegistrySource::WorkspaceConfig { .. } => Err(Error::WorkspacePermissionDenied(
+            "Logical config has no filesystem session".into(),
+        )),
+        WorkdirRegistrySource::ExternalGrant { .. } => Err(Error::WorkspacePermissionDenied(
+            "External Workdir grant authority is not available in this catalog".into(),
+        )),
+    }
+}
+
 impl super::catalog::PostgresCatalog {
+    /// Attachment preflight input only: keep materialization and provider
+    /// validation with the caller and recheck authority at the saved stage.
+    pub(crate) async fn lookup_self_workdir_attach_registry(
+        &self,
+        workspace: &str,
+        source: &VerifiedRuntimeRequestSource,
+        worker: &RuntimeWorkerRef,
+        workdir: &str,
+    ) -> Result<Option<WorkdirRegistryRecord>> {
+        self.pool()
+            .transact(async |tx| {
+                require_current_workdir_worker(tx, workspace, source, worker).await?;
+                lock_workdir(tx, workspace, workdir).await?;
+                load_bounded_attachment_registry_on(tx, workspace, workdir).await
+            })
+            .await
+    }
+
+    /// Inspection only, including the same filesystem-vs-logical-config
+    /// distinction as SQLite. Session-open independently requires admission.
+    pub(crate) async fn list_self_active_filesystem_workdir_links(
+        &self,
+        workspace: &str,
+        source: &VerifiedRuntimeRequestSource,
+        worker: &RuntimeWorkerRef,
+    ) -> Result<Vec<WorkerWorkdirLinkRecord>> {
+        self.pool()
+            .transact(async |tx| {
+                require_current_workdir_worker(tx, workspace, source, worker).await?;
+                let sql = format!(
+                    "{ACTIVE_LINKS} AND runtime_id=$2 AND worker_id=$3
+                     AND NOT EXISTS (SELECT 1 FROM workdir_registry r
+                         WHERE r.workspace_id=worker_workdir_links.workspace_id
+                           AND r.workdir_id=worker_workdir_links.workdir_id
+                           AND r.source_kind='workspace_config')
+                     ORDER BY linked_at COLLATE \"C\" DESC"
+                );
+                tx.query(&sql, &[&workspace, &worker.runtime_id, &worker.worker_id])
+                    .await
+                    .map_err(unavailable)?
+                    .iter()
+                    .map(decode_link)
+                    .collect()
+            })
+            .await
+    }
+
+    /// Re-read the exact lifetime and current capability ceiling. The Host must
+    /// retain its live-use guard through opening the session, outside this tx.
+    pub(crate) async fn prepare_self_workdir_session(
+        &self,
+        workspace: &str,
+        source: &VerifiedRuntimeRequestSource,
+        worker: &RuntimeWorkerRef,
+        expected: &WorkerWorkdirLinkRecord,
+    ) -> Result<(WorkdirRegistryRecord, Capabilities)> {
+        self.pool()
+            .transact(async |tx| {
+                require_current_workdir_worker(tx, workspace, source, worker).await?;
+                let changed = || {
+                    Error::WorkdirAttachmentConflict(format!(
+                        "Workdir attachment `{}` connection changed during session open",
+                        expected.alias
+                    ))
+                };
+                if expected.workspace_id != workspace
+                    || expected.worker != *worker
+                    || expected.unlinked_at.is_some()
+                {
+                    return Err(changed());
+                }
+                let active = require_managed_workdir_admission_for_worker(
+                    tx,
+                    workspace,
+                    worker,
+                    &[expected.workdir_id.as_str()],
+                )
+                .await?
+                .into_iter()
+                .find(|link| {
+                    link.alias == expected.alias
+                        && link.workdir_id == expected.workdir_id
+                        && link.connection_id == expected.connection_id
+                })
+                .ok_or_else(changed)?;
+                let record = load_bounded_attachment_registry_on(tx, workspace, &active.workdir_id)
+                    .await?
+                    .ok_or_else(|| Error::RuntimeOperationFailed {
+                        runtime_id: worker.runtime_id.clone(),
+                        code: "working_directory_not_found".into(),
+                        message: format!(
+                            "attached Workdir {} is not registered in this Workspace",
+                            active.workdir_id
+                        ),
+                    })?;
+                let caps = repository_binding_capabilities(&record.source, active.capabilities)?;
+                Ok((record, caps))
+            })
+            .await
+    }
+
+    /// Prepare a whole-set Runtime replacement from current active lifetimes.
+    /// Fence the whole Worker, even for an empty set or an excluded Workdir.
+    pub(crate) async fn prepare_self_runtime_workdir_attachments(
+        &self,
+        workspace: &str,
+        source: &VerifiedRuntimeRequestSource,
+        worker: &RuntimeWorkerRef,
+        excluded_workdir: Option<&str>,
+    ) -> Result<Vec<LogicalWorkdirAttachment>> {
+        self.pool()
+            .transact(async |tx| {
+                require_current_workdir_worker(tx, workspace, source, worker).await?;
+                let active =
+                    require_managed_workdir_admission_for_worker(tx, workspace, worker, &[])
+                        .await?;
+                let mut attachments = Vec::new();
+                for link in active {
+                    if Some(link.workdir_id.as_str()) == excluded_workdir {
+                        continue;
+                    }
+                    let record = require_link_registry_on(tx, &link).await?;
+                    if matches!(&record.source, WorkdirRegistrySource::WorkspaceConfig { .. }) {
+                        continue;
+                    }
+                    let capabilities =
+                        repository_binding_capabilities(&record.source, link.capabilities)?;
+                    attachments.push(LogicalWorkdirAttachment {
+                        alias: WorkdirAttachmentAlias::new(link.alias)
+                            .map_err(|error| Error::InvalidInput(error.to_string()))?,
+                        working_directory_id: link.workdir_id,
+                        capabilities,
+                    });
+                }
+                Ok(attachments)
+            })
+            .await
+    }
+}
+
+async fn worker_workdir_link_history_exists_on(
+    tx: &Transaction<'_>,
+    workspace: &str,
+    worker: &RuntimeWorkerRef,
+) -> Result<bool> {
+    tx.query_one(
+        "SELECT EXISTS(SELECT 1 FROM worker_workdir_links
+         WHERE workspace_id=$1 AND runtime_id=$2 AND worker_id=$3)",
+        &[&workspace, &worker.runtime_id, &worker.worker_id],
+    )
+    .await
+    .map_err(unavailable)?
+    .try_get(0)
+    .map_err(unavailable)
+}
+
+async fn workdir_observation_blocked_on(
+    tx: &Transaction<'_>,
+    workspace: &str,
+    workdir: &str,
+) -> Result<bool> {
+    exists(
+        tx,
+        "SELECT EXISTS (
+            SELECT 1 FROM worker_workdir_links WHERE workspace_id=$1 AND workdir_id=$2
+            UNION ALL SELECT 1 FROM worker_workdir_attachment_reservations
+             WHERE workspace_id=$1 AND workdir_id=$2
+            UNION ALL SELECT 1 FROM workdir_removal_operations
+             WHERE workspace_id=$1 AND workdir_id=$2 AND (state='pending' OR disposition='removed'))",
+        workspace,
+        workdir,
+    )
+    .await
+}
+
+fn use_observed_workdir_attributes(
+    retained: &WorkdirRegistryRecord,
+    observed: &WorkdirRegistryRecord,
+) -> bool {
+    retained.observed_at_epoch_seconds.is_none()
+        || observed.observed_at_epoch_seconds > retained.observed_at_epoch_seconds
+}
+
+impl super::catalog::PostgresCatalog {
+    /// This read only decides whether to inspect Runtime. The import checks
+    /// history again under the Worker lifecycle lock before writing anything.
+    pub(crate) async fn self_workdir_link_history_exists(
+        &self,
+        workspace: &str,
+        source: &VerifiedRuntimeRequestSource,
+        worker: &RuntimeWorkerRef,
+    ) -> Result<bool> {
+        self.pool()
+            .transact(async |tx| {
+                require_current_workdir_worker(tx, workspace, source, worker).await?;
+                worker_workdir_link_history_exists_on(tx, workspace, worker).await
+            })
+            .await
+    }
+
+    /// Save a trusted live observation for an already registered Worker, never
+    /// recreate a detached lifetime. The Host converts the exact Worker's live
+    /// summary to repository records before calling; this method performs no I/O
+    /// to Runtime. A true result means new links were saved for projection.
+    pub(crate) async fn import_self_workdir_observation(
+        &self,
+        workspace: &str,
+        source: &VerifiedRuntimeRequestSource,
+        worker: &RuntimeWorkerRef,
+        observed: &[(WorkdirRegistryRecord, WorkdirAttachmentAlias)],
+    ) -> Result<bool> {
+        self.pool()
+            .transact(async |tx| {
+                require_current_workdir_worker(tx, workspace, source, worker).await?;
+                if observed.is_empty()
+                    || worker_workdir_link_history_exists_on(tx, workspace, worker).await?
+                {
+                    return Ok(false);
+                }
+                for (record, _) in observed {
+                    if record.workspace_id != workspace
+                        || !matches!(&record.source, WorkdirRegistrySource::Repository { runtime_id, .. }
+                            if runtime_id == &worker.runtime_id)
+                    {
+                        return Err(Error::InvalidInput(
+                            "Worker observation must be a repository Workdir of that Runtime in this Workspace".into(),
+                        ));
+                    }
+                }
+                let mut touched = observed
+                    .iter()
+                    .map(|(record, _)| record.workdir_id.as_str())
+                    .collect::<Vec<_>>();
+                lock_workdirs_on(tx, workspace, &mut touched).await?;
+
+                let mut workdirs = HashSet::new();
+                let mut aliases = HashSet::new();
+                let mut eligible = Vec::new();
+                for (record, alias) in observed {
+                    let id = record.workdir_id.as_str();
+                    if workdirs.contains(id) || aliases.contains(alias.as_str())
+                        || workdir_observation_blocked_on(tx, workspace, id).await?
+                    {
+                        continue;
+                    }
+                    let current = load_registry(tx, workspace, id).await?;
+                    if current.as_ref().is_some_and(|saved| saved.source != record.source) {
+                        continue;
+                    }
+                    let update = current.as_ref().is_none_or(|saved| {
+                        use_observed_workdir_attributes(saved, record)
+                    });
+                    workdirs.insert(id);
+                    aliases.insert(alias.as_str());
+                    eligible.push((record, alias, update));
+                }
+                if eligible.is_empty() {
+                    return Ok(false);
+                }
+                // Registration belongs to the existing Worker lifecycle. A
+                // reservation alone does not support the link table's Worker FK.
+                if tx.query_opt(
+                    "SELECT 1 FROM worker_registry WHERE workspace_id=$1 AND runtime_id=$2 AND worker_id=$3",
+                    &[&workspace, &worker.runtime_id, &worker.worker_id],
+                ).await.map_err(unavailable)?.is_none() {
+                    return Err(Error::RegistryInconsistency(
+                        "Worker must be registered before importing Workdir observations".into(),
+                    ));
+                }
+                let eligible_ids = eligible.iter()
+                    .map(|(record, _, _)| record.workdir_id.as_str())
+                    .collect::<Vec<_>>();
+                require_managed_workdir_admission_for_worker(tx, workspace, worker, &eligible_ids)
+                    .await?;
+                for (record, alias, update) in eligible {
+                    if update {
+                        upsert_registry_on(tx, record).await?;
+                    }
+                    write_new_lifetime(tx, &WorkerWorkdirLinkRecord {
+                        workspace_id: workspace.to_owned(),
+                        worker: worker.clone(),
+                        workdir_id: record.workdir_id.clone(),
+                        alias: alias.as_str().to_owned(),
+                        // Runtime's legacy summary imports a default repository
+                        // link, not a capability update to a saved lifetime.
+                        capabilities: Capabilities::ALL,
+                        linked_at: record.updated_at.clone(),
+                        unlinked_at: None,
+                        connection_id: String::new(),
+                    }, false).await?;
+                }
+                Ok(true)
+            })
+            .await
+    }
+
+    /// Workdir-side inputs for a Worker projection rebuild. This is an
+    /// inspection, not binding authority or publication of a new projection.
+    pub(crate) async fn self_workdir_projection_inputs(
+        &self,
+        workspace: &str,
+        source: &VerifiedRuntimeRequestSource,
+        worker: &RuntimeWorkerRef,
+    ) -> Result<Vec<(WorkerWorkdirLinkRecord, WorkdirRegistryRecord)>> {
+        self.pool()
+            .transact(async |tx| {
+                require_current_workdir_worker(tx, workspace, source, worker).await?;
+                let links = list_worker_workdir_links_on(tx, workspace, worker).await?;
+                let mut touched = links.iter()
+                    .map(|link| link.workdir_id.as_str())
+                    .collect::<Vec<_>>();
+                lock_workdirs_on(tx, workspace, &mut touched).await?;
+                let mut inputs = Vec::with_capacity(links.len());
+                for link in links {
+                    let registry = require_link_registry_on(tx, &link).await?;
+                    inputs.push((link, registry));
+                }
+                Ok(inputs)
+            })
+            .await
+    }
+
     pub(crate) async fn inspect_self_workdir_attach(
         &self,
         workspace: &str,
-        source: &crate::worker_source::VerifiedRuntimeRequestSource,
+        source: &VerifiedRuntimeRequestSource,
         worker: &RuntimeWorkerRef,
         alias: &str,
         workdir: &str,
@@ -643,7 +1031,7 @@ impl super::catalog::PostgresCatalog {
     pub(crate) async fn inspect_self_workdir_detach(
         &self,
         workspace: &str,
-        source: &crate::worker_source::VerifiedRuntimeRequestSource,
+        source: &VerifiedRuntimeRequestSource,
         worker: &RuntimeWorkerRef,
         alias: &str,
         expected_connection: Option<&str>,
@@ -663,7 +1051,7 @@ impl super::catalog::PostgresCatalog {
 
     pub(crate) async fn save_self_workdir_attach(
         &self,
-        source: &crate::worker_source::VerifiedRuntimeRequestSource,
+        source: &VerifiedRuntimeRequestSource,
         link: &WorkerWorkdirLinkRecord,
     ) -> Result<WorkerWorkdirLinkRecord> {
         self.pool()
@@ -677,7 +1065,7 @@ impl super::catalog::PostgresCatalog {
 
     pub(crate) async fn save_self_workdir_detach(
         &self,
-        source: &crate::worker_source::VerifiedRuntimeRequestSource,
+        source: &VerifiedRuntimeRequestSource,
         link: &WorkerWorkdirLinkRecord,
         unlinked_at: &str,
     ) -> Result<()> {
@@ -701,7 +1089,7 @@ impl super::catalog::PostgresCatalog {
 
     pub(crate) async fn restore_self_workdir_link(
         &self,
-        source: &crate::worker_source::VerifiedRuntimeRequestSource,
+        source: &VerifiedRuntimeRequestSource,
         link: &WorkerWorkdirLinkRecord,
     ) -> Result<()> {
         self.pool()

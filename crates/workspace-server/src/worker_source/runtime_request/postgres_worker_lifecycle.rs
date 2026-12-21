@@ -20,10 +20,12 @@ use super::{catalog::PostgresCatalog, membership::workspace_access_in_transactio
 use crate::{
     Error, Result,
     auth::now_rfc3339,
+    config_source::WorkspaceConfigState,
     store::{
         WorkerCreateReservation, WorkerRegistryRecord, WorkerSingletonLease, validate_identifier,
         validate_worker_singleton_key,
     },
+    worker_source::VerifiedRuntimeRequestSource,
 };
 
 // Serialize changes for the same Worker identity (including an absent row),
@@ -55,6 +57,74 @@ pub(super) async fn lock_worker_authority(
 }
 
 impl PostgresCatalog {
+    /// Read the saved launch ceiling and the current Profile inputs for a
+    /// verified account Worker. This is not an attachment authorization.
+    pub(crate) async fn read_current_workdir_profile_inputs(
+        &self,
+        workspace: &str,
+        source: &VerifiedRuntimeRequestSource,
+    ) -> Result<(CoreWorkerExecutionGrant, ConfigBundle, WorkspaceConfigState, String)> {
+        let worker = source.worker_id.as_deref().ok_or_else(launch_denied)?;
+        let runtime = &source.runtime_id;
+        self.pool()
+            .transact(async |tx| {
+                lock_worker_authority(tx, workspace, worker).await?;
+                let allocation =
+                    super::worker_ticket::current_catalog_worker_allocation(tx, workspace, source)
+                        .await?
+                        .ok_or_else(launch_denied)?;
+                // Allocation authority alone can admit a reserved Worker. Require
+                // its exact registration here, and bind the launch to the current
+                // grant, not to a create response or a Runtime observation.
+                let row = tx
+                    .query_opt(
+                        "SELECT b.caller_account_id, b.grant_id, g.grant_json,
+                                b.config_bundle_json, w.created_at
+                         FROM core_worker_launch_bindings b
+                         JOIN core_worker_execution_grants g ON g.workspace_id=b.workspace_id
+                           AND g.grant_id=b.grant_id AND g.creation_operation_id=b.operation_id
+                           AND g.runtime_id=b.runtime_id AND g.worker_id=b.worker_id
+                         JOIN worker_registry r ON r.workspace_id=b.workspace_id
+                           AND r.runtime_id=b.runtime_id AND r.worker_id=b.worker_id
+                         JOIN workspaces w ON w.workspace_id=b.workspace_id
+                         WHERE b.workspace_id=$1 AND b.operation_id=$2
+                           AND b.runtime_id=$3 AND b.worker_id=$4 AND g.revoked=0
+                           AND g.policy_id IS NULL AND g.policy_authorization_key IS NULL
+                         FOR SHARE OF b, g, r",
+                        &[&workspace, &allocation, runtime, &worker],
+                    )
+                    .await
+                    .map_err(unavailable)?
+                    .ok_or_else(launch_denied)?;
+                let issuer: &str = row.try_get(0).map_err(unavailable)?;
+                let grant_id: &str = row.try_get(1).map_err(unavailable)?;
+                let grant: CoreWorkerExecutionGrant =
+                    decode_launch(row.try_get(2).map_err(unavailable)?)?;
+                if check_account_grant(&grant, issuer).is_err()
+                    || grant.workspace_id != workspace
+                    || grant.creation_operation_id != allocation
+                    || grant.runtime_id != *runtime
+                    || grant.worker_id != worker
+                    || grant.grant_id != grant_id
+                {
+                    return Err(launch_denied());
+                }
+                let bundle: ConfigBundle = decode_launch(row.try_get(3).map_err(unavailable)?)?;
+                if !bundle_matches_grant(&bundle, &grant) {
+                    return Err(launch_denied());
+                }
+                let created_at = row.try_get(4).map_err(unavailable)?;
+                let state = super::workspace_bootstrap::read_config(tx, workspace)
+                    .await
+                    .map_err(|error| match error {
+                        Error::DbExecutorUnavailable => Error::DbExecutorUnavailable,
+                        _ => Error::Store("Invalid or missing current Workspace config".into()),
+                    })?;
+                Ok((grant, bundle, state, created_at))
+            })
+            .await
+    }
+
     /// Read completed legacy evidence only. ``None`` means the operation is not
     /// a legacy one, never that its previous execution is unknown or resumable.
     pub(crate) async fn read_legacy_worker_creation(

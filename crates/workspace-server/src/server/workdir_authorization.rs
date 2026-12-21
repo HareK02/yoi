@@ -40,6 +40,19 @@ pub(super) fn authorize(
     })
 }
 
+#[cfg(unix)]
+pub(super) fn operation_permissions(
+    workdir_id: &str,
+    operation: &WorkdirSessionOperation,
+) -> ApiResult<Vec<ScopedPermission>> {
+    let mut permissions = Vec::new();
+    authorize_accesses(workdir_id, operation, |key, path, recursive| {
+        permissions.push(resource(workdir_id, key, path, recursive)?);
+        Ok(())
+    })?;
+    Ok(permissions)
+}
+
 fn is_command_reconciliation(operation: &WorkdirSessionOperation) -> bool {
     matches!(
         operation,
@@ -118,7 +131,7 @@ fn authorize_permissions(
 fn authorize_accesses(
     working_directory_id: &str,
     operation: &WorkdirSessionOperation,
-    check: impl Fn(&str, &WorkdirPath, bool) -> ApiResult<()>,
+    mut check: impl FnMut(&str, &WorkdirPath, bool) -> ApiResult<()>,
 ) -> ApiResult<()> {
     match operation {
         WorkdirSessionOperation::Stat(request) => check(READ, &request.path, false),

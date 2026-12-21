@@ -47,6 +47,10 @@ mod managed_workdirs;
 mod mr_open;
 mod mr_publication;
 mod mr_source;
+#[cfg(unix)]
+mod postgres_attachment;
+#[cfg(unix)]
+mod postgres_attachment_policy;
 mod provider_source_environment;
 mod provider_source_policy;
 mod review_status;
@@ -21413,7 +21417,16 @@ fn authenticate_worker_mutation_source(
             Error::WorkerSourceIdentity("missing Runtime-bound Worker id".to_string())
         })?;
     let worker = RuntimeWorkerRef::new(runtime_id, worker_id);
-    let summary = api.runtime.worker(&worker).map_err(|error| match error {
+    observe_bound_workdir_worker(&api.runtime, workspace_id, &worker)?;
+    Ok(worker)
+}
+
+fn observe_bound_workdir_worker(
+    runtime: &RuntimeRegistry,
+    workspace_id: &str,
+    worker: &RuntimeWorkerRef,
+) -> Result<InternalWorkerSummary> {
+    let summary = runtime.worker(worker).map_err(|error| match error {
         RuntimeRegistryError::UnknownWorker { .. } | RuntimeRegistryError::UnknownRuntime(_) => {
             Error::WorkerSourceIdentity("Runtime-bound Worker identity does not exist".to_string())
         }
@@ -21424,7 +21437,7 @@ fn authenticate_worker_mutation_source(
             "Runtime-bound Worker is not scoped to Workspace {workspace_id}"
         )));
     }
-    Ok(worker)
+    Ok(summary)
 }
 
 async fn authenticate_worker_mutation_source_owned(
@@ -21796,8 +21809,31 @@ async fn open_current_worker_workdir_session_locked(
         // attachment so multiple aliases can never share one provider namespace.
         close_current_worker_attachment_session_locked(api, worker).await?;
     }
+    open_and_register_repository_session(
+        &api.runtime,
+        &api.workdir_sessions,
+        worker,
+        link,
+        runtime_id,
+        &workdir,
+        effective_capabilities,
+        source_policy,
+    )
+    .await
+}
+
+async fn open_and_register_repository_session(
+    runtime: &RuntimeRegistry,
+    sessions: &Arc<Mutex<WorkdirSessionRegistry>>,
+    worker: &RuntimeWorkerRef,
+    link: &WorkerWorkdirLinkRecord,
+    runtime_id: &str,
+    workdir: &WorkdirRegistryRecord,
+    effective_capabilities: workdir::WorkdirSessionCapabilities,
+    source_policy: workdir::http::ProviderWorkdirSourcePolicy,
+) -> Result<WorkdirSessionHandle> {
     let source = tracing::Instrument::instrument(
-        api.runtime.open_profile_workdir_session(
+        runtime.open_profile_workdir_session(
             runtime_id,
             &workdir.workdir_id,
             workdir::http::RemoteWorkdirSessionOwner {
@@ -21820,8 +21856,7 @@ async fn open_current_worker_workdir_session_locked(
     .map_err(|error| error.into_error())?;
     let session = workdir::WorkdirToolBroker::with_capabilities(source, effective_capabilities)
         .tool_session();
-    let replaced = api
-        .workdir_sessions
+    let replaced = sessions
         .lock()
         .expect("Workdir session registry lock poisoned")
         .insert_attachment(worker.clone(), session.clone());
@@ -21843,14 +21878,20 @@ async fn close_current_worker_attachment_session_locked(
     api: &WorkspaceApi,
     worker: &RuntimeWorkerRef,
 ) -> Result<()> {
-    let session = api
-        .workdir_sessions
+    close_worker_attachment_session_in(&api.workdir_sessions, worker).await
+}
+
+async fn close_worker_attachment_session_in(
+    sessions: &Arc<Mutex<WorkdirSessionRegistry>>,
+    worker: &RuntimeWorkerRef,
+) -> Result<()> {
+    let session = sessions
         .lock()
         .expect("Workdir session registry lock poisoned")
         .remove_attachment(worker);
     if let Some(session) = session {
         close_registered_workdir_sessions(
-            &api.workdir_sessions,
+            sessions,
             vec![RegisteredWorkdirSession::Attachment {
                 worker: worker.clone(),
                 session,
@@ -21978,12 +22019,11 @@ fn prepare_runtime_worker_workdir_attachments_excluding(
 }
 
 fn replace_runtime_worker_workdir_attachments(
-    api: &WorkspaceApi,
+    runtime: &RuntimeRegistry,
     worker: &RuntimeWorkerRef,
     attachments: Vec<LogicalWorkdirAttachment>,
 ) -> ApiResult<()> {
-    let result = api
-        .runtime
+    let result = runtime
         .replace_worker_workdir_attachments(worker, attachments)
         .map_err(RuntimeRegistryError::into_error)?;
     if result.status != crate::hosts::RuntimeOperationStatus::Accepted {
@@ -22002,7 +22042,7 @@ fn sync_runtime_worker_workdir_attachments(
     worker: &RuntimeWorkerRef,
 ) -> ApiResult<()> {
     let attachments = prepare_runtime_worker_workdir_attachments(api, worker)?;
-    replace_runtime_worker_workdir_attachments(api, worker, attachments)
+    replace_runtime_worker_workdir_attachments(&api.runtime, worker, attachments)
 }
 
 async fn sync_runtime_worker_workdir_attachments_locked(
@@ -22028,7 +22068,11 @@ async fn sync_runtime_worker_workdir_attachments_locked(
         .host()?
         .run(move || {
             let _session_guard = stage_guard;
-            replace_runtime_worker_workdir_attachments(&stage_api, &stage_worker, attachments)
+            replace_runtime_worker_workdir_attachments(
+                &stage_api.runtime,
+                &stage_worker,
+                attachments,
+            )
         })
         .await
 }
@@ -22152,8 +22196,21 @@ async fn current_worker_attachment_environment_locked(
             .environment());
         }
     }
-    if let Some(mut environment) = api
-        .workdir_sessions
+    Ok(cached_attachment_environment(
+        &api.workdir_sessions,
+        worker,
+        link,
+        capabilities,
+    ))
+}
+
+fn cached_attachment_environment(
+    sessions: &Arc<Mutex<WorkdirSessionRegistry>>,
+    worker: &RuntimeWorkerRef,
+    link: &WorkerWorkdirLinkRecord,
+    capabilities: workdir::WorkdirSessionCapabilities,
+) -> workdir::WorkdirSessionEnvironment {
+    if let Some(mut environment) = sessions
         .lock()
         .expect("Workdir session registry lock poisoned")
         .attachments
@@ -22162,11 +22219,48 @@ async fn current_worker_attachment_environment_locked(
         .map(|source| source.environment())
     {
         environment.capabilities = environment.capabilities.intersection(capabilities);
-        return Ok(environment);
+        return environment;
     }
     let mut environment = workdir::WorkdirSessionEnvironment::root(capabilities);
     environment.restrictions.push("Backend proxy: provider scope and availability are checked when each operation selects this attachment".into());
-    Ok(environment)
+    environment
+}
+
+fn ordinary_attachment_input(
+    alias: String,
+    requested_id: String,
+) -> ApiResult<(workdir::WorkdirAttachmentAlias, String)> {
+    let alias = workdir::WorkdirAttachmentAlias::new(alias)
+        .map_err(|error| Error::InvalidInput(error.to_string()))?;
+    let workdir_id = requested_id.trim();
+    if workdir_id.is_empty() || workdir_id.chars().any(char::is_control) {
+        return Err(Error::InvalidRecordId(requested_id).into());
+    }
+    Ok((alias, workdir_id.to_owned()))
+}
+
+fn validate_ordinary_attachment_materialization(workdir: &WorkdirRegistryRecord) -> ApiResult<()> {
+    use workdir::management_failure::{
+        WorkdirManagementOperation as Op, WorkdirManagementReason as Reason,
+    };
+    let workdir_id = &workdir.workdir_id;
+    // A failed removal must not prevent its owner from attaching a still usable
+    // repository checkout to resolve current blockers. Runtime binding validates
+    // the actual checkout; durable pending-removal reservations still fence this
+    // mutation. Other sources and missing/corrupted materializations stay denied.
+    let repository_retry = workdir.materialization_status == "pending"
+        && matches!(workdir.source, WorkdirRegistrySource::Repository { .. });
+    if workdir.materialization_status != "present" && !repository_retry {
+        return Err(ApiError::workdir_management_source(
+            Error::WorkdirAttachmentConflict(format!(
+                "Workdir `{workdir_id}` is not available for attachment ({})",
+                workdir.materialization_status
+            )),
+            Op::Attach,
+            Reason::AttachmentNotAvailable,
+        ));
+    }
+    Ok(())
 }
 
 async fn scoped_attach_current_worker_workdir(
@@ -22191,12 +22285,8 @@ async fn scoped_attach_current_worker_workdir(
             )?)
         })
         .await?;
-    let alias = workdir::WorkdirAttachmentAlias::new(request.alias)
-        .map_err(|error| Error::InvalidInput(error.to_string()))?;
-    let workdir_id = request.working_directory_id.trim();
-    if workdir_id.is_empty() || workdir_id.chars().any(char::is_control) {
-        return Err(Error::InvalidRecordId(request.working_directory_id).into());
-    }
+    let (alias, workdir_id) =
+        ordinary_attachment_input(request.alias, request.working_directory_id)?;
     let stage_api = api.clone();
     let stage_worker = worker.clone();
     let stage_workdir_id = workdir_id.to_string();
@@ -22223,22 +22313,7 @@ async fn scoped_attach_current_worker_workdir(
                         Reason::AttachmentRegistryNotFound,
                     )
                 })?;
-            // A failed removal must not prevent its owner from attaching a still usable
-            // repository checkout to resolve current blockers. Runtime binding validates
-            // the actual checkout; durable pending-removal reservations still fence this
-            // mutation. Other sources and missing/corrupted materializations stay denied.
-            let repository_retry = workdir.materialization_status == "pending"
-                && matches!(workdir.source, WorkdirRegistrySource::Repository { .. });
-            if workdir.materialization_status != "present" && !repository_retry {
-                return Err(ApiError::workdir_management_source(
-                    Error::WorkdirAttachmentConflict(format!(
-                        "Workdir `{workdir_id}` is not available for attachment ({})",
-                        workdir.materialization_status
-                    )),
-                    Op::Attach,
-                    Reason::AttachmentNotAvailable,
-                ));
-            }
+            validate_ordinary_attachment_materialization(&workdir)?;
             match &workdir.source {
                 WorkdirRegistrySource::Repository { .. } => {}
                 WorkdirRegistrySource::WorkspaceConfig { .. } => {
@@ -22296,7 +22371,7 @@ async fn scoped_attach_current_worker_workdir(
             Ok(worker_workdir_source_capabilities(&api, &worker, &workdir)?)
         })
         .await?;
-    attachment_workflow::attach(&api, &worker, alias.as_str(), workdir_id, capabilities)
+    attachment_workflow::attach(&api, &worker, alias.as_str(), &workdir_id, capabilities)
         .await
         .map(Json)
 }
@@ -22684,39 +22759,12 @@ async fn scoped_execute_current_worker_workdir_operation(
             ).await?;
             require_workdir_connection(&link, &expected_connection_id)?;
             context.workdir_id_hash = Some(crate::worker_source::diagnostic_id_hash(&link.workdir_id));
-            if api.workdir_sessions.lock().unwrap().active_command_count(&worker) >= MAX_ACTIVE_SERVER_COMMANDS {
-                return Err(InternalWorkdirOperationError::Provider(workdir_operation_transport_error(workdir::WorkdirError::Unavailable("Worker active command limit reached".to_string()))));
-            }
+            require_workdir_command_capacity(&api.workdir_sessions, &worker)?;
             context.stage = "session_open";
             let source = open_current_worker_workdir_session_locked(&api, &worker, &link, &_session_guard).await?;
             context.stage = "provider_dispatch";
-            let provider_handle = source
-                .start_command(command)
-                .await
-                .map_err(workdir_operation_transport_error)?;
-            context.stage = "command_registration";
-            let registered_source = api
-                .workdir_sessions
-                .lock()
-                .expect("Workdir session registry lock poisoned")
-                .remove_attachment(&worker)
-                .ok_or_else(|| Error::RuntimeOperationFailed {
-                    runtime_id: worker.runtime_id.clone(),
-                    code: "workdir_session_registration_failed".to_string(),
-                    message: "started command session was not registered as the active attachment session"
-                        .to_string(),
-                })?;
-            let external_handle = api
-                .workdir_sessions
-                .lock()
-                .expect("Workdir session registry lock poisoned")
-                .register_command(
-                    worker.clone(),
-                    target_workdir.clone(),
-                    registered_source,
-                    provider_handle,
-                );
-            WorkdirSessionOperationResult::CommandStart(external_handle)
+            let handle = start_registered_workdir_command(&api.workdir_sessions, &worker, &target_workdir, &source, command).await?;
+            WorkdirSessionOperationResult::CommandStart(handle)
         }
         WorkdirSessionOperation::CommandStatus(external_handle) => {
             let (session, provider_handle) =
@@ -22737,15 +22785,7 @@ async fn scoped_execute_current_worker_workdir_operation(
                 // Extraction through close/restoration shares the cleanup fence.
                 let session_lock = current_worker_session_lock(&api, &worker);
                 let _session_guard = session_lock.lock_owned().await;
-                // Retain the binding for a retry after an unknown HTTP outcome.
-                api.workdir_sessions.lock().unwrap().mark_terminal(&worker, &external_handle);
-                // Output retry retention is not ownership of the evicted provider.
-                // Keep failed cleanup in the registry without overwriting the result.
-                let retired = api.workdir_sessions.lock().unwrap().take_retired(&worker, None);
-                if let Err(error) = close_registered_workdir_sessions(&api.workdir_sessions, retired).await {
-                    tracing::warn!(worker_id = %worker.worker_id, runtime_id = %worker.runtime_id,
-                        error = %error, "terminal command session cleanup remains unconfirmed");
-                }
+                retire_terminal_workdir_command(&api.workdir_sessions, &worker, &external_handle).await;
             }
             WorkdirSessionOperationResult::CommandOutput(page)
         }
@@ -22811,6 +22851,53 @@ fn require_workdir_connection(
         .into());
     }
     Ok(())
+}
+
+fn require_workdir_command_capacity(
+    sessions: &Arc<Mutex<WorkdirSessionRegistry>>,
+    worker: &RuntimeWorkerRef,
+) -> std::result::Result<(), InternalWorkdirOperationError> {
+    if sessions.lock().unwrap().active_command_count(worker) >= MAX_ACTIVE_SERVER_COMMANDS {
+        return Err(workdir_operation_transport_error(workdir::WorkdirError::Unavailable(
+            "Worker active command limit reached".into(),
+        )).into());
+    }
+    Ok(())
+}
+
+async fn start_registered_workdir_command(
+    sessions: &Arc<Mutex<WorkdirSessionRegistry>>,
+    worker: &RuntimeWorkerRef,
+    alias: &str,
+    source: &WorkdirSessionHandle,
+    command: workdir::CommandRequest,
+) -> std::result::Result<CommandHandle, InternalWorkdirOperationError> {
+    let handle = source.start_command(command).await.map_err(workdir_operation_transport_error)?;
+    let mut sessions = sessions.lock().expect("Workdir session registry lock poisoned");
+    let source = sessions.remove_attachment(worker).ok_or_else(|| Error::RuntimeOperationFailed {
+        runtime_id: worker.runtime_id.clone(),
+        code: "workdir_session_registration_failed".into(),
+        message: "started command session was not registered as the active attachment session".into(),
+    })?;
+    Ok(sessions.register_command(worker.clone(), alias.to_owned(), source, handle))
+}
+
+async fn retire_terminal_workdir_command(
+    sessions: &Arc<Mutex<WorkdirSessionRegistry>>,
+    worker: &RuntimeWorkerRef,
+    external_handle: &CommandHandle,
+) {
+    // Retain the binding after an unknown output response. Evicted sources still
+    // need confirmed cleanup, without overwriting the completed command result.
+    let retired = {
+        let mut sessions = sessions.lock().unwrap();
+        sessions.mark_terminal(worker, external_handle);
+        sessions.take_retired(worker, None)
+    };
+    if let Err(error) = close_registered_workdir_sessions(sessions, retired).await {
+        tracing::warn!(worker_id = %worker.worker_id, runtime_id = %worker.runtime_id,
+            error = %error, "terminal command session cleanup remains unconfirmed");
+    }
 }
 
 async fn current_worker_command_session(

@@ -214,3 +214,90 @@ async fn current_account_grant(
 }
 
 const PARENT_SQL: &str = include_str!("postgres_ticket_parent.sql");
+
+impl PostgresCatalog {
+    pub(crate) async fn authorize_account_workdir_attach(
+        &self,
+        workspace: &str,
+        source: &VerifiedRuntimeRequestSource,
+    ) -> Result<()> {
+        let worker = source.worker_id.as_deref().ok_or_else(denied)?;
+        self.pool()
+            .transact(async |tx| {
+                super::worker_lifecycle::lock_worker_authority(tx, workspace, worker).await?;
+                require_account_workdir_operation(tx, workspace, source, "workdir.attach").await
+            })
+            .await
+    }
+
+    pub(crate) async fn authorize_account_workdir_detach(
+        &self,
+        workspace: &str,
+        source: &VerifiedRuntimeRequestSource,
+        alias: &str,
+        expected_connection: Option<&str>,
+    ) -> Result<String> {
+        let worker = source.worker_id.as_deref().ok_or_else(denied)?;
+        let alias = workdir::WorkdirAttachmentAlias::new(alias).map_err(|_| denied())?;
+        self.pool()
+            .transact(async |tx| {
+                super::worker_lifecycle::lock_worker_authority(tx, workspace, worker).await?;
+                require_account_workdir_operation(tx, workspace, source, "workdir.detach").await?;
+                let worker =
+                    worker_runtime::identity::RuntimeWorkerRef::new(&source.runtime_id, worker);
+                let links =
+                    super::workdir_links::list_worker_workdir_links_on(tx, workspace, &worker)
+                        .await?;
+                links
+                    .into_iter()
+                    .find(|link| {
+                        link.alias == alias.as_str()
+                            && !link.connection_id.is_empty()
+                            && expected_connection.is_none_or(|id| id == link.connection_id)
+                    })
+                    .map(|link| link.connection_id)
+                    .ok_or_else(denied)
+            })
+            .await
+    }
+
+    pub(crate) async fn authorize_account_workdir_attachment_read(
+        &self,
+        workspace: &str,
+        source: &VerifiedRuntimeRequestSource,
+        connection_id: &str,
+    ) -> Result<()> {
+        let worker = source.worker_id.as_deref().ok_or_else(denied)?;
+        self.pool()
+            .transact(async |tx| {
+                super::worker_lifecycle::lock_worker_authority(tx, workspace, worker).await?;
+                require_account_workdir_operation(tx, workspace, source, "workdir.attachment.read")
+                    .await?;
+                let worker =
+                    worker_runtime::identity::RuntimeWorkerRef::new(&source.runtime_id, worker);
+                if !super::workdir_links::list_worker_workdir_links_on(tx, workspace, &worker)
+                    .await?
+                    .iter()
+                    .any(|link| link.connection_id == connection_id)
+                {
+                    return Err(denied());
+                }
+                Ok(())
+            })
+            .await
+    }
+}
+
+async fn require_account_workdir_operation(
+    tx: &Transaction<'_>,
+    workspace: &str,
+    source: &VerifiedRuntimeRequestSource,
+    operation: &str,
+) -> Result<()> {
+    let grant = current_account_grant(tx, workspace, source, operation).await?;
+    let config = super::workspace_bootstrap::read_config(tx, workspace).await?;
+    if !crate::server::account_grant_allows_operation(workspace, config, &grant, operation)? {
+        return Err(denied());
+    }
+    Ok(())
+}

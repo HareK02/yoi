@@ -1,7 +1,5 @@
 //! Workdir removal uses the same workflow for both SQL dialects.
 use super::*;
-#[cfg(unix)]
-use crate::hosts::RuntimeWorkingDirectoryResult;
 use crate::workdir_removal::{WorkdirRemovalGuard, WorkdirRemovalIntent};
 
 pub(super) enum WorkdirRemovalStorage<'a> {
@@ -157,7 +155,7 @@ impl workdir_creation_backend::PgWorkdirs {
                 reason,
                 &request.operation_id,
             )?;
-            let provider = SelectedRuntimeRemovalProvider(&self.binding.runtime_id, &self.runtime);
+            let provider = RuntimeRegistry::new(vec![Arc::new(self.runtime)]);
             run_workdir_removal_on(&store, owner, operation, false, &provider, |operation| {
                 store.commit_workdir_removal_removed(operation)
             })
@@ -184,7 +182,7 @@ pub(super) async fn recover_postgres_workdir_removals(
         .await?;
     RemoteWorkerRuntime::run_workdir_on_host(&host, move || {
         let owner = current_workdir_removal_attempt_owner()?;
-        let provider = SelectedRuntimeRemovalProvider(&binding.runtime_id, &runtime);
+        let provider = RuntimeRegistry::new(vec![Arc::new(runtime)]);
         let storage = WorkdirRemovalStorage::Postgres {
             store: &store,
             account: None,
@@ -198,34 +196,4 @@ pub(super) async fn recover_postgres_workdir_removals(
         Ok(())
     })
     .await
-}
-
-#[cfg(unix)]
-struct SelectedRuntimeRemovalProvider<'a>(&'a str, &'a RemoteWorkerRuntime);
-
-#[cfg(unix)]
-impl WorkdirRemovalRuntimeProvider for SelectedRuntimeRemovalProvider<'_> {
-    fn observe_workdir(
-        &self,
-        runtime: &str,
-        id: &str,
-    ) -> std::result::Result<RuntimeWorkingDirectoryResult, RuntimeRegistryError> {
-        if runtime != self.0 {
-            return Err(RuntimeRegistryError::UnknownRuntime(runtime.into()));
-        }
-        Ok(crate::hosts::WorkspaceWorkerRuntime::working_directory(
-            self.1, id,
-        ))
-    }
-
-    fn cleanup_workdir(
-        &self,
-        runtime: &str,
-        id: &str,
-    ) -> std::result::Result<RuntimeWorkingDirectoryResult, RuntimeRegistryError> {
-        if runtime != self.0 {
-            return Err(RuntimeRegistryError::UnknownRuntime(runtime.into()));
-        }
-        Ok(crate::hosts::WorkspaceWorkerRuntime::cleanup_working_directory(self.1, id))
-    }
 }

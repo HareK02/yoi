@@ -177,16 +177,22 @@ impl CatalogLaunch {
                     store: postgres.clone(),
                     signing_materials,
                 };
-                let has_native = creation.is_some();
+                let attachments = creation.as_ref().map(|native| {
+                    Arc::new(postgres_attachment::PostgresAttachmentHost::new(
+                        postgres.clone(),
+                        native,
+                    ))
+                });
                 let create =
                     catalog_worker_create::PostgresWorkerCreate::new(postgres.clone(), creation);
                 create.recover_workdir_removals().await?;
                 let mut create_router = create.router(workspace_routes.clone());
-                if has_native {
+                if let Some(attachments) = attachments {
                     create_router = create_router.merge(
                         super::catalog_hosting_routes::postgres_workdir_authorization_router(
                             postgres.clone(),
                             listen,
+                            attachments,
                         ),
                     );
                 }

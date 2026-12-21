@@ -279,3 +279,29 @@ impl PostgresCatalog {
             .await
     }
 }
+
+impl PostgresCatalog {
+    pub(crate) async fn require_self_workdir_repository_without_ssh(
+        &self,
+        workspace: &str,
+        source: &crate::worker_source::VerifiedRuntimeRequestSource,
+        repository: &str,
+    ) -> Result<()> {
+        self.pool().transact(async |tx| {
+            super::worker_ticket::current_catalog_worker_allocation(tx, workspace, source).await?;
+            let row = tx.query_opt(
+                "SELECT source_kind FROM repositories WHERE workspace_id=$1 AND repository_id=$2 FOR SHARE",
+                &[&workspace, &repository],
+            ).await.map_err(unavailable)?.ok_or_else(|| Error::UnknownRepository(repository.to_owned()))?;
+            match row.try_get::<_, &str>(0).map_err(unavailable)? {
+                "local_path" | "file" | "https" => Ok(()),
+                "ssh" => Err(Error::RuntimeOperationFailed {
+                    runtime_id: source.runtime_id.clone(),
+                    code: "working_directory_remote_repository_access_required".into(),
+                    message: "current Repository SSH access authority is unavailable".into(),
+                }),
+                _ => Err(Error::Store("invalid stored Repository source kind".into())),
+            }
+        }).await
+    }
+}

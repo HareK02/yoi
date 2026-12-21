@@ -101,7 +101,7 @@ impl PostgresCatalog {
         workdir: &str,
     ) -> Result<Option<WorkdirRegistryRecord>> {
         self.pool()
-            .transact(async |tx| load_repository_workdir(tx, workspace, workdir).await)
+            .transact(async |tx| super::workdir::load_registry(tx, workspace, workdir).await)
             .await
     }
 
