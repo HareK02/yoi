@@ -84,6 +84,92 @@ enum CatalogBackend {
     },
 }
 
+pub(super) enum CatalogServices {
+    Workspace(WorkspaceServerApi),
+    #[cfg(unix)]
+    Postgres(Option<WorkerObservationTask>),
+}
+
+#[cfg(unix)]
+pub(super) struct WorkerObservationTask {
+    stop: tokio::sync::oneshot::Sender<()>,
+    task: tokio::task::JoinHandle<()>,
+}
+
+#[cfg(unix)]
+impl WorkerObservationTask {
+    pub(super) fn start(
+        store: Arc<crate::worker_source::PostgresCatalog>,
+        binding: WorkspaceRuntimeBinding,
+        source: RemoteRuntimeConfig,
+    ) -> Result<(Self, tokio::sync::watch::Receiver<bool>)> {
+        use crate::runtime_subscription::{BrokerSubscriptionEvent, RuntimeSubscriptionBroker};
+        use protocol::subscription::{EventSubscriptionSelector, SubscriptionSnapshot};
+
+        let broker = RuntimeSubscriptionBroker::new(&binding.workspace_id);
+        broker.register_remote_runtime(source);
+        let mut subscription = broker
+            .subscribe(
+                &binding.runtime_id,
+                EventSubscriptionSelector::RuntimeWorkers,
+            )
+            .map_err(|error| Error::Config(format!("Worker observation subscription: {error}")))?;
+        let (stop, mut stopped) = tokio::sync::oneshot::channel();
+        let (ready, status) = tokio::sync::watch::channel(false);
+        let task = tokio::spawn(async move {
+            // Only this consumer writes samples for the selected binding. Stop
+            // between transactions, not by cancelling a possibly committed write.
+            loop {
+                let event = tokio::select! {
+                    biased;
+                    _ = &mut stopped => break,
+                    event = subscription.recv() => match event {
+                        Some(event) => event,
+                        None => break,
+                    },
+                };
+                if matches!(
+                    event,
+                    BrokerSubscriptionEvent::Disconnected { .. }
+                        | BrokerSubscriptionEvent::Rejected { .. }
+                        | BrokerSubscriptionEvent::Closed { .. }
+                ) {
+                    ready.send_replace(false);
+                }
+                let snapshot = matches!(
+                    event,
+                    BrokerSubscriptionEvent::Snapshot {
+                        snapshot: SubscriptionSnapshot::Workers { .. },
+                        ..
+                    }
+                );
+                if let Err(error) = store
+                    .apply_worker_registry_observation_event(&binding, event)
+                    .await
+                {
+                    // Do not replay an observation after an unconfirmed commit.
+                    ready.send_replace(false);
+                    tracing::warn!(%error, "PostgreSQL Worker observation stopped");
+                    break;
+                }
+                if snapshot {
+                    ready.send_replace(true);
+                }
+            }
+            ready.send_replace(false);
+            broker.unregister_runtime(&binding.runtime_id);
+        });
+        Ok((Self { stop, task }, status))
+    }
+
+    async fn shutdown(self) -> Result<()> {
+        let _ = self.stop.send(());
+        self.task
+            .await
+            .map_err(|error| Error::Store(format!("Worker observation task failed: {error}")))
+    }
+}
+
 impl CatalogLaunch {
     pub fn workspace(template: ServerConfig, store: Arc<dyn ControlPlaneStore>) -> Self {
         Self(CatalogBackend::Workspace {
@@ -108,7 +194,7 @@ impl CatalogLaunch {
     pub(super) async fn prepare(
         self,
         _listen: Option<std::net::SocketAddr>,
-    ) -> Result<(Router, Option<WorkspaceServerApi>)> {
+    ) -> Result<(Router, CatalogServices)> {
         let store = match &self.0 {
             CatalogBackend::Workspace { store, .. } => CatalogStore::Current(store.clone()),
             #[cfg(unix)]
@@ -140,7 +226,10 @@ impl CatalogLaunch {
                 api.preload_workspaces(&workspaces).await?;
                 let operations = CatalogStore::Current(api.store.clone()).deletions().await?;
                 api.resume_workspace_deletions(operations).await;
-                Ok((workspace_server_router(api.clone()), Some(api)))
+                Ok((
+                    workspace_server_router(api.clone()),
+                    CatalogServices::Workspace(api),
+                ))
             }
             #[cfg(unix)]
             CatalogBackend::Postgres {
@@ -161,13 +250,14 @@ impl CatalogLaunch {
                 let listen = _listen.ok_or_else(|| {
                     Error::Config("PostgreSQL catalog requires a listening address".into())
                 })?;
-                let creation = match (sources.as_slice(), isolated_runtime) {
-                    ([], None) => None,
+                let (creation, observation_source) = match (sources.as_slice(), isolated_runtime) {
+                    ([], None) => (None, None),
                     ([source], Some(endpoint)) if endpoint.ip().is_loopback() && endpoint.port() != 0
                         && source.base_url == format!("http://{endpoint}") => {
-                        Some(verify_isolated_runtime(
+                        let (runtime, source) = verify_isolated_runtime(
                             &postgres, &signing_materials, listen, source.clone(),
-                        ).await?)
+                        ).await?;
+                        (Some(runtime), Some(source))
                     }
                     _ => return Err(Error::Config(
                         "PostgreSQL Workspace Runtime startup is not available for this binding configuration".into(),
@@ -183,9 +273,12 @@ impl CatalogLaunch {
                         native,
                     ))
                 });
-                let create =
+                let mut create =
                     catalog_worker_create::PostgresWorkerCreate::new(postgres.clone(), creation);
                 create.recover_workdir_removals().await?;
+                let observation_task = observation_source
+                    .map(|source| create.start_worker_observations(source))
+                    .transpose()?;
                 let mut create_router = create.router(workspace_routes.clone());
                 if let Some(attachments) = attachments {
                     create_router = create_router.merge(
@@ -214,7 +307,7 @@ impl CatalogLaunch {
                                 postgres, listen,
                             ),
                         ),
-                    None,
+                    CatalogServices::Postgres(observation_task),
                 ))
             }
         }
@@ -231,14 +324,17 @@ impl CatalogLaunch {
                 "isolated PostgreSQL catalog requires a loopback listener".into(),
             ));
         }
-        let (router, api) = self.prepare(Some(address)).await?;
+        let (router, services) = self.prepare(Some(address)).await?;
         eprintln!("yoi-server: catalog listening on http://{address}");
         let result = axum::serve(listener, router)
             .with_graceful_shutdown(shutdown)
             .await;
-        let storage_result = match api {
-            Some(api) => api.shutdown_feature_storage().await,
-            None => Ok(()),
+        let storage_result = match services {
+            CatalogServices::Workspace(api) => api.shutdown_feature_storage().await,
+            #[cfg(unix)]
+            CatalogServices::Postgres(Some(task)) => task.shutdown().await,
+            #[cfg(unix)]
+            CatalogServices::Postgres(None) => Ok(()),
         };
         result?;
         storage_result
@@ -254,7 +350,10 @@ async fn verify_isolated_runtime(
     materials: &Arc<dyn WorkspaceSigningMaterialStore>,
     listen: std::net::SocketAddr,
     mut source: RemoteRuntimeConfig,
-) -> Result<catalog_worker_create::VerifiedWorkerRuntime> {
+) -> Result<(
+    catalog_worker_create::VerifiedWorkerRuntime,
+    RemoteRuntimeConfig,
+)> {
     let workspace = source.workspace_id.clone().ok_or_else(|| {
         Error::Config("PostgreSQL Runtime source has no Workspace binding".into())
     })?;
@@ -274,7 +373,7 @@ async fn verify_isolated_runtime(
         binding.clone(),
     ));
     let expected_runtime = source.runtime_id.clone();
-    let runtime = RemoteWorkerRuntime::new(source, workspace, backend_url.clone())
+    let runtime = RemoteWorkerRuntime::new(source.clone(), workspace, backend_url.clone())
         .map_err(|error| error.into_error())?;
     let ping = runtime.ping_postgres().await.map_err(|diagnostic| {
         Error::Config(format!(
@@ -287,9 +386,12 @@ async fn verify_isolated_runtime(
             "PostgreSQL Runtime startup identity mismatch".into(),
         ));
     }
-    Ok(catalog_worker_create::VerifiedWorkerRuntime {
-        binding,
-        runtime,
-        base_url: backend_url,
-    })
+    Ok((
+        catalog_worker_create::VerifiedWorkerRuntime {
+            binding,
+            runtime,
+            base_url: backend_url,
+        },
+        source,
+    ))
 }

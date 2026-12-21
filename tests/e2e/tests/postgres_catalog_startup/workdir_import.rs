@@ -48,18 +48,22 @@ use super::{
 const RUNTIME: &str = "legacy-workdir-import-runtime";
 const REPO: &str = "private-workdir-import-repository";
 const SELECTOR: &str = "refs/heads/main";
+const WORKER_NAME: &str = "legacy-workdir-worker";
 const REVOKE: &str = "legacy-workdir-fixture-revoke";
 const REMOVE: &str = "legacy-workdir-fixture-remove";
 const UNCERTAIN_REMOVE: &str = "legacy-workdir-fixture-uncertain-remove";
 const MARKER: &str = "private-fixture.txt";
 const CONTENTS: &[u8] = b"Isolated Workdir archive fixture\n";
-const TABLES: [&str; 6] = [
+const TABLES: [&str; 9] = [
     "workdir_registry",
     "worker_workdir_links",
     "worker_workdir_attachment_reservations",
     "workdir_create_operations",
     "managed_worker_workdir_operations",
     "workdir_removal_operations",
+    "worker_registry_observations",
+    "core_worker_execution_grants",
+    "core_worker_grant_revocations",
 ];
 
 fn git(path: &Path, args: &[&str]) -> String {
@@ -513,7 +517,7 @@ async fn check_inventory(
     worker: Option<&str>,
     commit: &str,
     source: bool,
-) {
+) -> [Value; 3] {
     let collection = api.collection();
     let list = reply(
         api.http.get(&collection).bearer_auth(api.owner_token),
@@ -524,11 +528,12 @@ async fn check_inventory(
     assert_eq!(list["workspace_id"], api.workspace);
     let items = list["items"].as_array().unwrap();
     assert_eq!(items.len(), 3);
-    for (id, occupied) in [
-        (&ids.occupied, true),
-        (&ids.released, false),
-        (&ids.uncertain, false),
-    ] {
+    let occupancy = [
+        (&ids.occupied, worker),
+        (&ids.released, None),
+        (&ids.uncertain, None),
+    ]
+    .map(|(id, occupant)| {
         let item = items
             .iter()
             .find(|item| item["working_directory_id"] == id.as_str())
@@ -536,14 +541,17 @@ async fn check_inventory(
         assert_eq!(item["source"]["repository_key"], REPO);
         assert_eq!(item["creation_selector"], SELECTOR);
         assert_eq!(item["creation_ref"], commit);
-        if let Some(worker) = worker.filter(|_| occupied) {
-            assert_eq!(item["occupied_by"]["runtime_id"], RUNTIME);
-            assert_eq!(item["occupied_by"]["worker_id"], worker);
-            assert!(item["occupied_by"]["linked_at"].is_string());
+        let occupied_by = &item["occupied_by"];
+        if let Some(worker) = occupant {
+            assert_eq!(occupied_by["runtime_id"], RUNTIME);
+            assert_eq!(occupied_by["worker_id"], worker);
+            assert_eq!(occupied_by["display_name"], WORKER_NAME);
+            assert!(occupied_by["linked_at"].is_string());
         } else {
-            assert!(item["occupied_by"].is_null());
+            assert!(occupied_by.is_null(), "{id} must be unoccupied");
         }
-    }
+        occupied_by.clone()
+    });
     if source {
         reply(
             api.http
@@ -567,6 +575,40 @@ async fn check_inventory(
             .unwrap();
         assert_eq!(denied.status(), StatusCode::FORBIDDEN);
     }
+    occupancy
+}
+
+async fn check_historical_worker(api: &LegacyApi<'_>, worker: &str, stage: &str) {
+    let list = reply(
+        api.http
+            .get(format!("{}/api/w/{}/workers", api.origin, api.workspace))
+            .bearer_auth(api.owner_token),
+        StatusCode::OK,
+        stage,
+    )
+    .await;
+    assert_eq!(list["workspace_id"], api.workspace);
+    let [item] = list["items"].as_array().unwrap().as_slice() else {
+        panic!("{stage}: expected one historical Worker");
+    };
+    assert_eq!(item["runtime_id"], RUNTIME);
+    assert_eq!(item["worker_id"], worker);
+    assert_eq!(item["display_name"], WORKER_NAME);
+    assert_eq!(item["state"], "unavailable");
+    assert_eq!(item["availability"], "unavailable");
+    // The last lifecycle may still be carried as history, but must not supply
+    // current Worker state, controls, or a restore fence.
+    for field in [
+        "worker_state",
+        "controls",
+        "restore_observation_token",
+        "workdir_attachments",
+    ] {
+        assert!(
+            item.get(field).is_none(),
+            "{stage}: historical Worker exposed {field}"
+        );
+    }
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -575,7 +617,7 @@ async fn product_sqlite_workdir_operations_survive_postgres_restart() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn product_sqlite_workdir_links_with_unported_worker_observations_stop_before_admission() {
+async fn product_sqlite_workdir_attach_detach_and_worker_observation_survive_postgres_restart() {
     exercise_legacy_workdirs(true).await;
 }
 
@@ -679,7 +721,7 @@ async fn exercise_legacy_workdirs(with_worker: bool) {
     }
 
     let worker_links = if with_worker {
-        let worker = api.create_worker("legacy-workdir-worker").await;
+        let worker = api.create_worker(WORKER_NAME).await;
         let path = api.attachment_path();
         let released_connection = api
             .attach(&runtime, &worker, &ids.released, "released")
@@ -700,6 +742,8 @@ async fn exercise_legacy_workdirs(with_worker: bool) {
         )
         .await;
         assert_eq!(detached["attached"], false);
+        assert_eq!(detached["working_directory_id"], ids.released);
+        assert_eq!(detached["alias"], "released");
         assert_eq!(detached["connection_id"], released_connection);
         let occupied_connection = api
             .attach(&runtime, &worker, &ids.occupied, "occupied")
@@ -765,7 +809,7 @@ async fn exercise_legacy_workdirs(with_worker: bool) {
         response.status()
     );
     assert!(!runtime.checkout_root.join(&ids.uncertain).exists());
-    check_inventory(&api, &ids, worker, &commit, true).await;
+    let source_occupancy = check_inventory(&api, &ids, worker, &commit, true).await;
     old.fence(false).await;
     Connection::open(&source_db)
         .unwrap()
@@ -784,13 +828,6 @@ async fn exercise_legacy_workdirs(with_worker: bool) {
             store
                 .revoke_core_worker_execution_grant(workspace, account, &grant.grant_id, REVOKE)
                 .unwrap();
-            let revoked: bool = checked_sqlite(&source_db).query_row(
-                "SELECT g.revoked=1 AND EXISTS(SELECT 1 FROM core_worker_grant_revocations r
-                       WHERE r.workspace_id=g.workspace_id AND r.grant_id=g.grant_id AND r.operation_key=?3)
-                 FROM core_worker_execution_grants g WHERE g.workspace_id=?1 AND g.grant_id=?2",
-                rusqlite::params![workspace, grant.grant_id, REVOKE], |row| row.get(0),
-            ).unwrap();
-            assert!(revoked);
             assert!(matches!(
                 store.reserve_worker_workdir_attachment(
                     workspace,
@@ -820,18 +857,47 @@ async fn exercise_legacy_workdirs(with_worker: bool) {
             .all(|row| row["state"] == "succeeded")
     );
     let links = &observed["worker_workdir_links"];
+    let observations = &observed["worker_registry_observations"];
+    let grants = &observed["core_worker_execution_grants"];
+    let revocations = &observed["core_worker_grant_revocations"];
     assert_eq!(links.len(), if with_worker { 2 } else { 0 });
+    for rows in [observations, grants, revocations] {
+        assert_eq!(rows.len(), if with_worker { 1 } else { 0 });
+    }
     if let Some((worker, released_connection, occupied_connection)) = &worker_links {
-        for (id, connection, active) in [
-            (&ids.occupied, &occupied_connection, true),
-            (&ids.released, &released_connection, false),
+        let observation = &observations[0];
+        assert_eq!(observation["workspace_id"], workspace);
+        assert_eq!(observation["runtime_id"], RUNTIME);
+        assert_eq!(observation["worker_id"], worker.as_str());
+        assert!(observation["observed_at"].is_string());
+        // Shutdown may leave the observation unavailable; preserve exactly the
+        // saved availability, timestamp and any retained payload, not a live view.
+        if observation["availability"] == "observed" {
+            assert!(observation["worker_json"].is_string());
+        }
+        let grant = &grants[0];
+        assert_eq!(grant["workspace_id"], workspace);
+        assert_eq!(grant["runtime_id"], RUNTIME);
+        assert_eq!(grant["worker_id"], worker.as_str());
+        assert_eq!(grant["revoked"], 1);
+        let revocation = &revocations[0];
+        assert_eq!(revocation["workspace_id"], workspace);
+        assert_eq!(revocation["grant_id"], grant["grant_id"]);
+        assert_eq!(revocation["actor_account_id"], account);
+        assert_eq!(revocation["operation_key"], REVOKE);
+        for (id, connection, alias, active) in [
+            (&ids.occupied, occupied_connection, "occupied", true),
+            (&ids.released, released_connection, "released", false),
         ] {
             let row = links
                 .iter()
                 .find(|row| row["connection_id"] == connection.as_str())
                 .unwrap();
+            assert_eq!(row["workspace_id"], workspace);
+            assert_eq!(row["runtime_id"], RUNTIME);
             assert_eq!(row["worker_id"], worker.as_str());
             assert_eq!(row["workdir_id"], id.as_str());
+            assert_eq!(row["alias"], alias);
             assert_eq!(row["unlinked_at"].is_null(), active);
             assert!(row["capabilities"].is_string());
         }
@@ -870,74 +936,58 @@ async fn exercise_legacy_workdirs(with_worker: bool) {
     let preserved_archive = sqlite_snapshot(&backup);
     assert!(
         preserved_archive == observed,
-        "SQLite archive changed Workdir evidence"
+        "SQLite backup changed Workdir or Worker evidence"
     );
     let digest = Sha256::digest(fs::read(&backup).unwrap());
     let mut cluster = PgFixture::start().await;
     let pg = cluster.config();
-    let import = PostgresCatalog::import_synthetic_sqlite_workspace(&backup, endpoint(&pg)).await;
-    if with_worker {
-        let error =
-            import.expect_err("an archive with Worker observations must not be partially imported");
-        assert!(
-            error
-                .to_string()
-                .contains("unsupported nonempty SQLite table: worker_registry_observations"),
-            "{error}"
-        );
-        let (db, connection) = pg.connect(NoTls).await.unwrap();
-        let driver = tokio::spawn(connection);
-        assert!(
-            db.query_one("SELECT to_regnamespace('yoi_catalog') IS NULL", &[])
-                .await
-                .unwrap()
-                .get::<_, bool>(0)
-        );
-        drop(db);
-        driver.await.unwrap().unwrap();
-    } else {
-        import.unwrap();
-        PostgresCatalog::verify_synthetic_sqlite_workspace(&backup, endpoint(&pg))
-            .await
-            .unwrap();
-        compare_catalog(&pg, &preserved_archive, workspace, "before admission").await;
-        let config = product.config("workdir-import.toml", &pg, CATALOG_ID);
-        for stage in ["after first startup", "after restart"] {
-            let server = Listener::ready(product.serve(&config, false), &http).await;
-            let api = LegacyApi {
-                http: &http,
-                origin: &server.url,
-                workspace,
-                owner_token: token,
-            };
-            check_inventory(&api, &ids, None, &commit, false).await;
-            // The proof is freshly issued for this audience, not a replay of one
-            // from SQLite. It cannot make the archived Runtime/Worker live again.
-            let response = signed(
-                &http,
-                &server.url,
-                workspace,
-                &runtime.identity,
-                "unregistered-synthetic-worker",
-                Method::GET,
-                &format!("/api/w/{workspace}/tickets/T-1/parent"),
-                None,
-            )
-            .send()
-            .await
-            .unwrap();
-            assert_eq!(
-                response.status(),
-                StatusCode::UNAUTHORIZED,
-                "{stage}: old Runtime key"
-            );
-            compare_catalog(&pg, &preserved_archive, workspace, stage).await;
-            server.fence(false).await;
-            assert!(
-                runtime.runtime_requests.lock().unwrap().as_slice() == runtime_requests.as_slice(),
-                "{stage}: Server contacted the quarantined Runtime"
-            );
+    PostgresCatalog::import_synthetic_sqlite_workspace(&backup, endpoint(&pg))
+        .await
+        .unwrap();
+    PostgresCatalog::verify_synthetic_sqlite_workspace(&backup, endpoint(&pg))
+        .await
+        .unwrap();
+    compare_catalog(&pg, &preserved_archive, workspace, "before admission").await;
+    let config = product.config("workdir-import.toml", &pg, CATALOG_ID);
+    for stage in ["after first startup", "after restart"] {
+        let server = Listener::ready(product.serve(&config, false), &http).await;
+        let api = LegacyApi {
+            http: &http,
+            origin: &server.url,
+            workspace,
+            owner_token: token,
+        };
+        let occupancy = check_inventory(&api, &ids, worker, &commit, false).await;
+        assert_eq!(occupancy, source_occupancy, "{stage}: Workdir occupancy");
+        if let Some(worker) = worker {
+            check_historical_worker(&api, worker, stage).await;
         }
+        // Freshly issued for this audience, not a replay from SQLite. The
+        // archived Runtime key cannot authenticate even for its actual Worker.
+        let response = signed(
+            &http,
+            &server.url,
+            workspace,
+            &runtime.identity,
+            worker.unwrap_or("unregistered-synthetic-worker"),
+            Method::GET,
+            &format!("/api/w/{workspace}/tickets/T-1/parent"),
+            None,
+        )
+        .send()
+        .await
+        .unwrap();
+        assert_eq!(
+            response.status(),
+            StatusCode::UNAUTHORIZED,
+            "{stage}: old Runtime key"
+        );
+        compare_catalog(&pg, &preserved_archive, workspace, stage).await;
+        server.fence(false).await;
+        assert!(
+            runtime.runtime_requests.lock().unwrap().as_slice() == runtime_requests.as_slice(),
+            "{stage}: Server contacted the quarantined Runtime"
+        );
     }
     assert!(
         runtime.runtime_requests.lock().unwrap().as_slice() == runtime_requests.as_slice(),

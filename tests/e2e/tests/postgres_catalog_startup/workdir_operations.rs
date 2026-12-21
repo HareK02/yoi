@@ -1046,6 +1046,35 @@ async fn request_fixture_removal(
     response
 }
 
+// Exercise the product's real RuntimeWorkers subscription and the ordinary
+// Workspace list. Only the read is repeated while awaiting a fresh snapshot.
+async fn assert_current_worker_observation(fixture: &WorkerProduct, base: &str, worker_id: &str) {
+    tokio::time::timeout(WAIT, async {
+        loop {
+            let list = response_json(
+                fixture
+                    .http
+                    .get(format!("{base}/workers"))
+                    .bearer_auth(fixture_owner(fixture)),
+                StatusCode::OK,
+                "read Worker observation through the catalog",
+            )
+            .await;
+            if list["items"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|item| item["worker_id"] == worker_id && item["availability"] == "observed")
+            {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("selected Runtime did not provide a current Worker observation");
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn product_postgres_worker_reads_startup_workdir_and_rechecks_grant_after_restart() {
     let (fixture, model, workdirs, base) = workdir_tool_fixture().await;
@@ -1063,6 +1092,7 @@ async fn product_postgres_worker_reads_startup_workdir_and_rechecks_grant_after_
     .await;
     let worker_id = worker.worker_id.to_string();
     let connection = worker_workdir_connection(&fixture, &id, &worker_id).await;
+    assert_current_worker_observation(&fixture, &base, &worker_id).await;
     assert_worker_read(&model, &fixture, &worker, "startup-read-before-restart").await;
     let detail = format!("{base}/working-directories/{id}");
     let retained = request_fixture_removal(&fixture, &detail, "remove-startup-occupied", &id).await;
@@ -1082,6 +1112,7 @@ async fn product_postgres_worker_reads_startup_workdir_and_rechecks_grant_after_
         worker_workdir_connection(&fixture, &id, &worker_id).await,
         connection
     );
+    assert_current_worker_observation(&fixture, &base, &worker_id).await;
     assert_worker_read(&model, &fixture, &worker, "startup-read-after-restart").await;
 
     // This isolated catalog doesn't expose grant revocation. Change exactly

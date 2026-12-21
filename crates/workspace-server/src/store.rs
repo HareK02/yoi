@@ -12513,46 +12513,14 @@ fn read_worker_registry_projection(
         )
         .optional()?;
     let observation = observation
-        .map(|(availability, worker_json, observed_at)| -> Result<_> {
-            let availability = match availability.as_str() {
-                "observed" => SubscriptionWorkerAvailability::Observed,
-                "unavailable" => SubscriptionWorkerAvailability::Unavailable,
-                other => {
-                    return Err(Error::InvalidInput(format!(
-                        "invalid Worker observation availability `{other}`"
-                    )));
-                }
-            };
-            let mut observed_worker: SubscriptionWorker = if let Some(worker_json) = worker_json {
-                serde_json::from_str(&worker_json).map_err(|error| {
-                    Error::InvalidInput(format!("invalid stored Worker observation: {error}"))
-                })?
-            } else {
-                SubscriptionWorker {
-                    lifecycle: None,
-                    restore_observation_token: None,
-                    worker_id: SubscriptionWorkerId::new(worker.worker_id.to_string())
-                        .map_err(|error| Error::InvalidInput(error.to_string()))?,
-                    runtime_id: Some(worker.runtime_id.to_string()),
-                    resource_key: resource_key.clone(),
-                    availability,
-                    state: protocol::subscription::SubscriptionWorkerState::Stopped,
-                    worker_state: None,
-                    has_running_internal_workers: false,
-                    workspace_id: Some(workspace_id.to_string()),
-                    display_name: Some(registry.display_name.clone()),
-                    profile: registry.profile.clone(),
-                    job: None,
-                    workdir_attachments: Vec::new(),
-                }
-            };
-            observed_worker.availability = availability;
-            observed_worker.resource_key = resource_key.clone();
-            Ok(WorkerRegistryObservationRecord {
-                worker: observed_worker,
-                availability,
+        .map(|(availability, worker_json, observed_at)| {
+            decode_worker_observation(
+                &registry,
+                resource_key.as_deref(),
+                &availability,
+                worker_json,
                 observed_at,
-            })
+            )
         })
         .transpose()?;
     let job = conn
@@ -12577,6 +12545,56 @@ fn read_worker_registry_projection(
         observation,
         job,
     }))
+}
+
+pub(crate) fn decode_worker_observation(
+    registry: &WorkerRegistryRecord,
+    resource_key: Option<&str>,
+    availability: &str,
+    worker_json: Option<String>,
+    observed_at: String,
+) -> Result<WorkerRegistryObservationRecord> {
+    let worker = &registry.worker;
+    let workspace_id = &registry.workspace_id;
+    let availability = match availability {
+        "observed" => SubscriptionWorkerAvailability::Observed,
+        "unavailable" => SubscriptionWorkerAvailability::Unavailable,
+        other => {
+            return Err(Error::InvalidInput(format!(
+                "invalid Worker observation availability `{other}`"
+            )));
+        }
+    };
+    let mut observed_worker: SubscriptionWorker = if let Some(worker_json) = worker_json {
+        serde_json::from_str(&worker_json).map_err(|error| {
+            Error::InvalidInput(format!("invalid stored Worker observation: {error}"))
+        })?
+    } else {
+        SubscriptionWorker {
+            lifecycle: None,
+            restore_observation_token: None,
+            worker_id: SubscriptionWorkerId::new(worker.worker_id.to_string())
+                .map_err(|error| Error::InvalidInput(error.to_string()))?,
+            runtime_id: Some(worker.runtime_id.to_string()),
+            resource_key: resource_key.map(str::to_owned),
+            availability,
+            state: protocol::subscription::SubscriptionWorkerState::Stopped,
+            worker_state: None,
+            has_running_internal_workers: false,
+            workspace_id: Some(workspace_id.to_string()),
+            display_name: Some(registry.display_name.clone()),
+            profile: registry.profile.clone(),
+            job: None,
+            workdir_attachments: Vec::new(),
+        }
+    };
+    observed_worker.availability = availability;
+    observed_worker.resource_key = resource_key.map(str::to_owned);
+    Ok(WorkerRegistryObservationRecord {
+        worker: observed_worker,
+        availability,
+        observed_at,
+    })
 }
 
 fn worker_registry_identities_for_runtime(

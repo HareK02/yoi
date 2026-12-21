@@ -130,6 +130,9 @@ const TABLES: &[Table] = &[
     table!(workspace_resource_key_counters: workspace_id Text, resource_kind Text, next_sequence Int),
     table!(workspace_resource_keys: workspace_id Text, resource_kind Text, resource_id Text, sequence Int, resource_key Text, allocated_at Text),
     table!(worker_registry: workspace_id Text, runtime_id Text, worker_id Text, display_name Text, profile Text, retention_state Text, transcript_ref Text, session_ref Text, summary_ref Text, diagnostics_ref Text, created_at Text, updated_at Text),
+    // Availability and the previous observed JSON are independent saved facts.
+    // The canonical Worker registry, grants and Workdir links are not derived from either.
+    table!(worker_registry_observations: workspace_id Text, runtime_id Text, worker_id Text, availability Text, worker_json Text, observed_at Text),
     table!(worker_create_reservations: workspace_id Text, allocation_key Text, worker_id Text, runtime_id Text, create_fingerprint Text, state Text, created_at Text, updated_at Text, request_fingerprint Text, initialization_binding Text, subjektiv_memory_language Text, singleton_key Text, singleton_generation Int, startup_failure_json Text, feature_initialization_json Text),
     table!(worker_singleton_owners: workspace_id Text, singleton_key Text, runtime_id Text, worker_id Text, generation Int, created_at Text, updated_at Text),
     table!(core_worker_execution_grants: workspace_id Text, grant_id Text, creation_operation_id Text, runtime_id Text, worker_id Text, grant_json Text, policy_id Text, policy_authorization_key Text, revoked Flag),
