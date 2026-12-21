@@ -22731,107 +22731,181 @@ async fn scoped_execute_current_worker_workdir_operation(
         ..Default::default()
     };
     // Bound the diagnostic task-local frame without moving execution to another task.
-    let result = workdir::diagnostic::scope(reference, Box::pin(async {
-    context.stage = "workspace_scope";
-    validate_workspace_scope(&api, &path.workspace_id)?;
-    context.stage = "worker_identity";
-    let stage_api = api.clone();
-    let worker = api.host_executors.host()?.run(move || {
-        current_worker_identity(&stage_api, &path.workspace_id, &headers)
-    }).await?;
-    context.runtime_id_hash = Some(crate::worker_source::diagnostic_id_hash(&worker.runtime_id));
-    context.worker_id_hash = Some(crate::worker_source::diagnostic_id_hash(&worker.worker_id));
-    let target_workdir = request.target_workdir;
-    let expected_connection_id = request.expected_connection_id;
-    context.stage = "attachment_validation";
-    let permission_link = validated_current_worker_attachment_async(&api, &worker, &target_workdir, None).await?;
-    require_workdir_connection(&permission_link, &expected_connection_id)?;
-    context.workdir_id_hash = Some(crate::worker_source::diagnostic_id_hash(&permission_link.workdir_id));
-    context.stage = "operation_authorization";
-    workdir_authorization::authorize(&api, &worker, &permission_link, &request.operation)?;
-    let result = match request.operation {
-        WorkdirSessionOperation::CommandStart(command) => {
-            let session_lock = current_worker_session_lock(&api, &worker);
-            let _session_guard = Arc::new(session_lock.lock_owned().await);
+    let result = workdir::diagnostic::scope(
+        reference,
+        Box::pin(async {
+            context.stage = "workspace_scope";
+            validate_workspace_scope(&api, &path.workspace_id)?;
+            context.stage = "worker_identity";
+            let stage_api = api.clone();
+            let worker = api
+                .host_executors
+                .host()?
+                .run(move || current_worker_identity(&stage_api, &path.workspace_id, &headers))
+                .await?;
+            context.runtime_id_hash =
+                Some(crate::worker_source::diagnostic_id_hash(&worker.runtime_id));
+            context.worker_id_hash =
+                Some(crate::worker_source::diagnostic_id_hash(&worker.worker_id));
+            let target_workdir = request.target_workdir;
+            let expected_connection_id = request.expected_connection_id;
             context.stage = "attachment_validation";
-            let link = validated_current_worker_attachment_async(
-                &api, &worker, &target_workdir, Some(&_session_guard),
-            ).await?;
-            require_workdir_connection(&link, &expected_connection_id)?;
-            context.workdir_id_hash = Some(crate::worker_source::diagnostic_id_hash(&link.workdir_id));
-            require_workdir_command_capacity(&api.workdir_sessions, &worker)?;
-            context.stage = "session_open";
-            let source = open_current_worker_workdir_session_locked(&api, &worker, &link, &_session_guard).await?;
-            context.stage = "provider_dispatch";
-            let handle = start_registered_workdir_command(&api.workdir_sessions, &worker, &target_workdir, &source, command).await?;
-            WorkdirSessionOperationResult::CommandStart(handle)
-        }
-        WorkdirSessionOperation::CommandStatus(external_handle) => {
-            let (session, provider_handle) =
-                current_worker_command_session(&api, &worker, &target_workdir, &expected_connection_id, &external_handle, &mut context).await?;
-            session
-                .command_status(provider_handle)
-                .await
-                .map(WorkdirSessionOperationResult::CommandStatus)
-                .map_err(workdir_operation_transport_error)?
-        }
-        WorkdirSessionOperation::CommandOutput(mut output) => {
-            let external_handle = output.handle.clone();
-            let (session, provider_handle) =
-                current_worker_command_session(&api, &worker, &target_workdir, &expected_connection_id, &external_handle, &mut context).await?;
-            output.handle = provider_handle;
-            let page = session.command_output(output).await.map_err(workdir_operation_transport_error)?;
-            if page.terminal.is_some() {
-                // Extraction through close/restoration shares the cleanup fence.
-                let session_lock = current_worker_session_lock(&api, &worker);
-                let _session_guard = session_lock.lock_owned().await;
-                retire_terminal_workdir_command(&api.workdir_sessions, &worker, &external_handle).await;
-            }
-            WorkdirSessionOperationResult::CommandOutput(page)
-        }
-        WorkdirSessionOperation::CommandCancel(external_handle) => {
-            let (session, provider_handle) =
-                current_worker_command_session(&api, &worker, &target_workdir, &expected_connection_id, &external_handle, &mut context).await?;
-            session
-                .cancel_command(provider_handle)
-                .await
-                .map(|()| WorkdirSessionOperationResult::CommandCancel)
-                .map_err(workdir_operation_transport_error)?
-        }
-        operation @ (WorkdirSessionOperation::AuthorizeScope(_)
-        | WorkdirSessionOperation::ScopeRulesOverlap(_)
-        | WorkdirSessionOperation::CheckoutObserve(_)
-        | WorkdirSessionOperation::CheckoutExecute(_)
-        | WorkdirSessionOperation::CheckoutSearch(_)
-        | WorkdirSessionOperation::Stat(_)
-        | WorkdirSessionOperation::FilesystemCapacity(_)
-        | WorkdirSessionOperation::CheckedFilesystemCapacity(_)
-        | WorkdirSessionOperation::Read(_)
-        | WorkdirSessionOperation::ReadBytes(_)
-        | WorkdirSessionOperation::Write(_)
-        | WorkdirSessionOperation::Edit(_)
-        | WorkdirSessionOperation::List(_)
-        | WorkdirSessionOperation::Glob(_)
-        | WorkdirSessionOperation::Grep(_)) => {
-            let session_lock = current_worker_session_lock(&api, &worker);
-            let _session_guard = Arc::new(session_lock.lock_owned().await);
-            context.stage = "attachment_validation";
-            let link = validated_current_worker_attachment_async(
-                &api, &worker, &target_workdir, Some(&_session_guard),
-            ).await?;
-            require_workdir_connection(&link, &expected_connection_id)?;
-            context.workdir_id_hash = Some(crate::worker_source::diagnostic_id_hash(&link.workdir_id));
-            context.stage = "session_open";
-            let source = open_current_worker_workdir_session_locked(&api, &worker, &link, &_session_guard).await?;
-            context.stage = "provider_dispatch";
-            let source = worker::authorized_workdir::authorized_workdir_session(source, subject_authorization::bind_operation_client(&api, &worker), link.workdir_id.clone());
-            execute_workdir_session_operation(&source, operation)
-                .await
-                .map_err(workdir_operation_transport_error)?
-        }
-    };
-    Ok(Json(result))
-    })).await;
+            let permission_link =
+                validated_current_worker_attachment_async(&api, &worker, &target_workdir, None)
+                    .await?;
+            require_workdir_connection(&permission_link, &expected_connection_id)?;
+            context.workdir_id_hash = Some(crate::worker_source::diagnostic_id_hash(
+                &permission_link.workdir_id,
+            ));
+            context.stage = "operation_authorization";
+            workdir_authorization::authorize(&api, &worker, &permission_link, &request.operation)?;
+            let result = match request.operation {
+                WorkdirSessionOperation::CommandStart(command) => {
+                    let session_lock = current_worker_session_lock(&api, &worker);
+                    let _session_guard = Arc::new(session_lock.lock_owned().await);
+                    context.stage = "attachment_validation";
+                    let link = validated_current_worker_attachment_async(
+                        &api,
+                        &worker,
+                        &target_workdir,
+                        Some(&_session_guard),
+                    )
+                    .await?;
+                    require_workdir_connection(&link, &expected_connection_id)?;
+                    context.workdir_id_hash =
+                        Some(crate::worker_source::diagnostic_id_hash(&link.workdir_id));
+                    require_workdir_command_capacity(&api.workdir_sessions, &worker)?;
+                    context.stage = "session_open";
+                    let source = open_current_worker_workdir_session_locked(
+                        &api,
+                        &worker,
+                        &link,
+                        &_session_guard,
+                    )
+                    .await?;
+                    context.stage = "provider_dispatch";
+                    let handle = start_registered_workdir_command(
+                        &api.workdir_sessions,
+                        &worker,
+                        &target_workdir,
+                        &source,
+                        command,
+                    )
+                    .await?;
+                    WorkdirSessionOperationResult::CommandStart(handle)
+                }
+                WorkdirSessionOperation::CommandStatus(external_handle) => {
+                    let (session, provider_handle) = current_worker_command_session(
+                        &api,
+                        &worker,
+                        &target_workdir,
+                        &expected_connection_id,
+                        &external_handle,
+                        &mut context,
+                    )
+                    .await?;
+                    session
+                        .command_status(provider_handle)
+                        .await
+                        .map(WorkdirSessionOperationResult::CommandStatus)
+                        .map_err(workdir_operation_transport_error)?
+                }
+                WorkdirSessionOperation::CommandOutput(mut output) => {
+                    let external_handle = output.handle.clone();
+                    let (session, provider_handle) = current_worker_command_session(
+                        &api,
+                        &worker,
+                        &target_workdir,
+                        &expected_connection_id,
+                        &external_handle,
+                        &mut context,
+                    )
+                    .await?;
+                    output.handle = provider_handle;
+                    let page = session
+                        .command_output(output)
+                        .await
+                        .map_err(workdir_operation_transport_error)?;
+                    if page.terminal.is_some() {
+                        // Extraction through close/restoration shares the cleanup fence.
+                        let session_lock = current_worker_session_lock(&api, &worker);
+                        let _session_guard = session_lock.lock_owned().await;
+                        retire_terminal_workdir_command(
+                            &api.workdir_sessions,
+                            &worker,
+                            &external_handle,
+                        )
+                        .await;
+                    }
+                    WorkdirSessionOperationResult::CommandOutput(page)
+                }
+                WorkdirSessionOperation::CommandCancel(external_handle) => {
+                    let (session, provider_handle) = current_worker_command_session(
+                        &api,
+                        &worker,
+                        &target_workdir,
+                        &expected_connection_id,
+                        &external_handle,
+                        &mut context,
+                    )
+                    .await?;
+                    session
+                        .cancel_command(provider_handle)
+                        .await
+                        .map(|()| WorkdirSessionOperationResult::CommandCancel)
+                        .map_err(workdir_operation_transport_error)?
+                }
+                operation @ (WorkdirSessionOperation::AuthorizeScope(_)
+                | WorkdirSessionOperation::ScopeRulesOverlap(_)
+                | WorkdirSessionOperation::CheckoutObserve(_)
+                | WorkdirSessionOperation::CheckoutExecute(_)
+                | WorkdirSessionOperation::CheckoutSearch(_)
+                | WorkdirSessionOperation::Stat(_)
+                | WorkdirSessionOperation::FilesystemCapacity(_)
+                | WorkdirSessionOperation::CheckedFilesystemCapacity(_)
+                | WorkdirSessionOperation::Read(_)
+                | WorkdirSessionOperation::ReadBytes(_)
+                | WorkdirSessionOperation::Write(_)
+                | WorkdirSessionOperation::Edit(_)
+                | WorkdirSessionOperation::List(_)
+                | WorkdirSessionOperation::Glob(_)
+                | WorkdirSessionOperation::Grep(_)) => {
+                    let session_lock = current_worker_session_lock(&api, &worker);
+                    let _session_guard = Arc::new(session_lock.lock_owned().await);
+                    context.stage = "attachment_validation";
+                    let link = validated_current_worker_attachment_async(
+                        &api,
+                        &worker,
+                        &target_workdir,
+                        Some(&_session_guard),
+                    )
+                    .await?;
+                    require_workdir_connection(&link, &expected_connection_id)?;
+                    context.workdir_id_hash =
+                        Some(crate::worker_source::diagnostic_id_hash(&link.workdir_id));
+                    context.stage = "session_open";
+                    let source = open_current_worker_workdir_session_locked(
+                        &api,
+                        &worker,
+                        &link,
+                        &_session_guard,
+                    )
+                    .await?;
+                    context.stage = "provider_dispatch";
+                    let source = worker::authorized_workdir::authorized_workdir_session(
+                        source,
+                        subject_authorization::bind_operation_client(&api, &worker),
+                        link.workdir_id.clone(),
+                    );
+                    execute_workdir_session_operation(&source, operation)
+                        .await
+                        .map_err(workdir_operation_transport_error)?
+                }
+            };
+            Ok(Json(result))
+        }),
+    )
+    .await;
     result.map_err(|error| InternalWorkdirOperationError::Contextual {
         error: Box::new(error),
         context,
@@ -22858,9 +22932,12 @@ fn require_workdir_command_capacity(
     worker: &RuntimeWorkerRef,
 ) -> std::result::Result<(), InternalWorkdirOperationError> {
     if sessions.lock().unwrap().active_command_count(worker) >= MAX_ACTIVE_SERVER_COMMANDS {
-        return Err(workdir_operation_transport_error(workdir::WorkdirError::Unavailable(
-            "Worker active command limit reached".into(),
-        )).into());
+        return Err(
+            workdir_operation_transport_error(workdir::WorkdirError::Unavailable(
+                "Worker active command limit reached".into(),
+            ))
+            .into(),
+        );
     }
     Ok(())
 }
@@ -22872,13 +22949,23 @@ async fn start_registered_workdir_command(
     source: &WorkdirSessionHandle,
     command: workdir::CommandRequest,
 ) -> std::result::Result<CommandHandle, InternalWorkdirOperationError> {
-    let handle = source.start_command(command).await.map_err(workdir_operation_transport_error)?;
-    let mut sessions = sessions.lock().expect("Workdir session registry lock poisoned");
-    let source = sessions.remove_attachment(worker).ok_or_else(|| Error::RuntimeOperationFailed {
-        runtime_id: worker.runtime_id.clone(),
-        code: "workdir_session_registration_failed".into(),
-        message: "started command session was not registered as the active attachment session".into(),
-    })?;
+    let handle = source
+        .start_command(command)
+        .await
+        .map_err(workdir_operation_transport_error)?;
+    let mut sessions = sessions
+        .lock()
+        .expect("Workdir session registry lock poisoned");
+    let source =
+        sessions
+            .remove_attachment(worker)
+            .ok_or_else(|| Error::RuntimeOperationFailed {
+                runtime_id: worker.runtime_id.clone(),
+                code: "workdir_session_registration_failed".into(),
+                message:
+                    "started command session was not registered as the active attachment session"
+                        .into(),
+            })?;
     Ok(sessions.register_command(worker.clone(), alias.to_owned(), source, handle))
 }
 

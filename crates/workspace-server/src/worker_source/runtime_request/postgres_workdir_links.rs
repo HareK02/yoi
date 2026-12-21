@@ -793,7 +793,10 @@ impl super::catalog::PostgresCatalog {
                         continue;
                     }
                     let record = require_link_registry_on(tx, &link).await?;
-                    if matches!(&record.source, WorkdirRegistrySource::WorkspaceConfig { .. }) {
+                    if matches!(
+                        &record.source,
+                        WorkdirRegistrySource::WorkspaceConfig { .. }
+                    ) {
                         continue;
                     }
                     let capabilities =
@@ -979,7 +982,8 @@ impl super::catalog::PostgresCatalog {
             .transact(async |tx| {
                 require_current_workdir_worker(tx, workspace, source, worker).await?;
                 let links = list_worker_workdir_links_on(tx, workspace, worker).await?;
-                let mut touched = links.iter()
+                let mut touched = links
+                    .iter()
                     .map(|link| link.workdir_id.as_str())
                     .collect::<Vec<_>>();
                 lock_workdirs_on(tx, workspace, &mut touched).await?;

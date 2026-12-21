@@ -63,7 +63,12 @@ impl PostgresCatalog {
         &self,
         workspace: &str,
         source: &VerifiedRuntimeRequestSource,
-    ) -> Result<(CoreWorkerExecutionGrant, ConfigBundle, WorkspaceConfigState, String)> {
+    ) -> Result<(
+        CoreWorkerExecutionGrant,
+        ConfigBundle,
+        WorkspaceConfigState,
+        String,
+    )> {
         let worker = source.worker_id.as_deref().ok_or_else(launch_denied)?;
         let runtime = &source.runtime_id;
         self.pool()
