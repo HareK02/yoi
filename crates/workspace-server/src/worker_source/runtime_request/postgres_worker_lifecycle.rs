@@ -25,7 +25,7 @@ use crate::{
 // not unrelated Workspaces or other Worker and Ticket writes. The singleton
 // row CAS separately fences which new Worker takes the same key.
 pub(super) async fn lock_worker_authority(
-    tx: &Transaction<'_>,
+    tx: &impl tokio_postgres::GenericClient,
     workspace: &str,
     worker_id: &str,
 ) -> Result<()> {
@@ -1406,7 +1406,10 @@ async fn insert_account_reservation(
         }))
 }
 
-async fn upsert_registry(tx: &Transaction<'_>, record: &WorkerRegistryRecord) -> Result<()> {
+pub(super) async fn upsert_registry(
+    tx: &Transaction<'_>,
+    record: &WorkerRegistryRecord,
+) -> Result<()> {
     let workspace = record.workspace_id.as_str();
     let worker = &record.worker;
     tx.execute(
@@ -1441,7 +1444,7 @@ async fn upsert_registry(tx: &Transaction<'_>, record: &WorkerRegistryRecord) ->
     Ok(())
 }
 
-async fn mark_create_completed(
+pub(super) async fn mark_create_completed(
     tx: &Transaction<'_>,
     workspace: &str,
     worker: &RuntimeWorkerRef,

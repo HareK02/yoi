@@ -762,6 +762,15 @@ pub(super) fn bind_host_session_for_registration(
         #[cfg(test)]
         SessionRegistrationCaller::InternalRecovery => store,
     };
+    publish_session_registration(&store, attr)
+}
+
+// The Host caller owns lifecycle admission; the bound store revalidates
+// current authority on each write. Keep SQLite and PG on this same sequence.
+pub(crate) fn publish_session_registration(
+    store: &crate::subjektiv::SubjektivStore,
+    attr: crate::subjektiv::SubjectSessionAttribution,
+) -> ApiResult<()> {
     if store
         .journal_worker_was_released(&attr.subject_id, &attr.runtime_id, &attr.worker_id)
         .map_err(session_registration::journal_error)?
@@ -779,7 +788,7 @@ pub(super) fn bind_host_session_for_registration(
         .into_iter()
         .filter(|a| a.runtime_id == attr.runtime_id && a.worker_id == attr.worker_id)
     {
-        let host = JournalHostContext::validated_session(&store, prior)
+        let host = JournalHostContext::validated_session(store, prior)
             .map_err(session_registration::journal_error)?;
         if let Some(id) = host.writer_binding_id() {
             let binding = JournalWriterBinding {

@@ -21,6 +21,9 @@ mod backend_job_receipt;
 mod backend_job_recovery;
 mod backend_recording_job;
 #[cfg(unix)]
+#[path = "catalog_subject_body.rs"]
+mod catalog_subject_body;
+#[cfg(unix)]
 #[path = "catalog_worker_create.rs"]
 mod catalog_worker_create;
 mod chat;
@@ -41,7 +44,7 @@ mod provider_source_environment;
 mod provider_source_policy;
 mod review_status;
 mod service_authority;
-mod session_registration;
+pub(crate) mod session_registration;
 mod subject_authorization;
 mod subject_permission_policy;
 pub(crate) mod subjektiv_worker_initialization;
@@ -2381,6 +2384,8 @@ enum ServerApiContractService {
     Workspace(WorkspaceApi),
     #[cfg(unix)]
     PostgresWorkerCreate(Arc<catalog_worker_create::PostgresWorkerCreate>),
+    #[cfg(unix)]
+    PostgresSubjectBody(Arc<catalog_subject_body::PostgresSubjectBody>),
 }
 
 impl ServerApiContractService {
@@ -2392,7 +2397,9 @@ impl ServerApiContractService {
             },
             Self::Workspace(api) => ServerAuthApi::from(api),
             #[cfg(unix)]
-            Self::PostgresWorkerCreate(_) => return Err(Self::unavailable_contract()),
+            Self::PostgresWorkerCreate(_) | Self::PostgresSubjectBody(_) => {
+                return Err(Self::unavailable_contract());
+            }
         })
     }
 
@@ -2412,7 +2419,9 @@ impl ServerApiContractService {
         match self {
             Self::Server(api) => Ok(api),
             #[cfg(unix)]
-            Self::PostgresWorkerCreate(_) => Err(Self::unavailable_contract()),
+            Self::PostgresWorkerCreate(_) | Self::PostgresSubjectBody(_) => {
+                Err(Self::unavailable_contract())
+            }
             Self::Workspace(_) => Err(server_api::RepositoryApiError::new(
                 StatusCode::NOT_FOUND.as_u16(),
                 "Not Found",
@@ -2426,7 +2435,9 @@ impl ServerApiContractService {
         match self {
             Self::Workspace(api) => Ok(api),
             #[cfg(unix)]
-            Self::PostgresWorkerCreate(_) => Err(Self::unavailable_contract()),
+            Self::PostgresWorkerCreate(_) | Self::PostgresSubjectBody(_) => {
+                Err(Self::unavailable_contract())
+            }
             Self::Server(_) => Err(server_api::RepositoryApiError::new(
                 StatusCode::NOT_FOUND.as_u16(),
                 "Not Found",
@@ -11458,6 +11469,13 @@ impl server_api::ServerApi for ServerApiContractService {
         workspace_id: String,
         subject_id: String,
     ) -> std::result::Result<server_api::SubjectBodyResponse, server_api::RepositoryApiError> {
+        #[cfg(unix)]
+        if let Self::PostgresSubjectBody(body) = self {
+            return body
+                .get(context, workspace_id, subject_id)
+                .await
+                .map_err(ApiError::into_repository_api_error);
+        }
         subject_body::get(
             self.workspace_api()?.clone(),
             context,
@@ -11476,6 +11494,20 @@ impl server_api::ServerApi for ServerApiContractService {
         request: server_api::SubjectBodyStartRequest,
     ) -> std::result::Result<server_api::SubjectBodyMutationResponse, server_api::SubjectBodyApiError>
     {
+        #[cfg(unix)]
+        if let Self::PostgresSubjectBody(body) = self {
+            return body
+                .start(
+                    context,
+                    workspace_id.clone(),
+                    subject_id.clone(),
+                    request.clone(),
+                )
+                .await
+                .map_err(|error| {
+                    subject_body::api_error(error, workspace_id, subject_id, request.request_id)
+                });
+        }
         subject_body::start(
             self.workspace_api()?.clone(),
             context,
@@ -23567,14 +23599,22 @@ fn subjektiv_session_attribution_with_judgment(
             ),
         ));
     }
+    subject_session_attribution(scope.subject_id, scope.worker, session_id)
+}
+
+pub(crate) fn subject_session_attribution(
+    subject: String,
+    worker: RuntimeWorkerRef,
+    session_id: &str,
+) -> ApiResult<crate::subjektiv::SubjectSessionAttribution> {
     let session_id = session_id.trim();
     if session_id.is_empty() || session_id.chars().any(char::is_control) {
         return Err(Error::InvalidInput("committed session_id is invalid".to_string()).into());
     }
     crate::subjektiv::SubjectSessionAttribution::new(
-        scope.subject_id,
-        scope.worker.runtime_id,
-        scope.worker.worker_id,
+        subject,
+        worker.runtime_id,
+        worker.worker_id,
         session_id,
     )
     .map_err(|error| Error::InvalidInput(error.to_string()).into())
@@ -23609,7 +23649,16 @@ fn require_existing_subjektiv_session_attribution_with_judgment(
         session_id,
         judgment,
     )?;
-    let existing = open_subjektiv_store(api)?
+    let store = open_subjektiv_store(api)?;
+    read_exact_subject_session_attribution(&store, &expected, judgment)
+}
+
+pub(crate) fn read_exact_subject_session_attribution(
+    store: &subjektiv::SubjektivStore,
+    expected: &subjektiv::SubjectSessionAttribution,
+    judgment: session_registration::Judgment,
+) -> ApiResult<subjektiv::SubjectSessionAttribution> {
+    let existing = store
         .session_attribution(&expected.session_id)
         .map_err(subjektiv_store_error)?
         .ok_or_else(|| {
@@ -39392,7 +39441,7 @@ fn content_type_for(path: &Path) -> &'static str {
     }
 }
 
-type ApiResult<T> = std::result::Result<T, ApiError>;
+pub(crate) type ApiResult<T> = std::result::Result<T, ApiError>;
 
 fn workspace_id_mismatch_error() -> ApiError {
     let message = "workspace id does not match this Workspace backend".to_string();
@@ -39412,7 +39461,7 @@ fn workspace_id_mismatch_error() -> ApiError {
 }
 
 #[derive(Debug)]
-struct ApiError {
+pub(crate) struct ApiError {
     error: Error,
     diagnostics: Vec<RuntimeDiagnostic>,
     session_registration_cause: Option<protocol::session_failure::SessionRegistrationCause>,

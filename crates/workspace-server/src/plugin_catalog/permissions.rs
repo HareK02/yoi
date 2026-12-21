@@ -168,6 +168,39 @@ pub(crate) fn reconcile(
     Ok(())
 }
 
+/// Verified declaration projection, scoped to the Workspace that selected it.
+/// Callers must not use an older projection if the current read fails.
+pub(crate) struct AdoptedPluginPermissionDeclarations {
+    workspace: String,
+    declarations: BTreeMap<String, Declarations>,
+}
+
+impl AdoptedPluginPermissionDeclarations {
+    pub(crate) fn reconcile(self, registry: &mut FeaturePermissionRegistry) -> Result<()> {
+        reconcile(registry, &self.workspace, self.declarations)
+    }
+}
+
+/// Both storage backends supply only the current config-selected live rows.
+/// The cache re-verifies the blob's size and digest even on a cache hit.
+pub(crate) fn read_adopted_permission_declarations(
+    cache: &ArtifactManifestCache,
+    root: &Path,
+    workspace: &str,
+    selected: Vec<(String, String, u64)>,
+) -> Result<AdoptedPluginPermissionDeclarations> {
+    let mut declarations = BTreeMap::new();
+    for (installation, digest, size) in selected {
+        let manifest = cache.read(root, &digest, size)?;
+        let id = format!("{LOADER_PREFIX}{installation}:{digest}");
+        declarations.insert(id, manifest.permission_namespaces.clone());
+    }
+    Ok(AdoptedPluginPermissionDeclarations {
+        workspace: workspace.into(),
+        declarations,
+    })
+}
+
 impl SqliteWorkspaceStore {
     /// Refresh the rebuildable declaration projection from one catalog query.
     /// No SQL writes are needed; callers may supply a reserved read owner while
@@ -197,13 +230,13 @@ impl SqliteWorkspaceStore {
                 AND i.uninstalled=0 AND a.revoked=0 ORDER BY r.installation_id,r.artifact_digest")?
                 .query_map([workspace], |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?, row.get::<_, u64>(2)?)))?
                 .collect::<rusqlite::Result<Vec<_>>>()?;
-        let mut declarations = BTreeMap::new();
-        for (installation, digest, size) in selected {
-            let manifest = self.plugin_manifest_cache.read(root, &digest, size)?;
-            let id = format!("{LOADER_PREFIX}{installation}:{digest}");
-            declarations.insert(id, manifest.permission_namespaces.clone());
-        }
-        reconcile(registry, workspace, declarations)?;
+        read_adopted_permission_declarations(
+            &self.plugin_manifest_cache,
+            root,
+            workspace,
+            selected,
+        )?
+        .reconcile(registry)?;
         crate::server::sync_launch_policy_permissions(conn, workspace, registry)?;
         Ok(())
     }

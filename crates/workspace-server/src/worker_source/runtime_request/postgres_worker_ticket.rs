@@ -106,7 +106,7 @@ pub(super) struct CurrentWorkerOrigin {
 }
 
 pub(super) async fn current_worker_origin(
-    tx: &Transaction<'_>,
+    tx: &impl tokio_postgres::GenericClient,
     workspace: &str,
     runtime: &str,
     worker: &str,

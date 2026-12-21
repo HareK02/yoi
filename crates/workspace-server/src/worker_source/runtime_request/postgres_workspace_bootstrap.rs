@@ -455,7 +455,7 @@ async fn validate_config(tx: &Transaction<'_>, workspace: &str) -> Result<()> {
 }
 
 pub(super) async fn read_config(
-    tx: &Transaction<'_>,
+    tx: &impl tokio_postgres::GenericClient,
     workspace: &str,
 ) -> Result<WorkspaceConfigState> {
     let row = tx.query_opt(

@@ -1,0 +1,537 @@
+//! Isolated PostgreSQL/Subject storage tests; no Server or Runtime is started.
+#![cfg(feature = "postgres-catalog-validation")]
+
+use std::{sync::Arc, time::Duration};
+
+use axum::{http::StatusCode, response::IntoResponse};
+use feature_permissions::{
+    NamespaceId, NamespacePermissions, PermissionAssignment, PermissionKey, PermissionReference,
+    WorkspaceId,
+};
+use server_api::{
+    SubjektivRecordSessionRequest, WorkspaceCreateRequest,
+    subject_policy::{SubjectPermissionPolicyAction, SubjectPermissionPolicyMutation},
+};
+use subjektiv::{SubjectRole, journal::JournalHostContext, subject_worker_singleton_key};
+use tokio::time::{sleep, timeout};
+use tokio_postgres::{Client, Config, config::Host};
+use uuid::Uuid;
+use worker_runtime::identity::RuntimeWorkerRef;
+
+use super::{
+    PgSession,
+    catalog::{CatalogEndpoint, OpenCatalog, PostgresCatalog},
+    subject_lifecycle::{lock_subject_publication, subject_release_pending},
+    subject_policy::{mutate, policy_lock},
+    worker_lifecycle::lock_worker_authority,
+};
+use crate::{
+    Error,
+    store::WorkerSingletonLease,
+    worker_source::{
+        VerifiedRuntimeRequestSource, runtime_request::postgres_tests::pg_fixture::PgFixture,
+    },
+    workspace_signing_identity::InMemoryWorkspaceSigningMaterialStore,
+};
+
+const OWNER: &str = "subject-session-owner";
+const RUNTIME: &str = "fixture-runtime";
+const BINDING: &str = "fixture-binding";
+const LIMIT: Duration = Duration::from_secs(5);
+
+async fn catalog(config: &Config) -> (PostgresCatalog, String, PgSession) {
+    let [Host::Unix(socket_dir)] = config.get_hosts() else {
+        panic!("fixture requires a private local socket");
+    };
+    let catalog = PostgresCatalog::open(
+        CatalogEndpoint {
+            socket_dir,
+            port: config.get_ports()[0],
+            database: config.get_dbname().unwrap(),
+            user: config.get_user().unwrap(),
+            catalog_id: Uuid::from_u128(314159),
+        },
+        OpenCatalog::InitializeEmpty,
+    )
+    .await
+    .unwrap();
+    let db = PgSession::connect(config).await.unwrap();
+    db.client
+        .batch_execute(
+            "SET search_path = yoi_catalog,pg_temp;
+             INSERT INTO accounts VALUES
+                ('subject-session-owner','user','test-owner','Owner','1','1');
+             INSERT INTO users VALUES
+                ('fixture-user','subject-session-owner','test-owner','Owner','1','1');",
+        )
+        .await
+        .unwrap();
+    let workspace = catalog
+        .create_workspace(
+            WorkspaceCreateRequest {
+                display_name: "Subject session fixture".into(),
+                operation_key: "fixture-workspace".into(),
+                repository: None,
+            },
+            OWNER.into(),
+            Arc::new(InMemoryWorkspaceSigningMaterialStore::default()),
+        )
+        .await
+        .unwrap()
+        .workspace
+        .workspace_id;
+    // This fixture starts at the already-verified source boundary. The current
+    // binding identity is still checked by the product store on every effect.
+    db.client
+        .execute(
+            "INSERT INTO workspace_runtime_bindings
+           (workspace_id,runtime_id,display_name,base_url,public_key,public_key_fingerprint,
+            binding_id,authentication_mode,created_at,updated_at)
+         VALUES ($1,$2,'Test Runtime','http://fixture.invalid','unused','fixture-key',
+                 $3,'workspace_identity','1','1')",
+            &[&workspace, &RUNTIME, &BINDING],
+        )
+        .await
+        .unwrap();
+    (catalog, workspace, db)
+}
+
+async fn seed_body(
+    db: &Client,
+    workspace: &str,
+    subject: &str,
+    worker: &str,
+    state: &str,
+) -> WorkerSingletonLease {
+    let key = subject_worker_singleton_key(subject).unwrap();
+    db.execute(
+        "INSERT INTO worker_create_reservations
+           (workspace_id,allocation_key,worker_id,runtime_id,create_fingerprint,state,
+            created_at,updated_at,singleton_key,singleton_generation)
+         VALUES ($1,$2,$2,$3,'fixture-create',$4,'1','1',$5,1)",
+        &[&workspace, &worker, &RUNTIME, &state, &key],
+    )
+    .await
+    .unwrap();
+    db.execute(
+        "INSERT INTO worker_singleton_owners
+           (workspace_id,singleton_key,runtime_id,worker_id,generation,created_at,updated_at)
+         VALUES ($1,$2,$3,$4,1,'1','1')",
+        &[&workspace, &key, &RUNTIME, &worker],
+    )
+    .await
+    .unwrap();
+    WorkerSingletonLease {
+        key,
+        generation: 1,
+        worker: RuntimeWorkerRef::new(RUNTIME, worker),
+    }
+}
+
+async fn allow_record(catalog: &PostgresCatalog, workspace: &str, subject: &str) {
+    let registry = worker::feature::permissions::builtin_permission_registry(
+        WorkspaceId::parse(workspace).unwrap(),
+    )
+    .unwrap();
+    let request = SubjectPermissionPolicyMutation {
+        operation_id: "allow-record".into(),
+        expected_change_id: None,
+        action: SubjectPermissionPolicyAction::Replace {
+            execution: PermissionAssignment {
+                grants: vec![PermissionReference::Namespace(NamespacePermissions {
+                    namespace: NamespaceId::parse("session").unwrap(),
+                    keys: vec![PermissionKey::parse("session.record").unwrap()],
+                })],
+                ..Default::default()
+            },
+            delegation: PermissionAssignment::default(),
+        },
+    };
+    catalog
+        .pool()
+        .transact(async |tx| mutate(tx, workspace, OWNER, subject, &request, registry.host()).await)
+        .await
+        .unwrap();
+}
+
+fn source(lease: &WorkerSingletonLease, binding: &str) -> VerifiedRuntimeRequestSource {
+    VerifiedRuntimeRequestSource {
+        runtime_id: lease.worker.runtime_id.clone(),
+        worker_id: Some(lease.worker.worker_id.clone()),
+        authentication_binding_id: binding.into(),
+        token_id_hash: None,
+    }
+}
+
+fn request(session: &str, create_if_missing: bool) -> SubjektivRecordSessionRequest {
+    SubjektivRecordSessionRequest {
+        session_id: session.into(),
+        create_if_missing,
+    }
+}
+
+async fn pending(catalog: &PostgresCatalog, workspace: &str, worker: &RuntimeWorkerRef) -> bool {
+    catalog
+        .pool()
+        .transact(async |tx| {
+            lock_worker_authority(tx, workspace, &worker.worker_id).await?;
+            subject_release_pending(tx, workspace, worker).await
+        })
+        .await
+        .unwrap()
+}
+
+struct Gate {
+    db: PgSession,
+    pid: i32,
+}
+
+impl Gate {
+    async fn begin(config: &Config) -> Self {
+        let db = PgSession::connect(config).await.unwrap();
+        db.client.batch_execute("BEGIN").await.unwrap();
+        let pid = db
+            .client
+            .query_one("SELECT pg_backend_pid()", &[])
+            .await
+            .unwrap()
+            .get(0);
+        Self { db, pid }
+    }
+
+    async fn release(self) {
+        self.db.client.batch_execute("ROLLBACK").await.unwrap();
+    }
+}
+
+async fn wait_for_advisory_waiter(observer: &Client, blocker: i32, mode: &str, stage: &str) {
+    timeout(LIMIT, async {
+        loop {
+            let waiting: bool = observer
+                .query_one(
+                    "SELECT EXISTS (SELECT 1 FROM pg_locks
+                   WHERE locktype='advisory' AND NOT granted AND mode=$2
+                     AND $1=ANY(pg_blocking_pids(pid)))",
+                    &[&blocker, &mode],
+                )
+                .await
+                .unwrap()
+                .get(0);
+            if waiting {
+                break;
+            }
+            sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap_or_else(|_| panic!("did not observe the expected PostgreSQL wait at {stage}"));
+}
+
+// Queue an exclusive policy lock *behind* the already-observed admission
+// reader. The next reader can't overtake it. This advances exactly one stage
+// without adding a test hook to publication or relying on scheduler timing.
+async fn advance_policy_gate(
+    config: &Config,
+    observer: &Client,
+    held: Gate,
+    workspace: &str,
+    subject: &str,
+) -> Gate {
+    let next = Gate::begin(config).await;
+    let (lock, ()) = tokio::join!(
+        timeout(
+            LIMIT,
+            policy_lock(&next.db.client, workspace, subject, false)
+        ),
+        async {
+            wait_for_advisory_waiter(observer, held.pid, "ExclusiveLock", "next policy gate").await;
+            held.release().await;
+        },
+    );
+    lock.unwrap().unwrap();
+    next
+}
+
+async fn publication_holder(observer: &Client, workspace: &str, key: &str) -> Option<i32> {
+    observer
+        .query_opt(
+            "WITH publication AS (
+           SELECT hashtextextended(jsonb_build_array('yoi-subject-publication'::text,
+                                     $1::text,$2::text)::text,0) AS key
+         )
+         SELECT pid FROM pg_locks, publication
+           WHERE locktype='advisory' AND objsubid=1 AND granted AND mode='ExclusiveLock'
+             AND classid::bigint=((key >> 32) & 4294967295::bigint)
+             AND objid::bigint=(key & 4294967295::bigint)",
+            &[&workspace, &key],
+        )
+        .await
+        .unwrap()
+        .map(|row| row.get(0))
+}
+
+#[tokio::test]
+#[ignore = "requires the pinned PostgreSQL 17 distribution; run via nix shell .#postgresql-test"]
+async fn subject_session_holds_exact_publication_gate_through_native_journal_binding() {
+    let mut pg = PgFixture::start().await;
+    let config = pg.config();
+    let (mut catalog, workspace, observer) = catalog(&config).await;
+    let db = &observer.client;
+    let data = tempfile::tempdir().unwrap();
+    let root = data.path().canonicalize().unwrap();
+    catalog
+        .bind_drive_storage(Some(root.clone()), true)
+        .await
+        .unwrap();
+    let native = catalog
+        .native_subjects
+        .as_ref()
+        .unwrap()
+        .open(&workspace)
+        .unwrap();
+    // The paused native transaction owns its connection. Observe committed
+    // prior stages through a separate, read-only connection to the same store.
+    let db_path = crate::server::ServerConfig::server_database_path_for_data_dir(root);
+    let storage = crate::FeatureStorage::for_server_database(&db_path).unwrap();
+    let scope = storage.workspace(&workspace).unwrap();
+    let registration = subjektiv::SubjektivStore::register(&scope).unwrap();
+    let reader = subjektiv::SubjektivStore::from_database(
+        scope.open(&registration).unwrap().query_reader().unwrap(),
+    )
+    .unwrap();
+    let subject = native
+        .create_subject(SubjectRole::new("Publication fixture").unwrap())
+        .unwrap()
+        .id;
+    let other = native
+        .create_subject(SubjectRole::new("Unrelated fixture").unwrap())
+        .unwrap()
+        .id;
+    let body = seed_body(db, &workspace, &subject, "publisher", "reserved").await;
+    let unrelated = seed_body(db, &workspace, &other, "unrelated", "reserved").await;
+    let catalog = Arc::new(catalog);
+
+    let denied = catalog
+        .record_subject_session(
+            workspace.clone(),
+            source(&body, BINDING),
+            request("without-policy", true),
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(denied.into_response().status(), StatusCode::FORBIDDEN);
+    allow_record(&catalog, &workspace, &subject).await;
+    let denied = catalog
+        .record_subject_session(
+            workspace.clone(),
+            source(&body, "previous-binding"),
+            request("stale-source", true),
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(denied.into_response().status(), StatusCode::FORBIDDEN);
+    for session in ["without-policy", "stale-source"] {
+        assert!(native.session_attribution(session).unwrap().is_none());
+    }
+    assert!(
+        native
+            .journal_body_is_unpublished(&subject, RUNTIME, &body.worker.worker_id)
+            .unwrap()
+    );
+
+    let mut gate = Gate::begin(&config).await;
+    policy_lock(&gate.db.client, &workspace, &subject, false)
+        .await
+        .unwrap();
+    let record = tokio::spawn({
+        let (catalog, workspace, source) =
+            (catalog.clone(), workspace.clone(), source(&body, BINDING));
+        async move {
+            catalog
+                .record_subject_session(workspace, source, request("native-session", true))
+                .await
+        }
+    });
+    wait_for_advisory_waiter(db, gate.pid, "ShareLock", "publication precheck").await;
+    let publisher = publication_holder(db, &workspace, &body.key)
+        .await
+        .expect("exact Subject publication gate");
+    for stage in [
+        "attribution write",
+        "writer claim",
+        "Journal Session binding",
+    ] {
+        gate = advance_policy_gate(&config, db, gate, &workspace, &subject).await;
+        wait_for_advisory_waiter(db, gate.pid, "ShareLock", stage).await;
+        assert_eq!(
+            publication_holder(db, &workspace, &body.key).await,
+            Some(publisher),
+            "publication fence changed before {stage}"
+        );
+    }
+    let attr = reader
+        .session_attribution("native-session")
+        .unwrap()
+        .expect("attribution committed before Journal Session binding");
+    assert_eq!(attr.subject_id, subject);
+    assert_eq!(attr.runtime_id, RUNTIME);
+    assert_eq!(attr.worker_id, body.worker.worker_id);
+    assert!(
+        JournalHostContext::validated_session(&reader, attr.clone())
+            .unwrap()
+            .writer_binding_id()
+            .is_none()
+    );
+
+    let release = tokio::spawn({
+        let (catalog, workspace, body) = (catalog.clone(), workspace.clone(), body.clone());
+        async move {
+            catalog
+                .reserve_subject_release(&workspace, &body, BINDING, "release-body")
+                .await
+        }
+    });
+    wait_for_advisory_waiter(db, publisher, "ExclusiveLock", "same Subject release").await;
+    timeout(
+        LIMIT,
+        catalog.reserve_subject_release(&workspace, &unrelated, BINDING, "release-other"),
+    )
+    .await
+    .expect("different Subject must not wait for publication")
+    .unwrap();
+    assert!(pending(&catalog, &workspace, &unrelated.worker).await);
+
+    gate.release().await;
+    let recorded = timeout(LIMIT, record).await.unwrap().unwrap().unwrap();
+    assert_eq!(recorded.subject_id, subject);
+    assert_eq!(recorded.session_id, "native-session");
+    assert!(
+        JournalHostContext::validated_session(&native, attr)
+            .unwrap()
+            .writer_binding_id()
+            .is_some()
+    );
+    timeout(LIMIT, release).await.unwrap().unwrap().unwrap();
+    assert!(pending(&catalog, &workspace, &body.worker).await);
+
+    let denied = catalog
+        .record_subject_session(
+            workspace.clone(),
+            source(&body, BINDING),
+            request("during-release", true),
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(denied.into_response().status(), StatusCode::CONFLICT);
+    assert!(
+        native
+            .session_attribution("during-release")
+            .unwrap()
+            .is_none()
+    );
+    assert!(matches!(
+        catalog
+            .cancel_subject_release(&workspace, &body, "different-binding", "release-body")
+            .await,
+        Err(Error::RepositoryConflict(_))
+    ));
+    assert!(pending(&catalog, &workspace, &body.worker).await);
+    catalog
+        .cancel_subject_release(&workspace, &body, BINDING, "release-body")
+        .await
+        .unwrap();
+    assert!(!pending(&catalog, &workspace, &body.worker).await);
+    assert!(pending(&catalog, &workspace, &unrelated.worker).await);
+    assert!(matches!(
+        catalog
+            .reserve_subject_release(&workspace, &body, BINDING, "release-body")
+            .await,
+        Err(Error::RepositoryConflict(_))
+    ));
+    assert_eq!(
+        catalog
+            .record_subject_session(
+                workspace.clone(),
+                source(&body, BINDING),
+                request("native-session", false)
+            )
+            .await
+            .unwrap(),
+        recorded
+    );
+    pg.stop();
+}
+
+#[tokio::test]
+#[ignore = "requires the pinned PostgreSQL 17 distribution; run via nix shell .#postgresql-test"]
+async fn subject_create_recovery_waits_for_publication_and_only_pending_intent_fences() {
+    let mut pg = PgFixture::start().await;
+    let config = pg.config();
+    let (catalog, workspace, observer) = catalog(&config).await;
+    let db = &observer.client;
+    let body = seed_body(
+        db,
+        &workspace,
+        "recoverable-subject",
+        "failed-worker",
+        "removed",
+    )
+    .await;
+    let unrelated = seed_body(
+        db,
+        &workspace,
+        "other-subject",
+        "other-failed-worker",
+        "removed",
+    )
+    .await;
+    let catalog = Arc::new(catalog);
+    assert!(!pending(&catalog, &workspace, &body.worker).await);
+    let gate = Gate::begin(&config).await;
+    lock_subject_publication(&gate.db.client, &workspace, &body.key)
+        .await
+        .unwrap();
+    let recovery = tokio::spawn({
+        let (catalog, workspace, body) = (catalog.clone(), workspace.clone(), body.clone());
+        async move {
+            catalog
+                .prepare_subject_create_recovery(&workspace, &body, "recover-body")
+                .await
+        }
+    });
+    wait_for_advisory_waiter(db, gate.pid, "ExclusiveLock", "same Subject recovery").await;
+    assert!(!pending(&catalog, &workspace, &body.worker).await);
+    timeout(
+        LIMIT,
+        catalog.prepare_subject_create_recovery(&workspace, &unrelated, "recover-other"),
+    )
+    .await
+    .expect("different Subject recovery must not wait")
+    .unwrap();
+    assert!(pending(&catalog, &workspace, &unrelated.worker).await);
+    gate.release().await;
+    let fingerprint = timeout(LIMIT, recovery).await.unwrap().unwrap().unwrap();
+    assert_eq!(fingerprint, "fixture-create");
+    assert!(pending(&catalog, &workspace, &body.worker).await);
+    let other_runtime = RuntimeWorkerRef::new("other-runtime", &body.worker.worker_id);
+    assert!(!pending(&catalog, &workspace, &other_runtime).await);
+    assert!(matches!(
+        catalog
+            .complete_subject_create_recovery(
+                &workspace,
+                &body,
+                "recover-body",
+                "wrong-fingerprint"
+            )
+            .await,
+        Err(Error::RepositoryConflict(_))
+    ));
+    assert!(pending(&catalog, &workspace, &body.worker).await);
+    catalog
+        .complete_subject_create_recovery(&workspace, &body, "recover-body", &fingerprint)
+        .await
+        .unwrap();
+    assert!(!pending(&catalog, &workspace, &body.worker).await);
+    assert!(pending(&catalog, &workspace, &unrelated.worker).await);
+    pg.stop();
+}

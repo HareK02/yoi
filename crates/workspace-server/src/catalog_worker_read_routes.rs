@@ -2,7 +2,10 @@
 
 use super::*;
 use crate::worker_source::VerifiedRuntimeRequestSource;
-use server_api::server_api_operations::{SubjektivWorkerConnection, TicketParentGet};
+use axum::extract::FromRequest;
+use server_api::server_api_operations::{
+    SubjektivRecordSession, SubjektivWorkerConnection, TicketParentGet,
+};
 
 #[derive(Clone)]
 struct WorkerReadRoutes {
@@ -23,6 +26,10 @@ pub(in crate::server) fn postgres_worker_read_router(
             SubjektivWorkerConnection::METADATA.path,
             axum::routing::get(get_subject_connection),
         )
+        .route(
+            SubjektivRecordSession::METADATA.path,
+            axum::routing::post(record_subject_session),
+        )
         .with_state(WorkerReadRoutes {
             store,
             audience: format!("http://{listen}"),
@@ -32,7 +39,7 @@ pub(in crate::server) fn postgres_worker_read_router(
 async fn verified_worker_read(
     route: &WorkerReadRoutes,
     workspace: &str,
-    mut request: Request,
+    request: &mut Request,
     denial: &str,
 ) -> std::result::Result<VerifiedRuntimeRequestSource, Response> {
     let target = signed_request_target(request.uri()).to_owned();
@@ -46,7 +53,7 @@ async fn verified_worker_read(
     else {
         return Err(deny());
     };
-    let digest = runtime_request_body_digest(&mut request).await?;
+    let digest = runtime_request_body_digest(request).await?;
     let source = route
         .store
         .verify_workspace_worker_source(
@@ -82,12 +89,12 @@ async fn verified_worker_read(
 async fn get_subject_connection(
     State(route): State<WorkerReadRoutes>,
     AxumPath(ScopedWorkspacePath { workspace_id }): AxumPath<ScopedWorkspacePath>,
-    request: Request,
+    mut request: Request,
 ) -> Response {
     let source = match verified_worker_read(
         &route,
         &workspace_id,
-        request,
+        &mut request,
         "Subject connection reads require a verified Runtime Worker",
     )
     .await
@@ -108,12 +115,12 @@ async fn get_subject_connection(
 async fn get_parent(
     State(route): State<WorkerReadRoutes>,
     AxumPath(ScopedRecordPath { workspace_id, id }): AxumPath<ScopedRecordPath>,
-    request: Request,
+    mut request: Request,
 ) -> Response {
     let source = match verified_worker_read(
         &route,
         &workspace_id,
-        request,
+        &mut request,
         "Ticket parent reads require a verified Runtime Worker",
     )
     .await
@@ -130,5 +137,37 @@ async fn get_parent(
             api_macros::axum::json_response(StatusCode::OK, server_api::TicketParentResponse(link))
         }
         Err(error) => catalog_error_response(contract_error(error)),
+    }
+}
+
+async fn record_subject_session(
+    State(route): State<WorkerReadRoutes>,
+    AxumPath(ScopedWorkspacePath { workspace_id }): AxumPath<ScopedWorkspacePath>,
+    mut request: Request,
+) -> Response {
+    let source = match verified_worker_read(
+        &route,
+        &workspace_id,
+        &mut request,
+        "Session registration requires a verified Runtime Worker",
+    )
+    .await
+    {
+        Ok(source) => source,
+        Err(rejection) => return rejection,
+    };
+    let path = request.uri().path().to_owned();
+    let Ok(Json(request)) =
+        Json::<server_api::SubjektivRecordSessionRequest>::from_request(request, &route).await
+    else {
+        return repository_api_rejection(&path, StatusCode::BAD_REQUEST, "invalid request body");
+    };
+    match route
+        .store
+        .record_subject_session(workspace_id, source, request)
+        .await
+    {
+        Ok(response) => api_macros::axum::json_response(StatusCode::OK, response),
+        Err(error) => catalog_error_response(error.into_repository_api_error()),
     }
 }

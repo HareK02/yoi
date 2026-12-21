@@ -44,7 +44,11 @@ const DRIVE_AND_SUBJECT_SCHEMA: &str = concat!(
     "\n",
     include_str!("postgres_subject_policy.sql"),
     "\n",
-    include_str!("postgres_feature_worker_launch.sql")
+    include_str!("postgres_feature_worker_launch.sql"),
+    "\n",
+    include_str!("postgres_subject_lifecycle.sql"),
+    "\n",
+    include_str!("postgres_subject_plugin_read.sql")
 );
 // Scope this lock to cooperative initialize/open, not normal updates.
 const CATALOG_LOCK: i64 = 0x596f69436174616c;

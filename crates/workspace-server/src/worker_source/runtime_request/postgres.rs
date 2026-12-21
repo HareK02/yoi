@@ -20,8 +20,20 @@ mod feature_worker_launch;
 mod hosting_access;
 #[path = "postgres_membership.rs"]
 mod membership;
+#[path = "postgres_subject_body.rs"]
+mod subject_body;
 #[path = "postgres_subject_policy.rs"]
 mod subject_policy;
+pub(crate) use subject_body::SubjectBodyStartAdmission;
+#[path = "postgres_subject_lifecycle.rs"]
+mod subject_lifecycle;
+#[path = "postgres_subject_plugin_read.rs"]
+mod subject_plugin_read;
+#[path = "postgres_subject_session.rs"]
+mod subject_session;
+#[cfg(all(test, feature = "postgres-catalog-validation"))]
+#[path = "postgres_subject_session_tests.rs"]
+mod subject_session_tests;
 #[path = "postgres_ticket.rs"]
 mod ticket_store;
 #[path = "postgres_worker_lifecycle.rs"]
@@ -181,6 +193,33 @@ impl PgPool {
             pool: self,
             deadline,
         })
+    }
+
+    /// Retain catalog admission until a local native effect settles. The
+    /// admission queries have the normal finite budget. No business write is
+    /// sent on this connection; drop retires it and releases the locks.
+    async fn retain_admission(
+        &self,
+        admit: impl AsyncFnOnce(&Client) -> Result<()>,
+    ) -> Result<Lease<'_>> {
+        let lease = self.lease().await?;
+        let client = &lease.session.client;
+        timeout_at(lease.deadline, async {
+            client
+                .batch_execute("BEGIN ISOLATION LEVEL READ COMMITTED")
+                .await
+                .map_err(unavailable)?;
+            admit(client).await?;
+            // The synchronous native owner, not an HTTP waiter or an idle
+            // timer, must keep the reservation through commit or rollback.
+            client
+                .batch_execute("SET LOCAL idle_in_transaction_session_timeout=0")
+                .await
+                .map_err(unavailable)
+        })
+        .await
+        .map_err(|_| Error::DbExecutorUnavailable)??;
+        Ok(lease)
     }
 
     async fn write(&self, sql: &str, args: &[&(dyn ToSql + Sync)]) -> Result<u64> {

@@ -46,8 +46,8 @@ pub(super) async fn require_owner_writer(
 
 // Transaction-local locks also order a later read against a server-side
 // COMMIT that outlasted its caller. No new stored lock records are needed.
-async fn policy_lock(
-    tx: &Transaction<'_>,
+pub(super) async fn policy_lock(
+    tx: &impl tokio_postgres::GenericClient,
     workspace: &str,
     subject: &str,
     shared: bool,
@@ -65,8 +65,8 @@ async fn policy_lock(
     Ok(())
 }
 
-async fn current(
-    tx: &Transaction<'_>,
+pub(super) async fn current(
+    tx: &impl tokio_postgres::GenericClient,
     workspace: &str,
     subject: &str,
 ) -> Result<Option<CurrentSubjectPolicy>> {
@@ -116,8 +116,8 @@ async fn save(
     Ok(())
 }
 
-async fn configured_host(
-    tx: &Transaction<'_>,
+pub(super) async fn configured_host(
+    tx: &impl tokio_postgres::GenericClient,
     workspace: &str,
     host: &PermissionHost,
 ) -> Result<PermissionHost> {
@@ -329,6 +329,10 @@ impl NativeSubjectPlacement {
             }
         };
         scope.open(&registration).map_err(Error::from)
+    }
+
+    pub(super) fn host_data_root(&self) -> &std::path::Path {
+        self.host.root()
     }
 
     pub(super) fn executor(&self) -> Result<crate::db_executor::DbExecutor> {

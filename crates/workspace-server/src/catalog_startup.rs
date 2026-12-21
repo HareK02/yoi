@@ -177,12 +177,18 @@ impl CatalogLaunch {
                     store: postgres.clone(),
                     signing_materials,
                 };
+                let body_router = super::catalog_subject_body::PostgresSubjectBody::new(
+                    postgres.clone(),
+                    creation.clone(),
+                )
+                .router(workspace_routes.clone());
                 let create_router =
                     catalog_worker_create::PostgresWorkerCreate::new(postgres.clone(), creation)
                         .router(workspace_routes.clone());
                 Ok((
                     catalog_router(store, crate::config::DEFAULT_AUTH_COOKIE_NAME.into())
                         .merge(create_router)
+                        .merge(body_router)
                         .merge(workspace_routes.clone().router())
                         .merge(workspace_routes.postgres_membership_routes())
                         .merge(workspace_routes.postgres_drive_routes(listen))

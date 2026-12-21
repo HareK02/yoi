@@ -12,6 +12,8 @@ mod drive_audit;
 
 #[path = "postgres_catalog_startup/drive_content.rs"]
 mod drive_content;
+#[path = "postgres_catalog_startup/subject_body_start.rs"]
+mod subject_body_start;
 #[path = "postgres_catalog_startup/subject_policy_view.rs"]
 mod subject_policy_view;
 

@@ -24,11 +24,11 @@ use worker_runtime::worker_source::InProcessWorkerMutationProof;
 use crate::server::{ServerConfig, WorkspaceApi};
 
 mod runtime_request;
-#[cfg(unix)]
-pub(crate) use runtime_request::AccountWorkerFinalization;
 #[cfg(all(unix, not(feature = "postgres-catalog-validation")))]
 pub(crate) use runtime_request::PostgresCatalog;
 pub(crate) use runtime_request::verify_runtime_request_source_proof_with_clock;
+#[cfg(unix)]
+pub(crate) use runtime_request::{AccountWorkerFinalization, SubjectBodyStartAdmission};
 #[cfg(all(unix, feature = "postgres-catalog-validation"))]
 #[doc(hidden)]
 pub use runtime_request::{CatalogEndpoint, OpenCatalog, PostgresCatalog};

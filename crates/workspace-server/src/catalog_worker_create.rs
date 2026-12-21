@@ -12,6 +12,7 @@ use server_api::authorization::{
 };
 use server_api::launch_policy::WorkerCreationAuthorization;
 
+#[derive(Clone)]
 pub(super) struct VerifiedWorkerRuntime {
     pub(super) binding: WorkspaceRuntimeBinding,
     pub(super) runtime: RemoteWorkerRuntime,
