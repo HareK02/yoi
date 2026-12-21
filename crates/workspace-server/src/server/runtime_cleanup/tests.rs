@@ -88,11 +88,21 @@ async fn cleanup_batch_keeps_committed_child_across_later_failures() {
             _ => {}
         }
         let response = dispatch(
-            &api,
-            &WorkerOperationContext::Backend,
             &snapshot,
             &request,
-            remove_worker,
+            || WorkerOperationContext::Backend.authorize_workspace(&api),
+            &(&api,),
+            |&(api,), c, worker, discard, item| {
+                Box::pin(remove_worker(
+                    api,
+                    &WorkerOperationContext::Backend,
+                    c,
+                    worker,
+                    discard,
+                    item,
+                ))
+            },
+            |adapter, c, item| Box::pin(remove_workdir(adapter.0, c, item)),
             async {
                 if matches!(case, "inventory" | "worker") {
                     Err(Error::Store("private/host/path".into()).into())
@@ -227,22 +237,27 @@ async fn cleanup_batch_preserves_prefix_and_stops_at_preflight_or_execution_fail
         (mismatch, "erased_removal_outcome_unknown", "unknown"),
     ] {
         let batch = dispatch(
-            &api,
-            &context,
             &snapshot,
             &request,
-            async |_, _, _, _, row: &mut Item| match row.target_id.as_str() {
-                id if id == request.worker_target_ids[0] => {
-                    worker_result(row, None);
-                    Ok(())
-                }
-                id if id == request.worker_target_ids[1] => Err(cleanup_api_error(
-                    runtime,
-                    "workspace_cleanup_worker_removal_rejected",
-                    &failure.body,
-                )),
-                _ => panic!("dispatched untouched suffix"),
+            || context.authorize_workspace(&api),
+            &(&api, &request, &failure, runtime),
+            |&(_, request, failure, runtime), _, _, _, row| {
+                Box::pin(async move {
+                    match row.target_id.as_str() {
+                        id if id == request.worker_target_ids[0] => {
+                            worker_result(row, None);
+                            Ok(())
+                        }
+                        id if id == request.worker_target_ids[1] => Err(cleanup_api_error(
+                            runtime,
+                            "workspace_cleanup_worker_removal_rejected",
+                            &failure.body,
+                        )),
+                        _ => panic!("dispatched untouched suffix"),
+                    }
+                })
             },
+            |adapter, c, item| Box::pin(remove_workdir(adapter.0, c, item)),
             plan(&api, runtime),
         )
         .await
@@ -259,30 +274,35 @@ async fn cleanup_batch_preserves_prefix_and_stops_at_preflight_or_execution_fail
         assert_eq!(batch.results[2].status, "not_started");
     }
     let observed = dispatch(
-        &api,
-        &context,
         &snapshot,
         &request,
-        async |_, _, _, _, row: &mut Item| match row.target_id.as_str() {
-            id if id == request.worker_target_ids[0] => {
-                worker_result(
-                    row,
-                    Some(server_api::WorkerRemovalObservation {
-                        operation_id: "waiting-operation".into(),
-                        state: server_api::WorkerRemovalState::Waiting,
-                        phase: server_api::WorkerRemovalPhase::InputHandoff,
-                        cause: Some(server_api::WorkerRemovalCause::JobPending),
-                    }),
-                );
-                Ok(())
-            }
-            id if id == request.worker_target_ids[1] => Err(Error::RuntimeControlFailed {
-                runtime_id: runtime.into(),
-                cause: protocol::control_failure::RuntimeControlCause::ResultUnavailable,
-            }
-            .into()),
-            _ => panic!("dispatched untouched suffix"),
+        || context.authorize_workspace(&api),
+        &(&api, &request, runtime),
+        |&(_, request, runtime), _, _, _, row| {
+            Box::pin(async move {
+                match row.target_id.as_str() {
+                    id if id == request.worker_target_ids[0] => {
+                        worker_result(
+                            row,
+                            Some(server_api::WorkerRemovalObservation {
+                                operation_id: "waiting-operation".into(),
+                                state: server_api::WorkerRemovalState::Waiting,
+                                phase: server_api::WorkerRemovalPhase::InputHandoff,
+                                cause: Some(server_api::WorkerRemovalCause::JobPending),
+                            }),
+                        );
+                        Ok(())
+                    }
+                    id if id == request.worker_target_ids[1] => Err(Error::RuntimeControlFailed {
+                        runtime_id: runtime.into(),
+                        cause: protocol::control_failure::RuntimeControlCause::ResultUnavailable,
+                    }
+                    .into()),
+                    _ => panic!("dispatched untouched suffix"),
+                }
+            })
         },
+        |adapter, c, item| Box::pin(remove_workdir(adapter.0, c, item)),
         plan(&api, runtime),
     )
     .await
@@ -485,18 +505,31 @@ async fn cleanup_batch_distinguishes_hold_prepare_and_commit_races() {
             Ok(())
         }).unwrap();
         let batch = dispatch(
-            &api,
-            &WorkerOperationContext::Backend,
             &snapshot,
             &request,
-            async |api, context, candidate: &CleanupWorkerCandidate, discard_unrecorded, item| {
-                if candidate.target_id == first.target_id {
-                    worker_result(item, None);
-                    Ok(())
-                } else {
-                    remove_worker(api, context, candidate, discard_unrecorded, item).await
-                }
+            || WorkerOperationContext::Backend.authorize_workspace(&api),
+            &(&api, &first),
+            |&(api, first), candidate, worker, discard_unrecorded, item| {
+                Box::pin(async move {
+                    {
+                        if candidate.target_id == first.target_id {
+                            worker_result(item, None);
+                            Ok(())
+                        } else {
+                            remove_worker(
+                                api,
+                                &WorkerOperationContext::Backend,
+                                candidate,
+                                worker,
+                                discard_unrecorded,
+                                item,
+                            )
+                            .await
+                        }
+                    }
+                })
             },
+            |adapter, c, item| Box::pin(remove_workdir(adapter.0, c, item)),
             plan(&api, &worker.runtime_id),
         )
         .await
@@ -604,11 +637,21 @@ async fn cleanup_batch_registered_remote_list_failure_keeps_confirmed_result() {
         confirm_unrecorded_discard_target_ids: vec![],
     };
     let batch = dispatch(
-        &api,
-        &WorkerOperationContext::Backend,
         &snapshot,
         &request,
-        remove_worker,
+        || WorkerOperationContext::Backend.authorize_workspace(&api),
+        &(&api,),
+        |&(api,), c, worker, discard, item| {
+            Box::pin(remove_worker(
+                api,
+                &WorkerOperationContext::Backend,
+                c,
+                worker,
+                discard,
+                item,
+            ))
+        },
+        |adapter, c, item| Box::pin(remove_workdir(adapter.0, c, item)),
         plan(&api, runtime),
     )
     .await
@@ -645,11 +688,14 @@ async fn cleanup_discard_requires_a_selected_worker_and_does_not_apply_to_other_
         confirm_unrecorded_discard_target_ids: vec![other.target_id.clone()],
     };
     let error = dispatch(
-        &api,
-        &context,
         &snapshot,
         &request,
-        async |_, _, _, _, _| panic!("invalid confirmation must not dispatch any Worker"),
+        || context.authorize_workspace(&api),
+        &(&api,),
+        |_, _, _, _, _| {
+            Box::pin(async move { panic!("invalid confirmation must not dispatch any Worker") })
+        },
+        |adapter, c, item| Box::pin(remove_workdir(adapter.0, c, item)),
         async { panic!("invalid confirmation must not rebuild inventory") },
     )
     .await
@@ -662,18 +708,143 @@ async fn cleanup_discard_requires_a_selected_worker_and_does_not_apply_to_other_
 
     request.worker_target_ids.push(other.target_id.clone());
     let response = dispatch(
-        &api,
-        &context,
         &snapshot,
         &request,
-        async |_, _, row: &CleanupWorkerCandidate, discard_unrecorded, item| {
-            assert_eq!(discard_unrecorded, row.target_id == other.target_id);
-            worker_result(item, None);
-            Ok(())
+        || context.authorize_workspace(&api),
+        &(&api, &other),
+        |&(_, other), row, _, discard_unrecorded, item| {
+            Box::pin(async move {
+                {
+                    assert_eq!(discard_unrecorded, row.target_id == other.target_id);
+                    worker_result(item, None);
+                    Ok(())
+                }
+            })
         },
+        |adapter, c, item| Box::pin(remove_workdir(adapter.0, c, item)),
         async { Ok(snapshot.clone()) },
     )
     .await
     .unwrap();
     assert_eq!(response.results.len(), 2);
+}
+
+#[tokio::test]
+async fn cleanup_adapter_is_not_called_before_account_and_plan_guards() {
+    let runtime = "fixture";
+    let worker_id = uuid::Uuid::now_v7().to_string();
+    let target_id = format!("worker:{runtime}:{worker_id}");
+    let worker = RuntimeWorkerRef::new(runtime, &worker_id);
+    let control = WorkerOperationContext::WorkerControl {
+        controller: worker.clone(),
+    };
+    for (case, expected, auth_calls, plan_calls) in [
+        ("control", "permission", 0, 0),
+        ("revoked", "permission", 1, 0),
+        ("stale", "workspace_cleanup_plan_stale", 1, 1),
+        ("ambiguous", "input", 1, 1),
+        (
+            "discard",
+            "workspace_cleanup_invalid_discard_confirmation",
+            1,
+            1,
+        ),
+        ("blocked", "workspace_cleanup_worker_blocked", 2, 1),
+        ("pinned", "workspace_cleanup_worker_pinned", 2, 1),
+        ("allowed", "deleted", 3, 2),
+    ] {
+        let snapshot = RuntimeCleanupPlanResponse {
+            workspace_id: "workspace".into(),
+            runtime_id: runtime.into(),
+            generated_at: "fixture".into(),
+            digest: "current".into(),
+            workers: vec![CleanupWorkerCandidate {
+                target_id: target_id.clone(),
+                action: CleanupTargetKind::WorkerDelete,
+                worker_id: worker_id.clone(),
+                runtime_worker_id: worker_id.clone(),
+                runtime_id: runtime.into(),
+                removal_operation_id: None,
+                reason: "fixture".into(),
+                blocking_reason: (case == "blocked").then(|| "fixture blocker".into()),
+                pinned: case == "pinned",
+                retention_state: "normal".into(),
+                linked_workdir_ids: vec![],
+                running_linked: false,
+                estimated_reclaim_bytes: None,
+            }],
+            workdirs: vec![],
+            diagnostics: vec![],
+        };
+        let request = ExecuteRuntimeCleanupRequest {
+            expected_plan_digest: if case == "stale" {
+                "previous".into()
+            } else {
+                snapshot.digest.clone()
+            },
+            worker_target_ids: vec![target_id.clone(), target_id.clone()],
+            workdir_target_ids: (case == "ambiguous")
+                .then(|| target_id.clone())
+                .into_iter()
+                .collect(),
+            confirm_dirty_discard_target_ids: vec![],
+            confirm_unrecorded_discard_target_ids: match case {
+                "discard" => vec!["some-other-target".into()],
+                "allowed" => vec![target_id.clone()],
+                _ => vec![],
+            },
+        };
+        let authorizations = std::sync::atomic::AtomicUsize::new(0);
+        let observations = std::sync::atomic::AtomicUsize::new(0);
+        let ordering = std::sync::atomic::Ordering::Relaxed;
+        let response = execute_with(
+            runtime,
+            &request,
+            if case == "control" {
+                &control
+            } else {
+                &WorkerOperationContext::Backend
+            },
+            || async {
+                authorizations.fetch_add(1, ordering);
+                if case == "revoked" {
+                    Err(Error::WorkspacePermissionDenied("fixture account revoked".into()).into())
+                } else {
+                    Ok(())
+                }
+            },
+            || async {
+                assert!(authorizations.load(ordering) > 0);
+                observations.fetch_add(1, ordering);
+                Ok(snapshot.clone())
+            },
+            &(case, &target_id, &worker),
+            |&(case, target_id, worker), candidate, resolved, discard, item| {
+                Box::pin(async move {
+                    assert_eq!(case, "allowed");
+                    assert_eq!(&candidate.target_id, target_id);
+                    assert_eq!(resolved, worker);
+                    assert!(discard);
+                    worker_result(item, None);
+                    Ok(())
+                })
+            },
+            |_, _, _| panic!("preflight must not dispatch a Workdir"),
+        )
+        .await;
+        assert_eq!(authorizations.load(ordering), auth_calls, "{case}");
+        assert_eq!(observations.load(ordering), plan_calls, "{case}");
+        match response {
+            Ok(batch) => {
+                assert_eq!(batch.results.len(), 1);
+                assert_eq!(batch.results[0].status, expected);
+            }
+            Err(error) => match error.error {
+                Error::WorkspacePermissionDenied(_) => assert_eq!(expected, "permission"),
+                Error::InvalidInput(_) => assert_eq!(expected, "input"),
+                Error::RuntimeOperationFailed { code, .. } => assert_eq!(code, expected),
+                other => panic!("{case}: {other}"),
+            },
+        }
+    }
 }

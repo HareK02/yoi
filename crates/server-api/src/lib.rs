@@ -3069,6 +3069,7 @@ pub trait ServerApi {
         browser_auth = true, client_error_hook = true, additional_error_content_types = ["application/problem+json"])]
     async fn runtime_cleanup_plan(
         &self,
+        #[extension] context: ServerRequestContext,
         #[path] workspace_id: String,
         #[path] runtime_id: String,
     ) -> Result<RuntimeCleanupPlanResponse, RepositoryApiError>;

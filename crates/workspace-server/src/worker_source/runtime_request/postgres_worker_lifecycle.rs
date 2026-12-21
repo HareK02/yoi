@@ -25,7 +25,7 @@ use crate::{
 // Serialize changes for the same Worker identity (including an absent row),
 // not unrelated Workspaces or other Worker and Ticket writes. The singleton
 // row CAS separately fences which new Worker takes the same key.
-async fn lock_worker_authority(
+pub(super) async fn lock_worker_authority(
     tx: &Transaction<'_>,
     workspace: &str,
     worker_id: &str,
@@ -232,6 +232,7 @@ impl PostgresCatalog {
     /// Record confirmed terminal removal (including failed creation with no
     /// surviving Worker). Retain the reservation and singleton generation so
     /// the identity cannot be resurrected or the generation reused.
+    #[cfg(test)]
     pub(crate) async fn remove_worker(
         &self,
         workspace: &str,
@@ -327,6 +328,35 @@ fn match_revocation(row: &tokio_postgres::Row, account: &str, grant_id: &str) ->
         ));
     }
     Ok(())
+}
+
+/// An observed lease is not authority to replace it. The update requires that
+/// exact lease to still name a terminal predecessor.
+async fn observe_singleton(
+    tx: &Transaction<'_>,
+    workspace: &str,
+    key: &str,
+) -> Result<Option<WorkerSingletonLease>> {
+    let row = tx
+        .query_opt(
+            "SELECT runtime_id,worker_id,generation FROM worker_singleton_owners
+         WHERE workspace_id=$1 AND singleton_key=$2",
+            &[&workspace, &key],
+        )
+        .await
+        .map_err(unavailable)?;
+    row.map(|row| {
+        let runtime: String = row.try_get(0).map_err(unavailable)?;
+        let worker: String = row.try_get(1).map_err(unavailable)?;
+        let generation: i64 = row.try_get(2).map_err(unavailable)?;
+        Ok(WorkerSingletonLease {
+            key: key.into(),
+            worker: RuntimeWorkerRef::new(runtime, worker),
+            generation: u64::try_from(generation)
+                .map_err(|_| conflict("Invalid singleton generation"))?,
+        })
+    })
+    .transpose()
 }
 
 // All callers already hold the new Worker fence. SQL CAS also states the full
@@ -433,6 +463,7 @@ pub(crate) struct AccountWorkerLaunch {
     pub bundle: ConfigBundle,
     pub binding_id: String,
     pub request_fingerprint: String,
+    failure_preimage: Option<String>,
     pub completion: Option<BrowserCreateWorkerResponse>,
 }
 
@@ -476,7 +507,6 @@ impl PostgresCatalog {
         draft_grant: &CoreWorkerExecutionGrant,
         bundle: &ConfigBundle,
         singleton_key: Option<&str>,
-        expected_owner: Option<&WorkerSingletonLease>,
     ) -> Result<AccountWorkerLaunch> {
         let workspace = draft_grant.workspace_id.as_str();
         let runtime = draft_grant.runtime_id.as_str();
@@ -543,18 +573,13 @@ impl PostgresCatalog {
                         ));
                     }
                 }
-                if let Some(old) = expected_owner
-                    && (singleton_key != Some(old.key.as_str())
-                        || old.worker.worker_id == grant.worker_id)
-                {
-                    return Err(Error::InvalidInput(
-                        "Worker singleton replacement requires a matching key and a new Worker ID"
-                            .into(),
-                    ));
-                }
                 let worker = RuntimeWorkerRef::new(runtime, &grant.worker_id);
                 lock_worker_authority(tx, workspace, &worker.worker_id).await?;
                 require_launch_binding(tx, workspace, runtime, binding_id).await?;
+                let expected_owner = match singleton_key {
+                    Some(key) => observe_singleton(tx, workspace, key).await?,
+                    None => None,
+                };
                 let singleton = insert_account_reservation(
                     tx,
                     &grant,
@@ -562,7 +587,7 @@ impl PostgresCatalog {
                     request_fingerprint,
                     create_fingerprint,
                     singleton_key,
-                    expected_owner,
+                    expected_owner.as_ref(),
                 )
                 .await?;
                 let bundle_json = encode_launch(bundle)?;
@@ -597,8 +622,52 @@ impl PostgresCatalog {
                     bundle: bundle.clone(),
                     binding_id: binding_id.to_owned(),
                     request_fingerprint: request_fingerprint.to_owned(),
+                    failure_preimage: None,
                     completion: None,
                 })
+            })
+            .await
+    }
+
+    /// Preserve diagnostic facts independently of an aborted or unacknowledged
+    /// completion transaction. An earlier attempt cannot overwrite a newer
+    /// observation or attach a failed result after completion has won.
+    pub(crate) async fn save_account_worker_launch_failure(
+        &self,
+        launch: &AccountWorkerLaunch,
+        encoded: &str,
+    ) -> Result<bool> {
+        let grant = &launch.grant;
+        let previous = launch.failure_preimage.as_deref();
+        crate::worker_create_failure_store::validate_create_failure_write(previous, encoded)?;
+        self.pool()
+            .transact(async |tx| {
+                lock_worker_authority(tx, &grant.workspace_id, &grant.worker_id).await?;
+                let changed = tx
+                    .execute(
+                        "UPDATE worker_create_reservations s SET startup_failure_json=$8
+                     FROM core_worker_launch_bindings b
+                     WHERE s.workspace_id=$1 AND s.allocation_key=$2 AND s.runtime_id=$3
+                       AND s.worker_id=$4 AND s.create_fingerprint=$5
+                       AND s.startup_failure_json IS NOT DISTINCT FROM $6 AND s.state='reserved'
+                       AND b.workspace_id=s.workspace_id AND b.operation_id=s.allocation_key
+                       AND b.runtime_id=s.runtime_id AND b.worker_id=s.worker_id
+                       AND b.runtime_binding_id=$7 AND b.grant_id=$9 AND b.completion_json IS NULL",
+                        &[
+                            &grant.workspace_id,
+                            &grant.creation_operation_id,
+                            &grant.runtime_id,
+                            &grant.worker_id,
+                            &launch.reservation.create_fingerprint,
+                            &previous,
+                            &launch.binding_id,
+                            &encoded,
+                            &grant.grant_id,
+                        ],
+                    )
+                    .await
+                    .map_err(unavailable)?;
+                Ok(changed == 1)
             })
             .await
     }
@@ -792,7 +861,8 @@ async fn load_account_launch(
     require_launch_binding(tx, workspace, runtime, binding).await?;
     let row = tx.query_opt(
         "SELECT b.config_bundle_json,b.completion_json,b.grant_id,g.grant_json,
-                s.request_fingerprint,s.create_fingerprint,s.singleton_key,s.singleton_generation,s.state
+                s.request_fingerprint,s.create_fingerprint,s.singleton_key,s.singleton_generation,s.state,
+                s.startup_failure_json
          FROM core_worker_launch_bindings b
          JOIN worker_create_reservations s ON s.workspace_id=b.workspace_id
            AND s.allocation_key=b.operation_id AND s.runtime_id=b.runtime_id AND s.worker_id=b.worker_id
@@ -867,6 +937,7 @@ async fn load_account_launch(
         bundle,
         binding_id: binding.to_owned(),
         request_fingerprint,
+        failure_preimage: row.try_get(9).map_err(unavailable)?,
         completion,
     }))
 }
