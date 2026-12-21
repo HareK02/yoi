@@ -114,7 +114,6 @@ impl PostgresCatalog {
         &self.authority.0
     }
 
-    #[cfg(feature = "postgres-catalog-validation")]
     pub async fn setup_hosting_admin(
         &self,
         handle: &str,
@@ -202,6 +201,26 @@ impl PostgresCatalog {
                 .collect()
             })
             .await
+    }
+
+    /// A detached product process cannot execute or resume Runtime effects.
+    pub(crate) async fn require_detached_startup_without_pending_recovery(&self) -> Result<()> {
+        let (workdir, worker) = self.pool().transact(async |tx| {
+            let row = tx.query_one(
+                "SELECT EXISTS (SELECT 1 FROM workdir_removal_operations WHERE state = 'pending'),
+                        EXISTS (SELECT 1 FROM worker_removal_operations WHERE state = 'executing')
+                        OR EXISTS (SELECT 1 FROM legacy_worker_removal_operations WHERE state = 'executing')",
+                &[],
+            ).await.map_err(unavailable)?;
+            Ok((row.try_get::<_, bool>(0).map_err(unavailable)?, row.try_get::<_, bool>(1).map_err(unavailable)?))
+        }).await.map_err(|_| Error::Config("PostgreSQL Runtime recovery lookup failed".into()))?;
+        if workdir || worker {
+            return Err(Error::Config(
+                "PostgreSQL Runtime recovery is not available for pending removal operations"
+                    .into(),
+            ));
+        }
+        Ok(())
     }
 
     pub(crate) async fn resumable_workspace_deletion_operation_ids(&self) -> Result<Vec<String>> {

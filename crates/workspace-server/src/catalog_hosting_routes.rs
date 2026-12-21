@@ -71,9 +71,8 @@ pub(super) async fn lookup_hosting_access(
     Ok(server_api::HostingAccess { is_admin })
 }
 
-// Use the existing operation metadata and response codec. Only these two
-// operations are mounted by catalog validation; it does not implement other
-// operations with placeholders just to satisfy the full ServerApi trait.
+// Use the existing operation metadata and response codec without requiring
+// the partial catalog to implement the full ServerApi trait.
 pub(super) fn access_router(store: CatalogStore, cookie_name: String) -> Router {
     Router::new()
         .route(HostingAccess::METADATA.path, axum::routing::get(access))

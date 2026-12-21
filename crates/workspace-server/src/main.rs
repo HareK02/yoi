@@ -3,8 +3,8 @@ use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::sync::Arc;
 
-#[cfg(all(unix, feature = "postgres-catalog-validation"))]
-mod catalog_validation_cli;
+#[cfg(unix)]
+mod postgres_catalog_cli;
 
 use chrono::Utc;
 use tokio::net::TcpListener;
@@ -31,8 +31,38 @@ enum Command {
 struct ServeOptions {
     listen: Option<SocketAddr>,
     config: Option<PathBuf>,
-    catalog_validation: Option<PathBuf>,
+    postgres: Option<PostgresSelection>,
     initialize_empty_catalog: bool,
+}
+
+#[derive(Debug)]
+struct PostgresSelection {
+    #[cfg_attr(not(unix), allow(dead_code))]
+    path: PathBuf,
+    validation: bool,
+}
+
+impl PostgresSelection {
+    fn new(path: impl Into<PathBuf>, flag: &str) -> Self {
+        Self {
+            path: path.into(),
+            validation: flag == "--catalog-validation",
+        }
+    }
+
+    fn require_supported(&self) -> Result<(), CliError> {
+        if self.validation && !cfg!(all(unix, feature = "postgres-catalog-validation")) {
+            return Err(CliError(
+                "catalog validation is not available in this build".into(),
+            ));
+        }
+        if !cfg!(unix) {
+            return Err(CliError(
+                "the PostgreSQL catalog requires Unix sockets".into(),
+            ));
+        }
+        Ok(())
+    }
 }
 
 #[derive(Debug)]
@@ -54,7 +84,7 @@ struct HostingAdminOptions {
     handle: String,
     create_user: bool,
     database: Option<PathBuf>,
-    catalog_validation: Option<PathBuf>,
+    postgres: Option<PostgresSelection>,
 }
 
 #[derive(Debug)]
@@ -241,21 +271,20 @@ fn open_sqlite_server_catalog(
 }
 
 async fn run_hosting_admin(options: HostingAdminOptions) -> Result<(), Box<dyn std::error::Error>> {
-    let setup = if let Some(path) = options.catalog_validation {
+    let setup = if let Some(selection) = options.postgres {
         if options.database.is_some() {
             return Err(
-                CliError("--database cannot be combined with catalog validation".into()).into(),
+                CliError("--database cannot be combined with PostgreSQL selection".into()).into(),
             );
         }
-        #[cfg(all(unix, feature = "postgres-catalog-validation"))]
+        selection.require_supported()?;
+        #[cfg(unix)]
         {
-            catalog_validation_cli::setup_admin(&path, &options.handle, options.create_user).await?
+            postgres_catalog_cli::setup_admin(&selection, &options.handle, options.create_user)
+                .await?
         }
-        #[cfg(not(all(unix, feature = "postgres-catalog-validation")))]
-        {
-            let _ = path;
-            return Err(catalog_validation_disabled().into());
-        }
+        #[cfg(not(unix))]
+        unreachable!("PostgreSQL catalog selection was rejected")
     } else {
         let database_path = options
             .database
@@ -285,7 +314,7 @@ async fn run_hosting_admin(options: HostingAdminOptions) -> Result<(), Box<dyn s
 fn parse_hosting_admin_options(args: &[String]) -> Result<HostingAdminOptions, CliError> {
     let mut handle = None;
     let mut database = None;
-    let mut catalog_validation = None;
+    let mut postgres = None;
     let mut create_user = false;
     let mut index = 0;
     while index < args.len() {
@@ -301,12 +330,6 @@ fn parse_hosting_admin_options(args: &[String]) -> Result<HostingAdminOptions, C
         let (name, inline) = arg
             .split_once('=')
             .map_or((arg.as_str(), None), |(name, value)| (name, Some(value)));
-        let target = match name {
-            "--handle" => &mut handle,
-            "--database" => &mut database,
-            "--catalog-validation" => &mut catalog_validation,
-            other => return Err(CliError(format!("unknown hosting-admin option {other}"))),
-        };
         let value = match inline {
             Some(value) => value.to_string(),
             None => {
@@ -320,8 +343,19 @@ fn parse_hosting_admin_options(args: &[String]) -> Result<HostingAdminOptions, C
         if value.is_empty() {
             return Err(CliError(format!("{name} requires a value")));
         }
-        if target.replace(value).is_some() {
-            return Err(CliError(format!("{name} must be provided only once")));
+        match name {
+            "--handle" if handle.is_none() => handle = Some(value),
+            "--database" if database.is_none() => database = Some(value),
+            "--postgres-catalog" | "--catalog-validation" if postgres.is_none() => {
+                postgres = Some(PostgresSelection::new(value, name));
+            }
+            "--postgres-catalog" | "--catalog-validation" => {
+                return Err(CliError("select at most one PostgreSQL catalog".into()));
+            }
+            "--handle" | "--database" => {
+                return Err(CliError(format!("{name} must be provided only once")));
+            }
+            other => return Err(CliError(format!("unknown hosting-admin option {other}"))),
         }
         index += 1;
     }
@@ -329,7 +363,7 @@ fn parse_hosting_admin_options(args: &[String]) -> Result<HostingAdminOptions, C
         handle: handle.ok_or_else(|| CliError("hosting-admin requires --handle".into()))?,
         create_user,
         database: database.map(PathBuf::from),
-        catalog_validation: catalog_validation.map(PathBuf::from),
+        postgres,
     })
 }
 
@@ -496,29 +530,28 @@ async fn run_serve(options: ServeOptions) -> Result<(), Box<dyn std::error::Erro
 async fn select_catalog_launch(
     options: ServeOptions,
 ) -> Result<(CatalogLaunch, TcpListener), Box<dyn std::error::Error>> {
-    if let Some(path) = options.catalog_validation {
+    if let Some(selection) = options.postgres {
         if options.config.is_some() {
             return Err(
-                CliError("--config cannot be combined with catalog validation".into()).into(),
+                CliError("--config cannot be combined with PostgreSQL selection".into()).into(),
             );
         }
-        #[cfg(all(unix, feature = "postgres-catalog-validation"))]
-        return Ok(catalog_validation_cli::select_for_serve(
-            &path,
+        selection.require_supported()?;
+        #[cfg(unix)]
+        return Ok(postgres_catalog_cli::select_for_serve(
+            &selection,
             options.listen,
             options.initialize_empty_catalog,
         )
         .await?);
-        #[cfg(not(all(unix, feature = "postgres-catalog-validation")))]
-        {
-            let _ = path;
-            return Err(catalog_validation_disabled().into());
-        }
+        #[cfg(not(unix))]
+        unreachable!("PostgreSQL catalog selection was rejected");
     }
     if options.initialize_empty_catalog {
-        return Err(
-            CliError("--initialize-empty-catalog requires --catalog-validation".into()).into(),
-        );
+        return Err(CliError(
+            "--initialize-empty-catalog requires explicit PostgreSQL selection".into(),
+        )
+        .into());
     }
     let host_config = match options.config.as_ref() {
         Some(path) => ServerHostConfigFile::load_from_path(path)?,
@@ -724,7 +757,7 @@ fn print_init_config_help() {
 fn parse_serve_options(args: &[String]) -> Result<ServeOptions, CliError> {
     let mut listen = None;
     let mut config = None;
-    let mut catalog_validation = None;
+    let mut postgres = None;
     let mut initialize_empty_catalog = false;
 
     let mut index = 0;
@@ -754,19 +787,20 @@ fn parse_serve_options(args: &[String]) -> Result<ServeOptions, CliError> {
             "--initialize-empty-catalog" if !initialize_empty_catalog => {
                 initialize_empty_catalog = true;
             }
-            "--catalog-validation" if catalog_validation.is_none() => {
+            "--postgres-catalog" | "--catalog-validation" if postgres.is_none() => {
                 index += 1;
                 let value = args
                     .get(index)
                     .filter(|value| !value.is_empty() && !value.starts_with("--"))
-                    .ok_or_else(|| CliError("--catalog-validation requires a path".into()))?;
-                catalog_validation = Some(PathBuf::from(value));
+                    .ok_or_else(|| CliError(format!("{arg} requires a path")))?;
+                postgres = Some(PostgresSelection::new(value, arg));
             }
-            _ if arg.starts_with("--catalog-validation=") && catalog_validation.is_none() => {
-                catalog_validation = Some(PathBuf::from(value_after_equals(
-                    arg,
-                    "--catalog-validation",
-                )?));
+            _ if postgres.is_none()
+                && (arg.starts_with("--postgres-catalog=")
+                    || arg.starts_with("--catalog-validation=")) =>
+            {
+                let (flag, _) = arg.split_once('=').expect("matched flag with value");
+                postgres = Some(PostgresSelection::new(value_after_equals(arg, flag)?, flag));
             }
             _ if arg.starts_with('-') => {
                 return Err(CliError(format!("unknown serve option `{arg}`")));
@@ -783,14 +817,9 @@ fn parse_serve_options(args: &[String]) -> Result<ServeOptions, CliError> {
     Ok(ServeOptions {
         listen,
         config,
-        catalog_validation,
+        postgres,
         initialize_empty_catalog,
     })
-}
-
-#[cfg(not(all(unix, feature = "postgres-catalog-validation")))]
-fn catalog_validation_disabled() -> CliError {
-    CliError("catalog validation is not available in this build".into())
 }
 
 fn value_after_equals<'a>(arg: &'a str, flag: &str) -> Result<&'a str, CliError> {
@@ -812,13 +841,13 @@ fn parse_listen(value: &str) -> Result<SocketAddr, CliError> {
 
 fn print_help() {
     println!(
-        "yoi-server\n\nUsage:\n  yoi-server hosting-admin --handle <HANDLE> [--create-user] [--database <PATH>]\n  yoi-server bootstrap-auth --handle <HANDLE> [--display-name <NAME>] [--label <LABEL>]\n  yoi-server migrate [--dry-run] [--database <PATH>]\n  yoi-server skills <COMMAND> [OPTIONS]\n  yoi-server init-config [--config <PATH>]\n  yoi-server serve [OPTIONS]\n\nOptions:\n  -h, --help    Print help"
+        "yoi-server\n\nUsage:\n  yoi-server hosting-admin --handle <HANDLE> [--create-user] [--database <PATH> | --postgres-catalog <PATH>]\n  yoi-server bootstrap-auth --handle <HANDLE> [--display-name <NAME>] [--label <LABEL>]\n  yoi-server migrate [--dry-run] [--database <PATH>]\n  yoi-server skills <COMMAND> [OPTIONS]\n  yoi-server init-config [--config <PATH>]\n  yoi-server serve [OPTIONS]\n\nOptions:\n  -h, --help    Print help"
     );
 }
 
 fn print_hosting_admin_help() {
     println!(
-        "yoi-server hosting-admin\n\nUsage:\n  yoi-server hosting-admin --handle <HANDLE> [--create-user] [--database <PATH>]\n\nDescription:\n  Trusted host-only explicit administrator setup. By default selects an existing known user and grants hosting authority without issuing credentials. --create-user requires a new handle and atomically creates the user, grant and initial bearer (15-minute expiry), printed once to private stdout for passkey addition. Open /hosting/setup on this Server's trusted HTTPS origin (or localhost), enter the token, add a passkey, then explicitly sign in with that key before opening /hosting/settings. Repeating creation fails, never refreshing credentials. Neither mode enables public self-registration. Existing Workspace permissions are unchanged.\n\nOptions:\n      --handle <HANDLE>  Known user handle, or new handle with --create-user\n      --create-user      Explicitly create a new user and print its initial bearer\n      --database <PATH>  Server DB path (default: canonical Yoi server DB)\n  -h, --help             Print help"
+        "yoi-server hosting-admin\n\nUsage:\n  yoi-server hosting-admin --handle <HANDLE> [--create-user] [--database <PATH> | --postgres-catalog <PATH>]\n\nDescription:\n  Trusted host-only explicit administrator setup. By default selects an existing known user and grants hosting authority without issuing credentials. --create-user requires a new handle and atomically creates the user, grant and initial bearer (15-minute expiry), printed once to private stdout for passkey addition. Open /hosting/setup on this Server's trusted HTTPS origin (or localhost), enter the token, add a passkey, then explicitly sign in with that key before opening /hosting/settings. Repeating creation fails, never refreshing credentials. Neither mode enables public self-registration. Existing Workspace permissions are unchanged.\n\nOptions:\n      --handle <HANDLE>  Known user handle, or new handle with --create-user\n      --create-user      Explicitly create a new user and print its initial bearer\n      --database <PATH>  Server DB path (default: canonical Yoi server DB)\n  -h, --help             Print help"
     );
 }
 
@@ -836,7 +865,7 @@ fn print_skills_help() {
 
 fn print_serve_help() {
     println!(
-        "yoi-server serve\n\nUsage:\n  yoi-server serve [OPTIONS]\n\nDescription:\n  Serves Workspaces recorded in the Yoi server DB. Host-level deployment settings are required at the explicit --config path or the Yoi config directory server.toml. Run init-config to create a template, then explicitly set browser.public_urls. Missing or invalid settings stop startup before opening the DB. Runtime bindings are loaded from the Server DB.\n\nOptions:\n      --listen <ADDR>     Listen address (default 127.0.0.1:8787)\n      --config <PATH>     Host-level Server config path\n  -h, --help              Print help"
+        "yoi-server serve\n\nUsage:\n  yoi-server serve [OPTIONS]\n\nDescription:\n  Serves Workspaces recorded in the Yoi server DB. For SQLite, host-level deployment settings are required at the explicit --config path or the Yoi config directory server.toml. Run init-config to create a template, then explicitly set browser.public_urls. Missing or invalid settings stop startup before opening the DB. Runtime bindings are loaded from the Server DB. Explicit PostgreSQL selection is limited to a local catalog without attached Runtimes.\n\nOptions:\n      --listen <ADDR>     Listen address (default 127.0.0.1:8787)\n      --config <PATH>     Host-level Server config path (SQLite)\n      --postgres-catalog <PATH>  Explicit Unix-socket PostgreSQL catalog; requires loopback --listen\n      --initialize-empty-catalog  Initialize a dedicated empty PostgreSQL database once\n  -h, --help              Print help"
     );
 }
 
