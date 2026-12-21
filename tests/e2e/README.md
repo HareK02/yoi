@@ -174,11 +174,29 @@ CARGO_BUILD_JOBS=1 timeout -k 20s 30m cargo test --offline --locked \
   --lib sqlite_workspace_import:: -- --include-ignored --test-threads=1 --nocapture
 ```
 
-- **対応データ:** Workspace、ユーザー/トークン、メンバー/CAS と操作受領票、Workspace 作成・署名メタデータと監査、リポジトリ・初期設定、通常 Ticket の内容・履歴・ケース情報、リソースキーと通知元 outbox。Worker 保持の全固定版と現行ポインタを同じ Workspace 内の参照・ID・digest・時刻・期間のまま移し、既定値で置き換えない。Worker 採番行は未使用の `next_sequence=1` のみ保持し、実際の Worker キー割当、削除後などカウンタだけ進んだ場合、他の非 Ticket 採番は停止する。SQLite の `sqlite_sequence` 高水位から PG の次値をトランザクション内で設定する。埋込み Runtime 登録の方式・世代・失効・監査を不変のまま転記し、現存する消費済み JTI は期限切れや binding 不在を含め全件保持する。登録の書込みを認可・実行の有効化とみなさない。既存起動は埋込み登録をリモートの起動候補にせず、署名付き Runtime Config は `workspace_identity` 経路のまま。外部 Runtime 登録・旧検証アーカイブ、未対応の非空テーブルや採番、保留中の Workspace 署名素材、未知スキーマでは停止する。
+- **対応データ:** Workspace、ユーザー/トークン、メンバー/CAS と操作受領票、Workspace 作成・署名メタデータと監査、リポジトリ・初期設定、通常 Ticket の内容・履歴・ケース情報、リソースキーと通知元 outbox。Worker 保持の全固定版と現行ポインタを同じ Workspace 内の参照・ID・digest・時刻・期間のまま移し、既定値で置き換えない。Worker リソースキーと採番行は、対応外の Worker ライフサイクル記録がない場合に限り、欠番を含む保存値をそのまま保持する。他の非 Ticket 採番は停止する。SQLite の `sqlite_sequence` 高水位から PG の次値をトランザクション内で設定する。埋込み Runtime 登録の方式・世代・失効・監査を不変のまま転記し、現存する消費済み JTI は期限切れや binding 不在を含め全件保持する。登録の書込みを認可・実行の有効化とみなさない。既存起動は埋込み登録をリモートの起動候補にせず、署名付き Runtime Config は `workspace_identity` 経路のまま。外部 Runtime 登録・旧検証アーカイブ、未対応の非空テーブルや採番、保留中の Workspace 署名素材、未知スキーマでは停止する。
 - **未加工退避の予行:** 通常 SQLite 製品で合成 Workspace・メンバー・リポジトリ・open/closed Ticket を作り、旧 listener を停止する。公開 HTTP のない保持設定は、退避前に合成元の SQLite ストアで有限期間の版を追加する。全書込みの終了後に Backup を採り、行の削除・補完をせず変換する。原本の digest 不変と独立照合を確認し、旧側データを退避したまま共有 SQLite を開けない PG 製品で、再起動を挟む所有者/メンバーの単件・検索、非メンバー/未認証の拒否、メンバー権限での管理操作拒否と所有者の受領票再取得、Ticket と outbox の次値を確認する。固定版は PG ストアで現行版とは別に確認する。`worker=1` の維持は Worker の起動や採番の試験ではない。別途、意図的に欠番を持つ対照で T-5 と通知元 11 を確認する。
 - **失敗時:** NUL・不正 UTF-8・型の不一致、PG で表せない保持期間は退避の加工なしに停止する。DDL、データ、outbox の次値と照合は同じトランザクションで、途中 SQL 失敗・照合不一致ではカタログごと巻き戻り、既設先は上書きしない。変換後の独立照合が不一致なら受付を開始しない。COMMIT 応答喪失時も両側を停止したまま別接続で調査し、盲目的に再試行しない。認可を含む新側書込みなしを証明できない場合は旧側に戻さない。消失 JTI、全データ、署名素材、実停止時間、本番の再開判断はこの予行では証明しない。後続 PG 版では列・在庫対応、失敗時保護と起動を再確認する。
 
 従来の v3 計測（未加工退避は当時非対応。Rust 1.99.1、PG 17.12、2 job・テスト直列）: 対照の変換 182 ms、独立照合 139 ms、起動から権限別読取まで 62 ms、停止・再起動から再読取まで 82 ms。通常 SQLite 製品ケースは旧停止 40 ms、退避 153 ms、非対応停止と独立 PG 確認 133 ms（新側受付なし）。全 `postgres_catalog_startup` 14 件 80.45 秒、専用出力の増分ビルド込み 90.23 秒。変換対照の Server lib テストは 1 job でビルド 24 分 14 秒、2 件 6.52 秒。合成ケースの計測であり、実運用の停止時間を推定しない。
+
+## Worker 登録済み SQLite 退避からの再開 (T-1094 #20–22)
+
+SQLite 157 → PG **v7** の隔離予行。前節と同じ合成 Workspace の fixture を使う。ループバック上の使い捨て模擬 Runtime にアクセスするのは旧製品だけで、背後に実 Worker、セッション、作業領域はない。旧側を停止してから Backup API で standalone 退避を新規作成し、私有 PG にコピーする。既存の手渡し原本は入力にも出力にも使わない。`YOI_E2E_LEGACY_WORKER_ARCHIVE_DIR` は任意の**空の専用ディレクトリ**への退避出力用で、既存ファイルへの上書きは拒否する。
+
+```sh
+# 別途用意した候補製品バイナリと PostgreSQL 17 を使用
+YOI_E2E_SERVER_BIN="$CARGO_TARGET_DIR/debug/yoi-server" \
+  timeout -k 20s 25m cargo test --offline --locked -p yoi-e2e \
+  --features e2e,postgres-catalog-validation,fixture-support \
+  --test postgres_catalog_startup workspace_import::legacy_worker_fixture::raw_sqlite_worker_authority_source \
+  -- --exact --test-threads=1 --nocapture
+```
+
+- **受付前の照合:** 退避原本の digest を保ち、全対象行と高水位を別の読取り専用接続で照合する。追加の SQL 観測では、確定 2 件、補償で消えた `W-3` の欠番と投影削除、登録・`W-4`・失敗情報が残る `reserved` を区別する。Worker の次値は 5。起動結合の旧 6 列と grant/失効、制御 grant の有効・失効、NULL の Plugin plan、Runtime binding/監査および既消費 JTI を保存する。過去の binding 世代を起動結合に補記したり、ネイティブの完了票を捏造したりしない。
+- **起動・再起動:** 共有 SQLite を開けない製品を Runtime 未設定で起動する。確定済み・有効 grant の元のメンバーだけが、完全一致の作成 POST で登録由来の応答を取得する（稼働観測・完了票ではない）。入力違い、失効済み、補償済み、未認証、非メンバー、別アカウント、および同じ元の呼出者がメンバー資格を失った後は拒否する。別アカウントには未使用操作と区別できる応答を返さない。旧 binding は保存するが現行の信頼には使わず、その旧鍵で発行した新しい Runtime Config 証明も拒否する。新旧の listener を同時に開かず、起動・照会・再起動で模擬 Runtime への通信が増えないことも確認する。
+- **新規 Worker による再開:** 旧 Runtime を接続せず、合成 Workspace の署名素材だけを別途引き継ぐ。隔離カタログに公開登録入口がないため、新しいループバック Runtime の鍵と binding は既存 fixture で用意する。製品が通常の署名付き接続を確認してから、現行アカウントで一度だけ通常作成を行う。`W-5` の応答・Runtime 側の登録・PG の完了票を照合し、付与した `ticket.relation.read` で移入済み `T-1` にアクセスでき、旧鍵からは拒否されることを確かめる。別接続で Worker 次値が 6、旧行・欠番・未確定記録が不変であることを照合する。`T-3` と outbox の継続も確認する。
+- **範囲:** 受付成否が不明だった POST は再送せず、退避・PG 行と通信記録から観測する。cleanup 計画の読取りまでで、旧制御 grant を使った操作、JTI 再受理防止の理由の切り分け、退役済み旧データの移入、退役の実行は対象外。通信エラー・応答不明時は要求を再試行しない。
 
 ## 既存 Workspace 移行後の PostgreSQL 障害とバックアップ復旧 (T-1094 #16)
 

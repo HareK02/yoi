@@ -11,6 +11,10 @@ use super::*;
 use crate::{Error, SqliteWorkspaceStore, worker_source::runtime_request::OpenCatalog};
 
 fn archive(fault: &str) -> (tempfile::TempDir, PathBuf) {
+    archive_with(|db| db.execute_batch(fault).unwrap())
+}
+
+fn archive_with(seed: impl FnOnce(&Connection)) -> (tempfile::TempDir, PathBuf) {
     let dir = tempfile::tempdir().unwrap();
     let file = dir.path().join("source.db");
     let store = SqliteWorkspaceStore::open(&file).unwrap();
@@ -49,11 +53,229 @@ fn archive(fault: &str) -> (tempfile::TempDir, PathBuf) {
          UPDATE sqlite_sequence SET seq=10 WHERE name='typed_ticket_service_outbox';",
     )
     .unwrap();
-    db.execute_batch(fault).unwrap();
+    seed(&db);
     let archive = dir.path().join("archive.db");
     db.execute("VACUUM main INTO ?1", [archive.to_str().unwrap()])
         .unwrap();
     (dir, archive)
+}
+
+fn worker_archive(fault: &str) -> (tempfile::TempDir, PathBuf) {
+    use worker_runtime::config_bundle::{
+        ConfigBundleMetadata, ConfigBundleProvenance, ConfigProfileDescriptor,
+    };
+
+    let bundle = ConfigBundle {
+        metadata: ConfigBundleMetadata {
+            id: "original-bundle".into(),
+            digest: String::new(),
+            workspace_id: "workspace".into(),
+            created_at: "t0".into(),
+            provenance: ConfigBundleProvenance {
+                source: "rehearsal".into(),
+                detail: None,
+            },
+        },
+        profiles: vec![ConfigProfileDescriptor {
+            selector: ProfileSelector::Builtin("builtin:coder".into()),
+            label: None,
+        }],
+        declarations: vec![],
+        prompt_catalog: None,
+        profile_source_archive: None,
+        profile_source_archive_handle: None,
+    }
+    .with_computed_digest();
+    let bundle_json = serde_json::to_string_pretty(&bundle).unwrap();
+    archive_with(|db| {
+        db.execute_batch("INSERT INTO workspace_runtime_bindings VALUES
+              ('workspace','external','External','http://127.0.0.1:12345','public-external','fp-external','original','workspace_identity','t0','t1',NULL),
+              ('workspace','revoked','Revoked','http://127.0.0.1:12346','public-other','fp-other','revoked-original','workspace_identity','t0','t4','t4');
+            UPDATE workspace_resource_key_counters SET next_sequence=5 WHERE workspace_id='workspace' AND resource_kind='worker';
+            INSERT INTO workspace_resource_keys VALUES
+              ('workspace','worker',hex('external')||':'||hex('created'),1,'W-1','t0'),
+              ('workspace','worker',hex('external')||':'||hex('unknown'),4,'W-4','t1');
+            INSERT INTO worker_registry
+              (workspace_id,runtime_id,worker_id,display_name,profile,retention_state,created_at,updated_at)
+            VALUES ('workspace','external','created','Created',NULL,'pinned','t0','t2'),
+                   ('workspace','external','unknown','Unknown','builtin:coder','normal','t1','t3');").unwrap();
+        let issuer: String = db
+            .query_row("SELECT account_id FROM accounts", [], |r| r.get(0))
+            .unwrap();
+        for (operation, worker, state, revoked) in [
+            ("done", "created", "created", 1),
+            ("failed", "compensated", "removed", 0),
+            ("lost", "unknown", "reserved", 0),
+        ] {
+            db.execute("INSERT INTO worker_create_reservations
+                (workspace_id,allocation_key,worker_id,runtime_id,create_fingerprint,state,created_at,updated_at,feature_initialization_json)
+                VALUES ('workspace',?1,?2,'external','create',?3,'t0','t4','[ ]')",
+                rusqlite::params![operation, worker, state]).unwrap();
+            let grant = serde_json::json!({
+                "grant_id":operation, "workspace_id":"workspace", "creation_operation_id":operation,
+                "runtime_id":"external", "worker_id":worker, "profile":"builtin:coder", "profile_digest":bundle.metadata.digest,
+                "assignment":{"grants":[], "exclusions":[], "revoked":false}, "reference_encoding":"feature_sets_v2",
+                "issuance_ceiling":null, "source":{"kind":"account", "account_id":issuer},
+            });
+            db.execute("INSERT INTO core_worker_execution_grants VALUES ('workspace',?1,?1,'external',?2,?3,NULL,NULL,?4)",
+                rusqlite::params![operation, worker, serde_json::to_string_pretty(&grant).unwrap(), revoked]).unwrap();
+            db.execute("INSERT INTO core_worker_launch_bindings VALUES ('workspace',?1,'caller','external',?2,?3)",
+                rusqlite::params![operation, worker, bundle_json]).unwrap();
+            db.execute(
+                "INSERT INTO worker_plugin_launches VALUES ('workspace',?1,'external',NULL)",
+                [worker],
+            )
+            .unwrap();
+        }
+        db.execute_batch("UPDATE worker_create_reservations SET singleton_key='only',singleton_generation=2 WHERE allocation_key='lost';
+            INSERT INTO worker_singleton_owners VALUES ('workspace','only','external','unknown',2,'t0','t4');
+            INSERT INTO core_worker_grant_revocations SELECT 'workspace','revoke',account_id,'done' FROM accounts;
+            INSERT INTO worker_registry_projection_removals VALUES ('workspace','external','compensated');
+            INSERT INTO worker_control_grants
+                (grant_id,workspace_id,controller_runtime_id,controller_worker_id,subject_runtime_id,subject_worker_id,relation,origin,permissions_json,operation_id,created_at,revoked_at)
+            VALUES ('live','workspace','external','created','external','unknown','spawned','worker_spawn','[ \"observe\" ]','control-live','t0',NULL),
+                   ('revoked','workspace','external','created','external','unknown','spawned','worker_spawn','[ \"observe\" ]','control-revoked','t0','t4');").unwrap();
+        db.execute_batch(fault).unwrap();
+    })
+}
+
+#[test]
+fn legacy_worker_snapshot_rejects_invalid_typed_json_and_unmatched_identities() {
+    for (sql, reason) in [
+        (
+            "UPDATE core_worker_execution_grants SET grant_json='{}' WHERE grant_id='done'",
+            "core_worker_execution_grants.grant_json",
+        ),
+        (
+            "UPDATE core_worker_execution_grants SET grant_json=json_set(grant_json,'$.worker_id','different') WHERE grant_id='done'",
+            "grant provenance or identity",
+        ),
+        (
+            "UPDATE core_worker_launch_bindings SET config_bundle_json='{}' WHERE operation_id='lost'",
+            "core_worker_launch_bindings.config_bundle_json",
+        ),
+        (
+            "UPDATE core_worker_launch_bindings SET config_bundle_json=json_set(config_bundle_json,'$.metadata.workspace_id','different') WHERE operation_id='lost'",
+            "bundle does not match its grant",
+        ),
+        (
+            "UPDATE core_worker_execution_grants SET creation_operation_id='different' WHERE grant_id='done'",
+            "legacy launch relationship",
+        ),
+        (
+            "UPDATE worker_control_grants SET permissions_json='[1]' WHERE grant_id='revoked'",
+            "worker_control_grants.permissions_json",
+        ),
+    ] {
+        let (_dir, path) = worker_archive(sql);
+        let before = std::fs::read(&path).unwrap();
+        let error = Snapshot::read(&path).err().expect("must fail preflight");
+        assert!(error.to_string().contains(reason), "{reason}: {error}");
+        assert_eq!(std::fs::read(&path).unwrap(), before);
+    }
+}
+
+#[tokio::test]
+#[ignore = "requires the pinned PostgreSQL 17 distribution; run via nix shell .#postgresql-test"]
+async fn legacy_worker_facts_and_marker_membership_reconcile_without_native_launch() {
+    let (_dir, path) = worker_archive("");
+    let before = std::fs::read(&path).unwrap();
+    let state = Snapshot::read(&path).expect("valid legacy Worker archive");
+    let mut fixture = pg_fixture::PgFixture::start().await;
+    let config = fixture.config();
+    let (observer, connection) = config.connect(NoTls).await.unwrap();
+    let driver = tokio::spawn(connection);
+
+    for (sql, table) in [
+        (
+            "DELETE FROM yoi_catalog.legacy_workspace_runtime_bindings WHERE runtime_id='revoked'",
+            "legacy_workspace_runtime_bindings",
+        ),
+        (
+            "UPDATE yoi_catalog.legacy_core_worker_launch_bindings SET config_bundle_json=trim(config_bundle_json)||' ' WHERE operation_id='lost'",
+            "legacy_core_worker_launch_bindings",
+        ),
+        (
+            "UPDATE yoi_catalog.worker_create_reservations SET state='created' WHERE allocation_key='lost'",
+            "worker_create_reservations",
+        ),
+        (
+            "DELETE FROM yoi_catalog.worker_plugin_launches WHERE worker_id='unknown'",
+            "worker_plugin_launches",
+        ),
+    ] {
+        let error = state
+            .import(endpoint(&config), async |tx| {
+                tx.execute(sql, &[]).await.map_err(unavailable)?;
+                Ok(())
+            })
+            .await
+            .unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains(&format!("comparison mismatch in {table}")),
+            "{error}"
+        );
+        assert!(
+            observer
+                .query_one("SELECT to_regnamespace('yoi_catalog') IS NULL", &[])
+                .await
+                .unwrap()
+                .get::<_, bool>(0)
+        );
+    }
+
+    PostgresCatalog::import_synthetic_sqlite_workspace(&path, endpoint(&config))
+        .await
+        .unwrap();
+    PostgresCatalog::verify_synthetic_sqlite_workspace(&path, endpoint(&config))
+        .await
+        .unwrap();
+    let row = observer.query_one(
+        "SELECT
+            (SELECT array_agg(runtime_id::text ORDER BY runtime_id) FROM yoi_catalog.legacy_workspace_runtime_bindings),
+            (SELECT count(*) FROM yoi_catalog.core_worker_launch_bindings),
+            (SELECT count(*) FROM yoi_catalog.worker_plugin_launches WHERE plan_id IS NULL),
+            (SELECT next_sequence FROM yoi_catalog.workspace_resource_key_counters WHERE resource_kind='worker'),
+            (SELECT state FROM yoi_catalog.worker_create_reservations WHERE allocation_key='lost'),
+            (SELECT resource_key FROM yoi_catalog.workspace_resource_keys WHERE resource_id='65787465726E616C:756E6B6E6F776E')", &[],
+    ).await.unwrap();
+    assert_eq!(row.get::<_, Vec<String>>(0), ["external", "revoked"]);
+    assert_eq!(row.get::<_, i64>(1), 0);
+    assert_eq!(row.get::<_, i64>(2), 3);
+    assert_eq!(row.get::<_, i64>(3), 5);
+    assert_eq!(row.get::<_, &str>(4), "reserved");
+    assert_eq!(row.get::<_, &str>(5), "W-4");
+    let catalog = PostgresCatalog::open(endpoint(&config), OpenCatalog::Existing)
+        .await
+        .unwrap();
+    let issuer: String = observer
+        .query_one("SELECT account_id FROM yoi_catalog.accounts", &[])
+        .await
+        .unwrap()
+        .get(0);
+    // A read through the store, not a resend of the unfinished create through HTTP.
+    let error = catalog
+        .read_legacy_worker_creation("workspace", &issuer, "lost", "caller", "external")
+        .await
+        .unwrap_err();
+    assert!(
+        error.to_string().contains("not confirmed created"),
+        "{error}"
+    );
+    assert!(
+        catalog
+            .list_startup_bindings("workspace")
+            .await
+            .unwrap()
+            .iter()
+            .all(|b| b.runtime_id != "external")
+    );
+    assert_eq!(std::fs::read(&path).unwrap(), before);
+    drop(observer);
+    driver.abort();
+    fixture.stop();
 }
 
 fn endpoint(config: &Config) -> CatalogEndpoint<'_> {
@@ -73,17 +295,31 @@ fn endpoint(config: &Config) -> CatalogEndpoint<'_> {
 fn unsupported_rows_and_other_allocator_history_never_get_dropped() {
     for (sql, reason) in [
         (
-            "UPDATE workspace_resource_key_counters SET next_sequence=2 WHERE resource_kind='worker'",
-            "unsupported non-Ticket resource allocation",
+            "UPDATE workspace_resource_key_counters SET next_sequence=9223372036854775807 WHERE resource_kind='worker'",
+            "invalid Workspace resource key allocation state",
         ),
         (
-            "UPDATE workspace_resource_key_counters SET next_sequence=2 WHERE resource_kind='worker';
-             INSERT INTO workspace_resource_keys VALUES ('workspace','worker','allocated',1,'W-1','t0')",
-            "unsupported non-Ticket resource allocation",
+            "INSERT INTO workspace_resource_keys VALUES ('workspace','worker','72756E74696D65:776F726B6572',1,'W-1','t0')",
+            "invalid Workspace resource key allocation state",
+        ),
+        (
+            "DELETE FROM workspace_resource_key_counters WHERE resource_kind='worker';
+             INSERT INTO workspace_resource_keys VALUES ('workspace','worker','72756E74696D65:776F726B6572',1,'W-1','t0')",
+            "invalid Workspace resource key allocation state",
+        ),
+        (
+            "UPDATE workspace_resource_key_counters SET next_sequence=9 WHERE resource_kind='worker';
+             INSERT INTO workspace_resource_keys VALUES ('workspace','worker','72756E74696D65:776F726B6572',1,'W-2','t0')",
+            "unsupported Worker resource key spelling",
         ),
         (
             "INSERT INTO workspace_resource_key_counters VALUES ('workspace','objective',1)",
-            "unsupported non-Ticket resource allocation",
+            "unsupported resource allocation other than Ticket or Worker",
+        ),
+        (
+            "INSERT INTO worker_create_reservations (workspace_id,allocation_key,worker_id,runtime_id,create_fingerprint,state,created_at,updated_at)
+             VALUES ('workspace','op','worker','embedded-worker-runtime','fingerprint','reserved','t0','t1')",
+            "unsupported SQLite Worker reservation without a matching legacy launch",
         ),
         (
             "INSERT INTO workspace_worker_retention_policy_snapshots
@@ -114,7 +350,7 @@ fn unsupported_rows_and_other_allocator_history_never_get_dropped() {
         ),
         (
             "UPDATE workspace_runtime_bindings SET authentication_mode='workspace_identity'",
-            "unsupported non-embedded SQLite Runtime binding",
+            "unsupported SQLite Runtime binding identity or mode",
         ),
         (
             "UPDATE typed_tickets SET workflow_state_explicit=2",
@@ -134,7 +370,13 @@ fn unsupported_rows_and_other_allocator_history_never_get_dropped() {
 #[tokio::test]
 #[ignore = "requires the pinned PostgreSQL 17 distribution; run via nix shell .#postgresql-test"]
 async fn faults_roll_back_catalog_and_existing_database_is_never_overwritten() {
-    let (_dir, path) = archive("");
+    // The highest surviving Worker key is not the allocator's high-water mark.
+    let (_dir, path) = archive(
+        "UPDATE workspace_resource_key_counters SET next_sequence=9 WHERE resource_kind='worker';
+         INSERT INTO workspace_resource_keys VALUES ('workspace','worker','72756E74696D65:776F726B6572',1,'W-1','t0');
+         INSERT INTO workspace_resource_key_counters VALUES ('also-rehearsal','worker',13);",
+    );
+    let archive_bytes = std::fs::read(&path).unwrap();
     let state = Snapshot::read(&path).expect("valid source archive");
     assert_eq!(state.outbox_next, 11);
     let mut fixture = pg_fixture::PgFixture::start().await;
@@ -154,6 +396,14 @@ async fn faults_roll_back_catalog_and_existing_database_is_never_overwritten() {
         (
             "UPDATE yoi_catalog.workspace_resource_key_counters SET next_sequence=2 WHERE resource_kind='worker'",
             Some("workspace_resource_key_counters"),
+        ),
+        (
+            "DELETE FROM yoi_catalog.workspace_resource_keys WHERE resource_kind='worker'",
+            Some("workspace_resource_keys"),
+        ),
+        (
+            "UPDATE yoi_catalog.workspace_resource_keys SET sequence=0 WHERE resource_kind='worker'",
+            None,
         ),
         (
             "UPDATE yoi_catalog.workspace_worker_retention_policy_snapshots SET diagnostics_disposition='retain' WHERE workspace_id='workspace'",
@@ -210,6 +460,24 @@ async fn faults_roll_back_catalog_and_existing_database_is_never_overwritten() {
         .unwrap();
     // A separate SQL oracle checks representative values independently of
     // the import projection (including the non-current generations/facts).
+    let keys = observer.query_one(
+        "SELECT resource_id,sequence,resource_key,allocated_at FROM yoi_catalog.workspace_resource_keys WHERE resource_kind='worker'", &[],
+    ).await.unwrap();
+    assert_eq!(keys.get::<_, &str>(0), "72756E74696D65:776F726B6572");
+    assert_eq!(keys.get::<_, i64>(1), 1);
+    assert_eq!(keys.get::<_, &str>(2), "W-1");
+    assert_eq!(keys.get::<_, &str>(3), "t0");
+    let counters = observer.query(
+        "SELECT next_sequence FROM yoi_catalog.workspace_resource_key_counters WHERE resource_kind='worker' ORDER BY workspace_id", &[],
+    ).await.unwrap();
+    assert_eq!(
+        counters
+            .iter()
+            .map(|r| r.get::<_, i64>(0))
+            .collect::<Vec<_>>(),
+        [13, 9]
+    );
+    assert_eq!(std::fs::read(&path).unwrap(), archive_bytes);
     let rows = observer.query(
         "SELECT binding_id, authentication_mode, revoked_at FROM yoi_catalog.workspace_runtime_bindings ORDER BY binding_id", &[],
     ).await.unwrap();
