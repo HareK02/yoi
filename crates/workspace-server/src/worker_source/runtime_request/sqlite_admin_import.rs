@@ -115,7 +115,7 @@ impl AdminState {
         require_supported_inventory(
             &conn,
             &[ACCOUNTS.name, USERS.name, ADMINS.name, TOKENS.name],
-            None,
+            &[],
         )?;
         let (account, user, grant, token) = (
             ACCOUNTS.read_source(&conn)?,
@@ -196,7 +196,7 @@ pub(super) async fn initialize_import(tx: &Transaction<'_>, id: &str) -> Result<
 pub(super) fn require_supported_inventory(
     conn: &Connection,
     mapped: &[&str],
-    mapped_allocator: Option<&str>,
+    mapped_allocators: &[&str],
 ) -> Result<()> {
     // The PostgreSQL catalog does not expose registration. Its absence represents only the
     // canonical closed setting, not arbitrary/missing SQLite configuration.
@@ -210,6 +210,7 @@ pub(super) fn require_supported_inventory(
             "unsupported hosting_settings: expected one closed-registration row",
         ));
     }
+    let mut unsupported = Vec::new();
     let mut names =
         conn.prepare("SELECT name FROM main.sqlite_schema WHERE type='table' ORDER BY name")?;
     let mut names = names.query([])?;
@@ -234,15 +235,15 @@ pub(super) fn require_supported_inventory(
                 // initialize SQLite bookkeeping at 0 without claiming an ID.
                 // Source preflight has checked the record types, keys and bounds;
                 // any nonzero high-water mark is real allocation state.
-                let allocated: bool = conn.query_row(
-                    "SELECT EXISTS(SELECT 1 FROM main.sqlite_sequence WHERE seq <> 0 AND name IS NOT ?1)",
-                    [mapped_allocator],
-                    |row| row.get(0),
+                let mut allocators = conn.prepare(
+                    "SELECT name FROM main.sqlite_sequence WHERE seq <> 0 ORDER BY name",
                 )?;
-                if allocated {
-                    return Err(reject(
-                        "unsupported allocated SQLite AUTOINCREMENT state: sqlite_sequence",
-                    ));
+                let mut rows = allocators.query([])?;
+                while let Some(row) = rows.next()? {
+                    let name: String = row.get(0)?;
+                    if !mapped_allocators.contains(&name.as_str()) {
+                        unsupported.push(format!("unsupported allocated SQLite AUTOINCREMENT state: sqlite_sequence ({name})"));
+                    }
                 }
                 continue;
             }
@@ -258,8 +259,11 @@ pub(super) fn require_supported_inventory(
             |row| row.get(0),
         )?;
         if nonempty {
-            return Err(reject(format!("unsupported nonempty SQLite table: {name}")));
+            unsupported.push(format!("unsupported nonempty SQLite table: {name}"));
         }
+    }
+    if !unsupported.is_empty() {
+        return Err(reject(unsupported.join("; ")));
     }
     Ok(())
 }

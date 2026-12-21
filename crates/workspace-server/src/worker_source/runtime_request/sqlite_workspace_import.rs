@@ -20,6 +20,7 @@ use crate::{
     store::{validate_imported_worker_initialization, worker_resource_id},
 };
 
+const DRIVE_GRANTS: &str = "workspace_drive_grants";
 const OUTBOX: &str = "typed_ticket_service_outbox";
 const OUTBOX_SEQUENCE: &str = "yoi_catalog.typed_ticket_service_outbox_sequence_seq";
 
@@ -159,6 +160,9 @@ const TABLES: &[Table] = &[
     table!(workspace_resource_key_counters: workspace_id Text, resource_kind Text, next_sequence Int),
     table!(workspace_resource_keys: workspace_id Text, resource_kind Text, resource_id Text, sequence Int, resource_key Text, allocated_at Text),
     table!(worker_registry: workspace_id Text, runtime_id Text, worker_id Text, display_name Text, profile Text, retention_state Text, transcript_ref Text, session_ref Text, summary_ref Text, diagnostics_ref Text, created_at Text, updated_at Text),
+    // Keep both revoked and unrevoked audit rows verbatim. No Worker or
+    // Subject authority can be derived from their presence or access bits.
+    table!(workspace_drive_grants: workspace_id Text, grant_id Int, runtime_id Text, worker_id Text, access Text, revoked Bool, created_by Text, created_at Text, revoked_by Text, revoked_at Text),
     table!(worker_create_reservations: workspace_id Text, allocation_key Text, worker_id Text, runtime_id Text, create_fingerprint Text, state Text, created_at Text, updated_at Text, request_fingerprint Text, initialization_binding Text, subjektiv_memory_language Text, singleton_key Text, singleton_generation Int, startup_failure_json Text, feature_initialization_json Text),
     table!(worker_singleton_owners: workspace_id Text, singleton_key Text, runtime_id Text, worker_id Text, generation Int, created_at Text, updated_at Text),
     table!(core_worker_execution_grants: workspace_id Text, grant_id Text, creation_operation_id Text, runtime_id Text, worker_id Text, grant_json Text, policy_id Text, policy_authorization_key Text, revoked Flag),
@@ -632,6 +636,7 @@ fn decode_worker_json<T: serde::de::DeserializeOwned>(raw: &str, column: &str) -
 struct Snapshot {
     tables: Vec<Rows>,
     outbox_next: i64,
+    drive_grant_watermark: Option<i64>,
 }
 
 impl Snapshot {
@@ -644,7 +649,7 @@ impl Snapshot {
                 Source::WorkspaceIdentityBindings | Source::Empty => None,
             })
             .collect::<Vec<_>>();
-        require_supported_inventory(&conn, &mapped, Some(OUTBOX))?;
+        require_supported_inventory(&conn, &mapped, &[OUTBOX, DRIVE_GRANTS])?;
         for (sql, reason) in [
             (
                 "SELECT NOT EXISTS (SELECT 1 FROM main.workspaces) OR NOT EXISTS (SELECT 1 FROM main.typed_tickets)",
@@ -678,6 +683,10 @@ impl Snapshot {
                      OR (diagnostics_disposition='purge' AND diagnostics_retention_seconds IS NOT NULL)
                      OR (diagnostics_disposition='retain' AND (diagnostics_retention_seconds IS NULL OR diagnostics_retention_seconds <= 0)))",
                 "unsupported SQLite Worker retention duration"
+            ),
+            (
+                "SELECT EXISTS(SELECT 1 FROM main.workspace_drive_grants WHERE grant_id <= 0)",
+                "unsupported nonpositive SQLite Drive grant ID",
             ),
             (
                 "SELECT EXISTS(SELECT 1 FROM main.typed_ticket_service_outbox o WHERE o.sequence <= 0 OR NOT EXISTS (SELECT 1 FROM main.workspaces w WHERE w.workspace_id=o.workspace_id))",
@@ -714,16 +723,19 @@ impl Snapshot {
         validate_worker_removal_snapshot(&conn)?;
         // The source watermark, not MAX(retained sequence), determines the next
         // allocation even after higher rows were deleted. Preflight validates it.
-        let watermark: Option<i64> = conn
-            .query_row(
-                "SELECT seq FROM main.sqlite_sequence WHERE name=?1",
-                [OUTBOX],
-                |r| r.get(0),
-            )
-            .optional()?;
+        let watermark = |table: &str| -> Result<Option<i64>> {
+            Ok(conn
+                .query_row(
+                    "SELECT seq FROM main.sqlite_sequence WHERE name=?1",
+                    [table],
+                    |r| r.get(0),
+                )
+                .optional()?)
+        };
         Ok(Self {
             tables,
-            outbox_next: watermark.unwrap_or(0) + 1,
+            outbox_next: watermark(OUTBOX)?.unwrap_or(0) + 1,
+            drive_grant_watermark: watermark(DRIVE_GRANTS)?,
         })
     }
 
@@ -749,6 +761,14 @@ impl Snapshot {
                 ))
                 .await
                 .map_err(unavailable)?;
+                if let Some(watermark) = self.drive_grant_watermark {
+                    tx.execute(
+                        "INSERT INTO yoi_catalog.legacy_drive_grant_allocator VALUES (TRUE, $1)",
+                        &[&watermark],
+                    )
+                    .await
+                    .map_err(unavailable)?;
+                }
                 before_reconcile(tx).await?;
                 self.reconcile(tx, &id).await
             })
@@ -772,6 +792,21 @@ impl Snapshot {
         if next != self.outbox_next || called {
             return Err(reject(
                 "PostgreSQL comparison mismatch in Ticket outbox allocator",
+            ));
+        }
+        let drive_grant_watermark = tx
+            .query_opt(
+                "SELECT sqlite_high_watermark FROM yoi_catalog.legacy_drive_grant_allocator",
+                &[],
+            )
+            .await
+            .map_err(unavailable)?
+            .map(|row| row.try_get::<_, i64>(0))
+            .transpose()
+            .map_err(unavailable)?;
+        if drive_grant_watermark != self.drive_grant_watermark {
+            return Err(reject(
+                "PostgreSQL comparison mismatch in legacy Drive grant allocator",
             ));
         }
         Ok(())

@@ -636,6 +636,19 @@ fn unsupported_rows_and_other_allocator_history_never_get_dropped() {
     }
 }
 
+#[test]
+fn drive_audit_watermark_survives_missing_row_and_does_not_seed_an_unused_allocator() {
+    let (_dir, path) = archive("");
+    assert_eq!(Snapshot::read(&path).unwrap().drive_grant_watermark, None);
+    let (_dir, path) = archive("INSERT INTO workspace_drive_grants
+       VALUES ('workspace',17,'removed-runtime','removed-worker','read_only',1,'historical-actor','created','server:worker-removal','revoked');
+       DELETE FROM workspace_drive_grants WHERE grant_id=17;");
+    assert_eq!(
+        Snapshot::read(&path).unwrap().drive_grant_watermark,
+        Some(17)
+    );
+}
+
 #[tokio::test]
 #[ignore = "requires the pinned PostgreSQL 17 distribution; run via nix shell .#postgresql-test"]
 async fn faults_roll_back_catalog_and_existing_database_is_never_overwritten() {
@@ -644,7 +657,11 @@ async fn faults_roll_back_catalog_and_existing_database_is_never_overwritten() {
         "{WORKDIR_CREATE_HISTORY}
          UPDATE workspace_resource_key_counters SET next_sequence=9 WHERE resource_kind='worker';
          INSERT INTO workspace_resource_keys VALUES ('workspace','worker','72756E74696D65:776F726B6572',1,'W-1','t0');
-         INSERT INTO workspace_resource_key_counters VALUES ('also-rehearsal','worker',13);",
+         INSERT INTO workspace_resource_key_counters VALUES ('also-rehearsal','worker',13);
+         INSERT INTO workspace_drive_grants
+         VALUES ('workspace',5,'removed-runtime','removed-worker','read_only',1,'original','t0','server:worker-removal','t1'),
+                ('workspace',17,'another-removed-runtime','removed-worker','read_write',1,'original','t1','original','t2');
+         DELETE FROM workspace_drive_grants WHERE grant_id=17;",
     ));
     let archive_bytes = std::fs::read(&path).unwrap();
     let state = Snapshot::read(&path).expect("valid source archive");
@@ -655,6 +672,14 @@ async fn faults_roll_back_catalog_and_existing_database_is_never_overwritten() {
     let driver = tokio::spawn(connection);
 
     for (sql, mismatch) in [
+        (
+            "UPDATE yoi_catalog.legacy_drive_grant_allocator SET sqlite_high_watermark=5",
+            Some("legacy Drive grant allocator"),
+        ),
+        (
+            "UPDATE yoi_catalog.workspace_drive_grants SET revoked_by='different' WHERE grant_id=5",
+            Some("workspace_drive_grants"),
+        ),
         (
             "UPDATE yoi_catalog.workdir_create_operations SET working_directory_id='replacement' WHERE operation_id='create'",
             Some("workdir_create_operations"),
