@@ -865,17 +865,6 @@ async fn continue_worker_allocation(
         "fresh Runtime W-5, signed Ticket read and independent old-row reconciliation",
         start,
     );
-    let next = create_ticket(
-        http,
-        &ticket_collection(backend, &source.id),
-        source.owner_token(),
-        "After Worker archive import",
-        "Next Ticket",
-        "open",
-    )
-    .await;
-    assert_eq!(next["resource_key"], "T-3");
-    super::check_next_allocations(pg, source, &next, 6, 4).await;
     restarted.fence(false).await;
     let reopened = Listener::ready(
         product.command(&[
@@ -899,6 +888,16 @@ async fn continue_worker_allocation(
     assert_eq!(replay["console_href"], reply["console_href"]);
     assert_eq!(fresh.runtime.list_workers().unwrap().len(), 1);
     reconcile_worker_archive(source, pg, Some(worker)).await;
+    let next = create_ticket(
+        http,
+        &ticket_collection(backend, &source.id),
+        source.owner_token(),
+        "After Worker archive import",
+        "Next Ticket",
+        "open",
+    )
+    .await;
+    assert_eq!(next["resource_key"], "T-3");
     super::check_next_allocations(pg, source, &next, 6, 4).await;
     reopened.fence(false).await;
     fresh.finish().await;
