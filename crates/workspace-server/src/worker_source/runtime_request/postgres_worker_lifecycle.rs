@@ -2,11 +2,10 @@
 //! supplies authenticated provenance and already resolved launch evidence;
 //! these methods are not request authentication or Runtime lifecycle commands.
 
-use server_api::{
-    BrowserCreateWorkerResponse,
-    authorization::{CoreWorkerExecutionGrant, CoreWorkerGrantSource, PermissionReferenceEncoding},
+use server_api::authorization::{
+    CoreWorkerExecutionGrant, CoreWorkerGrantSource, PermissionReferenceEncoding,
 };
-use tokio_postgres::Transaction;
+use tokio_postgres::{Row, Transaction};
 use worker_runtime::{
     config_bundle::ConfigBundle,
     identity::{RuntimeWorkerRef, WorkerId},
@@ -464,7 +463,13 @@ pub(crate) struct AccountWorkerLaunch {
     pub binding_id: String,
     pub request_fingerprint: String,
     failure_preimage: Option<String>,
-    pub completion: Option<BrowserCreateWorkerResponse>,
+    pub completed: Option<CompletedAccountWorkerLaunch>,
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct CompletedAccountWorkerLaunch {
+    pub record: WorkerRegistryRecord,
+    pub resource_key: String,
 }
 
 impl AccountWorkerLaunch {
@@ -480,14 +485,15 @@ impl AccountWorkerLaunch {
 }
 
 impl PostgresCatalog {
-    /// Call before evaluating mutable Profile/default settings. A saved completion
-    /// is historical output, not a new Runtime dispatch or registration.
+    /// Call before evaluating mutable Profile/default settings. A created reservation
+    /// is historical acceptance, not permission to dispatch or register again.
     pub(crate) async fn load_account_worker_launch(
         &self,
         workspace: &str,
         issuer: &str,
         operation_id: &str,
         caller_fingerprint: &str,
+        binding_id: &str,
     ) -> Result<Option<AccountWorkerLaunch>> {
         self.pool()
             .transact(async |tx| {
@@ -498,7 +504,7 @@ impl PostgresCatalog {
                     operation_id,
                     issuer,
                     Some(caller_fingerprint),
-                    None,
+                    binding_id,
                 )
                 .await
             })
@@ -542,7 +548,7 @@ impl PostgresCatalog {
                     operation,
                     issuer,
                     Some(caller_fingerprint),
-                    Some(binding_id),
+                    binding_id,
                 )
                 .await?
                 {
@@ -637,7 +643,7 @@ impl PostgresCatalog {
                         binding_id: binding_id.to_owned(),
                         request_fingerprint: request_fingerprint.to_owned(),
                         failure_preimage: None,
-                        completion: None,
+                        completed: None,
                     },
                     true,
                 ))
@@ -668,7 +674,7 @@ impl PostgresCatalog {
                        AND s.startup_failure_json IS NOT DISTINCT FROM $6 AND s.state='reserved'
                        AND b.workspace_id=s.workspace_id AND b.operation_id=s.allocation_key
                        AND b.runtime_id=s.runtime_id AND b.worker_id=s.worker_id
-                       AND b.runtime_binding_id=$7 AND b.grant_id=$9 AND b.completion_json IS NULL",
+                       AND b.runtime_binding_id=$7 AND b.grant_id=$9",
                         &[
                             &grant.workspace_id,
                             &grant.creation_operation_id,
@@ -688,9 +694,8 @@ impl PostgresCatalog {
             .await
     }
 
-    /// Only call on a confirmed Runtime response for this allocation. Construct
-    /// the existing wire response with the locally allocated key; the closure
-    /// must be pure (no I/O or store calls). A replay returns the saved response.
+    /// Only call on a confirmed Runtime response for this allocation. Return the
+    /// newly committed resource key, or None if another finisher already won.
     pub(crate) async fn complete_account_worker_launch(
         &self,
         issuer: &str,
@@ -698,8 +703,7 @@ impl PostgresCatalog {
         caller_fingerprint: &str,
         binding_id: &str,
         record: &WorkerRegistryRecord,
-        make_response: impl FnOnce(&str) -> BrowserCreateWorkerResponse + Send,
-    ) -> Result<BrowserCreateWorkerResponse> {
+    ) -> Result<Option<String>> {
         let workspace = record.workspace_id.as_str();
         self.pool()
             .transact(async move |tx| {
@@ -710,42 +714,25 @@ impl PostgresCatalog {
                     operation_id,
                     issuer,
                     Some(caller_fingerprint),
-                    Some(binding_id),
+                    binding_id,
                 )
                 .await?
                 .ok_or_else(launch_denied)?;
-                if launch.grant.runtime_id != record.worker.runtime_id
+                if launch.binding_id != binding_id
+                    || launch.grant.runtime_id != record.worker.runtime_id
                     || launch.grant.worker_id != record.worker.worker_id
                 {
                     return Err(conflict(
                         "Runtime creation response does not match saved Worker allocation",
                     ));
                 }
-                if let Some(completed) = launch.completion {
-                    return Ok(completed);
+                if launch.completed.is_some() {
+                    return Ok(None);
                 }
                 let key = allocate_worker_key(tx, workspace, &record.worker).await?;
-                let response = make_response(&key);
-                if !matches_launch_response(&response, workspace, &record.worker) {
-                    return Err(Error::InvalidInput(
-                        "Worker create receipt does not match saved allocation".into(),
-                    ));
-                }
-                let receipt = encode_launch(&response)?;
                 upsert_registry(tx, record).await?;
                 mark_create_completed(tx, workspace, &record.worker).await?;
-                let changed = tx
-                    .execute(
-                        "UPDATE core_worker_launch_bindings SET completion_json=$3
-                 WHERE workspace_id=$1 AND operation_id=$2 AND completion_json IS NULL",
-                        &[&workspace, &operation_id, &receipt],
-                    )
-                    .await
-                    .map_err(unavailable)?;
-                if changed != 1 {
-                    return Err(conflict("Worker create receipt changed before completion"));
-                }
-                Ok(response)
+                Ok(Some(key))
             })
             .await
     }
@@ -792,7 +779,7 @@ impl PostgresCatalog {
                     operation,
                     issuer,
                     None,
-                    Some(&source.authentication_binding_id),
+                    &source.authentication_binding_id,
                 )
                 .await?
                 .ok_or_else(launch_denied)?;
@@ -844,7 +831,7 @@ async fn load_account_launch(
     operation: &str,
     issuer: &str,
     caller_fingerprint: Option<&str>,
-    expected_binding: Option<&str>,
+    current_binding: &str,
 ) -> Result<Option<AccountWorkerLaunch>> {
     let Some(address) = tx
         .query_opt(
@@ -870,13 +857,10 @@ async fn load_account_launch(
             "Worker creation operation already bound to different input",
         ));
     }
-    if expected_binding.is_some_and(|expected| expected != binding) {
-        return Err(launch_denied());
-    }
     lock_worker_authority(tx, workspace, worker_id).await?;
-    require_launch_binding(tx, workspace, runtime, binding).await?;
+    require_launch_binding(tx, workspace, runtime, current_binding).await?;
     let row = tx.query_opt(
-        "SELECT b.config_bundle_json,b.completion_json,b.grant_id,g.grant_json,
+        "SELECT b.config_bundle_json,b.grant_id,g.grant_json,
                 s.request_fingerprint,s.create_fingerprint,s.singleton_key,s.singleton_generation,s.state,
                 s.startup_failure_json
          FROM core_worker_launch_bindings b
@@ -892,13 +876,8 @@ async fn load_account_launch(
         &[&workspace, &operation, &runtime, &worker_id, &binding, &issuer, &fingerprint],
     ).await.map_err(unavailable)?.ok_or_else(launch_denied)?;
     let bundle: ConfigBundle = decode_launch(row.try_get(0).map_err(unavailable)?)?;
-    let completion = row
-        .try_get::<_, Option<&str>>(1)
-        .map_err(unavailable)?
-        .map(decode_launch::<BrowserCreateWorkerResponse>)
-        .transpose()?;
-    let grant_id: &str = row.try_get(2).map_err(unavailable)?;
-    let grant: CoreWorkerExecutionGrant = decode_launch(row.try_get(3).map_err(unavailable)?)?;
+    let grant_id: &str = row.try_get(1).map_err(unavailable)?;
+    let grant: CoreWorkerExecutionGrant = decode_launch(row.try_get(2).map_err(unavailable)?)?;
     if check_account_grant(&grant, issuer).is_err()
         || grant.workspace_id != workspace
         || grant.creation_operation_id != operation
@@ -910,28 +889,23 @@ async fn load_account_launch(
         return Err(launch_denied());
     }
     let request_fingerprint: String = row
-        .try_get::<_, Option<String>>(4)
+        .try_get::<_, Option<String>>(3)
         .map_err(unavailable)?
         .filter(|value| !value.is_empty())
         .ok_or_else(launch_denied)?;
-    let create_fingerprint: String = row.try_get(5).map_err(unavailable)?;
+    let create_fingerprint: String = row.try_get(4).map_err(unavailable)?;
     let worker = RuntimeWorkerRef::new(runtime, worker_id);
     require_current_create(tx, workspace, &worker, &create_fingerprint).await?;
-    let state: &str = row.try_get(8).map_err(unavailable)?;
-    let receipt_consistent = match &completion {
-        None => state == "reserved",
-        Some(receipt) => {
-            state == "created"
-                && matches_launch_response(receipt, workspace, &worker)
-                && completed_worker_exists(tx, workspace, &worker).await?
-        }
+    // Only an unresolved allocation is fenced to the binding that admitted
+    // its dispatch. A completed read is authorized by today's Runtime binding.
+    let completed = match row.try_get::<_, &str>(7).map_err(unavailable)? {
+        "reserved" if binding == current_binding => None,
+        "created" => Some(read_completed_worker(tx, workspace, &worker).await?),
+        _ => return Err(launch_denied()),
     };
-    if !receipt_consistent {
-        return Err(Error::Store("Inconsistent Worker creation receipt".into()));
-    }
     let singleton = match (
-        row.try_get::<_, Option<String>>(6).map_err(unavailable)?,
-        row.try_get::<_, Option<i64>>(7).map_err(unavailable)?,
+        row.try_get::<_, Option<String>>(5).map_err(unavailable)?,
+        row.try_get::<_, Option<i64>>(6).map_err(unavailable)?,
     ) {
         (None, None) => None,
         (Some(key), Some(generation)) if generation > 0 => Some(WorkerSingletonLease {
@@ -953,8 +927,8 @@ async fn load_account_launch(
         bundle,
         binding_id: binding.to_owned(),
         request_fingerprint,
-        failure_preimage: row.try_get(9).map_err(unavailable)?,
-        completion,
+        failure_preimage: row.try_get(8).map_err(unavailable)?,
+        completed,
     }))
 }
 
@@ -994,28 +968,16 @@ fn bundle_matches_grant(bundle: &ConfigBundle, grant: &CoreWorkerExecutionGrant)
         && bundle.contains_profile(&selector)
 }
 
-fn matches_launch_response(
-    response: &BrowserCreateWorkerResponse,
-    workspace: &str,
-    worker: &RuntimeWorkerRef,
-) -> bool {
-    response.workspace_id == workspace
-        && response.runtime_id == worker.runtime_id
-        && response.worker_id == worker.worker_id
-        && response.worker.runtime_id == worker.runtime_id
-        && response.worker.worker_id == worker.worker_id
-}
-
-async fn completed_worker_exists(
+async fn read_completed_worker(
     tx: &Transaction<'_>,
     workspace: &str,
     worker: &RuntimeWorkerRef,
-) -> Result<bool> {
-    Ok(tx
+) -> Result<CompletedAccountWorkerLaunch> {
+    let row = tx
         .query_opt(
-            "SELECT 1 FROM worker_registry r JOIN workspace_resource_keys k USING (workspace_id)
+            "SELECT r.*, k.resource_key FROM worker_registry r JOIN workspace_resource_keys k USING (workspace_id)
          WHERE r.workspace_id=$1 AND r.runtime_id=$2 AND r.worker_id=$3
-           AND k.resource_kind='worker' AND k.resource_id=$4",
+           AND k.resource_kind='worker' AND k.resource_id=$4 FOR SHARE OF r,k",
             &[
                 &workspace,
                 &worker.runtime_id,
@@ -1025,7 +987,30 @@ async fn completed_worker_exists(
         )
         .await
         .map_err(unavailable)?
-        .is_some())
+        .ok_or_else(|| Error::Store("Completed Worker has no registry or resource key".into()))?;
+    Ok(CompletedAccountWorkerLaunch {
+        record: read_registry_record(&row)?,
+        resource_key: row.try_get("resource_key").map_err(unavailable)?,
+    })
+}
+
+pub(super) fn read_registry_record(row: &Row) -> Result<WorkerRegistryRecord> {
+    Ok(WorkerRegistryRecord {
+        workspace_id: row.try_get("workspace_id").map_err(unavailable)?,
+        worker: RuntimeWorkerRef::new(
+            row.try_get::<_, &str>("runtime_id").map_err(unavailable)?,
+            row.try_get::<_, &str>("worker_id").map_err(unavailable)?,
+        ),
+        display_name: row.try_get("display_name").map_err(unavailable)?,
+        profile: row.try_get("profile").map_err(unavailable)?,
+        retention_state: row.try_get("retention_state").map_err(unavailable)?,
+        transcript_ref: row.try_get("transcript_ref").map_err(unavailable)?,
+        session_ref: row.try_get("session_ref").map_err(unavailable)?,
+        summary_ref: row.try_get("summary_ref").map_err(unavailable)?,
+        diagnostics_ref: row.try_get("diagnostics_ref").map_err(unavailable)?,
+        created_at: row.try_get("created_at").map_err(unavailable)?,
+        updated_at: row.try_get("updated_at").map_err(unavailable)?,
+    })
 }
 
 async fn allocate_worker_key(

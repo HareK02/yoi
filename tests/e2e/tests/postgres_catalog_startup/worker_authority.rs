@@ -764,7 +764,7 @@ async fn product_postgres_worker_create_replays_and_reads_ticket_parent() {
     assert_eq!(
         observe("signed-create").await,
         json!({
-            "worker_id":worker,"state":"created","registered":true,"revoked":0,"receipt":created,
+            "worker_id":worker,"state":"created","registered":true,"revoked":0,"receipt":null,
         })
     );
     let workers = runtime.list_workers().unwrap();
@@ -772,10 +772,10 @@ async fn product_postgres_worker_create_replays_and_reads_ticket_parent() {
     assert_eq!(workers[0].worker_id.to_string(), worker);
     assert_eq!(workers[0].workspace_id.as_deref(), Some(workspace));
     assert!(workers[0].workdir_attachments.is_empty());
-    assert_eq!(
-        workspace_json(create(&first), StatusCode::OK).await,
-        created
-    );
+    let replay = workspace_json(create(&first), StatusCode::OK).await;
+    assert_eq!(replay["worker_id"], worker);
+    assert_eq!(replay["console_href"], created["console_href"]);
+    assert_eq!(replay["diagnostics"], json!([]));
     assert_eq!(runtime.list_workers().unwrap().len(), 1);
     assert_eq!(worker_keys().await, 1);
 
@@ -810,12 +810,12 @@ async fn product_postgres_worker_create_replays_and_reads_ticket_parent() {
     // Fail the last write in the finalization transaction, after the Runtime
     // accepted the create and PostgreSQL staged the registry and public key.
     db.batch_execute(
-        "CREATE FUNCTION yoi_catalog.fixture_fail_create_receipt() RETURNS trigger
-         LANGUAGE plpgsql AS $$ BEGIN RAISE EXCEPTION 'injected create receipt failure'; END; $$;
-         CREATE TRIGGER fixture_fail_create_receipt BEFORE UPDATE OF completion_json
-         ON yoi_catalog.core_worker_launch_bindings FOR EACH ROW
-         WHEN (OLD.completion_json IS NULL AND NEW.completion_json IS NOT NULL)
-         EXECUTE FUNCTION yoi_catalog.fixture_fail_create_receipt();",
+        "CREATE FUNCTION yoi_catalog.fixture_fail_create_commit() RETURNS trigger
+         LANGUAGE plpgsql AS $$ BEGIN RAISE EXCEPTION 'injected create commit failure'; END; $$;
+         CREATE TRIGGER fixture_fail_create_commit BEFORE UPDATE OF state
+         ON yoi_catalog.worker_create_reservations FOR EACH ROW
+         WHEN (OLD.state = 'reserved' AND NEW.state = 'created')
+         EXECUTE FUNCTION yoi_catalog.fixture_fail_create_commit();",
     )
     .await
     .unwrap();
@@ -896,8 +896,8 @@ async fn product_postgres_worker_create_replays_and_reads_ticket_parent() {
     );
     assert_eq!(worker_keys().await, 1);
     db.batch_execute(
-        "DROP TRIGGER fixture_fail_create_receipt ON yoi_catalog.core_worker_launch_bindings;
-         DROP FUNCTION yoi_catalog.fixture_fail_create_receipt();
+        "DROP TRIGGER fixture_fail_create_commit ON yoi_catalog.worker_create_reservations;
+         DROP FUNCTION yoi_catalog.fixture_fail_create_commit();
          DROP TRIGGER fixture_fail_diagnostic ON yoi_catalog.worker_create_reservations;
          DROP FUNCTION yoi_catalog.fixture_fail_diagnostic();",
     )
@@ -932,7 +932,7 @@ async fn product_postgres_worker_create_replays_and_reads_ticket_parent() {
     assert_eq!(
         observe("finalize-fault").await,
         json!({
-            "worker_id":retained,"state":"created","registered":true,"revoked":0,"receipt":recovered,
+            "worker_id":retained,"state":"created","registered":true,"revoked":0,"receipt":null,
         })
     );
     assert_eq!(runtime.list_workers().unwrap().len(), 3);

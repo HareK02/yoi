@@ -83,7 +83,13 @@ impl PostgresWorkerCreate {
         let fingerprint = &operation.input_fingerprint;
         let (launch, dispatch) = if let Some(saved) = self
             .store
-            .load_account_worker_launch(&workspace, &account, &operation.operation_id, fingerprint)
+            .load_account_worker_launch(
+                &workspace,
+                &account,
+                &operation.operation_id,
+                fingerprint,
+                &self.binding.binding_id,
+            )
             .await?
         {
             (saved, false)
@@ -165,16 +171,17 @@ impl PostgresWorkerCreate {
                 )
                 .await?
         };
-        if launch.binding_id != self.binding.binding_id
-            || launch.grant.runtime_id != request.runtime_id
-        {
+        if launch.grant.runtime_id != request.runtime_id {
             return Err(Error::RepositoryConflict(
                 "Worker creation belongs to a different Runtime binding".into(),
             )
             .into());
         }
-        if let Some(response) = launch.completion {
-            return Ok(response);
+        if launch.completed.is_some() {
+            let worker = RuntimeWorkerRef::new(&request.runtime_id, &launch.grant.worker_id);
+            return self
+                .replay_completed(&workspace, &account, &operation, &worker)
+                .await;
         }
         let expected = RuntimeWorkerRef::new(
             &request.runtime_id,
@@ -282,11 +289,19 @@ impl PostgresWorkerCreate {
                 fingerprint,
                 &self.binding.binding_id,
                 &record,
-                |key| browser_created_worker_response(&workspace, key, worker, diagnostics),
             )
             .await
         {
-            Ok(response) => Ok(response),
+            Ok(Some(key)) => Ok(browser_created_worker_response(
+                &workspace,
+                &key,
+                worker,
+                diagnostics,
+            )),
+            Ok(None) => {
+                self.replay_completed(&workspace, &account, &operation, &expected)
+                    .await
+            }
             Err(error) => {
                 // Neither a database failure nor an ambiguous acknowledgement
                 // undoes Runtime acceptance. Save observations, not compensation.
@@ -306,6 +321,63 @@ impl PostgresWorkerCreate {
                 Err(error)
             }
         }
+    }
+    async fn replay_completed(
+        &self,
+        workspace: &str,
+        account: &str,
+        operation: &WorkerControlOperation,
+        worker: &RuntimeWorkerRef,
+    ) -> ApiResult<BrowserCreateWorkerResponse> {
+        let runtime = self.runtime.clone();
+        let worker_id = worker.worker_id.clone();
+        let observed = tokio::task::spawn_blocking(move || runtime.worker(&worker_id))
+            .await
+            .map_err(|_| Error::DbExecutorUnavailable)?;
+        let observation_failed = matches!(&observed.outcome, WorkerLookupOutcome::Failed { .. });
+        let observed = match observed.outcome {
+            WorkerLookupOutcome::Found { worker: observed }
+                if &observed.worker == worker
+                    && observed.workspace.workspace_id.as_deref() == Some(workspace) =>
+            {
+                Some(observed)
+            }
+            WorkerLookupOutcome::Found { .. } => {
+                return Err(Error::Store(
+                    "Runtime Worker observation does not match saved allocation".into(),
+                )
+                .into());
+            }
+            _ => None,
+        };
+        // Runtime I/O must not run under a database transaction. Recheck current
+        // membership, binding, grant and allocation (including retirement) after it.
+        let completed = self
+            .store
+            .load_account_worker_launch(
+                workspace,
+                account,
+                &operation.operation_id,
+                &operation.input_fingerprint,
+                &self.binding.binding_id,
+            )
+            .await?
+            .and_then(|launch| launch.completed)
+            .filter(|completed| &completed.record.worker == worker)
+            .ok_or_else(|| {
+                Error::RepositoryConflict("Completed Worker allocation changed".into())
+            })?;
+        let mut summary = replayed_worker_summary(&completed.record, observed);
+        if observation_failed {
+            // Unavailable transport is not a positive Runtime not-found observation.
+            summary.diagnostics.clear();
+        }
+        Ok(browser_created_worker_response(
+            workspace,
+            &completed.resource_key,
+            summary,
+            Vec::new(),
+        ))
     }
 }
 

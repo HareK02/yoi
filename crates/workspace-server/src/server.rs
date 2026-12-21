@@ -7471,10 +7471,8 @@ impl WorkspaceApi {
                 .ok_or_else(|| {
                     Error::Store("completed Worker allocation has no registry evidence".into())
                 })?;
-            let summary = self
-                .runtime
-                .worker(&reserved_worker)
-                .unwrap_or_else(|_| worker_summary_from_registry(&record));
+            let summary =
+                replayed_worker_summary(&record, self.runtime.worker(&reserved_worker).ok());
             return Ok(WorkerSpawnResult {
                 failure: None,
                 state: InternalWorkerOperationState::Accepted,
@@ -37769,6 +37767,13 @@ fn record_worker_summary(
         .unwrap_or(record))
 }
 
+fn replayed_worker_summary(
+    record: &WorkerRegistryRecord,
+    observed: Option<InternalWorkerSummary>,
+) -> InternalWorkerSummary {
+    observed.unwrap_or_else(|| worker_summary_from_registry(record))
+}
+
 fn worker_summary_from_registry(record: &WorkerRegistryRecord) -> InternalWorkerSummary {
     InternalWorkerSummary {
         last_finished_submission_request_id: None,
@@ -48784,6 +48789,19 @@ mod tests {
                 .await
                 .unwrap();
         assert_eq!(stopped_retry.worker_id, created.worker_id);
+        assert_eq!(stopped_retry.console_href, created.console_href);
+        assert_eq!(
+            stopped_retry.worker.lifecycle,
+            Some(protocol::WorkerLifecycleState::Stopped)
+        );
+        assert!(stopped_retry.diagnostics.is_empty());
+        let cleanup = build_runtime_cleanup_plan(&api, &created.runtime_id).unwrap();
+        assert!(
+            cleanup
+                .workers
+                .iter()
+                .any(|candidate| candidate.worker_id == created.worker_id)
+        );
         let mut stopped_competing_request = request();
         stopped_competing_request.control_operation_id =
             Some("singleton-stopped-competing-create".into());
